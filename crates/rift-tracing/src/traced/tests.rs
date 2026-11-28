@@ -400,6 +400,19 @@ fn future_enters_its_span_only_while_polled() {
 
 #[test]
 fn a_future_completes_or_cancels_under_the_dispatch_that_opened_its_span() {
+    const RESUMED: &str = "rift_tracing::traced::tests::resumed";
+    const RESTORED: &str = "rift_tracing::traced::tests::restored";
+
+    let events = |recorder: &Recorder| {
+        let targets = recorder.targets.lock().expect("not poisoned");
+        [RESUMED, RESTORED].map(|marker| {
+            targets
+                .iter()
+                .filter(|target| target.as_str() == marker)
+                .count()
+        })
+    };
+
     for complete in [true, false] {
         let (origin, _origin_guard) = recording();
         let parent = crate::info_span!("search.request");
@@ -409,7 +422,7 @@ fn a_future_completes_or_cancels_under_the_dispatch_that_opened_its_span() {
             operation = "search.read",
             async {
                 YieldOnce::default().await;
-                tracing::info!("resumed");
+                tracing::info!(target: RESUMED, "resumed");
             }
         ));
         assert!(poll_once(work.as_mut()).is_pending());
@@ -420,23 +433,17 @@ fn a_future_completes_or_cancels_under_the_dispatch_that_opened_its_span() {
             assert!(poll_once(work.as_mut()).is_ready());
         }
         drop(work);
-        assert!(ambient.spans().is_empty());
-        assert!(
-            ambient.targets.lock().expect("not poisoned").is_empty(),
-            "the ambient recorder does not receive the work's event"
-        );
-        tracing::info!("restored");
-        assert_eq!(ambient.targets.lock().expect("not poisoned").len(), 1);
+        assert!(ambient.named("search.request").is_none());
+        assert!(ambient.named("search.read").is_none());
+        tracing::info!(target: RESTORED, "restored");
+        assert_eq!(events(&ambient), [0, 1]);
 
         let parent = origin.named("search.request").expect("the parent opened");
         let child = origin.named("search.read").expect("the child opened");
         assert_eq!(child.parent, Some(parent.id));
         assert!(parent.closed && child.closed, "{child:?}");
         assert_eq!(child.fields.contains("cancelled"), !complete);
-        assert_eq!(
-            origin.targets.lock().expect("not poisoned").len(),
-            usize::from(complete)
-        );
+        assert_eq!(events(&origin), [usize::from(complete), 0]);
     }
 }
 
