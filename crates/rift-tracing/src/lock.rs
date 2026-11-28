@@ -438,8 +438,8 @@ pub struct Held<Guard> {
 /// The record of one hold: its `lock.held` span and its start, closed and recorded when
 /// it drops.
 struct Hold {
-    /// Held open, never read: the span closes when the hold drops.
-    _span: tracing::Span,
+    /// The span closes under its own subscriber when the hold drops.
+    span: tracing::Span,
     lock: Lock,
     acquired: Duration,
 }
@@ -485,7 +485,7 @@ impl<Guard> Held<Guard> {
         Self {
             guard,
             hold: Hold {
-                _span: span,
+                span,
                 lock,
                 acquired: monotonic_now(),
             },
@@ -534,6 +534,8 @@ impl Drop for Hold {
         LOCK_HELD_DURATION
             .labeled([self.lock.name, self.lock.mode.label()])
             .record(held);
+        let _dispatcher = crate::span::span_dispatch(&self.span);
+        drop(std::mem::replace(&mut self.span, tracing::Span::none()));
     }
 }
 

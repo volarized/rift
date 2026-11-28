@@ -399,6 +399,48 @@ fn future_enters_its_span_only_while_polled() {
 }
 
 #[test]
+fn a_future_completes_or_cancels_under_the_dispatch_that_opened_its_span() {
+    for complete in [true, false] {
+        let (origin, _origin_guard) = recording();
+        let parent = crate::info_span!("search.request");
+        let mut work = Box::pin(traced!(
+            parent: &parent,
+            component = "search",
+            operation = "search.read",
+            async {
+                YieldOnce::default().await;
+                tracing::info!("resumed");
+            }
+        ));
+        assert!(poll_once(work.as_mut()).is_pending());
+        drop(parent);
+
+        let (ambient, _ambient_guard) = recording();
+        if complete {
+            assert!(poll_once(work.as_mut()).is_ready());
+        }
+        drop(work);
+        assert!(ambient.spans().is_empty());
+        assert!(
+            ambient.targets.lock().expect("not poisoned").is_empty(),
+            "the ambient recorder does not receive the work's event"
+        );
+        tracing::info!("restored");
+        assert_eq!(ambient.targets.lock().expect("not poisoned").len(), 1);
+
+        let parent = origin.named("search.request").expect("the parent opened");
+        let child = origin.named("search.read").expect("the child opened");
+        assert_eq!(child.parent, Some(parent.id));
+        assert!(parent.closed && child.closed, "{child:?}");
+        assert_eq!(child.fields.contains("cancelled"), !complete);
+        assert_eq!(
+            origin.targets.lock().expect("not poisoned").len(),
+            usize::from(complete)
+        );
+    }
+}
+
+#[test]
 fn future_parent_outlives_the_caller_handle() {
     let (recorder, _guard) = recording();
 

@@ -15,6 +15,7 @@ use tracing::instrument::{Instrument as _, Instrumented};
 
 use crate::Span;
 use crate::metrics::{Completion, InstrumentScope, future_completion};
+use crate::span::span_dispatch;
 
 mod residual;
 pub use residual::{InlineResidual, InlineTry};
@@ -144,9 +145,9 @@ pin_project_lite::pin_project! {
     ///
     /// Before that poll the future holds the work and the span constructor;
     /// dropping it then drops both and opens no span. From the first poll on,
-    /// `tracing`'s `Instrumented` enters the span for each poll and for the
-    /// drop of the work, and exits it in between. The poll that completes the
-    /// work drops it with its span, so the span closes when the work completes.
+    /// the span's dispatcher is current while `tracing`'s `Instrumented` enters
+    /// the span to poll or drop the work. The dispatcher and span are restored
+    /// in between. The poll that completes the work drops it with its span.
     struct TracedFuture<Work, Open, Read> {
         #[pin]
         stage: Stage<Work, Open>,
@@ -159,10 +160,13 @@ pin_project_lite::pin_project! {
         /// states the operation did not complete. A drop while the thread unwinds a panic
         /// records nothing here: the close reads the panic itself.
         fn drop(this: Pin<&mut Self>) {
-            if let StageProjection::Running { work, .. } = this.project().stage.project()
-                && !std::thread::panicking()
-            {
-                work.span().record("error.type", "cancelled");
+            let mut stage = this.project().stage;
+            if let StageProjection::Running { work, .. } = stage.as_mut().project() {
+                let _dispatcher = span_dispatch(work.span());
+                if !std::thread::panicking() {
+                    work.span().record("error.type", "cancelled");
+                }
+                stage.set(Stage::Spent);
             }
         }
     }
@@ -198,6 +202,7 @@ where
         else {
             panic!("a traced future was polled after it completed or its span constructor panicked")
         };
+        let _dispatcher = span_dispatch(work.span());
         let output = std::task::ready!(work.as_mut().poll(context));
         if let Some(identity) = (this.read)(&output) {
             work.span().record("error.type", identity);
