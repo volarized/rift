@@ -492,7 +492,6 @@ fn a_name_declared_in_several_scopes_takes_no_identity() {
         "dup/secret",
         "dup/block",
         "dup/twice",
-        "A/x",
         "E/s",
         "option",
         "build/part",
@@ -501,6 +500,8 @@ fn a_name_declared_in_several_scopes_takes_no_identity() {
     }
     for (name, count) in [
         ("A", 1),
+        ("A/x", 1),
+        ("A/x#1", 1),
         ("A/y", 1),
         ("B/v", 2),
         ("pair", 2),
@@ -513,7 +514,7 @@ fn a_name_declared_in_several_scopes_takes_no_identity() {
     ] {
         assert_eq!(counted.get(name), Some(&count), "{name} {counted:?}");
     }
-    for name in ["helper", "dup", "secret", "block", "x"] {
+    for name in ["helper", "dup", "secret", "block", "s"] {
         assert!(
             analysis
                 .publication()
@@ -654,7 +655,14 @@ export class Overloads { go(a: 1): void; go(a: 2): void; go() {} constructor(rea
 fn an_entry_keeps_the_identities_of_names_in_several_scopes() {
     let analysis = analyze(MAIN, &[("index.js", REPEATED)]);
     let counts = counted(&analysis, "beacon");
-    for (name, count) in [("helper", 1), ("helper#1", 1), ("dup", 2), ("A/x", 2)] {
+    for (name, count) in [
+        ("helper", 1),
+        ("helper#1", 1),
+        ("dup", 2),
+        ("A/x", 1),
+        ("A/x#1", 1),
+        ("E/s", 2),
+    ] {
         assert_eq!(counts.get(name), Some(&count), "{name} {counts:?}");
     }
     let publication = analysis.publication();
@@ -918,4 +926,893 @@ fn non_entry_lexical_declarations_keep_separate_object_slot_names() {
             .iter()
             .any(|row| row.source == DECLARATIONS[0])
     );
+}
+
+#[test]
+fn dual_commonjs_getter_keys_keep_checked_bindings_and_children() {
+    const RUNTIME: &str = concat!(
+        "var table = {};\n",
+        "fill(table, { choose: () => choose, options: () => options, Entry: () => Entry });\n",
+        "module.exports = table;\n",
+        "var options = { safe: 1 };\n",
+        "function choose(value) {\n",
+        "    const flags = { found: void 0 };\n",
+        "    return value + options.safe + Number(flags.found);\n",
+        "}\n",
+        "var Constructor = class {};\n",
+        "var Entry = Constructor;\n",
+    );
+    const GUARD: &str = "0 && (module.exports = { choose, options, Entry });\n";
+    const ESM: &str = "export function choose(value) { return value; }\nexport const options = { safe: 1 };\nexport class Entry {}\n";
+    const TYPES: &str = "export declare function choose(value: number): number;\nexport declare const options: { safe: number };\nexport declare class Entry {}\n";
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./dist/index.cjs","exports":{"import":{"types":"./dist/index.d.ts","import":"./dist/index.js"},"require":{"types":"./dist/index.d.cts","require":"./dist/index.cjs"}}}"#;
+    let analyze = |runtime: &str| {
+        fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![
+                ("dist/index.cjs", runtime),
+                ("dist/index.js", ESM),
+                ("dist/index.d.ts", TYPES),
+                ("dist/index.d.cts", TYPES),
+            ],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("separate runtime variants")
+    };
+    let source = format!("{RUNTIME}{GUARD}");
+    let captured = analyze(&source);
+    let publication = captured.publication();
+    publication
+        .validate_facts()
+        .expect("physical CommonJS owners");
+    let written = |text: &str, kind: &str| {
+        publication
+            .declarations
+            .iter()
+            .find(|row| {
+                row.unit.as_str().ends_with("dist/index.cjs")
+                    && row.syntax_element_kind.as_deref() == Some(kind)
+                    && row.source == text
+            })
+            .expect("authored CommonJS declaration")
+    };
+    let options = written("options = { safe: 1 }", "variable_declarator");
+    let flags = written("flags = { found: void 0 }", "variable_declarator");
+    let entry = written("Entry = Constructor", "variable_declarator");
+    assert!(!entry.public);
+    for (member, parent) in [
+        (written("safe: 1", "pair"), &options.symbol),
+        (written("found: void 0", "pair"), &flags.symbol),
+    ] {
+        assert!(publication.objects.iter().any(|symbol| {
+            symbol.id.as_ref() == Some(&member.symbol) && symbol.container.as_ref() == Some(parent)
+        }));
+    }
+    assert!(publication.declarations.iter().any(|row| {
+        row.unit.as_str().ends_with("dist/index.cjs")
+            && row.syntax_element_kind.as_deref() == Some("function_declaration")
+            && row.range.start
+                == u64::try_from(source.find("function choose").expect("function"))
+                    .expect("function offset")
+    }));
+    let suppressed = analyze(&source.replace("0 &&", "condition &&"));
+    let earlier_flags = suppressed
+        .publication()
+        .declarations
+        .iter()
+        .find(|row| {
+            row.unit.as_str().ends_with("dist/index.cjs")
+                && row.source == "flags = { found: void 0 }"
+        })
+        .expect("earlier local binding");
+    assert_eq!(flags.symbol, earlier_flags.symbol);
+    let unsupported = source.replace("0 &&", "condition &&");
+    assert!(
+        !analyze(&unsupported)
+            .publication()
+            .declarations
+            .iter()
+            .any(|row| {
+                row.unit.as_str().ends_with("dist/index.cjs")
+                    && row.syntax_element_kind.as_deref() == Some("function_declaration")
+                    && row.source.starts_with("function choose")
+            })
+    );
+}
+
+#[test]
+fn restored_esm_callable_keeps_its_exact_argument_members_and_local_binding() {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.js"}"#;
+    const ENTRY: &str =
+        "import { registry } from './helper.js';\nexport const result = registry;\n";
+    const SOURCE: &str = concat!(
+        "const registry = {};\n",
+        "publish(registry, { visit: () => visit });\n",
+        "function visit(parser) {\n",
+        "    const index = 1;\n",
+        "    parser.collect({ type: 'head', index, token: { option: index } });\n",
+        "    parser.collect({ type: 'tail', index, token: { option: index } });\n",
+        "    parser.collect({ type: 'duplicate', type: 'competing' });\n",
+        "    defer(() => { parser.collect({ type: 'deferred' }); });\n",
+        "}\n",
+        "export { registry };\n",
+    );
+    let result = analyze(MANIFEST, &[("index.js", ENTRY), ("helper.js", SOURCE)]);
+    let graph = result.publication();
+    graph
+        .validate_facts()
+        .expect("separate literal and binding facts");
+    let owner = graph
+        .declarations
+        .iter()
+        .find(|row| row.source.starts_with("function visit(") && row.source_complete)
+        .expect("checked visit owner");
+    let container = |symbol: &rift_protocol::read::SymbolId| {
+        graph
+            .objects
+            .iter()
+            .find(|row| row.id.as_ref() == Some(symbol))
+            .and_then(|row| row.container.as_ref())
+    };
+    let direct = graph
+        .declarations
+        .iter()
+        .filter(|row| row.unit == owner.unit && container(&row.symbol) == Some(&owner.symbol))
+        .collect::<Vec<_>>();
+    for written in ["type: 'head'", "type: 'tail'"] {
+        assert!(direct.iter().any(|row| row.source == written));
+    }
+    assert_eq!(
+        direct
+            .iter()
+            .filter(|row| {
+                row.source == "index"
+                    && row.syntax_element_kind.as_deref() == Some("shorthand_property_identifier")
+            })
+            .count(),
+        2
+    );
+    for token in direct
+        .iter()
+        .filter(|row| row.source == "token: { option: index }")
+    {
+        assert!(graph.declarations.iter().any(|row| {
+            row.source == "option: index"
+                && container(&row.symbol) == Some(&token.symbol)
+                && token.range.start < row.range.start
+                && row.range.end < token.range.end
+        }));
+    }
+    assert_eq!(
+        direct
+            .iter()
+            .filter(|row| row.source == "token: { option: index }")
+            .count(),
+        2
+    );
+    assert!(direct.iter().all(|row| !matches!(
+        row.source.as_str(),
+        "type: 'duplicate'" | "type: 'competing'" | "type: 'deferred'"
+    )));
+    assert!(
+        !graph
+            .edges
+            .iter()
+            .any(|edge| edge.from == owner.symbol && edge.kinds == [EdgeKind::Calls])
+    );
+    let local = graph
+        .declarations
+        .iter()
+        .find(|row| row.source == "index = 1")
+        .expect("authored local binding");
+    let refused = SOURCE.replace("() => visit", "() => 0");
+    let open = analyze(MANIFEST, &[("index.js", ENTRY), ("helper.js", &refused)]);
+    let before = open
+        .publication()
+        .declarations
+        .iter()
+        .find(|row| row.source == local.source)
+        .expect("existing local binding");
+    assert_eq!(before.symbol, local.symbol);
+    assert!(
+        !open
+            .publication()
+            .declarations
+            .iter()
+            .any(|row| row.symbol == owner.symbol || row.source == "type: 'head'")
+    );
+}
+
+#[test]
+fn checked_object_method_returns_keep_both_written_binding_and_shorthand() {
+    const META: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.js"}"#;
+    const ENTRY: &str = "export { renderer } from './impl.js';\n";
+    const SOURCE: &str = concat!(
+        "export const renderer = {\n",
+        "    build(value) {\n",
+        "        const width = value;\n",
+        "        const height = value + 1;\n",
+        "        return { width, height };\n",
+        "    }\n",
+        "};\n",
+    );
+    let result = analyze(META, &[("index.js", ENTRY), ("impl.js", SOURCE)]);
+    let graph = result.publication();
+    graph
+        .validate_facts()
+        .expect("written method and returned keys");
+    let method = graph
+        .declarations
+        .iter()
+        .find(|row| {
+            row.source.starts_with("build(value)")
+                && row.syntax_element_kind.as_deref() == Some("method_definition")
+        })
+        .expect("written method");
+    let mut property_ids = BTreeSet::new();
+    for (name, written_local) in [("width", "width = value"), ("height", "height = value + 1")] {
+        let binding = graph
+            .declarations
+            .iter()
+            .find(|row| row.source == written_local)
+            .expect("written local");
+        let property = graph
+            .declarations
+            .iter()
+            .find(|row| {
+                row.source == name
+                    && row.syntax_element_kind.as_deref() == Some("shorthand_property_identifier")
+            })
+            .expect("written shorthand");
+        assert_ne!(property.symbol, binding.symbol);
+        property_ids.insert(property.symbol.clone());
+        let first =
+            u64::try_from(SOURCE.rfind(name).expect("written shorthand")).expect("written offset");
+        assert_eq!(property.range.start, first);
+        assert_eq!(
+            property.range.end,
+            first + u64::try_from(name.len()).expect("name length")
+        );
+        assert!(graph.objects.iter().any(|object| {
+            object.id.as_ref() == Some(&property.symbol)
+                && object.container.as_ref() == Some(&method.symbol)
+        }));
+        assert!(graph.edges.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Reads]
+                && edge.to == binding.symbol
+                && edge
+                    .occurrence
+                    .as_ref()
+                    .is_some_and(|site| site.unit == property.unit && site.range == property.range)
+        }));
+    }
+    let unrelated = SOURCE.replace("return { width, height };", "inspect({ width, height });");
+    let competing = SOURCE.replace(
+        "return { width, height };",
+        "return { width, width, height, height };",
+    );
+    for source in [unrelated, competing] {
+        assert!(
+            !analyze(META, &[("index.js", ENTRY), ("impl.js", &source)])
+                .publication()
+                .declarations
+                .iter()
+                .any(|row| property_ids.contains(&row.symbol))
+        );
+    }
+}
+
+#[test]
+fn checked_method_return_pairs_survive_same_named_unproved_call_arguments() {
+    const META: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.js"}"#;
+    const ENTRY: &str = "export { renderer } from './impl.js';\n";
+    const SOURCE: &str = concat!(
+        "export const renderer = {\n",
+        "    build(input) {\n",
+        "        if (input) inspect({ width: 1, height: 2 });\n",
+        "        return { width: input.width, height: input.height };\n",
+        "    }\n",
+        "};\n",
+    );
+    let result = analyze(META, &[("index.js", ENTRY), ("impl.js", SOURCE)]);
+    let graph = result.publication();
+    graph.validate_facts().expect("checked method return");
+    let method = graph
+        .declarations
+        .iter()
+        .find(|row| row.syntax_element_kind.as_deref() == Some("method_definition"))
+        .expect("written method");
+    for property in ["width: input.width", "height: input.height"] {
+        let declaration = graph
+            .declarations
+            .iter()
+            .find(|row| row.source == property)
+            .expect("written returned property");
+        let start = u64::try_from(SOURCE.find(property).expect("written property")).expect("start");
+        assert_eq!(declaration.range.start, start);
+        assert!(graph.objects.iter().any(|object| {
+            object.id.as_ref() == Some(&declaration.symbol)
+                && object.container.as_ref() == Some(&method.symbol)
+        }));
+    }
+    assert!(
+        !graph
+            .declarations
+            .iter()
+            .any(|row| ["width: 1", "height: 2"].contains(&row.source.as_str()))
+    );
+    let ambiguous = SOURCE.replace(
+        "width: input.width, height: input.height",
+        "width: input.width, width: input.height",
+    );
+    let ambiguous_result = analyze(META, &[("index.js", ENTRY), ("impl.js", &ambiguous)]);
+    let ambiguous = ambiguous_result.publication();
+    assert!(
+        !ambiguous
+            .declarations
+            .iter()
+            .any(|row| ["width: input.width", "width: input.height"].contains(&row.source.as_str()))
+    );
+}
+
+#[test]
+fn checked_method_return_pair_keeps_the_separate_read_local() {
+    const META: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.js"}"#;
+    const ENTRY: &str = "export { renderer } from './impl.js';\n";
+    const SOURCE: &str = concat!(
+        "export const renderer = {\n",
+        "    build(input) {\n",
+        "        const width = input.width;\n",
+        "        return { width: width + 1 };\n",
+        "    }\n",
+        "};\n",
+    );
+    let result = analyze(META, &[("index.js", ENTRY), ("impl.js", SOURCE)]);
+    let graph = result.publication();
+    graph.validate_facts().expect("checked return and local");
+    let binding = graph
+        .declarations
+        .iter()
+        .find(|row| row.source == "width = input.width")
+        .expect("written local");
+    let property = graph
+        .declarations
+        .iter()
+        .find(|row| row.source == "width: width + 1")
+        .expect("written return pair");
+    assert_ne!(binding.symbol, property.symbol);
+    assert!(graph.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Reads]
+            && edge.from == property.symbol
+            && edge.to == binding.symbol
+            && edge.occurrence.as_ref().is_some_and(|site| {
+                site.unit == property.unit
+                    && property.range.start <= site.range.start
+                    && site.range.end <= property.range.end
+            })
+    }));
+}
+const CALLBACK_MANIFEST: &str =
+    r#"{"name":"beacon","version":"1.0.0","main":"./index.js","type":"module"}"#;
+const CALLBACK_BINDINGS: &str = r#"
+import { prepare } from "../index.js";
+suite(() => {
+    check(() => { const marker = prepare(); return marker; });
+    check(() => { const marker = prepare() + 1; return marker; });
+});
+"#;
+
+#[test]
+fn repeated_typescript_bindings_keep_their_admitted_callback_scopes() {
+    let found = analyze(
+        CALLBACK_MANIFEST,
+        &[
+            ("index.js", "export function prepare() { return 3; }"),
+            ("lib/check.ts", CALLBACK_BINDINGS),
+        ],
+    );
+    let publication = found.publication();
+    publication
+        .validate_facts()
+        .expect("valid callback bindings");
+    let markers = publication
+        .objects
+        .iter()
+        .filter(|object| object.name == "marker" && object.id.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(markers.len(), 2);
+    let mut owners = BTreeSet::new();
+    for (ordinal, spelling) in ["const marker = prepare()", "const marker = prepare() + 1"]
+        .into_iter()
+        .enumerate()
+    {
+        let start = CALLBACK_BINDINGS.find(spelling).expect("written binding");
+        let expected = format!("marker#{ordinal}");
+        let object = markers
+            .iter()
+            .find(|object| {
+                spelled(object.id.as_ref().expect("placed local").as_str()).last()
+                    == Some(&expected)
+            })
+            .expect("separate lexical identity");
+        let binding = publication
+            .declarations
+            .iter()
+            .find(|row| Some(&row.symbol) == object.id.as_ref())
+            .expect("written binding facet");
+        assert_eq!(
+            binding.range.start,
+            u64::try_from(start).expect("source offset")
+        );
+        assert_eq!(binding.source, spelling);
+        assert!(binding.source_complete && !binding.public && object.document_local);
+        let owner = object.container.as_ref().expect("physical callable owner");
+        assert!(owners.insert(owner));
+        assert!(publication.declarations.iter().any(|row| {
+            row.symbol == *owner
+                && row.unit == binding.unit
+                && row.source_complete
+                && row.range.start < binding.range.start
+                && binding.range.end < row.range.end
+                && row.syntax_element_kind.as_deref() == Some("arrow_function")
+        }));
+    }
+}
+
+#[test]
+fn typescript_callback_locals_coexist_with_same_spelled_formals() {
+    let source = r#"
+import { prepare } from "../index.js";
+suite(() => {
+    check(() => { const marker = prepare(); return marker; });
+    check(() => { const marker = prepare() + 1; return marker; });
+    check((marker: number) => {
+        consume(marker);
+        {
+            const marker = prepare() + 2;
+            return marker;
+        }
+    });
+});
+"#;
+    let found = analyze(
+        CALLBACK_MANIFEST,
+        &[
+            ("index.js", "export function prepare() { return 3; }"),
+            ("lib/check.ts", source),
+        ],
+    );
+    let publication = found.publication();
+    publication
+        .validate_facts()
+        .expect("valid callback bindings");
+    let bindings = publication
+        .objects
+        .iter()
+        .filter_map(|object| {
+            (object.name == "marker")
+                .then_some(object.id.as_ref())
+                .flatten()
+                .map(|id| (object, id))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(bindings.len(), 4);
+    let mut owners = BTreeSet::new();
+    let mut shadow_owner = None;
+    for (ordinal, expression) in ["prepare()", "prepare() + 1", "prepare() + 2"]
+        .into_iter()
+        .enumerate()
+    {
+        let written = format!("const marker = {expression}");
+        let expected = format!("marker#{ordinal}");
+        let (object, id) = bindings
+            .iter()
+            .find(|(_, id)| spelled(id.as_str()).last() == Some(&expected))
+            .expect("separate private binding");
+        let facets = publication
+            .declarations
+            .iter()
+            .filter(|row| &row.symbol == *id)
+            .collect::<Vec<_>>();
+        assert_eq!(facets.len(), 1);
+        let binding = facets[0];
+        let start = source.find(&written).expect("written binding");
+        assert_eq!(
+            binding.range.start,
+            u64::try_from(start).expect("source offset")
+        );
+        assert_eq!(binding.source, written);
+        assert!(binding.source_complete && !binding.public && object.document_local);
+        let owner = object.container.as_ref().expect("physical callback");
+        assert!(owners.insert(owner));
+        assert!(publication.declarations.iter().any(|row| {
+            row.symbol == *owner
+                && row.unit == binding.unit
+                && row.range.start < binding.range.start
+                && binding.range.end < row.range.end
+                && row.syntax_element_kind.as_deref() == Some("arrow_function")
+        }));
+        shadow_owner = Some(owner);
+    }
+    let formal = bindings
+        .iter()
+        .find(|(object, _)| object.kinds.contains(&SymbolKind::Parameter))
+        .expect("written arrow formal");
+    let mut expected_formal_path = spelled(shadow_owner.expect("shadowing callback").as_str());
+    expected_formal_path.push("marker".to_owned());
+    assert_eq!(spelled(formal.1.as_str()), expected_formal_path);
+    let facets = publication
+        .declarations
+        .iter()
+        .filter(|row| &row.symbol == formal.1)
+        .collect::<Vec<_>>();
+    assert_eq!(facets.len(), 1);
+    assert_eq!(facets[0].source, "marker");
+    assert_eq!(
+        facets[0].range.start,
+        u64::try_from(source.find("marker:").expect("written parameter")).expect("source offset")
+    );
+}
+
+#[test]
+fn repeated_typescript_bindings_refuse_incomplete_callback_groups() {
+    let missing_owner = CALLBACK_BINDINGS.replace("prepare() + 1", "4");
+    let unsupported = CALLBACK_BINDINGS.replace(
+        "const marker = prepare() + 1; return marker;",
+        "function marker() { return prepare() + 1; } return marker();",
+    );
+    for source in [&missing_owner, &unsupported] {
+        let found = analyze(
+            CALLBACK_MANIFEST,
+            &[
+                ("index.js", "export function prepare() { return 3; }"),
+                ("lib/check.ts", source),
+            ],
+        );
+        assert!(
+            found
+                .publication()
+                .objects
+                .iter()
+                .all(|object| object.name != "marker" || object.id.is_none())
+        );
+    }
+}
+
+#[test]
+fn checked_callable_initializers_keep_written_argument_shorthands() {
+    const META: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.js"}"#;
+    const ENTRY: &str = "export { renderer } from './impl.js';\n";
+    for initializer in ["function (input)", "(input) =>"] {
+        let source = format!(
+            "const inspect = input => input.width;\n\
+             export const renderer = {initializer} {{\n\
+                 const width = input.width;\n\
+                 const height = input.height;\n\
+                 return inspect({{ width, height }});\n\
+             }};\n"
+        );
+        let indexed = analyze(META, &[("index.js", ENTRY), ("impl.js", &source)]);
+        let graph = indexed.publication();
+        graph
+            .validate_facts()
+            .expect("checked callable initializer");
+        let owner = graph
+            .declarations
+            .iter()
+            .find(|row| row.source.starts_with(&format!("renderer = {initializer}")))
+            .expect("written callable initializer");
+        for (name, written) in [
+            ("width", "width = input.width"),
+            ("height", "height = input.height"),
+        ] {
+            let binding = graph
+                .declarations
+                .iter()
+                .find(|row| row.source == written)
+                .expect("written binding");
+            let property = graph
+                .declarations
+                .iter()
+                .find(|row| {
+                    row.source == name
+                        && row.syntax_element_kind.as_deref()
+                            == Some("shorthand_property_identifier")
+                })
+                .expect("written direct argument property");
+            assert_ne!(binding.symbol, property.symbol);
+            assert_eq!(
+                property.range.start,
+                u64::try_from(source.rfind(name).expect("written key")).expect("source offset")
+            );
+            assert!(graph.objects.iter().any(|object| {
+                object.id.as_ref() == Some(&property.symbol)
+                    && object.container.as_ref() == Some(&owner.symbol)
+            }));
+            assert!(graph.edges.iter().any(|edge| {
+                edge.kinds == [EdgeKind::Reads]
+                    && edge.to == binding.symbol
+                    && edge.occurrence.as_ref().is_some_and(|site| {
+                        site.unit == property.unit && site.range == property.range
+                    })
+            }));
+        }
+
+        for altered in [
+            source.replace("{ width, height }", "{ width, width, height, height }"),
+            source.replace(
+                "inspect({ width, height })",
+                "inspect(function () { return inspect({ width, height }); })",
+            ),
+        ] {
+            let indexed = analyze(META, &[("index.js", ENTRY), ("impl.js", &altered)]);
+            let publication = indexed.publication();
+            assert!(!publication.declarations.iter().any(|row| {
+                ["width", "height"].contains(&row.source.as_str())
+                    && row.syntax_element_kind.as_deref() == Some("shorthand_property_identifier")
+                    && publication.objects.iter().any(|object| {
+                        object.id.as_ref() == Some(&row.symbol)
+                            && object.container.as_ref() == Some(&owner.symbol)
+                    })
+            }));
+        }
+    }
+}
+
+#[test]
+fn checked_commonjs_argument_pair_keeps_the_written_key_beside_its_binding() {
+    const META: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"commonjs","main":"./index.js"}"#;
+    const ENTRY: &str = "module.exports = require('./holder.js');\n";
+    const SOURCE: &str = concat!(
+        "(function () {\n",
+        "    function keep(value, marker) { return value; }\n",
+        "    function collect(limit) {\n",
+        "        var values, marker = 0;\n",
+        "        values = [];\n",
+        "        if (limit > 0) values.push(limit);\n",
+        "        return keep({ kind: 1, values: values }, marker);\n",
+        "    }\n",
+        "    exports.collect = collect;\n",
+        "}());\n",
+    );
+    let collect = |source: &str| {
+        fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            vec![("index.js", ENTRY), ("holder.js", source)],
+            None,
+            Some(("package.json", META)),
+        )
+        .expect("selected CommonJS package")
+    };
+    let indexed = collect(SOURCE);
+    let graph = indexed.publication();
+    graph
+        .validate_facts()
+        .expect("exact CommonJS argument identity");
+    let owner = graph
+        .declarations
+        .iter()
+        .find(|row| row.source.starts_with("function collect(limit)"))
+        .expect("written function declaration");
+    let binding = graph
+        .declarations
+        .iter()
+        .find(|row| {
+            row.source == "values"
+                && row.syntax_element_kind.as_deref() == Some("variable_declarator")
+        })
+        .expect("written local binding");
+    let property = graph
+        .declarations
+        .iter()
+        .find(|row| row.source == "values: values")
+        .expect("written argument pair");
+    assert_ne!(binding.symbol, property.symbol);
+    assert!(graph.objects.iter().any(|object| {
+        object.id.as_ref() == Some(&property.symbol)
+            && object.container.as_ref() == Some(&owner.symbol)
+    }));
+    let read =
+        u64::try_from(SOURCE.rfind("values").expect("written pair value")).expect("source offset");
+    assert!(graph.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Reads]
+            && edge.to == binding.symbol
+            && edge
+                .occurrence
+                .as_ref()
+                .is_some_and(|site| site.unit == property.unit && site.range.start == read)
+    }));
+
+    for altered in [
+        SOURCE.replace("values: values", "values: values, values: values"),
+        SOURCE.replace(
+            "keep({ kind: 1, values: values }, marker)",
+            "keep(function () { return keep({ kind: 1, values: values }, marker); }, marker)",
+        ),
+    ] {
+        let indexed = collect(&altered);
+        let publication = indexed.publication();
+        assert!(!publication.declarations.iter().any(|row| {
+            row.source == "values: values"
+                && publication.objects.iter().any(|object| {
+                    object.id.as_ref() == Some(&row.symbol)
+                        && object.container.as_ref() == Some(&owner.symbol)
+                })
+        }));
+    }
+}
+
+#[test]
+fn checked_instance_method_keeps_distinct_return_property_and_local_identities() {
+    const META: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.js"}"#;
+    const ENTRY: &str = "export { Renderer } from './worker.js';\n";
+    const BODY: &str = concat!(
+        "const width = value.width;\n",
+        "if (value.first) return { width };\n",
+        "return { width: width };\n",
+    );
+    let collect = |method: &str, body: &str| {
+        let source = format!("export class Renderer {{ {method}(value) {{ {body} }} }}\n");
+        let analysis = fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            vec![("index.js", ENTRY), ("worker.js", &source)],
+            None,
+            Some(("package.json", META)),
+        )
+        .expect("checked class fixture");
+        (analysis, source)
+    };
+    for method in ["select", "static select"] {
+        let (analysis, source) = collect(method, BODY);
+        let graph = analysis.publication();
+        graph.validate_facts().expect("checked method publication");
+        let owner = graph
+            .declarations
+            .iter()
+            .find(|row| row.syntax_element_kind.as_deref() == Some("method_definition"))
+            .expect("written method");
+        let binding = graph
+            .declarations
+            .iter()
+            .find(|row| row.source == "width = value.width")
+            .expect("written local binding");
+        let properties = ["width", "width: width"].map(|text| {
+            graph
+                .declarations
+                .iter()
+                .find(|row| row.source == text)
+                .expect("written return property")
+        });
+        assert_ne!(properties[0].symbol, properties[1].symbol);
+        for (property, occurrence) in properties.into_iter().zip(["width };", "width: width };"]) {
+            assert_ne!(binding.symbol, property.symbol);
+            assert!(graph.objects.iter().any(|object| {
+                object.id.as_ref() == Some(&property.symbol)
+                    && object.container.as_ref() == Some(&owner.symbol)
+            }));
+            let start = source.find(occurrence).expect("written value occurrence")
+                + occurrence.find(':').map_or(0, |separator| separator + 2);
+            assert!(graph.edges.iter().any(|edge| {
+                edge.kinds == [EdgeKind::Reads]
+                    && edge.to == binding.symbol
+                    && edge.occurrence.as_ref().is_some_and(|site| {
+                        site.unit == property.unit && usize::try_from(site.range.start) == Ok(start)
+                    })
+            }));
+        }
+    }
+
+    let (analysis, _) = collect(
+        "select",
+        "const width = value.width; const inner = () => {return { width };}; return inner();",
+    );
+    let graph = analysis.publication();
+    let method = graph
+        .declarations
+        .iter()
+        .find(|row| row.syntax_element_kind.as_deref() == Some("method_definition"))
+        .expect("written enclosing method");
+    assert!(!graph.declarations.iter().any(|row| {
+        row.syntax_element_kind.as_deref() == Some("shorthand_property_identifier")
+            && row.source == "width"
+            && graph.objects.iter().any(|object| {
+                object.id.as_ref() == Some(&row.symbol)
+                    && object.container.as_ref() == Some(&method.symbol)
+            })
+    }));
+}
+
+#[test]
+fn checked_compound_argument_preserves_the_property_and_bare_value_read() {
+    const META: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.js"}"#;
+    const ENTRY: &str = "export { renderer } from './worker.js';\n";
+    let collect = |source: &str| analyze(META, &[("index.js", ENTRY), ("worker.js", source)]);
+    for (owner_source, value, sibling) in [
+        ("function renderer(input)", "[...plugins, input]", ""),
+        ("function renderer(input)", "input ? plugins : []", ""),
+        (
+            "const renderer = (input) =>",
+            "[...plugins, input]",
+            "inspect({ plugins });",
+        ),
+    ] {
+        let source = format!(
+            "const inspect = value => value;\n\
+             export {owner_source} {{ let plugins = [input]; {sibling}\
+             return inspect({{ plugins: {value}, ready: true }}); }}\n"
+        );
+        let analysis = collect(&source);
+        let graph = analysis.publication();
+        graph
+            .validate_facts()
+            .expect("checked compound pair publication");
+        let owner = graph
+            .declarations
+            .iter()
+            .find(|row| {
+                row.source
+                    .starts_with(owner_source.trim_start_matches("const "))
+            })
+            .expect("checked callable");
+        let binding = graph
+            .declarations
+            .iter()
+            .find(|row| row.source == "plugins = [input]")
+            .expect("written local");
+        let text = format!("plugins: {value}");
+        let property = graph
+            .declarations
+            .iter()
+            .find(|row| row.source == text)
+            .expect("written compound pair");
+        assert_ne!(property.symbol, binding.symbol);
+        assert!(graph.objects.iter().any(|object| {
+            object.id.as_ref() == Some(&property.symbol)
+                && object.container.as_ref() == Some(&owner.symbol)
+        }));
+        let start = source.find(&text).expect("pair source")
+            + "plugins: ".len()
+            + value.find("plugins").expect("bare read source");
+        assert!(graph.edges.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Reads]
+                && edge.to == binding.symbol
+                && edge.occurrence.as_ref().is_some_and(|site| {
+                    site.unit == property.unit && usize::try_from(site.range.start) == Ok(start)
+                })
+        }));
+        if !sibling.is_empty() {
+            let shorthand = graph
+                .declarations
+                .iter()
+                .find(|row| {
+                    row.source == "plugins"
+                        && row.syntax_element_kind.as_deref()
+                            == Some("shorthand_property_identifier")
+                })
+                .expect("separate written shorthand");
+            assert_ne!(shorthand.symbol, property.symbol);
+            assert_ne!(shorthand.symbol, binding.symbol);
+        }
+    }
+
+    for value in [
+        "(plugins = [])",
+        "input.plugins",
+        "(function () { return plugins; })()",
+        "[...plugins], plugins: [...plugins]",
+    ] {
+        let source = format!(
+            "const inspect = value => value;\n\
+             export function renderer(input) {{ let plugins = [input];\
+             return inspect({{ plugins: {value}, ready: true }}); }}\n"
+        );
+        let analysis = collect(&source);
+        assert!(analysis.publication().declarations.iter().all(|row| {
+            row.syntax_element_kind.as_deref() != Some("pair")
+                || !row.source.starts_with("plugins:")
+        }));
+    }
 }

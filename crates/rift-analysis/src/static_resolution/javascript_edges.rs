@@ -15,9 +15,90 @@ use rift_syntax::{
 use super::javascript::{AssignedMemberSite, MemberMode, ModuleMode, js_binding};
 use super::javascript_exports::{self, is_declaration_file, matches_export_form};
 use super::javascript_parameters::ParameterReads;
-use super::{File, Index, StaticOccurrence, StaticResolution, Target, Work};
+use super::{Binding, File, Index, StaticOccurrence, StaticResolution, Target, Work};
 
 impl<'source> Index<'source> {
+    /// References local export names at their written declaration namespace sites.
+    pub(super) fn resolve_typescript_namespace_local_exports(
+        &self,
+        work: &mut Work,
+        result: &mut StaticResolution,
+    ) {
+        let start = result.occurrences.len();
+        'files: for file in self.files.values() {
+            let facts = file.document.facts;
+            if facts.language().name != "typescript"
+                || !facts.declaration_syntax_complete()
+                || !is_declaration_file(file.document.path.as_str())
+            {
+                continue;
+            }
+            for export in facts
+                .export_bindings()
+                .unwrap_or_default()
+                .iter()
+                .filter(|export| export.container.is_some())
+            {
+                if !work.charge() {
+                    break 'files;
+                }
+                result.record(self.typescript_namespace_local_export(file, export, work));
+            }
+        }
+        result.typescript_namespace_local_export_start =
+            (result.occurrences.len() != start).then_some(start);
+    }
+
+    fn typescript_namespace_local_export(
+        &self,
+        file: &File<'source>,
+        export: &SyntaxExportBinding,
+        work: &mut Work,
+    ) -> Option<StaticOccurrence> {
+        let range = export.local?;
+        if export.kind != SyntaxExportKind::Named
+            || export.source.is_some()
+            || file.by_range.contains_key(&range)
+            || file.blocked(range.start, work)
+            || !matches_export_form(file.text(export.range)?, ModuleMode::Esm)
+        {
+            return None;
+        }
+        let mut scopes = file
+            .by_qualified_name
+            .get(export.container.as_deref()?)?
+            .iter()
+            .filter(|symbol| {
+                symbol.syntax_element_kind == Some("internal_module")
+                    && symbol.item_range.encloses(export.range)
+                    && symbol
+                        .name_range
+                        .and_then(|name| file.text(name))
+                        .is_some_and(|name| name == symbol.name)
+            });
+        let scope = *scopes.next()?;
+        if scopes.next().is_some() {
+            return None;
+        }
+        let name = file.text(range)?;
+        let Binding::Found(binding) = file.binding(name, range.start, |_| true, work) else {
+            return None;
+        };
+        let target = file.target_at(binding.name)?;
+        if export.type_only && !target.symbol.kinds.contains(&SymbolKind::Type) {
+            return None;
+        }
+        let mut occurrence = self.occurrence(file, range, range, ReferenceRole::Unknown, target)?;
+        if !matches!(occurrence.target, NormalizedTarget::Symbol(_)) {
+            return None;
+        }
+        occurrence.edge_from = Some(self.javascript_identity(Target {
+            file: file.document,
+            symbol: scope,
+        })?);
+        Some(occurrence)
+    }
+
     /// Records the enum named by the qualifier of a resolved member type.
     pub(super) fn resolve_typescript_enum_qualifiers(
         &self,
@@ -1250,7 +1331,7 @@ impl<'source> Index<'source> {
                     break 'files;
                 }
                 if sites.remove(&call.range)
-                    && let Some(module) = Self::commonjs_literal_require(file, call)
+                    && let Some(module) = commonjs_literal_require(file.document.source, call)
                     && self.builtin_require(file, call.callee_range.start, work)
                     && let Some(imported) =
                         self.javascript_module_specifier(file, module, true, work)
@@ -1314,7 +1395,7 @@ impl<'source> Index<'source> {
                 if symbol.syntax_element_kind == Some("pair")
                     && pairs.contains(&symbol.item_range)
                     && let Some(Some(call)) = symbol.body_range.and_then(|body| calls.get(&body))
-                    && let Some(module) = Self::commonjs_literal_require(file, call)
+                    && let Some(module) = commonjs_literal_require(file.document.source, call)
                     && self.builtin_require(file, call.callee_range.start, work)
                     && let Some(imported) =
                         self.javascript_module_specifier(file, module, true, work)
@@ -1323,42 +1404,6 @@ impl<'source> Index<'source> {
                 }
             }
         }
-    }
-
-    /// The unquoted relative specifier in a captured direct call with one string argument.
-    fn commonjs_literal_require(file: &File<'source>, call: &StaticCall) -> Option<ByteRange> {
-        if call.callee != StaticCallee::Direct || file.text(call.callee_range)? != "require" {
-            return None;
-        }
-        let start = call.callee_range.end;
-        let tail = file.text(ByteRange {
-            start,
-            end: call.range.end,
-        })?;
-        let arguments = tail
-            .trim_ascii_start()
-            .strip_prefix('(')?
-            .strip_suffix(')')?;
-        let value = arguments.trim_ascii();
-        let [quote, bytes @ .., close] = value.as_bytes() else {
-            return None;
-        };
-        if quote != close
-            || !matches!(quote, b'\'' | b'"')
-            || !(bytes.starts_with(b"./") || bytes.starts_with(b"../"))
-            || bytes
-                .iter()
-                .any(|byte| byte == quote || *byte == b'\\' || byte.is_ascii_control())
-        {
-            return None;
-        }
-        let opening =
-            tail.len() - arguments.len() + arguments.len() - arguments.trim_ascii_start().len();
-        let start = start.checked_add(u64::try_from(opening).ok()?)?;
-        Some(ByteRange {
-            start,
-            end: start.checked_add(u64::try_from(bytes.len()).ok()?)?,
-        })
     }
 
     /// Retains a checked relative import at the written module specifier.
@@ -1549,4 +1594,43 @@ impl Target<'_> {
             .is_none()
             && placement.logical_identity_for_symbol(self.symbol).is_some()
     }
+}
+
+/// The unquoted relative specifier in a captured direct call with one string argument.
+pub(crate) fn commonjs_literal_require(source: &str, call: &StaticCall) -> Option<ByteRange> {
+    let text = |range: ByteRange| {
+        source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
+    };
+    if call.callee != StaticCallee::Direct || text(call.callee_range)? != "require" {
+        return None;
+    }
+    let start = call.callee_range.end;
+    let tail = text(ByteRange {
+        start,
+        end: call.range.end,
+    })?;
+    let arguments = tail
+        .trim_ascii_start()
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    let value = arguments.trim_ascii();
+    let [quote, bytes @ .., close] = value.as_bytes() else {
+        return None;
+    };
+    if quote != close
+        || !matches!(quote, b'\'' | b'"')
+        || !(bytes.starts_with(b"./") || bytes.starts_with(b"../"))
+        || bytes
+            .iter()
+            .any(|byte| byte == quote || *byte == b'\\' || byte.is_ascii_control())
+    {
+        return None;
+    }
+    let opening =
+        tail.len() - arguments.len() + arguments.len() - arguments.trim_ascii_start().len();
+    let start = start.checked_add(u64::try_from(opening).ok()?)?;
+    Some(ByteRange {
+        start,
+        end: start.checked_add(u64::try_from(bytes.len()).ok()?)?,
+    })
 }

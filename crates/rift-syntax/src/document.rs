@@ -66,6 +66,8 @@ pub struct SyntaxElement {
 pub enum PythonOverload {
     /// Ordinary function declaration without an overload decorator.
     Ordinary,
+    /// Function body inside a checked typing branch, available to source reads.
+    GuardedImplementation,
     /// Import or decorator association was not established.
     Unknown,
     /// A typing overload import supplies this decorator.
@@ -143,9 +145,16 @@ impl SyntaxSymbol {
     #[must_use]
     pub fn is_python_parameter(&self) -> bool {
         self.kind == crate::python::PARAMETER_KIND_WORD
+            || self.is_python_lambda_parameter()
             || self.is_python_variadic_parameter()
             || self.is_python_overload_parameter()
             || self.is_python_property_receiver()
+    }
+
+    /// Whether this parameter is declared by a Python lambda.
+    #[must_use]
+    pub fn is_python_lambda_parameter(&self) -> bool {
+        self.kind == crate::python::LAMBDA_PARAMETER_KIND_WORD
     }
 
     /// Whether this parameter captures an argument list or a keyword dictionary.
@@ -170,6 +179,12 @@ impl SyntaxSymbol {
     #[must_use]
     pub fn is_python_loop_binding(&self) -> bool {
         self.kind == crate::python::LOOP_BINDING_KIND_WORD
+    }
+
+    /// Whether this is the physical name an assignment expression binds.
+    #[must_use]
+    pub fn is_python_assignment_expression_binding(&self) -> bool {
+        self.kind == crate::python::ASSIGNMENT_EXPRESSION_BINDING_KIND
     }
 
     /// Whether this is the physical name of a Python comprehension target.
@@ -197,10 +212,17 @@ impl SyntaxSymbol {
             || self.is_typescript_destructured_parameter()
     }
 
-    /// Whether this is the physical parameter of a JavaScript function value.
+    /// Whether this is a physical parameter of an ECMAScript callback.
     #[must_use]
     pub fn is_ecmascript_callback_parameter(&self) -> bool {
         self.kind == crate::ecmascript::CALLBACK_PARAMETER_KIND
+            || self.is_typescript_argument_callback_parameter()
+    }
+
+    /// Whether this is the physical formal of a written TypeScript arrow argument.
+    #[must_use]
+    pub fn is_typescript_argument_callback_parameter(&self) -> bool {
+        self.kind == crate::ecmascript::TYPED_ARGUMENT_CALLBACK_PARAMETER_KIND
     }
 
     /// Whether this is a written binding in a JavaScript function value's parameter pattern.
@@ -259,6 +281,20 @@ impl SyntaxSymbol {
     #[must_use]
     pub fn is_typescript_callable_type_parameter(&self) -> bool {
         self.kind == crate::ecmascript::CALLABLE_TYPE_PARAMETER_KIND
+            || self.is_typescript_callable_type_rest_parameter()
+            || self.is_typescript_callable_type_pattern_parameter()
+    }
+
+    /// Whether a TypeScript callable type writes this parameter with a rest pattern.
+    #[must_use]
+    pub fn is_typescript_callable_type_rest_parameter(&self) -> bool {
+        self.kind == crate::ecmascript::CALLABLE_TYPE_REST_PARAMETER_KIND
+    }
+
+    /// Whether a TypeScript callable type writes this binding in an object pattern.
+    #[must_use]
+    pub fn is_typescript_callable_type_pattern_parameter(&self) -> bool {
+        self.kind == crate::ecmascript::CALLABLE_TYPE_PATTERN_PARAMETER_KIND
     }
 
     /// Whether this value parameter is written in a TypeScript index signature.
@@ -364,6 +400,7 @@ impl SyntaxSymbol {
             || self.is_rust_macro_method()
             || self.is_python_parameter()
             || self.is_python_loop_binding()
+            || self.is_python_assignment_expression_binding()
             || self.is_python_comprehension_binding()
             || self.is_ecmascript_package_binding()
     }

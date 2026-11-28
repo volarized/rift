@@ -42,10 +42,15 @@ use crate::extract::{self, Declaration, GrammarRules, Visited};
 use crate::failure::RiftError;
 use crate::provider::{SyntaxLimits, SyntaxProvider, SyntaxSource};
 
+mod assignment_expressions;
 mod declared_exports;
 mod overload;
 mod property;
 mod variable_scopes;
+
+pub(crate) use assignment_expressions::{
+    KIND as ASSIGNMENT_EXPRESSION_BINDING_KIND, direct_owner as direct_assignment_expression_owner,
+};
 
 #[cfg(test)]
 mod declaration_tests;
@@ -176,6 +181,7 @@ const FORMATTED_PREFIXES: [char; 2] = ['f', 'F'];
 const FUNCTION_KIND_WORD: &str = "function";
 /// Provider kind for an ordinary function parameter at its name token.
 pub(crate) const PARAMETER_KIND_WORD: &str = "parameter";
+pub(crate) const LAMBDA_PARAMETER_KIND_WORD: &str = "python_lambda_parameter";
 pub(crate) const VARIADIC_PARAMETER_KIND_WORD: &str = "variadic_parameter";
 pub(crate) const OVERLOAD_PARAMETER_KIND_WORD: &str = "overload_parameter";
 pub(crate) const PROPERTY_RECEIVER_KIND_WORD: &str = "python_property_receiver";
@@ -199,6 +205,7 @@ const SCOPE_QUALIFICATION_SEPARATOR: &str = ".";
 #[derive(Debug)]
 struct PythonKinds {
     function: u16,
+    lambda: u16,
     class: u16,
     decorated: u16,
     block: u16,
@@ -222,6 +229,7 @@ struct PythonKinds {
     string_start: u16,
     import_from: u16,
     aliased_import: u16,
+    if_statement: u16,
     target_patterns: Vec<u16>,
     declaring_statements: Vec<u16>,
     declaring_clauses: Vec<u16>,
@@ -242,6 +250,8 @@ struct PythonKinds {
     parameters: NonZeroU16,
     module_name: NonZeroU16,
     alias: NonZeroU16,
+    condition: NonZeroU16,
+    consequence: NonZeroU16,
 }
 
 impl PythonKinds {
@@ -255,6 +265,7 @@ impl PythonKinds {
     fn resolve(language: &tree_sitter::Language) -> Self {
         Self {
             function: kind_id(language, FUNCTION_KIND),
+            lambda: kind_id(language, "lambda"),
             class: kind_id(language, CLASS_KIND),
             decorated: kind_id(language, DECORATED_KIND),
             block: kind_id(language, BLOCK_KIND),
@@ -284,6 +295,7 @@ impl PythonKinds {
             string_start: kind_id(language, STRING_START_KIND),
             import_from: kind_id(language, IMPORT_FROM_KIND),
             aliased_import: kind_id(language, ALIASED_IMPORT_KIND),
+            if_statement: kind_id(language, "if_statement"),
             target_patterns: TARGET_PATTERN_KINDS
                 .map(|kind| kind_id(language, kind))
                 .to_vec(),
@@ -310,6 +322,8 @@ impl PythonKinds {
             parameters: field_id(language, PARAMETERS_FIELD),
             module_name: field_id(language, MODULE_NAME_FIELD),
             alias: field_id(language, ALIAS_FIELD),
+            condition: field_id(language, "condition"),
+            consequence: field_id(language, "consequence"),
         }
     }
 }
@@ -744,7 +758,8 @@ impl PythonRules {
             };
         let parameters = parameter.parent()?;
         let owner = parameters.parent()?.syntax_element();
-        if owner.kind_id() != self.kinds.function
+        let lambda = owner.kind_id() == self.kinds.lambda;
+        if (!lambda && owner.kind_id() != self.kinds.function)
             || owner.child_by_field_id(self.kinds.parameters.get())
                 != Some(parameters.syntax_element())
             || parameter_name(parameter.syntax_element()) != Some(name)
@@ -752,7 +767,9 @@ impl PythonRules {
             return None;
         }
         Some(Declaration {
-            kind: if variadic {
+            kind: if lambda {
+                LAMBDA_PARAMETER_KIND_WORD
+            } else if variadic {
                 VARIADIC_PARAMETER_KIND_WORD
             } else {
                 PARAMETER_KIND_WORD
@@ -1040,6 +1057,7 @@ impl PythonRules {
             if symbol.container.is_some()
                 || symbol.kind == MODULE_KIND
                 || symbol.is_python_comprehension_binding()
+                || symbol.is_python_lambda_parameter()
             {
                 continue;
             }
@@ -1252,7 +1270,8 @@ impl GrammarRules for PythonRules {
                 .parameter_declaration(visited, text)
                 .or_else(|| self.pattern_declaration(visited, text))
                 .or_else(|| self.loop_declaration(visited, text))
-                .or_else(|| self.comprehension_declaration(visited, text)));
+                .or_else(|| self.comprehension_declaration(visited, text))
+                .or_else(|| assignment_expressions::declaration(visited, text)));
         }
         if id == self.kinds.attribute {
             let Some(_) = self.attribute_method(visited, text) else {
@@ -1427,9 +1446,10 @@ impl SyntaxProvider for PythonSyntaxProvider {
         )?);
         export_bindings.sort_by_key(|binding| binding.range.start);
         let (mut static_facts, invalid_default) = capture.finish_python(tree.root_node())?;
-        retain_comprehension_bindings(&mut symbols, &static_facts);
+        retain_expression_bindings(&mut symbols, &static_facts);
         variable_scopes::apply(&mut symbols, &static_facts, source.text, limits)?;
         retain_loop_bindings(&mut symbols, &static_facts, source.text);
+        assignment_expressions::retain(&mut symbols, &mut static_facts, source.text);
         retain_parameters(
             &mut symbols,
             &mut static_facts,
@@ -1472,14 +1492,10 @@ impl SyntaxProvider for PythonSyntaxProvider {
 }
 
 /// Keeps a comprehension target's name within its checked physical expression scope.
-fn retain_comprehension_bindings(
-    symbols: &mut Vec<crate::SyntaxSymbol>,
-    facts: &crate::StaticFacts,
-) {
-    if !symbols
-        .iter()
-        .any(crate::SyntaxSymbol::is_python_comprehension_binding)
-    {
+fn retain_expression_bindings(symbols: &mut Vec<crate::SyntaxSymbol>, facts: &crate::StaticFacts) {
+    if !symbols.iter().any(|symbol| {
+        symbol.is_python_comprehension_binding() || symbol.is_python_lambda_parameter()
+    }) {
         return;
     }
     let expression_scopes = facts
@@ -1494,13 +1510,17 @@ fn retain_comprehension_bindings(
         .map(|binding| (binding.name, binding.scope))
         .collect::<BTreeMap<_, _>>();
     symbols.retain_mut(|symbol| {
-        if !symbol.is_python_comprehension_binding() {
+        let expression = if symbol.is_python_comprehension_binding() {
+            "$comprehension#"
+        } else if symbol.is_python_lambda_parameter() {
+            "$lambda#"
+        } else {
             return true;
-        }
+        };
         let Some(scope) = symbol.name_range.and_then(|name| bindings.get(&name)) else {
             return false;
         };
-        let scope_name = format!("$comprehension#{}", scope.start);
+        let scope_name = format!("{expression}{}", scope.start);
         let parent = extract::qualify(
             SCOPE_QUALIFICATION_SEPARATOR,
             symbol.container.as_deref().unwrap_or_default(),
@@ -1549,7 +1569,9 @@ fn retain_loop_bindings(
         .collect::<BTreeMap<_, _>>();
     let incumbent = symbols
         .iter()
-        .filter(|symbol| !symbol.is_python_loop_binding())
+        .filter(|symbol| {
+            !symbol.is_python_loop_binding() && !symbol.is_python_assignment_expression_binding()
+        })
         .map(|symbol| symbol.qualified_name.as_str())
         .collect::<BTreeSet<_>>();
     let withheld = symbols
@@ -1645,12 +1667,14 @@ pub(crate) fn restored_symbol_kind(name: &str) -> Option<&'static str> {
     [
         FUNCTION_KIND_WORD,
         PARAMETER_KIND_WORD,
+        LAMBDA_PARAMETER_KIND_WORD,
         VARIADIC_PARAMETER_KIND_WORD,
         OVERLOAD_PARAMETER_KIND_WORD,
         PROPERTY_RECEIVER_KIND_WORD,
         CLASS_KIND_WORD,
         VARIABLE_KIND_WORD,
         LOOP_BINDING_KIND_WORD,
+        ASSIGNMENT_EXPRESSION_BINDING_KIND,
         COMPREHENSION_BINDING_KIND,
         METHOD_KIND_WORD,
         TYPE_ALIAS_KIND_WORD,

@@ -3,6 +3,301 @@
 use super::*;
 use rift_protocol::read::{EdgeDerivation, EdgeProvider};
 
+#[test]
+fn declaration_keyof_index_recovers_every_checked_nested_member() {
+    const ROUTES: &str = concat!(
+        "export interface Routes {\n",
+        "  \"/one\": { response: number; parameters: boolean };\n",
+        "  \"/two\": { response: string; parameters: boolean };\n",
+        "}\n",
+        "export interface Other { \"/one\": { response: number }; }\n",
+        "export interface Open { [route: string]: { response: number }; one: { response: number }; }\n",
+        "export interface Incomplete { one: { response: number }; two: { parameters: number }; }\n",
+    );
+    const USE: &str = concat!(
+        "import type { Routes, Other, Open, Incomplete } from './routes.js';\n",
+        "export interface Pager {\n",
+        "  <R extends keyof Routes>(route: R): Promise<Routes[R][\"response\"]>;\n",
+        "}\n",
+        "export type Arguments<R extends keyof Routes> = Routes[R][\"parameters\"];\n",
+        "export type Wrong<R extends keyof Other> = Routes[R][\"response\"];\n",
+        "export type Dynamic<R extends keyof Open> = Open[R][\"response\"];\n",
+        "export type Absent<R extends keyof Incomplete> = Incomplete[R][\"response\"];\n",
+        "export type Shadow<R extends keyof Routes> = { <R extends keyof Other>(): Routes[R][\"response\"]; };\n",
+    );
+    for (prefix, declaration) in [(ROUTES, "index.d.ts"), ("", "routes.d.ts")] {
+        let use_text = if declaration == "index.d.ts" {
+            USE.split_once('\n').expect("relative import line").1
+        } else {
+            USE
+        };
+        let source = format!("{prefix}{use_text}");
+        let mut files = vec![("index.d.ts", source.as_str())];
+        if declaration == "routes.d.ts" {
+            files.push((declaration, ROUTES));
+        }
+        let result = fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            files,
+            None,
+            Some((
+                "package.json",
+                r#"{"name":"beacon","version":"1.0.0","type":"module","types":"./index.d.ts"}"#,
+            )),
+        )
+        .expect("checked declarations");
+        let graph = result.publication();
+        graph.validate_facts().expect("checked graph");
+        let unit = &graph
+            .units
+            .iter()
+            .find(|unit| unit.path.0 == "index.d.ts")
+            .expect("use unit")
+            .unit;
+        for (line, member, target_count) in [
+            ("<R extends keyof Routes>(route:", "response", 2),
+            ("export type Arguments<", "parameters", 2),
+            ("export type Wrong<", "response", 0),
+            ("export type Dynamic<", "response", 0),
+            ("export type Absent<", "response", 0),
+            ("export type Shadow<", "response", 0),
+        ] {
+            let start = source.find(line).expect("written declaration");
+            let token = format!("\"{member}\"");
+            let begin = start + source[start..].find(&token).expect("written selector");
+            let range = TextRange {
+                start: u64::try_from(begin).expect("start"),
+                end: u64::try_from(begin + token.len()).expect("end"),
+            };
+            let references = graph
+                .edges
+                .iter()
+                .filter(|edge| {
+                    edge.kinds == [EdgeKind::References]
+                        && edge
+                            .occurrence
+                            .as_ref()
+                            .is_some_and(|site| &site.unit == unit && site.range == range)
+                        && edge.to.as_str().ends_with(&format!("/{member}"))
+                })
+                .map(|edge| edge.to.as_str())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                references.len(),
+                target_count,
+                "{declaration} {line}: {references:?}"
+            );
+            if target_count > 0 {
+                for route in ["/one", "/two"] {
+                    let expected = ["Routes".to_owned(), route.to_owned(), member.to_owned()];
+                    assert!(
+                        references.iter().any(|target| {
+                            rift_protocol::identity::SymbolIdentity::parse(target)
+                                .expect("checked member identity")
+                                .qualified_path()
+                                .ends_with(&expected)
+                        }),
+                        "{declaration} {line}: {references:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_keyof_selectors_follow_the_matching_true_branch() {
+    const SOURCE: &str = concat!(
+        "interface Routes { one: { response: number }; two: { response: string }; }\n",
+        "interface Other { three: { response: number }; }\n",
+        "declare namespace Request { type Route = string; }\n",
+        "export type Positive<R extends string> = R extends keyof Routes ? Routes[R][\"response\"] : never;\n",
+        "export type Opaque<R extends Request.Route> = R extends keyof Routes ? Promise<Routes[R][\"response\"]> : never;\n",
+        "export type False<R> = R extends keyof Routes ? never : Routes[R][\"response\"];\n",
+        "export type WrongObject<R> = R extends keyof Other ? Routes[R][\"response\"] : never;\n",
+        "export type WrongKey<R, S> = S extends keyof Routes ? Routes[R][\"response\"] : never;\n",
+        "export type Shadow<R> = R extends keyof Routes ? { <R>(): Routes[R][\"response\"]; } : never;\n",
+        "export type Impossible<R extends false> = R extends keyof Routes ? Routes[R][\"response\"] : never;\n",
+        "export type Narrow<R extends 'one'> = R extends keyof Routes ? Routes[R][\"response\"] : never;\n",
+    );
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        vec![("index.d.ts", SOURCE)],
+        None,
+        Some((
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","type":"module","types":"./index.d.ts"}"#,
+        )),
+    )
+    .expect("checked declarations");
+    let graph = result.publication();
+    graph.validate_facts().expect("checked graph");
+    for (name, count) in [
+        ("Positive", 2),
+        ("Opaque", 2),
+        ("False", 0),
+        ("WrongObject", 0),
+        ("WrongKey", 0),
+        ("Shadow", 0),
+        ("Impossible", 0),
+        ("Narrow", 0),
+    ] {
+        let declaration = SOURCE.find(name).expect("type name");
+        let token = "\"response\"";
+        let start = declaration + SOURCE[declaration..].find(token).expect("selector");
+        let range = TextRange {
+            start: u64::try_from(start).expect("start"),
+            end: u64::try_from(start + token.len()).expect("end"),
+        };
+        let targets = graph
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kinds == [EdgeKind::References]
+                    && edge
+                        .occurrence
+                        .as_ref()
+                        .is_some_and(|site| site.range == range)
+                    && edge.to.as_str().ends_with("/response")
+            })
+            .map(|edge| edge.to.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(targets.len(), count, "{name}: {targets:?}");
+        if count == 2 {
+            assert!(
+                targets
+                    .iter()
+                    .any(|target| target.ends_with("/Routes/one/response"))
+            );
+            assert!(
+                targets
+                    .iter()
+                    .any(|target| target.ends_with("/Routes/two/response"))
+            );
+        }
+    }
+}
+
+#[test]
+fn declaration_indexed_access_preserves_written_property_reference() {
+    const TYPE: &str = "export interface Preferences { transport: string; }\n";
+    const USE: &str = concat!(
+        "export type Transport = Preferences[\"transport\"];\n",
+        "export type Missing = Preferences[\"absent\"];\n",
+        "export type Key = 'transport';\n",
+        "export type Computed = Preferences[Key];\n",
+    );
+    for (prefix, declaration) in [
+        (TYPE, "index.d.ts"),
+        ("import { Preferences } from './leaf.js';\n", "leaf.d.ts"),
+    ] {
+        let source = format!("{prefix}{USE}");
+        let mut files = vec![("index.d.ts", source.as_str())];
+        if declaration == "leaf.d.ts" {
+            files.push((declaration, TYPE));
+        }
+        let result = fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            files,
+            None,
+            Some((
+                "package.json",
+                r#"{"name":"beacon","version":"1.0.0","type":"module","types":"./index.d.ts"}"#,
+            )),
+        )
+        .expect("written declaration files");
+        let graph = result.publication();
+        graph.validate_facts().expect("checked publication");
+        let source_unit = graph
+            .units
+            .iter()
+            .find(|unit| unit.path.0 == "index.d.ts")
+            .expect("indexed access source");
+        let references = |at: &str, within: usize, size: usize, suffix: &str| {
+            let start = source.find(at).expect("written access") + within;
+            let range = TextRange {
+                start: u64::try_from(start).expect("source start"),
+                end: u64::try_from(start + size).expect("source end"),
+            };
+            graph.edges.iter().any(|edge| {
+                edge.to.as_str().ends_with(suffix)
+                    && edge
+                        .occurrence
+                        .as_ref()
+                        .is_some_and(|site| site.unit == source_unit.unit && site.range == range)
+            })
+        };
+        assert!(references(
+            "Preferences[\"transport\"]",
+            0,
+            "Preferences".len(),
+            "/Preferences"
+        ));
+        assert!(references("[Key]", 1, "Key".len(), "/Key"));
+        assert!(!references(
+            "[\"absent\"]",
+            2,
+            "absent".len(),
+            "/Preferences/transport"
+        ));
+        assert!(references(
+            "[\"transport\"]",
+            2,
+            "transport".len(),
+            "/Preferences/transport"
+        ));
+    }
+}
+
+#[test]
+fn declaration_destructured_parameter_references_written_type_properties() {
+    const SOURCE: &str = concat!(
+        "declare const computed: unique symbol;\n",
+        "export declare function unpack(\n",
+        "  { transport, enabled: use, absent, [computed]: other }: { transport?: string; enabled: boolean },\n",
+        "): void;\n",
+    );
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        vec![("index.d.ts", SOURCE)],
+        None,
+        Some((
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","type":"module","types":"./index.d.ts"}"#,
+        )),
+    )
+    .expect("written declaration file");
+    let graph = analysis.publication();
+    graph.validate_facts().expect("checked publication");
+    let declared_properties = graph
+        .declarations
+        .iter()
+        .filter(|row| row.syntax_element_kind.as_deref() == Some("property_signature"))
+        .map(|row| &row.symbol)
+        .collect::<BTreeSet<_>>();
+    let property_reference = |needle: &str, prefix: usize, size: usize| {
+        let offset = SOURCE.find(needle).expect("written selector") + prefix;
+        let start = u64::try_from(offset).expect("byte offset");
+        let end = start + u64::try_from(size).expect("name bytes");
+        let range = TextRange { start, end };
+        graph.edges.iter().find(|edge| {
+            declared_properties.contains(&edge.to)
+                && edge
+                    .occurrence
+                    .as_ref()
+                    .is_some_and(|site| site.range == range)
+        })
+    };
+    for property in ["transport", "enabled"] {
+        let edge = property_reference(property, 0, property.len())
+            .unwrap_or_else(|| panic!("missing selector {property}"));
+        assert!(edge.to.as_str().ends_with(&format!("/{property}")));
+    }
+    assert!(property_reference("enabled: use", "enabled: ".len(), "use".len()).is_none());
+    assert!(property_reference("absent", 0, "absent".len()).is_none());
+    assert!(property_reference("[computed]", 1, "computed".len()).is_none());
+}
+
 const ORDINARY: &str = concat!(
     "declare function prepare(item: string, optional?: number): string;\n",
     "declare class Shelf { open(entry: string): string; }\n",
@@ -19,10 +314,10 @@ const CONTROLS: &str = concat!(
 
 #[test]
 fn checked_named_declaration_parameters_survive_a_separate_import_type() {
-    for (path, types, expected) in [
-        ("lib/typed.d.ts", "./index.d.ts", 3),
-        ("lib/typed.d.ts", "./lib/typed.d.ts", 3),
-        ("lib/typed.ts", "./index.d.ts", 0),
+    for (path, types) in [
+        ("lib/typed.d.ts", "./index.d.ts"),
+        ("lib/typed.d.ts", "./lib/typed.d.ts"),
+        ("lib/typed.ts", "./index.d.ts"),
     ] {
         let source = format!("{ORDINARY}{CONTROLS}");
         let manifest =
@@ -47,7 +342,7 @@ fn checked_named_declaration_parameters_survive_a_separate_import_type() {
             .iter()
             .find(|file| file.file().path().as_str() == path)
             .expect("authored source");
-        assert!(held.file().syntax().has_errors());
+        assert!(!held.file().syntax().has_errors());
         let unit = publication
             .units
             .iter()
@@ -66,21 +361,21 @@ fn checked_named_declaration_parameters_survive_a_separate_import_type() {
                 object.kinds.contains(&SymbolKind::Parameter).then_some(row)
             })
             .collect::<Vec<_>>();
-        assert_eq!(parameters.len(), expected, "{path}");
-        if expected != 0 {
-            for (owner, name) in [
-                ("prepare", "item"),
-                ("prepare", "optional"),
-                ("Shelf/open", "entry"),
-            ] {
-                let start =
-                    u64::try_from(source.find(name).expect("written identifier")).expect("offset");
-                let end = start + u64::try_from(name.len()).expect("length");
-                assert!(parameters.iter().any(|row| {
-                    row.symbol.as_str().ends_with(&format!("/{owner}/{name}"))
-                        && row.range == (TextRange { start, end })
-                }));
-            }
+        assert_eq!(parameters.len(), 8, "{path}");
+        for (owner, name) in [
+            ("prepare", "item"),
+            ("prepare", "optional"),
+            ("Shelf/open", "entry"),
+            ("predicate", "unknownItem"),
+            ("lookup", "unknownKey"),
+        ] {
+            let start =
+                u64::try_from(source.find(name).expect("written identifier")).expect("byte offset");
+            let end = start + u64::try_from(name.len()).expect("length");
+            assert!(parameters.iter().any(|row| {
+                row.symbol.as_str().ends_with(&format!("/{owner}/{name}"))
+                    && row.range == (TextRange { start, end })
+            }));
         }
     }
 }
@@ -105,8 +400,8 @@ const SELECTORS: &str = concat!(
 #[test]
 fn checked_local_export_selectors_survive_a_separate_import_type() {
     for (path, types, expected) in [
-        ("lib/typed.d.ts", "./index.d.ts", 3),
-        ("lib/typed.d.ts", "./lib/typed.d.ts", 3),
+        ("lib/typed.d.ts", "./index.d.ts", 4),
+        ("lib/typed.d.ts", "./lib/typed.d.ts", 4),
         ("lib/typed.ts", "./index.d.ts", 0),
     ] {
         let manifest =
@@ -166,6 +461,7 @@ fn checked_local_export_selectors_survive_a_separate_import_type() {
             ("prepare as outward", "prepare"),
             ("Shelf };", "Shelf"),
             ("LocalType };", "LocalType"),
+            ("uncertain };", "uncertain"),
         ] {
             let start = u64::try_from(SELECTORS.find(statement).expect("written selector"))
                 .expect("byte offset");
@@ -377,4 +673,221 @@ fn mapped_type_parameters_use_only_remaining_declaration_capacity() {
     let limit = u32::try_from(remaining.len()).expect("earlier declarations");
     let bounded = collect(Some(limit));
     assert_eq!(bounded.declarations.iter().collect::<Vec<_>>(), remaining);
+}
+
+#[test]
+fn callable_type_rest_parameters_keep_their_written_signatures() {
+    const REST_ONLY: &str = "    (...early: number[]): Reader;\n";
+    const SOURCE: &str = concat!(
+        "export type Reader = (input: string, ...restArgs: number[]) => number;\n",
+        "export interface Route {\n",
+        "    (...early: number[]): Reader;\n",
+        "    (query: string, ...invokeArgs: string[]): Reader;\n",
+        "    new (name: string, ...ctorArgs: number[]): Reader;\n",
+        "}\n",
+        "export type Factory = new (route: Reader, ...values: string[]) => Route;\n",
+    );
+    for (path, secondary) in [("index.d.ts", false), ("lib/worker.d.ts", true)] {
+        let collect = |text: &str| {
+            let manifest =
+                r#"{"name":"beacon","version":"1.0.0","type":"module","types":"index.d.ts"}"#;
+            let mut files = vec![(path, text)];
+            if secondary {
+                files.push(("index.d.ts", "export * from './lib/worker.js';"));
+            }
+            fixture::package_result_with_metadata(
+                ShippedLanguage::TypeScript,
+                files,
+                None,
+                Some(("package.json", manifest)),
+            )
+            .expect("checked declaration source")
+            .into_parts()
+            .0
+        };
+        let full = collect(SOURCE);
+        let without = collect(&SOURCE.replace(REST_ONLY, ""));
+        let identifier = |publication: &PackagePublication, name: &str| {
+            let row = publication
+                .declarations
+                .iter()
+                .find(|row| {
+                    row.source == name && row.symbol.as_str().ends_with(&format!("/{name}"))
+                })
+                .expect("written parameter");
+            assert_eq!(row.syntax_element_kind.as_deref(), Some("identifier"));
+            let object = publication
+                .objects
+                .iter()
+                .find(|object| object.id.as_ref() == Some(&row.symbol))
+                .expect("parameter object");
+            assert!(object.kinds.contains(&SymbolKind::Parameter));
+            row.symbol.clone()
+        };
+        for (plain, rest) in [
+            ("input", "restArgs"),
+            ("query", "invokeArgs"),
+            ("name", "ctorArgs"),
+            ("route", "values"),
+        ] {
+            let parameter = identifier(&full, plain);
+            assert_eq!(parameter, identifier(&without, plain));
+            let additional = identifier(&full, rest);
+            assert_eq!(
+                parameter
+                    .as_str()
+                    .rsplit_once('/')
+                    .expect("written signature")
+                    .0,
+                additional
+                    .as_str()
+                    .rsplit_once('/')
+                    .expect("written signature")
+                    .0
+            );
+            assert!(
+                full.edges
+                    .iter()
+                    .all(|edge| edge.to != additional || edge.kinds != [EdgeKind::Reads])
+            );
+        }
+        let rest_only = identifier(&full, "early");
+        let ordinary = identifier(&full, "query");
+        assert_ne!(
+            rest_only
+                .as_str()
+                .rsplit_once('/')
+                .expect("rest-only signature")
+                .0,
+            ordinary
+                .as_str()
+                .rsplit_once('/')
+                .expect("ordinary signature")
+                .0
+        );
+    }
+}
+
+#[test]
+fn callable_type_object_patterns_keep_their_written_bindings() {
+    const PATTERN_ONLY: &str = "    ({ label, limit: amount }: Options): Reader;\n";
+    const SOURCE: &str = concat!(
+        "export interface Options { label: string; limit: number; }\n",
+        "export type Reader = ({ label, limit: amount }: Options, ...items: number[]) => typeof label;\n",
+        "export interface Router {\n",
+        "    ({ label, limit: amount }: Options): Reader;\n",
+        "    (...rates: number[]): Reader;\n",
+        "    (key: string, { label }: Options): Reader;\n",
+        "    new ({ limit }: Options): Reader;\n",
+        "}\n",
+        "export type Factory = new ({ label }: Options) => Reader;\n",
+        "export declare const optional: ({ label, limit }?: Options) => Reader;\n",
+        "export type Refused = ({ label = 'default', limit: { amount }, [lookup]: skipped }: Options) => string;\n",
+    );
+    for path in ["index.d.ts", "lib/worker.d.ts"] {
+        let full = callable_object_pattern_publication(path, SOURCE);
+        let without = callable_object_pattern_publication(path, &SOURCE.replace(PATTERN_ONLY, ""));
+        let parameter = |publication: &PackagePublication, owner: &str, name: &str| {
+            publication.declarations.iter().find_map(|row| {
+                let id = row.symbol.as_str();
+                (row.source == name
+                    && id.contains(&format!("/{owner}/$signature"))
+                    && id.ends_with(&format!("/{name}")))
+                .then(|| row.symbol.clone())
+            })
+        };
+        for (owner, name) in [("Reader", "items"), ("Router", "key"), ("Router", "rates")] {
+            assert_eq!(
+                parameter(&full, owner, name),
+                parameter(&without, owner, name)
+            );
+            assert!(parameter(&full, owner, name).is_some());
+        }
+        let identifier = |owner: &str, name: &str, syntax: &str, tail: &str| {
+            let row = full
+                .declarations
+                .iter()
+                .find(|row| {
+                    row.source == name
+                        && row.source_complete
+                        && row.syntax_element_kind.as_deref() == Some(syntax)
+                        && row
+                            .symbol
+                            .as_str()
+                            .contains(&format!("/{owner}/$signature"))
+                        && row.symbol.as_str().ends_with(tail)
+                })
+                .expect("authored binding");
+            assert!(full.objects.iter().any(|object| {
+                object.id.as_ref() == Some(&row.symbol)
+                    && object.kinds.contains(&SymbolKind::Parameter)
+            }));
+            assert!(
+                !full
+                    .edges
+                    .iter()
+                    .any(|edge| { edge.to == row.symbol && edge.kinds == [EdgeKind::Reads] })
+            );
+            row.symbol.clone()
+        };
+        let name = identifier(
+            "Reader",
+            "label",
+            "shorthand_property_identifier_pattern",
+            "/label",
+        );
+        let rest = parameter(&full, "Reader", "items").expect("written rest formal");
+        assert_eq!(
+            name.as_str().rsplit_once('/').map(|parts| parts.0),
+            rest.as_str().rsplit_once('/').map(|parts| parts.0)
+        );
+        identifier("Reader", "amount", "identifier", "/amount");
+        identifier(
+            "Router",
+            "limit",
+            "shorthand_property_identifier_pattern",
+            "/limit",
+        );
+        identifier(
+            "Factory",
+            "label",
+            "shorthand_property_identifier_pattern",
+            "/label",
+        );
+        for (name, tail) in [("label", "/label"), ("limit", "/limit")] {
+            identifier(
+                "optional",
+                name,
+                "shorthand_property_identifier_pattern",
+                tail,
+            );
+        }
+        assert!(full.declarations.iter().any(|row| {
+            row.source == "label: string" && row.symbol.as_str().ends_with("/Options/label")
+        }));
+        for withheld in ["label", "amount", "skipped"] {
+            assert!(parameter(&full, "Refused", withheld).is_none());
+        }
+    }
+}
+
+fn callable_object_pattern_publication(path: &str, source: &str) -> PackagePublication {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","types":"index.d.ts"}"#;
+    let mut files = vec![(path, source)];
+    if path != "index.d.ts" {
+        files.push(("index.d.ts", "export * from './lib/worker.js';"));
+    }
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        files,
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("checked declaration source");
+    result
+        .publication()
+        .validate_facts()
+        .expect("valid authored declarations");
+    result.into_parts().0
 }

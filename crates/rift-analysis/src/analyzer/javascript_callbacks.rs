@@ -2,15 +2,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::{PortableSymbolFacts, SourceUnitId as CoreSourceUnitId, SymbolId as CoreSymbolId};
+use rift_core::{
+    PortableSymbolFacts, ReferenceRole, SourceUnitId as CoreSourceUnitId, SymbolId as CoreSymbolId,
+};
 use rift_error::RiftError;
 use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
 use rift_protocol::index::{PackageAnalysisWarning, PackageSymbol, StoredEdge};
 use rift_protocol::read::{
-    Digest, EdgeKind, EdgeProvider, ExactKind, SymbolId, SymbolKind, TextRange,
+    Digest, EdgeKind, EdgeProvider, ExactKind, SourceKind, SymbolId, SymbolKind, TextRange,
 };
-use rift_provider::AssembledSymbol;
-use rift_syntax::{ByteRange, StaticFunctionContext};
+use rift_provider::{AssembledSymbol, NormalizedTarget};
+use rift_syntax::{
+    ByteRange, StaticBindingKind, StaticCallee, StaticFunctionContext, SyntaxProvider,
+    SyntaxSource, TypeScriptDialect,
+};
 
 use crate::{EnclosingDefinitions, ExactPackageLimits, WorkspaceSemantics, edge::Edge};
 
@@ -19,6 +24,7 @@ use super::{
 };
 
 mod argument_properties;
+mod lexical_bindings;
 
 /// One written function value and its ordinal among the unit's function expressions.
 #[derive(Clone, Copy)]
@@ -56,10 +62,25 @@ impl Records {
         limits: ExactPackageLimits,
         kind: EdgeKind,
     ) -> Result<(), RiftError> {
+        self.retain_ecmascript_callback_edges_in(owner, analyzed, semantics, limits, kind, None)
+    }
+
+    pub(super) fn retain_ecmascript_callback_edges_in(
+        &mut self,
+        owner: &SymbolOwner,
+        analyzed: &[AnalyzedFile],
+        semantics: &WorkspaceSemantics,
+        limits: ExactPackageLimits,
+        kind: EdgeKind,
+        modules: Option<&BTreeSet<String>>,
+    ) -> Result<(), RiftError> {
         if self.symbols_truncated {
             return Ok(());
         }
-        let files = self.ecmascript_callback_files(analyzed, kind);
+        let mut files = self.ecmascript_callback_files(analyzed, kind);
+        if let Some(modules) = modules {
+            files.retain(|_, file| modules.contains(file.module.as_str()));
+        }
         if files.is_empty() {
             return Ok(());
         }
@@ -70,7 +91,11 @@ impl Records {
             .collect::<BTreeSet<_>>();
         let mut edges = checked_callback_edges(&files, semantics, &objects, kind);
         if kind == EdgeKind::Reads {
-            retain_checked_member_reads(&mut edges);
+            if modules.is_some() {
+                self.retain_checked_callback_local_reads(&mut edges);
+            } else {
+                retain_checked_member_reads(&mut edges);
+            }
         }
         for (index, edge) in self.edges.iter().enumerate() {
             if let Some(key) = stored_callback_edge_key(edge, kind)
@@ -125,6 +150,43 @@ impl Records {
             }
         }
         Ok(())
+    }
+
+    /// A checked callback can read a local name even when the enclosing call or
+    /// a member on that value has no resolved target.
+    fn retain_checked_callback_local_reads(
+        &self,
+        edges: &mut BTreeMap<CallbackEdgeKey<'_>, CallbackEdge<'_, '_>>,
+    ) {
+        let variables = self
+            .objects
+            .iter()
+            .filter(|object| object.kind.0 == "variable")
+            .filter_map(|object| Some((object.id.as_ref()?.as_str(), object.name.as_str())))
+            .collect::<BTreeMap<_, _>>();
+        let mut locals = BTreeMap::new();
+        for row in self.declarations.iter().filter(|row| {
+            row.source_complete
+                && row.origin.source_kind == SourceKind::Authored
+                && row.syntax_element_kind.as_deref() == Some("variable_declarator")
+        }) {
+            if let Some(&name) = variables.get(row.symbol.as_str()) {
+                locals
+                    .entry((row.unit.as_str(), row.symbol.as_str()))
+                    .and_modify(|known| *known = None)
+                    .or_insert(Some(name));
+            }
+        }
+        edges.retain(|&(unit, start, end, _, target), edge| {
+            locals
+                .get(&(unit, target))
+                .copied()
+                .flatten()
+                .is_some_and(|name| {
+                    source_text(edge.file.file.file.source(), ByteRange { start, end })
+                        == Some(name)
+                })
+        });
     }
 
     fn ecmascript_callback_files<'file>(
@@ -384,6 +446,241 @@ fn stored_callback_edge_key(edge: &StoredEdge, kind: EdgeKind) -> Option<Callbac
         edge.from.as_str(),
         edge.to.as_str(),
     ))
+}
+
+struct CallbackModuleCandidate<'file> {
+    file: &'file AnalyzedFile,
+    names: BTreeMap<ByteRange, (u64, &'file str)>,
+    scopes: EnclosingDefinitions<Option<Callback>>,
+    member_receivers: BTreeMap<ByteRange, ByteRange>,
+}
+
+impl<'file> CallbackModuleCandidate<'file> {
+    fn new(file: &'file AnalyzedFile) -> Option<Self> {
+        let syntax = file.file.syntax();
+        if syntax.language().name != "typescript"
+            || crate::static_resolution::is_declaration_file(file.file.path().as_str())
+            || syntax.primary_symbols_len() != 0
+        {
+            return None;
+        }
+        let facts = syntax.static_facts()?;
+        if !facts.has_javascript_module_statement() {
+            return None;
+        }
+        let source = file.file.source();
+        let names = facts
+            .bindings()
+            .iter()
+            .filter_map(|binding| {
+                let StaticBindingKind::JavaScriptImport {
+                    module,
+                    export: Some(export),
+                } = binding.kind
+                else {
+                    return None;
+                };
+                let specifier = source_text(source, module)?;
+                let name = source_text(source, binding.name)?;
+                (specifier.starts_with("./") || specifier.starts_with("../")).then_some([
+                    (binding.name, (export.start, name)),
+                    (export, (export.start, name)),
+                ])
+            })
+            .flatten()
+            .collect::<BTreeMap<_, _>>();
+        if names.is_empty() {
+            return None;
+        }
+        let scopes = callback_scopes(file)?;
+        let member_receivers = facts
+            .calls()
+            .iter()
+            .filter_map(|call| match call.callee {
+                StaticCallee::Member { receiver, .. } => Some((call.range, receiver)),
+                _ => None,
+            })
+            .collect();
+        Some(Self {
+            file,
+            names,
+            scopes,
+            member_receivers,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CallbackModuleSources<'file> {
+    pub(super) direct: BTreeSet<&'file CoreSourceUnitId>,
+    pub(super) static_members: BTreeSet<&'file CoreSourceUnitId>,
+}
+
+/// Selects files where a written anonymous callback calls an independently resolved value import.
+pub(super) fn typescript_callback_module_sources<'file>(
+    files: &'file [AnalyzedFile],
+    semantics: &WorkspaceSemantics,
+) -> CallbackModuleSources<'file> {
+    let candidates = files
+        .iter()
+        .filter_map(|file| Some((file.placement.unit(), CallbackModuleCandidate::new(file)?)))
+        .collect::<BTreeMap<_, _>>();
+    if candidates.is_empty() {
+        return CallbackModuleSources::default();
+    }
+    let mut imports = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut calls = BTreeSet::new();
+    let mut reads = BTreeSet::new();
+    for occurrence in semantics.static_occurrences() {
+        let unit = occurrence.binding.unit();
+        let Some((&unit, candidate)) = candidates.get_key_value(unit) else {
+            continue;
+        };
+        let NormalizedTarget::Symbol(target) = &occurrence.target else {
+            continue;
+        };
+        let source = occurrence.binding.range();
+        let span = ByteRange {
+            start: source.start(),
+            end: source.end(),
+        };
+        if occurrence.role == ReferenceRole::Import
+            && let Some(&selector) = candidate.names.get(&span)
+        {
+            imports.entry((unit, target)).or_default().insert(selector);
+        } else if occurrence.role == ReferenceRole::Call
+            && candidate
+                .scopes
+                .containing(source.start(), source.end())
+                .is_some_and(|mut scopes| {
+                    scopes.next().is_some_and(Option::is_some) && scopes.all(Option::is_some)
+                })
+        {
+            calls.insert((unit, target, candidate.member_receivers.get(&span).copied()));
+        } else if occurrence.role == ReferenceRole::Read {
+            reads.insert((unit, target, span));
+        }
+    }
+    let member_targets = calls
+        .iter()
+        .filter_map(|&(_, target, receiver)| receiver.map(|_| target))
+        .collect();
+    let containers = checked_static_member_containers(semantics, &member_targets);
+    let mut direct = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut static_members = BTreeMap::<_, BTreeSet<_>>::new();
+    for (unit, target, receiver) in calls {
+        if let Some(selectors) = imports.get(&(unit, target)) {
+            direct
+                .entry(unit)
+                .or_default()
+                .extend(selectors.iter().map(|&(position, _)| position));
+        }
+        if let Some(receiver) = receiver
+            && let Some(&class) = containers.get(target)
+            && reads.contains(&(unit, class, receiver))
+            && let Some(selectors) = imports.get(&(unit, class))
+            && let Some(candidate) = candidates.get(unit)
+            && let Some(name) = source_text(candidate.file.file.source(), receiver)
+        {
+            static_members.entry(unit).or_default().extend(
+                selectors
+                    .iter()
+                    .filter_map(|&(position, local)| (local == name).then_some(position)),
+            );
+        }
+    }
+    let admitted = |witnesses: BTreeMap<_, _>| {
+        witnesses
+            .into_iter()
+            .filter_map(|(unit, names)| {
+                let candidate = candidates.get(unit)?;
+                has_checked_value_import(candidate.file, &names).then_some(unit)
+            })
+            .collect()
+    };
+    CallbackModuleSources {
+        direct: admitted(direct),
+        static_members: admitted(static_members),
+    }
+}
+
+fn checked_static_member_containers<'graph>(
+    semantics: &'graph WorkspaceSemantics,
+    targets: &BTreeSet<&CoreSymbolId>,
+) -> BTreeMap<&'graph CoreSymbolId, &'graph CoreSymbolId> {
+    if targets.is_empty() {
+        return BTreeMap::new();
+    }
+    let graph = semantics.graph();
+    graph
+        .records()
+        .iter()
+        .filter_map(|record| {
+            let id = record.identity().filter(|id| targets.contains(id))?;
+            let mut declarations = record.contributions().iter();
+            let contribution = graph.contribution(declarations.next()?)?;
+            let facts = contribution.facts()?;
+            if declarations.next().is_some()
+                || contribution.source().is_none()
+                || !facts.symbol_kinds().contains(&SymbolKind::Static)
+            {
+                return None;
+            }
+            Some((id, graph.identity_for(facts.container_reference()?)?))
+        })
+        .collect()
+}
+
+/// Checks the original value selectors only after a resolved invocation supplies a witness.
+fn has_checked_value_import(file: &AnalyzedFile, names: &BTreeSet<u64>) -> bool {
+    let facts = file.file.syntax();
+    let Some(limits) = facts.syntax_limits() else {
+        return false;
+    };
+    let dialect = if facts.language().dialect.as_deref() == Some("tsx") {
+        TypeScriptDialect::Tsx
+    } else {
+        TypeScriptDialect::TypeScript
+    };
+    let source = file.file.source();
+    let Ok(document) = dialect.provider().analyze(
+        SyntaxSource {
+            path: file.file.path(),
+            text: source,
+        },
+        limits,
+    ) else {
+        return false;
+    };
+    if document.facts().has_errors() {
+        return false;
+    }
+    let nodes = document.syntax_elements();
+    nodes.iter().any(|selector| {
+        if selector.kind != "import_specifier" || !names.contains(&selector.range.start) {
+            return false;
+        }
+        let Some((list, clause, statement)) = selector
+            .parent
+            .and_then(|index| nodes.get(index))
+            .and_then(|list| Some((list, nodes.get(list.parent?)?)))
+            .and_then(|(list, clause)| Some((list, clause, nodes.get(clause.parent?)?)))
+        else {
+            return false;
+        };
+        list.kind == "named_imports"
+            && clause.kind == "import_clause"
+            && statement.kind == "import_statement"
+            && statement.parent == Some(0)
+            && source_text(
+                source,
+                ByteRange {
+                    start: statement.range.start,
+                    end: clause.range.start,
+                },
+            )
+            .is_some_and(|prefix| prefix.trim_end() == "import")
+    })
 }
 
 fn callback_scopes(file: &AnalyzedFile) -> Option<EnclosingDefinitions<Option<Callback>>> {

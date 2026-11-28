@@ -54,6 +54,13 @@ enum LocalReadScope {
     Reassigned(Scope),
 }
 
+#[derive(Clone, Copy)]
+enum SupplementalLocalBinding {
+    Loop,
+    AssignmentExpression,
+    LambdaParameter,
+}
+
 impl<'source> Index<'source> {
     /// Records direct function-local reads after all earlier reference work.
     pub(in crate::static_resolution) fn python_local_reads(
@@ -65,7 +72,12 @@ impl<'source> Index<'source> {
     ) -> Vec<ReassignedLocalRead<'source>> {
         let mut reassigned = Vec::new();
         for &(read, name) in file.facts.python_local_reads() {
-            if file.python_loop_bindings.contains_key(&name) {
+            if file.python_loop_bindings.contains_key(&name)
+                || file.python_lambda_parameters.contains_key(&name)
+                || file
+                    .python_assignment_expression_bindings
+                    .contains_key(&name)
+            {
                 continue;
             }
             let target = match file.python_parameters.get(&name) {
@@ -173,7 +185,12 @@ impl<'source> Index<'source> {
                 .python_property_receiver_start
                 .get_or_insert(result.occurrences.len());
             for &(read, name) in file.facts.python_local_reads() {
-                if file.python_loop_bindings.contains_key(&name) {
+                if file.python_loop_bindings.contains_key(&name)
+                    || file.python_lambda_parameters.contains_key(&name)
+                    || file
+                        .python_assignment_expression_bindings
+                        .contains_key(&name)
+                {
                     continue;
                 }
                 if !work.charge() {
@@ -236,7 +253,13 @@ impl<'source> Index<'source> {
                 return;
             }
             if file.enclosing_callable(read).is_some_and(|caller| {
-                caller.symbol.python_overload == Some(rift_syntax::PythonOverload::Ordinary)
+                matches!(
+                    caller.symbol.python_overload,
+                    Some(
+                        rift_syntax::PythonOverload::Ordinary
+                            | rift_syntax::PythonOverload::GuardedImplementation
+                    )
+                )
             }) && let Some(target) = file.python_parameter_read_target(read, name, work)
             {
                 self.record_python_local_read(file, read, target, result);
@@ -274,12 +297,56 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         result.python_loop_read_start = Some(result.occurrences.len());
-        for file in self
-            .python_files()
-            .filter(|file| !file.python_loop_bindings.is_empty())
-        {
+        self.resolve_python_supplemental_local_reads(SupplementalLocalBinding::Loop, work, result);
+    }
+
+    /// Resolves file-local reads of an established assignment expression.
+    pub(in crate::static_resolution) fn resolve_python_assignment_expression_reads(
+        &self,
+        work: &mut Work,
+        result: &mut StaticResolution,
+    ) {
+        result.python_assignment_expression_start = Some(result.occurrences.len());
+        self.resolve_python_supplemental_local_reads(
+            SupplementalLocalBinding::AssignmentExpression,
+            work,
+            result,
+        );
+    }
+
+    /// Resolves source-backed Python lambda parameters after the established edge work.
+    pub(in crate::static_resolution) fn resolve_python_lambda_parameter_reads(
+        &self,
+        work: &mut Work,
+        result: &mut StaticResolution,
+    ) {
+        result.python_lambda_parameter_start = Some(result.occurrences.len());
+        self.resolve_python_supplemental_local_reads(
+            SupplementalLocalBinding::LambdaParameter,
+            work,
+            result,
+        );
+    }
+
+    fn resolve_python_supplemental_local_reads(
+        &self,
+        kind: SupplementalLocalBinding,
+        work: &mut Work,
+        result: &mut StaticResolution,
+    ) {
+        for file in self.python_files() {
+            let bindings = match kind {
+                SupplementalLocalBinding::Loop => &file.python_loop_bindings,
+                SupplementalLocalBinding::AssignmentExpression => {
+                    &file.python_assignment_expression_bindings
+                }
+                SupplementalLocalBinding::LambdaParameter => &file.python_lambda_parameters,
+            };
+            if bindings.is_empty() {
+                continue;
+            }
             for &(read, name) in file.facts.python_local_reads() {
-                let Some(&Some(symbol)) = file.python_loop_bindings.get(&name) else {
+                let Some(&Some(symbol)) = bindings.get(&name) else {
                     continue;
                 };
                 if !work.charge() {
@@ -289,7 +356,11 @@ impl<'source> Index<'source> {
                     file: file.document,
                     symbol,
                 };
-                if matches!(
+                if matches!(kind, SupplementalLocalBinding::LambdaParameter) {
+                    if file.python_lambda_read_selects(read, name, work) {
+                        result.record(self.python_access(file, read, ReferenceRole::Read, target));
+                    }
+                } else if matches!(
                     file.python_local_read_scope(read, name, target, work),
                     Some(LocalReadScope::Single)
                 ) {
@@ -743,6 +814,21 @@ impl<'source> File<'source> {
         read: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        let binding = self.checked_python_expression_read(read, work)?;
+        Some(Target {
+            file: self.document,
+            symbol: self
+                .python_comprehension_bindings
+                .get(&binding.name)
+                .copied()?,
+        })
+    }
+
+    fn checked_python_expression_read(
+        &self,
+        read: ByteRange,
+        work: &mut Work,
+    ) -> Option<&'source StaticBinding> {
         if self.blocked(read.start, work) {
             return None;
         }
@@ -752,16 +838,17 @@ impl<'source> File<'source> {
             .into_iter()
             .filter(|binding| Scope::of(self, binding) == scope);
         let binding = bindings.next()?;
-        if bindings.next().is_some() || binding.available_from > read.start {
-            return None;
-        }
-        Some(Target {
-            file: self.document,
-            symbol: self
-                .python_comprehension_bindings
-                .get(&binding.name)
-                .copied()?,
-        })
+        (bindings.next().is_none() && binding.available_from <= read.start).then_some(binding)
+    }
+
+    fn python_lambda_read_selects(
+        &self,
+        read: ByteRange,
+        name: ByteRange,
+        work: &mut Work,
+    ) -> bool {
+        self.checked_python_expression_read(read, work)
+            .is_some_and(|binding| binding.name == name)
     }
 
     fn is_python_property_receiver(&self, name: ByteRange) -> bool {
@@ -824,7 +911,9 @@ impl<'source> File<'source> {
         let in_scope = if target.symbol.is_python_parameter() {
             caller.symbol.item_range.encloses(item) && item.end <= body.start
         } else {
-            (target.symbol.kind == "variable" || target.symbol.is_python_loop_binding())
+            (target.symbol.kind == "variable"
+                || target.symbol.is_python_loop_binding()
+                || target.symbol.is_python_assignment_expression_binding())
                 && body.encloses(item)
         };
         if !in_scope

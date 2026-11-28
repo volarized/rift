@@ -89,6 +89,7 @@ mod conditional_type_members;
 mod inline_import_types;
 mod members;
 mod overload_parameters;
+mod property_selectors;
 pub(crate) mod recovery;
 mod scoped_function_parameters;
 mod shorthand_parameters;
@@ -100,6 +101,8 @@ mod wrapped_parameters;
 pub(crate) use conditional_type_members::check as checked_conditional_type_members;
 pub use inline_import_types::CheckedInlineTypeImport;
 pub(crate) use inline_import_types::check as checked_inline_import_types;
+pub use property_selectors::{CheckedKeyofBound, CheckedPropertySelector};
+pub(crate) use property_selectors::{check as checked_property_selectors, closed_keyof_members};
 pub(crate) use wrapped_parameters::arrow_body_with_wrapped_parameters;
 
 use tree_sitter::{Node, Parser};
@@ -250,6 +253,8 @@ const JSDOC_LINE_MARKER: char = '*';
 /// Provider kind of an ordinary ECMAScript value parameter.
 pub(crate) const PARAMETER_KIND: &str = "value_parameter";
 pub(crate) const CALLBACK_PARAMETER_KIND: &str = "callback_parameter";
+pub(crate) const TYPED_ARGUMENT_CALLBACK_PARAMETER_KIND: &str =
+    "typescript_argument_callback_parameter";
 pub(crate) const CALLBACK_PATTERN_PARAMETER_KIND: &str = "javascript_callback_pattern_parameter";
 pub(crate) const OVERLOAD_PARAMETER_KIND: &str = "overload_parameter";
 pub(crate) const METHOD_PARAMETER_KIND: &str = "method_parameter";
@@ -264,6 +269,10 @@ pub(crate) const DECLARED_SIGNATURE_TYPE_PARAMETER_KIND: &str =
     "typescript_declared_signature_type_parameter";
 pub(crate) const METHOD_TYPE_PARAMETER_KIND: &str = "typescript_method_type_parameter";
 pub(crate) const CALLABLE_TYPE_PARAMETER_KIND: &str = "typescript_callable_type_parameter";
+pub(crate) const CALLABLE_TYPE_REST_PARAMETER_KIND: &str =
+    "typescript_callable_type_rest_parameter";
+pub(crate) const CALLABLE_TYPE_PATTERN_PARAMETER_KIND: &str =
+    "typescript_callable_type_pattern_parameter";
 pub(crate) const INDEX_SIGNATURE_PARAMETER_KIND: &str = "typescript_index_signature_parameter";
 pub(crate) const WRAPPED_PARAMETER_KIND: &str = "javascript_wrapped_parameter";
 pub(crate) const ARROW_WRAPPED_PARAMETER_KIND: &str = "javascript_arrow_wrapped_parameter";
@@ -419,6 +428,7 @@ pub(crate) struct EcmaScriptKinds {
     variable_declaration: u16,
     export_statement: u16,
     identifier: u16,
+    literal_property: [u16; 2],
     comment: u16,
     decorator: u16,
     /// `Some` on the TypeScript grammars; the JavaScript grammar spells no
@@ -550,6 +560,10 @@ impl EcmaScriptKinds {
             variable_declaration: kind_id(language, VARIABLE_DECLARATION_KIND),
             export_statement: kind_id(language, EXPORT_STATEMENT_KIND),
             identifier: kind_id(language, IDENTIFIER_KIND),
+            literal_property: [
+                kind_id(language, "string"),
+                kind_id(language, "string_fragment"),
+            ],
             comment: kind_id(language, COMMENT_KIND),
             decorator: kind_id(language, DECORATOR_KIND),
             accessibility_modifier: None,
@@ -1383,6 +1397,26 @@ pub(crate) struct EcmaScriptRules<'text> {
     exports: ModuleExports<'text>,
 }
 
+/// One unescaped written property name, excluding its quote delimiters.
+pub(crate) fn literal_property_fragment<'tree>(
+    key: Node<'tree>,
+    [string, fragment]: [u16; 2],
+    source: &str,
+) -> Option<Node<'tree>> {
+    if key.kind_id() != string || key.has_error() || key.named_child_count() != 1 {
+        return None;
+    }
+    let name = key
+        .named_child(0)
+        .filter(|node| node.kind_id() == fragment)?;
+    let value = source.get(name.byte_range())?;
+    (!value.is_empty()
+        && value.trim() == value
+        && !value.contains('.')
+        && !value.chars().any(char::is_control))
+    .then_some(name)
+}
+
 impl EcmaScriptRules<'_> {
     /// The name range of a named function a module-scope assignment gives to
     /// `module.exports`: the function is declared under the name it is written with.
@@ -1646,6 +1680,15 @@ impl EcmaScriptRules<'_> {
         if kind == EcmaScriptSymbolKind::Variable && name.kind_id() != self.kinds.identifier {
             return None;
         }
+        if matches!(
+            kind,
+            EcmaScriptSymbolKind::Field
+                | EcmaScriptSymbolKind::Method
+                | EcmaScriptSymbolKind::Property
+        ) && let Some(name) = literal_property_fragment(name, self.kinds.literal_property, text)
+        {
+            return text.get(name.byte_range()).map(Into::into);
+        }
         text.get(name.byte_range()).map(Into::into)
     }
 
@@ -1682,6 +1725,17 @@ impl EcmaScriptRules<'_> {
             .or_else(|| {
                 type_signature_parameters::callable_parameter_name(visited)
                     .map(|name| (name, CALLABLE_TYPE_PARAMETER_KIND))
+            })
+            .or_else(|| {
+                if self.kinds.formal_parameter_kinds.is_empty() {
+                    return None;
+                }
+                type_signature_parameters::callable_rest_parameter_name(visited)
+                    .map(|name| (name, CALLABLE_TYPE_REST_PARAMETER_KIND))
+                    .or_else(|| {
+                        type_signature_parameters::callable_pattern_parameter_name(visited)
+                            .map(|name| (name, CALLABLE_TYPE_PATTERN_PARAMETER_KIND))
+                    })
             })
             .or_else(|| {
                 type_signature_parameters::index_parameter_name(visited)
@@ -2186,11 +2240,7 @@ impl GrammarRules for EcmaScriptRules<'_> {
         if !kind.opens_scope() {
             return None;
         }
-        let name = self.kinds.name_syntax_element(syntax_element)?;
-        if kind == EcmaScriptSymbolKind::Variable && name.kind_id() != self.kinds.identifier {
-            return None;
-        }
-        text.get(name.byte_range()).map(Into::into)
+        self.declaration_name(syntax_element, kind, text)
     }
 
     /// A constructor parameter property belongs to the class: it drops the
@@ -2929,6 +2979,12 @@ pub(crate) fn restored_symbol_kind(kinds: &EcmaScriptKinds, name: &str) -> Optio
     }
     if name == CALLABLE_TYPE_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
         return Some(CALLABLE_TYPE_PARAMETER_KIND);
+    }
+    if name == CALLABLE_TYPE_REST_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
+        return Some(CALLABLE_TYPE_REST_PARAMETER_KIND);
+    }
+    if name == CALLABLE_TYPE_PATTERN_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
+        return Some(CALLABLE_TYPE_PATTERN_PARAMETER_KIND);
     }
     if name == INDEX_SIGNATURE_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
         return Some(INDEX_SIGNATURE_PARAMETER_KIND);

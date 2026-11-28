@@ -50,7 +50,8 @@ pub(super) struct Kinds {
     subscript: u16,
     parenthesized: u16,
     new: u16,
-    string: u16,
+    /// The string wrapper and an unescaped value fragment.
+    string_literal: [u16; 2],
     variable: u16,
     var: u16,
     for_in: u16,
@@ -83,6 +84,7 @@ pub(super) struct Kinds {
     callee: u16,
     object: u16,
     property: u16,
+    index: u16,
     constructor: u16,
     arguments: u16,
     source: u16,
@@ -365,7 +367,7 @@ impl Kinds {
             subscript: id("subscript_expression"),
             parenthesized: id("parenthesized_expression"),
             new: id("new_expression"),
-            string: id("string"),
+            string_literal: [id("string"), id("string_fragment")],
             variable: id("variable_declarator"),
             var: id("variable_declaration"),
             for_in: id("for_in_statement"),
@@ -401,6 +403,7 @@ impl Kinds {
             callee: field("function"),
             object: field("object"),
             property: field("property"),
+            index: field("index"),
             constructor: field("constructor"),
             arguments: field("arguments"),
             source: field("source"),
@@ -433,8 +436,8 @@ impl Kinds {
         self.record_module_syntax(visited, source, facts);
         self.record_commonjs_write(visited, source, facts)?;
         self.record_skippable(visited, facts)?;
-        self.record_reference(visited, facts)?;
-        self.record_member(syntax_element, facts)?;
+        self.record_reference(visited, source, facts)?;
+        self.record_member(syntax_element, source, facts)?;
         self.record_declared_type(syntax_element, source, facts)?;
         self.record_member_type_shape(syntax_element, source, facts)?;
         self.record_type_signature(syntax_element, facts)?;
@@ -584,11 +587,15 @@ impl Kinds {
         };
         let owner = byte_range(owner)?;
         let value = self.written_return_value(value);
-        let object = value
-            .filter(|node| node.kind_id() == self.object_literal[0])
-            .map(byte_range)
-            .transpose()?;
+        let literal = value.filter(|node| node.kind_id() == self.object_literal[0]);
+        let object = literal.map(byte_range).transpose()?;
         facts.returned_objects.push((owner, object));
+        if self.type_shapes.is_none()
+            && let Some((literal, range)) = literal.zip(object)
+            && self.plain_return_object(literal)
+        {
+            facts.plain_return_objects.push(range);
+        }
         if self.type_shapes.is_none()
             && self.function.contains(&function_element.kind_id())
             && let Some(value) =
@@ -760,7 +767,7 @@ impl Kinds {
         }
     }
 
-    /// A written property can hold objects through consecutive array element positions.
+    /// A written initializer can hold objects through consecutive array element positions.
     fn array_property_holder<'walk, 'tree>(
         &self,
         holder: Visited<'walk, 'tree>,
@@ -788,7 +795,7 @@ impl Kinds {
         }
         if array.parent().is_some_and(|parent| {
             let pair = parent.syntax_element();
-            pair.kind_id() == self.object_literal[1]
+            [self.object_literal[1], self.variable].contains(&pair.kind_id())
                 && pair.child_by_field_name("value") == Some(array.syntax_element())
         }) {
             array
@@ -1048,6 +1055,7 @@ impl Kinds {
     fn record_member(
         &self,
         element: Node<'_>,
+        source: &str,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let id = element.kind_id();
@@ -1060,16 +1068,31 @@ impl Kinds {
         else {
             return Ok(());
         };
-        let member = element.child_by_field_id(self.property).filter(|member| {
-            [self.property_identifier, self.private_property].contains(&member.kind_id())
-                && !member.is_missing()
-        });
+        let member = if id == self.subscript {
+            self.literal_subscript(element, source)
+        } else {
+            element.child_by_field_id(self.property).filter(|member| {
+                [self.property_identifier, self.private_property].contains(&member.kind_id())
+                    && !member.is_missing()
+            })
+        };
         facts.members.push(StaticMember {
             range: byte_range(element)?,
             receiver: byte_range(receiver)?,
             member: member.map(byte_range).transpose()?,
         });
         Ok(())
+    }
+
+    fn literal_subscript<'tree>(&self, element: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+        if self.type_shapes.is_some() {
+            return None;
+        }
+        crate::ecmascript::literal_property_fragment(
+            element.child_by_field_id(self.index)?,
+            self.string_literal,
+            source,
+        )
     }
 
     fn record_function(
@@ -1763,13 +1786,17 @@ impl Kinds {
     fn record_reference(
         &self,
         visited: Visited<'_, '_>,
+        source: &str,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let element = visited.syntax_element();
         let id = element.kind_id();
         let lexical = [self.identifier, self.shorthand, self.shorthand_pattern].contains(&id)
             && self.value_reference(visited);
-        if id == self.member || lexical {
+        if id == self.member
+            || lexical
+            || (id == self.subscript && self.literal_subscript(element, source).is_some())
+        {
             let access = self.access_target(visited);
             let parent = access.parent().map(Visited::syntax_element);
             let access = access.syntax_element();
@@ -2214,6 +2241,20 @@ impl Kinds {
         Ok(true)
     }
 
+    fn plain_return_object(&self, object: Node<'_>) -> bool {
+        let mut cursor = object.walk();
+        object
+            .named_children(&mut cursor)
+            .filter(|member| !member.is_extra())
+            .all(|member| {
+                member.kind_id() == self.shorthand
+                    || (member.kind_id() == self.object_literal[1]
+                        && member
+                            .child_by_field_name("key")
+                            .is_some_and(|key| key.kind_id() == self.property_identifier))
+            })
+    }
+
     /// Records the names an object pattern takes from a call, each with its key.
     fn record_destructured(
         &self,
@@ -2221,14 +2262,14 @@ impl Kinds {
         declarator: Node<'_>,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
-        let Some(shapes) = &self.type_shapes else {
-            return Ok(());
-        };
         let call = declarator
             .child_by_field_id(self.value)
             .filter(|value| value.kind_id() == self.call);
         let Some(call) = call.filter(|_| pattern.kind_id() == self.patterns[0]) else {
             return Ok(());
+        };
+        let Some(shapes) = &self.type_shapes else {
+            return self.record_call_object_selectors(pattern, call, facts);
         };
         let mut cursor = pattern.walk();
         for entry in pattern.named_children(&mut cursor) {
@@ -2253,6 +2294,48 @@ impl Kinds {
                     Some(byte_range(key)?),
                     byte_range(call)?,
                 ));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_call_object_selectors(
+        &self,
+        pattern: Node<'_>,
+        call: Node<'_>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        if call.child_by_field_name("optional_chain").is_some() {
+            return Ok(());
+        }
+        let invocation = byte_range(call)?;
+        let mut cursor = pattern.walk();
+        for entry in pattern.named_children(&mut cursor) {
+            let key = if entry.kind_id() == self.shorthand_pattern {
+                Some(entry)
+            } else if entry.kind_id() == self.default_patterns[1] {
+                entry
+                    .child_by_field_id(self.left)
+                    .filter(|key| key.kind_id() == self.shorthand_pattern)
+            } else if entry.kind_id() == self.pair_pattern {
+                let local = entry.child_by_field_id(self.value).and_then(|value| {
+                    if value.kind_id() == self.default_patterns[0] {
+                        value.child_by_field_id(self.left)
+                    } else {
+                        Some(value)
+                    }
+                });
+                entry.child_by_field_name("key").filter(|key| {
+                    key.kind_id() == self.property_identifier
+                        && local.is_some_and(|local| local.kind_id() == self.identifier)
+                })
+            } else {
+                None
+            };
+            if let Some(key) = key {
+                facts
+                    .call_object_selectors
+                    .push((byte_range(key)?, invocation));
             }
         }
         Ok(())
@@ -2334,8 +2417,8 @@ impl Kinds {
         syntax_element: Node<'_>,
         source: &str,
     ) -> Result<Option<ByteRange>, RiftError> {
-        let Some(value) =
-            text(syntax_element, source).filter(|_| syntax_element.kind_id() == self.string)
+        let Some(value) = text(syntax_element, source)
+            .filter(|_| syntax_element.kind_id() == self.string_literal[0])
         else {
             return Ok(None);
         };

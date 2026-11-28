@@ -18,9 +18,15 @@ use super::{SelectedFile, binding_name};
 use crate::EnclosingDefinitions;
 
 mod conditional_types;
+mod default_array_properties;
 mod disjoint_properties;
 mod function_arguments;
+mod method_return_pairs;
 mod mixed_shorthand;
+mod module_assignment_shorthand;
+mod private_return_functions;
+mod restored_arguments;
+mod scoped_initializer_children;
 
 /// Where a declaration binds its name. Two declarations of one qualified name are one entity
 /// only when they bind it in the same place: overloads, merged interfaces and namespaces,
@@ -118,6 +124,97 @@ pub(in crate::analyzer::namespace::typescript) fn private_local_identities(
     identities_by_name
 }
 
+/// Separates the static and instance declarations of one written class member name.
+pub(in crate::analyzer::namespace::typescript) fn class_member_identities(
+    file: &SelectedFile<'_>,
+    anchors: &BTreeMap<String, SymbolId>,
+) -> ScopedIdentityAnchors {
+    if file.syntax.has_errors() || file.syntax.left_out_declaration_count() != 0 {
+        return BTreeMap::new();
+    }
+    let symbols = file.syntax.symbols();
+    let repeated = symbols
+        .iter()
+        .filter(|symbol| {
+            symbol.declaration_ordinal > 0
+                && direct_class_member(symbol)
+                && anchors.contains_key(&symbol.qualified_name)
+        })
+        .map(|symbol| symbol.qualified_name.as_str())
+        .collect::<BTreeSet<_>>();
+    let Some(facts) = file.syntax.static_facts().filter(|_| !repeated.is_empty()) else {
+        return BTreeMap::new();
+    };
+    let unique = unique_declarations(symbols);
+    let bodies = facts
+        .body_members()
+        .iter()
+        .map(|member| (member.member, member.body))
+        .collect::<BTreeMap<_, _>>();
+    let mut groups = BTreeMap::<&str, Vec<&SyntaxSymbol>>::new();
+    for symbol in symbols {
+        let name = symbol.qualified_name.as_str();
+        if repeated.contains(name) {
+            groups.entry(name).or_default().push(symbol);
+        }
+    }
+    let mut occupied = anchors.values().cloned().collect::<BTreeSet<_>>();
+    groups
+        .into_iter()
+        .filter_map(|(name, members)| {
+            let first = members
+                .iter()
+                .min_by_key(|member| member.declaration_ordinal)?;
+            let owner = first.container.as_deref()?;
+            let class = unique.get(owner).copied().flatten()?;
+            if class.syntax_element_kind != Some("class_declaration")
+                || class.kind != "class"
+                || !anchors.contains_key(owner)
+                || !members.iter().all(|member| {
+                    direct_class_member(member)
+                        && member.container.as_deref() == Some(owner)
+                        && bodies.get(&member.item_range) == Some(&class.item_range)
+                })
+            {
+                return None;
+            }
+            let static_first = first.kinds.contains(&SymbolKind::Static);
+            let other = members
+                .iter()
+                .filter(|member| member.kinds.contains(&SymbolKind::Static) != static_first)
+                .map(|member| member.declaration_ordinal)
+                .collect::<Vec<_>>();
+            let identity = local_group_identity(anchors.get(name)?, *other.iter().min()?)?;
+            if !occupied.insert(identity.clone()) {
+                return None;
+            }
+            Some((
+                name.to_owned(),
+                other
+                    .into_iter()
+                    .map(|ordinal| (ordinal, identity.clone()))
+                    .collect(),
+            ))
+        })
+        .collect()
+}
+
+fn direct_class_member(symbol: &SyntaxSymbol) -> bool {
+    symbol.name_range.is_some()
+        && !symbol.name.starts_with('[')
+        && matches!(
+            symbol.syntax_element_kind,
+            Some(
+                "method_definition"
+                    | "method_signature"
+                    | "abstract_method_signature"
+                    | "field_definition"
+                    | "public_field_definition"
+                    | "property_signature"
+            )
+        )
+}
+
 fn unique_declarations(symbols: &[SyntaxSymbol]) -> BTreeMap<&str, Option<&SyntaxSymbol>> {
     let mut unique = BTreeMap::new();
     for symbol in symbols {
@@ -173,6 +270,36 @@ pub(super) struct FileScopes<'source> {
     held: BTreeMap<(&'source str, bool), Option<ByteRange>>,
     /// Each namespace by its name and the end of its block.
     namespaces: BTreeSet<(&'source str, u64)>,
+}
+
+#[derive(Default)]
+struct ModuleArgumentBindings {
+    local: BTreeSet<ByteRange>,
+    required: BTreeSet<ByteRange>,
+    writes: BTreeSet<String>,
+}
+
+impl ModuleArgumentBindings {
+    fn captured(source: &str, facts: &StaticFacts) -> Self {
+        let mut bound = Self::default();
+        for binding in facts.bindings() {
+            match binding.kind {
+                StaticBindingKind::Local | StaticBindingKind::JavaScriptClassValue { .. } => {
+                    bound.local.insert(binding.name);
+                }
+                StaticBindingKind::JavaScriptRequire { .. } => {
+                    bound.required.insert(binding.name);
+                }
+                _ => {}
+            }
+        }
+        bound.writes = facts
+            .assignments()
+            .iter()
+            .filter_map(|&range| binding_name(source, range))
+            .collect();
+        bound
+    }
 }
 
 impl<'source> FileScopes<'source> {
@@ -268,7 +395,7 @@ impl<'source> FileScopes<'source> {
         repeated
     }
 
-    /// Keeps an authored module binding and scopes a same-named direct argument property.
+    /// Keeps an authored binding beside a same-named object key.
     pub(super) fn separate_module_argument_properties(
         &self,
         file: &SelectedFile<'source>,
@@ -290,42 +417,27 @@ impl<'source> FileScopes<'source> {
                 groups.entry(name).or_default().push(symbol);
             }
         }
-        let bound = facts
-            .bindings()
-            .iter()
-            .filter(|binding| {
-                matches!(
-                    binding.kind,
-                    StaticBindingKind::Local | StaticBindingKind::JavaScriptClassValue { .. }
-                )
-            })
-            .map(|binding| binding.name)
-            .collect::<BTreeSet<_>>();
-        let written = facts
-            .assignments()
-            .iter()
-            .filter_map(|&range| binding_name(file.source, range))
-            .collect::<BTreeSet<_>>();
+        let bound = ModuleArgumentBindings::captured(file.source, facts);
+        let mut physical = BTreeMap::new();
         let candidates = groups
             .into_iter()
             .filter_map(|(name, group)| {
                 let [a, b] = group.as_slice() else {
                     return None;
                 };
-                let (binding, property) = if ordinary_private_property(a, file.source) {
+                let (binding, property) = if a.syntax_element_kind == Some("pair") {
                     (*b, *a)
                 } else {
                     (*a, *b)
                 };
-                if !ordinary_private_property(property, file.source)
-                    || property.syntax_element_kind != Some("pair")
+                let binding_name = binding.name_range?;
+                if property.syntax_element_kind != Some("pair")
                     || !matches!(
                         binding.syntax_element_kind,
                         Some("class_declaration" | "variable_declarator")
                     )
                     || binding.is_ecmascript_package_binding()
-                    || !bound.contains(&binding.name_range?)
-                    || written.contains(binding.name.as_str())
+                    || bound.writes.contains(binding.name.as_str())
                     || !self.body_members.contains_key(&property.item_range)
                 {
                     return None;
@@ -336,8 +448,26 @@ impl<'source> FileScopes<'source> {
                 {
                     return None;
                 }
-                let identity =
-                    local_group_identity(anchors.get(name)?, property.declaration_ordinal)?;
+                let original = anchors.get(name)?;
+                if nested.is_none()
+                    && binding.syntax_element_kind == Some("variable_declarator")
+                    && (bound.local.contains(&binding_name)
+                        || bound.required.contains(&binding_name))
+                    && quoted_private_property(property, file.source)
+                {
+                    // The key has no checked owner, so only the lexical declaration keeps the name.
+                    physical.insert(
+                        name.to_owned(),
+                        BTreeMap::from([(binding.declaration_ordinal, original.clone())]),
+                    );
+                    return None;
+                }
+                if !bound.local.contains(&binding_name)
+                    || !ordinary_private_property(property, file.source)
+                {
+                    return None;
+                }
+                let identity = local_group_identity(original, property.declaration_ordinal)?;
                 Some((
                     property.item_range,
                     (name, property.declaration_ordinal, identity, nested),
@@ -362,7 +492,6 @@ impl<'source> FileScopes<'source> {
             &nested,
         );
         let mut occupied = anchors.values().cloned().collect::<BTreeSet<_>>();
-        let mut physical = BTreeMap::new();
         for (range, (name, ordinal, identity, _)) in candidates {
             if accepted.contains(&range) && occupied.insert(identity.clone()) {
                 repeated.remove(name);
@@ -379,8 +508,10 @@ impl<'source> FileScopes<'source> {
         repeated: &BTreeSet<&str>,
         anchors: &BTreeMap<String, SymbolId>,
     ) -> ScopedIdentityAnchors {
+        let language = file.syntax.language().name.as_str();
+        let typed = language == "typescript";
         if repeated.is_empty()
-            || file.syntax.language().name != "javascript"
+            || !matches!(language, "javascript" | "typescript")
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -395,9 +526,10 @@ impl<'source> FileScopes<'source> {
             }
         }
         candidates.retain(|_, group| {
-            group
-                .iter()
-                .all(|symbol| ordinary_private_property(symbol, file.source))
+            group.iter().all(|symbol| {
+                (!typed || symbol.syntax_element_kind == Some("pair"))
+                    && ordinary_private_property(symbol, file.source)
+            })
         });
         let Some(facts) = file
             .syntax
@@ -415,9 +547,15 @@ impl<'source> FileScopes<'source> {
                 let Some(row) = self.body_members.get(&declaration.item_range) else {
                     continue;
                 };
-                if self.of(declaration, file) != Scope::Body(row.body, false)
-                    || !owners.proves_body(declaration, row)
-                {
+                if self.of(declaration, file) != Scope::Body(row.body, false) {
+                    continue;
+                }
+                let proven = if typed {
+                    owners.proves_typed_method_argument(declaration, row)
+                } else {
+                    owners.proves_body(declaration, row)
+                };
+                if !proven {
                     continue;
                 }
                 groups
@@ -449,23 +587,25 @@ impl<'source> FileScopes<'source> {
                 scoped.insert(name.to_owned(), overrides);
             }
         }
-        self.scope_initialized_properties(
-            file,
-            facts,
-            anchors,
-            &owners,
-            &mut occupied,
-            &mut scoped,
-        );
-        self.scope_nested_properties(file, repeated, anchors, &mut occupied, &mut scoped);
-        self.scope_named_function_arguments(
-            file,
-            repeated,
-            anchors,
-            &owners,
-            &mut occupied,
-            &mut scoped,
-        );
+        if !typed {
+            self.scope_initialized_properties(
+                file,
+                facts,
+                anchors,
+                &owners,
+                &mut occupied,
+                &mut scoped,
+            );
+            self.scope_nested_properties(file, repeated, anchors, &mut occupied, &mut scoped, None);
+            self.scope_named_function_arguments(
+                file,
+                repeated,
+                anchors,
+                &owners,
+                &mut occupied,
+                &mut scoped,
+            );
+        }
         scoped
     }
 
@@ -477,6 +617,7 @@ impl<'source> FileScopes<'source> {
         anchors: &BTreeMap<String, SymbolId>,
         occupied: &mut BTreeSet<SymbolId>,
         scoped: &mut ScopedIdentityAnchors,
+        mut placed_parents: Option<&mut BTreeSet<ByteRange>>,
     ) {
         let properties = file
             .syntax
@@ -525,7 +666,10 @@ impl<'source> FileScopes<'source> {
         }
         // Parent pairs start before their literal's members.
         for (parent, child, body, array) in members.into_values() {
-            if counts.get(&(body, child.name.as_str())) != Some(&1)
+            if placed_parents
+                .as_ref()
+                .is_some_and(|parents| !parents.contains(&parent.item_range))
+                || counts.get(&(body, child.name.as_str())) != Some(&1)
                 || scoped
                     .get(&child.qualified_name)
                     .is_some_and(|group| group.contains_key(&child.declaration_ordinal))
@@ -555,6 +699,9 @@ impl<'source> FileScopes<'source> {
                 continue;
             };
             if occupied.insert(id.clone()) {
+                if let Some(parents) = placed_parents.as_mut() {
+                    parents.insert(child.item_range);
+                }
                 scoped
                     .entry(child.qualified_name.clone())
                     .or_default()
@@ -804,7 +951,9 @@ impl<'source> FileScopes<'source> {
         withheld: &BTreeSet<&str>,
         anchors: &BTreeMap<String, SymbolId>,
     ) -> ScopedIdentityAnchors {
-        if file.syntax.language().name != "javascript"
+        let language = file.syntax.language().name.as_str();
+        let typed = language == "typescript";
+        if !matches!(language, "javascript" | "typescript")
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -829,6 +978,13 @@ impl<'source> FileScopes<'source> {
                 }) {
                     return None;
                 }
+                if typed
+                    && !declarations
+                        .iter()
+                        .any(|declaration| self.checked_for_initializer(file, declaration))
+                {
+                    return None;
+                }
                 let original = anchors.get(name)?;
                 let groups = self.lexical_groups(file, &declarations)?;
                 if groups.len() < 2 {
@@ -847,6 +1003,27 @@ impl<'source> FileScopes<'source> {
                 Some((name.to_owned(), exact))
             })
             .collect()
+    }
+
+    /// A lexical binding whose captured scope starts at its traditional loop header.
+    fn checked_for_initializer(
+        &self,
+        file: &SelectedFile<'source>,
+        declaration: &SyntaxSymbol,
+    ) -> bool {
+        if declaration.syntax_element_kind != Some("variable_declarator") {
+            return false;
+        }
+        self.checked_lexical_scope(file, declaration)
+            .filter(|scope| scope.encloses(declaration.item_range))
+            .and_then(|scope| {
+                let start = usize::try_from(scope.start).ok()?;
+                let end = usize::try_from(declaration.item_range.start).ok()?;
+                // The syntax-owned scope includes the header's punctuation.
+                file.source.get(start..end)
+            })
+            .and_then(|prefix| prefix.strip_prefix("for"))
+            .is_some_and(|header| header.trim_start().starts_with('('))
     }
 
     /// Names the same property separately when the source writes distinct union branches.
@@ -1222,6 +1399,8 @@ struct LiteralOwners<'source> {
     calls: BTreeMap<u64, Vec<&'source StaticCall>>,
     bound_calls: BTreeSet<ByteRange>,
     returned: BTreeMap<ByteRange, Option<&'source str>>,
+    object_methods: BTreeMap<ByteRange, &'source SyntaxSymbol>,
+    function_initializers: BTreeMap<ByteRange, &'source SyntaxSymbol>,
     array_initializers: BTreeMap<&'source str, ByteRange>,
     assigned_arrays: BTreeMap<ByteRange, &'source str>,
     assigned_literal_bodies: BTreeMap<ByteRange, &'source str>,
@@ -1249,7 +1428,6 @@ impl<'source> LiteralOwners<'source> {
         let unique = unique_declarations(symbols);
         let functions = literal_callable_owners(&unique, facts, anchors, &values);
         let object_methods = literal_object_method_owners(&unique, facts, anchors);
-        let array_initializers = array_literal_owners(file, &unique, anchors);
         let mut initializers = BTreeMap::new();
         for function in functions.values() {
             let range = match function.syntax_element_kind {
@@ -1323,10 +1501,44 @@ impl<'source> LiteralOwners<'source> {
                 .map(|&(_, _, call)| call)
                 .collect(),
             returned: returned_literal_owners(&functions, &object_methods, facts),
-            array_initializers,
+            object_methods: object_methods
+                .into_values()
+                .map(|method| (method.item_range, method))
+                .collect(),
+            function_initializers: literal_receiver_initializers(
+                &unique,
+                anchors,
+                &receiver_scopes,
+            ),
+            array_initializers: array_literal_owners(file, &unique, anchors),
             assigned_arrays,
             assigned_literal_bodies,
         }
+    }
+
+    /// Requires the direct argument and its nearest placed class method.
+    fn proves_typed_method_argument(
+        &self,
+        property: &SyntaxSymbol,
+        member: &StaticBodyMember,
+    ) -> bool {
+        let Some((_, Some(method))) = self.enclosing.resolve(member.body.start, member.body.end)
+        else {
+            return false;
+        };
+        method.syntax_element_kind == Some("method_definition")
+            && property.container.as_deref() == Some(method.qualified_name.as_str())
+            && self.calls.get(&member.holder.end).is_some_and(|calls| {
+                calls.iter().any(|call| {
+                    call.callee == StaticCallee::Direct
+                        && call.callee_range.end <= member.holder.start
+                        && call.range.encloses(member.holder)
+                        && method
+                            .body_range
+                            .is_some_and(|body| body.encloses(call.range))
+                        && !self.bound_calls.contains(&call.range)
+                })
+            })
     }
 
     fn proves_body(&self, property: &SyntaxSymbol, member: &StaticBodyMember) -> bool {
@@ -1556,6 +1768,33 @@ fn closed_callable_scope(facts: &StaticFacts, symbol: &SyntaxSymbol) -> Option<B
     .then_some(callable)
 }
 
+/// Matches a placed callable variable to the parser's exact receiver-bearing initializer.
+fn literal_receiver_initializers<'source>(
+    unique: &BTreeMap<&'source str, Option<&'source SyntaxSymbol>>,
+    anchors: &BTreeMap<String, SymbolId>,
+    scopes: &BTreeSet<ByteRange>,
+) -> BTreeMap<ByteRange, &'source SyntaxSymbol> {
+    unique
+        .values()
+        .flatten()
+        .copied()
+        .filter_map(|owner| {
+            let body = owner.body_range?;
+            (callable_variable(owner)
+                && owner.item_range.encloses(body)
+                && scopes.contains(&body)
+                && anchors.contains_key(&owner.qualified_name))
+            .then_some((body, owner))
+        })
+        .collect()
+}
+
+fn callable_variable(symbol: &SyntaxSymbol) -> bool {
+    symbol.syntax_element_kind == Some("variable_declarator")
+        && symbol.kind == "variable"
+        && symbol.kinds.contains(&SymbolKind::Callable)
+}
+
 /// Names a placed method whose literal is the entire value of one checked declaration.
 fn literal_object_method_owners<'source>(
     unique: &BTreeMap<&'source str, Option<&'source SyntaxSymbol>>,
@@ -1671,6 +1910,20 @@ fn ordinary_private_property(symbol: &SyntaxSymbol, source: &str) -> bool {
         source.get(start..end)
     });
     name.is_some_and(|name| name == symbol.name && !name.contains(['"', '\'', '`']))
+}
+
+fn quoted_private_property(symbol: &SyntaxSymbol, source: &str) -> bool {
+    if symbol.kind != "property" || symbol.kinds.contains(&SymbolKind::Public) {
+        return false;
+    }
+    symbol.name_range.is_some_and(|range| {
+        let spelling = usize::try_from(range.start)
+            .ok()
+            .zip(usize::try_from(range.end).ok())
+            .and_then(|(start, end)| source.get(start..end));
+        spelling.is_some_and(|name| name.starts_with(['\'', '"']))
+            && binding_name(source, range).as_deref() == Some(symbol.name.as_str())
+    })
 }
 
 /// Whether a type literal or an interface declares the member.

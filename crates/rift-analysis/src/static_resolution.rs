@@ -4,6 +4,7 @@ mod external;
 mod javascript;
 mod javascript_callbacks;
 mod javascript_edges;
+pub(crate) use javascript_edges::commonjs_literal_require;
 mod javascript_exports;
 mod javascript_member_callbacks;
 mod javascript_members;
@@ -16,6 +17,7 @@ mod rust;
 #[cfg(test)]
 mod tests;
 mod typescript_inline_imports;
+mod typescript_property_selectors;
 
 use javascript_parameters::{ParameterReads, ScopedParameterReads};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -80,6 +82,14 @@ pub(crate) struct StaticResolution {
     pub(crate) python_variadic_start: Option<usize>,
     /// First generated initializer keyword reference, after earlier references.
     pub(crate) python_initializer_start: Option<usize>,
+    /// First keyword reference to a generated dataclass field.
+    pub(crate) python_dataclass_initializer_start: Option<usize>,
+    /// Primary Calls retained for the last initializer pass.
+    pub(crate) pending_dataclass_calls: Vec<(ProjectPath, usize, python_edges::InitializerCalls)>,
+    /// First Read of a target written in a Python assignment expression.
+    pub(crate) python_assignment_expression_start: Option<usize>,
+    /// First Read of a parameter declared by a Python lambda.
+    pub(crate) python_lambda_parameter_start: Option<usize>,
     /// First reference inside a compound Python string annotation.
     pub(crate) python_quoted_type_start: Option<usize>,
     pub(crate) python_overload_parameter_start: Option<usize>,
@@ -116,6 +126,8 @@ pub(crate) struct StaticResolution {
         BTreeMap<rift_core::SourceUnitId, Vec<StaticCall>>,
     /// First member reference through a checked call-result assignment.
     pub(crate) javascript_assigned_member_start: Option<usize>,
+    /// First read of a property selected from a returned JavaScript object.
+    pub(crate) javascript_call_object_selector_start: Option<usize>,
     /// Member sites that the ordinary pass could not place.
     pub(crate) javascript_assigned_members:
         BTreeMap<rift_core::SourceUnitId, Vec<javascript::AssignedMemberSite>>,
@@ -147,6 +159,8 @@ pub(crate) struct StaticResolution {
     pub(crate) rust_parent_module_start: Option<usize>,
     /// First reference from a written TypeScript export selector to a local declaration.
     pub(crate) typescript_local_export_start: Option<usize>,
+    /// First checked local export selector inside a declaration namespace.
+    pub(crate) typescript_namespace_local_export_start: Option<usize>,
     /// First internal and external Read of an established Python call receiver.
     pub(crate) python_value_qualifier_start: Option<(usize, usize)>,
     /// Class qualifier Reads awaiting remaining edge capacity.
@@ -168,6 +182,12 @@ pub(crate) struct StaticResolution {
     pub(crate) typescript_incomplete_local_export_start: Option<usize>,
     /// First checked type occurrence at a relative inline import qualifier.
     pub(crate) typescript_inline_import_type_start: Option<usize>,
+    /// First appended written TypeScript declaration property selector.
+    pub(crate) typescript_property_selector_start: Option<usize>,
+    /// First references emitted by a checked closed object selector.
+    pub(crate) typescript_keyof_member_start: Option<usize>,
+    /// First references emitted from a checked conditional true branch.
+    pub(crate) typescript_conditional_keyof_member_start: Option<usize>,
     /// First module edge at a checked inline import specifier.
     pub(crate) typescript_inline_import_module_start: Option<usize>,
     /// First checked reference at a TypeScript enum qualifier.
@@ -422,6 +442,13 @@ fn resolve_by<'source>(
     index.resolve_typescript_namespace_type_uses(&mut work, &mut resolution);
     index.resolve_javascript_wrapped_arrow_reads(&mut work, &mut resolution);
     index.resolve_typescript_enum_qualifiers(&mut work, &mut resolution);
+    index.resolve_javascript_call_object_selectors(&mut work, &mut resolution);
+    index.resolve_typescript_namespace_local_exports(&mut work, &mut resolution);
+    index.resolve_python_dataclass_keywords(&mut work, &mut resolution);
+    index.resolve_python_assignment_expression_reads(&mut work, &mut resolution);
+    let keyof = index.resolve_typescript_property_selectors(&mut work, &mut resolution);
+    index.resolve_python_lambda_parameter_reads(&mut work, &mut resolution);
+    index.resolve_keyof_members(keyof, &mut work, &mut resolution);
     resolution.exhausted = work.exhausted || index.edge_python_classes.ended;
     resolution.ended |= resolution.exhausted;
     resolution
@@ -885,7 +912,9 @@ struct File<'source> {
     javascript_shorthand_parameters: BTreeMap<ByteRange, EcmaScriptParameter<'source>>,
     /// Supplemental parameter witnesses do not participate in primary binding lookup.
     python_parameters: BTreeMap<ByteRange, Option<&'source SyntaxSymbol>>,
+    python_lambda_parameters: BTreeMap<ByteRange, Option<&'source SyntaxSymbol>>,
     python_loop_bindings: BTreeMap<ByteRange, Option<&'source SyntaxSymbol>>,
+    python_assignment_expression_bindings: BTreeMap<ByteRange, Option<&'source SyntaxSymbol>>,
     has_python_property_receiver: bool,
     python_comprehension_bindings: BTreeMap<ByteRange, &'source SyntaxSymbol>,
     classes: EnclosingDefinitions<&'source SyntaxSymbol>,
@@ -1077,7 +1106,9 @@ impl<'source> File<'source> {
             typescript_method_type_parameters: BTreeMap::new(),
             javascript_shorthand_parameters: BTreeMap::new(),
             python_parameters: BTreeMap::new(),
+            python_lambda_parameters: BTreeMap::new(),
             python_loop_bindings: BTreeMap::new(),
+            python_assignment_expression_bindings: BTreeMap::new(),
             has_python_property_receiver: false,
             python_comprehension_bindings: BTreeMap::new(),
             classes: EnclosingDefinitions::new([]),
@@ -1361,6 +1392,34 @@ impl<'source> File<'source> {
         Some(())
     }
 
+    fn index_python_package_binding(
+        &mut self,
+        symbol: &'source SyntaxSymbol,
+        name: ByteRange,
+        admitted: bool,
+    ) -> bool {
+        if symbol.is_python_lambda_parameter() {
+            self.python_lambda_parameters
+                .insert(name, admitted.then_some(symbol));
+        } else if self.document.facts.language().name == "python" && symbol.is_python_parameter() {
+            self.has_python_property_receiver |= admitted && symbol.is_python_property_receiver();
+            self.python_parameters
+                .insert(name, admitted.then_some(symbol));
+        } else if symbol.is_python_loop_binding() {
+            self.python_loop_bindings
+                .insert(name, admitted.then_some(symbol));
+        } else if symbol.is_python_assignment_expression_binding() {
+            self.python_assignment_expression_bindings
+                .insert(name, admitted.then_some(symbol));
+        } else if symbol.is_python_comprehension_binding() {
+            self.python_comprehension_bindings
+                .extend(admitted.then_some((name, symbol)));
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn index_package_binding(
         &mut self,
         symbol: &'source SyntaxSymbol,
@@ -1383,17 +1442,10 @@ impl<'source> File<'source> {
             self.rust_local_count +=
                 usize::from(admitted && !symbol.is_rust_explicit_local_binding());
         } else if let Some(name) = symbol.name_range {
-            if self.document.facts.language().name == "python" && symbol.is_python_parameter() {
-                self.has_python_property_receiver |=
-                    admitted && symbol.is_python_property_receiver();
-                self.python_parameters
-                    .insert(name, admitted.then_some(symbol));
-            } else if symbol.is_python_loop_binding() {
-                self.python_loop_bindings
-                    .insert(name, admitted.then_some(symbol));
-            } else if admitted && symbol.is_python_comprehension_binding() {
-                self.python_comprehension_bindings.insert(name, symbol);
-            } else if admitted && symbol.is_typescript_type_parameter() {
+            if self.index_python_package_binding(symbol, name, admitted) {
+                return;
+            }
+            if admitted && symbol.is_typescript_type_parameter() {
                 self.typescript_type_parameters.insert(name, symbol);
             } else if admitted && symbol.is_javascript_wrapped_parameter() {
                 self.javascript_wrapped_parameters.insert(name, symbol);
@@ -1687,7 +1739,12 @@ impl<'source> File<'source> {
 
     fn has_python_local_reads(&self) -> bool {
         self.facts.python_local_reads().iter().any(|(_, name)| {
-            if self.python_loop_bindings.contains_key(name) {
+            if self.python_loop_bindings.contains_key(name)
+                || self.python_lambda_parameters.contains_key(name)
+                || self
+                    .python_assignment_expression_bindings
+                    .contains_key(name)
+            {
                 return false;
             }
             match self.python_parameters.get(name) {
@@ -1985,6 +2042,7 @@ struct Index<'source> {
     /// The classes that declare a member, by the member's name.
     python_members: python_edges::MemberOwners<'source>,
     python_writes: BTreeMap<&'source str, Vec<(&'source str, ByteRange)>>,
+    has_dataclass_import: bool,
     syntax_publication: rift_core::ProviderRevision,
     unavailable_sources: usize,
     /// Budget every file pass consumed, joined or not.
@@ -2049,6 +2107,7 @@ impl<'source> Index<'source> {
         }
         let edge_python = python_edges::EdgePythonModules::build_edge(&files, work)?;
         let mut python_writes = BTreeMap::<_, Vec<_>>::new();
+        let mut has_dataclass_import = false;
         for file in files
             .values()
             .filter(|file| file.document.facts.language().name == "python")
@@ -2062,6 +2121,8 @@ impl<'source> Index<'source> {
                         .entry(file.text(binding.name)?)
                         .or_default()
                         .push((file.document.path.as_str(), receiver));
+                } else if let StaticBindingKind::PythonImport { module, .. } = binding.kind {
+                    has_dataclass_import |= file.text(module) == Some("dataclasses");
                 }
             }
         }
@@ -2084,6 +2145,7 @@ impl<'source> Index<'source> {
             python_aliases: python_edges::ClassAliases::default(),
             python_members: python_edges::MemberOwners::default(),
             python_writes,
+            has_dataclass_import,
             syntax_publication: syntax_publication?,
             unavailable_sources,
             #[cfg(test)]
@@ -2352,18 +2414,29 @@ impl<'source> Index<'source> {
                 continue;
             };
             Self::resolve_python_shared_file_work(
-                site,
+                site.file,
+                &mut site.remaining,
                 work,
                 resolution,
                 |file, work, resolution| {
-                    self.python_initializer_keywords(file, &calls, work, resolution);
+                    self.python_initializer_keywords(
+                        file,
+                        &calls,
+                        python_edges::InitializerLibrary::Attrs,
+                        work,
+                        resolution,
+                    );
                 },
             );
+            if self.has_dataclass_import {
+                site.initializers = Some(calls);
+            }
         }
         resolution.python_quoted_type_start = Some(resolution.occurrences.len());
         for site in pending.values_mut().filter(|site| site.quoted_types) {
             Self::resolve_python_shared_file_work(
-                site,
+                site.file,
+                &mut site.remaining,
                 work,
                 resolution,
                 |file, work, resolution| {
@@ -2374,13 +2447,25 @@ impl<'source> Index<'source> {
         resolution.python_overload_parameter_start = Some(resolution.occurrences.len());
         for site in pending.values_mut().filter(|site| site.overload_reads) {
             Self::resolve_python_shared_file_work(
-                site,
+                site.file,
+                &mut site.remaining,
                 work,
                 resolution,
                 |file, work, resolution| {
                     self.python_overload_parameter_reads(file, work, resolution);
                 },
             );
+        }
+        if self.has_dataclass_import {
+            resolution
+                .pending_dataclass_calls
+                .extend(pending.into_values().filter_map(|site| {
+                    Some((
+                        site.file.document.path.clone(),
+                        site.remaining,
+                        site.initializers?,
+                    ))
+                }));
         }
         #[cfg(test)]
         self.performed.fetch_add(
@@ -2390,18 +2475,19 @@ impl<'source> Index<'source> {
     }
 
     fn resolve_python_shared_file_work(
-        site: &mut PendingPythonReferences<'_, 'source>,
+        file: &File<'source>,
+        remaining: &mut usize,
         work: &mut Work,
         resolution: &mut StaticResolution,
         resolve: impl FnOnce(&File<'source>, &mut Work, &mut StaticResolution),
     ) {
         let left = work.budget.remaining();
-        let budget = left.min(site.remaining);
+        let budget = left.min(*remaining);
         let mut pending_work = Work::new(budget);
-        resolve(site.file, &mut pending_work, resolution);
+        resolve(file, &mut pending_work, resolution);
         let used = budget.saturating_sub(pending_work.budget.remaining());
         work.budget = LoopBudget::new(left.saturating_sub(used));
-        site.remaining = site.remaining.saturating_sub(used);
+        *remaining = remaining.saturating_sub(used);
         resolution.ended |= pending_work.exhausted;
     }
 

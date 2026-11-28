@@ -182,6 +182,133 @@ fn checked_commonjs_export_object_values_keep_their_literal_imports() {
 }
 
 #[test]
+fn declaration_imports_follow_a_written_typescript_extension_to_its_declaration() {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","types":"./index.d.ts"}"#;
+    const SOURCE: &str = concat!(
+        "import type { Item as Local } from './relay.ts';\n",
+        "import type { Entry } from './actual.ts';\n",
+        "import type { View } from './view.tsx';\n",
+        "import type { Module } from './typed.mts';\n",
+        "import type { Common } from './typed.cts';\n",
+        "import type { Mismatch } from './mismatch.mts';\n",
+        "export type Result = Local | Entry | View | Module | Common | Mismatch;\n",
+    );
+    let collected = internal_modules::analyze(
+        MANIFEST,
+        &[
+            ("index.d.ts", SOURCE),
+            ("relay.d.ts", "export * from './leaf.ts';"),
+            ("leaf.d.ts", "export interface Item { size: number; }"),
+            ("actual.ts", "export interface Entry { actual: true; }"),
+            ("actual.d.ts", "export interface Entry { actual: false; }"),
+            ("view.d.ts", "export interface View { kind: 0; }"),
+            ("typed.d.mts", "export interface Module { kind: 1; }"),
+            ("typed.d.cts", "export interface Common { kind: 2; }"),
+            ("mismatch.d.ts", "export interface Mismatch { kind: 3; }"),
+        ],
+    );
+    let publication = collected.publication();
+    publication.validate_facts().expect("valid package facts");
+    let source = publication
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == "index.d.ts")
+        .expect("chosen type entry");
+    for (selector, target, name) in [
+        ("Local", "leaf.d.ts", "/Item"),
+        ("Entry", "actual.ts", "/Entry"),
+        ("View", "view.d.ts", "/View"),
+        ("Module", "typed.d.mts", "/Module"),
+        ("Common", "typed.d.cts", "/Common"),
+    ] {
+        let target_unit = publication
+            .units
+            .iter()
+            .find(|unit| unit.path.0 == target)
+            .expect("shipped target");
+        let target = publication
+            .declarations
+            .iter()
+            .find(|row| row.unit == target_unit.unit && row.symbol.as_str().ends_with(name))
+            .expect("exact target declaration");
+        let start = SOURCE.find(selector).expect("written import selector");
+        assert!(
+            publication.edges.iter().any(|edge| {
+                edge.kinds == [EdgeKind::Imports]
+                    && edge.to == target.symbol
+                    && edge.occurrence.as_ref().is_some_and(|site| {
+                        site.unit == source.unit
+                            && site.range == module_runtime_range(start, selector)
+                    })
+            }),
+            "missing import selector {selector}"
+        );
+    }
+    let literal = "'./relay.ts'";
+    let start = SOURCE.find(literal).expect("written import specifier");
+    assert!(publication.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Imports]
+            && edge.to.as_str().ends_with("relay.d.ts")
+            && edge.occurrence.as_ref().is_some_and(|site| {
+                site.unit == source.unit && site.range == module_runtime_range(start, literal)
+            })
+    }));
+    let start = SOURCE.find("Mismatch").expect("wrong extension");
+    assert!(!publication.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Imports]
+            && edge.occurrence.as_ref().is_some_and(|site| {
+                site.unit == source.unit && site.range == module_runtime_range(start, "Mismatch")
+            })
+    }));
+}
+
+#[test]
+fn typescript_quoted_member_signatures_keep_the_written_name() {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","types":"./index.d.mts"}"#;
+    const SOURCE: &str = concat!(
+        "export interface Visitor {\n",
+        "  \"item:exit\"?: (name: string) => void;\n",
+        "  'item:enter'(name: string): void;\n",
+        "  '\\u0041'?: string;\n",
+        "}\n",
+    );
+    let collected = internal_modules::analyze(MANIFEST, &[("index.d.mts", SOURCE)]);
+    let publication = collected.publication();
+    publication.validate_facts().expect("valid package facts");
+    for (name, written) in [
+        ("item:exit", "\"item:exit\"?: (name: string) => void"),
+        ("item:enter", "'item:enter'(name: string): void"),
+    ] {
+        let declaration = publication
+            .declarations
+            .iter()
+            .find(|row| row.source == written)
+            .expect("written member signature");
+        let identity = rift_protocol::identity::SymbolIdentity::parse(declaration.symbol.as_str())
+            .expect("checked member identity");
+        assert_eq!(
+            identity.qualified_path().last().map(String::as_str),
+            Some(name)
+        );
+        assert_eq!(
+            declaration.range,
+            module_runtime_range(
+                SOURCE.find(written).expect("exact property source"),
+                written
+            )
+        );
+    }
+    assert!(
+        publication
+            .declarations
+            .iter()
+            .all(|row| !row.symbol.as_str().ends_with("/A"))
+    );
+}
+
+#[test]
 fn typescript_selectors_reference_uniquely_imported_declarations() {
     const MANIFEST: &str =
         r#"{"name":"beacon","version":"1.0.0","type":"module","types":"./index.d.ts"}"#;
@@ -836,7 +963,7 @@ fn typescript_local_export_references_follow_existing_package_edges() {
                 &files,
                 &semantics,
                 limits,
-                &BTreeSet::new(),
+                &super::super::namespace::typescript::JavaScriptModulePaths::default(),
             )
             .expect("bounded module references");
         assert_eq!(records.edges.len(), prior.len() + extra);
@@ -4073,6 +4200,113 @@ fn non_entry_javascript_member_calls_keep_separate_argument_properties() {
 }
 
 #[test]
+fn quoted_indirect_argument_key_keeps_the_module_binding_and_its_read() {
+    const SOURCE: &str = concat!(
+        "var local = require('./');\n",
+        "var worker = require('worker-fixture');\n",
+        "jobs.add('check', function () { worker.read(); })\n",
+        "    .finish({ 'worker': true });\n",
+    );
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"commonjs","main":"./index.js"}"#;
+    let independent = SOURCE.replace("'worker':", "'enabled':");
+    for source in [&independent, SOURCE] {
+        let collected = fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![("index.js", "exports.ready = true;"), ("runner.js", source)],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("checked package");
+        let publication = collected.publication();
+        publication.validate_facts().expect("valid package facts");
+        let binding = "worker = require('worker-fixture')";
+        let start = source.find(binding).expect("written local");
+        let declaration = publication
+            .declarations
+            .iter()
+            .find(|row| {
+                row.symbol.as_str().ends_with("/worker")
+                    && row.source == binding
+                    && row.range == module_runtime_range(start, binding)
+            })
+            .expect("original exact local identity");
+        let start = source.find("worker.read()").expect("written receiver");
+        assert!(
+            publication.edges.iter().any(|edge| {
+                edge.to == declaration.symbol
+                    && edge.kinds == [EdgeKind::Reads]
+                    && edge.occurrence.as_ref().is_some_and(|site| {
+                        site.unit == declaration.unit
+                            && site.range == module_runtime_range(start, "worker")
+                    })
+            }),
+            "missing receiver read in {source}"
+        );
+        assert!(
+            publication
+                .declarations
+                .iter()
+                .all(|row| { row.symbol != declaration.symbol || row.source == binding })
+        );
+    }
+}
+
+#[test]
+fn class_method_arguments_keep_written_properties_beside_local_names() {
+    const SOURCE: &str = concat!(
+        "export class Builder {\n",
+        "  convert(input) {\n",
+        "    switch (input) {\n",
+        "      case 0: {\n",
+        "        const mode = 'early';\n",
+        "        return this.wrap(input, { mode, length: 1 });\n",
+        "      }\n",
+        "      case 1: {\n",
+        "        const mode = 'late';\n",
+        "        return this.wrap(input, { mode: mode, length: 2 });\n",
+        "      }\n",
+        "      case 2: return this.wrap(input, { mode: 'fallback', length: 3 });\n",
+        "      case 3: return this['wrap'](input, { mode: 'computed' });\n",
+        "      default: return this.wrap(input, { mode: 'skip', mode: 'duplicate' });\n",
+        "    }\n",
+        "  }\n",
+        "  wrap(input, options) { return options; }\n",
+        "}\n",
+    );
+    let collected = non_entry_lexical_binding_analysis(SOURCE, 64);
+    let publication = collected.publication();
+    publication.validate_facts().expect("valid package facts");
+    assert!(
+        publication
+            .declarations
+            .iter()
+            .any(|row| row.source == "length: 1")
+    );
+    let mut identities = BTreeSet::new();
+    for (witness, member) in [
+        ("mode, length", "mode"),
+        ("mode: mode", "mode: mode"),
+        ("mode: 'fallback'", "mode: 'fallback'"),
+    ] {
+        let start = SOURCE.find(witness).expect("written member");
+        let property = publication
+            .declarations
+            .iter()
+            .find(|row| row.source == member && row.range == module_runtime_range(start, member))
+            .expect("physical class method argument");
+        assert!(property.symbol.as_str().contains("/Builder/convert/"));
+        assert!(identities.insert(&property.symbol));
+    }
+    assert!(publication.declarations.iter().all(|row| {
+        !matches!(
+            row.source.as_str(),
+            "mode: 'skip'" | "mode: 'duplicate'" | "mode: 'computed'"
+        )
+    }));
+}
+
+#[test]
 fn non_entry_class_methods_keep_properties_of_returned_call_arguments() {
     const SOURCE: &str = concat!(
         "export class Builder {\n",
@@ -5938,6 +6172,295 @@ fn javascript_nested_array_elements_keep_checked_property_owners() {
 }
 
 #[test]
+fn javascript_uses_the_value_of_a_written_string_property_key() {
+    const SOURCE: &str = concat!(
+        "const selector = 'hidden';\n",
+        "export const settings = { 'fresh': 1, \"cache-size\": 2, [selector]: 3 };\n",
+        "export class Meter { \"rotate\"() { return 1; } }\n",
+        "export function sample() {\n",
+        "  return [settings.fresh, settings['fresh'], settings['cache-size']];\n",
+        "}\n",
+    );
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![("index.js", SOURCE)],
+        None,
+        Some((
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","type":"module","exports":"./index.js"}"#,
+        )),
+    )
+    .expect("checked package");
+    let publication = result.publication();
+    publication.validate_facts().expect("valid package facts");
+    let declaration = |source: &str, name: &str| {
+        let offset = SOURCE.find(source).expect("written declaration");
+        let row = publication
+            .declarations
+            .iter()
+            .find(|row| {
+                row.source == source
+                    && row.source_complete
+                    && row.range == module_runtime_range(offset, source)
+            })
+            .expect("exact source declaration");
+        assert!(row.symbol.as_str().ends_with(&format!("/{name}")));
+        assert!(
+            publication
+                .objects
+                .iter()
+                .any(|object| { object.id.as_ref() == Some(&row.symbol) && object.name == name })
+        );
+        row
+    };
+    let fresh = declaration("'fresh': 1", "fresh");
+    let size = declaration("\"cache-size\": 2", "cache-size");
+    declaration("\"rotate\"() { return 1; }", "rotate");
+    for (selector, significant, target) in [
+        ("settings.fresh", "fresh", &fresh.symbol),
+        ("settings['fresh']", "fresh", &fresh.symbol),
+        ("settings['cache-size']", "cache-size", &size.symbol),
+    ] {
+        let offset = SOURCE.find(selector).expect("written read")
+            + selector.find(significant).expect("written property");
+        let range = module_runtime_range(offset, significant);
+        assert!(
+            publication.edges.iter().any(|edge| {
+                &edge.to == target
+                    && edge.occurrence.as_ref().is_some_and(|site| {
+                        site.range.start <= range.start && range.end <= site.range.end
+                    })
+            }),
+            "written read {selector}"
+        );
+    }
+    assert!(
+        publication
+            .objects
+            .iter()
+            .all(|object| object.name != "hidden")
+    );
+}
+
+#[test]
+fn javascript_keeps_written_module_arrow_getter_properties_beside_a_reassignment() {
+    const SOURCE: &str = concat!(
+        "import { install } from './helper.js';\n",
+        "let entry;\n",
+        "install({ entry: () => entry });\n",
+        "install({ entry: () => entry, flag: true });\n",
+        "install({ nested: { entry: () => entry } });\n",
+        "install({ entry: () => entry, entry: () => entry });\n",
+        "entry = () => 1;\n",
+    );
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![
+            ("index.js", "export const root = true;"),
+            ("helper.js", "export function install() {}"),
+            ("register.js", SOURCE),
+        ],
+        None,
+        Some((
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","type":"module","exports":"./index.js"}"#,
+        )),
+    )
+    .expect("checked package");
+    let publication = result.publication();
+    publication.validate_facts().expect("valid package facts");
+    let unit = publication
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == "register.js" && unit.source_complete)
+        .expect("retained module");
+    let written = "entry: () => entry";
+    let retained = SOURCE
+        .match_indices(written)
+        .map(|(offset, _)| {
+            publication.declarations.iter().find(|row| {
+                row.unit == unit.unit
+                    && row.source == written
+                    && row.range == module_runtime_range(offset, written)
+            })
+        })
+        .collect::<Vec<_>>();
+    let first = retained[0].expect("first independent getter property");
+    let second = retained[1].expect("second independent getter property");
+    assert_ne!(first.symbol, second.symbol);
+    assert!(retained[3..].iter().all(Option::is_none));
+}
+
+#[test]
+fn typescript_follows_declarations_from_an_exact_runtime_export_root() {
+    const ROOT: &str = "export * from './branch/index.js';";
+    const BRANCH: &str = "export { Entry } from './detail.js';";
+    const DETAIL: &str = "export interface Entry { value: number }";
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","exports":{".":"./index.js","./*.js":"./*.js","./*":"./*.js"}}"#;
+    for alternate in [None, Some(("index.ts", "export const alternate = true;"))] {
+        let mut files = vec![
+            ("index.js", "export const runtime = true;"),
+            ("index.d.ts", ROOT),
+            ("branch/index.d.ts", BRANCH),
+            ("branch/detail.d.ts", DETAIL),
+            (
+                "branch/unused.d.ts",
+                "export interface Unused { hidden: boolean }",
+            ),
+        ];
+        files.extend(alternate);
+        let result = fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            files,
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("checked package");
+        let publication = result.publication();
+        publication.validate_facts().expect("valid package facts");
+        let unit = |path| {
+            publication
+                .units
+                .iter()
+                .find(|row| row.path.0 == path && row.source_complete)
+                .expect("retained source")
+        };
+        let detail = unit("branch/detail.d.ts");
+        assert_eq!(detail.source, DETAIL);
+        let found = publication
+            .declarations
+            .iter()
+            .find(|row| row.unit == detail.unit && row.symbol.as_str().ends_with("/Entry"));
+        assert_eq!(found.is_some(), alternate.is_none());
+        if let Some(row) = found {
+            let start = DETAIL.find("interface").expect("written declaration");
+            assert_eq!(row.source, &DETAIL[start..]);
+            assert_eq!(row.range, module_runtime_range(start, &DETAIL[start..]));
+            assert!(publication.declarations.iter().any(|row| {
+                row.unit == detail.unit && row.symbol.as_str().ends_with("/Entry/value")
+            }));
+        }
+        assert!(publication.declarations.iter().any(|row| {
+            row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("/beacon/runtime")
+        }));
+        assert!(
+            publication
+                .declarations
+                .iter()
+                .all(|row| row.unit != unit("branch/unused.d.ts").unit)
+        );
+    }
+}
+
+#[test]
+fn typescript_follows_declarations_from_an_exact_runtime_subpath() {
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","exports":{".":"./index.js","./feature":"./branch/feature.js","./*.js":"./*.js","./*":"./*.js"}}"#;
+    const FEATURE: &str = "export { Detail } from './detail.js';";
+    const LEAF: &str = "export interface Detail { readonly value: number }";
+    for alternate in [
+        None,
+        Some(("branch/feature.ts", "export const separate = true;")),
+    ] {
+        let mut files = vec![
+            ("index.js", "export const entry = true;"),
+            ("branch/feature.js", "export const enabled = true;"),
+            ("branch/feature.d.ts", FEATURE),
+            ("branch/detail.d.ts", LEAF),
+            (
+                "branch/unused.d.ts",
+                "export interface Unused { value: boolean }",
+            ),
+        ];
+        files.extend(alternate);
+        let collected = fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            files,
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("checked runtime subpath");
+        let publication = collected.publication();
+        publication.validate_facts().expect("valid package facts");
+        let unit = |path| {
+            publication
+                .units
+                .iter()
+                .find(|unit| unit.path.0 == path && unit.source_complete)
+                .expect("retained selected source")
+        };
+        let leaf = unit("branch/detail.d.ts");
+        let found = publication
+            .declarations
+            .iter()
+            .find(|row| row.unit == leaf.unit && row.symbol.as_str().ends_with("/Detail"));
+        assert_eq!(found.is_some(), alternate.is_none());
+        if let Some(row) = found {
+            let declaration = LEAF.strip_prefix("export ").expect("written declaration");
+            assert_eq!(
+                row.range,
+                module_runtime_range("export ".len(), declaration)
+            );
+            assert_eq!(row.source, declaration);
+            assert!(publication.declarations.iter().any(|row| {
+                row.unit == unit("branch/feature.d.ts").unit
+                    && row.symbol.as_str().ends_with("/beacon%2Ffeature")
+            }));
+        }
+        assert!(publication.declarations.iter().any(|row| {
+            row.unit == unit("branch/feature.js").unit
+                && row.symbol.as_str().ends_with("/beacon%2Ffeature/enabled")
+        }));
+        assert!(
+            publication
+                .declarations
+                .iter()
+                .all(|row| row.unit != unit("branch/unused.d.ts").unit)
+        );
+    }
+}
+
+#[test]
+fn typescript_keeps_existing_declarations_when_runtime_subpaths_compete() {
+    const SIDE: &str = "export interface Detail { readonly value: number }";
+    for (route, identity) in [
+        (
+            r#""./alternate":"./branch/feature.js""#,
+            "/beacon%2Fbranch%2Ffeature.d.ts/Detail",
+        ),
+        (
+            r#""./alternate":{"types":"./branch/feature.d.ts","default":"./branch/feature.js"}"#,
+            "/beacon%2Falternate/Detail",
+        ),
+    ] {
+        let manifest = format!(
+            r#"{{"name":"beacon","version":"1.0.0","type":"module","exports":{{".":"./index.js","./feature":"./branch/feature.js",{route}}}}}"#,
+        );
+        let collected = fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            vec![
+                ("index.js", "export const entry = true;"),
+                ("branch/feature.js", "export const enabled = true;"),
+                ("branch/feature.d.ts", SIDE),
+            ],
+            None,
+            Some(("package.json", &manifest)),
+        )
+        .expect("checked package");
+        let publication = collected.publication();
+        publication.validate_facts().expect("valid package facts");
+        let declaration = SIDE.strip_prefix("export ").expect("written declaration");
+        assert!(
+            publication.declarations.iter().any(|row| {
+                row.symbol.as_str().ends_with(identity)
+                    && row.source == declaration
+                    && row.range == module_runtime_range("export ".len(), declaration)
+            }),
+            "missing previous declaration for {route}"
+        );
+    }
+}
+
+#[test]
 fn typescript_relative_reexports_keep_checked_declarations_beside_runtime_wildcards() {
     const ROOT: &str = "export { read } from './branch/index.js';";
     const BRANCH: &str = "export * from '../detail';";
@@ -6157,6 +6680,264 @@ fn typescript_relative_imports_keep_checked_declarations_beside_runtime_wildcard
     assert!(publication.declarations.iter().any(|row| {
         row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("/beacon/kept")
     }));
+}
+
+const RUNTIME_PRIVATE_MANIFEST: &str = r#"{"name":"bridge","type":"commonjs"}"#;
+const RUNTIME_PRIVATE_ROOT: &str =
+    "import { start } from '#bridge/start'; export function boot() { return start(); }";
+const RUNTIME_PRIVATE_START: &str = concat!(
+    "const { step } = require('./leaf'); ",
+    "function value(x) { return x; } value(require('./wrapped.cjs')); ",
+    "const { fringe } = require('./other/fringe.cjs'); ",
+    "function opaque(require) { const hidden = require('./hidden.cjs'); return hidden(); } ",
+    "function start() { return step() + fringe(); } exports.start = start;",
+);
+
+fn private_runtime_fixture(root: &str, manifest: &str) -> PackageAnalysis {
+    const MANIFEST: &str = r##"{"name":"beacon","version":"1.0.0","type":"module","exports":"./index.js","imports":{"#bridge/start":"./bundled/start.cjs","#bridge/unused":"./bundled/unused.cjs"}}"##;
+    const LEAF: &str = "function step() { return 2; } exports.step = step;";
+    fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        vec![
+            ("index.js", root),
+            ("bundled/package.json", manifest),
+            ("bundled/start.cjs", RUNTIME_PRIVATE_START),
+            ("bundled/leaf.js", LEAF),
+            ("bundled/wrapped.cjs", "exports.held = function held() {};"),
+            (
+                "bundled/unused.cjs",
+                "exports.unused = function unused() {};",
+            ),
+            (
+                "bundled/hidden.cjs",
+                "exports.hidden = function hidden() {};",
+            ),
+            ("bundled/other/package.json", RUNTIME_PRIVATE_MANIFEST),
+            (
+                "bundled/other/fringe.cjs",
+                "exports.fringe = function fringe() {};",
+            ),
+            ("neighbor/package.json", RUNTIME_PRIVATE_MANIFEST),
+            ("neighbor/index.cjs", LEAF),
+        ],
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("checked package")
+}
+
+#[test]
+fn checked_private_import_keeps_the_runtime_same_manifest_closure() {
+    for (root, manifest, admitted) in [
+        (RUNTIME_PRIVATE_ROOT, RUNTIME_PRIVATE_MANIFEST, true),
+        (RUNTIME_PRIVATE_ROOT, "{", false),
+        ("export function boot() {}", RUNTIME_PRIVATE_MANIFEST, false),
+    ] {
+        let result = private_runtime_fixture(root, manifest);
+        let graph = result.publication();
+        graph.validate_facts().expect("valid package facts");
+        let unit = |path| {
+            &graph
+                .units
+                .iter()
+                .find(|row| row.path.0 == path && row.source_complete)
+                .expect("retained source")
+                .unit
+        };
+        let declaration = |path, name: &str| {
+            graph.declarations.iter().find(|row| {
+                &row.unit == unit(path) && row.symbol.as_str().ends_with(&format!("/{name}"))
+            })
+        };
+        for (path, name) in [
+            ("bundled/start.cjs", "start"),
+            ("bundled/leaf.js", "step"),
+            ("bundled/wrapped.cjs", "held"),
+        ] {
+            let held = declaration(path, name);
+            assert_eq!(held.is_some(), admitted, "{path}");
+            if let Some(held) = held {
+                assert!(held.source_complete && !held.public);
+                let identity = rift_protocol::identity::SymbolIdentity::parse(held.symbol.as_str())
+                    .expect("checked private module identity");
+                assert_eq!(
+                    identity.qualified_path(),
+                    [format!("beacon/{path}"), name.to_owned()]
+                );
+            }
+        }
+        for path in [
+            "bundled/unused.cjs",
+            "bundled/hidden.cjs",
+            "bundled/other/fringe.cjs",
+            "neighbor/index.cjs",
+        ] {
+            assert!(
+                graph
+                    .declarations
+                    .iter()
+                    .all(|decl| &decl.unit != unit(path)),
+                "{path}"
+            );
+        }
+        if admitted {
+            for (from, from_name, to, to_name, text) in [
+                (
+                    "index.js",
+                    "boot",
+                    "bundled/start.cjs",
+                    "start",
+                    RUNTIME_PRIVATE_ROOT,
+                ),
+                (
+                    "bundled/start.cjs",
+                    "start",
+                    "bundled/leaf.js",
+                    "step",
+                    RUNTIME_PRIVATE_START,
+                ),
+            ] {
+                assert_checked_runtime_call(
+                    graph,
+                    declaration(from, from_name).expect("caller"),
+                    declaration(to, to_name).expect("callee"),
+                    text,
+                    to_name,
+                );
+            }
+        }
+    }
+}
+
+fn assert_checked_runtime_call(
+    graph: &PackagePublication,
+    source: &rift_protocol::index::PackageSymbol,
+    target: &rift_protocol::index::PackageSymbol,
+    text: &str,
+    name: &str,
+) {
+    let call = format!("{name}()");
+    let start = text.find(&call).expect("written call");
+    assert!(
+        graph.edges.iter().any(|edge| {
+            edge.from == source.symbol
+                && edge.to == target.symbol
+                && edge.kinds == [EdgeKind::Calls]
+                && edge.occurrence.as_ref().is_some_and(|site| {
+                    site.unit == source.unit && site.range == module_runtime_range(start, &call)
+                })
+        }),
+        "{} calling {} around {start}: {:?}",
+        source.symbol.as_str(),
+        target.symbol.as_str(),
+        graph
+            .edges
+            .iter()
+            .filter(|edge| edge.from == source.symbol || edge.to == target.symbol)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn checked_package_import_reaches_its_private_embedded_declaration_modules() {
+    const MANIFEST: &str = r##"{"name":"beacon","version":"1.0.0","type":"module","exports":"./index.js","imports":{"#private":"./embedded/lib/index.js"}}"##;
+    const EMBEDDED: &str = r#"{"name":"embedded","type":"module"}"#;
+    const IMPORTER: &str =
+        "import { recover } from '#private';\nexport const read = () => recover();\n";
+    const TYPES: &str = concat!(
+        "export { Options } from './options.js';\n",
+        "export { Isolated } from './isolated/index.js';\n",
+        "export declare function recover(): boolean;\n",
+    );
+    const OPTIONS: &str = "export interface Options { ready: boolean }\n";
+    for (entry, manifest, admitted) in [
+        (IMPORTER, EMBEDDED, true),
+        (IMPORTER, "{", false),
+        ("export const read = true;", EMBEDDED, false),
+        (
+            "export { read } from './delegate/index.js';",
+            EMBEDDED,
+            false,
+        ),
+    ] {
+        let result = fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            vec![
+                ("index.js", entry),
+                (
+                    "delegate/package.json",
+                    r#"{"name":"beacon","type":"module"}"#,
+                ),
+                ("delegate/index.js", IMPORTER),
+                ("embedded/package.json", manifest),
+                (
+                    "embedded/lib/index.js",
+                    "export function recover() { return true; }",
+                ),
+                ("embedded/lib/index.d.ts", TYPES),
+                ("embedded/lib/options.d.ts", OPTIONS),
+                (
+                    "embedded/lib/unused.d.ts",
+                    "export interface Unused { hidden: number }",
+                ),
+                ("embedded/lib/isolated/package.json", EMBEDDED),
+                (
+                    "embedded/lib/isolated/index.d.ts",
+                    "export interface Isolated { hidden: number }",
+                ),
+                (
+                    "adjacent/package.json",
+                    r#"{"name":"adjacent","type":"module"}"#,
+                ),
+                (
+                    "adjacent/index.d.ts",
+                    "export interface Adjacent { hidden: number }",
+                ),
+            ],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("checked package sources");
+        let publication = result.publication();
+        publication.validate_facts().expect("valid package facts");
+        let unit = |path| {
+            publication
+                .units
+                .iter()
+                .find(|row| row.path.0 == path && row.source_complete)
+                .expect("retained physical source")
+        };
+        let selected = unit("embedded/lib/options.d.ts");
+        let options = publication
+            .declarations
+            .iter()
+            .find(|row| row.unit == selected.unit && row.symbol.as_str().ends_with("/Options"));
+        assert_eq!(options.is_some(), admitted);
+        if let Some(row) = options {
+            assert!(row.source_complete && !row.public);
+            assert!(
+                row.symbol
+                    .as_str()
+                    .ends_with("beacon%2Fembedded%2Flib%2Foptions.d.ts/Options")
+            );
+            let start = OPTIONS.find("interface").expect("written declaration");
+            let written = OPTIONS[start..].trim_end();
+            assert_eq!(row.source, written);
+            assert_eq!(row.range, module_runtime_range(start, written));
+        }
+        for unrelated in [
+            "embedded/lib/unused.d.ts",
+            "embedded/lib/isolated/index.d.ts",
+            "adjacent/index.d.ts",
+        ] {
+            assert!(
+                publication
+                    .declarations
+                    .iter()
+                    .all(|row| row.unit != unit(unrelated).unit)
+            );
+        }
+    }
 }
 
 #[test]
@@ -7286,4 +8067,2214 @@ fn checked_commonjs_loads_keep_reads_of_the_required_namespace() {
                     && span.range == module_runtime_range(receiver, "helper.apply()")
             })
     }));
+}
+
+#[test]
+fn javascript_destructuring_reads_one_checked_return_object() {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","main":"index.mjs"}"#;
+    const PROVIDER: &str = concat!(
+        "export class Outcome {\n",
+        "  static explain(input) {\n",
+        "    const description = input;\n",
+        "    const options = {};\n",
+        "    return { description, options };\n",
+        "  }\n",
+        "  static unclear(flag) {\n",
+        "    if (flag) return { description: 'first' };\n",
+        "    return { description: 'second' };\n",
+        "  }\n",
+        "  static duplicate(input) { return { description: input, description: 'other' }; }\n",
+        "  static spreading(input) { return { description: 'first', ...input }; }\n",
+        "  static computed(input) { return { description: 'first', [input]: 'other' }; }\n",
+        "  static async future() { return { description: 'first' }; }\n",
+        "}\n",
+    );
+    const CONSUMER: &str = concat!(
+        "import { Outcome } from './outcome.mjs';\n",
+        "function left(value) { return { description: value }; }\n",
+        "function right(value) { return { description: value }; }\n",
+        "export class Client extends Outcome {\n",
+        "  constructor(input) {\n",
+        "    const { description = 'fallback', options: settings = {} } = Outcome.explain(input);\n",
+        "    const { description: second } = Outcome.unclear(input);\n",
+        "    const { description: third } = Outcome.duplicate(input);\n",
+        "    const { description: fourth } = Outcome.spreading(input);\n",
+        "    const { description: fifth } = Outcome.computed(input);\n",
+        "    const { description: sixth } = Outcome.future();\n",
+        "    const { missing } = Outcome.explain(input);\n",
+        "    const choose = input ? left : right;\n",
+        "    const { description: seventh } = choose(input);\n",
+        "    super(input);\n",
+        "  }\n",
+        "}\n",
+    );
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![("index.mjs", CONSUMER), ("outcome.mjs", PROVIDER)],
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("selected sources");
+    let publication = result.publication();
+    publication.validate_facts().expect("valid package facts");
+    let caller = publication
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == "index.mjs")
+        .expect("caller source");
+    let selector_reads = publication
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.kinds == [EdgeKind::Reads]
+                && edge
+                    .occurrence
+                    .as_ref()
+                    .is_some_and(|site| site.unit == caller.unit)
+                && edge.to.as_str().rsplit('/').next().is_some_and(|name| {
+                    name.starts_with("description") || name.starts_with("options")
+                })
+                && !edge.to.as_str().contains("/Client/constructor/")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(selector_reads.len(), 2);
+    for (pattern, key) in [
+        ("description = 'fallback'", "description"),
+        ("options: settings", "options"),
+    ] {
+        let start = CONSUMER.find(pattern).expect("written selector");
+        let site = module_runtime_range(start, key);
+        let target = selector_reads.iter().find(|edge| {
+            edge.from.as_str().ends_with("/Client/constructor")
+                && edge
+                    .to
+                    .as_str()
+                    .contains(&format!("/Outcome/explain/{key}"))
+                && edge
+                    .occurrence
+                    .as_ref()
+                    .is_some_and(|span| span.range == site)
+        });
+        assert!(target.is_some(), "{pattern}");
+    }
+}
+
+#[test]
+fn checked_commonjs_default_arrow_keeps_the_selected_entry_and_relative_importer() {
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","main":"./lib/index.js"}"#;
+    const CLIENT: &str = "const load = require('..');\nload({ active: true });";
+    for (entry, complete) in [
+        ("module.exports = (item) => { return item.active; };", true),
+        (
+            "const load = (item) => item.active; module.exports = load;",
+            true,
+        ),
+        ("if (flag) module.exports = (item) => item.active;", false),
+        (
+            "module.exports = (item) => item.active; module.exports = replacement;",
+            false,
+        ),
+        (
+            "const module = {}; module.exports = (item) => item.active;",
+            false,
+        ),
+        (
+            "module.exports = (item) => item.active; expose(module);",
+            false,
+        ),
+        ("module.exports = wrap((item) => item.active);", false),
+    ] {
+        let analyzed = fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![("lib/index.js", entry), ("test/client.js", CLIENT)],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("selected module and importer");
+        let publication = analyzed.publication();
+        publication.validate_facts().expect("valid module facts");
+        let placed = |suffix: &str, source: &str| {
+            publication.declarations.iter().find(|row| {
+                row.unit.as_str().ends_with(suffix)
+                    && row.range.start == 0
+                    && row.source_complete
+                    && row.source == source
+            })
+        };
+        let root = placed("/lib/index.js", entry);
+        let client = placed("/test/client.js", CLIENT);
+        assert_eq!(root.is_some(), complete, "{entry}");
+        assert_eq!(client.is_some(), complete, "{entry}");
+        if let Some((root, client)) = root.zip(client) {
+            assert!(publication.edges.iter().any(|edge| {
+                edge.from == client.symbol
+                    && edge.to == root.symbol
+                    && edge.kinds == [EdgeKind::Imports]
+                    && edge.occurrence.as_ref().is_some_and(|site| {
+                        site.unit == client.unit
+                            && CLIENT.get(offset_in(site.range.start)..offset_in(site.range.end))
+                                == Some("'..'")
+                    })
+            }));
+        }
+    }
+}
+
+#[test]
+fn typescript_declaration_namespaces_keep_local_export_selector_references() {
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","types":"./index.d.ts"}"#;
+    const SOURCE: &str = concat!(
+        "declare function build(input: Options): Options;\n",
+        "declare namespace build {\n",
+        "  type Shadow = { inner: string };\n",
+        "  export { Options, Shadow };\n",
+        "  export { Missing };\n",
+        "}\n",
+        "type Options = { count: number };\n",
+        "type Shadow = { outer: number };\n",
+        "export = build;\n",
+    );
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        vec![("index.d.ts", SOURCE)],
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("selected TypeScript source");
+    let doc = result.publication();
+    doc.validate_facts().expect("valid package facts");
+    let unit = doc.units.first().expect("retained declaration source");
+    let statement = SOURCE.find("export { Options").expect("written selectors");
+    let selectors = [
+        ("Options", "/Options", statement + "export { ".len()),
+        (
+            "Shadow",
+            "/build/Shadow",
+            statement + "export { Options, ".len(),
+        ),
+    ];
+    for (name, target, at) in selectors {
+        let expected = module_runtime_range(at, name);
+        let mut edges = doc.edges.iter().filter(|edge| {
+            edge.kinds == [EdgeKind::References]
+                && edge
+                    .occurrence
+                    .as_ref()
+                    .is_some_and(|site| site.unit == unit.unit && site.range == expected)
+        });
+        let edge = edges.next().expect("checked local selector reference");
+        assert!(edges.next().is_none());
+        assert!(edge.from.as_str().ends_with("/build"));
+        assert!(edge.to.as_str().ends_with(target));
+    }
+    let unresolved = SOURCE.find("Missing").expect("written unresolved selector");
+    assert!(!doc.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::References]
+            && edge.occurrence.as_ref().is_some_and(|site| {
+                site.unit == unit.unit && site.range == module_runtime_range(unresolved, "Missing")
+            })
+    }));
+}
+
+#[test]
+fn typescript_traditional_loops_keep_their_written_local_bindings() {
+    const SOURCE: &str = concat!(
+        "export function scan(values: number[]) {\n",
+        "    const size = values.length;\n",
+        "    let total = 0;\n",
+        "    for (let i = 0; i < size; i++) { total += values[i]; }\n",
+        "    for (let i = size - 1; i >= 0; i--) { total += values[i]; }\n",
+        "    return total;\n",
+        "}\n",
+    );
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        vec![
+            ("index.ts", "export { scan } from './data.js';"),
+            ("data.ts", SOURCE),
+        ],
+        None,
+        Some((
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","type":"module","types":"./index.ts"}"#,
+        )),
+    )
+    .expect("checked loop scopes");
+    let found = result.publication();
+    found.validate_facts().expect("exact loop facts");
+    let [first, second] = ["i = 0", "i = size - 1"].map(|text| {
+        let at = SOURCE.find(text).expect("written loop binding");
+        found
+            .declarations
+            .iter()
+            .find(|row| {
+                row.source_complete
+                    && row.source == text
+                    && row.range == module_runtime_range(at, text)
+                    && row.syntax_element_kind.as_deref() == Some("variable_declarator")
+            })
+            .expect("distinct loop declaration")
+    });
+    assert_ne!(first.symbol, second.symbol);
+    assert_eq!(first.unit, second.unit);
+    let uses = SOURCE
+        .match_indices("values[i]")
+        .map(|(start, _)| start + "values[".len())
+        .collect::<Vec<_>>();
+    for (target, start) in [first, second].into_iter().zip(uses) {
+        assert!(found.edges.iter().any(|edge| {
+            edge.to == target.symbol
+                && edge.kinds == [EdgeKind::Reads]
+                && edge.occurrence.as_ref().is_some_and(|site| {
+                    site.unit == target.unit && site.range == module_runtime_range(start, "i")
+                })
+        }));
+    }
+}
+
+#[test]
+fn typescript_written_arrow_arguments_keep_separate_formal_reads() {
+    const SOURCE: &str = concat!(
+        "export class Reader {\n",
+        "  choose(items: number[]) {\n",
+        "    const size = items.length;\n",
+        "    const selected = items.map((value: number, index: number) => value + index + size);\n",
+        "    return selected.filter((value: number, index: number) => value > index);\n",
+        "  }\n",
+        "}\n",
+    );
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","types":"./index.ts"}"#;
+    let analyze = |source: &str| {
+        fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            vec![
+                ("index.ts", "export { Reader } from './data.js';"),
+                ("data.ts", source),
+            ],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("checked TypeScript arrow scopes")
+    };
+    let result = analyze(SOURCE);
+    let found = result.publication();
+    found.validate_facts().expect("exact callback facts");
+    let mut seen = BTreeSet::new();
+    for name in ["value", "index"] {
+        let formal = format!("{name}: number");
+        let declarations = SOURCE.match_indices(&formal).map(|(start, _)| start);
+        let uses = SOURCE
+            .match_indices(if name == "value" {
+                "=> value"
+            } else {
+                " index"
+            })
+            .map(|(start, text)| start + text.len() - name.len())
+            .filter(|&start| !SOURCE[start + name.len()..].starts_with(':'));
+        for (declaration, read) in declarations.zip(uses) {
+            let row = found
+                .declarations
+                .iter()
+                .find(|row| {
+                    row.source == name
+                        && row.source_complete
+                        && row.range == module_runtime_range(declaration, name)
+                })
+                .expect("written arrow formal");
+            assert!(seen.insert(&row.symbol));
+            assert!(found.edges.iter().any(|edge| {
+                edge.to == row.symbol
+                    && edge.kinds == [EdgeKind::Reads]
+                    && edge.occurrence.as_ref().is_some_and(|site| {
+                        site.unit == row.unit && site.range == module_runtime_range(read, name)
+                    })
+            }));
+        }
+    }
+    assert_eq!(seen.len(), 4);
+
+    let computed = SOURCE.replace("items.map(", "items[selector](");
+    let control = analyze(&computed);
+    assert_eq!(
+        control
+            .publication()
+            .declarations
+            .iter()
+            .filter(|row| { row.source == "value" && row.symbol.as_str().contains("/$callback") })
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn returned_properties_keep_their_distinct_private_function_owners() {
+    const SOURCE: &str = concat!(
+        "function top(root) { return { folder: root, read: function (name) { return name; } }; }\n",
+        "consume(top('/'));\n",
+        "observe('one', function (input) {\n",
+        "  function configure(root) {\n",
+        "    return { folder: root, 'package': { entry: 'first' }, read: function (name) { return name; } };\n",
+        "  }\n",
+        "  consume(configure(input));\n",
+        "});\n",
+        "observe('two', function (input) {\n",
+        "  function configure(root) {\n",
+        "    return { folder: root, 'package': { entry: 'second' }, read: function (name) { return name; } };\n",
+        "  }\n",
+        "  consume(configure(input));\n",
+        "});\n",
+    );
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","main":"./index.js"}"#;
+    let analyze = |source: &str| {
+        fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![("index.js", source)],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("checked returned properties")
+    };
+    let result = analyze(SOURCE);
+    let publication = result.publication();
+    publication.validate_facts().expect("exact returned facts");
+    let mut owners = publication
+        .declarations
+        .iter()
+        .filter(|row| {
+            row.source_complete
+                && row.source.starts_with("function configure(")
+                && row.syntax_element_kind.as_deref() == Some("function_declaration")
+        })
+        .collect::<Vec<_>>();
+    owners.sort_by_key(|row| row.range.start);
+    let [first, last] = owners.as_slice() else {
+        panic!("separately placed functions")
+    };
+    assert_ne!(first.symbol, last.symbol);
+    for owner in [first, last] {
+        for (suffix, text) in [
+            ("/folder", "folder: root"),
+            ("/read", "read: function"),
+            ("/package", "'package':"),
+            ("/package/entry", "entry:"),
+        ] {
+            let identity = format!("{}{suffix}", owner.symbol.as_str());
+            let row = publication
+                .declarations
+                .iter()
+                .find(|row| {
+                    row.symbol.as_str() == identity
+                        && row.source_complete
+                        && row.source.starts_with(text)
+                })
+                .expect("written returned property");
+            assert!(owner.range.start <= row.range.start && row.range.end <= owner.range.end);
+        }
+    }
+    assert!(publication.declarations.iter().any(|row| {
+        row.symbol.as_str().ends_with("/top/folder") && row.source == "folder: root"
+    }));
+    let duplicate = SOURCE.replacen(
+        "folder: root, 'package': { entry: 'second'",
+        "folder: root, folder: input, 'package': { entry: 'second'",
+        1,
+    );
+    let compared = analyze(&duplicate);
+    assert!(
+        !compared
+            .publication()
+            .declarations
+            .iter()
+            .any(|row| { row.symbol.as_str() == format!("{}/folder", last.symbol.as_str()) })
+    );
+}
+
+#[test]
+fn checked_commonjs_callbacks_keep_same_file_variable_reads() {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"commonjs","main":"index.js"}"#;
+    const ENTRY: &str = "function load() { return 1; }\nmodule.exports = load;\n";
+    const CONSUMER: &str = concat!(
+        "const load = require('../');\n",
+        "const values = [];\n",
+        "external.deliver(() => {\n",
+        "    sink(values);\n",
+        "    values.push(2);\n",
+        "    sink(missing);\n",
+        "});\n",
+        "function named() { sink(values); }\n",
+        "external.deliver(named);\n",
+        "const assigned = () => { sink(values); };\n",
+        "external.deliver(assigned);\n",
+    );
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![("index.js", ENTRY), ("test/check.js", CONSUMER)],
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("selected sources");
+    let doc = result.publication();
+    doc.validate_facts().expect("valid package facts");
+    let unit = doc
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == "test/check.js")
+        .expect("secondary source");
+    let callbacks = doc
+        .declarations
+        .iter()
+        .filter(|row| {
+            row.unit == unit.unit
+                && row.symbol.as_str().contains("$callback")
+                && row.syntax_element_kind.as_deref() == Some("arrow_function")
+        })
+        .collect::<Vec<_>>();
+    let [callback] = callbacks.as_slice() else {
+        panic!("expected one declared direct callback");
+    };
+    assert!(callback.source_complete && callback.source.starts_with("() => {"));
+    let reads = doc
+        .edges
+        .iter()
+        .filter(|edge| edge.from == callback.symbol)
+        .collect::<Vec<_>>();
+    assert_eq!(reads.len(), 2);
+    let name = "values";
+    for start in [
+        CONSUMER.find("sink(values)").expect("direct argument") + "sink(".len(),
+        CONSUMER.find("values.push").expect("written receiver"),
+    ] {
+        assert!(reads.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Reads]
+                && edge.to.as_str().ends_with("/values")
+                && edge.occurrence.as_ref().is_some_and(|site| {
+                    site.unit == unit.unit && site.range == module_runtime_range(start, name)
+                })
+        }));
+    }
+    for owner in ["/named", "/assigned"] {
+        assert!(doc.edges.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Reads]
+                && edge.from.as_str().ends_with(owner)
+                && edge.to.as_str().ends_with("/values")
+        }));
+    }
+    assert!(!doc.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Calls]
+            && edge
+                .occurrence
+                .as_ref()
+                .is_some_and(|span| span.unit == unit.unit)
+    }));
+}
+
+#[test]
+fn secondary_commonjs_callbacks_keep_separate_private_return_functions() {
+    const SOURCE: &str = concat!(
+        "var observe = require('observers');\n",
+        "function top(input) { return { folder: input }; }\n",
+        "module.exports = top;\n",
+        "observe('one', function (input) {\n",
+        "  function configure(root) { return { folder: root }; }\n",
+        "  consume(configure(input));\n",
+        "});\n",
+        "observe('two', function (input) {\n",
+        "  function configure(root) { return { folder: root }; }\n",
+        "  consume(configure(input));\n",
+        "});\n",
+    );
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","main":"./index.js"}"#;
+    let analyze = |source: &str| {
+        fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![
+                ("index.js", "module.exports = require('./worker');"),
+                ("worker.js", source),
+            ],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("checked secondary CommonJS module")
+    };
+    let result = analyze(SOURCE);
+    let publication = result.publication();
+    publication.validate_facts().expect("exact package facts");
+    let mut owners = publication
+        .declarations
+        .iter()
+        .filter(|row| row.source_complete && row.source.starts_with("function configure("))
+        .collect::<Vec<_>>();
+    owners.sort_by_key(|row| row.range.start);
+    let [first, second] = owners.as_slice() else {
+        panic!("both private functions have identities");
+    };
+    assert_ne!(first.symbol, second.symbol);
+    let calls = SOURCE
+        .match_indices("configure(input)")
+        .map(|(start, _)| start);
+    for (owner, start) in [first, second].into_iter().zip(calls) {
+        assert!(publication.declarations.iter().any(|row| {
+            row.symbol.as_str() == format!("{}/folder", owner.symbol.as_str())
+                && row.source == "folder: root"
+                && owner.range.start <= row.range.start
+                && row.range.end <= owner.range.end
+        }));
+        assert!(publication.edges.iter().any(|edge| {
+            edge.to == owner.symbol
+                && edge.kinds == [EdgeKind::Calls]
+                && edge.occurrence.as_ref().is_some_and(|site| {
+                    site.unit == owner.unit
+                        && site.range.start == u64::try_from(start).expect("call offset")
+                })
+        }));
+    }
+    assert!(publication.declarations.iter().any(|row| {
+        row.symbol.as_str().ends_with("/top/folder") && row.source == "folder: input"
+    }));
+
+    let unproved = SOURCE.replace("return { folder: root };", "return root;");
+    let contrast = analyze(&unproved);
+    assert!(!contrast.publication().declarations.iter().any(|row| {
+        row.source.starts_with("function configure(") && row.symbol.as_str().contains("/configure")
+    }));
+}
+
+#[test]
+fn secondary_default_array_keeps_each_written_property_tree() {
+    const SOURCE: &str = concat!(
+        "const presets = [];\n",
+        "export default [\n",
+        "  { once: true }, { rules: { alpha: true, 'max-size': [2, { maximum: 8 }] } },\n",
+        "  ...presets,\n",
+        "  { rules: { beta: false, 'max-size': [3, { maximum: 12 }] } },\n",
+        "];\n",
+    );
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.mjs"}"#;
+    let analyze = |source: &str| {
+        fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![
+                ("index.mjs", "export const keep = 'value';"),
+                ("config.mjs", source),
+            ],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("checked secondary default array")
+    };
+    let result = analyze(SOURCE);
+    let publication = result.publication();
+    publication
+        .validate_facts()
+        .expect("checked property anchors");
+    let mut groups = publication
+        .declarations
+        .iter()
+        .filter(|row| {
+            row.source_complete
+                && row.source.starts_with("rules: {")
+                && row.syntax_element_kind.as_deref() == Some("pair")
+        })
+        .collect::<Vec<_>>();
+    groups.sort_by_key(|row| row.range.start);
+    let [left, right] = groups.as_slice() else {
+        panic!("separate literal property roots");
+    };
+    assert_ne!(left.symbol, right.symbol);
+    for (root, extrema, rank) in [(left, "maximum: 8", 2), (right, "maximum: 12", 3)] {
+        let scope = format!("{}/max-size", root.symbol.as_str());
+        let child = publication
+            .declarations
+            .iter()
+            .find(|row| {
+                row.source_complete
+                    && row.symbol.as_str() == scope
+                    && row.source.starts_with(&format!("'max-size': [{rank}, "))
+            })
+            .expect("quoted child belongs to its written rules slot");
+        let grandchild = publication
+            .declarations
+            .iter()
+            .find(|row| {
+                row.source_complete
+                    && row.symbol.as_str() == format!("{scope}/maximum")
+                    && row.source == extrema
+            })
+            .expect("exact option in the written list");
+        assert!(root.range.start <= child.range.start && child.range.end <= root.range.end);
+        assert!(
+            child.range.start <= grandchild.range.start && grandchild.range.end <= child.range.end
+        );
+    }
+    assert!(
+        publication
+            .declarations
+            .iter()
+            .any(|row| { row.symbol.as_str().ends_with("/once") && row.source == "once: true" })
+    );
+
+    let ambiguous = SOURCE.replace("{ beta: false,", "{ beta: false, beta: true,");
+    let made = analyze(&ambiguous);
+    assert!(
+        !made
+            .publication()
+            .declarations
+            .iter()
+            .any(|row| { row.symbol.as_str() == format!("{}/beta", right.symbol.as_str()) })
+    );
+}
+
+#[test]
+fn typescript_class_methods_keep_repeated_direct_argument_properties() {
+    const SOURCE: &str = concat!(
+        "interface Command { kind: string; line: number; }\n",
+        "export class Reader {\n",
+        "  choose(ready: boolean) {\n",
+        "    const keep = (value: Command) => value;\n",
+        "    if (ready) return keep({ kind: 'ready', line: 1 } as Command);\n",
+        "    return keep({ kind: 'pending', line: 2 });\n",
+        "  }\n",
+        "}\n",
+    );
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","types":"./index.ts"}"#;
+    let analyze = |text: &str| {
+        fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            vec![
+                ("index.ts", "export { Reader } from './worker.js';"),
+                ("worker.ts", text),
+            ],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("analyzed written method")
+    };
+    let result = analyze(SOURCE);
+    let found = result.publication();
+    found.validate_facts().expect("exact written arguments");
+    let method = found
+        .declarations
+        .iter()
+        .find(|row| row.symbol.as_str().ends_with("/Reader/choose"))
+        .expect("checked method");
+    let mut identities = BTreeSet::new();
+    for written in ["kind: 'ready'", "line: 1", "kind: 'pending'", "line: 2"] {
+        let start = SOURCE.find(written).expect("property source");
+        let row = found
+            .declarations
+            .iter()
+            .find(|row| {
+                row.unit == method.unit
+                    && row.source_complete
+                    && row.source == written
+                    && row.range == module_runtime_range(start, written)
+                    && row.syntax_element_kind.as_deref() == Some("pair")
+            })
+            .expect("written property");
+        assert!(identities.insert(&row.symbol));
+        assert!(found.objects.iter().any(|object| {
+            object.id.as_ref() == Some(&row.symbol)
+                && object.container.as_ref() == Some(&method.symbol)
+        }));
+    }
+    assert!(found.declarations.iter().any(|row| {
+        row.source == "kind: string"
+            && row.syntax_element_kind.as_deref() == Some("property_signature")
+            && !identities.contains(&row.symbol)
+    }));
+
+    let computed = SOURCE.replace("return keep(", "return registry[dynamic](");
+    let detached = SOURCE.replace("export class Reader {", "export const Reader = {");
+    for negative in [&computed, &detached] {
+        assert!(
+            !analyze(negative)
+                .publication()
+                .declarations
+                .iter()
+                .any(|row| {
+                    row.source == "kind: 'ready'"
+                        && row.syntax_element_kind.as_deref() == Some("pair")
+                })
+        );
+    }
+
+    let unknown = SOURCE.replace("return keep(", "return missing(");
+    let control = analyze(&unknown);
+    assert!(
+        !control.publication().edges.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Calls] && edge.to.as_str().ends_with("/missing")
+        })
+    );
+    assert!(control.publication().declarations.iter().any(|row| {
+        row.source == "kind: 'ready'" && row.syntax_element_kind.as_deref() == Some("pair")
+    }));
+}
+
+#[test]
+fn inline_assigned_literal_properties_keep_their_written_local_owner() {
+    const SOURCE: &str = concat!(
+        "var parser;\n",
+        "(function (exports) {\n",
+        "  var rules, last;\n",
+        "  rules = { 'alpha': ['parseAlpha'], 'beta': ['parseBeta'] };\n",
+        "  function get(key) { last = key; return rules[key]; }\n",
+        "  exports.get = get;\n",
+        "}(parser = {}));\n",
+        "exports.get = parser.get;\n",
+    );
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","main":"./index.js"}"#;
+    let analyze = |source: &str| {
+        fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![("index.js", source)],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("assigned literal package")
+    };
+    let result = analyze(SOURCE);
+    let publication = result.publication();
+    publication
+        .validate_facts()
+        .expect("exact written properties");
+    let owner = publication
+        .declarations
+        .iter()
+        .find(|row| {
+            row.syntax_element_kind.as_deref() == Some("variable_declarator")
+                && row.source == "rules"
+        })
+        .expect("earlier local binding");
+    for (key, text) in [
+        ("alpha", "'alpha': ['parseAlpha']"),
+        ("beta", "'beta': ['parseBeta']"),
+    ] {
+        let identity = format!("{}/{key}", owner.symbol.as_str());
+        let property = publication
+            .declarations
+            .iter()
+            .find(|row| {
+                row.symbol.as_str() == identity && row.source == text && row.source_complete
+            })
+            .expect("same authored property span");
+        assert_eq!(
+            property.range,
+            module_runtime_range(SOURCE.find(text).expect("written property"), text),
+        );
+        assert!(publication.objects.iter().any(|row| {
+            row.id.as_ref() == Some(&property.symbol)
+                && row.container.as_ref() == Some(&owner.symbol)
+        }));
+    }
+    let sibling =
+        format!("(function (outside) {{ outside = {{ 'alpha': ['other'] }}; }}({{}}));\n{SOURCE}");
+    let separated = analyze(&sibling);
+    for (owner, source) in [
+        ("/rules/alpha", "'alpha': ['parseAlpha']"),
+        ("/beacon/alpha", "'alpha': ['other']"),
+    ] {
+        assert!(
+            separated
+                .publication()
+                .declarations
+                .iter()
+                .any(|row| { row.symbol.as_str().ends_with(owner) && row.source == source })
+        );
+    }
+
+    let shadow = SOURCE
+        .replace("function (exports)", "function (exports, rules)")
+        .replace("var rules, last;", "var last;");
+    let outer = SOURCE
+        .replace("var parser;", "var parser, rules;")
+        .replace("var rules, last;", "var last;");
+    for control in [shadow, outer] {
+        let other = analyze(&control);
+        assert!(other.publication().declarations.iter().any(|row| {
+            row.symbol.as_str().ends_with("/alpha") && row.source == "'alpha': ['parseAlpha']"
+        }));
+        assert!(
+            !other
+                .publication()
+                .declarations
+                .iter()
+                .any(|row| { row.symbol.as_str().ends_with("/rules/alpha") })
+        );
+    }
+}
+
+#[test]
+fn initializer_members_stay_with_the_separately_placed_local_binding() {
+    const SOURCE: &str = concat!(
+        "export function make() {\n",
+        "  const changes = { updated: 1, deleted: 2 };\n",
+        "  return { changes };\n",
+        "}\n",
+    );
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.mjs"}"#;
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![
+            ("index.mjs", "export const keep = 0;"),
+            ("body.mjs", SOURCE),
+        ],
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("placed initializer and shorthand");
+    let publication = result.publication();
+    publication
+        .validate_facts()
+        .expect("checked initializer facts");
+    let variable = publication
+        .declarations
+        .iter()
+        .find(|row| {
+            row.source_complete
+                && row.source.starts_with("changes = {")
+                && row.syntax_element_kind.as_deref() == Some("variable_declarator")
+        })
+        .expect("written local binding");
+    let shorthand = publication
+        .declarations
+        .iter()
+        .find(|row| {
+            row.source_complete
+                && row.source == "changes"
+                && row.syntax_element_kind.as_deref() == Some("shorthand_property_identifier")
+        })
+        .expect("separately written returned property");
+    assert_ne!(variable.symbol, shorthand.symbol);
+
+    for (key, source) in [("updated", "updated: 1"), ("deleted", "deleted: 2")] {
+        let row = publication
+            .declarations
+            .iter()
+            .find(|row| {
+                row.source_complete
+                    && row.source == source
+                    && row.symbol.as_str() == format!("{}/{key}", variable.symbol.as_str())
+            })
+            .expect("written member of variable initializer");
+        assert_eq!(
+            row.range,
+            module_runtime_range(SOURCE.find(source).expect("physical member"), source),
+        );
+        assert!(publication.objects.iter().any(|object| {
+            object.id.as_ref() == Some(&row.symbol)
+                && object.container.as_ref() == Some(&variable.symbol)
+        }));
+        assert!(!publication.declarations.iter().any(|child| {
+            child.symbol.as_str() == format!("{}/{key}", shorthand.symbol.as_str())
+        }));
+    }
+}
+
+#[test]
+fn scoped_initializer_keeps_nested_objects_and_separate_array_elements() {
+    const SOURCE: &str = concat!(
+        "register('first', () => {\n",
+        "  const settings = { theme: { style: { tone: 1 }, bands: [{ limit: 2 }, { limit: 3 }],\n",
+        "    duplicate: { skipped: 5, skipped: 6 }, generated: build({ guessed: 7 }) } };\n",
+        "  return settings;\n",
+        "});\n",
+        "register('second', () => {\n",
+        "  const settings = { theme: { style: { tone: 9 }, bands: [{ limit: 10 }] } };\n",
+        "  return settings;\n",
+        "});\n",
+    );
+    let collected = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![
+            ("index.mjs", "export const fixed = true;"),
+            ("settings.mjs", SOURCE),
+        ],
+        None,
+        Some((
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.mjs"}"#,
+        )),
+    )
+    .expect("checked package");
+    let publication = collected.publication();
+    publication.validate_facts().expect("valid package facts");
+    let unit = publication
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == "settings.mjs")
+        .expect("source");
+    let mut bindings = publication
+        .declarations
+        .iter()
+        .filter(|row| {
+            row.unit == unit.unit && row.source.starts_with("settings = {") && row.source_complete
+        })
+        .collect::<Vec<_>>();
+    bindings.sort_by_key(|binding| binding.range.start);
+    let [first, second] = bindings.as_slice() else {
+        panic!("two exact scoped bindings")
+    };
+    assert_ne!(first.symbol, second.symbol);
+    let mut named_elements = BTreeSet::new();
+    for (owner, tone, limits) in [
+        (*first, "tone: 1", &["limit: 2", "limit: 3"][..]),
+        (*second, "tone: 9", &["limit: 10"][..]),
+    ] {
+        let written = |text| {
+            let start = SOURCE.find(text).expect("written property");
+            publication
+                .declarations
+                .iter()
+                .find(|row| {
+                    row.unit == unit.unit
+                        && row.source == text
+                        && row.source_complete
+                        && row.range == module_runtime_range(start, text)
+                })
+                .expect("checked nested property")
+        };
+        assert_eq!(
+            written(tone).symbol.as_str(),
+            format!("{}/theme/style/tone", owner.symbol.as_str())
+        );
+        for limit in limits {
+            let member = written(limit);
+            assert!(
+                member
+                    .symbol
+                    .as_str()
+                    .starts_with(&format!("{}/theme/bands/limit", owner.symbol.as_str()))
+            );
+            assert!(named_elements.insert(&member.symbol));
+        }
+    }
+    assert!(publication.declarations.iter().all(|row| {
+        !row.symbol.as_str().contains("/theme/duplicate/skipped")
+            && !row.symbol.as_str().contains("/theme/generated/guessed")
+    }));
+}
+
+#[test]
+fn nested_array_initializers_keep_properties_under_their_written_variable() {
+    const SOURCE: &str = concat!(
+        "export const values = [[{ present: 1 }], [{ present: 2 }]];\n",
+        "export const generated = build([[{ present: 3 }], [{ present: 4 }]]);\n",
+    );
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![
+            ("index.mjs", "export const keep = 0;"),
+            ("values.mjs", SOURCE),
+        ],
+        None,
+        Some((
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.mjs"}"#,
+        )),
+    )
+    .expect("checked array source");
+    let found = result.publication();
+    found.validate_facts().expect("exact written array keys");
+    let values = found
+        .declarations
+        .iter()
+        .find(|row| {
+            row.syntax_element_kind.as_deref() == Some("variable_declarator")
+                && row.symbol.as_str().ends_with("/values")
+        })
+        .expect("physical literal initializer holder");
+    let mut ids = BTreeSet::new();
+    for source in ["present: 1", "present: 2"] {
+        let row = found
+            .declarations
+            .iter()
+            .find(|row| {
+                row.source_complete
+                    && row.source == source
+                    && row.syntax_element_kind.as_deref() == Some("pair")
+            })
+            .expect("written property declaration");
+        assert_eq!(
+            row.range,
+            module_runtime_range(SOURCE.find(source).expect("property byte range"), source),
+        );
+        assert!(ids.insert(&row.symbol));
+        assert!(found.objects.iter().any(|object| {
+            object.id.as_ref() == Some(&row.symbol)
+                && object.container.as_ref() == Some(&values.symbol)
+        }));
+    }
+    assert!(!found.declarations.iter().any(|row| {
+        row.symbol.as_str().contains("/generated/present")
+            && (row.source == "present: 3" || row.source == "present: 4")
+    }));
+}
+
+#[test]
+fn written_prototype_alias_uses_the_checked_local_function() {
+    const SOURCE: &str = concat!(
+        "function Cache() {}\n",
+        "function clear() { this.entries = []; }\n",
+        "Cache.prototype.clear = clear;\n",
+        "Cache.prototype.touch = function () { return this.entries.length; };\n",
+        "module.exports = Cache;\n",
+    );
+    let analyze = |source: &str| {
+        fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![("index.js", source)],
+            None,
+            Some((
+                "package.json",
+                r#"{"name":"beacon","version":"1.0.0","main":"./index.js"}"#,
+            )),
+        )
+        .expect("checked prototype ownership")
+    };
+    let result = analyze(SOURCE);
+    let found = result.publication();
+    found.validate_facts().expect("exact method facts");
+    let local = found
+        .declarations
+        .iter()
+        .find(|row| {
+            row.syntax_element_kind.as_deref() == Some("function_declaration")
+                && row.source.starts_with("function clear(")
+        })
+        .expect("separate authored function");
+    let written = "Cache.prototype.clear = clear";
+    let method = found
+        .declarations
+        .iter()
+        .find(|row| {
+            row.syntax_element_kind.as_deref() == Some("assignment_expression")
+                && row.symbol.as_str().ends_with("/Cache/clear")
+        })
+        .expect("written prototype property");
+    assert_eq!(
+        method.range,
+        module_runtime_range(SOURCE.find(written).expect("written assignment"), written),
+    );
+    assert_ne!(method.symbol, local.symbol);
+    assert!(found.edges.iter().any(|edge| {
+        edge.from == method.symbol && edge.to == local.symbol && edge.kinds == [EdgeKind::Aliases]
+    }));
+
+    for changed in [
+        SOURCE.replace(" = clear;", " = missing;"),
+        SOURCE.replace(written, &format!("clear = elsewhere;\n{written}")),
+        SOURCE.replace(written, &format!("Cache.prototype = elsewhere;\n{written}")),
+    ] {
+        let compared = analyze(&changed);
+        assert!(
+            !compared
+                .publication()
+                .declarations
+                .iter()
+                .any(|row| { row.symbol.as_str().ends_with("/Cache/clear") })
+        );
+    }
+}
+
+#[test]
+fn named_function_value_keeps_checked_assigned_local_properties() {
+    const SOURCE: &str = concat!(
+        "var parser;\n",
+        "(function (exports) {\n",
+        "  function Parser() {}\n",
+        "  Parser.prototype.scan = function scan() {\n",
+        "    var settings;\n",
+        "    settings = { 'enabled': true, 'precision': 2 };\n",
+        "    return settings;\n",
+        "  };\n",
+        "  exports.Parser = Parser;\n",
+        "}(parser = {}));\n",
+        "module.exports = parser;\n",
+    );
+    let analyze = |source: &str| {
+        fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![("index.js", source)],
+            None,
+            Some((
+                "package.json",
+                r#"{"name":"beacon","version":"1.0.0","main":"./index.js"}"#,
+            )),
+        )
+        .expect("assigned local owner")
+    };
+    let result = analyze(SOURCE);
+    let publication = result.publication();
+    publication
+        .validate_facts()
+        .expect("exact assigned properties");
+    let settings = publication
+        .declarations
+        .iter()
+        .find(|row| {
+            row.syntax_element_kind.as_deref() == Some("variable_declarator")
+                && row.source == "settings"
+        })
+        .expect("written local declaration");
+    for source in ["'enabled': true", "'precision': 2"] {
+        let row = publication
+            .declarations
+            .iter()
+            .find(|row| row.source == source && row.source_complete)
+            .expect("complete property definition");
+        assert_eq!(
+            row.range,
+            module_runtime_range(SOURCE.find(source).expect("pair location"), source),
+        );
+        assert!(publication.objects.iter().any(|object| {
+            object.id.as_ref() == Some(&row.symbol)
+                && object.container.as_ref() == Some(&settings.symbol)
+        }));
+    }
+
+    for refused in [
+        SOURCE.replace("    var settings;\n", ""),
+        SOURCE.replace("function scan() {", "function () {"),
+    ] {
+        let other = analyze(&refused);
+        assert!(
+            !other
+                .publication()
+                .declarations
+                .iter()
+                .any(|row| { row.symbol.as_str().ends_with("/settings/'enabled'") })
+        );
+    }
+}
+
+#[test]
+fn checked_commonjs_relative_imports_keep_independently_admitted_peers() {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"commonjs","main":"./index.js"}"#;
+    const ENTRY: &str = "function load() { return 1; }\nmodule.exports = load;\n";
+    const FIRST: &str = "const load = require('../');\nconst helper = require('./second.js');\nload();\nhelper();\n";
+    const PEER: &str = "const load = require('../');\nload();\n";
+    const AUTHORED: &str = "module.exports = { handle() { return 1; } };\n";
+    const AUTHORED_FIRST: &str = concat!(
+        "const helper = require('./second.js');\n",
+        "function handle() { return helper(); }\n",
+        "module.exports = { handle };\n",
+    );
+    const UNSEEDED: &str = "const helper = require('./second.js');\nhelper();\n";
+    const SHADOWED: &str = "const require = name => name;\nrequire('./second.js');\n";
+    const MISSING: &str = "const load = require('../');\nconst other = require('./missing.js');\n";
+
+    for (first, second) in [(FIRST, PEER), (FIRST, AUTHORED), (AUTHORED_FIRST, PEER)] {
+        let result = fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![
+                ("index.js", ENTRY),
+                ("test/first.js", first),
+                ("test/second.js", second),
+                ("test/unseeded.js", UNSEEDED),
+                ("test/shadowed.js", SHADOWED),
+                ("test/missing.js", MISSING),
+            ],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("selected sources");
+        let publication = result.publication();
+        publication.validate_facts().expect("valid package facts");
+        let module_at = |path: &str| {
+            let unit = publication.units.iter().find(|unit| unit.path.0 == path)?;
+            let declaration = publication.declarations.iter().find(|row| {
+                row.unit == unit.unit
+                    && row.range.start == 0
+                    && row.source_complete
+                    && row.source == unit.source
+                    && publication.objects.iter().any(|object| {
+                        object.id.as_ref() == Some(&row.symbol)
+                            && object.kinds == [rift_protocol::read::SymbolKind::Module]
+                    })
+            })?;
+            Some((&declaration.symbol, &unit.unit))
+        };
+        let (from, first_unit) = module_at("test/first.js").expect("first module");
+        let (to, _) = module_at("test/second.js").expect("checked peer module");
+        let source = first
+            .find("'./second.js'")
+            .expect("written relative import");
+        let written = module_runtime_range(source, "'./second.js'");
+        assert_eq!(
+            publication
+                .edges
+                .iter()
+                .filter(|edge| {
+                    edge.kinds == [EdgeKind::Imports]
+                        && &edge.from == from
+                        && &edge.to == to
+                        && edge
+                            .occurrence
+                            .as_ref()
+                            .is_some_and(|span| &span.unit == first_unit && span.range == written)
+                })
+                .count(),
+            1
+        );
+        assert!(module_at("test/shadowed.js").is_none());
+        assert!(module_at("test/unseeded.js").is_none() || second == AUTHORED);
+        let (missing, _) = module_at("test/missing.js").expect("independent known import");
+        assert_eq!(
+            publication
+                .edges
+                .iter()
+                .filter(|edge| edge.kinds == [EdgeKind::Imports] && &edge.from == missing)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn assigned_shorthand_keeps_distinct_module_and_initializer_owners() {
+    const SOURCE: &str = concat!(
+        "let output;\n",
+        "export function make() {\n",
+        "    const changes = { updated: 1, deleted: 2 };\n",
+        "    output = { changes };\n",
+        "    return output;\n",
+        "}\n",
+    );
+    let analyze = |source: &str| {
+        fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![
+                ("index.mjs", "export const keep = 1;\n"),
+                ("config.mjs", source),
+            ],
+            None,
+            Some((
+                "package.json",
+                r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.mjs"}"#,
+            )),
+        )
+        .expect("selected module assignment")
+    };
+    let result = analyze(SOURCE);
+    let publication = result.publication();
+    publication
+        .validate_facts()
+        .expect("distinct declaration ownership");
+    let written = |source: &str, kind: &str| {
+        publication
+            .declarations
+            .iter()
+            .find(|row| row.source == source && row.syntax_element_kind.as_deref() == Some(kind))
+            .expect("exact authored declaration")
+    };
+    let output = written("output", "variable_declarator");
+    let change = written(
+        "changes = { updated: 1, deleted: 2 }",
+        "variable_declarator",
+    );
+    let shorthand = written("changes", "shorthand_property_identifier");
+    assert_ne!(change.symbol, shorthand.symbol);
+    assert_eq!(
+        shorthand.range,
+        module_runtime_range(
+            SOURCE.rfind("changes").expect("shorthand position"),
+            "changes"
+        )
+    );
+    for (row, owner) in [
+        (shorthand, &output.symbol),
+        (written("updated: 1", "pair"), &change.symbol),
+        (written("deleted: 2", "pair"), &change.symbol),
+    ] {
+        assert!(publication.objects.iter().any(|object| {
+            object.id.as_ref() == Some(&row.symbol) && object.container.as_ref() == Some(owner)
+        }));
+    }
+    let unknown = SOURCE.replace("let output;\n", "");
+    let shadowed = SOURCE.replace("    const changes", "    let output;\n    const changes");
+    let competing = SOURCE.replace("    return output;", "    output = {};\n    return output;");
+    for source in [unknown, shadowed, competing] {
+        let other = analyze(&source);
+        assert!(
+            !other
+                .publication()
+                .declarations
+                .iter()
+                .any(|row| row.symbol.as_str().ends_with("/output/changes"))
+        );
+    }
+}
+
+#[test]
+fn retained_callback_keeps_independently_written_argument_properties() {
+    const ENTRY: &str = "function helper(value) { return value; }\nmodule.exports = helper;\n";
+    const SELECTED: &str = concat!(
+        "var check = require('checks');\n",
+        "var helper = require('../');\n",
+        "check('first', function () {\n",
+        "    helper('first');\n",
+        "    opaque({ visible: 'direct' });\n",
+        "    JSON.stringify({ visible: 'first' });\n",
+        "});\n",
+        "check('second', function () {\n",
+        "    opaque('second');\n",
+        "    JSON.stringify({ visible: 'second' });\n",
+        "});\n",
+    );
+    let analyze = |source: &str| {
+        fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![("index.js", ENTRY), ("test/options.cjs", source)],
+            None,
+            Some((
+                "package.json",
+                r#"{"name":"beacon","version":"1.0.0","main":"./index.js"}"#,
+            )),
+        )
+        .expect("written callbacks with independently checked calls")
+    };
+    let unresolved = SELECTED.replace("helper('first')", "opaque('first')");
+    let first = analyze(&unresolved);
+    let second = analyze(SELECTED);
+    let mut property_ids = Vec::new();
+    for (analysis, calls) in [(&first, 0), (&second, 1)] {
+        let publication = analysis.publication();
+        publication
+            .validate_facts()
+            .expect("checked callback facts");
+        let mut properties = Vec::new();
+        for (source, ordinal) in [("visible: 'first'", 0), ("visible: 'second'", 1)] {
+            let declared = publication
+                .declarations
+                .iter()
+                .find(|row| row.source == source && row.source_complete)
+                .expect("written visible property");
+            assert_eq!(
+                declared.range,
+                module_runtime_range(SELECTED.find(source).expect("written property"), source),
+            );
+            let callback = publication
+                .objects
+                .iter()
+                .find(|object| object.id.as_ref() == Some(&declared.symbol))
+                .and_then(|object| object.container.as_ref())
+                .expect("written callback owner");
+            assert!(
+                callback
+                    .as_str()
+                    .ends_with(&format!("$callback%23{ordinal}"))
+            );
+            properties.push((callback.clone(), declared.symbol.clone()));
+        }
+
+        let callback_calls = publication
+            .edges
+            .iter()
+            .filter(|edge| edge.kinds.contains(&EdgeKind::Calls) && edge.from == properties[0].0)
+            .collect::<Vec<_>>();
+        assert_eq!(callback_calls.len(), calls);
+        assert_eq!(
+            publication
+                .declarations
+                .iter()
+                .any(|row| row.source == "visible: 'direct'"),
+            calls == 0,
+        );
+        if let [call] = callback_calls.as_slice() {
+            assert!(call.to.as_str().ends_with("/helper"));
+            assert_eq!(
+                call.occurrence.as_ref().expect("written Call").range,
+                module_runtime_range(
+                    SELECTED.find("helper('first')").expect("written call"),
+                    "helper('first')",
+                ),
+            );
+        }
+        property_ids.push(properties);
+    }
+    assert_eq!(property_ids[0], property_ids[1]);
+}
+
+#[test]
+fn checked_local_reads_keep_prior_callback_argument_properties() {
+    const ENTRY: &str = "function load() { return 1; }\nmodule.exports = load;\n";
+    const SELECTED: &str = concat!(
+        "const load = require('../');\n",
+        "const values = [];\n",
+        "external.deliver(() => {\n",
+        "    sink(values);\n",
+        "    inspect({ flag: 'first' });\n",
+        "    inspect({ flag: 'second' });\n",
+        "});\n",
+    );
+    let unresolved = SELECTED.replace("sink(values)", "sink(opaque)");
+    let with_call = SELECTED.replace("sink(values);", "sink(values);\n    load();");
+    let mut incumbent = Vec::new();
+    for (source, has_read, has_call) in [
+        (unresolved.as_str(), false, false),
+        (SELECTED, true, false),
+        (with_call.as_str(), true, true),
+    ] {
+        let analysis = fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![("index.js", ENTRY), ("test/check.js", source)],
+            None,
+            Some((
+                "package.json",
+                r#"{"name":"beacon","version":"1.0.0","main":"./index.js"}"#,
+            )),
+        )
+        .expect("written callback and local variable");
+        let publication = analysis.publication();
+        publication.validate_facts().expect("exact callback facts");
+        let callback = publication
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str().ends_with("$callback%230"))
+            .expect("written callback");
+        let edge_exists = |kind, target: &str, site: &str, offset| {
+            publication.edges.iter().any(|edge| {
+                edge.from == callback.symbol
+                    && edge.kinds == [kind]
+                    && edge.to.as_str().ends_with(target)
+                    && edge.occurrence.as_ref().is_some_and(|at| {
+                        at.unit == callback.unit && at.range == module_runtime_range(offset, site)
+                    })
+            })
+        };
+        let value = source.find("sink(").expect("consumer") + "sink(".len();
+        assert_eq!(
+            edge_exists(EdgeKind::Reads, "/values", "values", value),
+            has_read
+        );
+        if has_call {
+            let call = source.find("load();").expect("checked local call");
+            assert!(edge_exists(EdgeKind::Calls, "/load", "load()", call));
+        } else {
+            assert!(!publication.edges.iter().any(|edge| {
+                edge.from == callback.symbol && edge.kinds.contains(&EdgeKind::Calls)
+            }));
+        }
+        let mut ids = Vec::new();
+        for written in ["flag: 'first'", "flag: 'second'"] {
+            let field = publication
+                .declarations
+                .iter()
+                .find(|row| row.source == written);
+            if has_call {
+                assert!(field.is_none());
+                continue;
+            }
+            let field = field.expect("prior written property");
+            assert!(field.source_complete);
+            assert_eq!(field.unit, callback.unit);
+            assert_eq!(
+                field.range,
+                module_runtime_range(source.find(written).expect("written property"), written),
+            );
+            let container = publication
+                .objects
+                .iter()
+                .find(|object| object.id.as_ref() == Some(&field.symbol))
+                .and_then(|object| object.container.as_ref());
+            assert_eq!(container, Some(&callback.symbol));
+            ids.push(field.symbol.clone());
+        }
+        if !has_read {
+            incumbent = ids;
+        } else if !has_call {
+            assert_eq!(ids, incumbent);
+        }
+    }
+}
+
+#[test]
+fn checked_callback_arguments_keep_distinct_written_quote_and_nested_pairs() {
+    const ENTRY: &str = "module.exports = function helper() {};\n";
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","main":"./index.js"}"#;
+    const SOURCE: &str = concat!(
+        "var check = require('checks');\n",
+        "check('first', function () {\n",
+        "    inspect({ ordinary: 1, 'detail': { nested: 1 }, [dynamic]: 1 });\n",
+        "    inspect({ ordinary: 2, \"ambiguous\": 1, 'ambiguous': 2 });\n",
+        "});\n",
+        "check('second', function () {\n",
+        "    inspect({ ordinary: 3, 'detail': { nested: 2 } });\n",
+        "});\n",
+    );
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![("index.js", ENTRY), ("test/options.cjs", SOURCE)],
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("quoted arguments in selected callbacks");
+    let graph = result.publication();
+    graph
+        .validate_facts()
+        .expect("exact authored argument properties");
+    let written = |source: &str| {
+        let start = SOURCE.find(source).expect("written source");
+        graph
+            .declarations
+            .iter()
+            .find(|row| {
+                row.source == source
+                    && row.source_complete
+                    && row.range == module_runtime_range(start, source)
+            })
+            .expect("exact written property retained")
+    };
+    let parent = |id: &rift_protocol::read::SymbolId| {
+        graph
+            .objects
+            .iter()
+            .find(|row| row.id.as_ref() == Some(id))
+            .and_then(|row| row.container.as_ref())
+            .expect("property owner")
+    };
+    for (ordinal, quote, nested) in [
+        (0, "'detail': { nested: 1 }", "nested: 1"),
+        (1, "'detail': { nested: 2 }", "nested: 2"),
+    ] {
+        let quoted = written(quote);
+        let child = written(nested);
+        assert!(
+            parent(&quoted.symbol)
+                .as_str()
+                .ends_with(&format!("$callback%23{ordinal}"))
+        );
+        assert_eq!(parent(&child.symbol), &quoted.symbol);
+        assert_eq!(
+            parent(
+                &written(if ordinal == 0 {
+                    "ordinary: 1"
+                } else {
+                    "ordinary: 3"
+                })
+                .symbol
+            ),
+            parent(&quoted.symbol)
+        );
+    }
+    for declined in graph.declarations.iter().filter(|row| {
+        matches!(
+            row.source.as_str(),
+            "\"ambiguous\": 1" | "'ambiguous': 2" | "[dynamic]: 1"
+        )
+    }) {
+        let object = graph
+            .objects
+            .iter()
+            .find(|row| row.id.as_ref() == Some(&declined.symbol))
+            .expect("existing unscoped property");
+        assert!(object.container.is_none());
+    }
+    assert!(
+        !graph
+            .edges
+            .iter()
+            .any(|edge| edge.kinds == [EdgeKind::Calls] && edge.to.as_str().ends_with("/inspect"))
+    );
+}
+
+#[test]
+fn ecmascript_class_members_keep_distinct_static_and_instance_scopes() {
+    const BODY: &str = concat!(
+        "function classStep() { return 1; }\n",
+        "function objectStep() { return 2; }\n",
+        "export class Codec {\n",
+        "  static value = 1;\n",
+        "  value = 2;\n",
+        "  static get state() { return 1; }\n",
+        "  get state() { return 2; }\n",
+        "  set state(value) {}\n",
+        "  static encode() { return classStep(); }\n",
+        "  encode() { return objectStep(); }\n",
+        "  static [unknown()]() {}\n",
+        "  [unknown()]() {}\n",
+        "}\n",
+        "export function classUse() { return Codec.encode(); }\n",
+        "export function objectUse() { return new Codec().encode(); }\n",
+        "export function classValue() { return Codec.value; }\n",
+        "export function objectValue() { return new Codec().value; }\n",
+        "export function replaceAlias() {\n",
+        "  let alias = Codec;\n",
+        "  alias = unproved;\n",
+        "  return alias.encode();\n",
+        "}\n",
+    );
+    for (language, entry, inner, selector) in [
+        (
+            ShippedLanguage::JavaScript,
+            "index.mjs",
+            "codec.mjs",
+            "main",
+        ),
+        (
+            ShippedLanguage::TypeScript,
+            "index.mts",
+            "codec.mts",
+            "types",
+        ),
+    ] {
+        let metadata = format!(
+            r#"{{"name":"beacon","version":"1.0.0","type":"module","{selector}":"./{entry}"}}"#,
+        );
+        let typed = BODY.replacen(
+            "  static encode() {",
+            "  static encode(): number;\n  static encode() {",
+            1,
+        );
+        let (body, static_declarations) = if language == ShippedLanguage::TypeScript {
+            (typed.as_str(), 2)
+        } else {
+            (BODY, 1)
+        };
+        for non_entry in [false, true] {
+            let source_path = if non_entry { inner } else { entry };
+            let mut files = vec![(source_path, body)];
+            if non_entry {
+                files.push((entry, "export const ready = true;"));
+            }
+            let analysis = fixture::package_result_with_metadata(
+                language,
+                files,
+                None,
+                Some(("package.json", &metadata)),
+            )
+            .expect("checked authored class package");
+            assert_ecmascript_class_member_scopes(
+                analysis.publication(),
+                source_path,
+                static_declarations,
+            );
+        }
+    }
+}
+
+fn assert_ecmascript_class_member_scopes(
+    found: &PackagePublication,
+    source_path: &str,
+    static_declarations: usize,
+) {
+    found.validate_facts().expect("valid class publication");
+    let rows = |name, is_static| {
+        found
+            .objects
+            .iter()
+            .filter(|row| {
+                row.name == name
+                    && row.kinds.contains(&SymbolKind::Static) == is_static
+                    && row.id.is_some()
+                    && row
+                        .container
+                        .as_ref()
+                        .is_some_and(|id| id.as_str().ends_with("/Codec"))
+            })
+            .collect::<Vec<_>>()
+    };
+    let identity = |name, is_static, declaration_count| {
+        let objects = rows(name, is_static);
+        let [object] = objects.as_slice() else {
+            panic!("one placed class member {source_path} {name} {is_static}: {objects:?}");
+        };
+        let id = object.id.as_ref().expect("class member identity");
+        assert_eq!(
+            found
+                .declarations
+                .iter()
+                .filter(|row| &row.symbol == id)
+                .count(),
+            declaration_count,
+        );
+        id
+    };
+    let static_method = identity("encode", true, static_declarations);
+    let instance_method = identity("encode", false, 1);
+    let static_value = identity("value", true, 1);
+    let instance_value = identity("value", false, 1);
+    assert_ne!(static_method, instance_method);
+    assert_ne!(static_value, instance_value);
+    assert_ne!(identity("state", true, 1), identity("state", false, 2));
+    for (from, to, kind) in [
+        ("/classUse", static_method, EdgeKind::Calls),
+        ("/objectUse", instance_method, EdgeKind::Calls),
+        ("/classValue", static_value, EdgeKind::Reads),
+        ("/objectValue", instance_value, EdgeKind::Reads),
+    ] {
+        assert!(
+            found.edges.iter().any(|edge| {
+                edge.from.as_str().ends_with(from) && &edge.to == to && edge.kinds == [kind]
+            }),
+            "{source_path} keeps {from} -> {to:?}"
+        );
+    }
+    for (from, to) in [
+        (static_method, "/classStep"),
+        (instance_method, "/objectStep"),
+    ] {
+        assert!(found.edges.iter().any(|edge| {
+            &edge.from == from && edge.to.as_str().ends_with(to) && edge.kinds == [EdgeKind::Calls]
+        }));
+    }
+    assert!(found.edges.iter().all(|edge| {
+        !edge.from.as_str().ends_with("/replaceAlias")
+            || ![static_method, instance_method].contains(&&edge.to)
+    }));
+    assert!(rows("[unknown()]", true).len() + rows("[unknown()]", false).len() <= 1);
+}
+
+#[test]
+fn non_entry_typescript_class_keeps_overloads_of_each_method_owner() {
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","exports":{".":{"types":"./index.d.ts"},"./*":"./*.js"}}"#;
+    const INSTANCE: &str = "  write(value: number): void;\n  write(value: string): void;\n";
+    const STATIC: &str =
+        "  static write(value: number): void;\n  static write(value: string): void;\n";
+    const DISTINCT: &str = "  build(value: number): void;\n  build(value: string): void;\n";
+    const FILE: &str = "writer.d.ts";
+    for [first, second] in [[INSTANCE, STATIC], [STATIC, INSTANCE], [INSTANCE, DISTINCT]] {
+        let source = format!(
+            "export declare class Writer {{\n{first}{second}  solo(value: boolean): void;\n}}\n"
+        );
+        let analysis = fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            vec![
+                ("index.d.ts", "export { Writer } from './writer.js';"),
+                (FILE, source.as_str()),
+            ],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("checked declaration package");
+        let found = analysis.publication();
+        found
+            .validate_facts()
+            .expect("valid declaration publication");
+        let unit = found
+            .units
+            .iter()
+            .find(|row| row.path.0 == FILE)
+            .expect("written declaration unit");
+        let method =
+            |name, is_static, count| {
+                let rows: Vec<_> = found
+                    .objects
+                    .iter()
+                    .filter(|row| {
+                        row.name == name
+                            && row.kinds.contains(&SymbolKind::Static) == is_static
+                            && row
+                                .container
+                                .as_ref()
+                                .is_some_and(|id| id.as_str().ends_with("/Writer"))
+                            && row.id.is_some()
+                    })
+                    .collect();
+                let [object] = rows.as_slice() else {
+                    panic!("one checked method owner for {name} static={is_static}: {rows:?}");
+                };
+                let id = object.id.as_ref().expect("member identity");
+                let facets: Vec<_> = found
+                    .declarations
+                    .iter()
+                    .filter(|row| &row.symbol == id)
+                    .collect();
+                assert_eq!(facets.len(), count, "{name} static={is_static}");
+                assert!(
+                    facets.iter().all(|row| row.unit == unit.unit
+                        && row.source.starts_with("static ") == is_static)
+                );
+                id
+            };
+        let instance = method("write", false, 2);
+        let independent = if second == DISTINCT {
+            method("build", false, 2)
+        } else {
+            method("write", true, 2)
+        };
+        assert_ne!(instance, independent);
+        method("solo", false, 1);
+    }
+}
+
+#[test]
+fn checked_typescript_source_reexport_retains_its_module_and_specifier() {
+    const META: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./dist/index.js","types":"./dist/index.d.ts"}"#;
+    const FACADE: &str = "export { ready } from './worker.js';\n";
+    const USE: &str = "import { ready } from '../index.js';\nexport const observed = ready;\n";
+    fn collect(facade: &str, caller: &str) -> PackageAnalysis {
+        internal_modules::analyze(
+            META,
+            &[
+                ("dist/index.js", "export const ready = 1;\n"),
+                ("dist/index.d.ts", "export declare const ready: number;\n"),
+                ("src/index.ts", facade),
+                ("src/worker.ts", "export const ready = 1;\n"),
+                ("src/tests/check.ts", caller),
+            ],
+        )
+    }
+    let analysis = collect(FACADE, USE);
+    let graph = analysis.publication();
+    graph
+        .validate_facts()
+        .expect("checked selected source module");
+    let source_unit = graph
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == "src/index.ts")
+        .expect("selected complete unit");
+    let module = graph
+        .declarations
+        .iter()
+        .find(|row| {
+            row.unit == source_unit.unit
+                && row.range.start == 0
+                && row.source == FACADE
+                && graph.objects.iter().any(|object| {
+                    object.id.as_ref() == Some(&row.symbol)
+                        && object.kinds.contains(&SymbolKind::Module)
+                })
+        })
+        .expect("whole reexport module");
+    let caller = graph
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == "src/tests/check.ts")
+        .expect("selected import unit");
+    let specifier = "'../index.js'";
+    let begin = USE.find(specifier).expect("written specifier");
+    let end = begin + specifier.len();
+    assert!(graph.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Imports]
+            && edge.to == module.symbol
+            && edge.occurrence.as_ref().is_some_and(|site| {
+                site.unit == caller.unit
+                    && usize::try_from(site.range.start) == Ok(begin)
+                    && usize::try_from(site.range.end) == Ok(end)
+            })
+    }));
+    assert!(
+        graph.edges.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Reads] && edge.to.0.contains("worker.ts/ready")
+        })
+    );
+
+    let missing_target = USE.replace("../index.js", "../absent.js");
+    let missing = collect(FACADE, &missing_target);
+    assert!(
+        !missing
+            .publication()
+            .edges
+            .iter()
+            .any(|edge| { edge.kinds == [EdgeKind::Imports] && edge.to == module.symbol })
+    );
+    for source in ["0;\n", "import './worker.js';\n"] {
+        let without_reexport = collect(source, USE);
+        assert!(
+            !without_reexport
+                .publication()
+                .declarations
+                .iter()
+                .any(|row| row.symbol == module.symbol)
+        );
+    }
+}
+
+#[test]
+fn checked_typescript_callback_body_keeps_its_selected_file_module() {
+    const META: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.js"}"#;
+    const PATH: &str = "check.test.ts";
+    const SOURCE: &str = "import { describe, test } from '@jest/globals';\n\
+        import { Item } from './index.js';\n\
+        describe('suite', () => { test('reads', () => new Item().read()); });\n";
+    for (source, expected) in [
+        (Some(SOURCE), true),
+        (None, false),
+        (Some("import { Item } from './index.js';\n"), false),
+        (Some("import './index.js';\n"), false),
+        (Some("import type { Item } from './index.js';\n"), false),
+        (
+            Some("import type { Item } from './index.js';\nrun(() => new Item().read());\n"),
+            false,
+        ),
+        (
+            Some("import { type Item } from './index.js';\nrun(() => new Item().read());\n"),
+            false,
+        ),
+        (
+            Some("import { Item } from './index.js';\nnew Item().read();\n"),
+            false,
+        ),
+        (
+            Some("import { Item } from './index.js';\nrun(() => 1);\n"),
+            false,
+        ),
+        (
+            Some("import { Item } from './index.js';\nrun((Item) => new Item().read());\n"),
+            false,
+        ),
+    ] {
+        let mut files = vec![
+            ("index.ts", "export { Item } from './item.js';\n"),
+            ("item.ts", "export class Item { read() { return 1; } }\n"),
+        ];
+        files.extend(source.map(|source| (PATH, source)));
+        let analysis = internal_modules::analyze(META, &files);
+        let graph = analysis.publication();
+        graph.validate_facts().expect("published package");
+        let module = graph.declarations.iter().find(|row| {
+            graph
+                .units
+                .iter()
+                .any(|unit| unit.path.0 == PATH && unit.unit == row.unit)
+                && row.range.start == 0
+                && source == Some(row.source.as_str())
+        });
+        assert_eq!(module.is_some(), expected, "{source:?}");
+        let Some(module) = module else {
+            continue;
+        };
+        let specifier = "'./index.js'";
+        let start = SOURCE.find(specifier).expect("written specifier");
+        let end = start + specifier.len();
+        assert!(graph.edges.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Imports]
+                && edge.from == module.symbol
+                && edge.to.0.ends_with("%2Findex.ts")
+                && edge.occurrence.as_ref().is_some_and(|site| {
+                    site.unit == module.unit
+                        && usize::try_from(site.range.start) == Ok(start)
+                        && usize::try_from(site.range.end) == Ok(end)
+                })
+        }));
+        assert!(graph.edges.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Calls]
+                && edge.to.0.ends_with("/Item/read")
+                && edge
+                    .occurrence
+                    .as_ref()
+                    .is_some_and(|site| site.unit == module.unit)
+        }));
+    }
+}
+
+#[test]
+fn checked_javascript_export_subpath_keeps_forwarding_module() {
+    const META: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","exports":{".":"./index.mjs","./config":"./config.mjs"}}"#;
+    for source in [
+        "import { helper as selected } from './worker.mjs';\nexport { selected as helper };\n",
+        "export { helper } from './worker.mjs';\n",
+    ] {
+        let analysis = fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![
+                ("index.mjs", "export const ready = 1;\n"),
+                ("worker.mjs", "export const helper = 2;\n"),
+                ("config.mjs", source),
+                ("unselected.mjs", source),
+            ],
+            None,
+            Some(("package.json", META)),
+        )
+        .expect("captured JavaScript export subpath");
+        let graph = analysis.publication();
+        graph.validate_facts().expect("physical export module");
+        let module = checked_module_declaration(graph, "config.mjs", source)
+            .expect("whole written export module");
+        assert!(module.symbol.as_str().ends_with("/beacon%2Fconfig"));
+        assert!(checked_module_declaration(graph, "unselected.mjs", source).is_none());
+        assert!(graph.edges.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Imports]
+                && edge.from == module.symbol
+                && edge.to.as_str().ends_with("/beacon%2Fworker.mjs")
+                && edge
+                    .occurrence
+                    .as_ref()
+                    .is_some_and(|site| site.unit == module.unit)
+        }));
+    }
+}
+
+#[test]
+fn retained_literal_name_omission_keeps_other_javascript_module_calls() {
+    const SOURCE: &str = concat!(
+        "const annotate = (target) => target;\n",
+        "const labels = { '\t': 'tab', kept: 1 };\n",
+        "function sample() { return labels.kept; }\n",
+        "annotate(sample);\n",
+        "export { sample };\n",
+    );
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.js"}"#;
+    let collect = |source| {
+        fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![("index.js", source)],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("checked package")
+    };
+    let clean = SOURCE.replace('\t', "ordinary");
+    for source in [&clean, SOURCE] {
+        let collected = collect(source);
+        let publication = collected.publication();
+        publication.validate_facts().expect("valid package facts");
+        let module = checked_module_declaration(publication, "index.js", source)
+            .expect("complete authored module");
+        let target = publication
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str().ends_with("/annotate"))
+            .expect("exact arrow binding");
+        let call = "annotate(sample)";
+        let start = source.find(call).expect("written call");
+        assert!(publication.edges.iter().any(|edge| {
+            edge.from == module.symbol
+                && edge.to == target.symbol
+                && edge.kinds == [EdgeKind::Calls]
+                && edge.occurrence.as_ref().is_some_and(|site| {
+                    site.unit == module.unit && site.range == module_runtime_range(start, call)
+                })
+        }));
+        if source == SOURCE {
+            assert!(publication.warnings.iter().any(|warning| matches!(
+                warning,
+                rift_protocol::index::PackageAnalysisWarning::IdentityUnresolved {
+                    qualified_name, ..
+                } if qualified_name.contains('\t')
+            )));
+        }
+    }
+    let missing_name = format!(
+        "{SOURCE}const {} = 1;\n",
+        "a".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1)
+    );
+    let malformed = format!("{SOURCE}const unfinished =");
+    for source in [&missing_name, &malformed] {
+        let collected = collect(source);
+        assert!(checked_module_declaration(collected.publication(), "index.js", source).is_none());
+    }
+}
+
+#[test]
+fn checked_javascript_command_path_keeps_its_written_module() {
+    const SOURCE: &str = "#!/usr/bin/env node\nawait import('../worker.mjs');\n";
+    for (field, expected) in [
+        (r#"{"runner":"./bin/run.mjs"}"#, true),
+        (r#""bin/run.mjs""#, true),
+        (r#"{"runner":"../bin/run.mjs"}"#, false),
+        (r#"{"runner":"./bin/absent.mjs"}"#, false),
+        ("false", false),
+    ] {
+        let metadata = format!(
+            r#"{{"name":"beacon","version":"1.0.0","type":"module","main":"./index.mjs","bin":{field}}}"#,
+        );
+        let analysis = fixture::package_result_with_metadata(
+            ShippedLanguage::JavaScript,
+            vec![
+                ("index.mjs", "export const ready = 1;\n"),
+                ("worker.mjs", "export const helper = 2;\n"),
+                ("bin/run.mjs", SOURCE),
+                ("bin/other.mjs", SOURCE),
+            ],
+            None,
+            Some(("package.json", &metadata)),
+        )
+        .expect("captured JavaScript command path");
+        let graph = analysis.publication();
+        graph.validate_facts().expect("physical command module");
+        let module = checked_module_declaration(graph, "bin/run.mjs", SOURCE);
+        assert_eq!(module.is_some(), expected, "{field}");
+        if let Some(module) = module {
+            assert!(module.symbol.as_str().ends_with("/beacon%2Fbin%2Frun.mjs"));
+        }
+        assert!(checked_module_declaration(graph, "bin/other.mjs", SOURCE).is_none());
+    }
+}
+
+#[test]
+fn checked_typescript_static_callback_call_keeps_its_written_module() {
+    const META: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.js"}"#;
+    for (source, expected) in [
+        (
+            "import { Item } from './index.js';\nobserve(() => Item.parse());\n",
+            true,
+        ),
+        (
+            "import { Item as Value } from './index.js';\nobserve(() => Value.parse());\n",
+            true,
+        ),
+        (
+            "import type { Item } from './index.js';\nobserve(() => Item.parse());\n",
+            false,
+        ),
+        (
+            "import { type Item } from './index.js';\nobserve(() => Item.parse());\n",
+            false,
+        ),
+        (
+            "import { Item } from './index.js';\nobserve((Item) => Item.parse());\n",
+            false,
+        ),
+        ("import { Item } from './index.js';\nItem.parse();\n", false),
+        (
+            "import { Item } from './index.js';\nobserve(() => Item.read());\n",
+            false,
+        ),
+    ] {
+        let analysis = internal_modules::analyze(
+            META,
+            &[
+                ("index.ts", "export { Item } from './item.js';\n"),
+                (
+                    "item.ts",
+                    "export class Item { static parse() { return 1; } read() { return 2; } }\n",
+                ),
+                ("check.test.ts", source),
+            ],
+        );
+        let graph = analysis.publication();
+        graph.validate_facts().expect("physical callback module");
+        let module = checked_module_declaration(graph, "check.test.ts", source);
+        assert_eq!(module.is_some(), expected, "{source}");
+        let Some(module) = module else { continue };
+        let start = source.find(".parse()").expect("written static method");
+        assert!(graph.edges.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Calls]
+                && edge.to.as_str().ends_with("/Item/parse")
+                && edge.occurrence.as_ref().is_some_and(|site| {
+                    site.unit == module.unit
+                        && site.range.end
+                            == u64::try_from(start + ".parse()".len()).expect("offset")
+                })
+        }));
+    }
+}
+
+fn checked_module_declaration<'graph>(
+    graph: &'graph PackagePublication,
+    path: &str,
+    source: &str,
+) -> Option<&'graph PackageSymbol> {
+    let unit = graph.units.iter().find(|unit| unit.path.0 == path)?;
+    graph.declarations.iter().find(|row| {
+        row.unit == unit.unit
+            && row.range.start == 0
+            && row.source == source
+            && row.source_complete
+            && graph.objects.iter().any(|object| {
+                object.id.as_ref() == Some(&row.symbol)
+                    && object.kinds.contains(&SymbolKind::Module)
+            })
+    })
 }

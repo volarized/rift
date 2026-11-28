@@ -24,9 +24,11 @@ pub struct PackageBindingSlots {
     rust_receiver: usize,
     rust_generic: usize,
     python_parameter: usize,
+    python_lambda_parameter: usize,
     typescript_parameter: usize,
     python_receiver: usize,
     python_loop_binding: usize,
+    python_assignment_expression_binding: usize,
     python_comprehension_binding: usize,
     python_variadic_parameter: usize,
     python_overload_parameter: usize,
@@ -55,6 +57,9 @@ pub struct PackageBindingSlots {
     typescript_declared_signature_type_parameter: usize,
     typescript_inference_parameter: usize,
     typescript_mapped_type_parameter: usize,
+    typescript_callable_type_rest_parameter: usize,
+    typescript_callable_type_pattern_parameter: usize,
+    typescript_argument_callback_parameter: usize,
     typescript_destructured_parameter: usize,
     typescript_method_type_parameter: usize,
     rust_macro_method: usize,
@@ -76,10 +81,12 @@ impl PackageBindingSlots {
             rust_receiver: 0,
             rust_generic: 0,
             python_parameter,
+            python_lambda_parameter: 0,
             typescript_parameter,
             javascript_parameter: 0,
             python_receiver: 0,
             python_loop_binding: 0,
+            python_assignment_expression_binding: 0,
             python_comprehension_binding: 0,
             python_variadic_parameter: 0,
             python_overload_parameter: 0,
@@ -107,6 +114,9 @@ impl PackageBindingSlots {
             typescript_declared_signature_type_parameter: 0,
             typescript_inference_parameter: 0,
             typescript_mapped_type_parameter: 0,
+            typescript_callable_type_rest_parameter: 0,
+            typescript_callable_type_pattern_parameter: 0,
+            typescript_argument_callback_parameter: 0,
             typescript_destructured_parameter: 0,
             typescript_method_type_parameter: 0,
             rust_macro_method: 0,
@@ -125,6 +135,20 @@ impl PackageBindingSlots {
     #[must_use]
     pub const fn with_python_loop_binding_slots(mut self, slots: usize) -> Self {
         self.python_loop_binding = slots;
+        self
+    }
+
+    /// Reserves slots left for targets of Python assignment expressions.
+    #[must_use]
+    pub const fn with_python_assignment_expression_binding_slots(mut self, slots: usize) -> Self {
+        self.python_assignment_expression_binding = slots;
+        self
+    }
+
+    /// Reserves slots left for parameters declared by Python lambdas.
+    #[must_use]
+    pub const fn with_python_lambda_parameter_slots(mut self, slots: usize) -> Self {
+        self.python_lambda_parameter = slots;
         self
     }
 
@@ -348,6 +372,27 @@ impl PackageBindingSlots {
         self
     }
 
+    /// Uses the remaining declaration capacity for written TypeScript arrow argument parameters.
+    #[must_use]
+    pub const fn with_typescript_argument_callback_parameters(mut self, count: usize) -> Self {
+        self.typescript_argument_callback_parameter = count;
+        self
+    }
+
+    /// Uses the remaining declaration capacity for object-pattern bindings in callable types.
+    #[must_use]
+    pub const fn with_typescript_callable_type_pattern_parameters(mut self, count: usize) -> Self {
+        self.typescript_callable_type_pattern_parameter = count;
+        self
+    }
+
+    /// Uses the remaining declaration capacity for rest parameters in TypeScript callable types.
+    #[must_use]
+    pub const fn with_typescript_callable_type_rest_parameters(mut self, count: usize) -> Self {
+        self.typescript_callable_type_rest_parameter = count;
+        self
+    }
+
     /// Holds slots left for written TypeScript parameter pattern bindings.
     #[must_use]
     pub const fn with_typescript_destructured_parameters(mut self, count: usize) -> Self {
@@ -377,10 +422,12 @@ impl PackageBindingSlots {
             .saturating_add(self.rust_receiver)
             .saturating_add(self.rust_generic)
             .saturating_add(self.python_parameter)
+            .saturating_add(self.python_lambda_parameter)
             .saturating_add(self.typescript_parameter)
             .saturating_add(self.javascript_parameter)
             .saturating_add(self.python_receiver)
             .saturating_add(self.python_loop_binding)
+            .saturating_add(self.python_assignment_expression_binding)
             .saturating_add(self.python_comprehension_binding)
             .saturating_add(self.python_variadic_parameter)
             .saturating_add(self.python_overload_parameter)
@@ -407,10 +454,32 @@ impl PackageBindingSlots {
             .saturating_add(self.typescript_declared_signature_type_parameter)
             .saturating_add(self.typescript_inference_parameter)
             .saturating_add(self.typescript_mapped_type_parameter)
+            .saturating_add(self.typescript_callable_type_rest_parameter)
+            .saturating_add(self.typescript_callable_type_pattern_parameter)
+            .saturating_add(self.typescript_argument_callback_parameter)
             .saturating_add(self.typescript_destructured_parameter)
             .saturating_add(self.typescript_method_type_parameter)
             .saturating_add(self.rust_macro_method)
             .saturating_add(self.rust_disjoint)
+    }
+
+    fn ecmascript_parameter_slots(
+        &mut self,
+        symbol: &crate::SyntaxSymbol,
+        language: &str,
+        methods: &BTreeSet<&str>,
+    ) -> &mut usize {
+        if language == "javascript" {
+            &mut self.javascript_parameter
+        } else if symbol
+            .container
+            .as_deref()
+            .is_some_and(|owner| methods.contains(owner))
+        {
+            &mut self.typescript_method_parameter
+        } else {
+            &mut self.typescript_parameter
+        }
     }
 
     fn admit(
@@ -421,7 +490,9 @@ impl PackageBindingSlots {
         methods: &std::collections::BTreeSet<&str>,
     ) -> bool {
         let language = syntax.language().name.as_str();
-        let available = if symbol.is_ecmascript_callback_parameter() {
+        let available = if symbol.is_typescript_argument_callback_parameter() {
+            &mut self.typescript_argument_callback_parameter
+        } else if symbol.is_ecmascript_callback_parameter() {
             &mut self.javascript_callback_parameter
         } else if symbol.is_javascript_callback_pattern_parameter() {
             &mut self.javascript_callback_pattern
@@ -437,6 +508,10 @@ impl PackageBindingSlots {
             &mut self.typescript_type_parameter
         } else if symbol.is_javascript_shorthand_parameter() {
             &mut self.javascript_shorthand_parameter
+        } else if symbol.is_typescript_callable_type_pattern_parameter() {
+            &mut self.typescript_callable_type_pattern_parameter
+        } else if symbol.is_typescript_callable_type_rest_parameter() {
+            &mut self.typescript_callable_type_rest_parameter
         } else if symbol.is_typescript_callable_type_parameter() {
             &mut self.typescript_callable_type_parameter
         } else if symbol.is_typescript_index_signature_parameter() {
@@ -464,23 +539,15 @@ impl PackageBindingSlots {
         } else if matches!(language, "javascript" | "typescript")
             && symbol.is_ecmascript_parameter()
         {
-            if language == "javascript" {
-                &mut self.javascript_parameter
-            } else if symbol
-                .container
-                .as_deref()
-                .is_some_and(|owner| methods.contains(owner))
-            {
-                &mut self.typescript_method_parameter
-            } else {
-                &mut self.typescript_parameter
-            }
+            self.ecmascript_parameter_slots(symbol, language, methods)
         } else if symbol.is_python_variadic_parameter() {
             &mut self.python_variadic_parameter
         } else if symbol.is_python_overload_parameter() {
             &mut self.python_overload_parameter
         } else if symbol.is_python_property_receiver() {
             &mut self.python_property_receiver
+        } else if symbol.is_python_lambda_parameter() {
+            &mut self.python_lambda_parameter
         } else if symbol.is_python_parameter() {
             if symbol
                 .name_range
@@ -510,16 +577,16 @@ impl PackageBindingSlots {
             &mut self.rust_parameter
         } else if symbol.is_python_loop_binding() {
             &mut self.python_loop_binding
+        } else if symbol.is_python_assignment_expression_binding() {
+            &mut self.python_assignment_expression_binding
         } else if symbol.is_python_comprehension_binding() {
             &mut self.python_comprehension_binding
         } else {
             &mut self.rust_local
         };
-        if *available == 0 {
-            return false;
-        }
-        *available -= 1;
-        true
+        let admitted = *available > 0;
+        *available = available.saturating_sub(1);
+        admitted
     }
 }
 
@@ -757,6 +824,32 @@ impl DocumentPlacement {
             .or_else(|| self.syntax_identity_anchor(symbol))
     }
 
+    // The scoped identity names an already placed bare local declaration.
+    fn scoped_local_property_owner<'facts>(
+        &self,
+        symbol: &crate::SyntaxSymbol,
+        earlier: &HashMap<&str, &'facts crate::SyntaxSymbol>,
+    ) -> Option<&'facts crate::SyntaxSymbol> {
+        if symbol.kind != "property"
+            || (symbol.container.is_some()
+                && symbol.syntax_element_kind != Some("shorthand_property_identifier"))
+        {
+            return None;
+        }
+        let scoped = self
+            .scoped_identity_anchors
+            .get(&symbol.qualified_name)?
+            .get(&symbol.declaration_ordinal)?;
+        let (parent, _) = scoped.as_str().rsplit_once('/')?;
+        let (_, name) = parent.rsplit_once('/')?;
+        let owner = *earlier.get(name)?;
+        (owner.syntax_element_kind == Some("variable_declarator")
+            && owner.kind == "variable"
+            && owner.container.is_none()
+            && self.logical_identity_for_symbol(owner)?.as_str() == parent)
+            .then_some(owner)
+    }
+
     fn syntax_identity_anchor(&self, symbol: &crate::SyntaxSymbol) -> Option<&SymbolId> {
         self.scoped_identity_anchors
             .get(&symbol.qualified_name)
@@ -960,8 +1053,17 @@ impl SyntaxPublicationBuilder {
                 .cloned();
             let language = logical.map_or_else(|| syntax.language(), |logical| &logical.language);
             let mut facts = symbol.placed_facts(language, anchor.as_ref());
-            if let Some(container) = &symbol.container {
-                let ordinal = enclosing_ordinal(latest.get(container.as_str()).copied(), symbol);
+            let container = placement
+                .scoped_local_property_owner(symbol, &latest)
+                .map(|owner| (owner.qualified_name.as_str(), owner.declaration_ordinal))
+                .or_else(|| {
+                    let container = symbol.container.as_deref()?;
+                    Some((
+                        container,
+                        enclosing_ordinal(latest.get(container).copied(), symbol),
+                    ))
+                });
+            if let Some((container, ordinal)) = container {
                 let container_address = declaration_address(
                     &language_segment,
                     placement.identity_path(),

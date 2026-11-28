@@ -15,7 +15,8 @@ use rift_provider::AssembledSymbol;
 
 use super::{
     AnalyzedFile, ExactPackageInput, ExactPackageLimits, Records, bound, digest_of,
-    javascript_module_source, truncation, wire_path, wire_unit,
+    file_module_declarations_retained, javascript_module_source,
+    namespace::typescript::JavaScriptModulePaths, truncation, wire_path, wire_unit,
 };
 
 impl Records {
@@ -29,7 +30,8 @@ impl Records {
         let limits = input.limits();
         let namespace = input.namespace_input();
         let authored = super::namespace::typescript::checked_javascript_module_paths(&namespace);
-        self.retain_ecmascript_modules(owner, analyzed, semantics, limits, &authored)?;
+        let supplemental =
+            self.retain_ecmascript_modules(owner, analyzed, semantics, limits, &authored)?;
         self.retain_javascript_callback_argument_properties(owner, analyzed, limits)?;
         if matches!(owner, SymbolOwner::Package { manager, .. } if manager == "npm") {
             let candidates = self.checked_local_export_module_candidates(analyzed, semantics);
@@ -41,10 +43,84 @@ impl Records {
         self.retain_checked_inline_import_type_edges(semantics, limits.edges_max());
         self.retain_commonjs_argument_imports(semantics, limits.edges_max());
         self.retain_checked_inline_import_modules(semantics, limits.edges_max());
-        if super::namespace::typescript::checked_commonjs_package(&namespace) {
-            self.retain_checked_commonjs_modules(owner, analyzed, semantics, limits)?;
-        }
+        let checked_callback_modules =
+            if super::namespace::typescript::checked_commonjs_package(&namespace) {
+                self.retain_checked_commonjs_modules(owner, analyzed, semantics, limits)?
+            } else {
+                BTreeSet::new()
+            };
         self.retain_written_callback_argument_properties(owner, analyzed, limits)?;
+        if !checked_callback_modules.is_empty() {
+            self.retain_ecmascript_callback_edges_in(
+                owner,
+                analyzed,
+                semantics,
+                limits,
+                EdgeKind::Reads,
+                Some(&checked_callback_modules),
+            )?;
+        }
+        self.retain_quoted_callback_argument_properties(owner, analyzed, limits)?;
+        self.retain_typescript_callback_bindings(owner, analyzed, limits)?;
+        self.retain_supplemental_ecmascript_modules(
+            owner,
+            analyzed,
+            semantics,
+            limits,
+            &supplemental,
+        )
+    }
+
+    fn retain_supplemental_ecmascript_modules(
+        &mut self,
+        owner: &SymbolOwner,
+        analyzed: &[AnalyzedFile],
+        semantics: &WorkspaceSemantics,
+        limits: ExactPackageLimits,
+        modules: &FileModuleCandidates<'_>,
+    ) -> Result<(), RiftError> {
+        if modules.is_empty() || self.symbols_truncated {
+            return Ok(());
+        }
+        let first = self.declarations.len();
+        self.retain_file_module_candidates(owner, modules, limits.declarations_max())?;
+        let admitted = self.declarations[first..]
+            .iter()
+            .map(|declaration| declaration.symbol.as_str().to_owned())
+            .collect::<BTreeSet<_>>();
+        if admitted.is_empty() {
+            return Ok(());
+        }
+        let store = semantics.edges();
+        let new_endpoint = |edge: &&Edge| {
+            store
+                .edge_module(edge.occurrence().unit())
+                .is_some_and(|module| admitted.contains(module.as_str()))
+                || admitted.contains(edge.to().as_str())
+        };
+        self.retain_file_module_edge_rows(
+            ecmascript_file_module_edges(semantics, &[EdgeKind::Imports, EdgeKind::Reads], false)
+                .filter(new_endpoint),
+            limits.edges_max(),
+        );
+        self.retain_ecmascript_callback_edges_in(
+            owner,
+            analyzed,
+            semantics,
+            limits,
+            EdgeKind::Calls,
+            Some(&admitted),
+        )?;
+        self.retain_file_module_edge_rows(
+            ecmascript_file_module_edges(semantics, &[EdgeKind::References], false)
+                .chain(ecmascript_file_module_edges(
+                    semantics,
+                    &[EdgeKind::Imports],
+                    true,
+                ))
+                .filter(new_endpoint),
+            limits.edges_max(),
+        );
         Ok(())
     }
 
@@ -54,17 +130,17 @@ impl Records {
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
         limits: ExactPackageLimits,
-    ) -> Result<(), RiftError> {
+    ) -> Result<BTreeSet<String>, RiftError> {
         if self.symbols_truncated {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
         let candidates = commonjs_expression_entries(owner, analyzed, &self.units);
         if candidates.values().any(Option::is_some) {
             self.retain_file_module_candidates(owner, &candidates, limits.declarations_max())?;
         }
         let targets = self.complete_require_targets();
-        if targets.is_empty() {
-            return Ok(());
+        if !targets.values().any(Option::is_some) {
+            return Ok(BTreeSet::new());
         }
         let (loaders, loads) =
             checked_relative_require_sources(owner, analyzed, &self.units, semantics, &targets);
@@ -75,6 +151,43 @@ impl Records {
             .filter(|row| row.source_complete)
             .map(|row| row.symbol.as_str().to_owned())
             .collect::<BTreeSet<_>>();
+        let written = self
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kinds == [EdgeKind::Imports]
+                    && (admitted.contains(edge.from.as_str())
+                        || admitted.contains(edge.to.as_str()))
+            })
+            .filter_map(|edge| {
+                let site = edge.occurrence.as_ref()?;
+                Some((
+                    edge.from.as_str(),
+                    edge.to.as_str(),
+                    site.range.start,
+                    site.range.end,
+                ))
+            })
+            .collect::<BTreeSet<_>>();
+        let loads = loads
+            .into_iter()
+            .filter_map(|load| {
+                let edge = load.edge;
+                let new_source = admitted.contains(edge.from().as_str());
+                let new_target = admitted.contains(edge.to().as_str());
+                let checked = (new_source && (load.target_complete || new_target))
+                    || (new_target && load.source_complete);
+                let range = edge.occurrence().range();
+                (checked
+                    && !written.contains(&(
+                        edge.from().as_str(),
+                        edge.to().as_str(),
+                        range.start(),
+                        range.end(),
+                    )))
+                .then_some(edge)
+            })
+            .collect::<Vec<_>>();
         self.retain_file_module_edge_rows(loads.into_iter(), limits.edges_max());
         if !admitted.is_empty() {
             self.retain_ecmascript_callback_edges(
@@ -96,10 +209,11 @@ impl Records {
                 limits.edges_max(),
             );
         }
-        self.retain_javascript_callback_argument_properties(owner, analyzed, limits)
+        self.retain_javascript_callback_argument_properties(owner, analyzed, limits)?;
+        Ok(admitted)
     }
 
-    fn complete_require_targets(&self) -> BTreeSet<String> {
+    fn complete_require_targets(&self) -> BTreeMap<String, Option<String>> {
         let modules = self
             .objects
             .iter()
@@ -122,27 +236,23 @@ impl Records {
                 && row.range.start == 0
                 && units.get(row.unit.as_str()).copied() == Some(row.source.as_str());
             targets
-                .entry(row.symbol.as_str())
-                .and_modify(|previous| *previous = false)
-                .or_insert(complete);
+                .entry(row.symbol.as_str().to_owned())
+                .and_modify(|previous| *previous = None)
+                .or_insert_with(|| complete.then(|| row.unit.as_str().to_owned()));
         }
         targets
-            .into_iter()
-            .filter(|(_, complete)| *complete)
-            .map(|(id, _)| id.to_owned())
-            .collect()
     }
 
-    pub(super) fn retain_ecmascript_modules(
+    pub(super) fn retain_ecmascript_modules<'file>(
         &mut self,
         owner: &SymbolOwner,
-        analyzed: &[AnalyzedFile],
+        analyzed: &'file [AnalyzedFile],
         semantics: &WorkspaceSemantics,
         limits: ExactPackageLimits,
-        authored: &BTreeSet<&str>,
-    ) -> Result<(), RiftError> {
+        authored: &JavaScriptModulePaths<'_>,
+    ) -> Result<FileModuleCandidates<'file>, RiftError> {
         if matches!(owner, SymbolOwner::Package { manager, .. } if manager == "npm") {
-            self.retain_ecmascript_file_modules(
+            let supplemental = self.retain_ecmascript_file_modules(
                 owner,
                 analyzed,
                 semantics,
@@ -181,8 +291,9 @@ impl Records {
                 &[EdgeKind::Imports],
                 true,
             );
+            return Ok(supplemental);
         }
-        Ok(())
+        Ok(BTreeMap::new())
     }
 
     pub(super) fn retain_checked_declaration_specifiers(
@@ -451,18 +562,10 @@ impl Records {
         kinds: &[EdgeKind],
         deferred_exports: bool,
     ) {
-        let references = kinds.iter().copied().flat_map(|kind| {
-            semantics.edges().edges().filter(move |edge| {
-                edge.is_file_module_reference()
-                    && !edge.is_incomplete_local_export_reference()
-                    && !edge.is_imported_export_selector()
-                    && !edge.is_commonjs_argument_import()
-                    && !edge.is_inline_import_module()
-                    && edge.kind() == kind
-                    && edge.is_deferred_commonjs_export_import() == deferred_exports
-            })
-        });
-        self.retain_file_module_edge_rows(references, edge_limit);
+        self.retain_file_module_edge_rows(
+            ecmascript_file_module_edges(semantics, kinds, deferred_exports),
+            edge_limit,
+        );
     }
 
     fn retain_file_module_edge_rows<'a>(
@@ -547,19 +650,21 @@ impl Records {
     }
 
     /// Admits whole-file declarations after the earlier publication rows.
-    fn retain_ecmascript_file_modules(
+    fn retain_ecmascript_file_modules<'file>(
         &mut self,
         owner: &SymbolOwner,
-        analyzed: &[AnalyzedFile],
+        analyzed: &'file [AnalyzedFile],
         semantics: &WorkspaceSemantics,
         declaration_limit: usize,
-        authored: &BTreeSet<&str>,
-    ) -> Result<(), RiftError> {
+        authored: &JavaScriptModulePaths<'_>,
+    ) -> Result<FileModuleCandidates<'file>, RiftError> {
         if self.symbols_truncated {
-            return Ok(());
+            return Ok(BTreeMap::new());
         }
-        let modules = file_module_candidates(owner, analyzed, &self.units, semantics, authored);
-        self.retain_file_module_candidates(owner, &modules, declaration_limit)
+        let (modules, supplemental) =
+            file_module_candidates(owner, analyzed, &self.units, semantics, authored);
+        self.retain_file_module_candidates(owner, &modules, declaration_limit)?;
+        Ok(supplemental)
     }
 
     fn retain_file_module_candidates(
@@ -724,14 +829,23 @@ fn commonjs_expression_entries<'file>(
     candidates
 }
 
+struct CheckedRelativeRequire<'edge> {
+    edge: &'edge Edge,
+    source_complete: bool,
+    target_complete: bool,
+}
+
 /// Admits a complete secondary script through its checked load of a retained module.
 fn checked_relative_require_sources<'file, 'edge>(
     owner: &SymbolOwner,
     analyzed: &'file [AnalyzedFile],
     units: &[PackageSourceUnit],
     semantics: &'edge WorkspaceSemantics,
-    entries: &BTreeSet<String>,
-) -> (FileModuleCandidates<'file>, Vec<&'edge Edge>) {
+    entries: &BTreeMap<String, Option<String>>,
+) -> (
+    FileModuleCandidates<'file>,
+    Vec<CheckedRelativeRequire<'edge>>,
+) {
     let SymbolOwner::Package { name, .. } = owner else {
         return (BTreeMap::new(), Vec::new());
     };
@@ -748,10 +862,15 @@ fn checked_relative_require_sources<'file, 'edge>(
         let unit = file.placement.unit();
         let path = file.file.path().as_str();
         let syntax = file.file.syntax();
+        let physical = unit.to_string();
+        let existing = entries.get(module.as_str());
+        let source_complete =
+            existing.is_some_and(|surface| surface.as_deref() == Some(physical.as_str()));
         let complete_source = syntax.language().name == "javascript"
             && matches!(path.rsplit_once('.'), Some((_, "js")))
             && syntax.declaration_syntax_complete()
-            && complete.contains(unit.to_string().as_str())
+            && (existing.is_none() || source_complete)
+            && complete.contains(physical.as_str())
             && SymbolIdentity::parse(module.as_str()).is_ok_and(|identity| {
                 identity.owner() == owner && identity.qualified_path() == [format!("{name}/{path}")]
             });
@@ -765,7 +884,7 @@ fn checked_relative_require_sources<'file, 'edge>(
                     && load.is_file_module_reference()
                     && !load.is_commonjs_argument_import()
                     && site.unit() == unit
-                    && entries.contains(load.to().as_str())
+                    && load.to() != module
                     && ranges.contains(&range)
                 {
                     loads
@@ -775,17 +894,28 @@ fn checked_relative_require_sources<'file, 'edge>(
                 }
             }
         }
-        let loads = loads.into_values().flatten().collect::<Vec<_>>();
+        let loads = loads
+            .into_values()
+            .flatten()
+            .map(|edge| CheckedRelativeRequire {
+                edge,
+                source_complete,
+                target_complete: entries.get(edge.to().as_str()).is_some_and(Option::is_some),
+            })
+            .collect::<Vec<_>>();
+        let admit = existing.is_none() && loads.iter().any(|load| load.target_complete);
         checked
             .entry(module)
             .and_modify(|candidate| *candidate = None)
-            .or_insert_with(|| (!loads.is_empty()).then_some((file, loads)));
+            .or_insert_with(|| (!loads.is_empty()).then_some((admit, file, loads)));
     }
     let mut candidates = BTreeMap::new();
     let mut loads = Vec::new();
     for (module, checked) in checked {
-        if let Some((file, edges)) = checked {
-            candidates.insert(module, Some((file, false)));
+        if let Some((admit, file, edges)) = checked {
+            if admit {
+                candidates.insert(module, Some((file, false)));
+            }
             loads.extend(edges);
         }
     }
@@ -826,15 +956,17 @@ fn file_module_candidates<'file>(
     analyzed: &'file [AnalyzedFile],
     units: &[PackageSourceUnit],
     semantics: &WorkspaceSemantics,
-    authored: &BTreeSet<&str>,
-) -> FileModuleCandidates<'file> {
+    authored: &JavaScriptModulePaths<'_>,
+) -> (FileModuleCandidates<'file>, FileModuleCandidates<'file>) {
     let proven_receivers = commonjs_module_source_units(semantics);
+    let callback_sources =
+        super::javascript_callbacks::typescript_callback_module_sources(analyzed, semantics);
     let complete = units
         .iter()
         .filter(|unit| unit.source_complete)
         .map(|unit| unit.unit.as_str())
         .collect::<BTreeSet<_>>();
-    let mut modules = BTreeMap::<_, Option<(&AnalyzedFile, bool)>>::new();
+    let mut modules = BTreeMap::new();
     for file in analyzed {
         let syntax = file.file.syntax();
         let language = syntax.language().name.as_str();
@@ -847,21 +979,66 @@ fn file_module_candidates<'file>(
             ("javascript", Some((_, "mjs" | "cjs"))) | ("typescript", Some((_, "mts" | "cts")))
         );
         let previous = explicit || javascript_module_source(owner, file);
-        let written = syntax.primary_symbols_len() > 0
+        let written = matches!(language, "javascript" | "typescript")
+            && syntax.primary_symbols_len() > 0
             && (previous || proven_receivers.contains(file.placement.unit()));
-        let authored_module =
-            language == "javascript" && authored.contains(path) && !file.file.source().is_empty();
-        let proven = matches!(language, "javascript" | "typescript")
-            && (written || authored_module)
+        let authored_module = !file.file.source().is_empty()
+            && match language {
+                "javascript" => authored.scopes.contains(path),
+                "typescript" => {
+                    !crate::static_resolution::is_declaration_file(path)
+                        && syntax.static_facts().is_some_and(|facts| {
+                            facts.has_javascript_module_statement() && !facts.reexports().is_empty()
+                        })
+                        || callback_sources.direct.contains(file.placement.unit())
+                }
+                _ => false,
+            };
+        let supplemental = !file.file.source().is_empty()
+            && match language {
+                "javascript" => authored.routes.contains(path),
+                "typescript" => callback_sources
+                    .static_members
+                    .contains(file.placement.unit()),
+                _ => false,
+            };
+        let proven = (written || authored_module || supplemental)
             && !syntax.has_errors()
-            && syntax.left_out_declaration_count() == 0
+            && file_module_declarations_retained(file)
             && complete.contains(file.placement.unit().to_string().as_str());
         modules
             .entry(module)
             .and_modify(|file| *file = None)
-            .or_insert(proven.then_some((file, previous)));
+            .or_insert(proven.then_some((file, written || authored_module, previous)));
     }
-    modules
+    let mut established = BTreeMap::new();
+    let mut supplemental = BTreeMap::new();
+    for (id, candidate) in modules {
+        match candidate {
+            Some((file, true, previous)) => established.insert(id, Some((file, previous))),
+            Some((file, false, _)) => supplemental.insert(id, Some((file, false))),
+            None => continue,
+        };
+    }
+    (established, supplemental)
+}
+
+fn ecmascript_file_module_edges<'graph>(
+    semantics: &'graph WorkspaceSemantics,
+    kinds: &'graph [EdgeKind],
+    deferred_exports: bool,
+) -> impl Iterator<Item = &'graph Edge> {
+    kinds.iter().copied().flat_map(move |kind| {
+        semantics.edges().edges().filter(move |edge| {
+            edge.is_file_module_reference()
+                && !edge.is_incomplete_local_export_reference()
+                && !edge.is_imported_export_selector()
+                && !edge.is_commonjs_argument_import()
+                && !edge.is_inline_import_module()
+                && edge.kind() == kind
+                && edge.is_deferred_commonjs_export_import() == deferred_exports
+        })
+    })
 }
 
 fn commonjs_module_source_units(semantics: &WorkspaceSemantics) -> BTreeSet<&CoreSourceUnitId> {

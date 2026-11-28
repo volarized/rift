@@ -57,7 +57,7 @@ pub(crate) struct PreparedNamespace {
     pub(crate) rust_modules: BTreeMap<String, SymbolId>,
     /// Rust units with an authored module declaration and a unique checked source.
     pub(crate) rust_module_sources: BTreeSet<String>,
-    /// Written names that a selected local Rust macro emits as inherent methods.
+    /// Written method names selected by a local Rust macro.
     pub(crate) rust_macro_methods: BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
     /// Separate logical Rust owners of the same checked physical source.
     pub(crate) shared_rust_modules: BTreeMap<String, Vec<rust::SharedRustModule>>,
@@ -217,6 +217,7 @@ pub(crate) fn prepare_context(
     prepared.rust_modules = rust.rust_modules;
     prepared.rust_module_sources = rust.rust_module_sources;
     prepared.rust_macro_methods = rust.rust_macro_methods;
+    prepared.public_names.extend(rust.public_names);
     prepared.shared_rust_modules = rust.shared_rust_modules;
     prepared.exports.extend(rust.exports);
     prepared.alias_visibilities.extend(rust.alias_visibilities);
@@ -368,6 +369,7 @@ fn identity_anchors_with_roots(
     for symbol in syntax.symbols() {
         if (symbol.is_python_parameter()
             || symbol.is_python_loop_binding()
+            || symbol.is_python_assignment_expression_binding()
             || symbol.is_python_comprehension_binding())
             && (input.release_version().is_none()
                 || !matches!(
@@ -383,8 +385,15 @@ fn identity_anchors_with_roots(
             let Some(name) = python_declaration_name(symbol) else {
                 continue;
             };
-            let names = if symbol.is_python_comprehension_binding() {
-                let Some(names) = python_comprehension_path(symbol, &name) else {
+            let expression = if symbol.is_python_comprehension_binding() {
+                Some("$comprehension#")
+            } else if symbol.is_python_lambda_parameter() {
+                Some("$lambda#")
+            } else {
+                None
+            };
+            let names = if let Some(expression) = expression {
+                let Some(names) = python_expression_binding_path(symbol, &name, expression) else {
                     continue;
                 };
                 names
@@ -489,15 +498,16 @@ fn python_declaration_name(symbol: &rift_syntax::SyntaxSymbol) -> Option<String>
     }
 }
 
-/// The checked source scope before a comprehension's ordinary Python binding name.
-fn python_comprehension_path<'a>(
+/// The checked expression scope before its ordinary Python binding name.
+fn python_expression_binding_path<'a>(
     symbol: &'a rift_syntax::SyntaxSymbol,
     ordinary: &str,
+    expression: &str,
 ) -> Option<Vec<&'a str>> {
     let parent = ordinary.strip_suffix(symbol.name.as_str())?;
     let prefix = symbol.qualified_name.strip_prefix(parent)?;
     let (scope, name) = prefix.split_once('.')?;
-    let position = scope.strip_prefix("$comprehension#")?;
+    let position = scope.strip_prefix(expression)?;
     if name != symbol.name.as_str()
         || position.is_empty()
         || !position.bytes().all(|byte| byte.is_ascii_digit())

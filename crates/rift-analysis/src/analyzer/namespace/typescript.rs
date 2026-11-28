@@ -6,7 +6,10 @@ use std::fmt;
 use rift_core::{ProjectPath, SymbolId};
 use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
 use rift_protocol::read::SymbolKind;
-use rift_syntax::{ByteRange, LogicalDeclaration, SyntaxExportKind, SyntaxFacts, SyntaxSymbol};
+use rift_syntax::{
+    ByteRange, LogicalDeclaration, ScopedIdentityAnchors, SyntaxExportKind, SyntaxFacts,
+    SyntaxSymbol,
+};
 use serde::{Deserialize, Deserializer, de};
 
 use super::{ExportBinding, PreparedNamespace, SelectedFile};
@@ -16,6 +19,8 @@ pub(crate) mod commonjs;
 mod entry;
 mod internal_modules;
 mod observations;
+mod scoped_assignment_properties;
+mod scoped_returns;
 
 use entry::Entry;
 pub(super) use entry::build_paths;
@@ -217,7 +222,8 @@ fn prepare_file(
     prepared: &mut PreparedNamespace,
 ) -> bool {
     let anchors = declaration_anchors(input, file, Some(module));
-    prepare_anchors(input, file, module, anchors, prepared)
+    let class_members = internal_modules::class_member_identities(file, &anchors);
+    prepare_anchors(input, file, module, anchors, class_members, prepared)
 }
 
 fn prepare_anchors(
@@ -225,9 +231,11 @@ fn prepare_anchors(
     file: &SelectedFile<'_>,
     module: &str,
     mut anchors: BTreeMap<String, SymbolId>,
+    class_members: ScopedIdentityAnchors,
     prepared: &mut PreparedNamespace,
 ) -> bool {
-    let scoped = internal_modules::private_local_identities(file, &anchors);
+    let mut scoped = internal_modules::private_local_identities(file, &anchors);
+    scoped.extend(class_members);
     if input.release_version().is_some()
         && matches!(
             input.owner(),
@@ -235,6 +243,8 @@ fn prepare_anchors(
         )
     {
         place_scoped_function_parameters(file, &mut anchors, &scoped);
+        scoped_returns::place(file, &anchors, &mut scoped);
+        scoped_assignment_properties::place(file, &anchors, &mut scoped);
     }
     if let Some(previous) = prepared.anchors.get(file.path.as_str()) {
         prepared.unresolved_exports |= previous != &anchors;
@@ -524,10 +534,16 @@ pub(crate) fn checked_commonjs_package(input: &NamespaceInput<'_>) -> bool {
         .is_some_and(|metadata| matches!(metadata.module_type.as_deref(), None | Some("commonjs")))
 }
 
-/// JavaScript files whose nearest captured package scope explicitly declares ESM.
+#[derive(Default)]
+pub(crate) struct JavaScriptModulePaths<'input> {
+    pub(crate) scopes: BTreeSet<&'input str>,
+    pub(crate) routes: BTreeSet<&'input str>,
+}
+
+/// JavaScript files whose captured manifest establishes their module scope, export or command.
 pub(crate) fn checked_javascript_module_paths<'input>(
     input: &'input NamespaceInput<'_>,
-) -> BTreeSet<&'input str> {
+) -> JavaScriptModulePaths<'input> {
     #[derive(Deserialize)]
     struct NestedMode {
         name: Option<String>,
@@ -536,8 +552,20 @@ pub(crate) fn checked_javascript_module_paths<'input>(
     }
 
     let Some(metadata) = captured_metadata(input) else {
-        return BTreeSet::new();
+        return JavaScriptModulePaths::default();
     };
+    let exports = if matches!(metadata.exports, Some(Exports::Subpaths(_))) {
+        entry_modules(
+            &PackageFiles::captured(input),
+            &metadata,
+            "javascript",
+            true,
+        )
+        .0
+    } else {
+        BTreeMap::new()
+    };
+    let commands = metadata.command_paths();
     let mut scopes = BTreeMap::new();
     for source in input.files().iter().chain(input.context_sources()) {
         let Some(directory) = source.path().as_str().strip_suffix("/package.json") else {
@@ -559,23 +587,35 @@ pub(crate) fn checked_javascript_module_paths<'input>(
             .or_insert(mode);
     }
     let root = metadata.module_type.as_deref() == Some("module");
-    input
-        .files()
-        .iter()
-        .map(|source| source.path().as_str())
-        .filter(|path| matches!(path.rsplit_once('.'), Some((_, "js"))))
-        .filter(|path| {
-            let mut module = root;
-            for (end, _) in path.match_indices('/') {
-                match scopes.get(&path[..end]) {
-                    Some(Some(nested)) => module = *nested,
-                    Some(None) => return false,
-                    None => {}
-                }
-            }
-            module
-        })
-        .collect()
+    let mut paths = JavaScriptModulePaths::default();
+    for source in input.files() {
+        let path = source.path().as_str();
+        let Some((_, extension @ ("js" | "mjs" | "cjs"))) = path.rsplit_once('.') else {
+            continue;
+        };
+        if extension == "js" && is_module_scope(path, root, &scopes) {
+            paths.scopes.insert(path);
+        } else if commands.contains(path)
+            || exports
+                .get(source.path())
+                .and_then(Option::as_deref)
+                .is_some_and(|module| module != metadata.name)
+        {
+            paths.routes.insert(path);
+        }
+    }
+    paths
+}
+
+fn is_module_scope(path: &str, mut module: bool, scopes: &BTreeMap<&str, Option<bool>>) -> bool {
+    for (end, _) in path.match_indices('/') {
+        match scopes.get(&path[..end]) {
+            Some(Some(nested)) => module = *nested,
+            Some(None) => return false,
+            None => {}
+        }
+    }
+    module
 }
 
 fn captured_metadata(input: &NamespaceInput<'_>) -> Option<PackageMetadata> {
@@ -610,14 +650,25 @@ fn entry_modules(
     language: &str,
     has_files: bool,
 ) -> (BTreeMap<ProjectPath, Option<String>>, bool) {
+    let mut declaration_root = (language == "typescript")
+        .then(|| metadata.exports.as_ref()?.direct_root()?.strip_prefix("./"))
+        .flatten()
+        .and_then(|runtime| files.runtime_declaration(runtime));
     let Some(Exports::Subpaths(exports)) = &metadata.exports else {
-        return match entry::resolve(files, metadata, language) {
+        let entry =
+            declaration_root.map_or_else(|| entry::resolve(files, metadata, language), Entry::File);
+        return match entry {
             Entry::File(path) => (BTreeMap::from([(path, Some(metadata.name.clone()))]), false),
             Entry::Unknown => (BTreeMap::new(), has_files),
             Entry::Absent => (BTreeMap::new(), false),
         };
     };
     let mut candidates = BTreeMap::<ProjectPath, Vec<EntryCandidate<'_>>>::new();
+    let mut declaration_subpaths = if language == "typescript" {
+        runtime_subpath_declarations(files, exports)
+    } else {
+        BTreeMap::new()
+    };
     let mut unresolved = false;
     for (key, target) in &exports.0 {
         let suffix = if key == "." {
@@ -632,11 +683,17 @@ fn entry_modules(
             unresolved = true;
             continue;
         };
-        let path = target
-            .target(language)
-            .and_then(|path| path.strip_prefix("./"))
-            .filter(|relative| export_subpath_is_valid(relative))
-            .and_then(|relative| ProjectPath::new(relative).ok());
+        let path = (key == ".")
+            .then(|| declaration_root.take())
+            .flatten()
+            .or_else(|| declaration_subpaths.remove(key.as_str()))
+            .or_else(|| {
+                target
+                    .target(language)
+                    .and_then(|path| path.strip_prefix("./"))
+                    .filter(|relative| export_subpath_is_valid(relative))
+                    .and_then(|relative| ProjectPath::new(relative).ok())
+            });
         let Some(path) = path else {
             unresolved = true;
             continue;
@@ -656,6 +713,40 @@ fn entry_modules(
         })
         .collect();
     (modules, unresolved)
+}
+
+/// A direct runtime subpath can seed a declaration only when no other route claims it.
+fn runtime_subpath_declarations<'exports>(
+    files: &PackageFiles<'_>,
+    exports: &'exports OrderedConditions,
+) -> BTreeMap<&'exports str, ProjectPath> {
+    let mut explicit = BTreeSet::new();
+    let mut inferred = BTreeMap::new();
+    for (key, target) in &exports.0 {
+        if key != "." && !key.strip_prefix("./").is_some_and(export_subpath_is_valid) {
+            continue;
+        }
+        let Some(path) = target
+            .target("typescript")
+            .and_then(|path| path.strip_prefix("./"))
+            .filter(|path| export_subpath_is_valid(path))
+        else {
+            continue;
+        };
+        if crate::static_resolution::is_declaration_file(path) {
+            explicit.insert(path);
+        } else if let Some(declaration) = files.runtime_declaration(path) {
+            let candidate = key != "." && matches!(target, ExportTarget::Direct(_));
+            inferred
+                .entry(declaration)
+                .and_modify(|prior| *prior = None)
+                .or_insert(candidate.then_some(key.as_str()));
+        }
+    }
+    inferred
+        .into_iter()
+        .filter_map(|(path, key)| (!explicit.contains(path.as_str())).then_some((key?, path)))
+        .collect()
 }
 
 /// One subpath whose target is a file.
@@ -921,6 +1012,7 @@ struct PackageMetadata {
     main: Option<CapturedMain>,
     module: Option<String>,
     exports: Option<Exports>,
+    bin: Option<CapturedCommands>,
     imports: Option<CapturedPackageImports>,
     #[serde(rename = "typesVersions")]
     types_versions: Option<serde_json::Value>,
@@ -945,6 +1037,26 @@ impl PackageMetadata {
             CapturedMain::Disabled(_) => None,
         }
     }
+
+    fn command_paths(&self) -> BTreeSet<String> {
+        let mut paths = BTreeSet::new();
+        let mut retain = |target: &str| {
+            if let Some(path) = folder_path("", target).filter(|path| export_subpath_is_valid(path))
+            {
+                paths.insert(path);
+            }
+        };
+        match &self.bin {
+            Some(CapturedCommands::Path(path)) => retain(path),
+            Some(CapturedCommands::Paths(commands)) => {
+                for path in commands.values() {
+                    retain(path);
+                }
+            }
+            Some(CapturedCommands::Unresolved(_)) | None => {}
+        }
+        paths
+    }
 }
 
 #[derive(Deserialize)]
@@ -952,6 +1064,14 @@ impl PackageMetadata {
 enum CapturedMain {
     Path(String),
     Disabled(bool),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CapturedCommands {
+    Path(String),
+    Paths(BTreeMap<String, String>),
+    Unresolved(de::IgnoredAny),
 }
 
 /// Import targets selected in the same declared condition order as package exports.
@@ -1016,6 +1136,11 @@ impl PackageImports {
             ))
         });
         Some(Self { exact, patterns })
+    }
+
+    /// Whether the manifest spells this complete import specifier.
+    pub(crate) fn has_exact(&self, specifier: &str) -> bool {
+        self.exact.contains_key(specifier)
     }
 
     pub(crate) fn destination(
@@ -1158,6 +1283,17 @@ impl Exports {
         };
         let (_, target) = paths.0.iter().find(|(key, _)| key == ".")?;
         Some(target)
+    }
+
+    /// The single authored root path shared by both static consumers.
+    fn direct_root(&self) -> Option<&str> {
+        match self {
+            Self::Direct(path) => Some(path),
+            Self::Subpaths(_) => match self.entry()? {
+                ExportTarget::Direct(path) => Some(path),
+                _ => None,
+            },
+        }
     }
 
     /// Whether the conditions of the package entry name more than one file that is no

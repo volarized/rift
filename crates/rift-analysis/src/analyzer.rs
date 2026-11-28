@@ -74,9 +74,12 @@ mod retained_tests;
 mod rust_lsp_declarations;
 mod rust_lsp_macro_items;
 pub use rust_lsp_macro_items::{
-    RustLspMacroAdmission, RustLspMacroDefinition, RustLspMacroFile, RustLspMacroItems,
-    RustLspMacroSite,
+    RustLspForeignDeclarationFile, RustLspMacroAdmission, RustLspMacroConstantFile,
+    RustLspMacroDefinition, RustLspMacroDependency, RustLspMacroFile, RustLspMacroItems,
+    RustLspMacroSite, RustLspTraitMethodFile,
 };
+mod rust_lsp_macro_references;
+pub use rust_lsp_macro_references::{RustLspMacroReference, RustLspMacroReferenceEdges};
 mod rust_lsp_operators;
 
 use join::ModuleRole;
@@ -571,8 +574,10 @@ struct BindingDemands {
     rust_macro_methods: BindingDemand,
     rust_disjoint: BindingDemand,
     python_parameters: BindingDemand,
+    python_lambda_parameters: BindingDemand,
     python_receivers: BindingDemand,
     python_loop_bindings: BindingDemand,
+    python_assignment_expression_bindings: BindingDemand,
     python_comprehension_bindings: BindingDemand,
     python_variadic_parameters: BindingDemand,
     python_overload_parameters: BindingDemand,
@@ -618,6 +623,8 @@ impl BindingDemands {
                     &mut demands.python_overload_parameters
                 } else if symbol.is_python_property_receiver() {
                     &mut demands.python_property_receivers
+                } else if symbol.is_python_lambda_parameter() {
+                    &mut demands.python_lambda_parameters
                 } else if symbol.is_python_parameter() {
                     if symbol
                         .name_range
@@ -645,6 +652,8 @@ impl BindingDemands {
                     &mut demands.rust_parameters
                 } else if symbol.is_python_loop_binding() {
                     &mut demands.python_loop_bindings
+                } else if symbol.is_python_assignment_expression_binding() {
+                    &mut demands.python_assignment_expression_bindings
                 } else if symbol.is_python_comprehension_binding() {
                     &mut demands.python_comprehension_bindings
                 } else {
@@ -662,6 +671,8 @@ impl BindingDemands {
             + self.python_parameters.count
             + self.python_receivers.count
             + self.python_loop_bindings.count
+            + self.python_assignment_expression_bindings.count
+            + self.python_lambda_parameters.count
             + self.python_comprehension_bindings.count
             + self.python_variadic_parameters.count
             + self.python_overload_parameters.count
@@ -764,6 +775,8 @@ fn binding_capacity(
             [
                 &demands.python_comprehension_bindings,
                 &demands.python_property_receivers,
+                &demands.python_assignment_expression_bindings,
+                &demands.python_lambda_parameters,
             ],
             (slots, bytes),
             record,
@@ -797,25 +810,35 @@ struct EcmaScriptBindingDemand {
     typescript_inferred_types: BindingDemand,
     typescript_mapped_types: BindingDemand,
     javascript_arrow_wrapped: BindingDemand,
+    typescript_callable_rest: BindingDemand,
+    typescript_callable_pattern: BindingDemand,
+    typescript_argument_callbacks: BindingDemand,
 }
 
 impl EcmaScriptBindingDemand {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ordered reservation table preserves declaration priority across languages"
+    )]
     fn reserve_late_bindings(
         &self,
         documents: &[AnalyzedFile],
-        rust: [&BindingDemand; 4],
-        [python_comprehensions, python_property_receivers]: [&BindingDemand; 2],
-        capacity: (usize, u64),
-        record: u64,
-        established: &rift_syntax::PackageBindingSlots,
-    ) -> rift_syntax::PackageBindingSlots {
-        let [
+        [
             rust_modules,
             rust_shorthand,
             rust_macro_methods,
             rust_disjoint,
-        ] = rust;
-        let (mut slots, mut bytes) = capacity;
+        ]: [&BindingDemand; 4],
+        [
+            python_comprehensions,
+            python_property_receivers,
+            python_assignment_expressions,
+            python_lambda_parameters,
+        ]: [&BindingDemand; 4],
+        (mut slots, mut bytes): (usize, u64),
+        record: u64,
+        established: &rift_syntax::PackageBindingSlots,
+    ) -> rift_syntax::PackageBindingSlots {
         let [
             callback_slots,
             overload_slots,
@@ -843,6 +866,11 @@ impl EcmaScriptBindingDemand {
             property_receiver_slots,
             mapped_type_slots,
             arrow_wrapped_slots,
+            callable_rest_slots,
+            callable_pattern_slots,
+            typed_arrow_argument_slots,
+            assignment_expression_slots,
+            lambda_parameter_slots,
         ] = reserve_scoped_parameters(
             documents,
             [
@@ -872,6 +900,11 @@ impl EcmaScriptBindingDemand {
                 python_property_receivers,
                 &self.typescript_mapped_types,
                 &self.javascript_arrow_wrapped,
+                &self.typescript_callable_rest,
+                &self.typescript_callable_pattern,
+                &self.typescript_argument_callbacks,
+                python_assignment_expressions,
+                python_lambda_parameters,
             ],
             &mut slots,
             &mut bytes,
@@ -904,6 +937,11 @@ impl EcmaScriptBindingDemand {
             .with_python_property_receivers(property_receiver_slots)
             .with_typescript_mapped_type_parameters(mapped_type_slots)
             .with_javascript_arrow_wrapped_parameters(arrow_wrapped_slots)
+            .with_typescript_callable_type_rest_parameters(callable_rest_slots)
+            .with_typescript_callable_type_pattern_parameters(callable_pattern_slots)
+            .with_typescript_argument_callback_parameters(typed_arrow_argument_slots)
+            .with_python_assignment_expression_binding_slots(assignment_expression_slots)
+            .with_python_lambda_parameter_slots(lambda_parameter_slots)
     }
 
     fn classify(
@@ -912,7 +950,9 @@ impl EcmaScriptBindingDemand {
         javascript: bool,
         methods: &BTreeSet<&str>,
     ) -> &mut BindingDemand {
-        if symbol.is_ecmascript_callback_parameter() {
+        if symbol.is_typescript_argument_callback_parameter() {
+            &mut self.typescript_argument_callbacks
+        } else if symbol.is_ecmascript_callback_parameter() {
             &mut self.javascript_callbacks
         } else if symbol.is_javascript_callback_pattern_parameter() {
             &mut self.javascript_callback_patterns
@@ -928,6 +968,10 @@ impl EcmaScriptBindingDemand {
             &mut self.typescript_types
         } else if symbol.is_javascript_shorthand_parameter() {
             &mut self.javascript_shorthand
+        } else if symbol.is_typescript_callable_type_pattern_parameter() {
+            &mut self.typescript_callable_pattern
+        } else if symbol.is_typescript_callable_type_rest_parameter() {
+            &mut self.typescript_callable_rest
         } else if symbol.is_typescript_callable_type_parameter() {
             &mut self.typescript_callable_types
         } else if symbol.is_typescript_index_signature_parameter() {
@@ -978,6 +1022,9 @@ impl EcmaScriptBindingDemand {
             + self.typescript_types.count
             + self.javascript_shorthand.count
             + self.typescript_callable_types.count
+            + self.typescript_callable_rest.count
+            + self.typescript_callable_pattern.count
+            + self.typescript_argument_callbacks.count
             + self.typescript_index_signatures.count
             + self.javascript_wrapped.count
             + self.javascript_destructured.count
@@ -2233,6 +2280,24 @@ fn javascript_module_source(owner: &SymbolOwner, held: &AnalyzedFile) -> bool {
         })
 }
 
+/// A retained JavaScript literal key can lack its own identity without obscuring the module.
+fn file_module_declarations_retained(file: &AnalyzedFile) -> bool {
+    let syntax = file.file.syntax();
+    let omitted = syntax.left_out_symbols();
+    syntax.left_out_declaration_count() == 0
+        || (syntax.language().name == "javascript"
+            && syntax.left_out_declaration_count() == omitted.len()
+            && omitted.iter().all(|symbol| {
+                symbol.syntax_element_kind == Some("pair")
+                    && matches!(
+                        symbol.name.as_bytes(),
+                        [b'\'', .., b'\''] | [b'"', .., b'"']
+                    )
+                    && symbol.name_range.is_some()
+                    && retained_declaration_ranges(file.file.source(), symbol)
+            }))
+}
+
 fn javascript_declaration_scopes(syntax: &SyntaxFacts) -> Option<crate::EnclosingDefinitions<()>> {
     let expressions = syntax
         .static_facts()?
@@ -2428,7 +2493,7 @@ impl Records {
                         || javascript_module_source(owner, held))
                         && units.get(&unit) == Some(&true)
                         && !syntax.has_errors()
-                        && syntax.left_out_declaration_count() == 0
+                        && file_module_declarations_retained(held)
                         && semantics.edges().edge_module(held.placement.unit()) == Some(module);
                     modules
                         .entry(module)

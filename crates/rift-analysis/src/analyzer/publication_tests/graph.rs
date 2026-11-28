@@ -444,6 +444,208 @@ fn package_python_method_receiver_reads_follow_earlier_edges() {
 }
 
 #[test]
+fn package_python_lambda_parameters_keep_their_own_body_reads() {
+    const SOURCE: &str = concat!(
+        "def target(): return 0\n",
+        "def observed(values):\n",
+        "    direct = lambda target=target: target\n",
+        "    return direct(values), sorted(values, key=lambda target: target[0])\n",
+    );
+    let files = [("click.py", SOURCE)];
+    let result = publication(&files, None, &["click"]);
+    let offset = |written, prefix| {
+        u64::try_from(SOURCE.find(written).expect("written site") + prefix).expect("offset")
+    };
+    let sites = [
+        (
+            offset("lambda target=", 7),
+            offset("target=target: target", 15),
+        ),
+        (offset("lambda target:", 7), offset("target: target[0]", 8)),
+    ];
+    let mut parameters = std::collections::BTreeSet::new();
+    for (start, read) in sites {
+        let declaration = result
+            .declarations
+            .iter()
+            .find(|entry| {
+                entry.range.start == start
+                    && entry.range.end == start + 6
+                    && entry.source == "target"
+            })
+            .expect("authored lambda parameter");
+        let reads = result
+            .edges
+            .iter()
+            .filter(|edge| edge.to == declaration.symbol && edge.kinds == [EdgeKind::Reads])
+            .map(|edge| {
+                assert!(edge.from.as_str().ends_with("/observed"));
+                let site = edge.occurrence.as_ref().expect("written read");
+                (site.range.start, site.range.end)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reads, [(read, read + 6)]);
+        assert!(parameters.insert(&declaration.symbol));
+    }
+    let default = offset("target=target:", 7);
+    assert!(result.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Reads]
+            && edge.to.as_str() == "rift://symbol/pypi/pypi.org/click/python/click/target"
+            && edge
+                .occurrence
+                .as_ref()
+                .is_some_and(|site| site.range.start == default)
+    }));
+    let declarations = result
+        .declarations
+        .iter()
+        .filter(|entry| !parameters.contains(&entry.symbol))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        declarations
+            .iter()
+            .any(|entry| entry.symbol.as_str().ends_with("/observed/direct"))
+    );
+    let edges = result
+        .edges
+        .iter()
+        .filter(|edge| !parameters.contains(&edge.to))
+        .cloned()
+        .collect::<Vec<_>>();
+    let capped = python_publication_with_limits(
+        &files,
+        None,
+        &["click"],
+        rift_protocol::configuration::PackageConfiguration {
+            symbols: u32::try_from(declarations.len()).expect("declaration count"),
+            ..rift_protocol::configuration::PackageConfiguration::default()
+        },
+        Some(edges.len()),
+    );
+    assert_eq!(capped.declarations, declarations);
+    assert_eq!(capped.edges, edges);
+}
+
+#[test]
+fn package_python_assignment_expressions_keep_the_target_and_reads() {
+    const SOURCE: &str = concat!(
+        "def target(): return 0\n",
+        "def observed(value):\n",
+        "    early = target\n",
+        "    ordinary = value\n",
+        "    if (target := value) and target:\n",
+        "        return target, ordinary\n",
+        "    return target\n",
+    );
+    const SYMBOL: &str = "rift://symbol/pypi/pypi.org/click/python/click/observed/target";
+    let files = [("click.py", SOURCE)];
+    let complete = publication(&files, None, &["click"]);
+    let offset =
+        |written| u64::try_from(SOURCE.find(written).expect("written target")).expect("offset");
+    let declarations = complete
+        .declarations
+        .iter()
+        .filter(|entry| entry.symbol.as_str() == SYMBOL)
+        .map(|entry| (entry.range.start, entry.range.end, entry.source.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        declarations,
+        [(offset("target :="), offset("target :=") + 6, "target")]
+    );
+    let reads = complete
+        .edges
+        .iter()
+        .filter(|edge| edge.kinds == [EdgeKind::Reads] && edge.to.as_str() == SYMBOL)
+        .map(|edge| {
+            let occurrence = edge.occurrence.as_ref().expect("written read");
+            assert!(edge.from.as_str().ends_with("/observed"));
+            assert_eq!(occurrence.range.end, occurrence.range.start + 6);
+            occurrence.range.start
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reads,
+        [
+            offset("target:\n"),
+            offset("target, ordinary"),
+            offset("    return target\n") + 11,
+        ],
+    );
+    let incumbent_edges = complete
+        .edges
+        .iter()
+        .filter(|edge| edge.to.as_str() != SYMBOL)
+        .cloned()
+        .collect::<Vec<_>>();
+    let capped = python_publication_with_limits(
+        &files,
+        None,
+        &["click"],
+        rift_protocol::configuration::PackageConfiguration::default(),
+        Some(incumbent_edges.len()),
+    );
+    assert_eq!(capped.declarations, complete.declarations);
+    assert_eq!(capped.edges, incumbent_edges);
+    let incumbent_declarations = complete
+        .declarations
+        .iter()
+        .filter(|entry| entry.symbol.as_str() != SYMBOL)
+        .cloned()
+        .collect::<Vec<_>>();
+    let capped_symbols = publication_with_configuration(
+        &files,
+        None,
+        &["click"],
+        rift_protocol::configuration::PackageConfiguration {
+            symbols: u32::try_from(incumbent_declarations.len()).expect("declaration count"),
+            ..rift_protocol::configuration::PackageConfiguration::default()
+        },
+    );
+    assert_eq!(capped_symbols.declarations, incumbent_declarations);
+    assert_eq!(capped_symbols.edges, incumbent_edges);
+}
+
+#[test]
+fn package_python_assignment_expression_targets_preserve_existing_owners() {
+    const SOURCE: &str = concat!(
+        "global_name = 0\n",
+        "def existing(value):\n",
+        "    local = value\n",
+        "    if (local := 0): return local\n",
+        "    return local\n",
+        "def redirected(value):\n",
+        "    global global_name\n",
+        "    if (global_name := value): return global_name\n",
+        "def guarded(value):\n",
+        "    if value and (local := 0): pass\n",
+        "    return local\n",
+    );
+    let result = publication(&[("click.py", SOURCE)], None, &["click"]);
+    assert_eq!(
+        result
+            .declarations
+            .iter()
+            .filter(|entry| entry.symbol.as_str().ends_with("/existing/local"))
+            .map(|entry| entry.source.as_str())
+            .collect::<Vec<_>>(),
+        ["local = value"],
+    );
+    assert!(
+        result
+            .declarations
+            .iter()
+            .all(|entry| { !entry.symbol.as_str().ends_with("/redirected/global_name") })
+    );
+    assert!(result.declarations.iter().any(|entry| {
+        entry.symbol.as_str().ends_with("/guarded/local") && entry.source == "local"
+    }));
+    assert!(result.edges.iter().all(|edge| {
+        !(edge.kinds == [EdgeKind::Reads] && edge.to.as_str().ends_with("/guarded/local"))
+    }));
+}
+
+#[test]
 fn package_python_loop_targets_keep_authored_declarations() {
     const SOURCE: &str = concat!(
         "def collect(items):\n",
@@ -1314,6 +1516,64 @@ fn package_stores_typescript_imported_type_uses_at_each_written_site() {
         .collect::<Vec<_>>();
     assert_eq!(rows(&stored), expected);
     assert_eq!(rows(&publication.edges), expected);
+}
+
+#[test]
+fn package_rust_module_keeps_formatter_skip_source_and_call() {
+    let root = "#[rustfmt::skip]\nmod child;\npub fn caller() { child::leaf(); }";
+    let publication = fixture::package_result(
+        ShippedLanguage::Rust,
+        vec![("src/lib.rs", root), ("src/child.rs", "pub fn leaf() {}")],
+        None,
+    )
+    .expect("checked Rust package")
+    .into_parts()
+    .0;
+    let child = publication
+        .units
+        .iter()
+        .find(|unit| unit.path.0.as_str() == "src/child.rs")
+        .expect("authored child source");
+    assert!(publication.declarations.iter().any(|declaration| {
+        declaration.symbol.as_str().ends_with("/beacon/child/leaf")
+            && declaration.unit == child.unit
+            && declaration.source == "pub fn leaf() {}"
+    }));
+    assert!(publication.edges.iter().any(|edge| {
+        edge.from.as_str().ends_with("/beacon/caller")
+            && edge.to.as_str().ends_with("/beacon/child/leaf")
+            && edge.kinds == [EdgeKind::Calls]
+    }));
+}
+
+#[test]
+fn package_rust_module_keeps_conditional_deprecation_source_and_call() {
+    let root = r#"
+#[cfg_attr(not(test), deprecated(note = "Use the replacement."))]
+pub mod child;
+#[allow(deprecated)]
+pub fn caller() -> u8 { child::leaf() }
+"#;
+    let publication = fixture::package_result(
+        ShippedLanguage::Rust,
+        vec![
+            ("src/lib.rs", root),
+            ("src/child.rs", "pub fn leaf() -> u8 { 7 }"),
+        ],
+        None,
+    )
+    .expect("checked Rust package")
+    .into_parts()
+    .0;
+    assert!(publication.declarations.iter().any(|declaration| {
+        declaration.symbol.as_str().ends_with("/beacon/child/leaf")
+            && declaration.unit.as_str().ends_with("/src/child.rs")
+    }));
+    assert!(publication.edges.iter().any(|edge| {
+        edge.from.as_str().ends_with("/beacon/caller")
+            && edge.to.as_str().ends_with("/beacon/child/leaf")
+            && edge.kinds == [EdgeKind::Calls]
+    }));
 }
 
 #[test]
