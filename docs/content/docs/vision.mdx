@@ -270,11 +270,6 @@ from the local or global index.
 
 <CodebaseIntelligence />
 
-For offline analysis, `rift-collect` starts the
-[JVM compiler collector](/docs/developer/implementation#jvm-compiler-collection) in a separate
-JVM. The collector resolves Java and Kotlin calls, references, and imports using the supplied
-source and build classpath.
-
 ## Languages and providers
 
 Rift selects a syntax provider by file type. [Tree-sitter](https://tree-sitter.github.io/tree-sitter/)
@@ -288,6 +283,15 @@ resolution rules.
 Engine selection belongs to each [language identity](/docs/developer/configuration#languages-and-lsp).
 Several identities can share one named process. Available facts depend on the syntax provider and
 engine selected for that language.
+
+For offline Java and Kotlin analysis, run `rift-collect static` to record the source positions
+of calls, references, and imports. To resolve their targets, run the
+[JVM compiler collector](/docs/developer/implementation#jvm-compiler-collection) with
+`rift-collect collect`. It uses the Java compiler API and Kotlin K2 in a separate JVM with the
+supplied sources and build classpath.
+
+The offline JavaScript and TypeScript collector runs the TypeScript checker in Node.js. It
+records calls and identifies matching declarations in the same file as candidates.
 
 ## Index
 

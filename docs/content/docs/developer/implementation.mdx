@@ -1320,9 +1320,9 @@ names a language's identity, the file extensions it claims, and the provider par
 adding a language is one definition plus one list entry.
 
 Java and Kotlin use separate grammars for `.java`, `.kt`, and `.kts` files. Declarations keep their
-names, package and enclosing type, and authored byte ranges. The syntax collector also records the
-names at call, reference, and import sites. A language engine can use those positions to resolve
-targets in the admitted source inventory.
+names, package and enclosing type, and authored byte ranges. The offline `rift-collect static`
+command records the names at call, reference, and import sites. The offline LSP collector uses
+those positions to resolve targets in its supplied source inventory.
 
 <VersionBadge version="v0.0.66" languages={["HTML", "CSS", "Vue", "Svelte", "Angular", "C", "C++", "Cython", "JSONC"]} />
 

@@ -235,7 +235,7 @@ const LANGUAGES: LanguageSummary[] = [
     local: ["Syntax", "Static analysis", "LSP"],
     global: ["Syntax", "Static analysis", "LSP"],
     description:
-      "Separate syntax providers parse JavaScript, TypeScript, and TSX. Static analysis follows supported JavaScript imports to their declarations. Rift starts an installed TypeScript language server when configured.",
+      "Separate syntax providers parse JavaScript, TypeScript, and TSX. Rift resolves supported imports and references in JavaScript and TypeScript through static analysis. A configured TypeScript language server adds semantic facts.",
   },
   {
     name: "Java",
