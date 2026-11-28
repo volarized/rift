@@ -1778,23 +1778,35 @@ pub(crate) async fn await_workspace_ready(client: &RunningService<RoleClient, ()
         let preparing = match &result.structured_content {
             Some(body) if body["reason"] == "index_preparing" => true,
             Some(body) if body["answer"]["value"].is_boolean() => false,
-            None => match result
-                .content
-                .first()
-                .and_then(|block| block.as_text())
-                .and_then(|block| block.text.lines().next())
-            {
-                Some(line)
-                    if line.starts_with("unavailable | indexing is in progress")
-                        || line.starts_with("Indexing in progress,") =>
-                {
-                    true
+            None => {
+                let lines = result
+                    .content
+                    .first()
+                    .and_then(|block| block.as_text())
+                    .map(|block| block.text.lines().collect::<Vec<_>>());
+                match lines.as_deref() {
+                    Some([line, ..])
+                        if line.starts_with("unavailable | indexing is in progress")
+                            || line.starts_with("Indexing in progress,") =>
+                    {
+                        true
+                    }
+                    Some(
+                        [
+                            "row 1 | page 1/1",
+                            "",
+                            "| result |",
+                            "| ------ |",
+                            "| true   |" | "| false  |",
+                        ],
+                    ) => false,
+                    _ => {
+                        return Err(
+                            format!("unexpected text graph readiness probe: {result:?}").into()
+                        );
+                    }
                 }
-                Some("true" | "false") => false,
-                _ => {
-                    return Err(format!("unexpected text graph readiness probe: {result:?}").into());
-                }
-            },
+            }
             Some(body) => return Err(format!("unexpected graph readiness probe: {body}").into()),
         };
         if !preparing {

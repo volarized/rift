@@ -2586,7 +2586,7 @@ fn background_start_keeps_listening_and_reads_report_source_file_limit() -> Test
     assert!(
         text.lines().any(|line| line
             == format!(
-                "\t\tlimit source.files: {} over {SOURCE_FILES_MAX}",
+                "limit source.files: {} over {SOURCE_FILES_MAX}",
                 SOURCE_FILES_MAX + 1
             )),
         "{text}"

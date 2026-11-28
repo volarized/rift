@@ -312,15 +312,26 @@ async fn a_lock_held_across_an_await_stays_in_flight_until_dropped() -> TestResu
 async fn a_held_lock_moved_into_a_blocking_closure_records_its_hold_there() -> TestResult {
     let (recorder, mut drain) = ScopedRecorder::builder().install()?;
     let writes = Arc::new(Mutex::new(()));
-    let turn = lock("index.write")
-        .acquire(Arc::clone(&writes).lock_owned())
-        .await;
-    tokio::task::spawn_blocking(move || drop(turn)).await?;
+    let turn = crate::traced!("lexical.commit", async {
+        lock("index.write")
+            .acquire(Arc::clone(&writes).lock_owned())
+            .await
+    })
+    .await;
+    tokio::task::spawn_blocking(move || {
+        let (_recorder, _drain) = ScopedRecorder::builder()
+            .install()
+            .expect("the worker recorder filter parses");
+        drop(turn);
+    })
+    .await?;
     assert!(writes.try_lock().is_ok(), "the closure released the lock");
     let metrics = recorder.metrics();
     drop(recorder);
 
-    assert_eq!(closed(&drain.queued_records(), "lock.held").len(), 1);
+    let records = drain.queued_records();
+    assert_eq!(closed(&records, "lock.held").len(), 1);
+    assert_eq!(closed(&records, "lexical.commit").len(), 1);
     let labels = [("lock.name", "index.write"), ("lock.mode", "exclusive")];
     assert_eq!(
         count(&metrics, "lock.held.duration", &labels),
