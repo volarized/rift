@@ -1,15 +1,18 @@
 import {
   AsteriskIcon,
   BracketsCurlyIcon,
+  CheckSquareIcon,
   ClockCounterClockwiseIcon,
   CpuIcon,
   FileTextIcon,
   GlobeHemisphereWestIcon,
   GraphIcon,
   HardDrivesIcon,
+  ListMagnifyingGlassIcon,
   MagnifyingGlassIcon,
   PlugsConnectedIcon,
   RankingIcon,
+  TerminalIcon,
   TextTIcon,
 } from "@phosphor-icons/react/ssr";
 import type { ReactNode } from "react";
@@ -188,6 +191,9 @@ const CAPABILITY_ICONS = {
   "Static analysis": <GraphIcon size={14} />,
   LSP: <PlugsConnectedIcon size={14} />,
   "In-process engine": <CpuIcon size={14} />,
+  "TypeScript checker": <CheckSquareIcon size={14} />,
+  "Static collection": <ListMagnifyingGlassIcon size={14} />,
+  "Compiler analysis": <CpuIcon size={14} />,
 } satisfies Record<string, ReactNode>;
 
 type Capability = keyof typeof CAPABILITY_ICONS;
@@ -199,6 +205,7 @@ interface LanguageSummary {
   local: Capability[];
   global?: Capability[];
   globalPlanned?: boolean;
+  offline?: Capability[];
   description: string;
   wide?: boolean;
 }
@@ -234,6 +241,7 @@ const LANGUAGES: LanguageSummary[] = [
     logos: ["javascript", "typescript"],
     local: ["Syntax", "Static analysis", "LSP"],
     global: ["Syntax", "Static analysis", "LSP"],
+    offline: ["TypeScript checker"],
     description:
       "Separate syntax providers parse JavaScript, TypeScript, and TSX. Rift resolves supported imports and references in JavaScript and TypeScript through static analysis. A configured TypeScript language server adds semantic facts.",
   },
@@ -242,6 +250,7 @@ const LANGUAGES: LanguageSummary[] = [
     logos: ["java"],
     local: ["Syntax", "LSP"],
     global: ["Syntax"],
+    offline: ["Static collection", "Compiler analysis"],
     description:
       "Tree-sitter extracts declarations from .java files, including nested types and record components. A configured Eclipse JDT Language Server (jdtls) resolves references.",
   },
@@ -250,6 +259,7 @@ const LANGUAGES: LanguageSummary[] = [
     logos: ["kotlin"],
     local: ["Syntax", "LSP"],
     global: ["Syntax"],
+    offline: ["Static collection", "Compiler analysis"],
     description:
       "Tree-sitter extracts declarations from .kt and .kts files, including companion objects and extension functions. A configured Kotlin Language Server (kotlin-lsp) resolves references.",
   },
@@ -257,8 +267,6 @@ const LANGUAGES: LanguageSummary[] = [
     name: "HTML",
     logos: ["html"],
     local: ["Syntax", "LSP"],
-    global: ["Syntax", "LSP"],
-    globalPlanned: true,
     description:
       "HTML reads preserve elements, attributes, and source references. Embedded scripts and styles keep their byte ranges in the HTML file.",
   },
@@ -312,19 +320,40 @@ const LANGUAGES: LanguageSummary[] = [
   },
 ];
 
-function CapabilityTags({ capabilities }: { capabilities: Capability[] }) {
+function CapabilityRow({
+  label,
+  icon,
+  capabilities,
+  planned,
+}: {
+  label: string;
+  icon: ReactNode;
+  capabilities: Capability[];
+  planned?: boolean;
+}) {
   return (
-    <div className="flex flex-wrap gap-2">
-      {capabilities.map((capability) => (
-        <Badge
-          key={capability}
-          variant="outline"
-          className="gap-1.5 rounded-md font-mono text-[10px]"
-        >
-          {CAPABILITY_ICONS[capability]}
-          {capability}
+    <div className="flex flex-wrap items-center gap-3">
+      <div className="flex min-w-20 items-center gap-2 font-mono text-[10px] uppercase tracking-wide text-muted-foreground">
+        {icon}
+        {label}:
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {capabilities.map((capability) => (
+          <Badge
+            key={capability}
+            variant="outline"
+            className="gap-1.5 rounded-md font-mono text-[10px]"
+          >
+            {CAPABILITY_ICONS[capability]}
+            {capability}
+          </Badge>
+        ))}
+      </div>
+      {planned ? (
+        <Badge variant="secondary" className="rounded-sm px-1.5 py-0 text-[9px]">
+          Planned
         </Badge>
-      ))}
+      ) : null}
     </div>
   );
 }
@@ -352,26 +381,25 @@ export function CodebaseLanguages() {
             <h3 className="text-sm font-medium">{language.name}</h3>
           </div>
           <div className="mb-3 grid gap-1.5">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex min-w-20 items-center gap-2 font-mono text-[10px] uppercase tracking-wide text-muted-foreground">
-                <HardDrivesIcon size={14} />
-                Local:
-              </div>
-              <CapabilityTags capabilities={language.local} />
-            </div>
+            <CapabilityRow
+              label="Local"
+              icon={<HardDrivesIcon size={14} />}
+              capabilities={language.local}
+            />
             {language.global ? (
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="flex min-w-20 items-center gap-2 font-mono text-[10px] uppercase tracking-wide text-muted-foreground">
-                  <GlobeHemisphereWestIcon size={14} />
-                  Global:
-                </div>
-                <CapabilityTags capabilities={language.global} />
-                {language.globalPlanned ? (
-                  <Badge variant="secondary" className="rounded-sm px-1.5 py-0 text-[9px]">
-                    Planned
-                  </Badge>
-                ) : null}
-              </div>
+              <CapabilityRow
+                label="Global"
+                icon={<GlobeHemisphereWestIcon size={14} />}
+                capabilities={language.global}
+                planned={language.globalPlanned}
+              />
+            ) : null}
+            {language.offline ? (
+              <CapabilityRow
+                label="Offline"
+                icon={<TerminalIcon size={14} aria-hidden="true" />}
+                capabilities={language.offline}
+              />
             ) : null}
           </div>
           <p className="text-sm leading-relaxed text-muted-foreground">{language.description}</p>
