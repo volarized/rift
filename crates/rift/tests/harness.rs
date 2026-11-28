@@ -1778,18 +1778,35 @@ pub(crate) async fn await_workspace_ready(client: &RunningService<RoleClient, ()
         let preparing = match &result.structured_content {
             Some(body) if body["reason"] == "index_preparing" => true,
             Some(body) if body["answer"]["value"].is_boolean() => false,
-            None => match result
-                .content
-                .first()
-                .and_then(|block| block.as_text())
-                .and_then(|block| block.text.lines().next())
-            {
-                Some(line) if line.starts_with("unavailable · indexing is in progress") => true,
-                Some("true" | "false") => false,
-                _ => {
-                    return Err(format!("unexpected text graph readiness probe: {result:?}").into());
+            None => {
+                let lines = result
+                    .content
+                    .first()
+                    .and_then(|block| block.as_text())
+                    .map(|block| block.text.lines().collect::<Vec<_>>());
+                match lines.as_deref() {
+                    Some([line, ..])
+                        if line.starts_with("unavailable | indexing is in progress")
+                            || line.starts_with("Indexing in progress,") =>
+                    {
+                        true
+                    }
+                    Some(
+                        [
+                            "row 1 | page 1/1",
+                            "",
+                            "| result |",
+                            "| ------ |",
+                            "| true   |" | "| false  |",
+                        ],
+                    ) => false,
+                    _ => {
+                        return Err(
+                            format!("unexpected text graph readiness probe: {result:?}").into()
+                        );
+                    }
                 }
-            },
+            }
             Some(body) => return Err(format!("unexpected graph readiness probe: {body}").into()),
         };
         if !preparing {
@@ -1889,7 +1906,8 @@ pub(crate) struct ToolFailure {
 /// Reads the failure of an error result.
 ///
 /// Requires `is_error == Some(true)`, no structured content, and exactly one text block.
-/// Line 1 is `N error(s)`; line 2 is the first entry head `  <code> · retry <directive>`;
+/// Client metadata carries the code and retry directive. For older responses,
+/// line 1 is `N error(s)`; line 2 is the first entry head `  <code> | retry <directive>`;
 /// line 3 is its message at 4 spaces, on one line.
 pub(crate) fn tool_failure(result: &CallToolResult) -> TestResult<ToolFailure> {
     if result.is_error != Some(true) {
@@ -1906,6 +1924,25 @@ pub(crate) fn tool_failure(result: &CallToolResult) -> TestResult<ToolFailure> {
         .ok_or("the content block must be text")?
         .text
         .clone();
+    if let Some(metadata) = result
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.0.get("rift/error"))
+    {
+        let code = serde_json::from_value(metadata["code"].clone())?;
+        let retry = serde_json::from_value(metadata["retry"].clone())?;
+        let message = text
+            .lines()
+            .nth(1)
+            .ok_or("the failure has no message")?
+            .to_owned();
+        return Ok(ToolFailure {
+            code,
+            message,
+            retry,
+            text,
+        });
+    }
     let mut lines = text.lines();
     let title = lines.next().ok_or("the error text is empty")?;
     if !failure_title(title) {
@@ -1939,14 +1976,14 @@ fn failure_title(line: &str) -> bool {
         .is_some_and(|count| !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-/// The code and retry directive of the entry head `<code> · retry <directive>`, one level deep.
+/// The code and retry directive of the entry head `<code> | retry <directive>`, one level deep.
 fn failure_head(line: &str) -> TestResult<(ErrorCode, RetryDirective)> {
     let (code, retry) = line
         .strip_prefix(INDENT_UNIT)
         .filter(|rest| !rest.starts_with(INDENT_UNIT))
-        .and_then(|rest| rest.split_once(" · retry "))
+        .and_then(|rest| rest.split_once(" | retry "))
         .ok_or_else(|| {
-            format!("line 2 must be `<code> · retry <directive>` at one level: {line}")
+            format!("line 2 must be `<code> | retry <directive>` at one level: {line}")
         })?;
     Ok((
         serde_json::from_value(serde_json::Value::String(code.to_owned()))?,

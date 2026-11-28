@@ -13,11 +13,11 @@ use rift_core::{Contribution, ProviderId, SymbolRecord};
 use rift_dependency::DependencyContext;
 use rift_index::WorkspaceIndex;
 use rift_protocol::map::{
-    MAP_DOCS_MAX, MAP_ENTRY_POINTS_MAX, MAP_HUBS_MAX, MAP_MODULE_DEPTH_MAX, MAP_MODULE_EDGES_MAX,
-    MAP_MODULES_MAX, MAP_PACKAGES_MAX, MapHub, MapLanguage, MapModule, MapModuleEdge, WorkspaceMap,
+    MAP_DOCS_MAX, MAP_ENTRY_POINTS_MAX, MAP_HUBS_MAX, MAP_LANGUAGES_MAX, MAP_MODULE_DEPTH_MAX,
+    MAP_MODULE_EDGES_MAX, MAP_MODULES_MAX, MAP_PACKAGES_MAX, MapHub, MapLanguage, MapModule,
+    MapModuleEdge, WorkspaceMap,
 };
 use rift_protocol::read::{Digest, Language, ProjectPath, SymbolId, SymbolKind};
-use rift_protocol::workspace::WORKSPACE_LANGUAGE_SUMMARIES_MAX;
 use rift_provider::{NormalizedGraph, NormalizedTarget, SymbolAssembler};
 use rift_syntax::ShippedLanguage;
 
@@ -86,13 +86,9 @@ pub(crate) fn build_workspace_map(
 
     let mut languages: Vec<MapLanguage> = language_counts
         .into_values()
-        .map(|(language, counts)| MapLanguage {
-            language,
-            files: counts.files,
-            symbols: counts.symbols,
-        })
+        .map(|(language, counts)| MapLanguage::indexed(language, counts.files, counts.symbols))
         .collect();
-    languages.truncate(WORKSPACE_LANGUAGE_SUMMARIES_MAX);
+    languages.truncate(MAP_LANGUAGES_MAX);
 
     let packages = context
         .entries()
@@ -102,6 +98,7 @@ pub(crate) fn build_workspace_map(
         .collect();
     WorkspaceMap {
         revision,
+        configuration_revision: None,
         languages,
         modules: module_tree(&directory_counts),
         hubs: hubs(graph, &records_by_identity),
@@ -139,15 +136,12 @@ pub(crate) fn build_preparation_map(
 
     let mut languages: Vec<MapLanguage> = language_counts
         .into_values()
-        .map(|(language, files)| MapLanguage {
-            language,
-            files,
-            symbols: 0,
-        })
+        .map(|(language, files)| MapLanguage::indexed(language, files, 0))
         .collect();
-    languages.truncate(WORKSPACE_LANGUAGE_SUMMARIES_MAX);
+    languages.truncate(MAP_LANGUAGES_MAX);
     WorkspaceMap {
         revision,
+        configuration_revision: None,
         languages,
         modules: module_tree(&directory_counts),
         hubs: Vec::new(),

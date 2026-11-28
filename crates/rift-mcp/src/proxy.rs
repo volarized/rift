@@ -3144,8 +3144,17 @@ mod tests {
                 .content
                 .first()
                 .and_then(|block| block.as_text())
-                .is_some_and(|block| block.text.contains("invalid_request")),
-            "invalid paths retain the refusal code: {invalid:?}"
+                .is_some_and(|block| block.text.starts_with("error - invalid request\n")),
+            "an invalid path has a concise refusal heading: {invalid:?}"
+        );
+        assert_eq!(
+            invalid
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.0.get("rift/error"))
+                .and_then(|error| error["code"].as_str()),
+            Some("invalid_request"),
+            "the proxy keeps the typed refusal code in client metadata: {invalid:?}"
         );
         assert_tool_diagnostics(&drain.queued_records(), &request_id)?;
         client.cancel().await?;
@@ -3437,9 +3446,12 @@ mod tests {
                                 warnings: vec![rift_protocol::read::ReadWarning::GlobalAccessDisabled],
                             },
                         );
-                        return std::future::ready(crate::output::Json(answer).retrieval_result());
+                        return std::future::ready(Ok(CallToolResult::structured(
+                            serde_json::to_value(answer).expect("legacy retrieval result"),
+                        )
+                        .into()));
                     }
-                    assert_eq!(pattern, "beacon");
+                    assert!(matches!(pattern, "beacon" | "partial"));
                     let answer: rift_protocol::search_read::SearchReadResult = serde_json::from_value(json!({
                         "results": [{"hit":{"target":"symbol", "symbol":{
                             "id":"rift://symbol/local/rust/app/beacon", "language":"rust", "name":"beacon", "kind":"function"
@@ -3448,6 +3460,12 @@ mod tests {
                     })).expect("typed latest search result");
                     let mut meta = rmcp::model::MetaObject::new();
                     meta.insert("traceparent".to_owned(), json!("selected-search"));
+                    if pattern == "partial" {
+                        meta.insert(
+                            crate::server::candidates::RETRIEVAL_COVERAGE_KEY.to_owned(),
+                            json!("read_failed"),
+                        );
+                    }
                     Ok(CallToolResult::structured(
                         serde_json::to_value(answer).expect("search result"),
                     )
@@ -3951,11 +3969,33 @@ mod tests {
         );
         assert_eq!(
             answer.content[0].as_text().ok_or("text answer")?.text,
-            "unavailable · InsufficientCoverage\n",
+            "unavailable | InsufficientCoverage\n",
         );
         assert!(drain.queued_records().iter().any(|record| {
             record.message() == "read warning" && record.fields().contains("global_access_disabled")
         }));
+        upstream.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_peer_coverage_outcome_prevents_a_query_from_counting_partial_rows() -> TestResult {
+        let primary = tempfile::tempdir()?;
+        let proxy = profile_proxy(primary.path())?;
+        let upstream = connect_selected_upstream(&proxy, ":docs").await?;
+        let request = selected_pattern("partial", "local:docs")?;
+        let CallToolResponse::Complete(answer) = proxy
+            .routed_read(&request)
+            .await?
+            .ok_or("selected search")??
+        else {
+            return Err("complete selected search".into());
+        };
+        assert_eq!(
+            answer.structured_content,
+            Some(json!({"outcome": "unavailable", "reason": "read_failed"})),
+        );
+        assert!(answer.meta.is_none());
         upstream.cancel().await?;
         Ok(())
     }
@@ -4335,8 +4375,9 @@ mod tests {
                     "rift://symbol/local/rust/app/load"
                 );
                 assert_eq!(request["params"]["arguments"]["revision"], HEAD);
+                assert_eq!(request["params"]["arguments"]["exclude"], json!(["source"]));
                 let answer = json!({"content":[],"structuredContent":{
-                    "outcome":"found", "symbol":{"id":"rift://symbol/local/rust/app/load", "language":"rust", "name":"load", "kind":"function"},
+                    "symbol":{"id":"rift://symbol/local/rust/app/load", "language":"rust", "name":"load", "kind":"function"},
                     "revision":COMMIT_REVISION,"pagination":{"page":1,"pages":1,"max_results":10,"total":1},
                     "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
                 }});
@@ -4348,7 +4389,7 @@ mod tests {
             }
             Ok::<_, std::io::Error>(count)
         });
-        let arguments = json!({"id":"rift://symbol/local@cloud/rust/app/load","revision":HEAD});
+        let arguments = json!({"id":"rift://symbol/local@cloud/rust/app/load","revision":HEAD,"exclude":["source"]});
         let request = CallToolRequestParams::new("get_symbol")
             .with_arguments(serde_json::from_value(arguments.clone())?);
         let first_response = proxy

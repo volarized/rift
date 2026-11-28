@@ -159,8 +159,8 @@ needs analysis from a language engine.
 ### Semantics
 
 A [language engine](/docs/developer/configuration#languages-and-lsp) runs the language's own
-analysis. Rift uses language servers through the Language Server Protocol (LSP) and language
-engines embedded in its own process.
+analysis. Rift starts configured language servers as separate processes and talks to them
+over the Language Server Protocol (LSP). Python can also use ty inside the Rift process.
 
 For [edge traversal](/docs/mcp#search-traversal), a language engine can return references
 to a declaration or the calls it makes. Rift maps the source locations returned by the engine
@@ -283,6 +283,16 @@ Engine selection belongs to each [language identity](/docs/developer/configurati
 Several identities can share one named process. Available facts depend on the syntax provider and
 engine selected for that language.
 
+For local Java and Kotlin analysis, run `rift-collect static` to record the source positions
+of calls, references, and imports. To resolve their targets, run the
+[JVM compiler collector](/docs/developer/implementation#jvm-compiler-collection) with
+`rift-collect collect`. It uses the Java compiler API and Kotlin K2 in a separate JVM with the
+supplied sources and build classpath.
+
+For JavaScript and TypeScript, run the Node.js collector with `rift-collect collect`. It uses
+the TypeScript checker to record calls and identify matching declarations in the same file as
+candidates.
+
 ## Index
 
 Rift uses two indexes: local and global. Both collect the same kinds of facts across the layers
@@ -302,9 +312,8 @@ is unavailable or holds no release of a dependency, the read still answers from 
 
 ### Global
 
-The global index is a cached continuation of the local index. Rift populates it by applying the
-same layers of intelligence to collected OSS package versions. It holds facts about those packages
-and links between packages, so each local project does not have to reproduce the same analysis.
+The global index serves collected OSS package releases. Coverage varies by package and release.
+Rift records package facts and links during collection so local projects can reuse the analysis.
 
 The global server exposes that index through two entrypoints. An agent connected directly over MCP
 can search and inspect the collected OSS packages. A local Rift server reaches it through an API,

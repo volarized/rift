@@ -255,7 +255,7 @@ pub(super) fn selected_revision(
 
     match revision.map(rift_protocol::revision::Revision::point) {
         Some(RevisionPoint::Commit(commit)) => out.raw_line(0, &format!("commit {}", &commit[..8])),
-        Some(RevisionPoint::Release(_, version)) => out.raw_line(0, &format!("release {version}")),
+        Some(RevisionPoint::Release(_, version)) => out.raw_line(0, &format!("release: {version}")),
         _ => Ok(()),
     }
 }

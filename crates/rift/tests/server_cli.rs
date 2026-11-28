@@ -2569,7 +2569,7 @@ fn background_start_keeps_listening_and_reads_report_source_file_limit() -> Test
         let response: serde_json::Value = serde_json::from_str(body)?;
         let result = &response["result"];
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
-        if result["isError"] == true && text.starts_with("1 error\n\tlimit_exceeded · retry ") {
+        if result["isError"] == true && text.starts_with("error - limit exceeded\n") {
             refusal = Some((result.clone(), text.to_owned()));
             break;
         }
@@ -2586,7 +2586,7 @@ fn background_start_keeps_listening_and_reads_report_source_file_limit() -> Test
     assert!(
         text.lines().any(|line| line
             == format!(
-                "\t\tlimit source.files: {} over {SOURCE_FILES_MAX}",
+                "limit source.files: {} over {SOURCE_FILES_MAX}",
                 SOURCE_FILES_MAX + 1
             )),
         "{text}"

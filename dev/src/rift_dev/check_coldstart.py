@@ -142,10 +142,15 @@ def stop_container(name: str, pid: int) -> None:
 
 async def check_first_use(client: Client, name: str) -> None:
     """Start empty and index a later file."""
-    workspace = await client.resource("rift://workspace")
+    orientation = await client.resource("rift://map")
     require(
-        array_value(workspace.get("source"), "workspace.source") == [],
-        f"cold workspace was not empty: {workspace}",
+        all(
+            object_value(language, "map language").get("files") == 0
+            for language in array_value(
+                orientation.get("languages", []), "map.languages"
+            )
+        ),
+        f"cold map already counted files: {orientation}",
     )
     container_command(name, ["sh", "-c", 'printf %s "$1" > lib.rs', "sh", SOURCE])
     # A bare Rust file has syntax before it has a canonical crate identity.
@@ -156,7 +161,7 @@ async def check_first_use(client: Client, name: str) -> None:
             {
                 "pattern": r"\bbeacon_cold\b",
                 "target": "symbol",
-                "include": {"source": True},
+                "include": ["source"],
             },
             ("name", "language", "source"),
         ),

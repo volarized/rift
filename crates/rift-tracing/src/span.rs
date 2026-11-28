@@ -50,6 +50,13 @@ impl From<&Span> for Option<Id> {
     }
 }
 
+/// Installs the span's dispatcher for work that runs or closes the span on
+/// another thread or under another recorder. The registry closes the parent
+/// through the current dispatcher when it releases a child.
+pub(crate) fn span_dispatch(span: &tracing::Span) -> Option<tracing::dispatcher::DefaultGuard> {
+    span.with_subscriber(|(_, dispatch)| tracing::dispatcher::set_default(dispatch))
+}
+
 /// Wraps a span the backend macros opened.
 #[doc(hidden)]
 #[must_use]

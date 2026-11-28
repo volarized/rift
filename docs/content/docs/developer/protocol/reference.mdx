@@ -13,7 +13,5 @@ Every type this documentation links is defined by the Rust wire models in
 schemas, with every `$defs` entry those schemas use. A type a tool schema reaches is defined
 there.
 
-The export covers the tool schemas. A type only a resource payload carries - the answers behind
-[`rift://workspace`](/docs/mcp#resource-workspace) and
-[`rift://map`](/docs/mcp#resource-map) - is defined in the Rust models and appears in
-no exported `$defs` entry.
+The Rust models define the types used only by [`rift://map`](/docs/mcp#resource-map). The tool
+schema export includes only types reachable from tool inputs and outputs.

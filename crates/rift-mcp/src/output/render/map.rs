@@ -1,11 +1,12 @@
 //! Text of the workspace orientation snapshot.
 
 use rift_protocol::dependencies::{PackageAvailability, PackageContextEntry};
-use rift_protocol::map::WorkspaceMap;
+use rift_protocol::map::{MapLanguage, WorkspaceMap};
+use rift_protocol::read::PathPattern;
 
+use super::facts::{quoted_value, wire_name};
 use super::layout::{Sections, counted};
 use crate::output::text::{TextError, TextWriter};
-use crate::resource::WORKSPACE_URI;
 
 /// Most entries shown in each section of the text map.
 const ENTRIES_MAX: usize = 8;
@@ -16,15 +17,18 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
     let mut sections = Sections::new(out);
     if !map.languages.is_empty() {
         sections.open("languages")?;
-        for language in map.languages.iter().take(ENTRIES_MAX) {
+        let mut unused = Vec::new();
+        for language in &map.languages {
+            if language.has_indexed_content() {
+                language_lines(&mut sections, language)?;
+            } else {
+                unused.push(language.language.identity_segment());
+            }
+        }
+        if !unused.is_empty() {
             sections.entry(
                 0,
-                &format!(
-                    "{} · {} · {}",
-                    language.language.identity_segment(),
-                    counted(language.files, "file"),
-                    counted(language.symbols, "declaration")
-                ),
+                &format!("unused, but can be configured: [{}]", unused.join(", ")),
             )?;
         }
     }
@@ -33,7 +37,7 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
         for module in map.modules.iter().take(ENTRIES_MAX) {
             sections.entry(
                 0,
-                &format!("{} · {}", module.path.0, counted(module.files, "file")),
+                &format!("{} | {}", module.path.0, counted(module.files, "file")),
             )?;
         }
     }
@@ -50,7 +54,7 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
             sections.entry(
                 0,
                 &format!(
-                    "{} · {}",
+                    "{} | {}",
                     hub.symbol.as_str(),
                     counted(hub.references, "reference")
                 ),
@@ -75,7 +79,7 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
             sections.entry(
                 0,
                 &format!(
-                    "{} · {}",
+                    "{} | {}",
                     recommendation.language.identity_segment(),
                     recommendation.root,
                 ),
@@ -83,10 +87,52 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
             sections.entry(1, &recommendation.command)?;
         }
     }
-    if map.languages.is_empty() && map.modules.is_empty() && map.docs.is_empty() {
+    if !map.languages.iter().any(MapLanguage::has_indexed_content)
+        && map.modules.is_empty()
+        && map.docs.is_empty()
+    {
         out.raw_line(0, "No indexed files.")?;
     }
-    out.raw_line(0, &format!("source catalog · {WORKSPACE_URI}"))
+    Ok(())
+}
+
+fn language_lines(sections: &mut Sections<'_>, language: &MapLanguage) -> Result<(), TextError> {
+    sections.entry(
+        0,
+        &format!(
+            "{}: {} | {}",
+            language.language.identity_segment(),
+            counted(language.files, "file"),
+            counted(language.symbols, "symbol"),
+        ),
+    )?;
+    language_patterns(sections, "include", &language.include)?;
+    language_patterns(sections, "exclude", &language.exclude)?;
+    sections.entry(1, &format!("enabled: {}", language.enabled))?;
+    sections.entry(1, &format!("syntax: {}", language.syntax))?;
+    sections.entry(1, &format!("execution: {}", language.execution))?;
+    if let Some(lsp) = &language.lsp {
+        sections.entry(
+            1,
+            &format!("lsp: {} | {}", lsp.process, wire_name(&lsp.state)?),
+        )?;
+    }
+    Ok(())
+}
+
+fn language_patterns(
+    sections: &mut Sections<'_>,
+    label: &str,
+    patterns: &[PathPattern],
+) -> Result<(), TextError> {
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    let values = patterns
+        .iter()
+        .map(|pattern| quoted_value(&pattern.0))
+        .collect::<Vec<_>>();
+    sections.entry(1, &format!("{label}: {}", values.join(", ")))
 }
 
 /// One dependency context entry: `name@version` for a pinned release, `name requirement` for a
@@ -105,6 +151,6 @@ fn package_line(package: &PackageContextEntry) -> String {
             .ok()
             .and_then(|value| value.as_str().map(str::to_owned))
             .unwrap_or_default();
-        format!("{selected} ({} · {availability})", package.manager)
+        format!("{selected} ({} | {availability})", package.manager)
     }
 }

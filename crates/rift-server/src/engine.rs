@@ -43,9 +43,9 @@ use rift_lsp::session::{EngineLaunch, EngineSession};
 use rift_protocol::configuration::{
     CommandInput, EmbeddedEngine, LspConfiguration, LspPackageManager,
 };
+use rift_protocol::map::LspState;
 use rift_protocol::read::Language;
 use rift_protocol::retry::{RETRY_ATTEMPTS_MAX, RestartPolicy, RetryPolicy};
-use rift_protocol::workspace::LspState;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;

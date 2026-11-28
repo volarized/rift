@@ -1,118 +1,66 @@
-//! Text of a facets answer, with declaration source and syntax structure.
+//! Text of a facets answer, with declaration source and observed edges.
 
-use super::facts::wire_name;
 use super::layout;
 use crate::output::text::{TextError, TextWriter, quoted, visible};
-use rift_protocol::facets_read::FacetDeclaration;
-use rift_protocol::read::{
-    FacetRegion, FacetsResult, SourceUnitId, SyntaxElement, SyntaxKind, TextRange,
-};
-const SEPARATOR: &str = " | ";
+use rift_protocol::mcp_facets::{Facet, FacetsResult};
+use rift_protocol::read::SymbolId;
 
 pub(super) fn answer(out: &mut TextWriter, result: &FacetsResult) -> Result<(), TextError> {
-    out.raw_line(0, &visible(result.symbol.as_str()))?;
-    for declaration in &result.declarations {
-        declaration_text(out, declaration)?;
+    let page = layout::page_fact(&result.pagination);
+    for (index, declaration) in result.declarations.iter().enumerate() {
+        declaration_text(
+            out,
+            &result.symbol,
+            declaration,
+            (index == 0).then_some(page.as_deref()).flatten(),
+        )?;
     }
     if result.declarations.is_empty() {
+        out.raw_line(0, &visible(result.symbol.as_str()))?;
+        if let Some(page) = page {
+            out.raw_line(0, &page)?;
+        }
         out.raw_line(0, "No declaration source available.")?;
-    }
-    if let Some(page) = layout::page_fact(&result.pagination) {
-        out.raw_line(0, &page)?;
     }
     layout::selected_revision(out, Some(&result.revision))
 }
 
-fn declaration_text(out: &mut TextWriter, declaration: &FacetDeclaration) -> Result<(), TextError> {
-    location_text(
-        out,
-        &declaration.source.span.unit,
-        &declaration.range,
-        &format!(
-            "Declaration {} | {}",
-            declaration.declaration,
-            visible(&declaration.kind.0)
-        ),
-    )?;
-    out.raw_lines(1, &declaration.source.text)?;
-    for element in &declaration.syntax {
-        entry(out, element)?;
-    }
-    Ok(())
-}
-
-fn location_text(
+fn declaration_text(
     out: &mut TextWriter,
-    unit: &SourceUnitId,
-    range: &TextRange,
-    heading: &str,
+    symbol: &SymbolId,
+    declaration: &Facet,
+    page: Option<&str>,
 ) -> Result<(), TextError> {
+    let facet = &declaration.facet;
+    let ordinal = facet.declaration.saturating_add(1);
+    out.raw_line(
+        0,
+        &format!("facet {ordinal} of {}", visible(symbol.as_str())),
+    )?;
+    if let Some(page) = page {
+        out.raw_line(0, page)?;
+    }
+    let unit = &facet.source.span.unit;
     let path = unit.project_path();
-    let path = path.as_deref().unwrap_or(unit.as_str());
-    let path = visible(path);
+    let path = visible(path.as_deref().unwrap_or(unit.as_str()));
     out.raw_line(
         0,
         &format!(
-            "{heading} | {} | bytes {}..{}",
-            quoted(&path, &[SEPARATOR]),
-            range.start,
-            range.end
+            "declared in {} | bytes {}..{}",
+            quoted(&path, &[" | "]),
+            facet.range.start,
+            facet.range.end
         ),
-    )
-}
-
-/// Writes a syntax element's kind, byte range, address, and other facts on one line.
-fn entry(out: &mut TextWriter, syntax_element: &SyntaxElement) -> Result<(), TextError> {
-    let SyntaxElement {
-        declaration,
-        index,
-        unit: _,
-        language: _,
-        kind,
-        kinds,
-        range,
-        source,
-        regions,
-        parent,
-        extensions: _,
-    } = syntax_element;
-    let kind = visible(&kind.0);
-    let mut facts = vec![
-        quoted(&kind, &[SEPARATOR]).into_owned(),
-        format!("bytes {}..{}", range.start, range.end),
-    ];
-    if let Some(declaration) = declaration {
-        facts.push(format!("declaration {declaration}"));
+    )?;
+    out.raw_line(0, "code:")?;
+    out.raw_lines(1, &facet.source.text)?;
+    out.raw_line(0, "edges:")?;
+    for edge in &declaration.edges {
+        layout::entry(
+            out,
+            0,
+            &format!("{}: {}", edge.kind.0, edge.symbol.as_str()),
+        )?;
     }
-    facts.push(format!("index {index}"));
-    if let Some(parent) = parent {
-        facts.push(format!("parent {parent}"));
-    }
-    let count = source.lines().count();
-    if count > 1 {
-        facts.push(format!("{count} lines"));
-    }
-    if kinds.contains(&SyntaxKind::Generated) {
-        facts.push("generated".to_owned());
-    }
-    if kinds.contains(&SyntaxKind::Test) {
-        facts.push("test".to_owned());
-    }
-    facts.extend(region_facts(regions)?);
-    out.raw_line(1, &facts.join(SEPARATOR))
-}
-
-/// The regions as `role START..END`, one fact per region.
-fn region_facts(regions: &[FacetRegion]) -> Result<Vec<String>, TextError> {
-    regions
-        .iter()
-        .map(|FacetRegion { role, range }| {
-            Ok(format!(
-                "{} {}..{}",
-                wire_name(role)?,
-                range.start,
-                range.end
-            ))
-        })
-        .collect()
+    Ok(())
 }
