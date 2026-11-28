@@ -284,14 +284,15 @@ Engine selection belongs to each [language identity](/docs/developer/configurati
 Several identities can share one named process. Available facts depend on the syntax provider and
 engine selected for that language.
 
-For offline Java and Kotlin analysis, run `rift-collect static` to record the source positions
+For local Java and Kotlin analysis, run `rift-collect static` to record the source positions
 of calls, references, and imports. To resolve their targets, run the
 [JVM compiler collector](/docs/developer/implementation#jvm-compiler-collection) with
 `rift-collect collect`. It uses the Java compiler API and Kotlin K2 in a separate JVM with the
 supplied sources and build classpath.
 
-The offline JavaScript and TypeScript collector runs the TypeScript checker in Node.js. It
-records calls and identifies matching declarations in the same file as candidates.
+For JavaScript and TypeScript, run the Node.js collector with `rift-collect collect`. It uses
+the TypeScript checker to record calls and identify matching declarations in the same file as
+candidates.
 
 ## Index
 

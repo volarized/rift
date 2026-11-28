@@ -1320,9 +1320,9 @@ names a language's identity, the file extensions it claims, and the provider par
 adding a language is one definition plus one list entry.
 
 Java and Kotlin use separate grammars for `.java`, `.kt`, and `.kts` files. Declarations keep their
-names, package and enclosing type, and authored byte ranges. The offline `rift-collect static`
-command records the names at call, reference, and import sites. The offline LSP collector uses
-those positions to resolve targets in its supplied source inventory.
+names, package and enclosing type, and authored byte ranges. `rift-collect static` records the
+names at call, reference, and import sites. `rift-collect lsp` uses those positions to resolve
+targets in its supplied source inventory.
 
 <VersionBadge version="v0.0.66" languages={["HTML", "CSS", "Vue", "Svelte", "Angular", "C", "C++", "Cython", "JSONC"]} />
 
@@ -1409,10 +1409,10 @@ stripped. A `//` or `/* */` comment or a blank line ends the walk.
 
 ### JVM compiler collection
 
-For offline collection, `rift-collect` uses the Java compiler API and Kotlin K2 through the JVM
-collector. The compilers resolve calls, references, and imports against selected source and a
-classpath supplied explicitly or taken from a supported Gradle JVM build. A target gets a source
-range when its declaration is in the supplied sources and the compiler reports its position.
+`rift-collect collect` starts the JVM collector as a separate process. It uses the Java
+compiler API and Kotlin K2 to resolve calls, references, and imports against selected source
+and a classpath supplied explicitly or taken from a supported Gradle JVM build. A target gets a
+source range when its declaration is in the supplied sources and the compiler reports its position.
 
 The compiler collector reads `.java` and `.kt` files. For Kotlin scripts (`.kts`),
 `rift-collect static` records syntax occurrences.

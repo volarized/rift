@@ -12,7 +12,6 @@ import {
   MagnifyingGlassIcon,
   PlugsConnectedIcon,
   RankingIcon,
-  TerminalIcon,
   TextTIcon,
 } from "@phosphor-icons/react/ssr";
 import type { ReactNode } from "react";
@@ -197,15 +196,15 @@ const CAPABILITY_ICONS = {
 } satisfies Record<string, ReactNode>;
 
 type Capability = keyof typeof CAPABILITY_ICONS;
+type CapabilityEntry = Capability | { name: Capability; status: "Planned" };
 
 interface LanguageSummary {
   name: string;
   logos: string[];
   icon?: ReactNode;
   local: Capability[];
-  global?: Capability[];
+  global?: CapabilityEntry[];
   globalPlanned?: boolean;
-  offline?: Capability[];
   description: string;
   wide?: boolean;
 }
@@ -239,27 +238,32 @@ const LANGUAGES: LanguageSummary[] = [
   {
     name: "JavaScript / TypeScript",
     logos: ["javascript", "typescript"],
-    local: ["Syntax", "Static analysis", "LSP"],
-    global: ["Syntax", "Static analysis", "LSP"],
-    offline: ["TypeScript checker"],
+    local: ["Syntax", "Static analysis", "LSP", "TypeScript checker"],
+    global: ["Syntax", "Static analysis", "LSP", { name: "TypeScript checker", status: "Planned" }],
     description:
       "Separate syntax providers parse JavaScript, TypeScript, and TSX. Rift resolves supported imports and references in JavaScript and TypeScript through static analysis. A configured TypeScript language server adds semantic facts.",
   },
   {
     name: "Java",
     logos: ["java"],
-    local: ["Syntax", "LSP"],
-    global: ["Syntax"],
-    offline: ["Static collection", "Compiler analysis"],
+    local: ["Syntax", "LSP", "Static collection", "Compiler analysis"],
+    global: [
+      "Syntax",
+      { name: "Static collection", status: "Planned" },
+      { name: "Compiler analysis", status: "Planned" },
+    ],
     description:
       "Tree-sitter extracts declarations from .java files, including nested types and record components. A configured Eclipse JDT Language Server (jdtls) resolves references.",
   },
   {
     name: "Kotlin",
     logos: ["kotlin"],
-    local: ["Syntax", "LSP"],
-    global: ["Syntax"],
-    offline: ["Static collection", "Compiler analysis"],
+    local: ["Syntax", "LSP", "Static collection", "Compiler analysis"],
+    global: [
+      "Syntax",
+      { name: "Static collection", status: "Planned" },
+      { name: "Compiler analysis", status: "Planned" },
+    ],
     description:
       "Tree-sitter extracts declarations from .kt and .kts files, including companion objects and extension functions. A configured Kotlin Language Server (kotlin-lsp) resolves references.",
   },
@@ -328,7 +332,7 @@ function CapabilityRow({
 }: {
   label: string;
   icon: ReactNode;
-  capabilities: Capability[];
+  capabilities: CapabilityEntry[];
   planned?: boolean;
 }) {
   return (
@@ -338,16 +342,25 @@ function CapabilityRow({
         {label}:
       </div>
       <div className="flex flex-wrap gap-2">
-        {capabilities.map((capability) => (
-          <Badge
-            key={capability}
-            variant="outline"
-            className="gap-1.5 rounded-md font-mono text-[10px]"
-          >
-            {CAPABILITY_ICONS[capability]}
-            {capability}
-          </Badge>
-        ))}
+        {capabilities.map((entry) => {
+          const { name, status } =
+            typeof entry === "string" ? { name: entry, status: null } : entry;
+          return (
+            <Badge
+              key={name}
+              variant="outline"
+              className="gap-1.5 rounded-md font-mono text-[10px]"
+            >
+              {CAPABILITY_ICONS[name]}
+              {name}
+              {status ? (
+                <span className="rounded-sm bg-secondary px-1 text-[9px] text-secondary-foreground">
+                  {status}
+                </span>
+              ) : null}
+            </Badge>
+          );
+        })}
       </div>
       {planned ? (
         <Badge variant="secondary" className="rounded-sm px-1.5 py-0 text-[9px]">
@@ -392,13 +405,6 @@ export function CodebaseLanguages() {
                 icon={<GlobeHemisphereWestIcon size={14} />}
                 capabilities={language.global}
                 planned={language.globalPlanned}
-              />
-            ) : null}
-            {language.offline ? (
-              <CapabilityRow
-                label="Offline"
-                icon={<TerminalIcon size={14} aria-hidden="true" />}
-                capabilities={language.offline}
               />
             ) : null}
           </div>
