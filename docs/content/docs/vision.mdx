@@ -159,9 +159,8 @@ needs analysis from a language engine.
 ### Semantics
 
 A [language engine](/docs/developer/configuration#languages-and-lsp) runs the language's own
-analysis. Rift embeds ty for Python. For Rust, JavaScript, TypeScript, Java, and Kotlin, Rift
-starts configured language servers as separate processes and talks to them over the Language
-Server Protocol (LSP).
+analysis. Rift starts configured language servers as separate processes and talks to them
+over the Language Server Protocol (LSP). Python can also use ty inside the Rift process.
 
 For [edge traversal](/docs/mcp#search-traversal), a language engine can return references
 to a declaration or the calls it makes. Rift maps the source locations returned by the engine

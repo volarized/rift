@@ -230,10 +230,10 @@ const LANGUAGES: LanguageSummary[] = [
   {
     name: "Python",
     logos: ["python"],
-    local: ["Syntax", "In-process engine"],
-    global: ["Syntax", "In-process engine"],
+    local: ["Syntax", "In-process engine", "LSP"],
+    global: ["Syntax", "In-process engine", "LSP"],
     description:
-      "Tree-sitter extracts declarations. The embedded ty engine resolves references inside the Rift server.",
+      "Tree-sitter extracts declarations. Local analysis can use embedded ty or an installed language server such as ty or Pyright. Package publications can include LSP facts for global reads.",
   },
   {
     name: "JavaScript / TypeScript",
