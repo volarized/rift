@@ -4,9 +4,17 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::configuration::{CONFIGURATION_PATTERNS_MAX, LANGUAGES_MAX};
 use crate::dependencies::PackageContextEntry;
 use crate::read::{Digest, ExactKind, Language, ProjectPath, ReadWarning, SymbolId};
 use crate::schema;
+use crate::search::PathPattern;
+
+/// Effective language entries one map carries, including configured and shipped languages.
+pub const MAP_LANGUAGES_MAX: usize = 128;
+const _: () = assert!(MAP_LANGUAGES_MAX > LANGUAGES_MAX);
+/// Bytes one LSP process key may hold.
+pub const MAP_LSP_PROCESS_KEY_BYTES_MAX: usize = 129;
 
 /// Directory depth a [`MapModule`] tree carries, at most. A directory deeper than this folds
 /// into its deepest listed ancestor's counts and lists no [`MapModule::children`] of its own.
@@ -42,9 +50,13 @@ pub const MAP_RECOMMENDATION_COMMAND_CHARS_MAX: usize = 8_192;
 pub struct WorkspaceMap {
     /// Digest of the indexed tree this map was computed from.
     pub revision: Digest,
-    /// Per-language file and symbol counts, sorted by language spelling. Absent when empty.
+    /// Digest of the accepted configuration the language settings describe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration_revision: Option<Digest>,
+    /// Per-language totals and effective settings. Indexed languages come first; each
+    /// group is sorted by language identity. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 128))]
+    #[schemars(length(max = MAP_LANGUAGES_MAX))]
     pub languages: Vec<MapLanguage>,
     /// Workspace directories holding indexed files, in path order, each carrying counts
     /// inclusive of its descendants. A directory deeper than [`MAP_MODULE_DEPTH_MAX`] folds
@@ -92,9 +104,10 @@ pub struct WorkspaceMap {
     pub warnings: Vec<ReadWarning>,
 }
 
-/// Files and symbols indexed for one exact language.
+/// Indexed totals and effective settings for one exact language.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = schema::declare_map_language_empty_defaults)]
 pub struct MapLanguage {
     /// The exact language this count covers.
     pub language: Language,
@@ -104,6 +117,77 @@ pub struct MapLanguage {
     /// Declarations this language's provider extracted from those files.
     #[schemars(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
     pub symbols: u64,
+    /// Whether syntax, LSP service, and execution are enabled for matched paths.
+    pub enabled: bool,
+    /// Whether caller-provided code may run as this exact language.
+    pub execution: bool,
+    /// Whether a shipped syntax provider serves this exact language.
+    pub syntax: bool,
+    /// Effective path patterns selecting files for this language. Absent when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = CONFIGURATION_PATTERNS_MAX))]
+    pub include: Vec<PathPattern>,
+    /// Effective path patterns removed from this language's selection. Absent when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = CONFIGURATION_PATTERNS_MAX))]
+    pub exclude: Vec<PathPattern>,
+    /// Selected LSP process and its current state. Absent when none is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsp: Option<MapLsp>,
+}
+
+impl MapLanguage {
+    /// Whether this language has indexed files or symbols.
+    #[must_use]
+    pub const fn has_indexed_content(&self) -> bool {
+        self.files > 0 || self.symbols > 0
+    }
+
+    /// Counts collected from the syntax provider before effective settings are attached.
+    #[must_use]
+    pub fn indexed(language: Language, files: u64, symbols: u64) -> Self {
+        Self {
+            language,
+            files,
+            symbols,
+            enabled: true,
+            execution: false,
+            syntax: true,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            lsp: None,
+        }
+    }
+}
+
+/// Selected LSP process for one exact language.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapLsp {
+    /// Accepted process key. Inline processes use the exact language identity segment.
+    #[schemars(length(min = 1, max = MAP_LSP_PROCESS_KEY_BYTES_MAX))]
+    #[schemars(regex(pattern = r"^[a-z][a-z0-9._-]*(?::[a-z][a-z0-9._-]*)?$"))]
+    pub process: String,
+    /// Current process state.
+    pub state: LspState,
+}
+
+/// Current state of one configured LSP process.
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LspState {
+    /// No child process is running.
+    Stopped,
+    /// Rift is starting the child process and initializing LSP.
+    Starting,
+    /// The process is analyzing workspace source.
+    Analyzing,
+    /// The process is ready to answer requests.
+    Ready,
+    /// The process ended or could not answer within its configured bounds.
+    Failed,
 }
 
 /// One installed language server the project can select explicitly.
@@ -174,19 +258,16 @@ mod tests {
 
     use super::*;
     use crate::dependencies::PackageAvailability;
-    use crate::workspace::WORKSPACE_LANGUAGE_SUMMARIES_MAX;
 
     fn map() -> WorkspaceMap {
         WorkspaceMap {
             revision: Digest("3f9a1c2e".to_owned()),
-            languages: vec![MapLanguage {
-                language: Language {
-                    name: "rust".to_owned(),
-                    dialect: None,
-                },
-                files: 214,
-                symbols: 3_402,
-            }],
+            configuration_revision: None,
+            languages: vec![MapLanguage::indexed(
+                Language::from_identity_segment("rust").expect("rust language"),
+                214,
+                3_402,
+            )],
             modules: vec![MapModule {
                 path: ProjectPath("crates".to_owned()),
                 files: 214,
@@ -341,7 +422,7 @@ mod tests {
         let properties = &schema["properties"];
         assert_eq!(
             properties["languages"]["maxItems"],
-            json!(WORKSPACE_LANGUAGE_SUMMARIES_MAX)
+            json!(MAP_LANGUAGES_MAX)
         );
         assert_eq!(properties["modules"]["maxItems"], json!(MAP_MODULES_MAX));
         assert_eq!(properties["hubs"]["maxItems"], json!(MAP_HUBS_MAX));

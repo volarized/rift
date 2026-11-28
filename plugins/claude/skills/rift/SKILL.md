@@ -1,15 +1,17 @@
 ---
 name: rift
-description: "Use when finding or reading code in a workspace Rift serves: structured search across declarations and source text, symbol reads by exact identity, and syntax inspection."
+description: "Use when preparing a workspace for Rift or reading code through Rift: check the map and configuration, search declarations and source text, read exact symbol IDs, and inspect facets."
 ---
 
 # Rift
 
-Rift indexes this workspace's source and serves it over MCP: structured search, symbol reads by exact identity, and syntax inspection.
+Rift indexes this workspace's source and serves it over MCP: structured search, exact symbol reads, and syntax inspection.
 
 Rift writes no source: apply a change with your own edit tools.
 
-Read `rift://map` first for served languages, workspace layout, and language server recommendations. When configuring language servers, run listed `rift config set` commands from the workspace root. After creating a named profile, reconnect MCP to use its `local:name` scope. Profiles are defined in the root `rift.toml`; `local@name` selects an extra workspace registered through `[mcp.extra]`, and `local@name:profile` selects a profile defined in that workspace's own `rift.toml`.
+Read `rift://map` first for the selected workspace's layout, served languages, and language server recommendations. When preparing that workspace, run the relevant `rift config set` commands listed in the map from that workspace's root. Read its map again after a configuration update.
+
+After creating a named profile, reconnect MCP to use its `local:name` scope. Profiles are defined in the root `rift.toml`. The owner `local@name` selects an extra workspace registered through `[mcp.extra]`, and `local@name:profile` selects a profile defined in that workspace's own `rift.toml`.
 
 ## Which tool
 
@@ -17,9 +19,9 @@ Read `rift://map` first for served languages, workspace layout, and language ser
 | --- | --- |
 | The target is unknown. | `search` |
 | Every match of a regex in the project's text is needed. | `search` (with `:pattern` in `SERVICE :search`) |
-| The exact symbol identity is known. | `get_symbol` |
-| A package or runtime declaration is needed. | `search` (with `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol IRI with `get_symbol`) |
-| A package version the project does not use, or a package it lacks, is needed. | `search` (with `:packages` and `:scope "global"` or `"all"` in `SERVICE :search`; read the returned IRI with `get_symbol`, naming the hit's release as `revision`) |
+| The exact symbol ID is known. | `get_symbol` |
+| A package or runtime declaration is needed. | `search` (with `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol ID with `get_symbol`) |
+| A package version the project does not use, or a package it lacks, is needed. | `search` (with `:packages` and `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol ID with `get_symbol`, naming the hit's release as `revision`) |
 | The source and syntax structure of a symbol's declarations are needed. | `facets` (with `symbol`; send `page` with the same symbol and revision to continue) |
 | The declarations that reference a symbol, its impact (what changes when it does), or a path between two symbols is needed. | `search` (with SPARQL property paths) |
 | The declarations two revisions, or a revision and the working tree, hold differently are needed. | `search` (with `:change` in `SERVICE :search`) |
@@ -27,7 +29,7 @@ Read `rift://map` first for served languages, workspace layout, and language ser
 
 ## Search queries
 
-`search` takes required `query` text and optional `language`, default `sparql`. Replace `<symbol-id>` with an IRI returned by Rift.
+`search` takes required `query` text and optional `language`, default `sparql`. Replace `<symbol-id>` with a symbol ID returned by Rift.
 
 - Name: `SELECT ?s {?s a :Symbol; :name "load_config"}`
 - Usages: `SELECT ?u {<symbol-id> :usages ?u}`

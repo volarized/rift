@@ -55,6 +55,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std", "net"] }
 tokio-util.workspace = true
 tower-service = "0.3.3"
+unicode-width.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-spawn.workspace = true
@@ -141,10 +142,6 @@ path = "tests/source_exclusion.rs"
 [[test]]
 name = "surface_validation"
 path = "tests/surface_validation.rs"
-
-[[test]]
-name = "workspace_resource"
-path = "tests/workspace_resource.rs"
 
 [[test]]
 name = "embedded_python"

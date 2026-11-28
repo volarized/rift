@@ -6,7 +6,7 @@ use rmcp::model::{CallToolResponse, CallToolResult};
 use serde::ser::Error as _;
 use serde::{Serialize, Serializer};
 
-use super::render::{RegisteredFailure, Render, text_of};
+use super::render::{Render, text_of};
 use super::text::{OutputOverflow, TextError, TextWriter};
 use super::{AnswerFault, Json, answer_error, resource_text};
 use crate::failure::{McpErrorExt as _, WireFailure as _};
@@ -97,18 +97,56 @@ fn an_answer_records_warnings_and_serves_only_result_facts() {
 }
 
 #[test]
-fn retrieval_retains_warning_evidence_for_peer_coverage_checks() {
-    let Ok(CallToolResponse::Complete(result)) = Json(search_answer()).retrieval_result() else {
-        panic!("internal retrieval completes");
+fn query_diagnostics_are_logged_and_absent_from_both_representations() {
+    use rift_protocol::query::{QueryAnswer, QueryReadResult, QueryResult};
+
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+        .install()
+        .expect("capture MCP logs");
+    let details = [
+        "static analysis left 16 sites without a target",
+        "captured objects without established identities: 2",
+    ];
+    let query = QueryReadResult::Results(Box::new(QueryResult {
+        answer: QueryAnswer::Boolean { value: true },
+        view: None,
+        pagination: None,
+        revision: None,
+        warnings: details
+            .iter()
+            .map(|detail| ReadWarning::EdgeCoverageMissing {
+                kinds: Vec::new(),
+                detail: (*detail).to_owned(),
+            })
+            .collect(),
+    }));
+    let Ok(CallToolResponse::Complete(result)) =
+        Json(super::QueryOutput::from(query)).into_call_tool_result()
+    else {
+        panic!("the query completes the call");
     };
-    assert_eq!(
-        result.structured_content.expect("structured result")["warnings"][0]["code"],
-        "global_access_disabled"
-    );
+    let structured = result.structured_content.expect("structured result");
+    assert!(structured.get("warnings").is_none());
     assert_eq!(
         result.content[0].as_text().expect("text").text,
-        "0 results\n"
+        "row 1 | page 1/1\n\n| result |\n| ------ |\n| true   |\n"
     );
+    let evidence: Vec<serde_json::Value> = drain
+        .queued_records()
+        .iter()
+        .filter(|record| record.message() == "read warning")
+        .map(|record| {
+            let fields: serde_json::Value =
+                serde_json::from_str(record.fields()).expect("log fields");
+            let evidence = fields["evidence"].as_str().expect("warning evidence");
+            serde_json::from_str(evidence).expect("typed warning")
+        })
+        .collect();
+    assert_eq!(evidence.len(), details.len());
+    for (warning, detail) in evidence.iter().zip(details) {
+        assert_eq!(warning["code"], "edge_coverage_missing");
+        assert_eq!(warning["detail"], detail);
+    }
 }
 
 #[test]
@@ -117,9 +155,8 @@ fn overflow_is_limit_exceeded_with_retry_never_and_names_the_limit() {
     let result = failure_of(RefusedText(overflow));
     assert_eq!(
         text_of_failure(&result),
-        "1 error\n\tlimit_exceeded · retry never\n\t\tanswer text exceeds its accepted limit of 64 \
-         bytes; narrow the request or lower `limit`, then resend the request\n\t\t\
-         rift.mcp.answer_text_limit\n",
+        "error - limit exceeded\nanswer text exceeds its accepted limit of 64 \
+         bytes; narrow the request or lower `limit`, then resend the request\n",
         "the writer does not know the required size, so no limit line or causes"
     );
 }
@@ -129,9 +166,9 @@ fn another_render_failure_is_internal_error_with_the_writer_error_as_cause() {
     let result = failure_of(RefusedText(TextError::Unsupported("bytes")));
     assert_eq!(
         text_of_failure(&result),
-        "2 errors\n\tinternal_error · retry same_request\n\t\tanswer text could not be written: \
-         unsupported shape in text: bytes; report this internal failure with its full context\n\t\t\
-         rift.mcp.answer_text_failed\n\tinternal_error · retry same_request\n\t\tunsupported shape in text: bytes\n"
+        "error - internal error\nanswer text could not be written: \
+         unsupported shape in text: bytes; report this internal failure with its full context\n\
+         cause - internal error\nunsupported shape in text: bytes\n"
     );
 }
 
@@ -140,10 +177,9 @@ fn a_serialization_failure_is_internal_error_with_the_serde_error_as_cause() {
     let result = failure_of(RefusedStructure);
     assert_eq!(
         text_of_failure(&result),
-        "2 errors\n\tinternal_error · retry same_request\n\t\tanswer could not be serialized into \
+        "error - internal error\nanswer could not be serialized into \
          structured content: no structured form; report this internal failure with its full \
-         context\n\t\trift.mcp.answer_structure_failed\n\tinternal_error · retry same_request\n\t\t\
-         no structured form\n"
+         context\ncause - internal error\nno structured form\n"
     );
 }
 
@@ -153,13 +189,13 @@ fn the_error_text_is_the_rendering_of_the_registered_error_as_wire_data_with_its
     let error = answer_error(fault);
     let identity = error.slug().as_str();
     let wire: WireErrorData = error.mcp().wire_error(ErrorPhase::Read);
-    let expected = text_of(&RegisteredFailure {
-        identity,
-        error: &wire,
-    })
-    .expect("the registered failure renders");
+    let expected = text_of(&wire).expect("the registered failure renders");
     let result = failure_of(RefusedText(TextError::Custom("boom".to_owned())));
     assert_eq!(text_of_failure(&result), expected);
+    assert_eq!(
+        result.meta.expect("client evidence").0["rift/error"]["identity"],
+        identity
+    );
     assert_eq!(wire.retry, RetryDirective::SameRequest);
     assert_eq!(wire.phase, ErrorPhase::Read);
     assert_eq!(wire.code, ErrorCode::InternalError);
@@ -196,4 +232,23 @@ fn a_refused_resource_text_is_the_registered_failure_as_a_json_rpc_error() {
             .expect("the data is the typed wire error");
     assert_eq!(data.code, ErrorCode::LimitExceeded);
     assert_eq!(data.phase, ErrorPhase::Read);
+}
+
+#[test]
+fn a_definite_symbol_miss_has_text_and_a_typed_body() {
+    let id = "rift://symbol/local/rust/app/a/A";
+    let message = format!("Symbol {id} not found.");
+    let structured = serde_json::json!({
+        "symbol_not_found": {"id": id, "message": message, "alternatives": []},
+        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11",
+    });
+    let answer: rift_protocol::mcp_symbol::GetSymbolResult =
+        serde_json::from_value(structured.clone()).expect("a typed miss");
+    let Ok(CallToolResponse::Complete(result)) = Json(answer).into_call_tool_result() else {
+        panic!("a definite miss completes successfully");
+    };
+    assert_eq!(result.is_error, Some(false));
+    assert_eq!(result.structured_content, Some(structured));
+    let content = result.content[0].as_text().expect("a miss has text");
+    assert_eq!(content.text.lines().next(), Some(message.as_str()));
 }

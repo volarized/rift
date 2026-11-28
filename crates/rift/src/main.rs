@@ -670,7 +670,7 @@ mod tests {
                 .map(clap::Command::get_name)
                 .collect::<Vec<_>>(),
             [
-                "config", "mcp", "server", "update", "install", "steer", "help"
+                "config", "mcp", "index", "server", "update", "install", "steer", "help"
             ]
         );
     }

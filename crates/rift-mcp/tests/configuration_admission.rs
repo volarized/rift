@@ -147,9 +147,7 @@ async fn breaking_the_file_after_boot_gates_the_next_request() -> TestResult {
     let refused = refused_search(&client).await?;
     assert_eq!(refused.code, ErrorCode::ConfigurationInvalid);
     assert!(
-        refused
-            .text
-            .starts_with("1 error\n\tconfiguration_invalid · retry ")
+        refused.text.starts_with("error - configuration invalid\n")
             && !refused.text.contains("phase"),
         "{}",
         refused.text

@@ -489,19 +489,19 @@ mod tests {
         }
     }
 
-    /// A `rift://workspace` page reports one entry per shipped provider plus
-    /// one per configured entry the shipped set does not name, so the page's
+    /// The workspace map reports one entry per shipped provider plus
+    /// one per configured entry the shipped set does not name, so its
     /// advertised bound has to cover both.
     #[test]
-    fn test_every_shipped_provider_fits_the_workspace_page_language_bound() {
+    fn test_every_shipped_provider_fits_the_map_language_bound() {
         use rift_protocol::configuration::LANGUAGES_MAX;
-        use rift_protocol::workspace::WORKSPACE_LANGUAGE_SUMMARIES_MAX;
+        use rift_protocol::map::MAP_LANGUAGES_MAX;
 
         let shipped = registry::providers().count();
         assert!(
-            shipped + LANGUAGES_MAX <= WORKSPACE_LANGUAGE_SUMMARIES_MAX,
-            "the workspace page must carry every effective entry: shipped={shipped}, \
-             languages_max={LANGUAGES_MAX}, summaries_max={WORKSPACE_LANGUAGE_SUMMARIES_MAX}"
+            shipped + LANGUAGES_MAX <= MAP_LANGUAGES_MAX,
+            "the workspace map must carry every effective entry: shipped={shipped}, \
+             languages_max={LANGUAGES_MAX}, summaries_max={MAP_LANGUAGES_MAX}"
         );
     }
 

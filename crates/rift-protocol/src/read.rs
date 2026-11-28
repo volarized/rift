@@ -1982,6 +1982,7 @@ pub enum EdgeDerivation {
     PartialOrd,
     Serialize,
     strum::AsRefStr,
+    strum::IntoStaticStr,
     strum::VariantArray,
 )]
 #[serde(rename_all = "snake_case")]

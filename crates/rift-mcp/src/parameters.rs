@@ -112,12 +112,17 @@ where
         } else {
             shape.example().map(ToString::to_string)
         };
-        let failure = errors::mcp::parameter_invalid()
+        let mut failure = errors::mcp::parameter_invalid()
             .tool(tool)
             .maybe_field(field)
             .maybe_accepted(accepted)
             .maybe_example(example)
             .mcp();
+        if canonical {
+            failure = failure.with_message(
+                "Invalid `id`. Pass a symbol ID in the form rift://symbol/<owner>/<language>/<qualified_path>.",
+            );
+        }
         let error = failure.tool_error(wire::ErrorPhase::Read);
         if let Some(parameter_failure) = context
             .request_context()

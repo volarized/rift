@@ -550,9 +550,9 @@ pub fn strip_optional_null_arms(schema: &mut Map<String, Value>) {
     }
 }
 
-/// Removes response diagnostics from the MCP view of shared result schemas.
+/// Removes response diagnostics and their unused definitions from MCP result schemas.
 pub fn strip_response_warnings(schema: &mut Map<String, Value>) {
-    let mut pending = vec![schema];
+    let mut pending = vec![&mut *schema];
     while let Some(syntax_element) = pending.pop() {
         if let Some(properties) = syntax_element
             .get_mut(keyword::PROPERTIES)
@@ -568,6 +568,42 @@ pub fn strip_response_warnings(schema: &mut Map<String, Value>) {
             if required.is_empty() {
                 syntax_element.remove(keyword::REQUIRED);
             }
+        }
+        pending.extend(subschemas(syntax_element));
+    }
+    retain_referenced_definitions(schema);
+}
+
+/// Retains the definitions reachable from a generated schema's root. Each definition is
+/// visited once, including when it refers to itself.
+fn retain_referenced_definitions(schema: &mut Map<String, Value>) {
+    let Some(Value::Object(mut definitions)) = schema.remove(keyword::DEFS) else {
+        return;
+    };
+    let mut pending = Vec::new();
+    let mut referenced = std::collections::BTreeSet::new();
+    collect_definition_names(schema, &mut pending);
+    while let Some(name) = pending.pop() {
+        if referenced.insert(name.clone())
+            && let Some(definition) = definitions.get_mut(&name).and_then(Value::as_object_mut)
+        {
+            collect_definition_names(definition, &mut pending);
+        }
+    }
+    definitions.retain(|name, _| referenced.contains(name));
+    if !definitions.is_empty() {
+        schema.insert(keyword::DEFS.to_owned(), Value::Object(definitions));
+    }
+}
+
+fn collect_definition_names(schema: &mut Map<String, Value>, names: &mut Vec<String>) {
+    let mut pending = vec![schema];
+    while let Some(syntax_element) = pending.pop() {
+        if let Some(reference) = syntax_element.get(keyword::REF).and_then(Value::as_str)
+            && let Some(pointer) = reference.strip_prefix("#/$defs/")
+            && let Some(name) = pointer.split('/').next()
+        {
+            names.push(name.replace("~1", "/").replace("~0", "~"));
         }
         pending.extend(subschemas(syntax_element));
     }
@@ -1942,15 +1978,15 @@ pub fn declare_error_data_empty_defaults(schema: &mut Schema) {
     );
 }
 
-/// A [`WorkspaceLanguageSummary`](crate::workspace::WorkspaceLanguageSummary) states
+/// A [`MapLanguage`](crate::map::MapLanguage) states
 /// `default: []` on `include` and `exclude`.
-pub fn declare_workspace_language_summary_empty_defaults(schema: &mut Schema) {
-    use crate::workspace::WorkspaceLanguageSummary;
+pub fn declare_map_language_empty_defaults(schema: &mut Schema) {
+    use crate::map::MapLanguage;
     declare_empty_array_defaults(
         schema,
         &[
-            property!(WorkspaceLanguageSummary, include),
-            property!(WorkspaceLanguageSummary, exclude),
+            property!(MapLanguage, include),
+            property!(MapLanguage, exclude),
         ],
     );
 }
@@ -3042,12 +3078,11 @@ mod tests {
     }
 
     #[test]
-    fn workspace_model_empty_defaults_are_declared() {
+    fn map_language_empty_defaults_are_declared() {
         let array = json!([]);
         assert_default_cases(vec![(
-            "WorkspaceLanguageSummary",
-            serde_json::to_value(schema_for!(crate::workspace::WorkspaceLanguageSummary))
-                .expect("schema"),
+            "MapLanguage",
+            serde_json::to_value(schema_for!(crate::map::MapLanguage)).expect("schema"),
             vec![("include", array.clone()), ("exclude", array.clone())],
         )]);
     }

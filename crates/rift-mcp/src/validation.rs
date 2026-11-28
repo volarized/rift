@@ -33,8 +33,8 @@ use rift_protocol::configuration::{
 };
 use rift_protocol::dependencies::DependenciesConfiguration;
 use rift_protocol::error as wire;
-use rift_protocol::map::WorkspaceMap;
-use rift_protocol::read::ReadWarning;
+use rift_protocol::map::{LspState, MAP_LANGUAGES_MAX, MapLanguage, MapLsp, WorkspaceMap};
+use rift_protocol::read::{Digest as WireDigest, Language, PathPattern, ReadWarning};
 use rift_protocol::source::SourceConfiguration;
 use rift_ranking::IndexDocument;
 use rift_search::{Embedding, SearchIndex, VectorReadiness};
@@ -316,13 +316,13 @@ pub(crate) struct PublishedWorkspace {
     pub(crate) fingerprint: WorkspaceFingerprint,
     pub(crate) source_policy: Option<Arc<WorkspaceSourcePolicy>>,
     pub(crate) preparation: Option<LocalIndexPreparation>,
-    /// Workspace resource digests captured with this publication. Prepared publications
-    /// carry the indexed batch; complete publications carry every visible file.
+    /// Digests captured for file observation. Prepared publications carry the indexed
+    /// batch; complete publications carry every visible file.
     pub(crate) visible_digests: Arc<WorkspaceDigests>,
     /// Visible files left out by the per-file bound, keyed for observation comparisons.
     visible_refused: Arc<BTreeMap<ProjectPath, rift_index::WorkspaceIndexWarning>>,
     /// Workspace orientation snapshot served by `rift://map`, computed once for this
-    /// publication and reused until the next one - a read costs a lookup, never a rebuild.
+    /// publication and reused until the next one - a read never rebuilds the map.
     pub(crate) map: Arc<WorkspaceMap>,
     pub(crate) epoch: u64,
 }
@@ -346,14 +346,14 @@ impl PublishedWorkspace {
     /// This publication's twin under `configuration` and `epoch`.
     ///
     /// Loaded source is shared. Unchanged configuration also shares the cached map.
-    /// A configuration change refreshes its recommendations on the blocking publication
+    /// A configuration change refreshes its settings on the blocking publication
     /// lane before the same tree answers the later observation.
     fn under(&self, configuration: ConfigurationState, epoch: u64) -> Self {
         let map = if self.configuration.fingerprint == configuration.fingerprint {
             Arc::clone(&self.map)
         } else {
             let mut map = (*self.map).clone();
-            update_map_recommendations(
+            update_map_configuration(
                 &mut map,
                 &self.reads,
                 self.preparation.as_ref(),
@@ -562,25 +562,66 @@ fn publication_map(
     if let Some(warning) = preparation.and_then(LocalIndexPreparation::warning) {
         map.warnings.push(warning);
     }
-    update_map_recommendations(&mut map, reads, preparation, configuration);
+    update_map_configuration(&mut map, reads, preparation, configuration);
     Arc::new(map)
 }
 
-/// Adds advisory observations while the publication build owns the blocking lane.
-fn update_map_recommendations(
+/// Adds accepted language settings and advisory observations to the cached index map.
+fn update_map_configuration(
     map: &mut WorkspaceMap,
     reads: &ReadService,
     preparation: Option<&LocalIndexPreparation>,
     configuration: &ConfigurationState,
 ) {
     map.recommendations.clear();
-    if preparation.is_some() {
-        return;
+    let accepted = configuration.accepted.as_ref().ok();
+    map.configuration_revision =
+        accepted.map(|_| WireDigest(configuration.fingerprint.wire_revision()));
+    if let Some(policy) = reads.source_policy() {
+        let mut totals: BTreeMap<_, _> = std::mem::take(&mut map.languages)
+            .into_iter()
+            .map(|language| (language.language.identity_segment(), language))
+            .collect();
+        let (_, lsp_bindings) = configuration.lsp_runtime_configuration();
+        for effective in policy.language_policy().languages() {
+            let identity = effective.identity();
+            let Ok(language) = Language::from_identity_segment(identity) else {
+                continue;
+            };
+            let counts = totals
+                .entry(identity.to_owned())
+                .or_insert_with(|| MapLanguage::indexed(language, 0, 0));
+            counts.enabled = effective.enabled();
+            counts.execution = counts.enabled
+                && accepted
+                    .and_then(|accepted| accepted.languages.get(identity))
+                    .is_some_and(|input| input.execution);
+            counts.syntax = effective.has_syntax();
+            counts.include = effective
+                .include()
+                .iter()
+                .cloned()
+                .map(PathPattern)
+                .collect();
+            counts.exclude = effective
+                .exclude()
+                .iter()
+                .cloned()
+                .map(PathPattern)
+                .collect();
+            counts.lsp = lsp_bindings.get(identity).map(|key| MapLsp {
+                process: key.as_str().to_owned(),
+                state: LspState::Stopped,
+            });
+        }
+        map.languages = totals.into_values().take(MAP_LANGUAGES_MAX).collect();
+        map.languages
+            .sort_by_key(|language| !language.has_indexed_content());
     }
-    let Ok(configuration) = &configuration.accepted else {
+    let Some(accepted) = accepted.filter(|_| preparation.is_none()) else {
         return;
     };
-    match reads.workspace_recommendations(configuration) {
+    match reads.workspace_recommendations(accepted) {
         Ok(recommendations) => map.recommendations = recommendations,
         Err(error) => rift_tracing::warn!(
             component = "index",

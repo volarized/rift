@@ -92,14 +92,15 @@ The generated `SKILL.md` carries a decision table pointing the agent at the tool
 its situation:
 
 - [`search`](/docs/mcp#tool-search) answers when the target is unknown.
-- [`get_symbol`](/docs/mcp#tool-get_symbol) reads one exact symbol identity returned by search.
+- [`get_symbol`](/docs/mcp#tool-get_symbol) reads one exact symbol ID returned by search.
 - [`facets`](/docs/mcp#tool-facets) answers every declaration of a symbol with its location, source, and syntax structure.
 - `search` with SPARQL property paths follows references and calls. `:usages` selects
   physical occurrences.
 
-The skill also points the agent at [`rift://map`](/docs/mcp#resource-map) as the first
-read in an unfamiliar repository, and at [`rift server logs`](/docs/developer/implementation#server-logs)
-when a refusal alone doesn't say why.
+Run `/rift` to prepare a workspace. The skill reads its [`rift://map`](/docs/mcp#resource-map),
+applies relevant `rift config set` recommendations from the workspace root, and reads the map
+again after an update. Use [`rift server logs`](/docs/developer/implementation#server-logs)
+when a refusal needs more detail.
 
 ## Steering
 

@@ -22,9 +22,9 @@ pub const SKILL_NAME: &str = "rift";
 pub const TOOLS_REFERENCE_FILE: &str = "tools.md";
 /// Frontmatter `description`: Claude Code reads this to decide when to load
 /// the skill, so it leads with the trigger case.
-pub const SKILL_DESCRIPTION: &str = "Use when finding or reading code in a workspace \
-    Rift serves: structured search across declarations and source text, symbol reads by exact \
-    identity, and syntax inspection.";
+pub const SKILL_DESCRIPTION: &str = "Use when preparing a workspace for Rift or reading code \
+    through Rift: check the map and configuration, search declarations and source text, read \
+    exact symbol IDs, and inspect facets.";
 /// The plugin manifest's `description`: the canonical product sentence.
 const PLUGIN_DESCRIPTION: &str =
     "Rift is an agentic development toolkit for reading, discovering, and exploring codebases.";
@@ -98,7 +98,7 @@ const DECISION_TABLE: &[DecisionRow] = &[
         note: Some("with `:pattern` in `SERVICE :search`"),
     },
     DecisionRow {
-        situation: "The exact symbol identity is known.",
+        situation: "The exact symbol ID is known.",
         tools: &["get_symbol"],
         note: None,
     },
@@ -106,7 +106,7 @@ const DECISION_TABLE: &[DecisionRow] = &[
         situation: "A package or runtime declaration is needed.",
         tools: &["search"],
         note: Some(
-            "with `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol IRI with `get_symbol`",
+            "with `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol ID with `get_symbol`",
         ),
     },
     DecisionRow {
@@ -114,7 +114,7 @@ const DECISION_TABLE: &[DecisionRow] = &[
                     needed.",
         tools: &["search"],
         note: Some(
-            "with `:packages` and `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned IRI with \
+            "with `:packages` and `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol ID with \
                     `get_symbol`, naming the hit's release as `revision`",
         ),
     },
@@ -203,14 +203,16 @@ fn skill_markdown(form: SkillForm) -> String {
     rendered.push_str("# Rift\n\n");
     rendered.push_str(
         "Rift indexes this workspace's source and serves it over MCP: structured search, \
-         symbol reads by exact identity, and syntax inspection.\n\n",
+         exact symbol reads, and syntax inspection.\n\n",
     );
     rendered.push_str("Rift writes no source: apply a change with your own edit tools.\n\n");
     rendered.push_str(
-        "Read `rift://map` first for served languages, workspace layout, and language server \
-         recommendations. When configuring language servers, run listed `rift config set` \
-         commands from the workspace root. After creating a named profile, reconnect MCP to \
-         use its `local:name` scope. Profiles are defined in the root `rift.toml`; \
+        "Read `rift://map` first for the selected workspace's layout, served languages, and \
+         language server recommendations. When preparing that workspace, run the relevant \
+         `rift config set` commands listed in the map from that workspace's root. Read its \
+         map again after a configuration update.\n\n\
+         After creating a named profile, reconnect MCP to use its `local:name` scope. \
+         Profiles are defined in the root `rift.toml`. The owner \
          `local@name` selects an extra workspace registered through `[mcp.extra]`, and \
          `local@name:profile` selects a profile defined in that workspace's own `rift.toml`.\n\n",
     );
@@ -224,7 +226,7 @@ fn skill_markdown(form: SkillForm) -> String {
     rendered.push_str(
         "## Search queries\n\n\
          `search` takes required `query` text and optional `language`, default `sparql`. \
-         Replace `<symbol-id>` with an IRI returned by Rift.\n\n\
+         Replace `<symbol-id>` with a symbol ID returned by Rift.\n\n\
          - Name: `SELECT ?s {?s a :Symbol; :name \"load_config\"}`\n\
          - Usages: `SELECT ?u {<symbol-id> :usages ?u}`\n\
          - Locations: `SELECT * {<symbol-id> :usages/:range [:unit ?u; :start ?s; :end ?e]}`\n\
@@ -465,6 +467,19 @@ mod tests {
     }
 
     #[test]
+    fn workspace_preparation_checks_the_selected_maps_configuration() {
+        for form in [SkillForm::Installed, SkillForm::Plugin] {
+            let rendered = skill_markdown(form);
+            assert!(rendered.contains("Read `rift://map` first for the selected workspace"));
+            assert!(
+                rendered
+                    .contains("When preparing that workspace, run the relevant `rift config set`")
+            );
+            assert!(rendered.contains("Read its map again after a configuration update."));
+        }
+    }
+
+    #[test]
     fn decision_table_routes_a_package_the_project_lacks_to_packages() {
         for form in [SkillForm::Installed, SkillForm::Plugin] {
             let rendered = skill_markdown(form);
@@ -477,7 +492,7 @@ mod tests {
     fn decision_table_reads_known_ids_and_discovers_package_names() {
         let known = DECISION_TABLE
             .iter()
-            .find(|row| row.situation == "The exact symbol identity is known.")
+            .find(|row| row.situation == "The exact symbol ID is known.")
             .expect("known identities must have a read route");
         assert_eq!(known.tools, &["get_symbol"]);
         assert!(known.note.is_none());

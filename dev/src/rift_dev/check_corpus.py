@@ -171,7 +171,7 @@ REQUIRED_LANGUAGES = {
     "fastapi": {"python"},
 }
 # These paths yielded the declaration samples at the pinned revisions.
-# Catalog fallback keeps the sampling contract when a pin changes.
+# Fixture discovery keeps the sampling contract when a pin changes.
 BUN_SAMPLE_PATHS = (
     "packages/bun-types/test.d.ts",
     "src/runtime/cli/test/parallel/Coordinator.rs",
@@ -230,43 +230,39 @@ NEXTJS_SAMPLE_PATHS = (
 )
 CORPUS_COLUMNS = ("symbol", "name", "kind", "language", "path", "unit", "start", "end")
 PATH_HIT_LIMIT = 1000
-# Source units one `rift://workspace` page may hold (`WORKSPACE_SOURCE_UNITS_MAX`).
-WORKSPACE_SOURCE_UNITS_MAX = 50
 # A sampled declaration without a canonical identity is checked against its hit's source.
 SAMPLE_COLUMNS = (*CORPUS_COLUMNS, "source")
+SAMPLE_LANGUAGE_BY_SUFFIX = {
+    ".rs": "rust",
+    ".ts": "typescript",
+    ".mts": "typescript",
+    ".cts": "typescript",
+    ".tsx": "typescript:tsx",
+    ".py": "python",
+    ".pyi": "python",
+}
 
 
-def catalog_paths(workspace: JsonObject) -> dict[str, list[str]]:
-    """Select catalog paths that are literal under the existing glob selector.
+def sample_paths(visible: Sequence[str]) -> dict[str, list[str]]:
+    """Group fixture candidates that are literal under the served glob selector.
 
-    This is a source sample, not a complete listing of the workspace. Paths with
-    glob syntax remain covered by the independent path and declaration gates.
+    The exact-path search still checks each candidate against the served index.
 
-    >>> catalog_paths({"source": [{"path": "src/test.rs", "digest": "0123abcd", "language": "rust"}, {"path": "app/[slug]/page.tsx", "digest": "0123abcd", "language": "typescript:tsx"}]})
+    >>> sample_paths(["src/test.rs", "app/[slug]/page.tsx"])
     {'rust': ['src/test.rs']}
-    >>> catalog_paths({"source": [{"path": "README.md", "digest": "0123abcd"}]})
+    >>> sample_paths(["README.md"])
     {}
     """
     paths: dict[str, list[str]] = {}
-    for source in objects(workspace, "source"):
-        path = string_value(source.get("path"), "catalog source path")
-        string_value(source.get("digest"), "catalog source digest")
-        language = source.get("language")
-        if language is None:
-            continue
-        language = string_value(language, "catalog source language")
-        if path.isascii() and all(c.isalnum() or c in "/_.-" for c in path):
+    for path in visible:
+        language = SAMPLE_LANGUAGE_BY_SUFFIX.get(Path(path).suffix)
+        if (
+            language is not None
+            and path.isascii()
+            and all(character.isalnum() or character in "/_.-" for character in path)
+        ):
             paths.setdefault(language, []).append(path)
     return paths
-
-
-def workspace_page_uri(page: int) -> str:
-    """Select one full page of the workspace source catalog.
-
-    >>> workspace_page_uri(2)
-    'rift://workspace?page=2&max_results=50'
-    """
-    return f"rift://workspace?page={page}&max_results={WORKSPACE_SOURCE_UNITS_MAX}"
 
 
 def corpus_request(parameters: JsonObject) -> JsonObject:
@@ -274,9 +270,9 @@ def corpus_request(parameters: JsonObject) -> JsonObject:
     columns = list(CORPUS_COLUMNS)
     if parameters.get("target") == "file":
         columns.extend(("target", "size"))
-    include = object_value(parameters.get("include", {}), "retrieval include")
+    include = array_value(parameters.get("include", []), "retrieval include")
     for field in ("source", "score"):
-        if include.get(field) is True:
+        if field in include:
             columns.append(field)
     return retrieval_request(parameters, columns)
 
@@ -707,76 +703,31 @@ class Corpus:
             CONFIGURATION + extra, encoding="utf-8"
         )
 
-    async def source_catalog(
-        self, client: Client
-    ) -> tuple[JsonObject, dict[str, list[str]]]:
-        """Read typed source paths through the existing resource page contract.
-
-        Each page asks for the most source units one page holds, not the default
-        ten, which would multiply the reads of a large catalog by five.
-        """
-        first = await client.resource(workspace_page_uri(1))
-        revision = string_value(
-            first.get("configuration_revision"), "configuration revision"
-        )
-        pagination = object_value(first.get("pagination"), "catalog pagination")
-        pages = number(pagination.get("pages"), "catalog total pages")
-        groups: dict[str, list[str]] = {}
-        previous = ""
-        for index in range(pages):
-            page = (
-                first
-                if index == 0
-                else await client.resource(workspace_page_uri(index + 1))
-            )
-            require(
-                page.get("configuration_revision") == revision,
-                "catalog configuration changed",
-            )
-            require(
-                page.get("languages") == first.get("languages"),
-                "catalog languages changed",
-            )
-            position = object_value(page.get("pagination"), "catalog pagination")
-            require(
-                position.get("page") == index + 1 and position.get("pages") == pages,
-                "catalog page changed",
-            )
-            require(not warnings(page), "source catalog is still preparing")
-            for source in objects(page, "source"):
-                path = string_value(source.get("path"), "catalog source path")
-                require(path > previous, "catalog paths must be unique and sorted")
-                previous = path
-            for language, paths in catalog_paths(page).items():
-                groups.setdefault(language, []).extend(paths)
-        return first, groups
-
     async def symbol_candidates(
         self, client: Client, *, minimum: int = SYMBOL_COUNT
     ) -> list[JsonObject]:
         """Collect complete exact-path results for the existing physical sample.
 
-        The callback boundary covers a first catalog page with no sampled language
-        and final exhaustion of an optional language. It also checks continuation
-        of one batched query. The owning corpus run checks actual declarations.
+        The test supplies fixture paths for two languages and exhausts the optional
+        language sample. It also checks continuation of one batched query. The
+        owning corpus run checks actual declarations.
 
         >>> from types import SimpleNamespace
         >>> from typing import cast
-        >>> from unittest.mock import AsyncMock
+        >>> from unittest.mock import AsyncMock, patch
         >>> def term(value, datatype="string"):
         ...     return {"type": "literal", "value": str(value), "datatype": "http://www.w3.org/2001/XMLSchema#" + datatype}
         >>> rows = [{**{key: term(value) for key, value in {"name": f"entry{index}", "kind": "function", "language": "typescript", "path": "src/test.ts"}.items()}, "start": term(index * 2, "integer"), "end": term(index * 2 + 1, "integer"), "symbol": {"type": "iri", "value": f"urn:fixture:sample:{index}"}} for index in range(SYMBOL_COUNT)]
         >>> def answer(bindings, page):
         ...     return {"answer": {"result": "bindings", "variables": ["slot", *rows[0]], "bindings": [{**row, "slot": term(0, "integer")} for row in bindings]}, "revision": "rift://revision/tree/" + "0" * 64, "pagination": {"page": page, "pages": 2, "max_results": 100, "total": 200}}
         >>> languages = [{"language": language, "enabled": True, "syntax": True, "include": ["**"]} for language in ("rust", "typescript", "typescript:tsx", "markdown")]
-        >>> common = {"configuration_revision": "0123abcd", "languages": languages}
-        >>> first = {**common, "pagination": {"page": 1, "pages": 2, "max_results": 10, "total": 12}, "source": [{"path": f"docs/a{index:04}.md", "digest": "0123abcd", "language": "markdown"} for index in range(10)]}
-        >>> second = {**common, "pagination": {"page": 2, "pages": 2, "max_results": 10, "total": 12}, "source": [{"path": path, "digest": "0123abcd", "language": language} for path, language in [("src/test.ts", "typescript"), ("src/ztest.tsx", "typescript:tsx")]]}
-        >>> client = SimpleNamespace(resource=AsyncMock(side_effect=[first, second]), call=AsyncMock(side_effect=[answer(rows[:100], 1), answer(rows[100:], 2)]))
+        >>> orientation = {"configuration_revision": "0123abcd", "languages": languages}
+        >>> client = SimpleNamespace(resource=AsyncMock(return_value=orientation), call=AsyncMock(side_effect=[answer(rows[:100], 1), answer(rows[100:], 2)]))
         >>> sample = Corpus(cast(Pin, SimpleNamespace(name="nextjs")), Path("rift"), Path("report"))
-        >>> selected = asyncio.run(sample.symbol_candidates(cast(Client, client)))
+        >>> with patch.object(sample, "visible_paths", return_value=["src/test.ts", "src/ztest.tsx"]):
+        ...     selected = asyncio.run(sample.symbol_candidates(cast(Client, client)))
         >>> len(selected), client.call.await_count, client.resource.await_count
-        (200, 2, 2)
+        (200, 2, 1)
         >>> all(literal(row, "path") == "src/test.ts" for row in selected)
         True
         >>> client.call.await_args_list[0].args[1]["query"].count("SERVICE :search")
@@ -802,19 +753,27 @@ class Corpus:
 
         pool: list[JsonObject] = []
         represented: set[str] = set()
-        workspace, groups = await self.source_catalog(client)
-        configured = objects(workspace, "languages")
+        orientation = await client.resource("rift://map")
+        string_value(
+            orientation.get("configuration_revision"), "configuration revision"
+        )
+        configured = objects(orientation, "languages")
+        groups = sample_paths(
+            self.visible_paths(
+                lambda path: Path(path).suffix in SAMPLE_LANGUAGE_BY_SUFFIX
+            )
+        )
         for language in languages:
             matching = [row for row in configured if row.get("language") == language]
-            require(len(matching) == 1, f"workspace lost language {language}")
+            require(len(matching) == 1, f"map lost language {language}")
             row = matching[0]
             require(
                 row.get("enabled") is True and row.get("syntax") is True,
-                f"workspace does not serve syntax for {language}",
+                f"map does not serve syntax for {language}",
             )
             require(
                 bool(array_value(row.get("include"), "language include patterns")),
-                f"workspace lost include patterns for {language}",
+                f"map lost include patterns for {language}",
             )
         anchor = (
             {
@@ -825,11 +784,11 @@ class Corpus:
             else None
         )
         if anchor is not None:
-            detail = await client.call("get_symbol", {"id": anchor})
+            detail = await client.call(
+                "get_symbol", {"id": anchor, "exclude": ["documentation", "source"]}
+            )
             require(
-                detail.get("outcome") == "found"
-                and object_value(detail.get("symbol"), "anchor symbol").get("id")
-                == anchor,
+                object_value(detail.get("symbol"), "anchor symbol").get("id") == anchor,
                 "canonical sample anchor was not found",
             )
             paths = {
@@ -838,7 +797,7 @@ class Corpus:
             for declaration in objects(detail, "declarations"):
                 path = string_value(declaration.get("path"), "anchor declaration path")
                 require(
-                    path in paths, "anchor declaration is outside literal catalog paths"
+                    path in paths, "anchor declaration is outside literal fixture paths"
                 )
                 added = await read(path, anchor.rsplit("/", 1)[1])
                 pool.extend(added)
@@ -944,9 +903,7 @@ class Corpus:
             if pending_read is not None:
                 pending_read.cancel()
                 await asyncio.gather(pending_read, return_exceptions=True)
-        raise AssertionError(
-            f"source catalog has fewer than {minimum} sampled declarations"
-        )
+        raise AssertionError(f"fixture sample has fewer than {minimum} declarations")
 
     async def baseline(self) -> None:
         with self.server() as server:
@@ -958,7 +915,6 @@ class Corpus:
                     f"{self.pin.name}: fewer than {SYMBOL_COUNT} symbols",
                 )
                 self.record("publication", symbols=len(candidates))
-                await client.resource("rift://workspace")
                 workspace_map = await client.resource("rift://map")
                 found = await observed(
                     server,
@@ -1019,17 +975,17 @@ class Corpus:
         )
 
     def visible_manifests(self) -> int:
-        """Git applies nested ignore files; Rift's hard floor excludes target directories."""
+        return len(self.visible_paths(lambda path: Path(path).name == "package.json"))
+
+    def visible_paths(self, selected: Callable[[str], bool]) -> list[str]:
+        """Find fixture paths using Git ignores and Rift's target-directory exclusion."""
         listing = git(
             self.root, "ls-files", "--cached", "--others", "--exclude-standard", "-z"
         ).output_bytes()
-        candidates = [
-            path.decode()
-            for path in listing.split(b"\0")
-            if path and Path(path.decode()).name == "package.json"
-        ]
+        paths = (path.decode() for path in listing.split(b"\0") if path)
+        candidates = [path for path in paths if selected(path)]
         if not candidates:
-            return 0
+            return []
         # --cached includes tracked ignored paths. --no-index makes check-ignore inspect them.
         encoded = b"".join(path.encode() + b"\0" for path in candidates)
         ignored = set(
@@ -1047,12 +1003,13 @@ class Corpus:
             .output_bytes()
             .split(b"\0")
         )
-        return sum(
-            path.encode() not in ignored
+        return [
+            path
+            for path in candidates
+            if path.encode() not in ignored
             and "target" not in Path(path).parts
             and not (self.root / path).is_symlink()
-            for path in candidates
-        )
+        ]
 
     async def oversized(self, client: Client, server: Server) -> None:
         """Search the pinned oversized file past its first chunk under the default `split`.
@@ -1082,10 +1039,10 @@ class Corpus:
         chunked_answer(answer, path, len(data), offset)
         named = chunked_warnings(await pattern_warnings(server, started, ended), path)
         if self.pin.name == "bun":
-            workspace = await client.resource("rift://workspace")
+            orientation = await client.resource("rift://map")
             claimed = [
                 row
-                for row in objects(workspace, "languages")
+                for row in objects(orientation, "languages")
                 if row.get("language") == "c"
             ]
             require(
@@ -1327,7 +1284,7 @@ class Corpus:
                 "query": "corpus_probe",
                 "target": "symbol",
                 "paths": {"include": [PROBE_PATH]},
-                "include": {"source": True},
+                "include": ["source"],
                 "max_results": 5,
             }
         )
@@ -1640,11 +1597,11 @@ class Corpus:
         }
         if self.pin.name in anchors:
             anchor, path = anchors[self.pin.name]
-            exact = await client.call("get_symbol", {"id": anchor})
+            exact = await client.call(
+                "get_symbol", {"id": anchor, "exclude": ["documentation", "source"]}
+            )
             require(
-                exact.get("outcome") == "found"
-                and object_value(exact.get("symbol"), "linked symbol").get("id")
-                == anchor,
+                object_value(exact.get("symbol"), "linked symbol").get("id") == anchor,
                 "symlink root lost the canonical declaration",
             )
             declared = [
@@ -1717,9 +1674,12 @@ class Corpus:
                 answer = await settled_local(
                     client,
                     "get_symbol",
-                    {"id": identity, "include": {"history": True}},
+                    {
+                        "id": identity,
+                        "include": ["history"],
+                        "exclude": ["documentation", "source"],
+                    },
                 )
-                require(answer.get("outcome") == "found", "shallow class was not found")
                 require(
                     object_value(answer.get("symbol"), "shallow symbol").get("id")
                     == identity,
@@ -1849,10 +1809,11 @@ class Corpus:
                     [literal(row, "name") for row in bindings(captured)] == ["TEST"],
                     "Bun lost its established Rust TEST identity",
                 )
-                exact = await client.call("get_symbol", {"id": anchor})
+                exact = await client.call(
+                    "get_symbol", {"id": anchor, "exclude": ["documentation", "source"]}
+                )
                 require(
-                    exact.get("outcome") == "found"
-                    and object_value(exact.get("symbol"), "symbol").get("id") == anchor
+                    object_value(exact.get("symbol"), "symbol").get("id") == anchor
                     and bool(objects(exact, "declarations")),
                     "lexical overflow removed symbol reads",
                 )
