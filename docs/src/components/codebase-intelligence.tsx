@@ -31,7 +31,7 @@ const CHART = `
       local_text["Text"]
       local_syntax["Syntax"]
       local_static["Static analysis<br/>Resolved calls"]
-      local_semantics["Semantics<br/>LSP and in-process language engines"]
+      local_semantics["Semantics<br/>LSP and in-process engines<br/>Java: jdtls | Kotlin: kotlin-lsp"]
       local_documentation["Documentation"]
       local_context["Revision + origin"]
       local_fts["FTS corpus<br/>Names + signatures + docs + file content"]
@@ -81,6 +81,8 @@ const CHART = `
     global_ranking -. "API with project package context (global or all)" .-> local_mcp
 `;
 
+const LAYERED_LOGOS = new Set(["css", "html", "javascript", "svelte", "typescript", "vue"]);
+
 function Logo({ name, size = 24 }: { name: string; size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
@@ -88,9 +90,7 @@ function Logo({ name, size = 24 }: { name: string; size?: number }) {
         href={`${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/icons/svgl/${name}.svg`}
         width="24"
         height="24"
-        className={
-          name === "javascript" || name === "typescript" ? "grayscale" : "brightness-0 dark:invert"
-        }
+        className={LAYERED_LOGOS.has(name) ? "grayscale" : "brightness-0 dark:invert"}
       />
     </svg>
   );
@@ -130,7 +130,7 @@ export function CodebaseIntelligence() {
       </div>
       <FlatDiagram
         chart={CHART}
-        alt="Static analysis connects calls to declarations using syntax. Language servers and in-process engines supply semantic facts. The global index holds facts for collected package versions. Local hybrid search combines identifier, BM25, and vector rankings through weighted reciprocal rank fusion."
+        alt="Static analysis connects calls to declarations using syntax. Language servers and in-process engines supply semantic facts, including jdtls for Java and kotlin-lsp for Kotlin when configured. The global index holds facts for collected package versions. Local hybrid search combines identifier, BM25, and vector rankings through weighted reciprocal rank fusion."
         variant="soft"
         icons={ICONS}
         nodeBadges={{
@@ -239,12 +239,58 @@ const LANGUAGES: LanguageSummary[] = [
       "Separate syntax providers parse JavaScript, TypeScript, and TSX. Static analysis follows supported JavaScript imports to their declarations. TypeScript and TSX can share a named typescript-language-server process.",
   },
   {
-    name: "HTML / CSS / Vue / Svelte / Angular",
-    logos: [],
+    name: "Java",
+    logos: ["java"],
+    local: ["Syntax", "LSP"],
+    description:
+      "Tree-sitter extracts declarations from .java files, including nested types and record components. A configured Eclipse JDT Language Server (jdtls) resolves references.",
+  },
+  {
+    name: "Kotlin",
+    logos: ["kotlin"],
+    local: ["Syntax", "LSP"],
+    description:
+      "Tree-sitter extracts declarations from .kt and .kts files, including companion objects and extension functions. A configured Kotlin Language Server (kotlin-lsp) resolves references.",
+  },
+  {
+    name: "HTML",
+    logos: ["html"],
     local: ["Syntax", "LSP"],
     global: ["Syntax", "LSP"],
     description:
-      "Syntax providers preserve templates, styles, and embedded JavaScript or TypeScript ranges. Angular template ownership follows component declarations or explicit configuration. Tailwind context publishes authored utilities and variants. Dynamic expressions retain source facts and warnings. Compiler resolution remains separate.",
+      "HTML reads preserve elements, attributes, and source references. Embedded scripts and styles keep their byte ranges in the HTML file.",
+  },
+  {
+    name: "CSS",
+    logos: ["css"],
+    local: ["Syntax", "LSP"],
+    global: ["Syntax", "LSP"],
+    description:
+      "Stylesheets expose selectors, properties, custom properties, and at-rules. Tailwind context adds authored @apply names and supported custom utilities.",
+  },
+  {
+    name: "Vue",
+    logos: ["vue"],
+    local: ["Syntax", "LSP"],
+    global: ["Syntax", "LSP"],
+    description:
+      "Vue templates retain directives and expressions. Declarations from embedded scripts and styles point into the .vue file.",
+  },
+  {
+    name: "Svelte",
+    logos: ["svelte"],
+    local: ["Syntax", "LSP"],
+    global: ["Syntax", "LSP"],
+    description:
+      "Svelte templates retain control-flow blocks and expressions. Script and style declarations keep their byte ranges in the .svelte file.",
+  },
+  {
+    name: "Angular",
+    logos: ["angular"],
+    local: ["Syntax", "LSP"],
+    global: ["Syntax", "LSP"],
+    description:
+      "Rift links literal inline and external templates to components that import Component from @angular/core. Template reads preserve bindings, pipes, and control-flow blocks.",
   },
   {
     name: "C / C++ / Cython",

@@ -1407,6 +1407,16 @@ starts there too, so the JSDoc sits inside the range `get_symbol` answers. Sever
 with a line break, `@` tags stay as written, and the `/**`, `*/`, and leading `*` markers are
 stripped. A `//` or `/* */` comment or a blank line ends the walk.
 
+### JVM compiler collection
+
+For offline collection, `rift-collect` uses the Java compiler API and Kotlin K2 through the JVM
+collector. The compilers resolve calls, references, and imports against selected source and a
+classpath supplied explicitly or taken from a supported Gradle JVM build. A target gets a source
+range when its declaration is in the supplied sources and the compiler reports its position.
+
+The compiler collector reads `.java` and `.kt` files. For Kotlin scripts (`.kts`),
+`rift-collect static` records syntax occurrences.
+
 ## Dependency context
 
 <VersionBadge version="v0.0.46" />

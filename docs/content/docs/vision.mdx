@@ -269,6 +269,10 @@ from the local or global index.
 
 <CodebaseIntelligence />
 
+For offline analysis, the [JVM compiler collector](/docs/developer/implementation#jvm-compiler-collection)
+resolves Java and Kotlin calls, references, and imports using the supplied source and build
+classpath.
+
 ## Languages and providers
 
 Rift selects a syntax provider by file type. [Tree-sitter](https://tree-sitter.github.io/tree-sitter/)

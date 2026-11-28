@@ -328,6 +328,10 @@ Rift ships syntax providers based on
 dependency, and generated units into declarations, syntax structure, and parse diagnostics. Project
 declarations also carry their syntax elements and byte ranges.
 
+The [Java and Kotlin syntax providers](/docs/developer/implementation#language-providers) parse
+`.java`, `.kt`, and `.kts` files. Rift [can recommend a local language server](/docs/developer/configuration#lsp-recommendations)
+for each language.
+
 The server invalidates a changed path's syntax facts and search-index entries.
 
 ### Language engines
