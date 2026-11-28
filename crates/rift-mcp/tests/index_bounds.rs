@@ -434,9 +434,7 @@ fn force_include_files() -> Vec<(String, String)> {
 
 /// The `limit` line a refusal of `paths.force_include` must carry.
 fn force_include_limit_line() -> String {
-    format!(
-        "\t\tlimit paths.force_include: {FORCE_INCLUDE_FILE_COUNT} over {FORCE_INCLUDE_FILES_MAX}"
-    )
+    format!("limit paths.force_include: {FORCE_INCLUDE_FILE_COUNT} over {FORCE_INCLUDE_FILES_MAX}")
 }
 
 #[tokio::test]

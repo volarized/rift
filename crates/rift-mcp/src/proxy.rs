@@ -3144,8 +3144,17 @@ mod tests {
                 .content
                 .first()
                 .and_then(|block| block.as_text())
-                .is_some_and(|block| block.text.contains("invalid_request")),
-            "invalid paths retain the refusal code: {invalid:?}"
+                .is_some_and(|block| block.text.starts_with("error - invalid request\n")),
+            "an invalid path has a concise refusal heading: {invalid:?}"
+        );
+        assert_eq!(
+            invalid
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.0.get("rift/error"))
+                .and_then(|error| error["code"].as_str()),
+            Some("invalid_request"),
+            "the proxy keeps the typed refusal code in client metadata: {invalid:?}"
         );
         assert_tool_diagnostics(&drain.queued_records(), &request_id)?;
         client.cancel().await?;
@@ -4366,8 +4375,9 @@ mod tests {
                     "rift://symbol/local/rust/app/load"
                 );
                 assert_eq!(request["params"]["arguments"]["revision"], HEAD);
+                assert_eq!(request["params"]["arguments"]["exclude"], json!(["source"]));
                 let answer = json!({"content":[],"structuredContent":{
-                    "outcome":"found", "symbol":{"id":"rift://symbol/local/rust/app/load", "language":"rust", "name":"load", "kind":"function"},
+                    "symbol":{"id":"rift://symbol/local/rust/app/load", "language":"rust", "name":"load", "kind":"function"},
                     "revision":COMMIT_REVISION,"pagination":{"page":1,"pages":1,"max_results":10,"total":1},
                     "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
                 }});
@@ -4379,7 +4389,7 @@ mod tests {
             }
             Ok::<_, std::io::Error>(count)
         });
-        let arguments = json!({"id":"rift://symbol/local@cloud/rust/app/load","revision":HEAD});
+        let arguments = json!({"id":"rift://symbol/local@cloud/rust/app/load","revision":HEAD,"exclude":["source"]});
         let request = CallToolRequestParams::new("get_symbol")
             .with_arguments(serde_json::from_value(arguments.clone())?);
         let first_response = proxy

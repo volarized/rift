@@ -722,7 +722,7 @@ async fn live_walk(
                 "search_retrieval",
                 &json!({
                     "traversal": {"seed": seed, "direction": direction, "kinds": kinds},
-                    "include": ["providers"],
+                    "include": {"providers": true},
                 }),
             ),
         )
@@ -759,7 +759,7 @@ fn direct_incoming(hit: &Value, seed: &str) -> TestResult<Value> {
     Ok(hop["edge"].clone())
 }
 
-/// Whether a merged edge, read with `include: ["providers"]`, names `provider` among its
+/// Whether a merged edge, read with the retrieval projection, names `provider` among its
 /// producers (D29: the singular `provider` field left the wire).
 fn provided_by(edge: &Value, provider: &str) -> bool {
     edge["providers"]
@@ -791,7 +791,7 @@ async fn assert_static_incoming(
             "search_retrieval",
             &json!({
                 "traversal": {"seed": seed, "direction": "incoming"},
-                "include": ["providers"],
+                "include": {"providers": true},
             }),
         ),
     )
@@ -1882,6 +1882,9 @@ async fn search_traversal_refused_while_the_engine_starts_keeps_the_start() -> T
         &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
     );
 
+    // The second walk overlaps the engine startup the first walk began.
+    // Keep one tracing dispatcher for that startup and both walks.
+    let mut diagnostics = ReadDiagnostics::capture()?;
     let refused = failed_call(client.call_tool(walk.clone()).await)?;
     assert_eq!(
         refused.code,
@@ -1889,9 +1892,11 @@ async fn search_traversal_refused_while_the_engine_starts_keeps_the_start() -> T
         "{refused:?}"
     );
     assert_eq!(refused.retry, RetryDirective::SameRequest, "{refused:?}");
+    drop(diagnostics.take()?);
 
-    let (structured, warnings) =
-        ReadDiagnostics::observe(call_retrying_acceptance(&client, walk)).await?;
+    let structured = call_retrying_acceptance(&client, walk).await?;
+    assert!(structured.get("warnings").is_none(), "{structured}");
+    let warnings = diagnostics.take()?;
     assert_eq!(
         warnings[0]["code"],
         json!("engine_analysis_unavailable"),
@@ -2082,10 +2087,19 @@ async fn read_dependency_hit(
     )
     .await?;
     assert!(symbol.get("outcome").is_none(), "{symbol}");
-    assert_eq!(symbol["declarations"][0]["unit"], hit["unit"], "{symbol}");
-    assert_eq!(symbol["declarations"][0]["range"]["start"], 0, "{symbol}");
-    assert!(
-        symbol["declarations"][0].get("source").is_none(),
+    assert_eq!(
+        symbol["symbol"]["id"], hit["hit"]["symbol"]["id"],
+        "{symbol}"
+    );
+    let declaration = &symbol["declarations"][0];
+    assert_eq!(declaration["unit"], hit["unit"], "{symbol}");
+    assert_eq!(declaration["range"]["start"], 0, "{symbol}");
+    assert_eq!(
+        declaration["source"],
+        json!({
+            "span": {"unit": declaration["unit"], "range": declaration["range"]},
+            "text": "def greet(name: str) -> str:\n    return name",
+        }),
         "{symbol}"
     );
     Ok(())
