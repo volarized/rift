@@ -138,7 +138,6 @@ export function CodebaseIntelligence() {
           local_documentation: "Planned",
           global_documentation: "Planned",
           global_search: "Planned",
-          global_ranking: "Planned",
         }}
         connectorRoutes={{
           "global_ranking->global_mcp": { from: "top", to: "bottom" },
@@ -187,7 +186,6 @@ const CAPABILITY_ICONS = {
   Text: <TextTIcon size={14} />,
   Syntax: <BracketsCurlyIcon size={14} />,
   "Static analysis": <GraphIcon size={14} />,
-  "JavaScript static analysis": <GraphIcon size={14} />,
   LSP: <PlugsConnectedIcon size={14} />,
   "In-process engine": <CpuIcon size={14} />,
 } satisfies Record<string, ReactNode>;
@@ -200,6 +198,7 @@ interface LanguageSummary {
   icon?: ReactNode;
   local: Capability[];
   global?: Capability[];
+  globalPlanned?: boolean;
   description: string;
   wide?: boolean;
 }
@@ -228,20 +227,21 @@ const LANGUAGES: LanguageSummary[] = [
     local: ["Syntax", "In-process engine"],
     global: ["Syntax", "In-process engine"],
     description:
-      "Tree-sitter extracts declarations. An in-process language engine supplies references.",
+      "Tree-sitter extracts declarations. The embedded ty engine resolves references inside the Rift server.",
   },
   {
     name: "JavaScript / TypeScript",
     logos: ["javascript", "typescript"],
-    local: ["Syntax", "JavaScript static analysis", "LSP"],
-    global: ["Syntax", "JavaScript static analysis", "LSP"],
+    local: ["Syntax", "Static analysis", "LSP"],
+    global: ["Syntax", "Static analysis", "LSP"],
     description:
-      "Separate syntax providers parse JavaScript, TypeScript, and TSX. Static analysis follows supported JavaScript imports to their declarations. TypeScript and TSX can share a named typescript-language-server process.",
+      "Separate syntax providers parse JavaScript, TypeScript, and TSX. Static analysis follows supported JavaScript imports to their declarations. Rift starts an installed TypeScript language server when configured.",
   },
   {
     name: "Java",
     logos: ["java"],
     local: ["Syntax", "LSP"],
+    global: ["Syntax"],
     description:
       "Tree-sitter extracts declarations from .java files, including nested types and record components. A configured Eclipse JDT Language Server (jdtls) resolves references.",
   },
@@ -249,6 +249,7 @@ const LANGUAGES: LanguageSummary[] = [
     name: "Kotlin",
     logos: ["kotlin"],
     local: ["Syntax", "LSP"],
+    global: ["Syntax"],
     description:
       "Tree-sitter extracts declarations from .kt and .kts files, including companion objects and extension functions. A configured Kotlin Language Server (kotlin-lsp) resolves references.",
   },
@@ -257,6 +258,7 @@ const LANGUAGES: LanguageSummary[] = [
     logos: ["html"],
     local: ["Syntax", "LSP"],
     global: ["Syntax", "LSP"],
+    globalPlanned: true,
     description:
       "HTML reads preserve elements, attributes, and source references. Embedded scripts and styles keep their byte ranges in the HTML file.",
   },
@@ -264,7 +266,6 @@ const LANGUAGES: LanguageSummary[] = [
     name: "CSS",
     logos: ["css"],
     local: ["Syntax", "LSP"],
-    global: ["Syntax", "LSP"],
     description:
       "Stylesheets expose selectors, properties, custom properties, and at-rules. Tailwind context adds authored @apply names and supported custom utilities.",
   },
@@ -273,6 +274,7 @@ const LANGUAGES: LanguageSummary[] = [
     logos: ["vue"],
     local: ["Syntax", "LSP"],
     global: ["Syntax", "LSP"],
+    globalPlanned: true,
     description:
       "Vue templates retain directives and expressions. Declarations from embedded scripts and styles point into the .vue file.",
   },
@@ -281,6 +283,7 @@ const LANGUAGES: LanguageSummary[] = [
     logos: ["svelte"],
     local: ["Syntax", "LSP"],
     global: ["Syntax", "LSP"],
+    globalPlanned: true,
     description:
       "Svelte templates retain control-flow blocks and expressions. Script and style declarations keep their byte ranges in the .svelte file.",
   },
@@ -289,6 +292,7 @@ const LANGUAGES: LanguageSummary[] = [
     logos: ["angular"],
     local: ["Syntax", "LSP"],
     global: ["Syntax", "LSP"],
+    globalPlanned: true,
     description:
       "Rift links literal inline and external templates to components that import Component from @angular/core. Template reads preserve bindings, pipes, and control-flow blocks.",
   },
@@ -296,7 +300,6 @@ const LANGUAGES: LanguageSummary[] = [
     name: "C / C++ / Cython",
     logos: [],
     local: ["Syntax", "LSP"],
-    global: ["Syntax", "LSP"],
     description:
       "Syntax providers extract native declarations and include syntax. The .h extension selects C by default. C++ headers require explicit language selection. Cython keeps its own source identity for .pyx, .pxd, and .pxi files.",
   },
@@ -304,7 +307,6 @@ const LANGUAGES: LanguageSummary[] = [
     name: "Markdown / JSON / JSONC / YAML / TOML",
     logos: [],
     local: ["Syntax"],
-    global: ["Syntax"],
     description:
       "Syntax providers extract document structure and declarations, so documentation and configuration can participate in structured reads alongside program source.",
   },
@@ -364,9 +366,11 @@ export function CodebaseLanguages() {
                   Global:
                 </div>
                 <CapabilityTags capabilities={language.global} />
-                <Badge variant="secondary" className="rounded-sm px-1.5 py-0 text-[9px]">
-                  Planned
-                </Badge>
+                {language.globalPlanned ? (
+                  <Badge variant="secondary" className="rounded-sm px-1.5 py-0 text-[9px]">
+                    Planned
+                  </Badge>
+                ) : null}
               </div>
             ) : null}
           </div>

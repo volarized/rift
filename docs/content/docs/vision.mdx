@@ -159,8 +159,9 @@ needs analysis from a language engine.
 ### Semantics
 
 A [language engine](/docs/developer/configuration#languages-and-lsp) runs the language's own
-analysis. Rift uses language servers through the Language Server Protocol (LSP) and language
-engines embedded in its own process.
+analysis. Rift embeds ty for Python. For Rust, JavaScript, TypeScript, Java, and Kotlin, Rift
+starts configured language servers as separate processes and talks to them over the Language
+Server Protocol (LSP).
 
 For [edge traversal](/docs/mcp#search-traversal), a language engine can return references
 to a declaration or the calls it makes. Rift maps the source locations returned by the engine
@@ -269,9 +270,10 @@ from the local or global index.
 
 <CodebaseIntelligence />
 
-For offline analysis, the [JVM compiler collector](/docs/developer/implementation#jvm-compiler-collection)
-resolves Java and Kotlin calls, references, and imports using the supplied source and build
-classpath.
+For offline analysis, `rift-collect` starts the
+[JVM compiler collector](/docs/developer/implementation#jvm-compiler-collection) in a separate
+JVM. The collector resolves Java and Kotlin calls, references, and imports using the supplied
+source and build classpath.
 
 ## Languages and providers
 
@@ -306,9 +308,8 @@ is unavailable or holds no release of a dependency, the read still answers from 
 
 ### Global
 
-The global index is a cached continuation of the local index. Rift populates it by applying the
-same layers of intelligence to collected OSS package versions. It holds facts about those packages
-and links between packages, so each local project does not have to reproduce the same analysis.
+The global index serves collected OSS package releases. Coverage varies by package and release.
+Rift records package facts and links during collection so local projects can reuse the analysis.
 
 The global server exposes that index through two entrypoints. An agent connected directly over MCP
 can search and inspect the collected OSS packages. A local Rift server reaches it through an API,
