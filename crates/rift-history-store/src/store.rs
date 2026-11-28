@@ -47,6 +47,16 @@ impl StoreLocation {
         }
     }
 
+    /// The store for `revision` in an existing worktree state directory.
+    #[must_use]
+    pub fn in_worktree_state(state: &Path, revision: &str) -> Self {
+        Self {
+            folder: state.to_owned(),
+            fallback: None,
+            revision: revision.to_owned(),
+        }
+    }
+
     /// The same store, kept in `worktree_state`, the worktree's own state
     /// directory, when the common git directory refuses its folder for want of
     /// write access.
@@ -80,11 +90,7 @@ impl StoreLocation {
                 )
             });
         let fallback = self.fallback.as_ref().filter(|_| denied)?;
-        Some(Self {
-            folder: fallback.clone(),
-            fallback: None,
-            revision: self.revision.clone(),
-        })
+        Some(Self::in_worktree_state(fallback, &self.revision))
     }
 
     /// The path of `revision`'s file carrying `suffix`.
@@ -94,7 +100,8 @@ impl StoreLocation {
     }
 
     /// The database file this location's revision fills.
-    pub(crate) fn database(&self) -> PathBuf {
+    #[must_use]
+    pub fn database(&self) -> PathBuf {
         self.file(&self.revision, DATABASE_SUFFIX)
     }
 }

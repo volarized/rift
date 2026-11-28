@@ -27,6 +27,10 @@ HELP_COMMANDS = (
     ("config", "--help"),
     ("config", "set", "--help"),
     ("mcp", "--help"),
+    ("index", "--help"),
+    ("index", "sync", "--help"),
+    ("index", "prune", "--help"),
+    ("index", "info", "--help"),
     ("server", "--help"),
     ("server", "logs", "--help"),
 )

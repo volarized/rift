@@ -6,6 +6,7 @@
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod config;
+mod index;
 mod install;
 mod mcp;
 mod progress;
@@ -54,6 +55,11 @@ enum CliCommand {
         /// Adds a configured local project by registration name.
         #[arg(long, value_name = "NAME")]
         extra: Vec<String>,
+    },
+    /// Build and inspect the local workspace index.
+    Index {
+        #[command(subcommand)]
+        command: index::IndexCommand,
     },
     /// Manage this workspace's HTTP MCP server.
     Server {
@@ -217,6 +223,7 @@ async fn main() -> ExitCode {
 #[derive(Debug)]
 enum CliError {
     Config(rift_error::RiftError),
+    Index(rift_error::RiftError),
     Mcp(rift_mcp::McpFailure),
     Server(rift_error::RiftError),
     Update(rift_error::RiftError),
@@ -229,6 +236,7 @@ impl CliError {
         match self {
             Self::Mcp(error) => error.wire_code(),
             Self::Config(error)
+            | Self::Index(error)
             | Self::Update(error)
             | Self::Server(error)
             | Self::Install(error) => cli_code(error),
@@ -308,6 +316,7 @@ impl fmt::Display for CliError {
         match self {
             Self::Mcp(error) => error.fmt(formatter),
             Self::Config(error)
+            | Self::Index(error)
             | Self::Server(error)
             | Self::Update(error)
             | Self::Install(error) => error.fmt(formatter),
@@ -320,6 +329,7 @@ impl std::error::Error for CliError {
         match self {
             Self::Mcp(error) => Some(error),
             Self::Config(error)
+            | Self::Index(error)
             | Self::Server(error)
             | Self::Update(error)
             | Self::Install(error) => Some(error),
@@ -331,6 +341,7 @@ impl std::error::Error for CliError {
 #[derive(Debug)]
 enum CliOutcome {
     Config(config::ConfigOutcome),
+    Index(index::IndexOutcome),
     Server(server::ServerOutcome),
     Update(update::UpdateOutcome),
     Install(install::InstallOutcome),
@@ -341,6 +352,7 @@ impl fmt::Display for CliOutcome {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Config(outcome) => outcome.fmt(formatter),
+            Self::Index(outcome) => outcome.fmt(formatter),
             Self::Server(outcome) => outcome.fmt(formatter),
             Self::Update(outcome) => outcome.fmt(formatter),
             Self::Install(outcome) => outcome.fmt(formatter),
@@ -404,6 +416,11 @@ async fn run(
             .map_err(|error| CliError::Mcp(error.mcp()))?;
             Ok(None)
         }
+        Some(CliCommand::Index { command }) => index::run(command)
+            .await
+            .map(CliOutcome::Index)
+            .map(Some)
+            .map_err(CliError::Index),
         Some(CliCommand::Server { command }) => {
             server::run(command, drain, retention_records, export)
                 .await

@@ -6,6 +6,7 @@ Usage: rift [COMMAND]
 Commands:
   config   Set this project's or the user's configuration
   mcp      Serve agents over stdio MCP by proxying this workspace's rift server
+  index    Build and inspect the local workspace index
   server   Manage this workspace's HTTP MCP server
   update   Replace current Rift binary with latest official release
   install  Generate or remove a coding agent's Rift skill
@@ -69,6 +70,51 @@ Options:
       --output <MODE>  Forwards text and structured tool answers with `all`, and text alone with `text` [default: text] [possible values: all, text]
       --extra <NAME>   Adds a configured local project by registration name
   -h, --help           Print help
+
+$ rift index --help
+Build and inspect the local workspace index
+
+Usage: rift index <COMMAND>
+
+Commands:
+  sync   Build source and documentation indexes and analyze recent Git revisions
+  prune  Remove indexed Git revisions outside the retained windows
+  info   Show index sizes, worktree totals, and sync status
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+$ rift index sync --help
+Build source and documentation indexes and analyze recent Git revisions
+
+Usage: rift index sync [OPTIONS] <--initial|--full>
+
+Options:
+      --initial            Reuse existing rows while building the workspace baseline
+      --full               Rewrite the index and reanalyze the selected revisions
+      --max-revisions <N>  Most Git revisions selected per worktree or release window [default: 3]
+      --background         Run the sync in a detached process
+  -h, --help               Print help
+
+$ rift index prune --help
+Remove indexed Git revisions outside the retained windows
+
+Usage: rift index prune [OPTIONS] --all --revisions <N>
+
+Options:
+      --all             Apply to the repository and its worktrees
+      --only-worktrees  Limit pruning to histories stored in linked worktrees
+      --revisions <N>   Keep this many recent revisions per worktree or release window
+  -h, --help            Print help
+
+$ rift index info --help
+Show index sizes, worktree totals, and sync status
+
+Usage: rift index info
+
+Options:
+  -h, --help  Print help
 
 $ rift server --help
 Manage this workspace's HTTP MCP server

@@ -7,7 +7,7 @@
 //! others serving, and an open failure never deletes a file.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rift_core::constants::{METRICS_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY};
 use rift_error::causes;
@@ -151,6 +151,11 @@ impl WorkspaceStorage {
         self.election
             .as_ref()
             .is_some_and(|owner| Arc::ptr_eq(owner, guard))
+    }
+
+    /// The workspace election held by these storage workers, when supplied.
+    pub(crate) fn election(&self) -> Option<Weak<crate::ElectionGuard>> {
+        self.election.as_ref().map(Arc::downgrade)
     }
 
     /// The index database, when it opened.

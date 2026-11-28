@@ -1,4 +1,5 @@
 pub(crate) mod candidates;
+pub(crate) mod maintenance;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -1898,6 +1899,7 @@ struct AssembleOptions {
     checkout: BuildCheckout,
     history_gate: Option<AnalysisGate>,
     blocking: Option<BlockingExecutor>,
+    one_shot: bool,
 }
 
 /// One server built and not yet supervised: the watcher, the invalidations it feeds, and
@@ -1974,6 +1976,7 @@ impl RiftMcp {
                 checkout,
                 history_gate: None,
                 blocking: None,
+                one_shot: false,
             },
         )
         .await?;
@@ -1999,6 +2002,7 @@ impl RiftMcp {
                 checkout,
                 history_gate: None,
                 blocking: Some(blocking),
+                one_shot: false,
             },
         )
         .await?;
@@ -2078,6 +2082,7 @@ impl RiftMcp {
                 checkout,
                 history_gate,
                 blocking: None,
+                one_shot: false,
             },
         )
         .await
@@ -2100,7 +2105,7 @@ impl RiftMcp {
         ) -> LexicalLane,
         options: AssembleOptions,
     ) -> Result<AssembledServer, RiftError> {
-        crate::storage::workspace_state_directory(&root, &options.owner)?;
+        let state_directory = crate::storage::workspace_state_directory(&root, &options.owner)?;
         if let Some(storage) = &options.storage {
             storage.validate_owner(&root, &options.owner)?;
         }
@@ -2136,15 +2141,19 @@ impl RiftMcp {
         // A serving process supplies the owner it opened for foreground log
         // capture; that path creates `.rift` only below an already-existing root.
         let storage = Self::resolve_storage(&root, options.storage).await;
-        let (activity, history) = Self::open_history_tier(
-            &root,
-            &options.owner,
-            &startup_configuration,
-            &analyzer_revision,
-            validation.cancellation.clone(),
-            options.history_gate,
-        )
-        .await;
+        let (activity, history) = if options.one_shot {
+            (Arc::new(IdleTracker::new()), None)
+        } else {
+            Self::open_history_tier(
+                &root,
+                &options.owner,
+                &startup_configuration,
+                &analyzer_revision,
+                validation.cancellation.clone(),
+                options.history_gate,
+            )
+            .await
+        };
         let SearchTier {
             acquisition,
             search_index,
@@ -2158,9 +2167,11 @@ impl RiftMcp {
             &storage,
             &validation,
             &published,
-            LexicalWrite::Hold,
+            (LexicalWrite::Hold, options.one_shot),
             |index, cancellation| {
-                spawn_lexical(index, blocking.clone(), cancellation, analyzer_revision)
+                let lane = spawn_lexical(index, blocking.clone(), cancellation, analyzer_revision);
+                lane.record_counts_in(state_directory, storage.election());
+                lane
             },
         );
         let local_views = Arc::new(std::sync::OnceLock::from(
@@ -2305,7 +2316,7 @@ impl RiftMcp {
         storage: &WorkspaceStorage,
         validation: &IndexValidation,
         published: &Arc<PublishedWorkspace>,
-        lexical_write: LexicalWrite,
+        (lexical_write, one_shot): (LexicalWrite, bool),
         spawn_lexical: impl FnOnce(Arc<SearchIndex>, CancellationToken) -> LexicalLane,
     ) -> SearchTier {
         let search_configuration = startup_configuration.search_configuration();
@@ -2313,8 +2324,7 @@ impl RiftMcp {
         // table naming the model is the very part that could not be read. Acquiring the
         // shipped default would spend a download on a server that answers nothing, so the
         // tier waits for a workspace whose configuration was accepted.
-        let acquisition = startup_configuration
-            .is_accepted()
+        let acquisition = (!one_shot && startup_configuration.is_accepted())
             .then(|| model_acquisition(&search_configuration.vector, root))
             .flatten();
         let search_limits = search_index_limits(&search_configuration, acquisition.as_ref());
@@ -12597,34 +12607,29 @@ done
 
     #[tokio::test]
     async fn startup_populates_the_index_at_the_published_revision() -> TestResult {
-        let (_directory, server) = fixture().await?;
+        let (directory, server) = fixture().await?;
         let index = server
             .search_index
             .clone()
             .ok_or("the fixture must open a search index")?;
-        let published = server
-            .published
-            .read()
-            .await
-            .current
-            .reads
-            .tree_revision()
-            .to_owned();
-        // `build` hands the initial publication to the population lane and returns, so the
-        // stamp arrives after it rather than with it. Poll under a bound.
-        let mut stamped = index.tree_revision().await?;
+        let expected = crate::index_management::IndexCounts::capture(
+            &server.published.read().await.current.reads,
+        );
+        let root = directory.path();
+        // The lexical write and its counts finish after the publication is handed over.
+        let mut counts = None;
         for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
-            if stamped.as_deref() == Some(published.as_str()) {
+            counts = crate::index_management::info(root)?
+                .workspaces
+                .remove(0)
+                .counts;
+            if counts.as_ref() == Some(&expected) {
                 break;
             }
             tokio::time::sleep(SEARCH_TIER_POLL).await;
-            stamped = index.tree_revision().await?;
         }
-        assert_eq!(
-            stamped.as_deref(),
-            Some(published.as_str()),
-            "the run's first pass must stamp the published tree revision"
-        );
+        assert_eq!(counts, Some(expected.clone()));
+        assert_eq!(index.tree_revision().await?, Some(expected.revision));
         Ok(())
     }
 

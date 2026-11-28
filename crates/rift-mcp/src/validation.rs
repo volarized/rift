@@ -8,7 +8,7 @@ use std::future::Future;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as SyncMutex, RwLock as SyncRwLock, Weak};
+use std::sync::{Arc, Mutex as SyncMutex, OnceLock, RwLock as SyncRwLock, Weak};
 use std::time::Duration;
 
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
@@ -43,7 +43,6 @@ use rift_server::{
 };
 use rmcp::ErrorData;
 use sha2::{Digest as _, Sha256};
-#[cfg(test)]
 use tokio::sync::futures::Notified;
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -1766,7 +1765,7 @@ pub(crate) fn workspace_watcher(
     Ok(watcher)
 }
 
-/// A watcher on no path, for a test that moves the epoch itself.
+/// A watcher on no path for one-shot captures and tests that move the epoch themselves.
 ///
 /// A native watcher over the test's directory can report a write the test made before the
 /// watcher started: `FSEvents` did on macOS, and Windows detects a last-write change "only
@@ -1776,7 +1775,6 @@ pub(crate) fn workspace_watcher(
 /// # Errors
 ///
 /// Returns [`RiftError`] when the platform refuses to create a watcher.
-#[cfg(test)]
 pub(crate) fn unwatched(
     _root: &Path,
     _validation: &Arc<IndexValidation>,
@@ -3007,6 +3005,8 @@ pub(crate) enum LexicalWrite {
     /// Every file the publication holds, compared with the digests the store recorded:
     /// only a file whose digest differs, or that one side lacks, is written.
     Whole,
+    /// Every recorded or captured path, including paths with unchanged content.
+    Refresh,
     /// The units one change set names, derived beside the parse.
     Change(LexicalChange),
     /// The paths several writes named, derived from the newest of their publications when
@@ -3023,7 +3023,7 @@ impl LexicalWrite {
     pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::Hold => true,
-            Self::Whole => false,
+            Self::Whole | Self::Refresh => false,
             Self::Change(change) => change.is_empty(),
             Self::Paths(paths) => paths.is_empty(),
         }
@@ -3034,6 +3034,7 @@ impl LexicalWrite {
         match self {
             Self::Hold => "hold",
             Self::Whole => "whole",
+            Self::Refresh => "refresh",
             Self::Change(_) => "change",
             Self::Paths(_) => "paths",
         }
@@ -3046,6 +3047,9 @@ impl LexicalWrite {
     /// store exactly as running both in order would. A whole write on either side stays
     /// whole, and a union past [`LEXICAL_HELD_PATHS_MAX`] becomes one.
     fn merged_with(self, newer: Self) -> Self {
+        if matches!(self, Self::Refresh) || matches!(newer, Self::Refresh) {
+            return Self::Refresh;
+        }
         let (Some(mut paths), Some(newer)) = (self.named_paths(), newer.named_paths()) else {
             return Self::Whole;
         };
@@ -3060,7 +3064,7 @@ impl LexicalWrite {
     fn named_paths(self) -> Option<BTreeSet<ProjectPath>> {
         match self {
             Self::Hold => Some(BTreeSet::new()),
-            Self::Whole => None,
+            Self::Whole | Self::Refresh => None,
             Self::Change(change) => Some(change.replaced().iter().cloned().collect()),
             Self::Paths(paths) => Some(paths),
         }
@@ -3433,6 +3437,8 @@ impl LexicalCommitReport {
 #[derive(Debug, Default)]
 struct LexicalQueue {
     backlog: SyncMutex<LexicalBacklog>,
+    /// Written once before assembly hands the lane a publication.
+    counts_target: OnceLock<IndexCountsTarget>,
     /// Wakes the task when a write lands.
     handed: Notify,
     /// Wakes every waiter when a commit lands: a write ended, success or failure, or a
@@ -3522,6 +3528,18 @@ impl LexicalLane {
         Self { queue }
     }
 
+    /// Records each committed publication's totals in this workspace's state directory.
+    pub(crate) fn record_counts_in(
+        &self,
+        directory: PathBuf,
+        election: Option<Weak<crate::ElectionGuard>>,
+    ) {
+        let _ = self.queue.counts_target.set(IndexCountsTarget {
+            directory,
+            election,
+        });
+    }
+
     /// Hands `write` to the lane for `published` and returns, never awaiting the
     /// transaction.
     ///
@@ -3586,11 +3604,10 @@ impl LexicalLane {
     /// A wake-up for the lane's next landing: a write's end, success or failure, or a
     /// merge into the held write.
     ///
-    /// Created before [`Self::commit_state`] is read, it cannot miss a landing between
+    /// Created before [`Self::commit_report`] is read, it cannot miss a landing between
     /// that read and its await: tokio's `Notified` "is guaranteed to receive wakeups
     /// from `notify_waiters()` as soon as it has been created, even if it has not yet
     /// been polled".
-    #[cfg(test)]
     pub(crate) fn landed(&self) -> Notified<'_> {
         self.queue.landed.notified()
     }
@@ -3638,6 +3655,42 @@ struct LexicalTask<Store> {
     analyzer_revision: Arc<str>,
 }
 
+/// The counts file shares the lexical writer's election, including during its last write.
+#[derive(Clone, Debug)]
+struct IndexCountsTarget {
+    directory: PathBuf,
+    election: Option<Weak<crate::ElectionGuard>>,
+}
+
+async fn write_published_counts(
+    target: IndexCountsTarget,
+    counts: crate::index_management::IndexCounts,
+) {
+    let election = match target.election {
+        Some(guard) => {
+            let Some(guard) = guard.upgrade() else { return };
+            Some(guard)
+        }
+        None => None,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let result = crate::index_management::write_counts(&target.directory, &counts);
+        drop(election);
+        result
+    })
+    .await
+    .map_err(|error| crate::index_management::unavailable("record index totals", error))
+    .and_then(std::convert::identity);
+    if let Err(error) = result {
+        rift_tracing::warn!(
+            component = "search",
+            operation = "search.commit",
+            %error,
+            "could not record the indexed symbol and edge totals"
+        );
+    }
+}
+
 /// The lane task's next piece of work.
 enum LaneTurn {
     /// A held write, and whether the store is owed a whole comparison.
@@ -3679,9 +3732,18 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             phase = "start",
             "lexical commit committing"
         );
+        let counts = self.queue.counts_target.get().map(|target| {
+            (
+                target.clone(),
+                crate::index_management::IndexCounts::capture(&commit.published.reads),
+            )
+        });
         let outcome = self.transaction(commit, whole_owed).await;
         // A refused commit already recorded its cause, which the store is now owed.
         if outcome.is_ok() {
+            if let Some((target, counts)) = counts {
+                write_published_counts(target, counts).await;
+            }
             rift_tracing::info!(
                 component = "search",
                 operation = "search.commit",
@@ -3785,7 +3847,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
         let tree_revision = published.reads.tree_revision().to_owned();
         let derivation = derivation_revision(&self.analyzer_revision, &published.configuration);
         let documentation = published.reads.documentation_snapshot();
-        let write = if whole_owed {
+        let write = if whole_owed && !matches!(write, LexicalWrite::Refresh) {
             LexicalWrite::Whole
         } else {
             write
@@ -3861,11 +3923,20 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                     })
                     .await
             }
-            LexicalWrite::Whole => {
+            LexicalWrite::Whole | LexicalWrite::Refresh => {
+                let refresh = matches!(write, LexicalWrite::Refresh);
                 let recorded = self.recorded_or_cleared(derivation_revision).await?;
                 self.blocking
                     .run("lexical unit derivation", move || {
                         let current = published.reads.content_digests();
+                        if refresh {
+                            let paths: BTreeSet<_> = recorded
+                                .iter()
+                                .chain(current.iter())
+                                .map(|(path, _)| path)
+                                .collect();
+                            return Ok(published.reads.lexical_change_for(paths));
+                        }
                         let changes = PathChanges::between(&recorded, &current);
                         Ok(published.reads.lexical_change(&changes))
                     })
@@ -4168,7 +4239,6 @@ pub(crate) async fn run_index_supervisor(
 }
 
 /// Discovers and publishes the selected local index before the supervisor accepts events.
-#[cfg(test)]
 pub(crate) async fn prepare_initial_workspace(
     context: &IndexSupervisorContext,
 ) -> Result<(), RiftError> {
