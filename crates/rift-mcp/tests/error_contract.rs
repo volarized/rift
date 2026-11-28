@@ -214,11 +214,8 @@ async fn symbol_include_refuses_the_former_boolean_map() -> TestResult {
         "the refusal must name the field: {message}"
     );
     assert!(
-        failure
-            .text
-            .lines()
-            .any(|line| line.trim() == "rift.mcp.parameter_invalid"),
-        "the refusal must retain its registered identity: {}",
+        !failure.text.contains("rift.mcp.parameter_invalid"),
+        "the refusal text keeps internal identity in client metadata: {}",
         failure.text
     );
     Ok(())
@@ -303,11 +300,8 @@ async fn a_non_string_query_refuses_the_search_with_registered_identity() -> Tes
         "the refusal must name the parameter at fault: {failure:?}"
     );
     assert!(
-        failure
-            .text
-            .lines()
-            .any(|line| line.trim() == "rift.mcp.parameter_invalid"),
-        "the refusal must retain its registered identity: {}",
+        !failure.text.contains("rift.mcp.parameter_invalid"),
+        "the refusal text keeps internal identity in client metadata: {}",
         failure.text
     );
     Ok(())

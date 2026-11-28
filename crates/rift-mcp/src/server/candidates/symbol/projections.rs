@@ -1,11 +1,14 @@
 //! Optional sections of an exact symbol read.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rift_cloud_client::{GlobalClient, edges::EdgeReadLimits};
 use rift_error::RiftError;
-use rift_protocol::edge_read::{EdgeInclude, EdgeSearchRequest, EdgeSearchResult, EdgeSelection};
+use rift_protocol::edge_read::{
+    EdgeInclude, EdgeRecord, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult, EdgeSelection,
+};
 use rift_protocol::identity::SymbolOwner;
+use rift_protocol::mcp_facets::FacetsResult;
 use rift_protocol::mcp_symbol::{
     FoundSymbol, GetSymbolResult, SymbolDeclaration, SymbolEdge, SymbolSection, SymbolSections,
 };
@@ -16,7 +19,7 @@ use rift_protocol::read::{
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_protocol::symbol_read::{
-    GET_SYMBOL_MAX_RESULTS, GetSymbolParams as ExactSymbolParams,
+    CapturedViewId, GET_SYMBOL_MAX_RESULTS, GetSymbolParams as ExactSymbolParams,
     GetSymbolResult as ExactSymbolResult,
 };
 use rift_server::ReadService;
@@ -34,8 +37,7 @@ pub(super) fn project_symbol(
     publication_ready: bool,
     verified_current: bool,
 ) -> Result<GetSymbolResult, RiftError> {
-    let exact =
-        reads.exact_symbol_without_alternatives(params, publication_ready, verified_current)?;
+    let exact = reads.exact_symbol_in_publication(params, publication_ready, verified_current)?;
     let mut answer = GetSymbolResult::from_exact(exact, sections);
     if let GetSymbolResult::Found(found) = &mut answer {
         if sections.contains(&SymbolSection::Source) {
@@ -97,49 +99,174 @@ fn excerpt(
     })
 }
 
+type EdgeEndpoint<'a> = (TraversalDirection, &'a str, &'a str);
+
+fn adjacent_records<'a, T>(
+    incoming: &'a [T],
+    outgoing: &'a [T],
+) -> impl Iterator<Item = (TraversalDirection, &'a T)> {
+    let mut incoming = incoming.iter();
+    let mut outgoing = outgoing.iter();
+    let mut pending = None;
+    std::iter::from_fn(move || {
+        if let Some(record) = pending.take() {
+            return Some((TraversalDirection::Outgoing, record));
+        }
+        if let Some(record) = incoming.next() {
+            pending = outgoing.next();
+            return Some((TraversalDirection::Incoming, record));
+        }
+        outgoing
+            .next()
+            .map(|record| (TraversalDirection::Outgoing, record))
+    })
+}
+
+fn local_endpoint(direction: TraversalDirection, record: &rift_analysis::Edge) -> EdgeEndpoint<'_> {
+    let symbol = match direction {
+        TraversalDirection::Incoming => record.from(),
+        TraversalDirection::Outgoing => record.to(),
+    };
+    (direction, record.kind().into(), symbol.as_str())
+}
+
 fn project_edges(reads: &ReadService, id: &SymbolId) -> Result<Vec<SymbolEdge>, RiftError> {
     let key = rift_core::SymbolId::new(id.as_str())?;
     let store = reads.edges();
-    let mut unique = BTreeSet::new();
-    let mut remaining = FACETS_SOURCE_BYTES_MAX;
-    let mut cut = false;
-    for edge in store.outgoing(&key) {
-        let kind = edge.kind();
-        let target = edge.to().as_str();
-        if unique.contains(&(kind, target)) {
-            continue;
+    if !store.is_complete() {
+        section_warning("edges", "the captured index omits some edges");
+    }
+    let edges = adjacent_records(store.incoming(&key), store.outgoing(&key))
+        .map(|(direction, record)| local_endpoint(direction, record));
+    Ok(bounded_edges(edges))
+}
+
+struct EdgeBudget {
+    records: u64,
+    bytes: u64,
+}
+
+impl Default for EdgeBudget {
+    fn default() -> Self {
+        Self {
+            records: GET_SYMBOL_MAX_RESULTS,
+            bytes: FACETS_SOURCE_BYTES_MAX,
         }
-        if !u64::try_from(unique.len()).is_ok_and(|count| count < GET_SYMBOL_MAX_RESULTS) {
-            cut = true;
-            break;
+    }
+}
+
+impl EdgeBudget {
+    fn admit<'a>(
+        &mut self,
+        edges: &mut BTreeSet<EdgeEndpoint<'a>>,
+        edge: EdgeEndpoint<'a>,
+    ) -> bool {
+        if edges.contains(&edge) {
+            return true;
         }
+        let (_, kind, symbol) = edge;
         let bytes = kind
-            .as_ref()
             .len()
-            .checked_add(target.len())
-            .and_then(|size| u64::try_from(size).ok());
-        let Some(left) = bytes.and_then(|size| remaining.checked_sub(size)) else {
-            cut = true;
-            break;
+            .checked_add(symbol.len())
+            .and_then(|bytes| u64::try_from(bytes).ok());
+        let Some(remaining_bytes) = bytes.and_then(|bytes| self.bytes.checked_sub(bytes)) else {
+            return false;
         };
-        remaining = left;
-        unique.insert((kind, target));
+        let Some(remaining_records) = self.records.checked_sub(1) else {
+            return false;
+        };
+        self.records = remaining_records;
+        self.bytes = remaining_bytes;
+        edges.insert(edge);
+        true
     }
-    if cut || !store.is_complete() {
-        section_warning(
-            "edges",
-            "the captured index or selected edge bound omits some outgoing edges",
-        );
+}
+
+fn bounded_edges<'a>(edges: impl Iterator<Item = EdgeEndpoint<'a>>) -> Vec<SymbolEdge> {
+    let mut unique = BTreeSet::new();
+    let mut budget = EdgeBudget::default();
+    for edge in edges {
+        if !budget.admit(&mut unique, edge) {
+            section_warning("edges", "the selected edge bound omits some edges");
+            break;
+        }
     }
-    let mut edges: Vec<_> = unique
+    edge_endpoints(unique)
+}
+
+fn edge_endpoints(edges: BTreeSet<EdgeEndpoint<'_>>) -> Vec<SymbolEdge> {
+    edges
         .into_iter()
-        .map(|(kind, target)| SymbolEdge {
-            kind: ExactKind(kind.as_ref().to_owned()),
-            target: SymbolId(target.to_owned()),
+        .map(|(direction, kind, symbol)| SymbolEdge {
+            direction,
+            kind: ExactKind(kind.to_owned()),
+            symbol: SymbolId(symbol.to_owned()),
         })
-        .collect();
-    edges.sort_unstable();
-    Ok(edges)
+        .collect()
+}
+
+pub(in crate::server) fn project_facets(
+    reads: &ReadService,
+    params: &FacetsParams,
+) -> Result<FacetsResult, RiftError> {
+    let mut answer = FacetsResult::from(reads.facets(params)?);
+    if answer.declarations.is_empty() {
+        return Ok(answer);
+    }
+    let key = rift_core::SymbolId::new(params.symbol.as_str())?;
+    let store = reads.edges();
+    if !store.is_complete() {
+        section_warning("edges", "the captured index omits some edges");
+    }
+    let records =
+        adjacent_records(store.incoming(&key), store.outgoing(&key)).map(|(direction, record)| {
+            let occurrence = record.occurrence();
+            let range = occurrence.range();
+            (
+                local_endpoint(direction, record),
+                occurrence.unit(),
+                TextRange {
+                    start: range.start(),
+                    end: range.end(),
+                },
+            )
+        });
+    attach_facet_edges(&mut answer, records, |unit| {
+        unit.as_str().parse::<rift_core::SourceUnitId>().ok()
+    });
+    Ok(answer)
+}
+
+fn attach_facet_edges<'a, Unit: Ord + 'a>(
+    facets: &mut FacetsResult,
+    records: impl Iterator<Item = (EdgeEndpoint<'a>, &'a Unit, TextRange)>,
+    source_unit: impl Fn(&SourceUnitId) -> Option<Unit>,
+) {
+    let mut scopes: BTreeMap<Unit, Vec<_>> = BTreeMap::new();
+    for (ordinal, declaration) in facets.declarations.iter().enumerate() {
+        let span = &declaration.facet.source.span;
+        if let Some(unit) = source_unit(&span.unit) {
+            scopes.entry(unit).or_default().push((ordinal, &span.range));
+        }
+    }
+    let mut selected = vec![BTreeSet::new(); facets.declarations.len()];
+    let mut budget = EdgeBudget::default();
+    'records: for (edge, unit, occurrence) in records {
+        if let Some(ranges) = scopes.get(unit) {
+            for &(ordinal, span) in ranges {
+                if occurrence.start >= span.start
+                    && occurrence.end <= span.end
+                    && !budget.admit(&mut selected[ordinal], edge)
+                {
+                    section_warning("edges", "the selected facet edge bound omits some edges");
+                    break 'records;
+                }
+            }
+        }
+    }
+    for (facet, edges) in facets.declarations.iter_mut().zip(selected) {
+        facet.edges = edge_endpoints(edges);
+    }
 }
 
 pub(super) async fn release_sections(
@@ -166,7 +293,9 @@ pub(super) async fn release_sections(
     };
     let edges = async {
         if sections.contains(&SymbolSection::Edges) {
-            release_edges(client, deadline, id, revision).await
+            release_edge_inventory(client, deadline, id, revision)
+                .await
+                .map(|inventory| bounded_edges(released_edges(&inventory).map(|(edge, _)| edge)))
         } else {
             None
         }
@@ -292,12 +421,109 @@ async fn release_history(
     }
 }
 
+struct ReleaseAdjacency {
+    incoming: Vec<EdgeRecord>,
+    outgoing: Vec<EdgeRecord>,
+}
+
+async fn release_edge_inventory(
+    client: &GlobalClient,
+    deadline: RequestDeadline,
+    id: &SymbolId,
+    revision: &Revision,
+) -> Option<ReleaseAdjacency> {
+    let outgoing = Box::pin(release_edges(
+        client,
+        deadline,
+        id,
+        revision,
+        TraversalDirection::Outgoing,
+        None,
+    ))
+    .await;
+    let view = outgoing.as_ref().map(|page| page.view.id.clone());
+    let incoming = Box::pin(release_edges(
+        client,
+        deadline,
+        id,
+        revision,
+        TraversalDirection::Incoming,
+        view,
+    ))
+    .await;
+    join_release_pages(outgoing, incoming)
+}
+
+fn join_release_pages(
+    outgoing: Option<EdgeSearchPage>,
+    mut incoming: Option<EdgeSearchPage>,
+) -> Option<ReleaseAdjacency> {
+    fn records(page: Option<EdgeSearchPage>) -> Vec<EdgeRecord> {
+        page.into_iter()
+            .flat_map(|page| page.groups)
+            .flat_map(|group| group.edges)
+            .collect()
+    }
+    if let (Some(first), Some(second)) = (&outgoing, &incoming)
+        && (first.view != second.view
+            || first.analyzer_revision != second.analyzer_revision
+            || first.corpus_revision != second.corpus_revision)
+    {
+        section_warning(
+            "edges",
+            "the incoming edge page does not belong to the selected release view",
+        );
+        incoming = None;
+    }
+    (incoming.is_some() || outgoing.is_some()).then(|| ReleaseAdjacency {
+        incoming: records(incoming),
+        outgoing: records(outgoing),
+    })
+}
+
+fn released_edges(
+    inventory: &ReleaseAdjacency,
+) -> impl Iterator<Item = (EdgeEndpoint<'_>, Option<&SourceUnitSpan>)> {
+    adjacent_records(&inventory.incoming, &inventory.outgoing).map(|(direction, record)| {
+        let edge = &record.edge;
+        let symbol = match direction {
+            TraversalDirection::Incoming => &edge.from,
+            TraversalDirection::Outgoing => &edge.to,
+        };
+        (
+            (direction, edge.kind.0.as_str(), symbol.as_str()),
+            edge.occurrence.as_ref(),
+        )
+    })
+}
+
+pub(super) async fn attach_release_facet_edges(
+    client: &GlobalClient,
+    deadline: RequestDeadline,
+    facets: &mut FacetsResult,
+) {
+    if facets.declarations.is_empty() {
+        return;
+    }
+    let Some(inventory) =
+        release_edge_inventory(client, deadline, &facets.symbol, &facets.revision).await
+    else {
+        return;
+    };
+    let records = released_edges(&inventory).filter_map(|(edge, occurrence)| {
+        occurrence.map(|occurrence| (edge, &occurrence.unit, occurrence.range.clone()))
+    });
+    attach_facet_edges(facets, records, |unit| Some(unit.clone()));
+}
+
 async fn release_edges(
     client: &GlobalClient,
     deadline: RequestDeadline,
     id: &SymbolId,
     revision: &Revision,
-) -> Option<Vec<SymbolEdge>> {
+    direction: TraversalDirection,
+    view: Option<CapturedViewId>,
+) -> Option<EdgeSearchPage> {
     let RevisionPoint::Release(owner, version) = revision.point() else {
         return None;
     };
@@ -327,13 +553,13 @@ async fn release_edges(
     let request = EdgeSearchRequest {
         edges: EdgeSelection {
             seeds: vec![id.clone()],
-            direction: TraversalDirection::Outgoing,
+            direction,
             kinds: Vec::new(),
         },
         packages,
         runtimes,
         include: EdgeInclude::default(),
-        view: None,
+        view,
     };
     let limits = EdgeReadLimits {
         requests_max: 1,
@@ -343,16 +569,7 @@ async fn release_edges(
     match within_deadline(deadline, "get_symbol", client.edge_pages(&request, limits)).await {
         Ok(EdgeSearchResult::Page(page)) => {
             crate::output::log_warnings(&page.warnings);
-            let edges: BTreeSet<_> = page
-                .groups
-                .into_iter()
-                .flat_map(|group| group.edges)
-                .map(|record| SymbolEdge {
-                    kind: record.edge.kind,
-                    target: record.edge.to,
-                })
-                .collect();
-            Some(edges.into_iter().collect())
+            Some(page)
         }
         Ok(EdgeSearchResult::Unavailable(reason)) => {
             section_warning("edges", &format!("{reason:?}"));
@@ -373,4 +590,99 @@ fn section_warning(section: &'static str, detail: &str) {
         detail,
         "symbol section is unavailable"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const SYMBOL: &str = "rift://symbol/local/rust/app/known";
+    const NEIGHBOR: &str = "rift://symbol/local/rust/app/helper";
+
+    #[test]
+    fn default_symbol_budget_admits_both_directions_before_stopping() {
+        let incoming =
+            vec![NEIGHBOR; usize::try_from(GET_SYMBOL_MAX_RESULTS).expect("bounded") + 1];
+        let outgoing = [NEIGHBOR];
+        let mut budget = EdgeBudget {
+            records: 2,
+            bytes: FACETS_SOURCE_BYTES_MAX,
+        };
+        let mut reached = BTreeSet::new();
+        let mut records = adjacent_records(&incoming, &outgoing);
+        for (direction, symbol) in records.by_ref().take(2) {
+            assert!(budget.admit(&mut reached, (direction, "calls", symbol)));
+        }
+        assert_eq!(
+            reached,
+            BTreeSet::from([
+                (TraversalDirection::Incoming, "calls", NEIGHBOR),
+                (TraversalDirection::Outgoing, "calls", NEIGHBOR),
+            ])
+        );
+        assert_eq!(budget.records, 0);
+    }
+
+    #[test]
+    fn occurrences_outside_a_facet_do_not_spend_its_budget() -> Result<(), serde_json::Error> {
+        let unit = SourceUnitId::project("lib.rs");
+        let mut facets: FacetsResult = serde_json::from_value(json!({
+            "symbol": SYMBOL,
+            "declarations": [{
+                "declaration":0, "kind":"function_item", "range":{"start":0,"end":2},
+                "source":{"span":{"unit":unit,"range":{"start":0,"end":2}},"text":"fn"},
+                "syntax":[]
+            }],
+            "pagination":{"page":1,"pages":1,"max_results":10,"total":1},
+            "revision":"rift://revision/tree/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }))?;
+        let outside = (
+            (TraversalDirection::Incoming, "calls", SYMBOL),
+            &unit,
+            TextRange { start: 4, end: 6 },
+        );
+        let inside = (
+            (TraversalDirection::Outgoing, "calls", NEIGHBOR),
+            &unit,
+            TextRange { start: 1, end: 2 },
+        );
+        let limit = usize::try_from(GET_SYMBOL_MAX_RESULTS).expect("bounded");
+        let records = std::iter::repeat_n(outside, limit + 1).chain([inside]);
+        attach_facet_edges(&mut facets, records, |unit| Some(unit.clone()));
+        let [edge] = facets.declarations[0].edges.as_slice() else {
+            panic!(
+                "one occurrence belongs to the facet: {:?}",
+                facets.declarations[0].edges
+            );
+        };
+        assert_eq!(edge.direction, TraversalDirection::Outgoing);
+        assert_eq!(edge.symbol.as_str(), NEIGHBOR);
+        Ok(())
+    }
+
+    #[test]
+    fn a_release_page_from_another_corpus_does_not_join_the_answer() -> Result<(), serde_json::Error>
+    {
+        let outgoing: EdgeSearchPage = serde_json::from_value(json!({
+            "groups":[{"seed":SYMBOL,"complete":true,"edges":[
+                {"id":"a".repeat(64),"edge":{"from":SYMBOL,"to":NEIGHBOR,
+                    "kind":"calls","kinds":["calls"],"derivation":"resolution"}}
+            ]}],
+            "analyzer_revision":"analyzer-v1",
+            "corpus_revision":"corpus-v1",
+            "view":{"id":"a".repeat(64),"expires_at":"2099-10-10T10:05:00Z"}
+        }))?;
+        let mut mismatched = outgoing.clone();
+        mismatched.corpus_revision = "corpus-v2".to_owned();
+        let accepted = join_release_pages(Some(outgoing.clone()), Some(mismatched))
+            .expect("the first accepted page remains");
+        assert_eq!(accepted.outgoing.len(), 1);
+        assert!(accepted.incoming.is_empty());
+        let matched = join_release_pages(Some(outgoing.clone()), Some(outgoing))
+            .expect("both matching pages remain");
+        assert_eq!(matched.outgoing.len(), 1);
+        assert_eq!(matched.incoming.len(), 1);
+        Ok(())
+    }
 }

@@ -1,8 +1,9 @@
 use super::{CANDIDATE_BYTES_MAX, RiftProxy, invalid};
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::mcp_facets::FacetsResult;
 use rift_protocol::mcp_symbol::{GetSymbolParams, GetSymbolResult};
-use rift_protocol::read::{FacetsParams, FacetsResult};
+use rift_protocol::read::FacetsParams;
 use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResponse, ClientRequest, ServerResult,

@@ -2,6 +2,7 @@ use rift_protocol::documentation::{DocumentationContext, DocumentationHit};
 use rift_protocol::error::{
     ErrorCause, ErrorCode, ErrorData, ErrorPhase, LimitEvidence, RetryDirective,
 };
+use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     CommitAuthor, DiagnosticContext, Digest, Documentation, DocumentationFormat, EdgeKind,
     ExactKind, Extensions, FacetsResult, GetSymbolHit, GetSymbolResult, HistoryChange,
@@ -13,7 +14,6 @@ use rift_protocol::revision::Revision;
 use rift_protocol::search::{
     CommitHit, GraphHop, MatchedField, SearchHit, SearchHitTarget, SearchResult, SymbolChange,
 };
-use rift_protocol::workspace::WorkspaceResourcePage;
 use schemars::{JsonSchema, schema_for};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -21,7 +21,7 @@ use serde_json::json;
 use strum::VariantArray;
 
 use super::facts::{cut_hash, date_of, moment_of, spaced_name, wire_name, wire_names};
-use super::{RegisteredFailure, Render, text_of};
+use super::{Render, text_of};
 use crate::output::text::{INDENT_UNIT, OutputOverflow, TextError, TextWriter};
 
 fn rendered<T: Render>(answer: &T) -> String {
@@ -2762,39 +2762,37 @@ fn a_search_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
 }
 
 #[test]
-fn a_syntax_element_kind_holding_a_delimiter_is_quoted() {
+fn a_facets_read_keeps_syntax_details_in_json() {
     let mut answer = example::<FacetsResult>(0);
     answer.declarations[0].syntax[0].kind = ExactKind("a | b".to_owned());
     let text = rendered(&answer);
-    assert!(text.contains("\t\"a | b\" | bytes"), "{text}");
+    assert!(!text.contains("a | b"), "{text}");
+    assert_eq!(
+        serde_json::to_value(&answer).expect("facets JSON")["declarations"][0]["syntax"][0]["kind"],
+        "a | b"
+    );
 }
 
 #[test]
-fn a_workspace_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
-    let page: WorkspaceResourcePage = serde_json::from_value(json!({
-        "configuration_revision": "3f9a1c2e", "revision": "rift://revision/tree/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "languages": [{"language": "python", "enabled": true, "execution": false,
-            "syntax": false, "include": ["src/a | b/**"], "exclude": ["docs: old/**", "a:b|c/**"]}],
-        "source": [
-            {"path": "src/a | b.py", "digest": "8a4d20bc", "language": "python"},
-            {"path": "x: y.py", "digest": "8a4d20bc"},
-            {"path": "a:b|c.py", "digest": "8a4d20bc"}
-        ],
-        "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
+fn a_map_pattern_holding_a_delimiter_is_quoted_and_others_stay_bare() {
+    let map: WorkspaceMap = serde_json::from_value(json!({
+        "revision": "3f9a1c2e",
+        "languages": [{"language": "python", "files": 1, "symbols": 2,
+            "enabled": true, "execution": false, "syntax": true,
+            "include": ["src/a | b/**"], "exclude": ["docs: old/**", "a:b|c/**"]}]
     }))
-    .expect("the workspace fixture deserializes");
+    .expect("the map fixture deserializes");
     golden(
-        &page,
+        &map,
         &[
-            "workspace",
+            "workspace map",
             "languages:",
-            "\tpython",
-            "\t\tinclude \"src/a | b/**\"",
-            "\t\texclude \"docs: old/**\", a:b|c/**",
-            "source:",
-            "\t\"src/a | b.py\" | python",
-            "\t\"x: y.py\"",
-            "\ta:b|c.py",
+            "\tpython: 1 file | 2 symbols",
+            "\t\tinclude: \"src/a | b/**\"",
+            "\t\texclude: \"docs: old/**\", a:b|c/**",
+            "\t\tenabled: true",
+            "\t\tsyntax: true",
+            "\t\texecution: false",
         ],
     );
 }
@@ -3069,18 +3067,21 @@ fn control_characters_in_get_symbol_facts_are_escaped() {
 // Facets answers.
 
 #[test]
-fn facets_render_declaration_location_source_and_syntax() {
+fn facets_render_declaration_location_source_and_edges_heading() {
     let answer = example::<FacetsResult>(0);
     let text = rendered(&answer);
     let declaration = &answer.declarations[0];
-    assert!(text.contains("Declaration 0 | struct_item"), "{text}");
-    assert!(text.contains("src/config.rs"), "{text}");
+    assert!(text.contains("facet 1 of "), "{text}");
+    assert!(
+        text.contains("declared in src/config.rs | bytes "),
+        "{text}"
+    );
     for line in declaration.source.text.lines() {
         assert!(text.contains(line), "{text}");
     }
-    for element in &declaration.syntax {
-        assert!(text.contains(&format!("index {}", element.index)), "{text}");
-    }
+    assert!(text.contains("code:\n"), "{text}");
+    assert!(text.contains("edges:\n"), "{text}");
+    assert!(!text.contains("index "), "{text}");
 }
 
 #[test]
@@ -3098,16 +3099,12 @@ fn a_failure_without_limit_or_causes_is_one_entry_with_its_message() {
     let error = error_data(ErrorCode::InvalidRequest, "expected `limit` of at least 1");
     golden(
         &error,
-        &[
-            "1 error",
-            "\tinvalid_request | retry never",
-            "\t\texpected `limit` of at least 1",
-        ],
+        &["error - invalid request", "expected `limit` of at least 1"],
     );
 }
 
 #[test]
-fn a_failure_writes_the_limit_and_each_cause_as_an_entry_with_its_code_and_directive() {
+fn a_failure_writes_the_limit_and_each_cause_on_flat_lines() {
     let mut error = error_data(ErrorCode::LimitExceeded, "the request crosses a limit");
     error.limit = Some(LimitEvidence {
         field: "source.files".to_owned(),
@@ -3144,18 +3141,17 @@ fn a_failure_writes_the_limit_and_each_cause_as_an_entry_with_its_code_and_direc
     golden(
         &error,
         &[
-            "5 errors",
-            "\tlimit_exceeded | retry never",
-            "\t\tthe request crosses a limit",
-            "\t\tlimit source.files: 11 over 10",
-            "\tlimit_exceeded | retry never",
-            "\t\tthe index build crossed it",
-            "\tlimit_exceeded | retry same_request",
-            "\t\ta retry may pass",
-            "\tstorage_failure | retry never",
-            "\t\tthe store refused",
-            "\tinternal_error | retry operator_action",
-            "\t\ttask failed",
+            "error - limit exceeded",
+            "the request crosses a limit",
+            "limit source.files: 11 over 10",
+            "cause - limit exceeded",
+            "the index build crossed it",
+            "cause - limit exceeded",
+            "a retry may pass",
+            "cause - storage failure",
+            "the store refused",
+            "cause - internal error",
+            "task failed",
         ],
     );
 }
@@ -3172,11 +3168,10 @@ fn a_failure_with_one_cause_and_no_limit_writes_two_entries_and_no_limit_line() 
     golden(
         &error,
         &[
-            "2 errors",
-            "\tstorage_failure | retry same_request",
-            "\t\tthe store refused",
-            "\tstorage_failure | retry same_request",
-            "\t\tdisk full",
+            "error - storage failure",
+            "the store refused",
+            "cause - storage failure",
+            "disk full",
         ],
     );
 }
@@ -3187,9 +3182,8 @@ fn a_failure_message_with_a_line_feed_stays_on_one_line() {
     golden(
         &error,
         &[
-            "1 error",
-            "\tinternal_error | retry never",
-            "\t\tfirst\\nerror cancelled\\t \\u{1b}",
+            "error - internal error",
+            "first\\nerror cancelled\\t \\u{1b}",
         ],
     );
 }
@@ -3198,74 +3192,7 @@ fn a_failure_message_with_a_line_feed_stays_on_one_line() {
 fn a_failure_with_an_empty_message_writes_its_head_and_no_message_entry() {
     golden(
         &error_data(ErrorCode::InternalError, ""),
-        &["1 error", "\tinternal_error | retry never"],
-    );
-}
-
-#[test]
-fn a_registered_failure_writes_its_identity_after_its_limit_and_before_its_causes() {
-    let mut error = error_data(
-        ErrorCode::LimitExceeded,
-        "the request crosses a limit; narrow the request",
-    );
-    error.limit = Some(LimitEvidence {
-        field: "source.files".to_owned(),
-        limit: 10,
-        required: 11,
-    });
-    error.causes = vec![ErrorCause {
-        code: ErrorCode::StorageFailure,
-        message: "the store refused".to_owned(),
-        retry: RetryDirective::SameRequest,
-    }];
-    golden(
-        &RegisteredFailure {
-            identity: "rift.index.workspace_too_many_files",
-            error: &error,
-        },
-        &[
-            "2 errors",
-            "\tlimit_exceeded | retry never",
-            "\t\tthe request crosses a limit; narrow the request",
-            "\t\tlimit source.files: 11 over 10",
-            "\t\trift.index.workspace_too_many_files",
-            "\tstorage_failure | retry same_request",
-            "\t\tthe store refused",
-        ],
-    );
-}
-
-#[test]
-fn a_registered_failure_without_limit_or_causes_writes_its_identity_under_its_message() {
-    let error = error_data(ErrorCode::InvalidRequest, "query is empty");
-    golden(
-        &RegisteredFailure {
-            identity: "rift.ranking.query_empty",
-            error: &error,
-        },
-        &[
-            "1 error",
-            "\tinvalid_request | retry never",
-            "\t\tquery is empty",
-            "\t\trift.ranking.query_empty",
-        ],
-    );
-}
-
-#[test]
-fn a_registered_identity_with_a_control_character_stays_on_one_line() {
-    let error = error_data(ErrorCode::InternalError, "first");
-    golden(
-        &RegisteredFailure {
-            identity: "rift.test\nsplit",
-            error: &error,
-        },
-        &[
-            "1 error",
-            "\tinternal_error | retry never",
-            "\t\tfirst",
-            "\t\trift.test\\nsplit",
-        ],
+        &["error - internal error"],
     );
 }
 
@@ -3336,16 +3263,15 @@ fn diagnostics_follow_the_message_and_the_limit_one_compiler_style_line_each() {
     golden(
         &error,
         &[
-            "2 errors",
-            "\tcapability_unavailable | retry never",
-            "\t\tthe provider reported findings",
-            "\t\tlimit diagnostics: 5 over 4",
-            "\t\terror[E0308] src/lib.rs:3:9: mismatched types\\nexpected `u8`",
-            "\t\twarning src/a%20b.rs:7: mismatched types\\nexpected `u8`",
-            "\t\thint src/lib.rs: mismatched types\\nexpected `u8`",
-            "\t\tinfo[W1]: mismatched types\\nexpected `u8`",
-            "\tcapability_unavailable | retry never",
-            "\t\tno engine",
+            "error - capability unavailable",
+            "the provider reported findings",
+            "limit diagnostics: 5 over 4",
+            "error[E0308] src/lib.rs:3:9: mismatched types\\nexpected `u8`",
+            "warning src/a%20b.rs:7: mismatched types\\nexpected `u8`",
+            "hint src/lib.rs: mismatched types\\nexpected `u8`",
+            "info[W1]: mismatched types\\nexpected `u8`",
+            "cause - capability unavailable",
+            "no engine",
         ],
     );
 }
@@ -3604,7 +3530,7 @@ fn canonical_symbol_render_keeps_source_less_object_without_physical_bindings() 
 #[test]
 fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation() {
     use rift_protocol::mcp_symbol::{FoundSymbol, GetSymbolResult, SymbolDeclaration, SymbolEdge};
-    use rift_protocol::read::{SourceExcerpt, SourceUnitSpan};
+    use rift_protocol::read::{SourceExcerpt, SourceUnitSpan, TraversalDirection};
     let id = "rift://symbol/local/rust/app/a/A";
     let mut logical = symbol(Some(id), "A");
     logical.documentation.push(Documentation {
@@ -3642,16 +3568,19 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
         documentation: None,
         edges: Some(vec![
             SymbolEdge {
-                kind: ExactKind("calls".to_owned()),
-                target: SymbolId(first.to_owned()),
-            },
-            SymbolEdge {
-                kind: ExactKind("calls".to_owned()),
-                target: SymbolId(second.to_owned()),
-            },
-            SymbolEdge {
+                direction: TraversalDirection::Incoming,
                 kind: ExactKind("references".to_owned()),
-                target: SymbolId(second.to_owned()),
+                symbol: SymbolId(second.to_owned()),
+            },
+            SymbolEdge {
+                direction: TraversalDirection::Outgoing,
+                kind: ExactKind("calls".to_owned()),
+                symbol: SymbolId(first.to_owned()),
+            },
+            SymbolEdge {
+                direction: TraversalDirection::Outgoing,
+                kind: ExactKind("calls".to_owned()),
+                symbol: SymbolId(second.to_owned()),
             },
         ]),
         warnings: Vec::new(),
@@ -3659,7 +3588,7 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
     assert_eq!(
         rendered(&answer),
         format!(
-            "{id}\nfacets 2/2:\n\ta.rs:1 | bytes 0..{}\n\tsource:\n\t\t// original\n\t\tstruct A;\n\tdoc:\n\t\tA declaration.\nedges:\n\tcalls:\n\t\t{first}\n\t\t{second}\n\treferences:\n\t\t{second}\n\tpage 2/2, total 2 results\n",
+            "{id}\npage 2/2, total 2 results\nfacets 2/2:\n\ta.rs:1 | bytes 0..{}\n\tsource:\n\t\t// original\n\t\tstruct A;\n\tdoc:\n\t\tA declaration.\nedges:\n\tincoming:\n\t\treferences: {second}\n\toutgoing:\n\t\tcalls: {first}\n\t\tcalls: {second}\n",
             source.len()
         )
     );
@@ -3671,6 +3600,12 @@ fn canonical_read_render_keeps_missing_and_unavailable_distinct() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let id = SymbolId::parse("rift://symbol/local/rust/app/a/A").expect("modeled local identity");
     let missing = GetSymbolResult::Missing {
+        symbol_not_found: rift_protocol::mcp_symbol::MissingSymbol {
+            message: format!("Symbol {} not found.", id.as_str()),
+            id: id.clone(),
+            alternatives: Vec::new(),
+        },
+        revision: tree_revision(),
         warnings: Vec::new(),
     };
     let unavailable = GetSymbolResult::Unavailable {
@@ -3679,9 +3614,15 @@ fn canonical_read_render_keeps_missing_and_unavailable_distinct() {
         reason: SymbolUnavailableReason::IndexPreparing,
         warnings: Vec::new(),
     };
-    assert_eq!(rendered(&missing), "");
+    assert_eq!(
+        rendered(&missing),
+        format!(
+            "Symbol {} not found.\nPlease check you're passing the symbol name correctly.\n",
+            "rift://symbol/local/rust/app/a/A",
+        )
+    );
     let text = rendered(&unavailable);
-    assert!(text.contains("unavailable | indexing is in progress"));
+    assert!(text.contains("Indexing in progress, please try again in several seconds."));
     assert!(!text.contains("revision "));
 }
 
@@ -3727,7 +3668,10 @@ fn a_preparing_symbol_read_keeps_the_reason_and_clears_progress_warnings() {
     unavailable.log_warnings();
     let text = rendered(&unavailable);
     let first = text.lines().next();
-    assert_eq!(first, Some("\tunavailable | indexing is in progress"));
+    assert_eq!(
+        first,
+        Some("\tIndexing in progress, please try again in several seconds.")
+    );
     let GetSymbolResult::Unavailable { warnings, .. } = unavailable else {
         unreachable!("the answer stays unavailable");
     };
@@ -3741,7 +3685,10 @@ fn a_preparing_search_renders_the_typed_outcome() {
     let mut unavailable = unavailable_search(reason, vec![local_preparation(17, None)]);
     unavailable.log_warnings();
     let text = rendered(&unavailable);
-    assert_eq!(text, "unavailable | indexing is in progress\n");
+    assert_eq!(
+        text,
+        "Indexing in progress, please try again in several seconds.\n"
+    );
 }
 
 #[test]
@@ -3757,7 +3704,7 @@ fn a_preparing_query_leaves_progress_in_the_logs() {
     let mut output = super::QueryOutput::from(answer);
     output.log_warnings();
     let text = rendered(&output);
-    let expected = "unavailable | indexing is in progress\n";
+    let expected = "Indexing in progress, please try again in several seconds.\n";
     assert_eq!(text, expected);
 }
 
@@ -3769,7 +3716,7 @@ fn a_preparing_read_without_counts_still_says_indexing_is_in_progress() {
     unavailable.log_warnings();
     assert_eq!(
         rendered(&unavailable),
-        "unavailable | indexing is in progress\n"
+        "Indexing in progress, please try again in several seconds.\n"
     );
 }
 

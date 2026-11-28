@@ -88,11 +88,16 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
         "{context}: {structured:#}"
     );
     if name == "get_symbol" {
-        let expects_history = request["include"]["history"] == Value::Bool(true);
+        let expects_history = request["include"]
+            .as_array()
+            .is_some_and(|selected| selected.iter().any(|section| section == "history"))
+            && !request["exclude"]
+                .as_array()
+                .is_some_and(|selected| selected.iter().any(|section| section == "history"));
         for hit in structured["declarations"].as_array().into_iter().flatten() {
             assert!(
-                hit.get("source").is_none() && hit.get("syntax_element").is_none(),
-                "a declaration carries no source and no syntax_element address; `facets` reads them: \
+                hit.get("syntax_element").is_none(),
+                "a declaration carries no syntax_element address; `facets` reads it: \
                  {request:#} {hit:#}"
             );
             if !expects_history {
@@ -460,9 +465,9 @@ async fn tools_list_examples_follow_the_default_scope() -> TestResult {
     Ok(())
 }
 
-/// A complete miss has an empty body even when nearby declarations exist.
+/// A complete miss reports its requested ID and available, bounded alternatives.
 #[tokio::test]
-async fn get_symbol_proved_miss_is_empty_and_schema_validates() -> TestResult {
+async fn get_symbol_proved_miss_reports_matches_and_schema_validates() -> TestResult {
     let (_fixture, client, server_task) = served_canonical_miss_fixture(None, None).await?;
     let validators = tool_validators(&client.list_all_tools().await?)?;
     let (input, output) = validators
@@ -490,18 +495,32 @@ async fn get_symbol_proved_miss_is_empty_and_schema_validates() -> TestResult {
 
 fn assert_definite_miss(output: &Validator, result: &CallToolResult) -> TestResult {
     assert_eq!(result.is_error, Some(false), "{result:?}");
-    assert!(result.content.is_empty(), "{result:?}");
+    let [content] = result.content.as_slice() else {
+        return Err("a definite miss carries one text block".into());
+    };
+    let text = &content.as_text().ok_or("a text block")?.text;
     let answer = result
         .structured_content
         .as_ref()
         .ok_or("structured answer absent")?;
     assert_validates(output, answer, "get_symbol miss");
-    assert_eq!(*answer, json!({}));
+    let miss = &answer["symbol_not_found"];
+    let id = miss["id"].as_str().ok_or("the missing ID")?;
+    let message = format!("Symbol {id} not found.");
+    assert_eq!(miss["message"], message);
+    assert_eq!(text.lines().next(), Some(message.as_str()));
+    let alternatives = miss["alternatives"].as_array().ok_or("the alternatives")?;
+    assert!(alternatives.len() <= 3);
+    for candidate in alternatives {
+        let candidate = candidate["id"].as_str().ok_or("a candidate ID")?;
+        assert_ne!(candidate, id);
+        assert!(text.lines().any(|line| line == format!("- {candidate}")));
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn get_symbol_exact_reads_ignore_alternatives_work_limits() -> TestResult {
+async fn get_symbol_exact_reads_honor_alternatives_work_limits() -> TestResult {
     let search = rift_protocol::configuration::SearchConfiguration {
         symbol_alternatives_work: 1,
         symbol_alternatives_lowercase_work: 24,
@@ -551,7 +570,7 @@ async fn get_symbol_exact_reads_ignore_alternatives_work_limits() -> TestResult 
 }
 
 #[tokio::test]
-async fn get_symbol_miss_stays_empty_with_many_similar_declarations() -> TestResult {
+async fn get_symbol_miss_bounds_matches_with_many_similar_declarations() -> TestResult {
     use std::fmt::Write as _;
 
     let source = (0..160).fold(String::new(), |mut source, index| {
@@ -1268,7 +1287,7 @@ async fn packages_beside_the_local_scope_or_rev_refuse_naming_packages() -> Test
         if name == "get_symbol" {
             assert!(
                 failure.message.contains("tool get_symbol")
-                    && failure.message.contains("accepted id")
+                    && failure.message.contains("accepted exclude, id, include")
                     && !failure.message.contains("accepted packages"),
                 "the schema refusal lists exact retrieval fields: {request}: {}",
                 failure.message

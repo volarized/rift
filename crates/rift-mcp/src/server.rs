@@ -13,23 +13,22 @@ use rift_error::{RiftError, errors};
 use rift_index::capture_digests_with_languages;
 use rift_index::{
     ChangeSet, LastCapture, LexicalIndexLimits, PathChange, PathChanges, WorkspaceDigests,
-    WorkspaceFingerprint, WorkspaceIndexLimits, WorkspaceSourcePolicy, is_connection_unavailable,
+    WorkspaceFingerprint, WorkspaceIndexLimits, is_connection_unavailable,
 };
 use rift_protocol::configuration::{
     Duration as WireDuration, EmbeddingConfiguration, LspConfiguration, SEARCH_BUSY_TIMEOUT_MS_MAX,
     SEARCH_POOL_SLOTS_MAX, SERVER_NUM_WORKERS_MAX, SearchConfiguration, ServerConfiguration,
-    VectorSearchConfiguration, WorkspaceConfiguration,
+    VectorSearchConfiguration,
 };
 use rift_protocol::error as wire;
 use rift_protocol::lock::ProductIdentity;
+use rift_protocol::map::LspState;
+use rift_protocol::mcp_facets::FacetsResult;
 use rift_protocol::read::{
-    Digest, FacetsParams, FacetsResult, GetSymbolResult, Language, Pagination, ProjectPath,
-    ReadWarning, SearchParams, SearchResult, SearchScope, TraversalDirection,
+    Digest, FacetsParams, GetSymbolResult, ReadWarning, SearchParams, SearchResult, SearchScope,
+    TraversalDirection,
 };
 use rift_protocol::revision::Revision;
-use rift_protocol::workspace::{
-    WorkspaceLanguageSummary, WorkspaceLspSummary, WorkspaceResourcePage, WorkspaceSourceUnit,
-};
 use rift_ranking::{
     BodyTerms, FileRowFrequencies, ParsedQuery, QueryPhase, RankingInput, RankingWeights,
 };
@@ -897,6 +896,7 @@ fn facets_preparing_failure(resolved: &ResolvedWorkspace) -> ToolFailure {
         .operation("facets read")
         .detail("the selected source is still being prepared")
         .mcp()
+        .with_message(crate::output::INDEXING_MESSAGE)
         .tool_failure(wire::ErrorPhase::Read)
 }
 
@@ -3422,7 +3422,9 @@ impl RiftMcp {
         }
         let git = params.revision.as_ref().and_then(Revision::git_revision);
         if git.is_some() {
-            return self.read_at(git, move |reads| reads.facets(&params)).await;
+            return self
+                .read_at(git, move |reads| candidates::project_facets(reads, &params))
+                .await;
         }
         let deadline = self.request_deadline().await;
         let resolved = self
@@ -3431,8 +3433,10 @@ impl RiftMcp {
         if resolved.published.preparation.is_some() {
             return Err(facets_preparing_failure(&resolved));
         }
-        self.current_tree_read(&resolved, false, move |reads| reads.facets(&params))
-            .await
+        self.current_tree_read(&resolved, false, move |reads| {
+            candidates::project_facets(reads, &params)
+        })
+        .await
     }
 
     /// Runs one read against the tree the request names - the current
@@ -4187,83 +4191,30 @@ impl RiftMcp {
 }
 
 impl RiftMcp {
-    /// Answers one `rift://workspace` read from the current publication.
-    async fn read_workspace(&self, uri: &str) -> Result<ReadResourceResult, ErrorData> {
-        let resource::WorkspacePageRequest {
-            page,
-            max_results,
-            revision,
-        } = resource::workspace_page(uri)?;
-        self.ensure_workspace_root().await?;
-        let current = Arc::clone(&read_published(&self.published).await.current);
-        current
-            .reads
-            .accept_revision(revision.as_ref())
-            .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?;
-        let revision = current
-            .reads
-            .served_revision()
-            .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?;
-        let configuration = current
-            .configuration
-            .accepted
-            .as_ref()
-            .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?
-            .clone();
-        let pool = self.engine_pool_for(&current).await;
-        let languages = workspace_languages(&current, &configuration, &pool)?;
-        let source_digests = &current.visible_digests;
-        let pagination = Pagination::new(page, max_results, source_digests.len() as u64);
-        let page_size = usize::try_from(max_results).expect("accepted workspace count fits usize");
-        let start = pagination.offset();
-        let page_source = source_digests
-            .iter()
-            .skip(start)
-            .take(page_size)
-            .map(|(path, digest)| {
-                let language = current
-                    .source_policy
-                    .as_deref()
-                    .and_then(|policy| {
-                        policy
-                            .language_policy()
-                            .language_for_path(&self.root.join(path.as_str()))
-                            .ok()
-                            .flatten()
-                    })
-                    .and_then(|effective| {
-                        Language::from_identity_segment(effective.identity()).ok()
-                    });
-                WorkspaceSourceUnit {
-                    path: ProjectPath(path.as_str().to_owned()),
-                    digest: Digest(file_digest_revision(digest)),
-                    language,
-                }
-            })
-            .collect();
-        let page = WorkspaceResourcePage {
-            configuration_revision: Digest(current.configuration.fingerprint.wire_revision()),
-            revision,
-            languages,
-            source: page_source,
-            warnings: current
-                .preparation
-                .as_ref()
-                .and_then(super::validation::LocalIndexPreparation::warning)
-                .into_iter()
-                .collect(),
-            pagination,
-        };
-        resource::rendered_workspace(uri, &page)
-    }
-
-    /// Answers the `rift://map` read from the current publication's cached snapshot: a
-    /// serialize of the `Arc` [`PublishedWorkspace::map`] already carries, never a
-    /// recomputation - the map is rebuilt once per publication.
+    /// Answers with cached counts and settings from one publication, updating any live
+    /// language server state from the engine pool serving that configuration.
     async fn read_map(&self, uri: &str) -> Result<ReadResourceResult, ErrorData> {
         self.ensure_workspace_root().await?;
         let current = Arc::clone(&read_published(&self.published).await.current);
-        resource::map_answer(uri, &current.map)
+        if !current
+            .map
+            .languages
+            .iter()
+            .any(|language| language.lsp.is_some())
+        {
+            return resource::map_answer(uri, &current.map);
+        }
+        let pool = self.engine_pool_for(&current).await;
+        let mut map = (*current.map).clone();
+        for language in &mut map.languages {
+            if let Some(lsp) = &mut language.lsp {
+                lsp.state = pool
+                    .engine_for(&language.language)
+                    .and_then(|engine| pool.state_for_key(engine.process_key()))
+                    .unwrap_or(LspState::Stopped);
+            }
+        }
+        resource::map_answer(uri, &map)
     }
 
     /// Refuses cached workspace resources after their root disappears.
@@ -4291,15 +4242,6 @@ impl RiftMcp {
                 .fail(),
         }
     }
-}
-
-fn file_digest_revision(digest: rift_index::FileDigest) -> String {
-    let mut revision = String::with_capacity(8);
-    for byte in &digest.as_bytes()[..4] {
-        use std::fmt::Write as _;
-        let _ = write!(revision, "{byte:02x}");
-    }
-    revision
 }
 
 impl RiftMcp {
@@ -4466,7 +4408,7 @@ impl ServerHandler for RiftMcp {
     ) -> impl std::future::Future<Output = Result<ListResourceTemplatesResult, ErrorData>> {
         let templates;
         let elapsed = rift_tracing::measure_elapsed!("resources/templates/list", {
-            templates = resource::declared_templates();
+            templates = Vec::new();
         })
         .ok()
         .map(|((), measurement)| measurement.elapsed());
@@ -4493,11 +4435,7 @@ impl ServerHandler for RiftMcp {
         let elapsed = rift_tracing::measure_elapsed!("resources/read", {
             answered = span
                 .instrument(async {
-                    if resource::is_workspace_uri(&request.uri) {
-                        Box::pin(self.read_workspace(&request.uri))
-                            .await
-                            .map(Into::into)
-                    } else if request.uri == resource::MAP_URI {
+                    if request.uri == resource::MAP_URI {
                         self.read_map(&request.uri).await.map(Into::into)
                     } else {
                         Err(ErrorData::resource_not_found(
@@ -4595,8 +4533,8 @@ impl ServerHandler for RiftMcp {
 /// The `initialize` instructions of a server reading its workspace.
 const WORKSPACE_INSTRUCTIONS: &str = "Read the current workspace: get_symbol and search find \
      declarations, facets reads every declaration of a symbol with its source and syntax structure. \
-     The rift://workspace resource reads effective configuration \
-     and source files. `rift server logs` reads the server's recorded diagnostics, \
+     The rift://map resource reports effective language settings \
+     and project layout. `rift server logs` reads the server's recorded diagnostics, \
      including while a tool refuses.";
 
 /// The `initialize` instructions of a server whose `[search] default_scope` is `global`: it
@@ -4734,67 +4672,6 @@ impl RiftMcp {
     pub(crate) fn engine_hold(&self) -> Arc<EngineHold> {
         Arc::clone(&self.engines)
     }
-}
-
-fn workspace_languages(
-    current: &PublishedWorkspace,
-    configuration: &WorkspaceConfiguration,
-    pool: &EnginePool,
-) -> Result<Vec<WorkspaceLanguageSummary>, ErrorData> {
-    let Some(policy) = current
-        .source_policy
-        .as_deref()
-        .map(WorkspaceSourcePolicy::language_policy)
-    else {
-        return Ok(Vec::new());
-    };
-    policy
-        .languages()
-        .iter()
-        .map(|effective| {
-            let language = Language::from_identity_segment(effective.identity())
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-            let input = configuration.languages.get(effective.identity());
-            let enabled = effective.enabled();
-            let lsp = input
-                .filter(|_input| enabled)
-                .and_then(|input| input.lsp.as_ref())
-                .map(|lsp| match lsp {
-                    rift_protocol::configuration::LanguageLspConfiguration::Named(name) => {
-                        (LspProcessKey::Named(name.clone()), name.clone())
-                    }
-                    rift_protocol::configuration::LanguageLspConfiguration::Inline(_) => (
-                        LspProcessKey::Inline(effective.identity().to_owned()),
-                        effective.identity().to_owned(),
-                    ),
-                })
-                .map(|(key, process)| WorkspaceLspSummary {
-                    process,
-                    state: pool
-                        .state_for_key(&key)
-                        .unwrap_or(rift_protocol::workspace::LspState::Stopped),
-                });
-            Ok(WorkspaceLanguageSummary {
-                language,
-                enabled,
-                include: effective
-                    .include()
-                    .iter()
-                    .cloned()
-                    .map(rift_protocol::read::PathPattern)
-                    .collect(),
-                exclude: effective
-                    .exclude()
-                    .iter()
-                    .cloned()
-                    .map(rift_protocol::read::PathPattern)
-                    .collect(),
-                execution: enabled && input.is_some_and(|input| input.execution),
-                syntax: effective.has_syntax(),
-                lsp,
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -5176,7 +5053,7 @@ done
     }
 
     #[tokio::test]
-    async fn workspace_resource_reports_named_inline_and_disabled_languages() -> TestResult {
+    async fn map_reports_named_inline_and_disabled_languages() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         fs::write(directory.path().join("script.rb"), "puts 'beacon'\n")?;
@@ -5190,8 +5067,8 @@ done
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
 
-        let answer = server.read_workspace("rift://workspace").await?;
-        let text = resource_json_text(&answer, "rift://workspace")?;
+        let answer = server.read_map("rift://map").await?;
+        let text = resource_json_text(&answer, "rift://map")?;
         let body: serde_json::Value = serde_json::from_str(&text)?;
         let languages = body["languages"]
             .as_array()
@@ -5374,11 +5251,15 @@ done
             return Err("facets read refusal has one content block".into());
         };
         let text = &content.as_text().ok_or("facets read refusal is text")?.text;
-        assert!(
-            text.contains("temporarily_unavailable | retry same_request"),
-            "{text}"
+        assert!(text.contains(crate::output::INDEXING_MESSAGE), "{text}");
+        assert_eq!(
+            answer
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.0.get("rift/error"))
+                .and_then(|failure| failure["identity"].as_str()),
+            Some("rift.server.read_unavailable")
         );
-        assert!(text.contains("rift.server.read_unavailable"), "{text}");
         assert!(!text.contains("local_index_preparing"), "{text}");
         Ok(())
     }
@@ -5404,10 +5285,8 @@ done
     ) -> TestResult {
         let answer = client.call_tool(request.clone()).await?;
         assert_peer_preparing(&answer)?;
-        for uri in ["rift://map", "rift://workspace"] {
-            let value = preparation_resource(client, uri).await?;
-            assert!(value.get("warnings").is_none());
-        }
+        let value = preparation_resource(client, "rift://map").await?;
+        assert!(value.get("warnings").is_none());
         let before_discovery = call_facets(client).await?;
         assert_preparing_facets_refusal(&before_discovery)?;
         Ok(())
@@ -5436,9 +5315,16 @@ done
             .ok_or("initial discovery was cancelled")?;
         let map = preparation_resource(&client, "rift://map").await?;
         assert!(map.get("warnings").is_none());
-        assert_eq!(map["languages"][0]["language"], "rust");
-        assert_eq!(map["languages"][0]["files"], 1);
-        assert_eq!(map["languages"][0]["symbols"], 0);
+        let rust = map["languages"]
+            .as_array()
+            .and_then(|languages| {
+                languages
+                    .iter()
+                    .find(|language| language["language"] == "rust")
+            })
+            .ok_or("the preparation map carries Rust totals")?;
+        assert_eq!(rust["files"], 1);
+        assert_eq!(rust["symbols"], 0);
         assert_eq!(map["modules"][0]["path"], "src");
         assert_eq!(map["modules"][0]["files"], 1);
         assert_eq!(map["modules"][0]["symbols"], 0);
@@ -5463,10 +5349,8 @@ done
                 .iter()
                 .any(|warning| matches!(warning, ReadWarning::LocalIndexPreparing { .. }))
         );
-        for uri in ["rift://map", "rift://workspace"] {
-            let value = preparation_resource(&client, uri).await?;
-            assert!(value.get("warnings").is_none());
-        }
+        let value = preparation_resource(&client, "rift://map").await?;
+        assert!(value.get("warnings").is_none());
         assert_preparation_warnings_logged(&mut drain, assembled.server.root.as_ref())?;
         client.cancel().await?;
         serving.await?;
@@ -5497,14 +5381,9 @@ done
         }
         assert_eq!(
             sources,
-            [
-                "facets",
-                "rift://map",
-                "rift://workspace",
-                "search_retrieval"
-            ]
-            .map(str::to_owned)
-            .into()
+            ["facets", "rift://map", "search_retrieval"]
+                .map(str::to_owned)
+                .into()
         );
         Ok(())
     }
@@ -7499,7 +7378,7 @@ done
     }
 
     /// Asserts a completed tool error: `isError`, no structured content, and one text
-    /// block whose title counts the errors and whose first entry head names `code`.
+    /// block whose first line names the failure class.
     /// Returns that text.
     fn assert_error_result(result: &CallToolResult, code: &str) -> TestResult<String> {
         assert_eq!(result.is_error, Some(true));
@@ -7508,12 +7387,9 @@ done
             return Err("a completed error carries one content block".into());
         };
         let text = block.as_text().ok_or("the block is text")?.text.clone();
-        let mut lines = text.lines();
-        let title = lines.next().ok_or("the error text is empty")?;
-        assert!(title == "1 error" || title.ends_with(" errors"), "{text}");
         assert_eq!(
-            lines.next(),
-            Some(format!("\t{code} | retry never").as_str()),
+            text.lines().next(),
+            Some(format!("error - {}", code.replace('_', " ")).as_str()),
             "{text}"
         );
         assert!(!text.contains("phase"), "{text}");
@@ -7552,8 +7428,15 @@ done
     #[tokio::test]
     async fn client_rejects_empty_search_query_with_typed_wire_error() -> TestResult {
         let result = failing_call(&json!({"query": ""}), "search").await?;
-        let text = assert_error_result(&result, "invalid_request")?;
-        assert!(text.contains("rift.search.query_syntax_invalid"), "{text}");
+        assert_error_result(&result, "invalid_request")?;
+        assert_eq!(
+            result
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.0.get("rift/error"))
+                .and_then(|failure| failure["identity"].as_str()),
+            Some("rift.search.query_syntax_invalid")
+        );
         Ok(())
     }
 
@@ -7578,11 +7461,10 @@ done
         let text = assert_error_result(&result, "invalid_request")?;
         assert_eq!(
             text,
-            "1 error\n\tinvalid_request | retry never\n\
-             \t\tthe request does not match the documented form: field max_results, \
+            "error - invalid request\n\
+             the request does not match the documented form: field max_results, \
              violation expected 1..=10000, received 0; \
-             correct the reported field and resend the request\n\
-             \t\trift.server.read_invalid\n"
+             correct the reported field and resend the request\n"
         );
         Ok(())
     }
@@ -10639,139 +10521,45 @@ done
 
     /// A read answers two contents for the requested URI: compact text, then the JSON body.
     #[tokio::test]
-    async fn workspace_resource_answers_compact_text_then_json() -> TestResult {
+    async fn map_answers_compact_text_then_json() -> TestResult {
         let (_directory, server) = fixture().await?;
-        let answer = server.read_workspace("rift://workspace").await?;
+        let answer = server.read_map("rift://map").await?;
         assert_eq!(answer.contents.len(), 2, "{:?}", answer.contents);
-        let compact = resource_compact_text(&answer, "rift://workspace")?;
+        let compact = resource_compact_text(&answer, "rift://map")?;
         assert!(compact.starts_with("workspace"), "{compact}");
         let body: serde_json::Value =
-            serde_json::from_str(&resource_json_text(&answer, "rift://workspace")?)?;
+            serde_json::from_str(&resource_json_text(&answer, "rift://map")?)?;
         assert!(body["languages"].is_array(), "{body}");
         Ok(())
     }
 
     #[tokio::test]
-    async fn workspace_resource_reads_effective_languages_and_source() -> TestResult {
-        let (_directory, server) = fixture().await?;
-        let answer = server.read_workspace("rift://workspace").await?;
-        let text = resource_json_text(&answer, "rift://workspace")?;
-        let body: serde_json::Value = serde_json::from_str(&text)?;
-        assert_eq!(
-            body["configuration_revision"].as_str().map(str::len),
-            Some(8),
-            "{text}"
-        );
-        assert!(
-            body["languages"].as_array().is_some_and(|languages| {
-                languages.iter().any(|language| {
-                    language["language"] == serde_json::json!("rust")
-                        && language["enabled"] == serde_json::json!(true)
-                        && language["syntax"] == serde_json::json!(true)
-                })
-            }),
-            "{text}"
-        );
-        assert!(
-            body["source"].as_array().is_some_and(|source| {
-                source.iter().any(|unit| {
-                    unit["path"] == serde_json::json!("lib.rs")
-                        && unit["language"] == serde_json::json!("rust")
-                })
-            }),
-            "{text}"
-        );
-        assert_eq!(
-            body["pagination"],
-            serde_json::json!({"page": 1, "pages": 1, "max_results": 10, "total": 2})
-        );
-        Ok(())
-    }
+    async fn map_counts_and_settings_keep_their_accepted_publication() -> TestResult {
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
 
-    #[tokio::test]
-    async fn workspace_resource_includes_an_unclassified_visible_file() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        fs::write(directory.path().join("Cargo.lock"), "version = 4\n")?;
+        let first = server.read_map("rift://map").await?;
         super::hermetic_workspace(directory.path(), "[languages.rust]\nenabled = false\n")?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        fs::write(directory.path().join("late.rs"), "pub fn late() {}\n")?;
+        let next = server.read_map("rift://map").await?;
+        let json = resource_json_text(&next, "rift://map")?;
+        assert_eq!(json, resource_json_text(&first, "rift://map")?);
 
-        let answer = server.read_workspace("rift://workspace").await?;
-        let text = resource_json_text(&answer, "rift://workspace")?;
-        let body: serde_json::Value = serde_json::from_str(&text)?;
-        let lock = body["source"]
+        let value: serde_json::Value = serde_json::from_str(&json)?;
+        let rust = value["languages"]
             .as_array()
-            .and_then(|source| {
-                source
+            .and_then(|languages| {
+                languages
                     .iter()
-                    .find(|unit| unit["path"] == serde_json::json!("Cargo.lock"))
+                    .find(|language| language["language"] == "rust")
             })
-            .expect("visible Cargo.lock must join the source catalog");
-        assert!(
-            lock.get("language").is_none(),
-            "an unclassified file must omit language: {lock}"
-        );
-        let rust = body["source"]
-            .as_array()
-            .and_then(|source| {
-                source
-                    .iter()
-                    .find(|unit| unit["path"] == serde_json::json!("lib.rs"))
-            })
-            .expect("disabled Rust source must remain in the source catalog");
-        assert_eq!(rust["language"], serde_json::json!("rust"));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn workspace_resource_reads_only_its_publication() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        fs::write(directory.path().join("opaque.unknown"), "unclassified\n")?;
-        fs::write(directory.path().join("invalid.unknown"), [0xff])?;
-        fs::write(directory.path().join("binary.unknown"), [0])?;
-        fs::write(
-            directory.path().join("oversized.unknown"),
-            vec![b'x'; 4_097],
-        )?;
-        super::hermetic_workspace(
-            directory.path(),
-            "[providers.syntax]\nmax_file = \"256b\"\n\n[search.text]\nlarge_files = \"skip\"\n\n[languages.rust]\nenabled = false\n",
-        )?;
-        let limits = WorkspaceIndexLimits::new(32, 256, 4_096, 8, 32)?;
-        let server = RiftMcp::build_settled(directory.path(), limits).await?;
-        fs::write(
-            directory.path().join("late.txt"),
-            "arrived after publication\n",
-        )?;
-
-        let answer = server.read_workspace("rift://workspace").await?;
-        let text = resource_json_text(&answer, "rift://workspace")?;
-        let body: serde_json::Value = serde_json::from_str(&text)?;
-        let source = body["source"]
-            .as_array()
-            .expect("workspace source is an array");
-        assert!(
-            source.iter().all(|unit| unit["path"] != "late.txt"),
-            "the resource uses digests owned by its publication: {text}"
-        );
-        for path in [
-            "opaque.unknown",
-            "invalid.unknown",
-            "binary.unknown",
-            "lib.rs",
-        ] {
-            assert!(
-                source.iter().any(|unit| unit["path"] == path),
-                "visible file remains in publication facts: {path}: {text}"
-            );
-        }
-        assert!(
-            source
-                .iter()
-                .all(|unit| unit["path"] != "oversized.unknown"),
-            "files past the per-file bound remain omitted: {text}"
+            .ok_or("map reports Rust configuration and counts")?;
+        assert_eq!(rust["files"], 1);
+        assert_eq!(rust["symbols"], 1);
+        assert_eq!(rust["enabled"], true);
+        assert_eq!(
+            value["configuration_revision"].as_str().map(str::len),
+            Some(8)
         );
         Ok(())
     }
@@ -11215,8 +11003,8 @@ done
             facets
                 .declarations
                 .first()
-                .is_some_and(|declaration| declaration.declaration == 0
-                    && declaration.source.text.contains("BLOB")),
+                .is_some_and(|declaration| declaration.facet.declaration == 0
+                    && declaration.facet.source.text.contains("BLOB")),
             "{facets:?}"
         );
         assert!(search_symbols(&server, "HUGE").await?.results.is_empty());

@@ -207,11 +207,26 @@ async fn named_missing_read(
         )
         .await??;
         assert_eq!(response.is_error, Some(false), "{response:?}");
-        assert!(response.content.is_empty(), "{response:?}");
+        assert!(
+            response.content[0]
+                .as_text()
+                .is_some_and(|block| block.text.contains("not found.")),
+            "{response:?}"
+        );
         let value = response
             .structured_content
             .ok_or("typed missing answer absent")?;
-        assert_eq!(value, json!({}));
+        assert_eq!(value["symbol_not_found"]["id"], missing.as_str());
+        let message = format!("Symbol {} not found.", missing.as_str());
+        assert_eq!(value["symbol_not_found"]["message"], message);
+        assert!(
+            value["symbol_not_found"]["alternatives"]
+                .as_array()
+                .is_some_and(|matches| matches
+                    .iter()
+                    .any(|candidate| candidate["id"] == found.as_str())),
+            "{value:#}"
+        );
         let result: GetSymbolResult = serde_json::from_value(value)?;
         assert!(matches!(result, GetSymbolResult::Missing { .. }));
     }

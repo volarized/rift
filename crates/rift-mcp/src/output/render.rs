@@ -16,19 +16,18 @@ mod search;
 mod symbol;
 mod unavailable;
 mod walk;
-mod workspace;
 
 use rift_protocol::error::ErrorData;
-use rift_protocol::read::{FacetsResult, GetSymbolResult};
+use rift_protocol::mcp_facets::FacetsResult;
+use rift_protocol::read::GetSymbolResult;
 use rift_protocol::search::SearchResult;
-use rift_protocol::workspace::WorkspaceResourcePage;
 
 use super::text::{OUTPUT_TEXT_BYTES_MAX, TextError, TextWriter};
 use super::warnings::{record_documentation, record_warnings};
 use layout::Page;
 
-pub(crate) use error::RegisteredFailure;
 pub(crate) use query::{QueryDisplay, QueryOutput};
+pub(crate) use unavailable::INDEXING_MESSAGE;
 
 /// An answer that writes itself as text.
 pub(crate) trait Render {
@@ -164,27 +163,22 @@ impl Render for FacetsResult {
     }
 }
 
+#[cfg(test)]
+impl Render for rift_protocol::read::FacetsResult {
+    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
+        FacetsResult::from(self.clone()).render(out)
+    }
+}
+
 impl Render for ErrorData {
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         error::answer(out, self)
     }
 }
 
-impl Render for RegisteredFailure<'_> {
-    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        error::registered(out, self)
-    }
-}
-
 impl Render for rift_protocol::map::WorkspaceMap {
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         map::answer(out, self)
-    }
-}
-
-impl Render for WorkspaceResourcePage {
-    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        workspace::answer(out, self)
     }
 }
 
@@ -207,10 +201,6 @@ impl Render for rift_protocol::mcp_symbol::GetSymbolResult {
                 record_warnings(warnings);
             }
         }
-    }
-
-    fn has_text(&self) -> bool {
-        !matches!(self, Self::Missing { .. })
     }
 
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {

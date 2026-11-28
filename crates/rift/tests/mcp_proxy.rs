@@ -363,29 +363,6 @@ async fn repository_workspace_reads(
     Ok(revision)
 }
 
-async fn repository_workspace_resource_digest(
-    client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
-) -> TestResult<String> {
-    let answer = within(
-        "repository resource",
-        client.read_resource(rmcp::model::ReadResourceRequestParams::new(
-            "rift://workspace",
-        )),
-    )
-    .await??;
-    let body = resource_json(&answer, "rift://workspace")?;
-    let source = body["source"]
-        .as_array()
-        .ok_or("workspace carries source catalog")?
-        .iter()
-        .find(|source| source["path"] == "lib.rs")
-        .ok_or("workspace catalog carries lib.rs")?;
-    Ok(source["digest"]
-        .as_str()
-        .ok_or("source carries digest")?
-        .to_owned())
-}
-
 async fn a_competing_foreground_start_preserves_repository_logs(root: &Path) -> TestResult {
     let before = within(
         "repository logs before competing start",
@@ -429,7 +406,6 @@ async fn repository_workspace_facts(
     Option<(
         rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
         String,
-        String,
     )>,
 > {
     let workspace = format!("workspace {name} at {}", root.display());
@@ -447,15 +423,12 @@ async fn repository_workspace_facts(
         }
         Err(error) => return Err(format!("{workspace} read: {error:?}").into()),
     };
-    let source_digest = repository_workspace_resource_digest(&client)
-        .await
-        .map_err(|error| format!("{workspace} resource digest: {error:?}"))?;
     assert!(claim(root).is_err(), "repository owns this workspace store");
     assert!(
         !document_path(root).exists(),
         "workspace has no separate serving document"
     );
-    Ok(Some((client, revision, source_digest)))
+    Ok(Some((client, revision)))
 }
 
 fn windows_indigo_first_index_failure(
@@ -617,24 +590,15 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
     let (mut child, before) = repository_foreground(&roots[3], &state_directory).await?;
     let mut clients: Vec<rmcp::service::RunningService<rmcp::service::RoleClient, ()>> = Vec::new();
     let mut revisions = std::collections::BTreeSet::new();
-    let mut source_digests = std::collections::BTreeSet::new();
     for (root, name) in roots.iter().zip(names) {
-        let Some((client, revision, source_digest)) =
-            repository_workspace_facts(root, name, &names).await?
-        else {
+        let Some((client, revision)) = repository_workspace_facts(root, name, &names).await? else {
             return stop_repository_clients(&roots[3], &mut child, clients).await;
         };
         revisions.insert(revision);
-        source_digests.insert(source_digest);
         clients.push(client);
     }
     a_competing_foreground_start_preserves_repository_logs(&roots[0]).await?;
     assert_eq!(revisions.len(), 4, "map revisions follow workspace bytes");
-    assert_eq!(
-        source_digests.len(),
-        4,
-        "source catalog follows workspace bytes"
-    );
     let after = match rift_mcp::probe_state_directory(&state_directory) {
         ServerPresence::Serving(lock) => *lock,
         other => return Err(format!("repository must remain serving: {other:?}").into()),
@@ -1970,13 +1934,11 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
         "{syntax_elements}"
     );
     let workspace = within(
-        "workspace resource",
-        client.read_resource(rmcp::model::ReadResourceRequestParams::new(
-            "rift://workspace",
-        )),
+        "workspace map",
+        client.read_resource(rmcp::model::ReadResourceRequestParams::new("rift://map")),
     )
     .await??;
-    let configuration = resource_json(&workspace, "rift://workspace")?;
+    let configuration = resource_json(&workspace, "rift://map")?;
     let rust = configuration["languages"]
         .as_array()
         .ok_or("workspace must list languages")?

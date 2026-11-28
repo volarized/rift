@@ -4324,7 +4324,7 @@ pub fn unlocated() {}
         ));
         assert_eq!(
             engines.state_for_key(&LspProcessKey::named("test")),
-            Some(rift_protocol::workspace::LspState::Stopped)
+            Some(rift_protocol::map::LspState::Stopped)
         );
         Ok(())
     }
@@ -4770,7 +4770,7 @@ done
         }
         assert_eq!(
             engines.state_for_key(&LspProcessKey::named("test")),
-            Some(rift_protocol::workspace::LspState::Stopped)
+            Some(rift_protocol::map::LspState::Stopped)
         );
         Ok(())
     }

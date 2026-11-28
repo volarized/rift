@@ -40,7 +40,7 @@ discover identities and `facets` to read syntax structure.
 Parameters:
 
 - `id` (required) - Canonical identity.
-- `include` - Sections to add to the default `documentation` and `source` selections.
+- `include` - Sections to add to the default `documentation`, `source`, and `edges` selections.
 - `exclude` - Sections to remove after applying the defaults and `include`.
 - `revision` - Selects a commit, release, or served tree.
 - `page` - The 1-based declaration page.

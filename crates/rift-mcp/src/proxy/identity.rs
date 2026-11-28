@@ -159,10 +159,15 @@ pub(super) fn qualify_hit(hit: &mut SearchHit, backend: &str) -> Result<(), Rift
 }
 
 pub(super) fn qualify_facets(
-    result: &mut rift_protocol::read::FacetsResult,
+    result: &mut rift_protocol::mcp_facets::FacetsResult,
     backend: &str,
 ) -> Result<(), RiftError> {
     qualify_id(&mut result.symbol, backend)?;
+    for declaration in &mut result.declarations {
+        for edge in &mut declaration.edges {
+            qualify_id(&mut edge.symbol, backend)?;
+        }
+    }
     qualify_warnings(&mut result.warnings, backend)
 }
 
@@ -202,14 +207,23 @@ pub(super) fn qualify_symbol_result(
             }
             if let Some(edges) = &mut found.edges {
                 for edge in &mut *edges {
-                    qualify_id(&mut edge.target, backend)?;
+                    qualify_id(&mut edge.symbol, backend)?;
                 }
                 edges.sort_unstable();
                 edges.dedup();
             }
             qualify_warnings(&mut found.warnings, backend)?;
         }
-        GetSymbolResult::Missing { warnings } => {
+        GetSymbolResult::Missing {
+            symbol_not_found,
+            warnings,
+            ..
+        } => {
+            qualify_id(&mut symbol_not_found.id, backend)?;
+            symbol_not_found.refresh_message();
+            for alternative in &mut symbol_not_found.alternatives {
+                qualify_id(&mut alternative.id, backend)?;
+            }
             qualify_warnings(warnings, backend)?;
         }
         GetSymbolResult::Unavailable { id, warnings, .. } => {
@@ -355,7 +369,7 @@ mod tests {
     fn named_symbol_links_change_only_typed_identities() -> Result<(), Box<dyn std::error::Error>> {
         let mut result: GetSymbolResult = serde_json::from_value(serde_json::json!({
             "symbol":{"id":"rift://symbol/local/rust/app/load", "language":"rust", "name":"load", "kind":"function", "container":"rift://symbol/local/rust/app", "documentation":[{"format":"markdown","text":"rift://symbol/local/rust/app/load"}], "signatures":[{"display":"load()", "language":"rust", "links":[{"range":{"start":0,"end":4},"symbol":"rift://symbol/local/rust/app/load"}]}]},
-            "revision":"rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11", "edges":[{"kind":"calls","target":"rift://symbol/local/rust/app/parse"}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}, "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
+            "revision":"rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11", "edges":[{"direction":"outgoing","kind":"calls","symbol":"rift://symbol/local/rust/app/parse"}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}, "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
         }))?;
         let original = result.clone();
         qualify_symbol_result(&mut result, "example")?;
@@ -368,7 +382,7 @@ mod tests {
         let declarations = &found.declarations;
         let old_declarations = &original.declarations;
         assert_eq!(
-            found.edges.as_ref().expect("edges")[0].target.as_str(),
+            found.edges.as_ref().expect("edges")[0].symbol.as_str(),
             "rift://symbol/local@example/rust/app/parse"
         );
         assert_eq!(

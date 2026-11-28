@@ -15,9 +15,21 @@ import examples from "./workspace-examples.generated.json";
 
 const { map: example } = examples;
 
+type MapLanguage = {
+  language: string;
+  files: number;
+  symbols: number;
+  enabled?: boolean;
+  syntax?: boolean;
+  execution?: boolean;
+  include?: string[];
+  exclude?: string[];
+  lsp?: { process: string; state: string };
+};
+
 type WorkspaceMap = {
   revision: string;
-  languages?: { language: string; files: number; symbols: number }[];
+  languages?: MapLanguage[];
   modules?: { path: string; files: number; symbols: number }[];
   entry_points?: string[];
   docs?: string[];
@@ -32,6 +44,15 @@ const languageNames: Record<string, string> = {
 };
 
 export async function WorkspaceMapExample() {
+  const inUse: MapLanguage[] = [];
+  const unused: string[] = [];
+  for (const language of exampleMap.languages ?? []) {
+    if (language.files > 0 || language.symbols > 0) {
+      inUse.push(language);
+    } else {
+      unused.push(language.language);
+    }
+  }
   const call = await ServerCodeBlock({
     code: JSON.stringify(example.arguments, null, 2),
     lang: "json",
@@ -96,22 +117,48 @@ export async function WorkspaceMapExample() {
               ))}
             </IconCard>
             <IconCard icon={CodeIcon} title="Languages">
-              <dl className="mt-3 space-y-2">
-                {exampleMap.languages?.map((language) => (
+              <dl className="mt-3 space-y-3">
+                {inUse.map((language) => (
                   <div
                     key={language.language}
-                    className="flex flex-wrap justify-between gap-x-3 gap-y-1"
+                    className="space-y-1 border-b pb-3 last:border-b-0 last:pb-0"
                   >
-                    <dt className="text-foreground">
-                      {languageNames[language.language] ?? language.language}
+                    <dt className="text-sm text-foreground">
+                      {languageNames[language.language] ?? language.language}:{" "}
+                      <span className="text-xs text-muted-foreground">
+                        {language.files} {language.files === 1 ? "file" : "files"} |{" "}
+                        {language.symbols} {language.symbols === 1 ? "symbol" : "symbols"}
+                      </span>
                     </dt>
-                    <dd className="text-xs">
-                      {language.files} {language.files === 1 ? "file" : "files"}, {language.symbols}{" "}
-                      {language.symbols === 1 ? "symbol" : "symbols"}
+                    {language.include && language.include.length > 0 && (
+                      <dd className="break-words font-mono text-xs">
+                        include: {language.include.join(", ")}
+                      </dd>
+                    )}
+                    {language.exclude && language.exclude.length > 0 && (
+                      <dd className="break-words font-mono text-xs">
+                        exclude: {language.exclude.join(", ")}
+                      </dd>
+                    )}
+                    <dd className="flex flex-wrap gap-x-2 text-xs">
+                      {language.enabled === true && <span>Enabled</span>}
+                      {language.enabled === false && <span>Disabled</span>}
+                      {language.syntax === true && <span>Syntax</span>}
+                      {language.execution === true && <span>Execution</span>}
+                      {language.lsp && (
+                        <span>
+                          <code>{language.lsp.process}</code> {language.lsp.state}
+                        </span>
+                      )}
                     </dd>
                   </div>
                 ))}
               </dl>
+              {unused.length > 0 && (
+                <p className="mt-3 border-t pt-3 text-xs">
+                  unused, but can be configured: <code>[{unused.join(", ")}]</code>
+                </p>
+              )}
             </IconCard>
             <IconCard icon={FileTextIcon} title="Documentation">
               {exampleMap.docs?.map((path) => (

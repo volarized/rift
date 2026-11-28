@@ -5,8 +5,10 @@ pub(crate) use graph_query::{
     retrieval::{bound_combined_rows, collect_retrieval, retrieval_coverage_for},
 };
 mod symbol;
+
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+pub(in crate::server) use symbol::project_facets;
 
 use rift_error::{RiftError, errors};
 use rift_protocol::read::{ReadWarning, SearchParams};

@@ -9,11 +9,11 @@ use crate::documentation::DocumentationContext;
 use crate::identity::SymbolIdentity;
 use crate::read::{
     ExactKind, GetSymbolInclude, MAX_RESULTS_DEFAULT, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination,
-    ReadWarning, SourceExcerpt, SourceUnitId, Symbol, SymbolHistory, SymbolId,
+    ReadWarning, SourceExcerpt, SourceUnitId, Symbol, SymbolHistory, SymbolId, TraversalDirection,
 };
 use crate::revision::Revision;
 use crate::symbol_read::{
-    self, GET_SYMBOL_MAX_RESULTS, SymbolUnavailableReason, deserialize_symbol_id,
+    self, GET_SYMBOL_MAX_RESULTS, SymbolAlternative, SymbolUnavailableReason, deserialize_symbol_id,
 };
 
 /// Optional sections of an exact symbol read.
@@ -28,7 +28,7 @@ pub enum SymbolSection {
     Source,
     /// Commit or release history for the selected symbol.
     History,
-    /// Captured outgoing edges of the selected symbol.
+    /// Captured incoming and outgoing edges of the selected symbol.
     Edges,
 }
 
@@ -38,14 +38,14 @@ pub enum SymbolSection {
 #[schemars(extend("rift:since" = "v0.0.4"))]
 #[schemars(extend("examples" = [
     {"id": "rift://symbol/local/rust/app/parser/parse"},
-    {"id": "rift://symbol/local/rust/app/parser/parse", "include": ["edges"], "exclude": ["source"]}
+    {"id": "rift://symbol/local/rust/app/parser/parse", "include": ["history"], "exclude": ["source"]}
 ]))]
 pub struct GetSymbolParams {
     /// Canonical identity. Ownership and language come from this address.
     #[serde(deserialize_with = "deserialize_symbol_id")]
     #[schemars(with = "SymbolIdentity")]
     pub id: SymbolId,
-    /// Sections to add to the default `documentation` and `source` selections.
+    /// Sections to add to the default `documentation`, `source`, and `edges` selections.
     #[serde(
         default,
         deserialize_with = "crate::mcp_projection::deserialize_set",
@@ -88,11 +88,15 @@ impl GetSymbolParams {
     /// Applies the default sections, additions, and exclusions.
     #[must_use]
     pub fn selection(&self) -> SymbolSections {
-        [SymbolSection::Documentation, SymbolSection::Source]
-            .into_iter()
-            .chain(self.include.iter().copied())
-            .filter(|section| !self.exclude.contains(section))
-            .collect()
+        [
+            SymbolSection::Documentation,
+            SymbolSection::Source,
+            SymbolSection::Edges,
+        ]
+        .into_iter()
+        .chain(self.include.iter().copied())
+        .filter(|section| !self.exclude.contains(section))
+        .collect()
     }
 
     /// Selects the existing exact-symbol read that supplies the base facts.
@@ -140,14 +144,18 @@ impl SymbolDeclaration {
     }
 }
 
-/// One known outgoing edge of an exact symbol.
+/// One known edge of an exact symbol.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolEdge {
+    /// Whether the edge arrives at or leaves the selected symbol.
+    pub direction: TraversalDirection,
     /// The edge kind from its provider.
     pub kind: ExactKind,
-    /// Canonical identity at the target of the edge.
-    pub target: SymbolId,
+    /// The symbol ID at the other end of the edge.
+    #[serde(deserialize_with = "deserialize_symbol_id")]
+    #[schemars(with = "SymbolIdentity")]
+    pub symbol: SymbolId,
 }
 
 /// The exact symbol and its selected sections, even when it has no declarations.
@@ -169,7 +177,7 @@ pub struct FoundSymbol {
     /// The selected documentation that refers to the exact symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documentation: Option<DocumentationContext>,
-    /// Known outgoing edges when selected and available.
+    /// Known incoming and outgoing edges when selected and available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edges: Option<Vec<SymbolEdge>>,
     /// Read conditions sent to the server log.
@@ -177,12 +185,37 @@ pub struct FoundSymbol {
     pub warnings: Vec<ReadWarning>,
 }
 
-/// An exact symbol, an empty object for a definite miss, or a typed cause of unavailability.
+/// The requested symbol ID and the closest known candidates after a definite miss.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissingSymbol {
+    /// The symbol ID absent at the selected revision.
+    #[serde(deserialize_with = "deserialize_symbol_id")]
+    #[schemars(with = "SymbolIdentity")]
+    pub id: SymbolId,
+    /// The missing symbol message.
+    pub message: String,
+    /// Closest known symbols in ranked order.
+    #[schemars(length(max = 3))]
+    pub alternatives: Vec<SymbolAlternative>,
+}
+
+impl MissingSymbol {
+    /// Rebuilds the displayed message after qualifying a symbol ID.
+    pub fn refresh_message(&mut self) {
+        self.message = missing_message(&self.id);
+    }
+}
+
+fn missing_message(id: &SymbolId) -> String {
+    format!("Symbol {} not found.", id.as_str())
+}
+
+/// An exact symbol, a definite miss, or a typed cause of unavailability.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 #[schemars(transform = crate::schema::require_result_object)]
 #[schemars(extend("examples" = [
-    {},
     {"id": "rift://symbol/local/rust/app/parser/parse", "reason": "insufficient_coverage"}
 ]))]
 pub enum GetSymbolResult {
@@ -205,6 +238,10 @@ pub enum GetSymbolResult {
     },
     /// The selected revision proved the identity absent.
     Missing {
+        /// The missing symbol and its closest known matches.
+        symbol_not_found: MissingSymbol,
+        /// The revision searched for the symbol.
+        revision: Revision,
         /// Read conditions sent to the server log.
         #[serde(skip)]
         warnings: Vec<ReadWarning>,
@@ -249,7 +286,19 @@ impl GetSymbolResult {
                     warnings,
                 }))
             }
-            symbol_read::GetSymbolResult::Missing { warnings, .. } => Self::Missing { warnings },
+            symbol_read::GetSymbolResult::Missing {
+                symbol_not_found,
+                revision,
+                warnings,
+            } => Self::Missing {
+                symbol_not_found: MissingSymbol {
+                    message: missing_message(&symbol_not_found.id),
+                    id: symbol_not_found.id,
+                    alternatives: symbol_not_found.alternatives,
+                },
+                revision,
+                warnings,
+            },
             symbol_read::GetSymbolResult::Unavailable {
                 id,
                 revision,
@@ -296,7 +345,16 @@ impl GetSymbolResult {
                         .as_ref()
                         .is_none_or(|revision| revision.answers_for(identity.owner()))
             }
-            Self::Missing { .. } => true,
+            Self::Missing {
+                symbol_not_found,
+                revision,
+                ..
+            } => {
+                symbol_not_found.id == *requested
+                    && symbol_not_found.message == missing_message(requested)
+                    && revision.answers_for(identity.owner())
+                    && symbol_not_found.alternatives.len() <= 3
+            }
         }
     }
 }
@@ -315,7 +373,11 @@ mod tests {
         let defaults: GetSymbolParams = serde_json::from_value(json!({"id":ID})).expect("defaults");
         assert_eq!(
             defaults.selection(),
-            SymbolSections::from([SymbolSection::Documentation, SymbolSection::Source])
+            SymbolSections::from([
+                SymbolSection::Documentation,
+                SymbolSection::Source,
+                SymbolSection::Edges
+            ])
         );
         let scoped: GetSymbolParams = serde_json::from_value(json!({
             "id": ID, "include": ["source", "history", "edges"], "exclude": ["source", "history"]
@@ -339,12 +401,13 @@ mod tests {
     }
 
     #[test]
-    fn only_definite_miss_is_empty() -> Result<(), Box<dyn std::error::Error>> {
+    fn exact_results_report_definite_misses_with_candidates()
+    -> Result<(), Box<dyn std::error::Error>> {
         let schema = serde_json::to_value(schemars::schema_for!(GetSymbolResult))?;
         let validator = jsonschema::validator_for(&schema)?;
         let requested = SymbolId::parse(ID)?;
         for value in [
-            json!({}),
+            json!({"symbol_not_found":{"id":ID, "message":format!("Symbol {ID} not found."), "alternatives":[]}, "revision":REVISION}),
             json!({"id": ID, "reason":"index_preparing"}),
             json!({
                 "symbol":{"id":ID,"language":"rust","name":"parse","kind":"function"},
@@ -357,11 +420,11 @@ mod tests {
             assert!(answer.is_valid_for(&requested), "{answer:?}");
             assert_eq!(
                 matches!(&answer, GetSymbolResult::Missing { .. }),
-                value == json!({})
+                value.get("symbol_not_found").is_some()
             );
             assert_eq!(serde_json::to_value(answer)?, value);
         }
-        for invalid in [json!({"outcome":"missing"}), json!({"id":ID})] {
+        for invalid in [json!({}), json!({"outcome":"missing"}), json!({"id":ID})] {
             assert!(!validator.is_valid(&invalid), "{invalid}");
             assert!(serde_json::from_value::<GetSymbolResult>(invalid).is_err());
         }

@@ -20,7 +20,6 @@ use workspace_client::{
 
 const MAP_URI: &str = "rift://map";
 const FIXTURE_CONFIGURATION: &str = include_str!("fixtures/docs-example/rift.toml");
-const WORKSPACE_URI: &str = "rift://workspace";
 const PACKAGE_QUERIES: &[(&str, &str)] = &[
     (
         "package-scope",
@@ -297,7 +296,7 @@ fn check_search_examples(examples: &Map<String, Value>) -> TestResult<()> {
     Ok(())
 }
 
-/// Captures both MCP response forms and drops the process-local view.
+/// Captures model-visible responses without client metadata or the process-local view.
 async fn capture_tool(
     client: &RunningService<RoleClient, ()>,
     tool: &'static str,
@@ -305,20 +304,13 @@ async fn capture_tool(
     expected_error: bool,
 ) -> TestResult<Value> {
     let response = client.call_tool(tool_request(tool, &arguments)).await?;
-    let text = match response
+    let text = response
         .content
         .first()
         .and_then(rmcp::model::ContentBlock::as_text)
-    {
-        Some(block) => block.text.as_str(),
-        None if tool == "get_symbol"
-            && response.content.is_empty()
-            && response.structured_content.as_ref() == Some(&json!({})) =>
-        {
-            ""
-        }
-        None => return Err("tool response is missing its compact text".into()),
-    };
+        .ok_or("tool response is missing its compact text")?
+        .text
+        .as_str();
     assert_eq!(
         response.is_error.unwrap_or(false),
         expected_error,
@@ -330,6 +322,7 @@ async fn capture_tool(
     };
     check_capture(text, &answer);
     if let Some(fields) = answer.as_object_mut() {
+        fields.remove("_meta");
         fields.remove("view");
     }
     if tool == "get_symbol" {
@@ -442,6 +435,13 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
     }
     assert!(examples["global-symbol-documentation"]["json"]["documentation"].is_object());
     assert!(examples["global-symbol-history"]["json"]["history"]["edges"].is_array());
+    let runtime = &examples["runtime-symbol"];
+    assert!(
+        runtime["text"]
+            .as_str()
+            .is_some_and(|text| text.lines().any(|line| line == "release: 3.12.3")),
+        "{runtime}"
+    );
     capture_missing_examples(&client, &local, directory.path(), examples).await?;
     capture_paged_examples(&client, examples).await?;
     client.cancel().await?;
@@ -472,12 +472,14 @@ async fn capture_paged_examples(
     )
     .await?;
     assert_eq!(next["json"]["pagination"]["page"], 2, "{next}");
-    assert!(
-        next["text"]
-            .as_str()
-            .is_some_and(|text| text.lines().any(|line| line == "facets 2/2:")),
+    let mut lines = next["text"].as_str().ok_or("paged symbol text")?.lines();
+    assert_eq!(lines.next(), Some(id.as_str()), "{next}");
+    assert_eq!(
+        lines.next().map(str::trim),
+        Some("page 2/2, total 2 results"),
         "{next}"
     );
+    assert!(lines.any(|line| line == "facets 2/2:"), "{next}");
     for (name, example) in [
         ("multi-declaration-full", all),
         ("multi-declaration-first", first),
@@ -502,8 +504,40 @@ async fn capture_missing_examples(
         false,
     )
     .await?;
-    assert_eq!(missing["json"], json!({}), "{missing}");
-    assert_eq!(missing["text"], "", "{missing}");
+    let missing_symbol = &missing["json"]["symbol_not_found"];
+    let requested = missing["arguments"]["id"]
+        .as_str()
+        .ok_or("missing symbol ID")?;
+    let message = format!("Symbol {requested} not found.");
+    assert_eq!(missing_symbol["id"], requested, "{missing}");
+    assert_eq!(missing_symbol["message"], message, "{missing}");
+    let alternatives = missing_symbol["alternatives"]
+        .as_array()
+        .ok_or("close matches")?;
+    assert!(alternatives.len() <= 3, "{missing}");
+    assert!(
+        alternatives
+            .iter()
+            .any(|candidate| candidate["id"] == anchor),
+        "{missing}"
+    );
+    let mut lines = missing["text"]
+        .as_str()
+        .ok_or("missing symbol text")?
+        .lines();
+    assert_eq!(lines.next(), Some(message.as_str()), "{missing}");
+    assert_eq!(
+        lines.next(),
+        Some("Please check you're passing the symbol name correctly."),
+        "{missing}"
+    );
+    assert_eq!(
+        lines.next(),
+        Some("Here are some closest matches:"),
+        "{missing}"
+    );
+    let matched = format!("- {anchor}");
+    assert!(lines.any(|line| line == matched), "{missing}");
     examples.insert("missing-symbol".to_owned(), missing);
     let mut unavailable = capture_tool(
         client,
@@ -568,7 +602,7 @@ async fn capture_local_symbol_examples(
         (
             "local-symbol-selection",
             "get_symbol",
-            json!({"id": symbol, "include": ["source", "edges"], "exclude": ["source"]}),
+            json!({"id": symbol, "exclude": ["source"]}),
             false,
         ),
         ("symbol-facets", "facets", json!({"symbol": symbol}), false),
@@ -582,13 +616,20 @@ async fn capture_local_symbol_examples(
         let example = capture_tool(client, tool, arguments, expected_error).await?;
         queries.insert(name.to_owned(), example);
     }
+    check_local_symbol_examples(&symbol, queries)
+}
+
+fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> TestResult<()> {
     let local = &queries["local-symbol"];
     let local_text = local["text"].as_str().ok_or("local symbol text")?;
-    assert_eq!(local_text.lines().next(), Some(symbol.as_str()), "{local}");
+    assert_eq!(local_text.lines().next(), Some(symbol), "{local}");
     assert!(
         local_text.contains("facets 1/1:\n")
             && local_text.contains("source:")
-            && local_text.contains("doc:"),
+            && local_text.contains("doc:")
+            && local_text.lines().any(|line| line == "edges:")
+            && local_text.lines().any(|line| line.trim() == "incoming:")
+            && local_text.lines().any(|line| line.trim() == "outgoing:"),
         "{local}"
     );
     let source = &local["json"]["declarations"][0]["source"];
@@ -602,7 +643,26 @@ async fn capture_local_symbol_examples(
         "Loads the workspace configuration from `rift.toml`.",
         "{local}"
     );
-    assert!(local["json"].get("edges").is_none(), "{local}");
+    let edges = local["json"]["edges"]
+        .as_array()
+        .ok_or("default symbol edges")?;
+    for (direction, endpoint) in [
+        ("incoming", "load_default_config"),
+        ("outgoing", "parse_config"),
+    ] {
+        let id = format!("rift://symbol/local/rust/example_project/config/{endpoint}");
+        assert!(
+            edges.iter().any(|edge| {
+                edge["direction"] == direction && edge["kind"] == "calls" && edge["symbol"] == id
+            }),
+            "{local}"
+        );
+        let edge_text = format!("calls: {id}");
+        assert!(
+            local_text.lines().any(|line| line.trim() == edge_text),
+            "{local}"
+        );
+    }
     let projected = &queries["local-symbol-selection"];
     assert!(
         projected["json"]["declarations"][0].get("source").is_none(),
@@ -612,15 +672,8 @@ async fn capture_local_symbol_examples(
         projected["json"]["symbol"]["documentation"], local["json"]["symbol"]["documentation"],
         "{projected}"
     );
-    assert!(
-        projected["json"]["edges"].as_array().is_some_and(|edges| {
-            edges.iter().any(|edge| {
-                edge["kind"] == "calls"
-                    && edge["target"]
-                        .as_str()
-                        .is_some_and(|target| target.ends_with("/config/parse_config"))
-            })
-        }),
+    assert_eq!(
+        projected["json"]["edges"], local["json"]["edges"],
         "{projected}"
     );
     assert!(
@@ -628,6 +681,39 @@ async fn capture_local_symbol_examples(
             .as_str()
             .is_some_and(|text| text.lines().any(|line| line == "edges:")),
         "{projected}"
+    );
+    let facets = &queries["symbol-facets"];
+    let facet = facets["text"].as_str().ok_or("facet text")?;
+    let heading = format!("facet 1 of {symbol}");
+    assert_eq!(facet.lines().next(), Some(heading.as_str()), "{facets}");
+    assert_eq!(
+        facet.lines().nth(1),
+        Some("declared in src/config.rs | bytes 218..361"),
+        "{facets}"
+    );
+    assert!(facet.lines().any(|line| line == "code:"), "{facets}");
+    let edge_text = "calls: rift://symbol/local/rust/example_project/config/parse_config";
+    assert!(facet.lines().any(|line| line == "edges:"), "{facets}");
+    assert!(
+        facet.lines().any(|line| line.trim() == edge_text),
+        "{facets}"
+    );
+    assert!(!facet.contains("visibility_modifier"), "{facets}");
+    assert!(
+        facets["json"]["declarations"][0]["syntax"].is_array(),
+        "{facets}"
+    );
+    let invalid = &queries["malformed-symbol"];
+    let invalid_text = invalid["text"].as_str().ok_or("invalid request text")?;
+    assert_eq!(
+        invalid_text.lines().next(),
+        Some("error - invalid request"),
+        "{invalid}"
+    );
+    assert!(!invalid_text.contains("retry "), "{invalid}");
+    assert!(
+        invalid_text.lines().all(|line| !line.starts_with('\t')),
+        "{invalid}"
     );
     Ok(())
 }
@@ -673,10 +759,6 @@ async fn capture_docs_examples() -> TestResult {
     capture_local_symbol_examples(&client, &mut queries).await?;
 
     let map = capture_resource(&client, MAP_URI).await?;
-    queries.insert(
-        "workspace".to_owned(),
-        capture_resource(&client, WORKSPACE_URI).await?,
-    );
 
     client.cancel().await?;
     server.await?;

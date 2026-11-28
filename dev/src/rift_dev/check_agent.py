@@ -42,7 +42,7 @@ from rift_dev.trace import TEST_CASE_KEY, Collector, resource_attribute
 
 AGENT_SECONDS = 300.0
 READ_TOOLS = {"search", "get_symbol", "facets"}
-RESOURCE_URIS = {"rift://map", "rift://workspace"}
+RESOURCE_URIS = {"rift://map"}
 
 
 PYTHON_SOURCE = "def serve(port: int) -> int:\n    return port\n\n\ndef caller() -> int:\n    return serve(8080)\n"
@@ -155,21 +155,30 @@ async def check_resources(client: Client) -> None:
     )
     observed = {str(resource.uri) for resource in listed.resources}
     require(observed == RESOURCE_URIS, f"resource coverage differs: {observed}")
-    workspace = await client.resource("rift://workspace")
-    require(
-        bool(array_value(workspace.get("languages"), "workspace.languages")),
-        "workspace has no languages",
-    )
-    source = array_value(workspace.get("source"), "workspace.source")
-    require(bool(source), "workspace has no source")
-    object_value(workspace.get("pagination"), "workspace.pagination")
-    string_value(
-        workspace.get("configuration_revision"), "workspace.configuration_revision"
-    )
     orientation = await client.resource("rift://map")
+    languages = array_value(orientation.get("languages"), "map.languages")
+    rust = next(
+        (
+            language
+            for language in languages
+            if isinstance(language, dict) and language.get("language") == "rust"
+        ),
+        {},
+    )
     require(
-        bool(array_value(orientation.get("languages"), "map.languages")),
-        "map has no languages",
+        rust.get("enabled") is True and rust.get("syntax") is True,
+        "map lost the fixture's Rust settings",
+    )
+    require(
+        bool(array_value(rust.get("include"), "map Rust include")),
+        "map lost Rust include patterns",
+    )
+    files = rust.get("files")
+    require(
+        type(files) is int and files > 0, "map did not count the fixture's Rust files"
+    )
+    string_value(
+        orientation.get("configuration_revision"), "map.configuration_revision"
     )
     string_value(orientation.get("revision"), "map.revision")
 

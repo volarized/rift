@@ -135,7 +135,7 @@ fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identi
 
     let mcp = build(directory.path())?;
     assert_eq!(
-        mcp.exact_symbol_without_alternatives(&params, true, true)?,
+        mcp.exact_symbol_in_publication(&params, true, true)?,
         result
     );
     assert!(mcp.index.exact_relative_singleton(&key).is_some());

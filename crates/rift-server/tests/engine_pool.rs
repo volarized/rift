@@ -28,9 +28,9 @@ use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
 use rift_lsp::session::EngineSession;
 use rift_protocol::configuration::{Duration, LspConfiguration};
+use rift_protocol::map::LspState;
 use rift_protocol::read::Language;
 use rift_protocol::retry::RestartPolicy;
-use rift_protocol::workspace::LspState;
 use rift_server::{EnginePool, LspProcessKey};
 
 mod process_lifecycle;

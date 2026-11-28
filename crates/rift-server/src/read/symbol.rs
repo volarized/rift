@@ -28,7 +28,7 @@ impl ReadService {
         request: &GetSymbolParams,
         ready: bool,
     ) -> Result<GetSymbolResult, RiftError> {
-        self.read_exact_symbol(request, ready, false, true)
+        self.read_exact_symbol(request, ready, false)
     }
 
     /// Reads one symbol from the complete publication a request accepted as current.
@@ -44,15 +44,14 @@ impl ReadService {
             request,
             true,
             self.revision().is_none() && request.include.is_empty(),
-            true,
         )
     }
 
-    /// Reads an exact symbol without selecting alternatives for a complete miss.
+    /// Reads an exact symbol and selects alternatives for a complete miss.
     ///
     /// # Errors
     /// Returns the same errors as [`Self::exact_symbol`].
-    pub fn exact_symbol_without_alternatives(
+    pub fn exact_symbol_in_publication(
         &self,
         request: &GetSymbolParams,
         ready: bool,
@@ -62,7 +61,6 @@ impl ReadService {
             request,
             ready,
             ready && verified_current && self.revision().is_none() && !request.include.history,
-            false,
         )
     }
 
@@ -88,7 +86,6 @@ impl ReadService {
         request: &GetSymbolParams,
         ready: bool,
         allow_direct: bool,
-        alternatives_requested: bool,
     ) -> Result<GetSymbolResult, RiftError> {
         let identity = SymbolIdentity::parse(request.id.as_str())?;
         let limit = super::accepted_max_results(
@@ -132,11 +129,7 @@ impl ReadService {
                     warnings,
                 ));
             }
-            let (alternatives, detail) = if alternatives_requested {
-                symbol_alternatives(&index, &identity)?
-            } else {
-                (Vec::new(), None)
-            };
+            let (alternatives, detail) = symbol_alternatives(&index, &identity)?;
             return Ok(GetSymbolResult::Missing {
                 symbol_not_found: SymbolNotFound {
                     id: request.id.clone(),

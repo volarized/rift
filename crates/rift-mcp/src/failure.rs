@@ -48,7 +48,8 @@ pub(crate) trait WireFailure {
 /// Rift error prepared for the MCP wire boundary.
 #[derive(Debug)]
 pub struct McpFailure {
-    error: RiftError,
+    error: Box<RiftError>,
+    message: Option<String>,
 }
 
 impl fmt::Display for McpFailure {
@@ -67,7 +68,16 @@ impl McpFailure {
     /// Converts one registered error for MCP wire rendering.
     #[must_use]
     pub fn new(error: RiftError) -> Self {
-        Self { error }
+        Self {
+            error: Box::new(error),
+            message: None,
+        }
+    }
+
+    /// Supplies a concise corrective message for a tool caller.
+    pub(crate) fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = Some(message.into());
+        self
     }
 
     /// Returns registered identity for CLI boundary code selection.
@@ -83,7 +93,7 @@ impl McpFailure {
     }
 
     /// The registered error this failure carries.
-    pub(crate) const fn registered(&self) -> &RiftError {
+    pub(crate) fn registered(&self) -> &RiftError {
         &self.error
     }
 
@@ -115,7 +125,13 @@ impl WireFailure for McpFailure {
         ));
         wire::ErrorData {
             code,
-            message: self.error.to_string(),
+            message: self.message.clone().unwrap_or_else(|| {
+                if self.error.action().is_empty() {
+                    self.error.detail()
+                } else {
+                    self.error.to_string()
+                }
+            }),
             retry,
             phase,
             diagnostics: Vec::new(),

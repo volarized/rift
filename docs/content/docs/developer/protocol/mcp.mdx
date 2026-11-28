@@ -13,68 +13,6 @@ The expandable tool properties and examples come from the served [JSON schema](h
 The **request** tab shows the MCP call and offers a SPARQL view for searches. The **response**
 tab shows tool text or JSON. [Result content](#result-content) defines both forms.
 
-## Map [#resource-map]
-
-`rift://map` reads a workspace orientation snapshot: a starting picture for a caller new to the
-codebase. The answer carries:
-
-- `revision` - an eight-character [`Digest`](/docs/developer/protocol/reference) of the indexed
-  tree the map was computed from
-- `languages` - per-language file and symbol counts, sorted by language spelling
-- `modules` - the directory tree indexed files sit under, each entry's file and symbol counts
-  inclusive of its descendants, folded three directories deep
-- `hubs` - the most-referenced symbols, ranked by reference count descending
-- `entry_points` - symbols where execution starts
-- `docs` - markdown files, in path order
-- `module_edges` - the modules a resolved reference reaches between, ranked by that
-  count descending
-- `packages` - the packages the workspace's manifests and lockfiles state, in `manager`,
-  `name`, then selector order
-
-During local preparation, file counts and documentation paths can describe discovered files
-before their declarations are prepared. Symbol counts describe prepared declarations. The
-server **MUST** take the map's revision and counts from the same publication and log
-[`local_index_preparing`](#reads) for incomplete preparation.
-
-`entry_points` lists symbols carrying the `entrypoint`
-[`SymbolKind`](/docs/developer/protocol/reference) - a file-scope `fn main`, not one
-nested in a module, an `impl` block, or another function. It stays empty for a workspace with no
-such facts.
-
-`hubs` ranks [`SymbolId`](/docs/developer/protocol/reference)s by how often the index
-holds a resolved reference to them, and `module_edges` folds both ends of every such
-reference to the module `modules` lists them under, drops a pair whose two ends fold to one
-module, and counts what is left. `module_edges` carries at most 100 entries, ordered
-by `references` descending, then `from`, then `to`, so a workspace past that bound keeps the
-strongest pairs and two reads of one tree agree. Both read the index alone: the language
-engine resolves a reference for one read and publishes none, so both lists stay empty until a
-provider publishes resolved references into the index.
-
-`packages` lists the [dependency context](/docs/developer/architecture#dependency-context): what the
-Cargo, uv, npm, and Bun resolvers read from `Cargo.toml` and `Cargo.lock`, `pyproject.toml` and
-`uv.lock`, `package.json` and `package-lock.json`, and `package.json` and `bun.lock`. The
-resolvers read those files and run no toolchain. Each entry is a
-[`PackageContextEntry`](/docs/developer/protocol/reference) carrying the exact
-`version` a lockfile pins or the `requirement` a manifest declares, never both, and the
-`availability` a global package index could answer under. The list follows those files: one
-rewritten while the server runs is read again on the next publication.
-
-A resolver reads at most 256 manifests per workspace, taken in path order, so `packages` over a
-workspace holding more lists what the manifests it read declare.
-
-`packages` also lists one entry for each standard library a language the workspace uses relies
-on, under the manager `stdlib`: `stdlib/rust`, `stdlib/node` beside the npm `typescript` package,
-or `stdlib/python`. Its version comes from the workspace's pins, or from a version probe under
-[`[dependencies]`](/docs/developer/configuration#dependencies) `resolution = "auto"`, and the
-[dependency context](/docs/developer/architecture#standard-libraries) lists where each one is read.
-
-By default, `rift://map` returns a compact text overview with language counts, top-level
-directories, entry points, most-referenced symbols, documentation, and available language
-server recommendations. Each text section shows up to eight entries. With
-`rift mcp --output=all`, the read also returns the JSON snapshot.
-
-<ReadExample name="map" />
-
 ## Search
 
 <McpTool name="search" />
@@ -340,8 +278,8 @@ producers. Send `page` and `max_results` for answer pages.
 
 <McpTool name="get_symbol" />
 
-`id` selects one canonical logical symbol. Ownership and language are encoded in that
-identity. Declaration source addresses remain separate. `get_symbol` accepts neither
+`id` is the canonical symbol ID. It names the owner and language. Declaration source addresses
+remain separate. `get_symbol` accepts neither
 name discovery nor `scope`, `packages`, or `limit`.
 
 Every declaration of one qualified path binds to that one identity, so `declarations` lists
@@ -364,24 +302,20 @@ identity, so a Cargo package with a binary can still establish that a library sy
 that failed analysis, or a Rust file neither the library nor another Cargo target declares,
 keeps Rust misses `unavailable` with `insufficient_coverage`.
 
-A lookup that establishes the symbol is absent succeeds with empty `content` and
-`structuredContent: {}` under `--output all`. The default text policy forwards the empty
-`content`.
+A confirmed miss returns a `symbol_not_found` result with the requested `id`, a `message`,
+and up to three `alternatives` from the selected revision. Text lists the alternative symbol IDs
+when the index has close matches.
 
 <ReadExample name="missing-symbol" />
 
 `include` and `exclude` are arrays of `documentation`, `source`, `history`, and `edges`.
-The default selection is `["documentation", "source"]`. The server adds every item in
+The default selection is `["documentation", "source", "edges"]`. The server adds every item in
 `include`, then removes every item in `exclude`.
 
 `documentation` selects attached declaration documentation and bounded referring context.
 `source` selects the available excerpt for each declaration. `history` selects the logical
-symbol's history edges. `edges` selects outgoing edges as `{kind, target}` entries, where
-`target` is the destination symbol IRI.
-
-Text starts with the symbol IRI and uses `facets X/Y:` for each declaration on the page.
-`X` counts from one across all `Y` declarations. Each section shows the selected available
-`source:` and `doc:` blocks. An `edges:` section groups target IRIs by edge kind.
+symbol's history edges. `edges` selects incoming and outgoing edges. Each entry carries
+`direction`, `kind`, and `symbol`, the ID at the other end of the edge.
 
 Use [`facets`](#tool-facets) to read the declaration's syntax elements.
 
@@ -436,7 +370,7 @@ release edge.
 A `local:name` owner in a symbol identity selects a profile defined in the root configuration.
 For example, `rift://symbol/local:docs/typescript/page/beacon` selects the `docs` profile.
 A `local@name:profile` owner selects a profile defined in an extra project's own configuration,
-such as `rift://symbol/local@cloud:docs/typescript/page/beacon`. Scopes and symbol URIs spell the
+such as `rift://symbol/local@sdk:docs/typescript/page/beacon`. Scopes and symbol IDs spell the
 owner identically.
 
 A `local@name` owner selects an extra project accepted by the connection:
@@ -456,24 +390,22 @@ owner differs.
 
 `revision` selects the [revision](#revision-reads) to read, and the answer carries the revision
 it was read at. For a package or runtime identity it names a release of that identity's owner.
-Unknown named local projects and incomplete coverage are explicit
-selection failures. A malformed identity is refused before lookup:
-
-<ReadExample name="malformed-symbol" />
+Unknown named local projects and incomplete coverage are explicit selection failures.
+The server rejects a malformed symbol ID before lookup.
 
 ## Facets
 
 <McpTool name="facets" />
 
 The request carries `symbol`, an optional `revision`, `page`, and `max_results`.
-The server returns the symbol's declarations in symbol order. One facet is one declaration,
-with its location, exact source, and syntax structure.
+The server returns the symbol's declarations in symbol order. A facet is one declaration with
+its location, exact source, and edges that occur within its byte range.
 
-Each declaration carries `declaration`, `kind`, `range`, `source`, and `syntax`.
-The source span names the returned bytes. The syntax structure lists the declaration's
-item and its descendants in pre-order. Elements of a nested
-declaration belong to that declaration's facet. The item spans the declaration without
-its attached documentation.
+Structured declarations carry `declaration`, `kind`, `range`, `source`, `syntax`, and available
+`edges`. Edge entries use the same `direction`, `kind`, and `symbol` fields as `get_symbol`.
+The source span names the returned bytes. `syntax` lists the declaration's item and its
+descendants in pre-order. A nested declaration has its own facet. The item spans the declaration
+without its attached documentation.
 
 A syntax element carries its `index` within the declaration, from 0 at the root, and the
 `parent` index when present. Its `unit`, `language`, and `range` locate it in the source.
@@ -698,7 +630,7 @@ The proxy **MUST** keep the selected output for its lifetime. Direct HTTP access
 `rift server` carries both tool representations.
 
 Search uses an [aligned result table](#search-result-text). A successful exact symbol read starts
-with its symbol IRI. Use `rift server logs` for diagnostic codes and details.
+with its symbol ID. Use `rift server logs` for diagnostic codes and details.
 The [tool execution failure](#tool-execution-failures) form applies when `isError` is set.
 
 ### Revision-addressed reads [#revision-reads]
@@ -790,9 +722,72 @@ reaches the global API. A service that selects no `:scope` reads `local` unless
 
 ### Resource contents [#resource-contents]
 
-A read of `rift://map` or `rift://workspace` returns compact text with `mimeType` `text/plain`.
+A read of `rift://map` returns compact text with `mimeType` `text/plain`.
 With `rift mcp --output=all`, the compact text is followed by JSON with `mimeType`
 `application/json`. Both contents name the requested `uri` and read the same publication.
+
+The resource listing declares `application/json`, the type of the JSON body. A caller
+**SHOULD** select a content by its `mimeType`.
+
+The server omits empty sections. It refuses a read whose text exceeds the byte limit with
+typed `ErrorData` as `data`.
+
+### `rift://map` [#resource-map]
+
+`rift://map` returns the published overview for an agent preparing to search the workspace.
+The answer carries the following fields.
+
+- `revision` - an eight-character [`Digest`](/docs/developer/protocol/reference) of the indexed
+  tree the map was computed from
+- `configuration_revision` - an eight-character digest of the accepted configuration
+- `languages` - language identities with file and symbol counts, enabled state, include and
+  exclude patterns, available syntax and execution, and selected language server state
+- `modules` - the directory tree indexed files sit under, each entry's file and symbol counts
+  inclusive of its descendants, folded three directories deep
+- `hubs` - the most-referenced symbols, ranked by reference count descending
+- `entry_points` - symbols where execution starts
+- `docs` - markdown files, in path order
+- `module_edges` - the modules a resolved reference reaches between, ranked by that
+  count descending
+- `packages` - the packages the workspace's manifests and lockfiles state, in `manager`,
+  `name`, then selector order
+
+During local preparation, file counts and documentation paths can describe discovered files
+before their declarations are prepared. Symbol counts describe prepared declarations. The
+server **MUST** take the map's revision and counts from the same publication and log
+[`local_index_preparing`](#reads) for incomplete preparation.
+
+`entry_points` lists symbols carrying the `entrypoint`
+[`SymbolKind`](/docs/developer/protocol/reference) - a file-scope `fn main`, not one
+nested in a module, an `impl` block, or another function. It stays empty for a workspace with no
+such facts.
+
+`hubs` ranks [`SymbolId`](/docs/developer/protocol/reference)s by how often the index
+holds a resolved reference to them, and `module_edges` folds both ends of every such
+reference to the module `modules` lists them under, drops a pair whose two ends fold to one
+module, and counts what is left. `module_edges` carries at most 100 entries, ordered
+by `references` descending, then `from`, then `to`, so a workspace past that bound keeps the
+strongest pairs and two reads of one tree agree. Both read the index alone: the language
+engine resolves a reference for one read and publishes none, so both lists stay empty until a
+provider publishes resolved references into the index.
+
+`packages` lists the [dependency context](/docs/developer/architecture#dependency-context): what the
+Cargo, uv, npm, and Bun resolvers read from `Cargo.toml` and `Cargo.lock`, `pyproject.toml` and
+`uv.lock`, `package.json` and `package-lock.json`, and `package.json` and `bun.lock`. The
+resolvers read those files and run no toolchain. Each entry is a
+[`PackageContextEntry`](/docs/developer/protocol/reference) carrying the exact
+`version` a lockfile pins or the `requirement` a manifest declares, never both, and the
+`availability` a global package index could answer under. The list follows those files: one
+rewritten while the server runs is read again on the next publication.
+
+A resolver reads at most 256 manifests per workspace, taken in path order, so `packages` over a
+workspace holding more lists what the manifests it read declare.
+
+`packages` also lists one entry for each standard library a language the workspace uses relies
+on, under the manager `stdlib`: `stdlib/rust`, `stdlib/node` beside the npm `typescript` package,
+or `stdlib/python`. Its version comes from the workspace's pins, or from a version probe under
+[`[dependencies]`](/docs/developer/configuration#dependencies) `resolution = "auto"`, and the
+[dependency context](/docs/developer/architecture#standard-libraries) lists where each one is read.
 
 The map's `recommendations` entries carry `language`, `root`, and `command` for installed
 language servers without a selected configuration. The server **MUST** omit `recommendations`
@@ -801,48 +796,13 @@ configuration. `root` is relative to the map's project, with `.` selecting the p
 A `command` is a `rift config set` invocation quoted for the server's operating system.
 The caller runs it from the map project's root.
 
-The listings of resources and resource templates declare `application/json`, the type of the
-JSON body. A caller **SHOULD** select a content by its `mimeType`.
+A language is in use when its `files` or `symbols` count is positive. Text lists in-use languages
+by name, with counts beside the name and settings beneath it. The sorted
+`unused, but can be configured:` list carries the remaining names. The JSON carries effective
+settings for both groups, with in-use entries first and name order within each group.
+Empty `include` and `exclude` lists may be omitted.
 
-Compact resource text uses ` | ` between facts on one line. The server omits sections with
-no entries. It refuses a read whose text exceeds the byte limit, with typed `ErrorData` as
-`data`.
-
-### Workspace [#resource-workspace]
-
-`rift://workspace` reads accepted configuration together with one captured source catalog page.
-The answer carries:
-
-- `configuration_revision` - an eight-character digest of the accepted `rift.toml` bytes
-- `revision` - the indexed revision the page read
-- `languages` - effective identities in order, with enabled state, include and exclude patterns,
-  syntax availability, and selected LSP process state
-- `source` - captured project paths, content digests, and matched language identities
-- `pagination` - `page`, `pages`, `max_results`, and `total` of the source catalog
-
-The bare URI selects page 1. `rift://workspace?page=2&max_results=50&revision=<revision>`
-selects a later page of the catalog that `revision` names. `max_results` defaults to 10 and
-accepts 1 through 50, and each page repeats the language summaries. The server refuses a
-revision it no longer serves. When another page exists, the compact response ends with its URI,
-which carries the revision. A page past the end returns an empty `source` list with the actual
-page count.
-
-The compact text has these parts:
-
-- the header `workspace`, with ` | page P/T` on a multi-page answer
-- directly below the header, the sections `languages` and `source`, in that order, each a title such as `languages:` with its entries indented by one level. The server **MUST** omit a section that has no entry
-- a language entry: the language identity, `disabled` when `enabled` is `false`, `syntax` and `execution` when they hold, and `lsp <process> <state>` when the language has a selected LSP process
-- under a language entry, `include` and `exclude` lines with their patterns joined by `, `, each only when the list is not empty
-- a source entry as `path | language`, with only the path when no language matched
-
-The tabs below show the source catalog of the example project:
-
-<ReadExample name="workspace" />
-
-The source page describes one published catalog. The server **MUST** return its configuration
-revision, revision, source digests, and pagination from that publication. During preparation, the server
-logs [`local_index_preparing`](#reads) and the page lists prepared files.
-After preparation, the catalog also includes visible files without enabled syntax.
+<ReadExample name="map" />
 
 ## Errors
 
@@ -862,123 +822,18 @@ carry `structuredContent` under either output selection. The MCP specification
 [reports tool execution errors](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling)
 in the result, where the model can read the failure and adjust its request.
 
-The advertised `outputSchema` describes typed tool answers, including the empty
-`get_symbol` answer for an absent symbol. Registered operating failures carry no such answer. A proxy started
-with `--output text` forwards the failure unchanged: it keeps `isError` and `content`, and the
-result had no `structuredContent` to remove.
+The advertised `outputSchema` describes normal tool answers, including the
+`symbol_not_found` result for a confirmed miss.
 
-The text of a failure is one section. Its title is `N errors`, or `1 error`, where N is 1 plus the number of entries of `causes`. Its entries are the failure, then each entry of `causes`, outermost first, as one list. Each line is written on one line, with control characters as escapes:
+The error text starts with `error - <category>` and gives the failure message on the next line.
+Limit evidence, provider diagnostics, and causes follow on their own lines when present.
+Clients can read error metadata from `_meta["rift/error"]`.
+If indexing is in progress, the message gives the shortest available wait estimate in seconds,
+or says to try again in several seconds.
 
-- the head of an entry, at one level: `<code> | retry <directive>`, the `code` and `retry` of [`ErrorData`](/docs/developer/protocol/reference) or of the cause
-- below the head, at two levels, the `message` of the entry. An empty message writes no line
-- below the failure's message, `limit <field>: <required> over <limit>`, when the failure carries `limit`
-- then one line for each entry of `diagnostics`, as the `severity`, the code in brackets, the file of the span followed by `:line:column`, and `: <message>`, each part only when the diagnostic carries it
-- after the diagnostics, the registered identity on its own line, at two levels, for a registered failure
+This request passes a name where the tool needs a symbol ID.
 
-Every entry writes its `code` and `retry`, also a cause whose `code` or `retry` equals the failure's.
-
-The text omits `phase`. The typed `ErrorData` model carries it, and a protocol failure carries it in the JSON-RPC `data` as described under [protocol failures](#protocol-failures).
-
-The tabs below show execution failures as compact text, and the completed tool result of the first:
-
-<Tabs items={["invalid_request", "completed result", "limit_exceeded", "causes", "diagnostics"]}>
-
-<Tab value="invalid_request">
-
-**Execution failure, compact text** of a request whose `max_results` is below 1:
-
-```text
-1 error
-	invalid_request | retry never
-		the request does not match the documented form: field max_results, violation expected 1..=10000, received 0; correct the reported field and resend the request
-		rift.server.read_invalid
-```
-
-</Tab>
-
-<Tab value="completed result">
-
-**Execution failure, completed tool result** of the same request:
-
-```json
-{
-  "content": [
-    {
-      "text": "1 error\n\tinvalid_request | retry never\n\t\tthe request does not match the documented form: field max_results, violation expected 1..=10000, received 0; correct the reported field and resend the request\n\t\trift.server.read_invalid\n",
-      "type": "text"
-    }
-  ],
-  "isError": true,
-  "resultType": "complete"
-}
-```
-
-</Tab>
-
-<Tab value="limit_exceeded">
-
-**Execution failure, compact text** of a `limit_exceeded` failure on `source.files` that names a cause:
-
-```text
-2 errors
-	limit_exceeded | retry never
-		the request crosses a limit
-		limit source.files: 11 over 10
-	storage_failure | retry same_request
-		the store refused
-```
-
-</Tab>
-
-<Tab value="causes">
-
-**Execution failure, compact text** of a `storage_failure` whose two causes share its `code` and `retry`:
-
-```text
-3 errors
-	storage_failure | retry same_request
-		history store database operation failed: open: unable to open database file; check the history store database and retry
-	storage_failure | retry same_request
-		unable to open database file
-	storage_failure | retry same_request
-		Permission denied (os error 13)
-```
-
-</Tab>
-
-<Tab value="diagnostics">
-
-**Execution failure, compact text** of a failure that carries one provider diagnostic:
-
-```text
-1 error
-	capability_unavailable | retry operator_action
-		the provider reported findings
-		error[E0308] src/lib.rs:3:9: mismatched types
-```
-
-</Tab>
-
-</Tabs>
-
-Every failure carries a `retry` directive, which is the field to branch on - it rides each error
-instance rather than the code, because the same `storage_failure` can be transient once and
-permanent the next time:
-
-- `never` - the caller cannot resolve the failure by retrying the same request
-- `same_request` - it was transient: an index still filling, a tree with a filesystem
-  write in flight
-- `operator_action` - an operator must check or change state before a retry
-
-The `phase` field of `ErrorData` names the operation that failed. `read` covers argument
-acceptance and reading workspace or provider data. `submit` covers sending feedback.
-A `limit_exceeded` also carries which limit and by how much, so a
-request can be resized without parsing the message meant for a human. Any other code omits
-`limit`.
-
-Each entry of `causes` holds a `code`, a `message`, and a `retry` for one link of the failure
-chain, outermost first. The `retry` of the failure governs the call. A cause's own `retry`
-says what could be done about that cause. The text writes the `code` and the `retry` of every cause.
+<ReadExample name="malformed-symbol" />
 
 ### Protocol failures [#protocol-failures]
 
@@ -988,6 +843,5 @@ code, message, and data, so the proxy adds nothing to a refusal the server class
 A failure the proxy raises itself carries the same typed `ErrorData` as the JSON-RPC `data`
 under code `-32000`: a `tools/call` whose `arguments` is not an object, a forwarded request that
 the server did not answer within the proxy's budget, and a server that is still building or
-failed to start. The caller **SHOULD** read `retry` from that `data` as it reads it from the
-first entry of an execution failure. A resource read refusal, such as an unknown resource URI,
+failed to start. A resource read refusal, such as an unknown resource URI,
 carries a code and a message and no `data`. A read whose compact text crosses the byte limit carries the typed `ErrorData` as `data`.

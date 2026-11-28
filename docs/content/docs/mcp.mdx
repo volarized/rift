@@ -6,17 +6,14 @@ description: From repository discovery to precise edit targets.
 import { ReadExample } from "@/components/read-example";
 
 import { Accordion, Accordions } from "fumadocs-ui/components/accordion";
-import { Cards } from "fumadocs-ui/components/card";
-import { Callout } from "fumadocs-ui/components/callout";
 import { AgentWorkflow } from "@/components/agent-workflow";
 import { ExampleProject } from "@/components/example-project";
-import { IconCard } from "@/components/icon-card";
 import { WorkspaceMapExample } from "@/components/workspace-map-example";
-import { BookOpenIcon, GearIcon } from "@phosphor-icons/react/ssr";
 
 The main interface for agents to work with rift is the Model Context Protocol, aka
-[MCP](https://modelcontextprotocol.io/specification/2026-07-28). The local `rift mcp` process is
-launched via a CLI command by your agent (see [Usage](/docs/agentic-usage)).
+[MCP](https://modelcontextprotocol.io/specification/2026-07-28). Check the
+[usage page](/docs/agentic-usage) to get details on how to configure MCP server and skills for
+your agent.
 
 <Accordions className="text-sm">
 <Accordion title="Details">
@@ -31,55 +28,22 @@ controls.
 </Accordion>
 </Accordions>
 
-Rift follows the MCP specifications, and all inputs and structured outputs have a strictly defined
-JSON schema, available [here](https://volar.sh/rift/mcp.json).
+We closely follow the MCP specifications. Rift provides
+[structured responses defined by JSON Schema](https://volar.sh/rift/mcp.json) and a compact text
+format that uses fewer tokens.
 
-An agent working on an unfamiliar project first needs to understand its structure, then find
-and read the code relevant to its task. Rift provides context before an edit and updates its
-local index as the agent changes project files, ready for the next read.
+Rift builds a baseline index and a map to prepare the workspace for the agent. Run the `/rift`
+skill to check the current workspace configuration and apply any relevant updates the map recommends.
 
 ## Typical workflow [#agent-workflow-caption]
 
 <AgentWorkflow />
 
+Start with [`rift://map`](#resource-map) to orient the agent before its first search.
+
 Let's assume we're working with the following example project:
 
 <ExampleProject />
-
-## Map [#resource-map]
-
-Before searching, the agent is advised to read the map.
-The map describes the project that the local index serves: its directories, languages,
-documentation paths, and dependencies.
-
-For any task, directories help the agent choose where to search.
-Documentation paths point to project guidance, while dependency entries identify the packages
-and versions used by the project.
-
-The map's `recommendations` section lists installed language servers that the configuration has
-not selected. Each entry carries `language`, `root`, and a `command` to apply with `rift config set`
-from the map project's root.
-After the configuration is accepted, the next map publication leaves that entry out.
-
-For the example project, a map can look like this:
-
-<WorkspaceMapExample />
-
-The compact text groups its entries into sections such as `languages:` and `packages:`.
-A package shows its locked version or its manifest requirement. The JSON includes the indexed
-revision.
-
-<Callout type="info">
-
-Rift updates the map when it publishes a new index, so later reads follow changes to the project.
-
-While Rift prepares the local index, the map can show discovered files before their symbols
-are available. `rift server logs` reports incomplete preparation as `local_index_preparing`.
-
-The [map reference](/docs/developer/protocol/mcp#resource-map) describes additional facts, such as
-entry points and edges, and when they are available. It also shows a map as compact text.
-
-</Callout>
 
 ## Search [#tool-search]
 
@@ -109,9 +73,8 @@ A name is a fact rather than a ranking request:
 
 <ReadExample name="symbol-name" />
 
-A symbol's IRI is its canonical identity. A syntax element relates to its symbol through `:of`
-and can carry a `:range` and `:source`. Pass the symbol IRI to `get_symbol` for its declarations,
-or to `facets` for its syntax and source at a selected revision.
+Pass the symbol ID returned by search to `get_symbol` or `facets`. A syntax element relates to
+its symbol through `:of` and can carry a `:range` and `:source`.
 
 ### Full-text search [#search-fulltext]
 
@@ -234,26 +197,15 @@ set before paging. `ASK` returns a boolean without pagination.
 
 ## Symbols [#tool-get_symbol]
 
-Search discovers a symbol and returns its canonical `id`. `get_symbol` reads that exact
-logical symbol. Ownership and language come from the address.
-
-The example project declares `load_config` in `src/config.rs`. Its identity names the Rust
-crate and declaration, rather than the physical file:
+Pass the symbol ID for `load_config` to `get_symbol`.
 
 <ReadExample name="local-symbol" />
 
-Text starts with the symbol IRI. Each `facets X/Y:` section shows one declaration's
-available source and documentation, where `X` is its position among the `Y` declarations.
-Structured content carries one `symbol`, the `revision` it was read at, and
-`declarations` in source order. Each declaration keeps its own origin, source address,
-byte range, and indices into the symbol's signatures, types, and documentation.
-Every declaration of one qualified path, such as two `cfg` variants of a Rust function,
-belongs to that symbol. A source-less object can have an empty declaration list.
-A runtime symbol, such as `len` in Python's builtins, has a `revision` that names its release:
+The `revision` for a runtime symbol such as Python's `len` names its release.
 
 <ReadExample name="runtime-symbol" />
 
-The default selection is `["documentation", "source"]`. Use `include` to add selections
+The default selection is `["documentation", "source", "edges"]`. Use `include` to add selections
 and `exclude` to remove them. If both arrays name a field, `exclude` wins.
 
 | Selection | Result |
@@ -261,13 +213,13 @@ and `exclude` to remove them. If both arrays name a field, `exclude` wins.
 | `documentation` | Attached documentation and bounded documentation that refers to the symbol |
 | `source` | A source excerpt from each declaration |
 | `history` | The commits that touched a project symbol and the symbols changed beside it, or the releases that changed a package or runtime symbol |
-| `edges` | Outgoing edges from the symbol, grouped by kind in text |
+| `edges` | Incoming and outgoing edges for the symbol |
 
-This request adds outgoing edges and excludes source.
+This request excludes source.
 
 <ReadExample name="local-symbol-selection" />
 
-Use [`facets`](#tool-facets) with the symbol's `id` to read the declaration's syntax elements.
+Use [`facets`](#tool-facets) to read a declaration with its own source range and edges.
 
 `history` answers edges from the symbol. The commit edges come first, newest first, each naming
 its commit as a `rift://revision/git/<commit>` revision with the commit's author and the path the
@@ -332,12 +284,9 @@ at the same revision:
 For a package or runtime symbol, `revision` can only name a release of the symbol's owner. Released source units remain physical addresses separate from
 logical symbol identities.
 
-A valid identity whose lookup establishes absence returns empty text.
-With `--output all`, structured content is `{}`.
-
 <ReadExample name="missing-symbol" />
 
-A malformed identity is refused before lookup:
+A malformed symbol ID fails validation before lookup.
 
 <ReadExample name="malformed-symbol" />
 
@@ -346,15 +295,12 @@ See the [symbol reference](/docs/developer/protocol/mcp#tool-get_symbol) for bou
 
 ## Facets [#tool-facets]
 
-`facets` reads every declaration of a symbol with its location, source, and syntax structure.
-The agent passes the symbol identity returned by `search` or `get_symbol`:
+Pass a symbol ID from `search` or `get_symbol` to `facets` when you need a declaration's byte
+range and edges.
 
 <ReadExample name="symbol-facets" />
 
-Each declaration carries exact source and its syntax tree.
-`declaration` is its ordinal among the symbol's declarations. A syntax element's `index`
-is its pre-order position within that declaration, from the root at 0. `parent` names the
-index of the element around it. Nested declarations have their own facets.
+Use the JSON response for syntax elements within a declaration.
 
 For a package or runtime symbol, Rift reads the global API at the release `revision`
 names, or at the version the project's dependencies pin when the request names none.
@@ -402,8 +348,7 @@ A query over the captured inventory answers from partly covered facts. An empty 
 `rift server logs` to inspect missing facts or preparation still in progress.
 
 The proxy returns text by default. Start `rift mcp --output=all` for structured
-results and output schemas. The map and workspace resources then carry both compact text
-and JSON.
+results and output schemas. The map then carries both compact text and JSON.
 
 The [result content reference](/docs/developer/protocol/mcp#result-content) defines the form.
 
@@ -436,15 +381,8 @@ and argument constraints.
 </Accordion>
 <Accordion title="Errors" id="errors">
 
-When a call fails, the agent gets a result marked as an error. Its text lists the failure first,
-then its causes from outermost to innermost. Each entry names its `code` and a `retry` directive.
-
-- `retry never` tells the agent to change its arguments first. `retry same_request` says the same
-  request can succeed later.
-- A `limit_exceeded` failure adds the limit it crossed, `limit source.files: 11 over 10`, so the
-  agent can resize the request.
-- The `retry` of the first entry governs the call. A cause's `retry` says what could be done
-  about that cause.
+Text starts with a short error heading and explains the failure. If indexing is in progress,
+the message says when to try again.
 
 See [tool execution failures](/docs/developer/protocol/mcp#tool-execution-failures) for examples
 and the complete form. The [error registry](/docs/developer/errors) lists registered errors.
@@ -454,24 +392,15 @@ and the complete form. The [error registry](/docs/developer/errors) lists regist
 
 ## Resources
 
-When a result needs more context, the agent can read the local configuration through MCP
-resources or diagnostics through [`rift server logs`](/docs/developer/implementation#server-logs).
-The CLI reads recorded diagnostics directly from storage, with or without a running server:
+### `rift://map` [#resource-map]
 
-<Cards>
-<IconCard id="resource-workspace" title="Workspace" href="/docs/developer/protocol/mcp#resource-workspace" icon={GearIcon}>
+Send `resources/read` with `rift://map` to see project directories, documentation paths,
+and dependencies at the indexed revision. Languages with indexed files or symbols appear by name
+with their counts and settings. The sorted `unused, but can be configured:` list names the rest.
+Open JSON for their effective settings.
 
-`rift://workspace` shows accepted configuration and the source catalog, including which files
-and languages Rift serves.
+<WorkspaceMapExample />
 
-</IconCard>
-<IconCard title="MCP reference" href="/docs/developer/protocol/mcp" icon={BookOpenIcon}>
-
-Complete tool examples, resource fields, limits, and failure behavior.
-
-</IconCard>
-</Cards>
-
-The workspace text lists effective languages with their include and exclude patterns, then
-lists source paths with their languages. Follow the next URI when the catalog spans pages.
-See the [workspace resource](/docs/developer/protocol/mcp#resource-workspace) for an example.
+During setup, run any relevant `rift config set` commands the map recommends from the workspace
+root. Read the map again after an update. Rift refreshes it when it publishes a new index.
+See the [map reference](/docs/developer/protocol/mcp#resource-map) for fields and preparation behavior.

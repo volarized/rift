@@ -1,20 +1,18 @@
 //! Tool failures: the one boundary from a failed tool path to the MCP result.
 //!
 //! A Rift operating failure is a completed result with `isError` set and its text in one block.
-//! A registered failure a tool path raised keeps its [`RiftError`](rift_error::RiftError) up to
-//! that text, which writes its registered identity. Every other failure stays the JSON-RPC error
-//! the tool path returned.
+//! Registered identities and machine guidance are available in client metadata. Other failures
+//! stay the JSON-RPC errors the tool path returned.
 
 use std::fmt;
 
 use rift_protocol::error as wire;
 use rmcp::ErrorData;
 use rmcp::handler::server::tool::IntoCallToolResult;
-use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock};
+use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock, MetaObject};
 use serde::Deserialize as _;
 
-use super::render::{RegisteredFailure, text_of};
-use super::text::TextError;
+use super::render::text_of;
 use crate::failure::{McpFailure, RIFT_ERROR_CODE, WireFailure as _};
 
 /// The error a tool call ended in.
@@ -38,21 +36,22 @@ impl ToolFailure {
     }
 }
 
-/// The text of a registered failure: the typed wire error of `failure` stopped in `phase`, with
-/// its registered identity.
-///
-/// The message is the `Display` form of the registered error: its message with its evidence, then
-/// its action. A failure whose registry entry defines no action writes the message alone.
-fn registered_text(failure: &McpFailure, phase: wire::ErrorPhase) -> Result<String, TextError> {
-    let error = failure.registered();
-    let mut wire = failure.wire_error(phase);
-    if error.action().is_empty() {
-        wire.message = error.detail();
+/// Client-only evidence for a failed tool call.
+const ERROR_METADATA: &str = "rift/error";
+
+fn completed_error(error: &wire::ErrorData, identity: Option<&str>) -> Option<CallToolResponse> {
+    let text = text_of(error).ok()?;
+    let mut payload = serde_json::to_value(error).ok()?;
+    if let Some(identity) = identity {
+        payload
+            .as_object_mut()?
+            .insert("identity".to_owned(), identity.into());
     }
-    text_of(&RegisteredFailure {
-        identity: error.slug().as_str(),
-        error: &wire,
-    })
+    let mut meta = MetaObject::new();
+    meta.0.insert(ERROR_METADATA.to_owned(), payload);
+    let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
+    result.meta = Some(meta);
+    Some(result.into())
 }
 
 impl fmt::Display for ToolFailure {
@@ -95,14 +94,16 @@ impl IntoCallToolResult for ToolFailure {
     /// An operating failure completes with `isError` and its text. Any other failure, or one
     /// whose text cannot be written, stays the JSON-RPC error.
     fn into_call_tool_result(self) -> Result<CallToolResponse, ErrorData> {
-        let text = match &self {
-            Self::Registered(failure, phase) => Some(registered_text(failure, *phase)),
-            Self::Router(error) => Self::operating_failure(error).map(|error| text_of(&error)),
+        let completed = match &self {
+            Self::Registered(failure, phase) => completed_error(
+                &failure.wire_error(*phase),
+                Some(failure.registered().slug().as_str()),
+            ),
+            Self::Router(error) => {
+                Self::operating_failure(error).and_then(|error| completed_error(&error, None))
+            }
         };
-        match text {
-            Some(Ok(text)) => Ok(CallToolResult::error(vec![ContentBlock::text(text)]).into()),
-            Some(Err(_)) | None => Err(self.into()),
-        }
+        completed.ok_or_else(|| self.into())
     }
 }
 

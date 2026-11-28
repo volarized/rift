@@ -33,19 +33,6 @@ pub(crate) fn assert_text_states(tool: &str, result: &CallToolResult) {
 ///
 /// The failure names the JSON path of the missing fact and prints the text.
 fn text_states(tool: &str, result: &CallToolResult) -> Result<(), String> {
-    if tool == GET_SYMBOL_TOOL
-        && result
-            .structured_content
-            .as_ref()
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(serde_json::Map::is_empty)
-    {
-        return if result.content.is_empty() && result.is_error != Some(true) {
-            Ok(())
-        } else {
-            Err("a definite symbol miss must have empty content".to_owned())
-        };
-    }
     let [block] = result.content.as_slice() else {
         return Err(format!(
             "content must be one block, got {:?}",
@@ -87,13 +74,25 @@ fn syntax_elements_summary_text_states(
         .as_array()
         .ok_or("declarations")?;
     for declaration in declarations {
+        let ordinal = declaration["declaration"]
+            .as_u64()
+            .ok_or("facet ordinal")?
+            .saturating_add(1);
+        let symbol = structured["symbol"].as_str().ok_or("symbol ID")?;
+        if !text
+            .lines()
+            .any(|line| line == format!("facet {ordinal} of {symbol}"))
+        {
+            return Err(format!("missing facet {ordinal}"));
+        }
+        if !text.contains("code:\n") || !text.contains("edges:\n") {
+            return Err("missing facet sections".to_owned());
+        }
         source_lines(text, &declaration["source"]["text"], "\t")?;
-        token(text, &declaration["kind"], "declaration kind")?;
-        for element in declaration["syntax"].as_array().ok_or("syntax structure")? {
-            token(text, &element["kind"], "syntax kind")?;
-            let index = element["index"].as_u64().ok_or("syntax index")?;
-            if !text.contains(&format!("index {index}")) {
-                return Err(format!("missing syntax index {index}"));
+        if let Some(edges) = declaration["edges"].as_array() {
+            for edge in edges {
+                token(text, &edge["kind"], "facet edge kind")?;
+                token(text, &edge["symbol"], "facet edge symbol")?;
             }
         }
     }
@@ -176,12 +175,23 @@ fn canonical_text_states(text: &str, structured: &serde_json::Value) -> Result<(
             }
             for edge in edges.as_array().ok_or("$.edges")? {
                 token(text, &edge["kind"], "$.edges.kind")?;
-                token(text, &edge["target"], "$.edges.target")?;
+                token(text, &edge["symbol"], "$.edges.symbol")?;
+                token(text, &edge["direction"], "$.edges.direction")?;
             }
+        }
+    } else if let Some(missing) = structured.get("symbol_not_found") {
+        token(text, &missing["message"], "$.symbol_not_found.message")?;
+        for candidate in missing["alternatives"]
+            .as_array()
+            .ok_or("$.symbol_not_found.alternatives")?
+        {
+            token(text, &candidate["id"], "$.symbol_not_found.alternatives.id")?;
         }
     } else {
         token(text, &structured["id"], "$.id")?;
-        if !text.contains("unavailable") || !structured["reason"].is_string() {
+        if !structured["reason"].is_string()
+            || (!text.contains("unavailable") && !text.contains("Indexing in progress,"))
+        {
             return Err("missing typed symbol unavailability".to_owned());
         }
     }

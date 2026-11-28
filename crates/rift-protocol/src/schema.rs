@@ -1978,15 +1978,15 @@ pub fn declare_error_data_empty_defaults(schema: &mut Schema) {
     );
 }
 
-/// A [`WorkspaceLanguageSummary`](crate::workspace::WorkspaceLanguageSummary) states
+/// A [`MapLanguage`](crate::map::MapLanguage) states
 /// `default: []` on `include` and `exclude`.
-pub fn declare_workspace_language_summary_empty_defaults(schema: &mut Schema) {
-    use crate::workspace::WorkspaceLanguageSummary;
+pub fn declare_map_language_empty_defaults(schema: &mut Schema) {
+    use crate::map::MapLanguage;
     declare_empty_array_defaults(
         schema,
         &[
-            property!(WorkspaceLanguageSummary, include),
-            property!(WorkspaceLanguageSummary, exclude),
+            property!(MapLanguage, include),
+            property!(MapLanguage, exclude),
         ],
     );
 }
@@ -3078,12 +3078,11 @@ mod tests {
     }
 
     #[test]
-    fn workspace_model_empty_defaults_are_declared() {
+    fn map_language_empty_defaults_are_declared() {
         let array = json!([]);
         assert_default_cases(vec![(
-            "WorkspaceLanguageSummary",
-            serde_json::to_value(schema_for!(crate::workspace::WorkspaceLanguageSummary))
-                .expect("schema"),
+            "MapLanguage",
+            serde_json::to_value(schema_for!(crate::map::MapLanguage)).expect("schema"),
             vec![("include", array.clone()), ("exclude", array.clone())],
         )]);
     }

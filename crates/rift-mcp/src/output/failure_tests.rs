@@ -53,16 +53,19 @@ fn an_operating_failure_completes_as_an_error_result_with_its_text() {
     assert_eq!(
         block.text,
         [
-            "2 errors",
-            "\tlimit_exceeded | retry never",
-            "\t\tthe request crosses a limit",
-            "\t\tlimit source.files: 11 over 10",
-            "\tstorage_failure | retry same_request",
-            "\t\tthe store refused",
+            "error - limit exceeded",
+            "the request crosses a limit",
+            "limit source.files: 11 over 10",
+            "cause - storage failure",
+            "the store refused",
             "",
         ]
         .join("\n")
     );
+    let metadata = &result.meta.expect("client evidence").0["rift/error"];
+    assert_eq!(metadata["code"], "limit_exceeded");
+    assert_eq!(metadata["retry"], "never");
+    assert_eq!(metadata["causes"][0]["retry"], "same_request");
 }
 
 /// The only text block of the completed error result `failure` ends in.
@@ -81,17 +84,15 @@ fn completed_text(failure: ToolFailure) -> String {
 }
 
 #[test]
-fn a_registered_failure_writes_its_message_and_action_then_its_identity() {
+fn a_registered_failure_writes_its_message_and_action() {
     let failure = errors::ranking::query_empty()
         .mcp()
         .tool_failure(ErrorPhase::Read);
     assert_eq!(
         completed_text(failure),
         [
-            "1 error",
-            "\tinvalid_request | retry never",
-            "\t\tquery is empty; provide query text and resend the request",
-            "\t\trift.ranking.query_empty",
+            "error - invalid request",
+            "query is empty; provide query text and resend the request",
             "",
         ]
         .join("\n")
@@ -110,19 +111,12 @@ fn a_registered_failure_without_an_action_writes_its_message_alone() {
     let failure = McpFailure::new(error).tool_failure(ErrorPhase::Read);
     assert_eq!(
         completed_text(failure),
-        [
-            "1 error",
-            "\tinvalid_request | retry never",
-            "\t\tquery is empty",
-            "\t\trift.ranking.query_empty",
-            "",
-        ]
-        .join("\n")
+        ["error - invalid request", "query is empty", "",].join("\n")
     );
 }
 
 #[test]
-fn a_registered_failure_writes_its_causes_after_its_identity() {
+fn a_registered_failure_keeps_its_causes_flat() {
     let error = errors::index::workspace_syntax()
         .path(std::path::Path::new("app.jsx"))
         .cause(
@@ -144,17 +138,15 @@ fn a_registered_failure_writes_its_causes_after_its_identity() {
     assert_eq!(cause.slug().as_str(), "rift.syntax.source_too_large");
     let text = completed_text(McpFailure::new(error).tool_failure(ErrorPhase::Read));
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines[0], "2 errors", "{text}");
-    assert_eq!(lines[1], "\tlimit_exceeded | retry never", "{text}");
-    assert!(lines[2].starts_with("\t\tsyntax analysis failed"), "{text}");
-    assert!(lines[2].contains("app.jsx"), "{text}");
-    assert_eq!(lines[3], "\t\trift.index.workspace_syntax", "{text}");
-    assert_eq!(lines[4], "\tlimit_exceeded | retry never", "{text}");
+    assert_eq!(lines[0], "error - limit exceeded", "{text}");
+    assert!(lines[1].starts_with("syntax analysis failed"), "{text}");
+    assert!(lines[1].contains("app.jsx"), "{text}");
+    assert_eq!(lines[2], "cause - limit exceeded", "{text}");
     assert!(
-        lines[5].contains("source bytes 2 exceed accepted limit 1"),
+        lines[3].contains("source bytes 2 exceed accepted limit 1"),
         "{text}"
     );
-    assert_eq!(lines.len(), 6, "{text}");
+    assert_eq!(lines.len(), 4, "{text}");
 }
 
 #[test]
@@ -256,10 +248,15 @@ fn every_registered_error_served_by_a_tool_path_completes_as_an_execution_failur
         assert_eq!(result.structured_content, None, "{slug}");
         assert_eq!(result.content.len(), 1, "{slug}");
         let error = RiftError::new(ErrorSlug::new(slug), "message", "action", Vec::new());
-        let text = completed_text(McpFailure::new(error).tool_failure(ErrorPhase::Read));
-        assert!(
-            text.lines().any(|line| line == format!("\t\t{slug}")),
-            "{slug} writes its identity: {text}"
-        );
+        let Ok(CallToolResponse::Complete(registered)) = McpFailure::new(error)
+            .tool_failure(ErrorPhase::Read)
+            .into_call_tool_result()
+        else {
+            panic!("{slug} stays a registered protocol error");
+        };
+        let metadata = registered.meta.expect("registered error metadata");
+        assert_eq!(metadata.0["rift/error"]["identity"], *slug);
+        let text = &registered.content[0].as_text().expect("failure text").text;
+        assert!(!text.contains(slug), "{text}");
     }
 }

@@ -901,7 +901,7 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
     );
     assert_eq!(
         answer["edges"],
-        json!([{"kind":"contains", "target": target}]),
+        json!([{"direction":"outgoing", "kind":"contains", "symbol": target}]),
         "{answer:#}"
     );
     assert!(answer.get("documentation").is_none(), "{answer:#}");

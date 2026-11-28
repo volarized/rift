@@ -11,9 +11,9 @@ mod hermetic_search;
 #[allow(dead_code)]
 mod workspace_client;
 
-use rmcp::model::ReadResourceRequestParams;
-use serde_json::Value;
-use workspace_client::{TestResult, resource_json, served_workspace};
+use rmcp::model::{ErrorCode, ReadResourceRequestParams};
+use serde_json::{Value, json};
+use workspace_client::{TestResult, resource_json, resource_text, served_workspace};
 
 /// Reads one resource URI through the client and returns its JSON body.
 async fn resource_body(
@@ -47,7 +47,7 @@ async fn the_map_resource_answers_compact_text_then_json() -> TestResult {
     };
     assert_eq!(uri, "rift://map");
     assert_eq!(mime_type.as_deref(), Some("text/plain"));
-    assert!(text.contains("rust | 1 file"), "{text}");
+    assert!(text.contains("\trust: 1 file | 1 symbol\n"), "{text}");
     let body = resource_json(&answer, "rift://map")?;
     assert!(body.is_object(), "{body}");
 
@@ -133,24 +133,6 @@ async fn an_unknown_query_string_on_the_map_uri_is_refused() -> TestResult {
         .await
         .expect_err("a query string on rift://map names no resource");
     assert!(error.to_string().contains("rift://map?page=0"), "{error}");
-
-    client.cancel().await?;
-    server_task.await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn declared_resources_lists_map() -> TestResult {
-    let (_directory, client, server_task) =
-        served_workspace(&[("lib.rs", "pub fn beacon() {}\n")], None).await?;
-
-    let resources = client.list_all_resources().await?;
-    assert!(
-        resources
-            .iter()
-            .any(|resource| resource.uri == "rift://map"),
-        "{resources:#?}"
-    );
 
     client.cancel().await?;
     server_task.await?;
@@ -276,5 +258,145 @@ async fn the_map_lists_context_packages_and_follows_the_lockfile() -> TestResult
 
     client.cancel().await?;
     server_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_map_is_listed_and_previous_workspace_uris_are_refused() -> TestResult {
+    let (_directory, client, server_task) =
+        served_workspace(&[("lib.rs", "pub fn beacon() {}\n")], None).await?;
+    let listed = client.list_all_resources().await?;
+    assert_eq!(
+        listed
+            .iter()
+            .map(|resource| resource.uri.as_str())
+            .collect::<Vec<_>>(),
+        ["rift://map"]
+    );
+    assert!(client.list_all_resource_templates().await?.is_empty());
+
+    for uri in [
+        "rift://workspace",
+        "rift://workspace?page=2&max_results=10",
+        "rift://workspace/local@docs",
+    ] {
+        let refused = client
+            .read_resource(ReadResourceRequestParams::new(uri))
+            .await
+            .expect_err("unpublished URI");
+        let rmcp::ServiceError::McpError(error) = refused else {
+            return Err(format!("{uri}: expected MCP error: {refused:?}").into());
+        };
+        assert_eq!(error.code, ErrorCode::RESOURCE_NOT_FOUND, "{uri}");
+    }
+
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn map_answers_both_formats_with_totals_and_effective_settings() -> TestResult {
+    let configuration = "[languages.rust]\ninclude = [\"src/**/*.rs\"]\nexclude = [\"src/generated/**\"]\n\
+        [languages.rust.lsp]\ncommand = \"rust-analyzer\"\n";
+    let (_directory, client, server_task) = served_workspace(
+        &[
+            ("src/lib.rs", "pub fn beacon() {}\n"),
+            ("src/generated/skip.rs", "pub fn ignored() {}\n"),
+            ("notes.txt", "beacon\n"),
+        ],
+        Some(configuration.to_owned()),
+    )
+    .await?;
+
+    let uri = "rift://map";
+    let answer = client
+        .read_resource(ReadResourceRequestParams::new(uri))
+        .await?;
+    assert_eq!(answer.contents.len(), 2);
+    let compact = resource_text(&answer, uri)?;
+    let body = resource_json(&answer, uri)?;
+    assert_eq!(
+        body["configuration_revision"].as_str().map(str::len),
+        Some(8)
+    );
+    assert_eq!(body["revision"].as_str().map(str::len), Some(8));
+    let languages = body["languages"]
+        .as_array()
+        .ok_or("map reports indexed and unused languages")?;
+    let indexed = |value: &Value| {
+        value["files"].as_u64().is_some_and(|count| count > 0)
+            || value["symbols"].as_u64().is_some_and(|count| count > 0)
+    };
+    let order = |value: &Value| (!indexed(value), value["language"].to_string());
+    assert!(languages.is_sorted_by_key(order), "{languages:?}");
+    let rust = languages
+        .iter()
+        .find(|language| language["language"] == "rust")
+        .ok_or("the configured Rust entry is reported")?;
+    assert_eq!(
+        rust,
+        &json!({
+            "language": "rust", "files": 1, "symbols": 1, "enabled": true, "syntax": true,
+            "execution": false, "include": ["src/**/*.rs"], "exclude": ["src/generated/**"],
+            "lsp": {"process": "rust", "state": "stopped"}
+        })
+    );
+    assert!(compact.starts_with("workspace map\n"), "{compact}");
+    assert!(
+        compact.contains(concat!(
+            "\trust: 1 file | 1 symbol\n",
+            "\t\tinclude: src/**/*.rs\n",
+            "\t\texclude: src/generated/**\n",
+        )),
+        "{compact}"
+    );
+    assert!(compact.contains("\t\tlsp: rust | stopped\n"), "{compact}");
+    let unused_names = languages
+        .iter()
+        .filter(|language| !indexed(language))
+        .filter_map(|language| language["language"].as_str())
+        .collect::<Vec<_>>();
+    assert!(!unused_names.is_empty());
+    assert!(compact.contains(&format!(
+        "\tunused, but can be configured: [{}]\n",
+        unused_names.join(", ")
+    )));
+    assert!(!compact.contains("source"), "{compact}");
+    assert!(body.get("source").is_none(), "{body}");
+    assert!(body.get("pagination").is_none(), "{body}");
+
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_map_refuses_after_root_is_removed() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+    std::fs::write(
+        directory.path().join("rift.toml"),
+        hermetic_search::HERMETIC_TABLES,
+    )?;
+    let (client, server_task) = workspace_client::served_root(directory.path()).await?;
+    std::fs::remove_dir_all(directory.path())?;
+
+    let refused = client
+        .read_resource(ReadResourceRequestParams::new("rift://map"))
+        .await
+        .expect_err("a removed workspace root must refuse cached resource reads");
+    let rmcp::ServiceError::McpError(error) = refused else {
+        return Err(format!("expected an MCP error: {refused}").into());
+    };
+    assert_eq!(
+        error.data.as_ref().and_then(|data| data.get("code")),
+        Some(&json!("resource_not_found")),
+        "{error:?}"
+    );
+
+    client.cancel().await?;
+    server_task.await?;
     Ok(())
 }

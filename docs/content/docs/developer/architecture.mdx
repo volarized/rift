@@ -437,10 +437,8 @@ then owns scheduling, caching, and invalidation. MCP requests do not assemble or
 composition. Composition controls data flow and provider selection. It cannot establish
 Contribution equivalence or `SymbolRecord` identity.
 
-The workspace resource assigns each provider a stable
-[`ProviderId`](/docs/developer/protocol/reference#ProviderId) and reports its lifecycle state. A
-provider derives an immutable Contribution collection from one tree revision, then publishes the
-collection atomically.
+Each provider has a stable [`ProviderId`](/docs/developer/protocol/reference#ProviderId). It
+derives an immutable Contribution collection from one tree revision and publishes it atomically.
 
 While a provider catches up after a change, requests may serve its previous revision. The server
 logs `stale_index` with the two tree revision digests. A provider with no usable revision

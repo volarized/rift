@@ -412,7 +412,8 @@ pub(crate) fn failed_call(
 /// Reads the failure of an error result.
 ///
 /// Requires `is_error == Some(true)`, no structured content, and exactly one text block.
-/// Line 1 is `N error(s)`; line 2 is the first entry head `  <code> | retry <directive>`;
+/// Client metadata carries the code and retry directive. For older responses,
+/// line 1 is `N error(s)`; line 2 is the first entry head `  <code> | retry <directive>`;
 /// line 3 is its message at 4 spaces, on one line.
 pub(crate) fn tool_failure(result: &CallToolResult) -> TestResult<ToolFailure> {
     if result.is_error != Some(true) {
@@ -429,6 +430,25 @@ pub(crate) fn tool_failure(result: &CallToolResult) -> TestResult<ToolFailure> {
         .ok_or("the content block must be text")?
         .text
         .clone();
+    if let Some(metadata) = result
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.0.get("rift/error"))
+    {
+        let code = serde_json::from_value(metadata["code"].clone())?;
+        let retry = serde_json::from_value(metadata["retry"].clone())?;
+        let message = text
+            .lines()
+            .nth(1)
+            .ok_or("the failure has no message")?
+            .to_owned();
+        return Ok(ToolFailure {
+            code,
+            message,
+            retry,
+            text,
+        });
+    }
     let mut lines = text.lines();
     let title = lines.next().ok_or("the error text is empty")?;
     if !failure_title(title) {

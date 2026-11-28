@@ -579,9 +579,8 @@ class FailureCause(NamedTuple):
 class ToolFailure(Exception):
     """A Rift operating failure returned as a completed tool result with `isError`.
 
-    `text` is the raw content. `diagnostics` keeps the lines of the first entry
-    after its message and limit line as raw text, without the two-level indent.
-    `identity` is the registered identity a registered failure writes last, else empty.
+    `text` is the raw content. `diagnostics` keeps the diagnostic lines as written.
+    `identity` is the registered error identity when the server supplies one.
     """
 
     def __init__(
@@ -619,8 +618,60 @@ def unescape_message(line: str) -> str:
     return FAILURE_ESCAPE.sub(replace, line)
 
 
+def parse_failure_metadata(
+    tool: str, text: str, metadata: dict[str, object]
+) -> ToolFailure:
+    """Read a completed failure's client metadata."""
+    error = object_value(metadata["rift/error"], "Rift failure metadata")
+    limit = error.get("limit")
+    evidence = object_value(limit, "failure limit") if limit is not None else None
+    parsed_limit = (
+        FailureLimit(
+            str(evidence["field"]),
+            int(str(evidence["required"])),
+            int(str(evidence["limit"])),
+        )
+        if evidence is not None
+        else None
+    )
+    causes: list[FailureCause] = []
+    for item in array_value(error.get("causes", []), "failure causes"):
+        cause = object_value(item, "failure cause")
+        causes.append(
+            FailureCause(str(cause["code"]), str(cause["message"]), str(cause["retry"]))
+        )
+    lines = text.splitlines()
+    require(len(lines) >= 2, f"{tool} failure lacks a message: {text!r}")
+    supplements = lines[2:]
+    diagnostics = [
+        line
+        for line in supplements[
+            : next(
+                (
+                    index
+                    for index, line in enumerate(supplements)
+                    if line.startswith("cause - ")
+                ),
+                len(supplements),
+            )
+        ]
+        if not line.startswith("limit ")
+    ]
+    return ToolFailure(
+        tool,
+        text,
+        str(error["code"]),
+        str(error["message"]),
+        str(error["retry"]),
+        parsed_limit,
+        causes,
+        diagnostics,
+        str(error.get("identity", "")),
+    )
+
+
 def parse_failure(tool: str, text: str) -> ToolFailure:
-    """Parse the failure text of a tool result; the only place that decodes it.
+    """Parse the failure text returned by older Rift binaries.
 
     Line 1 is the title `N error(s)`. Each entry is a head line at one level,
     `<code> | retry <directive>`, then lines at two levels. A level is one tab.
@@ -743,14 +794,15 @@ class Client:
         async with asyncio.timeout(self.call_seconds):
             result = await self.session.call_tool(name, arguments)
         if result.is_error:
-            raise parse_failure(
-                name,
-                "\n".join(
-                    block.text
-                    for block in result.content
-                    if isinstance(block, types.TextContent)
-                ),
+            text = "\n".join(
+                block.text
+                for block in result.content
+                if isinstance(block, types.TextContent)
             )
+            metadata = result.meta or {}
+            if "rift/error" in metadata:
+                raise parse_failure_metadata(name, text, metadata)
+            raise parse_failure(name, text)
         answer = object_value(result.structured_content, name)
         require(
             len(json.dumps(answer).encode()) <= MESSAGE_BYTES_MAX,

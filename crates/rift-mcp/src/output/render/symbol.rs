@@ -253,7 +253,19 @@ pub(super) fn canonical(
 ) -> Result<(), TextError> {
     match result {
         GetSymbolResult::Found(found) => found_symbol(out, found),
-        GetSymbolResult::Missing { .. } => Ok(()),
+        GetSymbolResult::Missing {
+            symbol_not_found, ..
+        } => {
+            out.raw_line(0, &symbol_not_found.message)?;
+            out.raw_line(0, "Please check you're passing the symbol name correctly.")?;
+            if !symbol_not_found.alternatives.is_empty() {
+                out.raw_line(0, "Here are some closest matches:")?;
+                for candidate in &symbol_not_found.alternatives {
+                    out.raw_line(0, &format!("- {}", candidate.id.as_str()))?;
+                }
+            }
+            Ok(())
+        }
         GetSymbolResult::Unavailable {
             id,
             revision,
@@ -278,6 +290,9 @@ fn found_symbol(
         .as_ref()
         .ok_or(TextError::Unsupported("exact symbol without an identity"))?;
     out.raw_line(0, id.as_str())?;
+    if let Some(page) = layout::page_fact(&found.pagination) {
+        out.raw_line(0, &page)?;
+    }
     let total = found.pagination.total;
     let offset = found.pagination.offset();
     for (index, declaration) in found.declarations.iter().enumerate() {
@@ -290,12 +305,19 @@ fn found_symbol(
         out.raw_line(0, "edges:")?;
         let mut previous = None;
         for edge in edges {
-            let kind = edge.kind.0.as_str();
-            if previous != Some(kind) {
-                layout::entry(out, 0, &format!("{kind}:"))?;
-                previous = Some(kind);
+            if previous != Some(edge.direction) {
+                let title = match edge.direction {
+                    rift_protocol::read::TraversalDirection::Incoming => "incoming:",
+                    rift_protocol::read::TraversalDirection::Outgoing => "outgoing:",
+                };
+                layout::entry(out, 0, title)?;
+                previous = Some(edge.direction);
             }
-            layout::entry(out, 1, edge.target.as_str())?;
+            layout::entry(
+                out,
+                1,
+                &format!("{}: {}", edge.kind.0, edge.symbol.as_str()),
+            )?;
         }
     }
     let mut lines = Lines::new(out, 0, 1);
@@ -316,9 +338,6 @@ fn found_symbol(
                 .first()
                 .and_then(|declaration| declaration.binding.path.as_ref()),
         )?;
-    }
-    if let Some(page) = layout::page_fact(&found.pagination) {
-        lines.line(0, &page)?;
     }
     layout::selected_revision(out, Some(&found.revision))
 }

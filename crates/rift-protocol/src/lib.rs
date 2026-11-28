@@ -25,6 +25,7 @@ pub mod identity;
 pub mod index;
 pub mod lock;
 pub mod map;
+pub mod mcp_facets;
 mod mcp_projection;
 pub mod mcp_symbol;
 pub mod message;
@@ -39,7 +40,6 @@ pub mod search_read;
 pub mod source;
 pub mod source_read;
 pub mod symbol_read;
-pub mod workspace;
 
 mod edge_projection;
 mod stored_edge;

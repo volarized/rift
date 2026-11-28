@@ -120,7 +120,7 @@ When the server builds a tool result, it renders compact text from the typed ans
 `content` and serializes the same answer into `structuredContent`. The text writer enforces
 a byte limit and refuses an answer that crosses it.
 
-The map and workspace resources each carry compact `text/plain` followed by
+The map carries compact `text/plain` followed by
 `application/json`. Direct HTTP access and `rift mcp --output=all` return both
 representations. The default `rift mcp` output returns the compact text.
 
@@ -464,10 +464,8 @@ the path-independent syntax facts, and the index releases them when it takes the
 read parses the captured bytes again under the same provider and syntax bounds, once per file per
 answer, and groups the syntax structure by declaration.
 
-The [`rift://workspace`](/docs/developer/protocol/mcp#resource-workspace) resource projects only
-the requested page from published visible file digests. It performs no whole-tree capture per
-page. The completed catalog includes unclassified and disabled-language files as well as files
-whose syntax was refused.
+The [`rift://map`](/docs/developer/protocol/mcp#resource-map) resource reads the published map.
+It carries the index revision and the effective language settings and counts from that publication.
 
 The process-owned content cache holds weak references to captured bytes and path-independent
 syntax facts. Its key includes the full content digest, language provider, and parse limits.

@@ -8,6 +8,8 @@ use rift_protocol::symbol_read::GetSymbolParams as ExactSymbolParams;
 
 mod projections;
 
+pub(in crate::server) use projections::project_facets;
+
 impl RiftMcp {
     /// Reads a symbol and its requested sections from one selected revision.
     pub(in crate::server) async fn read_mcp_symbol(
@@ -64,7 +66,7 @@ impl RiftMcp {
     pub(in crate::server) async fn global_facets(
         &self,
         params: &rift_protocol::read::FacetsParams,
-    ) -> Result<Json<rift_protocol::read::FacetsResult>, super::ToolFailure> {
+    ) -> Result<Json<rift_protocol::mcp_facets::FacetsResult>, super::ToolFailure> {
         let deadline = self.request_deadline().await;
         let resolved = self
             .published_workspace(super::wire::ErrorPhase::Read, deadline)
@@ -84,13 +86,13 @@ impl RiftMcp {
                 )
             });
         }
-        within_deadline(
-            deadline,
-            "facets",
-            self.global.symbol_kinds(&configuration, &selected),
-        )
-        .await
-        .map(Json)
+        let client =
+            within_deadline(deadline, "facets", self.global.client(&configuration)).await?;
+        let facets =
+            within_deadline(deadline, "facets", Box::pin(client.facets(&selected))).await?;
+        let mut facets = rift_protocol::mcp_facets::FacetsResult::from(facets);
+        projections::attach_release_facet_edges(&client, deadline, &mut facets).await;
+        Ok(Json(facets))
     }
 
     async fn global_mcp_symbol(
@@ -141,7 +143,7 @@ impl super::ReadAnswer for GetSymbolResult {
     fn warnings_mut(&mut self) -> &mut Vec<super::ReadWarning> {
         match self {
             Self::Found(found) => &mut found.warnings,
-            Self::Missing { warnings } | Self::Unavailable { warnings, .. } => warnings,
+            Self::Missing { warnings, .. } | Self::Unavailable { warnings, .. } => warnings,
         }
     }
 }
@@ -240,7 +242,7 @@ mod tests {
         assert_eq!(source.span.range, declaration.binding.range);
         assert_eq!(source.span.range.start, "export ".len() as u64);
         assert_eq!(source.text, "function known(x: number) { return x; }");
-        assert!(found.edges.is_none());
+        assert!(found.edges.is_some());
         assert_eq!(accepted, server.read_mcp_symbol(params.clone()).await?.0);
 
         let publication = Arc::clone(&current.published);
@@ -269,12 +271,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exact_symbol_adds_unique_outgoing_edges_and_honors_exclusions() -> TestResult {
+    async fn exact_symbol_adds_unique_edges_in_both_directions_and_honors_exclusions() -> TestResult
+    {
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), "")?;
         std::fs::write(
             directory.path().join("index.ts"),
-            "export function helper() { return 1; }\nexport function known() { return helper() + helper(); }\n",
+            "export function helper() { return 1; }\nexport function known() { return helper() + helper(); }\nexport function caller() { return known(); }\n",
         )?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
@@ -292,10 +295,34 @@ mod tests {
         assert_eq!(
             edges
                 .iter()
-                .filter(|edge| edge.kind.0 == "calls" && edge.target.as_str().ends_with("/helper"))
+                .filter(|edge| edge.kind.0 == "calls" && edge.symbol.as_str().ends_with("/helper"))
                 .count(),
             1,
             "repeated calls share a target and kind: {edges:#?}"
+        );
+        assert!(
+            edges.iter().any(|edge| edge.kind.0 == "calls"
+                && edge.direction == rift_protocol::read::TraversalDirection::Incoming
+                && edge.symbol.as_str().ends_with("/caller")),
+            "{edges:#?}"
+        );
+
+        let facets = server
+            .read_facets(rift_protocol::read::FacetsParams::of(request()?.id))
+            .await?
+            .0;
+        let edges = &facets.declarations[0].edges;
+        assert!(
+            edges.iter().any(|edge| edge.kind.0 == "calls"
+                && edge.direction == rift_protocol::read::TraversalDirection::Outgoing
+                && edge.symbol.as_str().ends_with("/helper")),
+            "{edges:#?}"
+        );
+        assert!(
+            !edges
+                .iter()
+                .any(|edge| edge.symbol.as_str().ends_with("/caller")),
+            "{edges:#?}"
         );
         Ok(())
     }
