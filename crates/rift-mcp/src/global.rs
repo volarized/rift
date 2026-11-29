@@ -1067,10 +1067,9 @@ impl CalleeDeclarations {
 /// Returns the decoded declaration path used for identifier ranking.
 fn symbol_qualified_name(identity: &SymbolId) -> Result<String, RiftError> {
     let parsed =
-        rift_protocol::identity::SymbolIdentity::parse(identity.as_str()).map_err(|error| {
+        rift_protocol::identity::SymbolIdentity::parse(identity.as_str()).map_err(|_| {
             errors::mcp::project_hit_identity_undecodable()
                 .hit(&identity.0)
-                .cause(error)
                 .error()
         })?;
     Ok(parsed.qualified_path().join("/"))

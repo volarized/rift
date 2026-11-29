@@ -2572,11 +2572,11 @@ async fn exact_symbol_request_carries_one_immutable_id_and_no_query_selectors() 
     use rift_protocol::read::SymbolId;
     use rift_protocol::symbol_read::{GetSymbolParams, GetSymbolResult};
     let id =
-        SymbolId::parse("rift://symbol/cargo/demo/rust/demo/Thing").expect("canonical fixture");
+        SymbolId::parse("rift://symbol/cargo/demo/rust/demo#Thing").expect("canonical fixture");
     let request: GetSymbolParams =
         serde_json::from_value(serde_json::json!({"id":id})).expect("request");
     for answer in [
-        serde_json::json!({"outcome":"found","symbol":{"id":id,"language":"rust","name":"Thing","kind":"struct","origin":{"source_kind":"synthetic"}},"revision":"rift://revision/cargo/crates.io/demo@1.0.0","declarations":[],"warnings":[]}),
+        serde_json::json!({"outcome":"found","symbol":{"id":id,"registry":"crates.io","language":"rust","name":"Thing","kind":"struct","origin":{"source_kind":"synthetic"}},"revision":"rift://revision/cargo/crates.io/demo@1.0.0","declarations":[],"warnings":[]}),
         serde_json::json!({"outcome":"missing","symbol_not_found":{"id":id,"alternatives":[]},"revision":"rift://revision/cargo/crates.io/demo@1.0.0","warnings":[]}),
         serde_json::json!({"outcome":"unavailable","id":id,"reason":"exact_release","warnings":[]}),
     ] {

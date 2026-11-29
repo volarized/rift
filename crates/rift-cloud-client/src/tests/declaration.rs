@@ -8,7 +8,7 @@ use rift_protocol::{
 };
 use serde_json::{Value, json};
 
-const DECLARATION: &str = "rift://symbol/cargo/crates.io/demo/rust/demo";
+const DECLARATION: &str = "rift://symbol/cargo/demo/rust/demo#demo";
 const UNIT: &str = "rift://source/cargo/crates.io/demo/src/first.rs";
 const RELEASE: &str = "rift://revision/cargo/crates.io/demo@1.0.0";
 

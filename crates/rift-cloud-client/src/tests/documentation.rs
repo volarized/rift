@@ -201,7 +201,7 @@ async fn native_http_stored_context_refuses_wrong_targets_revisions_and_duplicat
         ),
         (
             "/documentation/references/0/reference/target",
-            json!("rift://symbol/cargo/crates.io/other/rust/other"),
+            json!("rift://symbol/cargo/other/rust/other#item"),
         ),
         (
             "/documentation/references/0/documentation/source/origin/package/name",
@@ -379,7 +379,7 @@ async fn symbol_context_matches_requested_symbol_and_revision() {
         ("/documentation/documentation_revision", json!("abcdef01")),
         (
             "/documentation/references/0/reference/target",
-            json!("rift://symbol/cargo/crates.io/other/rust/other"),
+            json!("rift://symbol/cargo/other/rust/other#item"),
         ),
         (
             "/documentation/references/0/documentation/source/origin/package/name",

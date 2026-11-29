@@ -245,7 +245,7 @@ fn check_search_examples(examples: &Map<String, Value>) -> TestResult<()> {
     assert_eq!(rows.len(), 5, "{table}");
     assert!(
         rows.iter()
-            .any(|row| row.contains("<rift://symbol/local/rust/example_project/config/Config>")),
+            .any(|row| row.contains("<rift://symbol/local/rust/example_project/config#Config>")),
         "{table}"
     );
     assert!(
@@ -650,7 +650,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         ("incoming", "load_default_config"),
         ("outgoing", "parse_config"),
     ] {
-        let id = format!("rift://symbol/local/rust/example_project/config/{endpoint}");
+        let id = format!("rift://symbol/local/rust/example_project/config#{endpoint}");
         assert!(
             edges.iter().any(|edge| {
                 edge["direction"] == direction && edge["kind"] == "calls" && edge["symbol"] == id
@@ -692,7 +692,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         "{facets}"
     );
     assert!(facet.lines().any(|line| line == "code:"), "{facets}");
-    let edge_text = "calls: rift://symbol/local/rust/example_project/config/parse_config";
+    let edge_text = "calls: rift://symbol/local/rust/example_project/config#parse_config";
     assert!(facet.lines().any(|line| line == "edges:"), "{facets}");
     assert!(
         facet.lines().any(|line| line.trim() == edge_text),

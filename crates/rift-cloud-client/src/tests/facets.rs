@@ -2,7 +2,7 @@ use super::*;
 use rift_protocol::read::{FACETS_SOURCE_BYTES_MAX, FacetsParams, FacetsResult, SymbolId};
 use serde_json::{Value, json};
 
-const SYMBOL: &str = "rift://symbol/cargo/crates.io/demo/rust/demo/beacon";
+const SYMBOL: &str = "rift://symbol/cargo/demo/rust/demo#beacon";
 const UNIT: &str = "rift://source/cargo/crates.io/demo/src/lib.rs";
 const RELEASE: &str = "rift://revision/cargo/crates.io/demo@1.0.0";
 
@@ -116,7 +116,7 @@ async fn facets_requests_outside_the_served_form_refuse_before_any_request() {
     let cases = [
         (
             "symbol",
-            FacetsParams::of(SymbolId("rift://symbol/local/rust/demo/beacon".to_owned())),
+            FacetsParams::of(SymbolId("rift://symbol/local/rust/demo#beacon".to_owned())),
         ),
         (
             "revision",
@@ -230,7 +230,7 @@ async fn facets_breaking_the_contract_refuse_as_invalid_responses() {
                 json!("rift://source/cargo/crates.io/other/src/lib.rs");
         }),
         ("another symbol", |answer| {
-            answer["symbol"] = json!("rift://symbol/cargo/crates.io/demo/rust/demo/helper_beacon");
+            answer["symbol"] = json!("rift://symbol/cargo/demo/rust/demo#helper_beacon");
         }),
         ("source shorter than its range", |answer| {
             answer["declarations"][0]["syntax"][1]["source"] = json!("beaco");

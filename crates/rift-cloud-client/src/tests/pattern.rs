@@ -15,7 +15,7 @@ const FILE_SIZE: u64 = 64;
 
 fn pattern_hit_json(unit: &str, start: u64) -> Value {
     let mut symbol = symbol_json("demo", "first");
-    symbol["id"] = json!(pattern_symbol_identity("demo", "crates.io", "rust"));
+    symbol["id"] = json!(pattern_symbol_identity("demo", "rust"));
     json!({
         "package": package_json("demo"), "unit": unit,
         "range": {"start": start, "end": start + 4}, "line": 2, "size": FILE_SIZE,
@@ -23,11 +23,11 @@ fn pattern_hit_json(unit: &str, start: u64) -> Value {
     })
 }
 
-fn pattern_symbol_identity(package: &str, registry: &str, language: &str) -> String {
+fn pattern_symbol_identity(package: &str, language: &str) -> String {
     rift_protocol::identity::SymbolIdentity::new(
         rift_protocol::identity::SymbolOwner::Package {
             manager: "cargo".to_owned(),
-            registry: registry.to_owned(),
+            registry: "crates.io".to_owned(),
             name: package.to_owned(),
         },
         rift_protocol::read::Language::from_identity_segment(language).expect("fixture language"),
@@ -430,28 +430,46 @@ fn test_pattern_declarations_validate_canonical_owner_and_language() {
             .and_then(|declaration| declaration.symbol.id.as_deref())
     );
 
-    let invalid_ids = [
-        "not-an-identity".to_owned(),
-        "rift://symbol/rust/cargo/demo/src/first.rs/demo".to_owned(),
-        pattern_symbol_identity("other", "crates.io", "rust"),
-        pattern_symbol_identity("demo", "other.example", "rust"),
-        pattern_symbol_identity("demo", "crates.io", "typescript"),
+    let invalid_identities = [
+        ("symbol_identity", "not-an-identity".to_owned(), "crates.io"),
+        (
+            "symbol_identity",
+            "rift://symbol/rust/cargo/demo/src/first.rs/demo".to_owned(),
+            "crates.io",
+        ),
+        (
+            "symbol_identity",
+            pattern_symbol_identity("other", "rust"),
+            "crates.io",
+        ),
+        (
+            "registry",
+            pattern_symbol_identity("demo", "rust"),
+            "other.example",
+        ),
+        (
+            "symbol_identity",
+            pattern_symbol_identity("demo", "typescript"),
+            "crates.io",
+        ),
     ];
-    for id in invalid_ids {
+    for (field, id, registry) in invalid_identities {
         let mut invalid_page = page.clone();
-        invalid_page["items"][0]["declaration"]["symbol"]["id"] = json!(id);
+        let symbol = &mut invalid_page["items"][0]["declaration"]["symbol"];
+        symbol["id"] = json!(id);
+        symbol["registry"] = json!(registry);
         assert_registered_field(
             &check(&request, &capabilities, invalid_page.clone(), None)
                 .expect_err("invalid canonical declaration refused"),
             "rift.client.response_invalid",
-            "symbol_identity",
+            field,
         );
         let invalid_hit: PackagePatternHit =
             serde_json::from_value(invalid_page["items"][0].clone()).expect("pattern hit fixture");
         assert_registered_field(
             &PackagePatternMatch::try_from(&invalid_hit).expect_err("invalid declaration refused"),
             "rift.client.response_invalid",
-            "symbol_identity",
+            field,
         );
     }
     let mut missing = page;
