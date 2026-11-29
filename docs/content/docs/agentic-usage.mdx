@@ -60,6 +60,32 @@ entry alone. A workspace already carrying a `rift` entry written by `rift instal
 second proxy beside the plugin's. Both reach the same workspace server. Keep one: remove the
 project entry or disable the plugin for that project.
 
+## Index maintenance
+
+Build the source and documentation index before the agent's first read.
+
+```sh
+rift index sync --initial
+rift index info
+```
+
+`--initial` keeps unchanged rows. `--full` rewrites the rows and reanalyzes the selected
+Git revisions. Both select three revisions per worktree or release window by default.
+Set `--max-revisions` to change that limit. Pass `--background` to detach the sync.
+`rift index info` shows whether a sync is running, the index size for each worktree,
+and symbol and edge counts from the last recorded index publication. Counts are unknown
+until the server or a sync publishes them. Sync needs the workspace's write lock.
+A detached sync writes errors to `.rift/index-sync.log`.
+
+```sh
+rift index prune --all --revisions=3
+```
+
+This trims history outside the selected windows across the repository's shared
+store and worktree stores. Add `--only-worktrees` to trim only history stored in
+linked worktrees. The history provider can fill older revisions again if its
+configured `max_revisions` is larger.
+
 ## What the skill teaches
 
 The generated `SKILL.md` carries a decision table pointing the agent at the tool that answers

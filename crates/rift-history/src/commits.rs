@@ -215,6 +215,30 @@ impl Repository {
         Ok(heads)
     }
 
+    /// Lists the existing main and linked worktree roots, with each checkout once.
+    ///
+    /// # Errors
+    /// Returns an error when the common Git worktree directory cannot be read.
+    pub fn worktree_roots(&self) -> Result<Vec<std::path::PathBuf>, RiftError> {
+        let mut roots = std::collections::BTreeSet::from([self.worktree_root().to_path_buf()]);
+        roots.extend(self.main_worktree_root());
+        let linked = self.inner.worktrees().map_err(|error| {
+            errors::history::storage()
+                .operation("list worktrees")
+                .detail(&error)
+                .error()
+        })?;
+        for worktree in linked {
+            if let Ok(path) = worktree.base()
+                && let Ok(path) = path.canonicalize()
+                && path.is_dir()
+            {
+                roots.insert(path);
+            }
+        }
+        Ok(roots.into_iter().collect())
+    }
+
     /// The newest `commits_max` first-parent commits from `start`, newest
     /// first: one commit read per listed commit. A commit on a shallow clone's
     /// boundary has no parent the walk can follow, so it is the last listed.

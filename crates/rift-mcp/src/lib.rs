@@ -8,6 +8,7 @@ mod global;
 mod history;
 mod http;
 mod identity;
+pub mod index_management;
 pub mod logs;
 mod metrics;
 mod output;

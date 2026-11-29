@@ -1,0 +1,192 @@
+//! Workspace index operations used by the CLI.
+
+mod history;
+mod state;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rift_error::{RiftError, errors};
+use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
+use tokio_util::sync::CancellationToken;
+
+pub(crate) use state::write_counts;
+pub use state::{IndexInfo, WorkspaceIndexInfo, info};
+
+use crate::{BuildCheckout, WorkspaceStorage};
+
+/// Which persisted rows an index sync refreshes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Build the baseline while reusing unchanged rows and analyzed revisions.
+    Initial,
+    /// Rebuild the baseline and reanalyze selected revisions.
+    Full,
+}
+
+impl SyncMode {
+    const fn argument(self) -> &'static str {
+        match self {
+            Self::Initial => "--initial",
+            Self::Full => "--full",
+        }
+    }
+}
+
+/// Completion of a stage of the workspace publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexProgress {
+    /// Source analysis and the map are ready.
+    SourcePrepared,
+    /// The source and documentation rows are committed.
+    DocumentationWritten,
+    /// The source text trigram index caught up to the published file rows.
+    SourceIndexed,
+}
+
+/// The workspace totals captured by one index publication.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexCounts {
+    /// The revision the counts belong to.
+    pub revision: String,
+    /// Normalized symbol records across all included languages.
+    pub symbols: u64,
+    /// Edges in the captured workspace index.
+    pub edges: u64,
+}
+
+impl IndexCounts {
+    pub(crate) fn capture(reads: &rift_server::ReadService) -> Self {
+        Self {
+            revision: reads.tree_revision().to_owned(),
+            symbols: u64::try_from(reads.symbol_count()).unwrap_or(u64::MAX),
+            edges: u64::try_from(reads.edges().edges().count()).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+/// What a completed sync published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncResult {
+    /// Counts of the workspace publication.
+    pub counts: IndexCounts,
+    /// Git revisions written during this sync.
+    pub revisions_written: usize,
+}
+
+/// Builds the workspace index and analyzes the selected Git revisions in one pass.
+///
+/// # Errors
+/// Reports refused configuration, concurrent writers, or a failed publication or history write.
+///
+/// # Cancel safety
+/// Dropping the future cancels the history analysis between paths. The task keeps the sync
+/// lock until it exits, and a later sync resumes from committed transactions.
+pub async fn sync(
+    root: &Path,
+    checkout: BuildCheckout,
+    mode: SyncMode,
+    max_revisions: u64,
+    progress: &(impl Fn(IndexProgress) + Sync),
+) -> Result<SyncResult, RiftError> {
+    accept_revisions(max_revisions)?;
+    let launch_root = root.to_path_buf();
+    let (directory, sync_lock, guard, configuration) = tokio::task::spawn_blocking(move || {
+        let directory = state::state_directory(&launch_root)?;
+        let configuration = crate::validation::ConfigurationState::accept(&launch_root);
+        if let Err(error) = &configuration.accepted {
+            return Err((**error).clone());
+        }
+        let sync_lock = Arc::new(state::SyncLock::claim(&directory)?);
+        let guard = Arc::new(crate::claim(&launch_root)?);
+        Ok::<_, RiftError>((directory, sync_lock, guard, configuration))
+    })
+    .await
+    .map_err(|error| unavailable("prepare index sync", error))??;
+    let storage = WorkspaceStorage::open_elected(root, guard).await?;
+    let history_root = root.to_path_buf();
+    let history_lock = Arc::clone(&sync_lock);
+    let cancellation = CancellationToken::new();
+    let _cancel = cancellation.clone().drop_guard();
+    let history = tokio::task::spawn_blocking(move || {
+        let _lock = history_lock;
+        history::sync(
+            &history_root,
+            &directory,
+            &configuration,
+            mode,
+            max_revisions,
+            &cancellation,
+        )
+    });
+    let (counts, revisions_written) = tokio::join!(
+        crate::server::maintenance::sync_workspace(root, storage.clone(), checkout, mode, progress),
+        history
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let index_shutdown = match storage.database() {
+        Some(database) => database.shutdown(deadline).await,
+        None => Ok(()),
+    };
+    let logs_shutdown = crate::http::close_logs(storage.logs().as_deref(), deadline).await;
+    drop(storage);
+    let counts = counts?;
+    index_shutdown.and(logs_shutdown)?;
+    let revisions_written =
+        revisions_written.map_err(|error| unavailable("sync index history", error))??;
+    drop(sync_lock);
+    Ok(SyncResult {
+        counts,
+        revisions_written,
+    })
+}
+
+/// Starts a detached one-shot sync and returns its process ID.
+///
+/// # Errors
+/// Reports invalid revision limits, a held workspace election, or a failed launch.
+pub fn spawn_sync(root: &Path, mode: SyncMode, max_revisions: u64) -> Result<u32, RiftError> {
+    accept_revisions(max_revisions)?;
+    let directory = state::state_directory(root)?;
+    if let Err(error) = crate::validation::ConfigurationState::accept(root).accepted {
+        return Err((*error).clone());
+    }
+    if state::sync_running(&directory)? || crate::election_claim_blocked(&directory) {
+        return Err(unavailable(
+            "sync index",
+            "another process holds the workspace index",
+        ));
+    }
+    state::spawn(root, &directory, mode.argument(), max_revisions)
+}
+
+/// Removes stored Git revisions outside the requested windows.
+///
+/// # Errors
+/// Reports a refused repository or configuration, a held history writer, or a failed trim.
+pub fn prune(root: &Path, only_worktrees: bool, revisions: u64) -> Result<usize, RiftError> {
+    accept_revisions(revisions)?;
+    history::prune(root, only_worktrees, revisions)
+}
+
+fn accept_revisions(revisions: u64) -> Result<(), RiftError> {
+    if !(1..=HISTORY_REVISIONS_MAX).contains(&revisions) {
+        return Err(unavailable(
+            "select Git revisions",
+            format!("expected a revision limit from 1 to {HISTORY_REVISIONS_MAX}"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn unavailable(operation: &'static str, detail: impl std::fmt::Display) -> RiftError {
+    errors::server::read_unavailable()
+        .operation(operation)
+        .detail(detail.to_string())
+        .error()
+}
+
+#[cfg(test)]
+mod tests;

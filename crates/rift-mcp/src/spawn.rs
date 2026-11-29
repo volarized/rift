@@ -114,6 +114,21 @@ pub fn spawn_detached_server(root: &Path) -> Result<SpawnedServer, io::Error> {
     spawn_with_stderr_file(detached_command(root)?, root)
 }
 
+/// Launches a one-shot index sync through the same platform process adapter as the server.
+pub(crate) fn spawn_detached_index(
+    root: &Path,
+    mode: &'static str,
+    revisions: u64,
+    log: File,
+) -> io::Result<u32> {
+    let program = std::env::current_exe()?;
+    let revisions = revisions.to_string();
+    let args = ["index", "sync", mode, "--max-revisions", &revisions];
+    let mut command = detached_command_for(program, args, root);
+    command.stderr(Stdio::from(log));
+    spawn_detached(&mut command).map(|child| child.id())
+}
+
 /// Spawns a detached server with its fixed local scope and independent stderr file.
 ///
 /// # Errors

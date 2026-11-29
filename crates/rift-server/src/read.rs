@@ -303,6 +303,12 @@ impl ReadService {
         self.index.content_digests()
     }
 
+    /// Number of normalized symbol records captured across the workspace.
+    #[must_use]
+    pub fn symbol_count(&self) -> usize {
+        self.index.normalized_graph().records().len()
+    }
+
     /// Workspace orientation snapshot: language totals, the directory tree indexed files sit
     /// under, the most-referenced symbols, entry points, and docs - computed once from this
     /// snapshot's already-loaded index.

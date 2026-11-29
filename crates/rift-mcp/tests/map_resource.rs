@@ -375,13 +375,16 @@ async fn map_answers_both_formats_with_totals_and_effective_settings() -> TestRe
 #[tokio::test]
 async fn cached_map_refuses_after_root_is_removed() -> TestResult {
     let directory = tempfile::tempdir()?;
-    std::fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir(&workspace)?;
+    std::fs::write(workspace.join("lib.rs"), "pub fn beacon() {}\n")?;
     std::fs::write(
-        directory.path().join("rift.toml"),
+        workspace.join("rift.toml"),
         hermetic_search::HERMETIC_TABLES,
     )?;
-    let (client, server_task) = workspace_client::served_root(directory.path()).await?;
-    std::fs::remove_dir_all(directory.path())?;
+    let (client, server_task) = workspace_client::served_root(&workspace).await?;
+    // Remove the served path atomically while the server may still write files.
+    std::fs::rename(&workspace, directory.path().join("removed"))?;
 
     let refused = client
         .read_resource(ReadResourceRequestParams::new("rift://map"))

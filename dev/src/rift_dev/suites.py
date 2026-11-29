@@ -205,7 +205,7 @@ def unit(archive: Path | None, *, report: bool = True) -> None:
             "--no-report",
             *selection,
             "--profile",
-            "ci",
+            os.environ.get("NEXTEST_PROFILE", "ci"),
             "--no-tests",
             "fail",
         )
