@@ -13,6 +13,7 @@ use rift_protocol::documentation::{
     DocumentationDigest, DocumentationSource, DocumentationSourceFormat,
     DocumentationSourceIdentity,
 };
+use rift_protocol::identity::SymbolIdentity;
 use rift_protocol::read::TextRange;
 use rift_ranking::{DocumentIdentity, RankedIdentity, RankingInput};
 
@@ -897,19 +898,21 @@ fn owner_identities(block: &DocumentationBlock) -> Result<Vec<DocumentIdentity>,
                 .source(error)
                 .error()
         })?;
-        let symbol = rift_core::parse_symbol_identity(&symbol.0).map_err(|error| {
+        let symbol = SymbolIdentity::parse(symbol.as_str()).map_err(|error| {
             errors::analysis::documentation_identity_invalid()
                 .field("block.symbol")
                 .source(error)
                 .error()
         })?;
         identities.push(
-            DocumentIdentity::for_unit(&unit, symbol.qualified_name()).map_err(|error| {
-                errors::analysis::documentation_identity_invalid()
-                    .field("block.symbol")
-                    .source(error)
-                    .error()
-            })?,
+            DocumentIdentity::for_unit(&unit, &symbol.qualified_path().join("/")).map_err(
+                |error| {
+                    errors::analysis::documentation_identity_invalid()
+                        .field("block.symbol")
+                        .source(error)
+                        .error()
+                },
+            )?,
         );
     }
     Ok(identities)
@@ -1067,7 +1070,7 @@ mod tests {
 
     use super::{
         DocumentationLayer, DocumentationProjection, DocumentationProjectionTarget, HeldCollection,
-        LayerBounds,
+        LayerBounds, owner_identities,
     };
 
     fn source(path: &str, text: &str, format: DocumentationSourceFormat) -> DocumentationSource {
@@ -1730,6 +1733,31 @@ mod tests {
             .expect("all projection");
         assert_eq!(result[0].order().len(), 1);
         assert_eq!(result[0].order()[0].identity().as_str(), symbol.0);
+    }
+
+    #[test]
+    fn attached_package_block_uses_the_symbol_address_and_source_unit() {
+        let unit = "rift://source/cargo/crates.io/beacon/src/lib.rs";
+        let symbol = "rift://symbol/cargo/beacon/rust/beacon#Beacon/new";
+        let mut source = source(
+            "src/lib.rs",
+            "attached",
+            DocumentationSourceFormat::AttachedComment,
+        );
+        source.identity.source = DocumentationSourceIdentity::Package {
+            unit: rift_protocol::read::SourceUnitId(unit.to_owned()),
+        };
+        let block = block(
+            &source,
+            "attached",
+            TextRange { start: 0, end: 8 },
+            Vec::new(),
+            &[],
+            Some(SymbolId::parse(symbol).expect("canonical package symbol")),
+        );
+        let identities = owner_identities(&block).expect("package documentation owners");
+        assert_eq!(identities[0].as_str(), symbol);
+        assert_eq!(identities[1].as_unit(), Some((unit, "beacon/Beacon/new")));
     }
 
     #[test]

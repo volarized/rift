@@ -2010,7 +2010,6 @@ fn facets_200_symbol_value_declarations() -> Value {
 fn facets_200_symbol_value() -> Value {
     json!({
         "symbol": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
-        "registry": "crates.io",
         "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
         "warnings": [],
         "declarations": facets_200_symbol_value_declarations(),
