@@ -1213,7 +1213,7 @@ async fn a_runtime_walk_with_captured_sources_matches_the_served_schema() -> Tes
     assert_eq!(rows.len(), 1, "{structured}");
     assert_eq!(
         workspace_client::query::iri(&rows[0], "symbol")?,
-        "rift://symbol/stdlib/cpython/python/builtins/len",
+        "rift://symbol/stdlib/cpython/python/builtins#len",
         "{structured}"
     );
     assert!(structured.get("warnings").is_none(), "{structured}");

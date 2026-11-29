@@ -199,11 +199,11 @@ def declaration(corpus: Corpus, step: int) -> tuple[str, bytes, str]:
         else f"\nexport function {marker}() {{ return {step}; }}\n"
     )
     prefix = (
-        "rift://symbol/local/python/fastapi/exceptions/"
+        "rift://symbol/local/python/fastapi/exceptions#"
         if corpus == "fastapi"
-        else "rift://symbol/local/typescript/"
-        + quote("./" + PATHS[corpus], safe="._-!$&'()*+,;=:@")
-        + "/"
+        else "rift://symbol/local/typescript/@file/"
+        + quote(PATHS[corpus], safe="/._-!$&'()*+,;=:@")
+        + "#"
     )
     return marker, body.encode(), prefix + marker
 

@@ -161,64 +161,64 @@ async fn search_reaches_the_mdx_file_and_the_extensionless_justfile() -> TestRes
 
 const DECLARATION_READS: &[(&str, &str, Option<&str>)] = &[
     (
-        "rust/rift_live_fixture/Point/x",
+        "rust/rift_live_fixture#Point/x",
         "field_declaration",
-        Some("rust/rift_live_fixture/Point"),
+        Some("rust/rift_live_fixture#Point"),
     ),
-    ("rust/rift_live_fixture/Bits", "union_item", None),
+    ("rust/rift_live_fixture#Bits", "union_item", None),
     (
-        "rust/rift_live_fixture/Shape/Unit",
+        "rust/rift_live_fixture#Shape/Unit",
         "associated_type",
-        Some("rust/rift_live_fixture/Shape"),
+        Some("rust/rift_live_fixture#Shape"),
     ),
     (
-        "rust/rift_live_fixture/a/inner",
+        "rust/rift_live_fixture#a/inner",
         "function",
-        Some("rust/rift_live_fixture/a"),
+        Some("rust/rift_live_fixture#a"),
     ),
     (
-        "rust/rift_live_fixture/b/inner",
+        "rust/rift_live_fixture#b/inner",
         "function",
-        Some("rust/rift_live_fixture/b"),
+        Some("rust/rift_live_fixture#b"),
     ),
-    ("rust/rift_live_fixture/Round", "export", None),
+    ("rust/rift_live_fixture#Round", "export", None),
     (
-        "javascript/.%2Fmain.js/outer/local",
+        "javascript/@file/main.js#outer/local",
         "variable",
-        Some("javascript/.%2Fmain.js/outer"),
+        Some("javascript/@file/main.js#outer"),
     ),
     (
-        "javascript/.%2Fmain.js/obj/method",
+        "javascript/@file/main.js#obj/method",
         "method",
-        Some("javascript/.%2Fmain.js/obj"),
+        Some("javascript/@file/main.js#obj"),
     ),
     (
-        "javascript/.%2Fmain.js/default/anon",
+        "javascript/@file/main.js#default/anon",
         "method",
-        Some("javascript/.%2Fmain.js/default"),
+        Some("javascript/@file/main.js#default"),
     ),
     (
-        "javascript/.%2Fmain.js/Widget/count",
+        "javascript/@file/main.js#Widget/count",
         "property",
-        Some("javascript/.%2Fmain.js/Widget"),
+        Some("javascript/@file/main.js#Widget"),
     ),
-    ("javascript/.%2Fmain.js/major", "variable", None),
-    ("javascript/.%2Fmain.js/mi", "variable", None),
+    ("javascript/@file/main.js#major", "variable", None),
+    ("javascript/@file/main.js#mi", "variable", None),
     ("python/pkg", "module", None),
-    ("python/pkg/Model", "export", None),
-    ("python/pkg/models/A", "variable", None),
-    ("python/pkg/models/B", "variable", None),
-    ("python/pkg/models/Pair", "type_alias", None),
-    ("python/pkg/models/FLAG", "variable", None),
+    ("python/pkg#Model", "export", None),
+    ("python/pkg/models#A", "variable", None),
+    ("python/pkg/models#B", "variable", None),
+    ("python/pkg/models#Pair", "type_alias", None),
+    ("python/pkg/models#FLAG", "variable", None),
     (
-        "python/pkg/models/Model/save",
+        "python/pkg/models#Model/save",
         "method",
-        Some("python/pkg/models/Model"),
+        Some("python/pkg/models#Model"),
     ),
     (
-        "python/pkg/models/Model/name",
+        "python/pkg/models#Model/name",
         "variable",
-        Some("python/pkg/models/Model"),
+        Some("python/pkg/models#Model"),
     ),
 ];
 
@@ -323,7 +323,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
 async fn declaration_pages(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
-    let id = "rift://symbol/local/rust/rift_live_fixture/Point/x";
+    let id = "rift://symbol/local/rust/rift_live_fixture#Point/x";
     let request = json!({"id":id, "page":1, "max_results":1});
     let symbol = proxied_call(client, "get_symbol", &request).await?;
     let revision = symbol["revision"].as_str().ok_or("symbol revision")?;

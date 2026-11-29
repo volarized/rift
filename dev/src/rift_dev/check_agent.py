@@ -52,7 +52,7 @@ build-backend='setuptools.build_meta'
 [tool.setuptools]
 py-modules=['service']
 """
-STANDARD_INT = "rift://symbol/stdlib/cpython/python/builtins/int"
+STANDARD_INT = "rift://symbol/stdlib/cpython/python/builtins#int"
 PYTHON_CONFIGURATION = """
 [languages.python.lsp]
 embedded = "ty"

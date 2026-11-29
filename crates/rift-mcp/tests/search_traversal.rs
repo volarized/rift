@@ -2465,7 +2465,7 @@ async fn search_calls_keep_local_and_captured_runtime_targets_without_a_global_c
         targets,
         std::collections::BTreeSet::from([
             leaf.as_str(),
-            "rift://symbol/stdlib/cpython/python/builtins/len"
+            "rift://symbol/stdlib/cpython/python/builtins#len"
         ]),
         "{answer}"
     );
