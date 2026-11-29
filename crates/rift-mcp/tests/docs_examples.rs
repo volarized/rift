@@ -11,6 +11,7 @@ use std::path::Path;
 
 use global_api::{FixtureOptions, GlobalFixture, NAMED_POSITIONS, SymbolFixture};
 use rift_history::fixture::{commit_all_at, git, init};
+use rift_protocol::identity::SymbolIdentity;
 use rmcp::{RoleClient, model::ReadResourceRequestParams, service::RunningService};
 use serde_json::{Map, Value, json};
 use workspace_client::{
@@ -23,12 +24,12 @@ const FIXTURE_CONFIGURATION: &str = include_str!("fixtures/docs-example/rift.tom
 const PACKAGE_QUERIES: &[(&str, &str)] = &[
     (
         "package-scope",
-        r#"SELECT ?symbol ?name {
+        r#"SELECT ?id ?registry ?name {
   SERVICE :search {
     ?hit :query "beacon"; :target "symbol"; :scope "global";
          :packages '[{"manager":"cargo","registry":"crates.io","name":"demo"}]'^^rdf:JSON;
          :symbol ?symbol; :index ?index .
-    ?symbol :name ?name
+    ?symbol :id ?id; :registry ?registry; :name ?name
   }
 }
 ORDER BY ?index
@@ -36,12 +37,13 @@ LIMIT 5"#,
     ),
     (
         "pinned-package",
-        r#"SELECT ?symbol ?name {
+        r#"SELECT ?id ?registry ?name {
   SERVICE :search {
     ?hit :query "beacon"; :target "symbol"; :scope "all";
          :packages '[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]'^^rdf:JSON;
          :symbol ?symbol; :index ?index .
-    ?symbol :name ?name
+    ?symbol :id ?id; :name ?name .
+    OPTIONAL { ?symbol :registry ?registry }
   }
 }
 ORDER BY ?index
@@ -391,15 +393,16 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
         let example = capture_query(&client, json!({ "query": query })).await?;
         let rows = workspace_client::query::rows(&example["json"])?;
         assert!(
-            rows.iter()
-                .any(|row| workspace_client::query::iri(row, "symbol").ok()
-                    == Some(collected.as_str())),
+            rows.iter().any(|row| {
+                workspace_client::query::iri(row, "id").ok() == Some(collected.as_str())
+                    && workspace_client::query::literal(row, "registry").ok() == Some("crates.io")
+            }),
             "{name} must return the collected package symbol: {example}"
         );
         if name == "pinned-package" {
             assert!(
                 rows.iter()
-                    .any(|row| workspace_client::query::iri(row, "symbol").ok()
+                    .any(|row| workspace_client::query::iri(row, "id").ok()
                         == Some(local.as_str())),
                 "the all-scope example must include the local symbol: {example}"
             );
@@ -416,7 +419,7 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
         ),
         (
             "global-symbol-history",
-            json!({"id": collected, "include": ["history"]}),
+            json!({"id": collected, "registry": "crates.io", "include": ["history"]}),
         ),
         (
             "runtime-symbol",
@@ -496,14 +499,11 @@ async fn capture_missing_examples(
     workspace: &Path,
     examples: &mut Map<String, Value>,
 ) -> TestResult<()> {
-    let prefix = anchor.strip_suffix("/beacon").ok_or("beacon identity")?;
-    let missing = capture_tool(
-        client,
-        "get_symbol",
-        json!({"id": format!("{prefix}/beacn")}),
-        false,
-    )
-    .await?;
+    let identity = SymbolIdentity::parse(anchor)?;
+    let missing_id = identity
+        .with_path(identity.path().with_declarations(vec!["beacn".to_owned()]))?
+        .wire_identity();
+    let missing = capture_tool(client, "get_symbol", json!({"id": missing_id}), false).await?;
     let missing_symbol = &missing["json"]["symbol_not_found"];
     let requested = missing["arguments"]["id"]
         .as_str()

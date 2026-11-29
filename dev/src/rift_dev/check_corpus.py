@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from rift_dev.corpus_assertions import (
     CONTEXT_DEGRADED,
@@ -799,7 +800,7 @@ class Corpus:
                 require(
                     path in paths, "anchor declaration is outside literal fixture paths"
                 )
-                added = await read(path, anchor.rsplit("/", 1)[1])
+                added = await read(path, urlsplit(anchor).fragment.rsplit("/", 1)[-1])
                 pool.extend(added)
                 if added:
                     represented.update(
