@@ -1,9 +1,14 @@
 "use client";
 
+import { ListIcon } from "@phosphor-icons/react/dist/ssr";
 import { animated, easings, useSpring } from "@react-spring/web";
+import { useHomeLayout } from "fumadocs-ui/layouts/home";
 import { Header } from "fumadocs-ui/layouts/home/slots/header";
+import { LinkItem } from "fumadocs-ui/layouts/shared";
 import { usePathname } from "next/navigation";
-import { type ComponentProps, type ReactNode, useEffect, useRef } from "react";
+import { type ComponentProps, type ReactElement, type ReactNode, useEffect, useRef } from "react";
+import { buttonVariants } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 
 export function LandingPanel({ children, className }: { children: ReactNode; className?: string }) {
@@ -63,15 +68,89 @@ export function LandingPanel({ children, className }: { children: ReactNode; cla
   );
 }
 
+function HomeNavLinks({ mobile = false }: { mobile?: boolean }) {
+  const { navItems, menuItems, slots } = useHomeLayout();
+  const items = mobile ? menuItems : navItems;
+  const links: ReactElement[] = [];
+  const icons: ReactElement[] = [];
+
+  for (const item of items) {
+    if (item.type === "custom" || item.type === "menu") continue;
+
+    const icon = item.type === "icon";
+    const link = (
+      <LinkItem
+        key={item.url}
+        item={item}
+        aria-label={icon ? item.label : undefined}
+        className="landing-header__link [&_svg]:size-5"
+      >
+        {icon ? item.icon : item.text}
+      </LinkItem>
+    );
+    (icon ? icons : links).push(link);
+  }
+
+  const controls = (
+    <>
+      {icons}
+      {slots.themeSwitch && <slots.themeSwitch />}
+    </>
+  );
+
+  if (mobile) {
+    return (
+      <nav aria-label="Mobile navigation">
+        <ul className="landing-header__menu-list">
+          {links.map((link) => (
+            <li key={link.key}>{link}</li>
+          ))}
+          <li className="landing-header__menu-actions">{controls}</li>
+        </ul>
+      </nav>
+    );
+  }
+
+  return (
+    <>
+      {links}
+      {controls}
+    </>
+  );
+}
+
 export function HomeHeader(props: ComponentProps<"header">) {
   const pathname = usePathname();
+  const { slots } = useHomeLayout();
 
   if (pathname !== "/") return <Header {...props} />;
 
   return (
-    <LandingPanel className="landing-header">
-      <Header {...props} />
-    </LandingPanel>
+    <header {...props} className={cn("landing-header", props.className)}>
+      <nav aria-label="Main navigation" className="landing-header__bar">
+        {slots.navTitle && <slots.navTitle className="landing-header__brand" />}
+        <div className="landing-header__desktop">
+          <HomeNavLinks />
+        </div>
+        <div className="landing-header__mobile">
+          <Popover>
+            <PopoverTrigger
+              aria-label="Toggle menu"
+              className={buttonVariants({
+                variant: "outline",
+                size: "icon-lg",
+                className: "size-11",
+              })}
+            >
+              <ListIcon className="size-5" />
+            </PopoverTrigger>
+            <PopoverContent align="end" aria-label="Navigation" className="landing-header__menu">
+              <HomeNavLinks mobile />
+            </PopoverContent>
+          </Popover>
+        </div>
+      </nav>
+    </header>
   );
 }
 
