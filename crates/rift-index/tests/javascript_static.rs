@@ -45,7 +45,7 @@ export function create() { return Result.make(); }
         &[("main.ts", source)],
         r#"{"name":"fixture","version":"1.0.0","type":"module"}"#,
     );
-    let identity = "rift://symbol/local/typescript/.%2Fmain.ts/Result";
+    let identity = "rift://symbol/local/typescript/@file/main.ts#Result";
     let mut actual = index
         .edges()
         .edges()
@@ -71,8 +71,8 @@ export function create() { return Result.make(); }
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/create",
-        "main.ts/Result/make"
+        "main.ts#create",
+        "main.ts#Result/make"
     ));
     assert_eq!(index.edges().dropped_edges(), 0);
 }
@@ -98,8 +98,8 @@ fn test_typescript_export_overloads_store_one_identity_and_call() {
         .filter(|edge| edge.kind() == EdgeKind::Calls)
         .collect::<Vec<_>>();
     assert_eq!(calls.len(), 1);
-    assert!(calls[0].from().as_str().ends_with(".%2Fmain.ts/root"));
-    assert!(calls[0].to().as_str().ends_with(".%2Fjobs.ts/run"));
+    assert!(calls[0].from().as_str().ends_with("@file/main.ts#root"));
+    assert!(calls[0].to().as_str().ends_with("@file/jobs.ts#run"));
     let view = index.symbol_view().expect("view");
     let record = view
         .normalized_graph()
@@ -108,7 +108,7 @@ fn test_typescript_export_overloads_store_one_identity_and_call() {
         .find(|record| {
             record
                 .identity()
-                .is_some_and(|identity| identity.as_str().ends_with(".%2Fjobs.ts/run"))
+                .is_some_and(|identity| identity.as_str().ends_with("@file/jobs.ts#run"))
         })
         .expect("overload identity");
     assert_eq!(record.contributions().len(), 3);
@@ -127,7 +127,7 @@ fn test_commonjs_local_object_members_store_distinct_lexical_identities() {
             })
             .collect::<Vec<_>>();
         assert_eq!(reads.len(), 1);
-        assert!(reads[0].to().as_str().ends_with("/res/clear/opts/expires"));
+        assert!(reads[0].to().as_str().ends_with("#res/clear/opts/expires"));
         assert!(!index.edges().edges().any(
             |edge| edge.kind() == EdgeKind::Writes && edge.to().as_str().ends_with("/expires")
         ));
@@ -137,8 +137,8 @@ fn test_commonjs_local_object_members_store_distinct_lexical_identities() {
                     .edges()
                     .edges()
                     .any(|edge| edge.kind() == EdgeKind::Contains
-                        && edge.from().as_str().ends_with(&format!("/res/{owner}"))
-                        && edge.to().as_str().ends_with(&format!("/res/{owner}/opts")))
+                        && edge.from().as_str().ends_with(&format!("#res/{owner}"))
+                        && edge.to().as_str().ends_with(&format!("#res/{owner}/opts")))
             );
         }
         let language =
@@ -188,8 +188,8 @@ returned.alias = returned.inner = value();
 ";
     for path in ["main.cjs", "main.cts"] {
         let (_directory, index) = workspace(&[(path, source)]);
-        let from = format!("{path}/req/get");
-        let to = format!("{path}/req/header");
+        let from = format!("{path}#req/get");
+        let to = format!("{path}#req/header");
         let aliases = index
             .edges()
             .edges()
@@ -207,19 +207,19 @@ returned.alias = returned.inner = value();
             &index,
             EdgeKind::Calls,
             &to,
-            &format!("{path}/value")
+            &format!("{path}#value")
         ));
         assert!(has_edge(
             &index,
             EdgeKind::Calls,
-            &format!("{path}/read"),
+            &format!("{path}#read"),
             &from
         ));
         assert!(!has_edge(
             &index,
             EdgeKind::Calls,
             &from,
-            &format!("{path}/value")
+            &format!("{path}#value")
         ));
     }
 }
@@ -236,8 +236,8 @@ fn test_commonjs_prototype_methods_keep_hoisted_constructor_identities() {
                 .edges()
                 .edges()
                 .any(|edge| edge.kind() == EdgeKind::Calls
-                    && edge.from().as_str().ends_with("/View/render")
-                    && edge.to().as_str().ends_with("/leaf"))
+                    && edge.from().as_str().ends_with("#View/render")
+                    && edge.to().as_str().ends_with("#leaf"))
         );
     }
 }
@@ -260,14 +260,14 @@ fn test_commonjs_prototype_methods_store_distinct_constructor_members() {
         assert!(
             members
                 .iter()
-                .any(|edge| edge.from().as_str().ends_with("/View")
-                    && edge.to().as_str().ends_with("/View/render"))
+                .any(|edge| edge.from().as_str().ends_with("#View")
+                    && edge.to().as_str().ends_with("#View/render"))
         );
         assert!(
             members
                 .iter()
-                .any(|edge| edge.from().as_str().ends_with("/Other")
-                    && edge.to().as_str().ends_with("/Other/lookup"))
+                .any(|edge| edge.from().as_str().ends_with("#Other")
+                    && edge.to().as_str().ends_with("#Other/lookup"))
         );
         let calls = index
             .edges()
@@ -278,9 +278,9 @@ fn test_commonjs_prototype_methods_store_distinct_constructor_members() {
         assert!(
             calls
                 .iter()
-                .all(|edge| edge.to().as_str().ends_with("/leaf")
-                    && (edge.from().as_str().ends_with("/View/render")
-                        || edge.from().as_str().ends_with("/Other/lookup")))
+                .all(|edge| edge.to().as_str().ends_with("#leaf")
+                    && (edge.from().as_str().ends_with("#View/render")
+                        || edge.from().as_str().ends_with("#Other/lookup")))
         );
         let language =
             rift_protocol::read::Language::from_identity_segment(if path.ends_with("cts") {
@@ -319,9 +319,9 @@ fn test_commonjs_module_require_imports_store_known_file_targets() {
             assert_eq!(imports.len(), 1, "{path} {declaration}: {imports:?}");
             assert!(imports[0].from().as_str().contains("main."));
             assert!(imports[0].to().as_str().contains("other."));
-            assert!(!imports[0].to().as_str().ends_with("/app"));
+            assert!(!imports[0].to().as_str().ends_with("#app"));
             assert!(index.edges().edges().any(
-                |edge| edge.kind() == EdgeKind::Reads && edge.to().as_str().ends_with("/other")
+                |edge| edge.kind() == EdgeKind::Reads && edge.to().as_str().ends_with("#other")
             ));
             let language =
                 rift_protocol::read::Language::from_identity_segment(if path.ends_with("cts") {
@@ -356,14 +356,14 @@ fn test_ecmascript_parameter_bodies_store_unshadowed_calls() {
             .map(|call| {
                 call.from()
                     .as_str()
-                    .rsplit('/')
+                    .rsplit(['#', '/'])
                     .next()
                     .expect("caller name")
             })
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(owners, std::collections::BTreeSet::from(["pattern", "run"]));
         for call in calls {
-            assert!(call.to().as_str().ends_with("/leaf"));
+            assert!(call.to().as_str().ends_with("#leaf"));
         }
         assert!(index.edges().is_complete());
         assert_eq!(index.edges().dropped_edges(), 0);
@@ -382,8 +382,16 @@ fn test_commonjs_function_assignments_store_identities_and_calls() {
             .filter(|edge| edge.kind() == EdgeKind::Calls)
             .map(|edge| {
                 (
-                    edge.from().as_str().rsplit('/').next().expect("caller"),
-                    edge.to().as_str().rsplit('/').next().expect("callee"),
+                    edge.from()
+                        .as_str()
+                        .rsplit(['#', '/'])
+                        .next()
+                        .expect("caller"),
+                    edge.to()
+                        .as_str()
+                        .rsplit(['#', '/'])
+                        .next()
+                        .expect("callee"),
                 )
             })
             .collect::<std::collections::BTreeSet<_>>();
@@ -408,7 +416,7 @@ fn test_commonjs_function_assignments_store_identities_and_calls() {
                 write
                     .to()
                     .as_str()
-                    .rsplit_once('/')
+                    .split_once('#')
                     .expect("export parent")
                     .0
             );
@@ -443,8 +451,8 @@ fn test_commonjs_function_assignments_store_anonymous_module_callers() {
             .filter(|edge| edge.kind() == EdgeKind::Calls)
             .collect::<Vec<_>>();
         assert_eq!(calls.len(), 1, "{path}: {calls:?}");
-        assert!(calls[0].from().as_str().ends_with("/default"));
-        assert!(calls[0].to().as_str().ends_with("/leaf"));
+        assert!(calls[0].from().as_str().ends_with("#default"));
+        assert!(calls[0].to().as_str().ends_with("#leaf"));
     }
 }
 
@@ -521,12 +529,12 @@ fn test_typescript_contextual_global_names_store_symbols_and_method_edges() {
         );
         assert!(index.edges().is_complete());
         for (kind, from, to) in [
-            (EdgeKind::Contains, "/Instance", "/Instance/global"),
-            (EdgeKind::Contains, "/Instance", "/Instance/check"),
-            (EdgeKind::Calls, "/Instance/global", "/Instance/boolean"),
-            (EdgeKind::Calls, "/Instance/check", "/Instance/boolean"),
-            (EdgeKind::Calls, "/Instance/middleware", "/Instance/global"),
-            (EdgeKind::HasType, "/Instance/check", "/Arguments"),
+            (EdgeKind::Contains, "#Instance", "#Instance/global"),
+            (EdgeKind::Contains, "#Instance", "#Instance/check"),
+            (EdgeKind::Calls, "#Instance/global", "#Instance/boolean"),
+            (EdgeKind::Calls, "#Instance/check", "#Instance/boolean"),
+            (EdgeKind::Calls, "#Instance/middleware", "#Instance/global"),
+            (EdgeKind::HasType, "#Instance/check", "#Arguments"),
         ] {
             assert!(
                 has_edge(&index, kind, from, to),
@@ -550,7 +558,7 @@ fn test_typescript_newline_separated_generic_signatures_store_identities() {
             "{path}"
         );
         let view = index.symbol_view().expect("symbol identities");
-        for name in ["/Handler", "/Container", "/Container/listen"] {
+        for name in ["#Handler", "#Container", "#Container/listen"] {
             assert!(
                 view.normalized_graph().records().iter().any(|record| {
                     record
@@ -563,8 +571,8 @@ fn test_typescript_newline_separated_generic_signatures_store_identities() {
         assert!(has_edge(
             &index,
             EdgeKind::Contains,
-            "/Container",
-            "/Container/listen"
+            "#Container",
+            "#Container/listen"
         ));
         assert!(index.edges().is_complete());
     }
@@ -590,34 +598,34 @@ export function use(item: Mid<string>, wide: Wide, alias: Alias<number>) { retur
             .expect("identity coverage")
     );
     for (from, to) in [
-        ("/Mid", "/Base"),
-        ("/Wide", "/Mid"),
-        ("/Leaf", "/Mid"),
-        ("/Box", "/Other"),
+        ("#Mid", "#Base"),
+        ("#Wide", "#Mid"),
+        ("#Leaf", "#Mid"),
+        ("#Box", "#Other"),
     ] {
         assert!(
             has_edge(&index, EdgeKind::Extends, from, to),
             "{from} extends {to}"
         );
     }
-    assert!(has_edge(&index, EdgeKind::Implements, "/Box", "/Mid"));
-    for member in ["/Mid/value", "/Mid/run"] {
+    assert!(has_edge(&index, EdgeKind::Implements, "#Box", "#Mid"));
+    for member in ["#Mid/value", "#Mid/run"] {
         assert!(
-            has_edge(&index, EdgeKind::Contains, "/Mid", member),
+            has_edge(&index, EdgeKind::Contains, "#Mid", member),
             "{member}"
         );
     }
-    assert!(has_edge(&index, EdgeKind::Contains, "/Box", "/Box/value"));
+    assert!(has_edge(&index, EdgeKind::Contains, "#Box", "#Box/value"));
     // Written constraint and default types outside the error stay type uses.
-    assert!(has_edge(&index, EdgeKind::HasType, "/Wide", "/Base"));
-    for target in ["/Mid", "/Wide", "/Alias"] {
+    assert!(has_edge(&index, EdgeKind::HasType, "#Wide", "#Base"));
+    for target in ["#Mid", "#Wide", "#Alias"] {
         assert!(
-            has_edge(&index, EdgeKind::HasType, "/use", target),
+            has_edge(&index, EdgeKind::HasType, "#use", target),
             "use has type {target}"
         );
     }
-    assert!(has_edge(&index, EdgeKind::Reads, "/use", "/Mid/value"));
-    assert!(has_edge(&index, EdgeKind::Reads, "/Box/run", "/Box/value"));
+    assert!(has_edge(&index, EdgeKind::Reads, "#use", "#Mid/value"));
+    assert!(has_edge(&index, EdgeKind::Reads, "#Box/run", "#Box/value"));
 }
 
 #[test]
@@ -635,12 +643,12 @@ export interface Plain { plain: T; second: O }
 ";
     let (_directory, index) = workspace_with_manifest(&[("main.ts", source)], module_manifest());
     for (from, to) in [
-        ("/Held/held", "/T"),
-        ("/Held", "/T"),
-        ("/Pair/pair", "/O"),
-        ("/Pair", "/O"),
-        ("/Kept/kept", "/T"),
-        ("/Kept/read", "/T"),
+        ("#Held/held", "#T"),
+        ("#Held", "#T"),
+        ("#Pair/pair", "#O"),
+        ("#Pair", "#O"),
+        ("#Kept/kept", "#T"),
+        ("#Kept/read", "#T"),
     ] {
         assert!(
             !has_edge(&index, EdgeKind::HasType, from, to),
@@ -651,13 +659,13 @@ export interface Plain { plain: T; second: O }
         matches!(
             edge.kind(),
             EdgeKind::Reads | EdgeKind::Writes | EdgeKind::HasType
-        ) && edge.to().as_str().ends_with("/out")
+        ) && edge.to().as_str().ends_with("#out")
     }));
     // Names that are not parameters keep resolving, inside and outside the declarations.
-    assert!(has_edge(&index, EdgeKind::HasType, "/Held/plain", "/Other"));
-    assert!(has_edge(&index, EdgeKind::HasType, "/Pair", "/Other"));
-    assert!(has_edge(&index, EdgeKind::HasType, "/Plain/plain", "/T"));
-    assert!(has_edge(&index, EdgeKind::HasType, "/Plain/second", "/O"));
+    assert!(has_edge(&index, EdgeKind::HasType, "#Held/plain", "#Other"));
+    assert!(has_edge(&index, EdgeKind::HasType, "#Pair", "#Other"));
+    assert!(has_edge(&index, EdgeKind::HasType, "#Plain/plain", "#T"));
+    assert!(has_edge(&index, EdgeKind::HasType, "#Plain/second", "#O"));
 }
 
 fn calls(index: &WorkspaceIndex) -> Vec<(String, String)> {
@@ -668,8 +676,8 @@ fn calls(index: &WorkspaceIndex) -> Vec<(String, String)> {
         .map(|edge| {
             let tail = |identity: &str| {
                 identity
-                    .split_once(".%2Fmain.")
-                    .and_then(|(_, rest)| rest.split_once('/'))
+                    .split_once("@file/main.")
+                    .and_then(|(_, rest)| rest.split_once('#'))
                     .map_or_else(|| "<module>".to_owned(), |(_, name)| name.to_owned())
             };
             (tail(edge.from().as_str()), tail(edge.to().as_str()))
@@ -822,7 +830,7 @@ export class Child extends Parent implements Contract {
         .map(|edge| {
             let tail = |identity: &str| {
                 identity
-                    .rsplit_once("main.ts/")
+                    .rsplit_once("main.ts#")
                     .expect("member")
                     .1
                     .to_owned()
@@ -843,15 +851,15 @@ export class Child extends Parent implements Contract {
     assert!(has_edge(
         &index,
         EdgeKind::Implements,
-        "/Implemented",
-        "/Contract"
+        "#Implemented",
+        "#Contract"
     ));
-    assert!(has_edge(&index, EdgeKind::Extends, "/Child", "/Parent"));
+    assert!(has_edge(&index, EdgeKind::Extends, "#Child", "#Parent"));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "/Child/constructor",
-        "/Parent"
+        "#Child/constructor",
+        "#Parent"
     ));
 }
 
@@ -964,8 +972,8 @@ export function refuse() { new plain({}); new callback(); callable.extra; shape(
     assert!(has_edge(
         &index,
         EdgeKind::HasType,
-        "/Made",
-        "core.ts/$constructor"
+        "#Made",
+        "core.ts#$constructor"
     ));
 }
 
@@ -1011,36 +1019,36 @@ export function run(item: Item, respond: Respond) { return later(item) }
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/run",
-        "respond.ts/later"
+        "main.ts#run",
+        "respond.ts#later"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "respond.ts/later",
-        "respond.ts/Item/read"
+        "respond.ts#later",
+        "respond.ts#Item/read"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "respond.ts/Item/read",
-        "respond.ts/Item/value"
+        "respond.ts#Item/read",
+        "respond.ts#Item/value"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Contains,
-        "respond.ts/Item",
-        "respond.ts/Item/read"
+        "respond.ts#Item",
+        "respond.ts#Item/read"
     ));
-    for target in ["respond.ts/Item", "respond.ts/Respond"] {
+    for target in ["respond.ts#Item", "respond.ts#Respond"] {
         assert!(
-            has_edge(&index, EdgeKind::HasType, "main.ts/run", target),
+            has_edge(&index, EdgeKind::HasType, "main.ts#run", target),
             "{target}"
         );
     }
     // Nothing is declared from inside the body that was left out.
     assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Contains && edge.from().as_str().ends_with("respond.ts/Respond")
+        edge.kind() == EdgeKind::Contains && edge.from().as_str().ends_with("respond.ts#Respond")
     }));
 }
 
@@ -1091,11 +1099,11 @@ export type Shadow<Direct> = Direct;
     )
     .expect("index");
     for (target, name, has_type) in [
-        ("direct.d.ts/Direct", "Direct", true),
-        ("barrel%2Fitem.d.ts/Via", "Via", true),
-        ("preferred.ts/Preferred", "Preferred", true),
+        ("direct.d.ts#Direct", "Direct", true),
+        ("barrel/item.d.ts#Via", "Via", true),
+        ("preferred.ts#Preferred", "Preferred", true),
         ("direct.d.ts", "Direct", false),
-        ("barrel%2Findex.d.ts", "Via", false),
+        ("barrel/index.d.ts", "Via", false),
     ] {
         assert!(
             index.edges().edges().any(|edge| {
@@ -1113,7 +1121,7 @@ export type Shadow<Direct> = Direct;
             assert!(has_edge(
                 &index,
                 EdgeKind::HasType,
-                "main.d.ts/Selected",
+                "main.d.ts#Selected",
                 target
             ));
         }
@@ -1121,15 +1129,15 @@ export type Shadow<Direct> = Direct;
     assert!(!index.edges().edges().any(|edge| {
         (edge.from().as_str().ends_with("main.d.ts")
             && edge.kind() == EdgeKind::Imports
-            && ["/Ambiguous", "/Mixed", "preferred.d.ts/Preferred"]
+            && ["#Ambiguous", "#Mixed", "preferred.d.ts#Preferred"]
                 .iter()
                 .any(|wrong| edge.to().as_str().ends_with(wrong)))
-            || (edge.from().as_str().ends_with("main.d.ts/Shadow")
+            || (edge.from().as_str().ends_with("main.d.ts#Shadow")
                 && edge.kind() == EdgeKind::HasType
-                && edge.to().as_str().ends_with("direct.d.ts/Direct"))
-            || (edge.from().as_str().ends_with("runtime.ts/use")
+                && edge.to().as_str().ends_with("direct.d.ts#Direct"))
+            || (edge.from().as_str().ends_with("runtime.ts#use")
                 && edge.kind() == EdgeKind::Calls
-                && edge.to().as_str().ends_with("ambient.d.ts/run"))
+                && edge.to().as_str().ends_with("ambient.d.ts#run"))
     }));
 }
 
@@ -1149,8 +1157,8 @@ fn test_typescript_type_star_reexports_keep_the_written_modules_and_selected_typ
     );
     for (kind, from, to) in [
         (EdgeKind::Imports, "main.d.ts", "barrel.d.ts"),
-        (EdgeKind::Imports, "main.d.ts", "leaf.d.ts/Item"),
-        (EdgeKind::HasType, "main.d.ts/Selected", "leaf.d.ts/Item"),
+        (EdgeKind::Imports, "main.d.ts", "leaf.d.ts#Item"),
+        (EdgeKind::HasType, "main.d.ts#Selected", "leaf.d.ts#Item"),
     ] {
         assert!(has_edge(&index, kind, from, to), "{kind:?} {from} {to}");
     }
@@ -1209,8 +1217,8 @@ fn test_typescript_type_star_reexports_refuse_value_lookup_and_unresolved_member
             .edges()
             .filter(|edge| {
                 edge.kind() == EdgeKind::Calls
-                    && edge.from().as_str().ends_with("main.ts/keep")
-                    && edge.to().as_str().ends_with("runtime.ts/run")
+                    && edge.from().as_str().ends_with("main.ts#keep")
+                    && edge.to().as_str().ends_with("runtime.ts#run")
             })
             .count(),
         2
@@ -1218,19 +1226,19 @@ fn test_typescript_type_star_reexports_refuse_value_lookup_and_unresolved_member
     assert!(has_edge(
         &index,
         EdgeKind::HasType,
-        "unknown.d.ts/Shadowed",
-        "shadow.d.ts/Kept"
+        "unknown.d.ts#Shadowed",
+        "shadow.d.ts#Kept"
     ));
     assert!(!has_edge(
         &index,
         EdgeKind::HasType,
-        "unknown.d.ts/Shadowed",
-        "other.d.ts/Kept"
+        "unknown.d.ts#Shadowed",
+        "other.d.ts#Kept"
     ));
     assert!(!index.edges().edges().any(|edge| {
-        (edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("main.ts/refuse"))
+        (edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("main.ts#refuse"))
             || (edge.kind() == EdgeKind::HasType
-                && ["unknown.d.ts/Ambiguous", "unknown.d.ts/Cyclic"]
+                && ["unknown.d.ts#Ambiguous", "unknown.d.ts#Cyclic"]
                     .iter()
                     .any(|owner| edge.from().as_str().ends_with(owner)))
     }));
@@ -1250,14 +1258,14 @@ export function run() { return inspect() }
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/run",
-        "main.ts/inspect"
+        "main.ts#run",
+        "main.ts#inspect"
     ));
     let view = index.symbol_view().expect("view");
     assert!(view.normalized_graph().records().iter().any(|record| {
         record
             .identity()
-            .is_some_and(|identity| identity.as_str().ends_with("main.ts/inspect"))
+            .is_some_and(|identity| identity.as_str().ends_with("main.ts#inspect"))
     }));
 }
 
@@ -1276,32 +1284,32 @@ export function assets(options: Options) { return [options.manifest, options?.ne
 export function refuse(c: Context, either: Either) { return [c.loose.raw, either.manifest, c.req.missing] }
 ";
     let (_directory, index) = workspace_with_manifest(&[("main.ts", source)], module_manifest());
-    assert!(has_edge(&index, EdgeKind::Calls, "/conn", "/Request/add"));
-    assert!(has_edge(&index, EdgeKind::Reads, "/conn", "/Request/raw"));
-    assert!(has_edge(&index, EdgeKind::Reads, "/conn", "/Context/req"));
+    assert!(has_edge(&index, EdgeKind::Calls, "#conn", "#Request/add"));
+    assert!(has_edge(&index, EdgeKind::Reads, "#conn", "#Request/raw"));
+    assert!(has_edge(&index, EdgeKind::Reads, "#conn", "#Context/req"));
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "/assets",
-        "/Options/manifest"
+        "#assets",
+        "#Options/manifest"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "/assets",
-        "/Options/nested"
+        "#assets",
+        "#Options/nested"
     ));
     // A getter without a declared return type, a union alias and an absent member name
     // no declaration.
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "/refuse",
-        "/Context/loose"
+        "#refuse",
+        "#Context/loose"
     ));
     assert!(!index.edges().edges().any(|edge| {
         edge.kind() == EdgeKind::Reads
-            && edge.from().as_str().ends_with("/refuse")
+            && edge.from().as_str().ends_with("#refuse")
             && ["/raw", "/manifest", "/missing"]
                 .iter()
                 .any(|name| edge.to().as_str().ends_with(name))
@@ -1361,12 +1369,12 @@ export const concise = (): Handler => (ctx) => ctx.text('e')
         &[("main.ts", main), ("lib.ts", CALLBACK_LIBRARY)],
         module_manifest(),
     );
-    assert_eq!(call_count(&index, "main.ts/emit", "lib.ts/Doc/write"), 3);
-    assert_eq!(call_count(&index, "main.ts/emit", "lib.ts/Doc/indented"), 2);
+    assert_eq!(call_count(&index, "main.ts#emit", "lib.ts#Doc/write"), 3);
+    assert_eq!(call_count(&index, "main.ts#emit", "lib.ts#Doc/indented"), 2);
     // A function expression returned by `factory` is no declaration: `factory` holds it.
     for from in ["handle", "renamed", "made", "factory", "concise"] {
         assert_eq!(
-            call_count(&index, &format!("main.ts/{from}"), "lib.ts/Context/text"),
+            call_count(&index, &format!("main.ts#{from}"), "lib.ts#Context/text"),
             1,
             "{from} in {:?}",
             calls(&index)
@@ -1375,14 +1383,14 @@ export const concise = (): Handler => (ctx) => ctx.text('e')
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "main.ts/handle",
-        "lib.ts/Context/req"
+        "main.ts#handle",
+        "lib.ts#Context/req"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "main.ts/handle",
-        "lib.ts/Request/raw"
+        "main.ts#handle",
+        "lib.ts#Request/raw"
     ));
 }
 
@@ -1407,13 +1415,13 @@ export function refuse(doc: Doc) {
         &[("main.ts", main), ("lib.ts", CALLBACK_LIBRARY)],
         module_manifest(),
     );
-    assert_eq!(call_count(&index, "main.ts/refuse", "lib.ts/Doc/write"), 0);
+    assert_eq!(call_count(&index, "main.ts#refuse", "lib.ts#Doc/write"), 0);
     assert_eq!(
-        call_count(&index, "main.ts/refuse/loose", "lib.ts/Context/text"),
+        call_count(&index, "main.ts#refuse/loose", "lib.ts#Context/text"),
         0
     );
     assert_eq!(
-        call_count(&index, "main.ts/refuse/shaped", "lib.ts/Context/text"),
+        call_count(&index, "main.ts#refuse/shaped", "lib.ts#Context/text"),
         0
     );
     // Only the callback with its own annotation names the member.
@@ -1422,12 +1430,12 @@ export function refuse(doc: Doc) {
             .edges()
             .edges()
             .filter(|edge| edge.kind() == EdgeKind::Calls
-                && edge.to().as_str().ends_with("lib.ts/Context/text"))
+                && edge.to().as_str().ends_with("lib.ts#Context/text"))
             .count(),
         1
     );
     assert_eq!(
-        call_count(&index, "main.ts/refuse", "lib.ts/Context/text"),
+        call_count(&index, "main.ts#refuse", "lib.ts#Context/text"),
         1
     );
     // JavaScript writes no types, so the same shapes name nothing there.
@@ -1440,10 +1448,10 @@ export function emit() { const doc = new Doc(); doc.indented((d) => d.write('a')
         module_manifest(),
     );
     assert_eq!(
-        call_count(&index, "main.mjs/emit", "lib.mjs/Doc/indented"),
+        call_count(&index, "main.mjs#emit", "lib.mjs#Doc/indented"),
         1
     );
-    assert_eq!(call_count(&index, "main.mjs/emit", "lib.mjs/Doc/write"), 0);
+    assert_eq!(call_count(&index, "main.mjs#emit", "lib.mjs#Doc/write"), 0);
 }
 
 #[test]
@@ -1463,14 +1471,14 @@ export function refuse() { return plain() }
     let (_directory, index) = workspace_with_manifest(&[("main.ts", source)], module_manifest());
     for target in ["cast", "named", "checked", "present"] {
         assert_eq!(
-            call_count(&index, "main.ts/run", &format!("main.ts/{target}")),
+            call_count(&index, "main.ts#run", &format!("main.ts#{target}")),
             1,
             "{target} in {:?}",
             calls(&index)
         );
     }
     // An assertion over a value that is no function names no callable.
-    assert_eq!(call_count(&index, "main.ts/refuse", "main.ts/plain"), 0);
+    assert_eq!(call_count(&index, "main.ts#refuse", "main.ts#plain"), 0);
 }
 
 #[test]
@@ -1500,11 +1508,11 @@ export class Base {
                 && edge.to().as_str().ends_with(member)
         })
     };
-    assert!(reads("/Base/typed", "/Base/_def"));
-    assert!(reads("/Base/make", "/Base/shared"));
+    assert!(reads("#Base/typed", "#Base/_def"));
+    assert!(reads("#Base/make", "#Base/shared"));
     // A nested function has its own receiver: nothing is read from the class there.
-    assert!(!reads("/Base/wrong", "/Base/_def"));
-    assert!(!reads("/Base/make", "/Base/_def"));
+    assert!(!reads("#Base/wrong", "#Base/_def"));
+    assert!(!reads("#Base/make", "#Base/_def"));
 }
 
 #[test]
@@ -1527,17 +1535,17 @@ export function shaped<T extends { errorMap: string }>(value: T) { return value.
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "/Base/read",
-        "/Def/errorMap"
+        "#Base/read",
+        "#Def/errorMap"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "/Base/read",
-        "/Def/describe"
+        "#Base/read",
+        "#Def/describe"
     ));
-    assert!(has_edge(&index, EdgeKind::Reads, "/pick", "/Def/errorMap"));
-    for from in ["/loose", "/shaped", "/Base/wrong"] {
+    assert!(has_edge(&index, EdgeKind::Reads, "#pick", "#Def/errorMap"));
+    for from in ["#loose", "#shaped", "#Base/wrong"] {
         assert!(
             !index.edges().edges().any(|edge| {
                 edge.kind() == EdgeKind::Reads
@@ -1584,32 +1592,32 @@ export function free(base: Base) { const { ctx } = base.process('a'); return ctx
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "/Base/run",
-        "/Status/dirty"
+        "#Base/run",
+        "#Status/dirty"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "/Base/run",
-        "/Context/parsedType"
+        "#Base/run",
+        "#Context/parsedType"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "/Base/renamed",
-        "/Status/dirty"
+        "#Base/renamed",
+        "#Status/dirty"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "/Base/renamed",
-        "/Context/data"
+        "#Base/renamed",
+        "#Context/data"
     ));
-    assert!(has_edge(&index, EdgeKind::Reads, "/free", "/Context/data"));
+    assert!(has_edge(&index, EdgeKind::Reads, "#free", "#Context/data"));
     // No declared return type, an unresolved callee and a key the type does not declare.
     assert!(!index.edges().edges().any(|edge| {
         edge.kind() == EdgeKind::Reads
-            && edge.from().as_str().ends_with("/Base/refuse")
+            && edge.from().as_str().ends_with("#Base/refuse")
             && edge.to().as_str().ends_with("/parsedType")
     }));
 }
@@ -1630,11 +1638,11 @@ export const value: Base = { base: 1 }
 ";
     let (_directory, index) =
         workspace_with_manifest(&[("main.ts", main), ("other.ts", other)], module_manifest());
-    for target in ["other.ts/Base", "other.ts/value"] {
+    for target in ["other.ts#Base", "other.ts#value"] {
         assert!(
             index.edges().edges().any(|edge| {
                 edge.kind() == EdgeKind::Imports
-                    && edge.from().as_str().ends_with(".%2Fmain.ts")
+                    && edge.from().as_str().ends_with("@file/main.ts")
                     && edge.to().as_str().ends_with(target)
             }),
             "{target}"
@@ -1643,8 +1651,8 @@ export const value: Base = { base: 1 }
     assert!(has_edge(
         &index,
         EdgeKind::HasType,
-        "main.ts/use",
-        "other.ts/Base"
+        "main.ts#use",
+        "other.ts#Base"
     ));
 }
 
@@ -1683,21 +1691,21 @@ export function free() { const ctx = make('a'); return ctx.data }
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "/Base/run",
-        "/Status/dirty"
+        "#Base/run",
+        "#Status/dirty"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "/Base/run",
-        "/Context/parsedType"
+        "#Base/run",
+        "#Context/parsedType"
     ));
-    assert!(has_edge(&index, EdgeKind::Reads, "/free", "/Context/data"));
+    assert!(has_edge(&index, EdgeKind::Reads, "#free", "#Context/data"));
     // No declared return type, an unresolved callee, an overloaded callee and a name
     // assigned again.
     assert!(!index.edges().edges().any(|edge| {
         edge.kind() == EdgeKind::Reads
-            && edge.from().as_str().ends_with("/Base/refuse")
+            && edge.from().as_str().ends_with("#Base/refuse")
             && edge.to().as_str().ends_with("/parsedType")
     }));
 }
@@ -1733,17 +1741,17 @@ export function use(value: Item) { return [new Value(), missing, other] }
             .edges()
             .filter(|edge| {
                 edge.kind() == EdgeKind::Imports
-                    && edge.from().as_str().ends_with(".%2Fprobe.ts")
+                    && edge.from().as_str().ends_with("@file/probe.ts")
                     && edge.to().as_str().ends_with(to)
             })
             .count()
     };
-    assert_eq!(imports("leaf.ts/Item"), 1);
-    assert_eq!(imports(".%2Fbridge.ts"), 1);
-    assert_eq!(imports("leaf.ts/Value"), 1);
+    assert_eq!(imports("leaf.ts#Item"), 1);
+    assert_eq!(imports("@file/bridge.ts"), 1);
+    assert_eq!(imports("leaf.ts#Value"), 1);
     // A name declared in the written module adds no module edge, and neither does a name
     // or a module that resolves to nothing.
-    assert_eq!(imports(".%2Fleaf.ts"), 0);
+    assert_eq!(imports("@file/leaf.ts"), 0);
     assert_eq!(imports("nowhere.ts"), 0);
 }
 
@@ -1784,35 +1792,35 @@ exports.use = use;
     ]);
     // The import belongs to the name it binds, as in the member form.
     for (name, target) in [
-        ("main.js/Item", "lib.js/Item"),
-        ("main.js/build", "lib.js/make"),
+        ("main.js#Item", "lib.js#Item"),
+        ("main.js#build", "lib.js#make"),
     ] {
         assert!(has_edge(&index, EdgeKind::Imports, name, target), "{name}");
     }
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.js/use",
-        "lib.js/make"
+        "main.js#use",
+        "lib.js#make"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.js/use",
-        "lib.js/Item"
+        "main.js#use",
+        "lib.js#Item"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.js/use",
-        "lib.js/Item/run"
+        "main.js#use",
+        "lib.js#Item/run"
     ));
-    assert_eq!(call_count(&index, "main.js/through", "lib.js/make"), 2);
-    assert_eq!(call_count(&index, "main.js/through", "lib.js/Item"), 2);
+    assert_eq!(call_count(&index, "main.js#through", "lib.js#make"), 2);
+    assert_eq!(call_count(&index, "main.js#through", "lib.js#Item"), 2);
     // A pattern with a default or a rest entry binds no export, a `require` that names a
     // parameter binds nothing, and an export assigned from a name written again keeps no
     // call.
-    for caller in ["main.js/shadowed", "main.js/replaced"] {
+    for caller in ["main.js#shadowed", "main.js#replaced"] {
         assert!(
             !index.edges().edges().any(|edge| {
                 edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with(caller)
@@ -1845,26 +1853,26 @@ exports.use = use;
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "lib.js/bind",
-        "lib.js/leaf"
+        "lib.js#bind",
+        "lib.js#leaf"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.js/use",
-        "lib.js/bind"
+        "main.js#use",
+        "lib.js#bind"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.js/use",
-        "anonymous.js/default"
+        "main.js#use",
+        "anonymous.js#default"
     ));
     assert!(
         !index
             .edges()
             .edges()
-            .any(|edge| edge.to().as_str().ends_with("lib.js/default"))
+            .any(|edge| edge.to().as_str().ends_with("lib.js#default"))
     );
     let language =
         rift_protocol::read::Language::from_identity_segment("javascript").expect("language");
@@ -1943,13 +1951,13 @@ exports.gap = gap;
         ("command.js", command),
     ]);
     for (from, to) in [
-        ("command.js/Command/addOption", "option.js/Option/name"),
+        ("command.js#Command/addOption", "option.js#Option/name"),
         (
-            "command.js/Command/optional",
-            "option.js/Option/attributeName",
+            "command.js#Command/optional",
+            "option.js#Option/attributeName",
         ),
-        ("command.js/Command/use", "option.js/Option/attributeName"),
-        ("command.js/Command/help", "help.js/Help/format"),
+        ("command.js#Command/use", "option.js#Option/attributeName"),
+        ("command.js#Command/help", "help.js#Help/format"),
     ] {
         assert!(
             has_edge(&index, EdgeKind::Calls, from, to),
@@ -1960,10 +1968,10 @@ exports.gap = gap;
     // no declaration and a comment separated from the function by a statement type
     // nothing.
     for caller in [
-        "command.js/Command/renamed",
-        "command.js/Command/many",
-        "command.js/Command/unknown",
-        "command.js/far",
+        "command.js#Command/renamed",
+        "command.js#Command/many",
+        "command.js#Command/unknown",
+        "command.js#far",
     ] {
         assert!(
             !index.edges().edges().any(|edge| {
@@ -1983,7 +1991,7 @@ export function use(item) { return item.run() }
 ";
     let (_directory, index) = workspace_with_manifest(&[("main.ts", source)], module_manifest());
     assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("main.ts/use")
+        edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("main.ts#use")
     }));
 }
 
@@ -2035,22 +2043,22 @@ exports.given = given;
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.js/use",
-        "value.js/sanitize"
+        "main.js#use",
+        "value.js#sanitize"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.js/use",
-        "error.js/AxiosError"
+        "main.js#use",
+        "error.js#AxiosError"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.js/given",
-        "moved.js/moved"
+        "main.js#given",
+        "moved.js#moved"
     ));
-    for caller in ["main.js/refuse", "main.js/shadowed"] {
+    for caller in ["main.js#refuse", "main.js#shadowed"] {
         assert!(
             !index.edges().edges().any(|edge| {
                 edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with(caller)
@@ -2091,11 +2099,11 @@ export function refuse(either: StateStorage | Other, list: StateStorage[] | null
 ";
     let (_directory, index) = workspace_with_manifest(&[("main.ts", source)], module_manifest());
     for (from, to) in [
-        ("main.ts/union", "main.ts/StateStorage/getItem"),
-        ("main.ts/union", "main.ts/StateStorage/setItem"),
-        ("main.ts/result", "main.ts/StateStorage/getItem"),
-        ("main.ts/later", "main.ts/StateStorage/getItem"),
-        ("main.ts/reassigned", "main.ts/StateStorage/getItem"),
+        ("main.ts#union", "main.ts#StateStorage/getItem"),
+        ("main.ts#union", "main.ts#StateStorage/setItem"),
+        ("main.ts#result", "main.ts#StateStorage/getItem"),
+        ("main.ts#later", "main.ts#StateStorage/getItem"),
+        ("main.ts#reassigned", "main.ts#StateStorage/getItem"),
     ] {
         assert!(
             has_edge(&index, EdgeKind::Calls, from, to),
@@ -2105,14 +2113,14 @@ export function refuse(either: StateStorage | Other, list: StateStorage[] | null
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "main.ts/union",
-        "main.ts/Holder/value"
+        "main.ts#union",
+        "main.ts#Holder/value"
     ));
     // Two named types and an array in a union type nothing, and a binding typed only by
     // its initializer loses that type when it is assigned again.
     assert!(!index.edges().edges().any(|edge| {
         edge.kind() == EdgeKind::Calls
-            && edge.from().as_str().ends_with("main.ts/refuse")
+            && edge.from().as_str().ends_with("main.ts#refuse")
             && edge.to().as_str().ends_with("/getItem")
     }));
 }
@@ -2153,9 +2161,9 @@ export function refuse() {
 ";
     let (_directory, index) = workspace_with_manifest(&[("main.ts", source)], module_manifest());
     for (from, to) in [
-        ("main.ts/use", "main.ts/use/handler"),
-        ("main.ts/use", "main.ts/use/other"),
-        ("main.ts/inner/check", "main.ts/inner/helper"),
+        ("main.ts#use", "main.ts#use/handler"),
+        ("main.ts#use", "main.ts#use/other"),
+        ("main.ts#inner/check", "main.ts#inner/helper"),
     ] {
         assert!(
             has_edge(&index, EdgeKind::Calls, from, to),
@@ -2166,7 +2174,7 @@ export function refuse() {
         assert!(
             !index.edges().edges().any(|edge| {
                 edge.kind() == EdgeKind::Calls
-                    && edge.to().as_str().ends_with(&format!("/refuse/{name}"))
+                    && edge.to().as_str().ends_with(&format!("#refuse/{name}"))
             }),
             "{name}"
         );
@@ -2193,21 +2201,21 @@ export function use() {
 export function refuse() { return [loose().read(), generic(new Item()).read(), missing().read()] }
 ";
     let (_directory, index) = workspace_with_manifest(&[("main.ts", source)], module_manifest());
-    for to in ["main.ts/Item/read", "main.ts/Item/chain"] {
-        assert!(has_edge(&index, EdgeKind::Calls, "main.ts/use", to), "{to}");
+    for to in ["main.ts#Item/read", "main.ts#Item/chain"] {
+        assert!(has_edge(&index, EdgeKind::Calls, "main.ts#use", to), "{to}");
     }
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "main.ts/use",
-        "main.ts/Item/value"
+        "main.ts#use",
+        "main.ts#Item/value"
     ));
     // No declared return type, a return type written as a type parameter and an
     // unresolved callee.
     assert!(!index.edges().edges().any(|edge| {
         edge.kind() == EdgeKind::Calls
-            && edge.from().as_str().ends_with("main.ts/refuse")
-            && edge.to().as_str().ends_with("main.ts/Item/read")
+            && edge.from().as_str().ends_with("main.ts#refuse")
+            && edge.to().as_str().ends_with("main.ts#Item/read")
     }));
     let script = "class Help { visible() { return [] } }
 class Command {
@@ -2221,8 +2229,8 @@ exports.Command = Command;
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "command.js/Command/info",
-        "command.js/Help/visible"
+        "command.js#Command/info",
+        "command.js#Help/visible"
     ));
 }
 
@@ -2244,7 +2252,7 @@ fn test_imports_of_a_directory_specifier_name_its_index_module() {
         ],
         module_manifest(),
     );
-    assert_eq!(call_count(&index, "text.ts/text", "stream.ts/stream"), 2);
+    assert_eq!(call_count(&index, "text.ts#text", "stream.ts#stream"), 2);
     assert!(has_edge(&index, EdgeKind::Imports, "text.ts", "index.ts"));
 }
 
@@ -2261,7 +2269,7 @@ export class Trie {
 ";
     let (_directory, index) = workspace_with_manifest(&[("main.ts", source)], module_manifest());
     assert_eq!(
-        call_count(&index, "main.ts/Trie/insert", "main.ts/Node/insert"),
+        call_count(&index, "main.ts#Trie/insert", "main.ts#Node/insert"),
         2
     );
 }
@@ -2279,18 +2287,18 @@ export function refuse() { return [new make().read(), new Missing().read()] }
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/use",
-        "main.ts/Item/read"
+        "main.ts#use",
+        "main.ts#Item/read"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "main.ts/use",
-        "main.ts/Item/value"
+        "main.ts#use",
+        "main.ts#Item/value"
     ));
     assert!(!index.edges().edges().any(|edge| {
         edge.kind() == EdgeKind::Calls
-            && edge.from().as_str().ends_with("main.ts/refuse")
+            && edge.from().as_str().ends_with("main.ts#refuse")
             && edge.to().as_str().ends_with("/read")
     }));
 }
@@ -2320,17 +2328,17 @@ export function refuse() { return mixed() }
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/use",
-        "utils.ts/isOld"
+        "main.ts#use",
+        "utils.ts#isOld"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/use",
-        "utils.ts/later"
+        "main.ts#use",
+        "utils.ts#later"
     ));
     assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("main.ts/refuse")
+        edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("main.ts#refuse")
     }));
 }
 
@@ -2362,8 +2370,8 @@ export class Command {
             has_edge(
                 &index,
                 EdgeKind::Calls,
-                &format!("main.ts/Command/{caller}"),
-                "main.ts/Option/name"
+                &format!("main.ts#Command/{caller}"),
+                "main.ts#Option/name"
             ),
             "{caller}"
         );
@@ -2377,8 +2385,8 @@ export class Command {
                     && edge
                         .from()
                         .as_str()
-                        .contains(&format!("main.ts/Command/{caller}"))
-                    && edge.to().as_str().ends_with("main.ts/Option/name")
+                        .contains(&format!("main.ts#Command/{caller}"))
+                    && edge.to().as_str().ends_with("main.ts#Option/name")
             }),
             "{caller}"
         );
@@ -2403,10 +2411,10 @@ exports.Command = Command;
 ";
     let (_directory, index) = workspace(&[("command.js", script)]);
     for (from, to) in [
-        ("command.js/Command/each", "command.js/Option/name"),
-        ("command.js/Command/fields", "command.js/Option/name"),
-        ("command.js/Command/walk", "command.js/Command/fields"),
-        ("command.js/Command/folded", "command.js/Command/fields"),
+        ("command.js#Command/each", "command.js#Option/name"),
+        ("command.js#Command/fields", "command.js#Option/name"),
+        ("command.js#Command/walk", "command.js#Command/fields"),
+        ("command.js#Command/folded", "command.js#Command/fields"),
     ] {
         assert!(
             has_edge(&index, EdgeKind::Calls, from, to),
@@ -2416,8 +2424,8 @@ exports.Command = Command;
     assert!(!has_edge(
         &index,
         EdgeKind::Calls,
-        "command.js/Command/loose",
-        "command.js/Option/name"
+        "command.js#Command/loose",
+        "command.js#Option/name"
     ));
 }
 
@@ -2450,18 +2458,18 @@ exports.refuse = refuse;
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "main.js/use",
-        "defaults.js/defaults/adapter"
+        "main.js#use",
+        "defaults.js#defaults/adapter"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.js/use",
-        "defaults.js/defaults/transform"
+        "main.js#use",
+        "defaults.js#defaults/transform"
     ));
     assert!(!index.edges().edges().any(|edge| {
         edge.kind() == EdgeKind::Reads
-            && edge.from().as_str().ends_with("main.js/refuse")
+            && edge.from().as_str().ends_with("main.js#refuse")
             && edge.to().as_str().ends_with("/adapter")
     }));
 }
@@ -2487,11 +2495,11 @@ export function refuse() { return api.value() }
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "probe.ts/use",
-        "api.ts/api/leaf"
+        "probe.ts#use",
+        "api.ts#api/leaf"
     ));
     assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("probe.ts/refuse")
+        edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("probe.ts#refuse")
     }));
 }
 
@@ -2530,7 +2538,7 @@ fn test_this_inside_object_literal_methods_names_the_literal_members() {
         "{calls:?}"
     );
     assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Reads && edge.to().as_str().ends_with("/shadow/helper")
+        edge.kind() == EdgeKind::Reads && edge.to().as_str().ends_with("#shadow/helper")
     }));
 }
 
@@ -2574,12 +2582,12 @@ export function explicitly_typed(api: unknown) {
         .edges()
         .filter(|edge| {
             edge.kind() == EdgeKind::Reads
-                && edge.to().as_str().ends_with("main.ts/Options/storage")
+                && edge.to().as_str().ends_with("main.ts#Options/storage")
         })
         .collect::<Vec<_>>();
     assert_eq!(reads.len(), 1, "{reads:?}");
     let from = reads[0].from().as_str();
-    assert!(from.ends_with("main.ts/install/apply"), "{from}");
+    assert!(from.ends_with("main.ts#install/apply"), "{from}");
 }
 
 #[test]
@@ -2607,16 +2615,16 @@ export function loose(connection: unknown) {
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "main.ts/listen",
-        "main.ts/Message/type"
+        "main.ts#listen",
+        "main.ts#Message/type"
     ));
     // A parameter with its own annotation and a position without a named type.
-    for caller in ["main.ts/own", "main.ts/loose"] {
+    for caller in ["main.ts#own", "main.ts#loose"] {
         assert!(
             !index.edges().edges().any(|edge| {
                 edge.kind() == EdgeKind::Reads
                     && edge.from().as_str().ends_with(caller)
-                    && edge.to().as_str().ends_with("main.ts/Message/type")
+                    && edge.to().as_str().ends_with("main.ts#Message/type")
             }),
             "{caller}"
         );
@@ -2655,8 +2663,8 @@ var Early = function() {};
         })
     };
     for (name, kind) in [
-        ("writer.js/Writer", "variable"),
-        ("writer.js/Writer/write", "method"),
+        ("writer.js#Writer", "variable"),
+        ("writer.js#Writer/write", "method"),
     ] {
         let symbol = identity(name).expect("authored symbol");
         assert!(symbol.contributions().iter().any(|key| {
@@ -2676,14 +2684,14 @@ var Early = function() {};
         "Early",
     ] {
         assert!(
-            identity(&format!("writer.js/{owner}/hidden")).is_none(),
+            identity(&format!("writer.js#{owner}/hidden")).is_none(),
             "{owner}"
         );
     }
     let mut edges = index.edges().edges().filter(|edge| {
         edge.kind() == EdgeKind::Contains
-            && edge.from().as_str().ends_with("writer.js/Writer")
-            && edge.to().as_str().ends_with("writer.js/Writer/write")
+            && edge.from().as_str().ends_with("writer.js#Writer")
+            && edge.to().as_str().ends_with("writer.js#Writer/write")
     });
     let edge = edges.next().expect("stored containment");
     assert!(edges.next().is_none());
@@ -2718,32 +2726,32 @@ export function use(item: Item) { return [item.run(), item.options.write(), item
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/use",
-        "main.ts/Item/run"
+        "main.ts#use",
+        "main.ts#Item/run"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/Item/run",
-        "main.ts/leaf"
+        "main.ts#Item/run",
+        "main.ts#leaf"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/use",
-        "main.ts/Item/options/write"
+        "main.ts#use",
+        "main.ts#Item/options/write"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "main.ts/use",
-        "main.ts/Item/count"
+        "main.ts#use",
+        "main.ts#Item/count"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Contains,
-        "main.ts/Item",
-        "main.ts/Item/options"
+        "main.ts#Item",
+        "main.ts#Item/options"
     ));
     // A subclass assigning an inherited member through `this` overrides nothing.
     let derived = "export class Base { router: number = 1 }
@@ -2759,8 +2767,8 @@ export class Derived extends Base { constructor() { super(); this.router = 2 } }
     // The local `count` is no member.
     assert!(!index.edges().edges().any(|edge| {
         edge.kind() == EdgeKind::Reads
-            && edge.from().as_str().ends_with("main.ts/use")
-            && edge.to().as_str().ends_with("main.ts/Item/reset/count")
+            && edge.from().as_str().ends_with("main.ts#use")
+            && edge.to().as_str().ends_with("main.ts#Item/reset/count")
     }));
     let script = "function Manager() {}
 function Axios(config) {
@@ -2783,10 +2791,10 @@ module.exports = Axios;
         })
         .collect::<Vec<_>>();
     for name in [
-        "Axios.js/Axios/request",
-        "Axios.js/Axios/interceptors",
-        "Axios.js/Axios/interceptors/request",
-        "Axios.js/Axios/defaults",
+        "Axios.js#Axios/request",
+        "Axios.js#Axios/interceptors",
+        "Axios.js#Axios/interceptors/request",
+        "Axios.js#Axios/defaults",
     ] {
         assert!(
             identities.iter().any(|identity| identity.ends_with(name)),
@@ -2830,16 +2838,16 @@ exports.use = use;
 ";
     let (_directory, index) = workspace(&[("main.js", source)]);
     for to in [
-        "main.js/split/shortFlag",
-        "main.js/split/longFlag",
-        "main.js/pick/both",
+        "main.js#split/shortFlag",
+        "main.js#split/longFlag",
+        "main.js#pick/both",
     ] {
-        assert!(has_edge(&index, EdgeKind::Reads, "main.js/use", to), "{to}");
+        assert!(has_edge(&index, EdgeKind::Reads, "main.js#use", to), "{to}");
     }
     // A member missing in one return, and a return that is no object literal.
-    for to in ["main.js/pick/left", "main.js/mixed/kept"] {
+    for to in ["main.js#pick/left", "main.js#mixed/kept"] {
         assert!(
-            !has_edge(&index, EdgeKind::Reads, "main.js/use", to),
+            !has_edge(&index, EdgeKind::Reads, "main.js#use", to),
             "{to}"
         );
     }
@@ -2883,17 +2891,17 @@ export class Untyped {
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/Instance/check",
-        "main.ts/Usage/fail"
+        "main.ts#Instance/check",
+        "main.ts#Usage/fail"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/Instance/check",
-        "main.ts/Usage/help"
+        "main.ts#Instance/check",
+        "main.ts#Usage/help"
     ));
     assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("main.ts/Untyped/use")
+        edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("main.ts#Untyped/use")
     }));
 }
 
@@ -2932,13 +2940,13 @@ export function replace(target: Replaced, handle: Handler) { target.handle = han
 ";
     let (_directory, index) = workspace_with_manifest(&[("main.ts", source)], module_manifest());
     for field in ["named", "inline"] {
-        let target = format!("main.ts/Owner/{field}");
+        let target = format!("main.ts#Owner/{field}");
         let callee = format!("this.{field}");
         let call = format!("{callee}('{field}')");
         for (kind, expected) in [(EdgeKind::Calls, &call), (EdgeKind::Reads, &callee)] {
             let mut edges = index.edges().edges().filter(|edge| {
                 edge.kind() == kind
-                    && edge.from().as_str().ends_with("main.ts/Owner/invoke")
+                    && edge.from().as_str().ends_with("main.ts#Owner/invoke")
                     && edge.to().as_str().ends_with(&target)
             });
             let edge = edges.next().unwrap_or_else(|| panic!("{kind:?} {target}"));
@@ -2950,7 +2958,7 @@ export function replace(target: Replaced, handle: Handler) { target.handle = han
         }
     }
     for name in ["Patched", "Inferred", "Unknown", "Replaced"] {
-        let owner = format!("main.ts/{name}/use");
+        let owner = format!("main.ts#{name}/use");
         assert!(
             !index.edges().edges().any(|edge| {
                 edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with(&owner)
@@ -3052,8 +3060,8 @@ fn test_written_callable_field_copy_needs_the_complete_value_and_const_instance(
         "Method",
         "Unknown",
     ] {
-        let caller = format!("main.ts/{owner}/invoke");
-        let field = format!("main.ts/{owner}/handle");
+        let caller = format!("main.ts#{owner}/invoke");
+        let field = format!("main.ts#{owner}/handle");
         let occurrences = |kind| {
             index
                 .edges()
@@ -3137,27 +3145,27 @@ export function annotated(): Usage {
         })
         .collect::<Vec<_>>();
     for (kind, from, to) in [
-        (EdgeKind::Reads, "main.ts/single", "main.ts/Stream/isTTY"),
+        (EdgeKind::Reads, "main.ts#single", "main.ts#Stream/isTTY"),
         (
             EdgeKind::Calls,
-            "main.ts/single",
-            "main.ts/Handle/setBlocking",
+            "main.ts#single",
+            "main.ts#Handle/setBlocking",
         ),
-        (EdgeKind::Reads, "main.ts/double", "main.ts/Stream/isTTY"),
+        (EdgeKind::Reads, "main.ts#double", "main.ts#Stream/isTTY"),
         (
             EdgeKind::Reads,
-            "main.ts/inCallback",
-            "main.ts/Stream/isTTY",
+            "main.ts#inCallback",
+            "main.ts#Stream/isTTY",
         ),
-        (EdgeKind::Calls, "main.ts/asserted", "main.ts/Usage/fail"),
-        (EdgeKind::Calls, "main.ts/annotated", "main.ts/Usage/fail"),
+        (EdgeKind::Calls, "main.ts#asserted", "main.ts#Usage/fail"),
+        (EdgeKind::Calls, "main.ts#annotated", "main.ts#Usage/fail"),
     ] {
         assert!(has_edge(&index, kind, from, to), "{from} {to}: {edges:#?}");
     }
     assert!(
         !edges
             .iter()
-            .any(|edge| edge.contains("main.ts/wide ") && edge.ends_with("/isTTY")),
+            .any(|edge| edge.contains("main.ts#wide ") && edge.ends_with("/isTTY")),
         "{edges:#?}"
     );
 }
@@ -3179,19 +3187,19 @@ module.exports = use
 ";
     let (_directory, index) = workspace(&[("symbols.js", symbols), ("main.js", main)]);
     for (name, target) in [
-        ("main.js/kState", "symbols.js/keys/kState"),
-        ("main.js/make", "symbols.js/keys/make"),
+        ("main.js#kState", "symbols.js#keys/kState"),
+        ("main.js#make", "symbols.js#keys/make"),
     ] {
         assert!(has_edge(&index, EdgeKind::Imports, name, target), "{name}");
     }
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.js/use",
-        "symbols.js/keys/make"
+        "main.js#use",
+        "symbols.js#keys/make"
     ));
     assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Imports && edge.from().as_str().ends_with("main.js/kMissing")
+        edge.kind() == EdgeKind::Imports && edge.from().as_str().ends_with("main.js#kMissing")
     }));
 }
 
@@ -3216,15 +3224,15 @@ function build() {
 module.exports = build
 ";
     let (_directory, index) = workspace(&[("reply.js", reply), ("main.js", main)]);
-    for to in ["reply.js/Reply", "reply.js/buildReply"] {
+    for to in ["reply.js#Reply", "reply.js#buildReply"] {
         assert!(
-            has_edge(&index, EdgeKind::Calls, "main.js/build", to),
+            has_edge(&index, EdgeKind::Calls, "main.js#build", to),
             "{to}"
         );
     }
-    for to in ["reply.js/early", "reply.js/extra"] {
+    for to in ["reply.js#early", "reply.js#extra"] {
         assert!(
-            !has_edge(&index, EdgeKind::Calls, "main.js/build", to),
+            !has_edge(&index, EdgeKind::Calls, "main.js#build", to),
             "{to}"
         );
     }
@@ -3261,32 +3269,32 @@ export function local(item: Local) { return item.run() }
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/Command/add",
-        "main.ts/Shim/cliui"
+        "main.ts#Command/add",
+        "main.ts#Shim/cliui"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/Command/add",
-        "main.ts/Shim/readdirSync"
+        "main.ts#Command/add",
+        "main.ts#Shim/readdirSync"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/viaParameter",
-        "main.ts/Shim/cliui"
+        "main.ts#viaParameter",
+        "main.ts#Shim/cliui"
     ));
     assert!(!has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/constructs",
-        "main.ts/Shim/cliui"
+        "main.ts#constructs",
+        "main.ts#Shim/cliui"
     ));
     assert!(!has_edge(
         &index,
         EdgeKind::Calls,
-        "shadowed.ts/local",
-        "shadowed.ts/Local/run"
+        "shadowed.ts#local",
+        "shadowed.ts#Local/run"
     ));
 }
 
@@ -3302,13 +3310,13 @@ export function make(): Box<number> { return Box(1) }
     assert!(has_edge(
         &index,
         EdgeKind::HasType,
-        "main.ts/make",
-        "main.ts/Box"
+        "main.ts#make",
+        "main.ts#Box"
     ));
     assert!(index.edges().edges().any(|edge| {
         edge.kind() == EdgeKind::HasType
-            && edge.from().as_str().ends_with("main.ts/Box")
-            && edge.to().as_str().ends_with("main.ts/Box")
+            && edge.from().as_str().ends_with("main.ts#Box")
+            && edge.to().as_str().ends_with("main.ts#Box")
     }));
 }
 
@@ -3328,20 +3336,20 @@ export function picked(k: Pick<Options, 'name'>, n: NonNullable<Options>) {
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "main.ts/projected",
-        "main.ts/Options/name"
+        "main.ts#projected",
+        "main.ts#Options/name"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
-        "main.ts/projected",
-        "main.ts/Options/run"
+        "main.ts#projected",
+        "main.ts#Options/run"
     ));
     assert!(!has_edge(
         &index,
         EdgeKind::Reads,
-        "main.ts/picked",
-        "main.ts/Options/name"
+        "main.ts#picked",
+        "main.ts#Options/name"
     ));
 }
 
@@ -3393,29 +3401,29 @@ module.exports = { kept, written, Options }
     for (kind, from, to) in [
         (
             EdgeKind::Reads,
-            "main.ts/spreadLast",
-            "main.ts/Options/name",
+            "main.ts#spreadLast",
+            "main.ts#Options/name",
         ),
         (
             EdgeKind::Reads,
-            "main.ts/spreadLast",
-            "main.ts/Options/version",
+            "main.ts#spreadLast",
+            "main.ts#Options/version",
         ),
-        (EdgeKind::Calls, "main.ts/spreadLast", "main.ts/Options/run"),
+        (EdgeKind::Calls, "main.ts#spreadLast", "main.ts#Options/run"),
         (
             EdgeKind::Reads,
-            "main.ts/writtenAgain",
-            "main.ts/Options/name",
+            "main.ts#writtenAgain",
+            "main.ts#Options/name",
         ),
         (
             EdgeKind::Reads,
-            "main.ts/impl/setItem",
-            "main.ts/Options/name",
+            "main.ts#impl/setItem",
+            "main.ts#Options/name",
         ),
         (
             EdgeKind::Calls,
-            "main.ts/impl/setItem",
-            "main.ts/Options/run",
+            "main.ts#impl/setItem",
+            "main.ts#Options/run",
         ),
     ] {
         assert!(has_edge(&index, kind, from, to), "{from} {to}");
@@ -3423,19 +3431,19 @@ module.exports = { kept, written, Options }
     assert!(has_edge(
         &index,
         EdgeKind::Reads,
-        "script.cjs/kept",
-        "script.cjs/Options/name"
+        "script.cjs#kept",
+        "script.cjs#Options/name"
     ));
     // A spread followed by other members, and a JavaScript binding written again.
     assert!(!has_edge(
         &index,
         EdgeKind::Reads,
-        "main.ts/spreadFirst",
-        "main.ts/Options/name"
+        "main.ts#spreadFirst",
+        "main.ts#Options/name"
     ));
     assert!(!index.edges().edges().any(|edge| {
         edge.kind() == EdgeKind::Reads
-            && edge.from().as_str().ends_with("script.cjs/written")
+            && edge.from().as_str().ends_with("script.cjs#written")
             && edge.to().as_str().ends_with("/name")
     }));
 }
@@ -3472,15 +3480,15 @@ module.exports = build
         ("other.js", other),
         ("main.js", main),
     ]);
-    for to in ["parser.js/Parser", "parser.js/run"] {
+    for to in ["parser.js#Parser", "parser.js#run"] {
         assert!(
-            has_edge(&index, EdgeKind::Calls, "main.js/build", to),
+            has_edge(&index, EdgeKind::Calls, "main.js#build", to),
             "{to}"
         );
     }
-    for to in ["other.js/Other", "other.js/run"] {
+    for to in ["other.js#Other", "other.js#run"] {
         assert!(
-            !has_edge(&index, EdgeKind::Calls, "main.js/build", to),
+            !has_edge(&index, EdgeKind::Calls, "main.js#build", to),
             "{to}"
         );
     }
@@ -3513,21 +3521,21 @@ export { Derived, Own, Outside }
     for (kind, from, to) in [
         (
             EdgeKind::Writes,
-            "entry.ts/Derived/run",
-            "base.ts/Base/value",
+            "entry.ts#Derived/run",
+            "base.ts#Base/value",
         ),
         (
             EdgeKind::Reads,
-            "entry.ts/Derived/run",
-            "base.ts/Base/value",
+            "entry.ts#Derived/run",
+            "base.ts#Base/value",
         ),
-        (EdgeKind::Reads, "entry.ts/Derived/run", "base.ts/value"),
-        (EdgeKind::Writes, "entry.ts/Own/run", "entry.ts/Own/count"),
-        (EdgeKind::Reads, "entry.ts/Own/run", "entry.ts/Own/count"),
+        (EdgeKind::Reads, "entry.ts#Derived/run", "base.ts#value"),
+        (EdgeKind::Writes, "entry.ts#Own/run", "entry.ts#Own/count"),
+        (EdgeKind::Reads, "entry.ts#Own/run", "entry.ts#Own/count"),
         (
             EdgeKind::Writes,
-            "entry.ts/Outside/run",
-            "entry.ts/Outside/count",
+            "entry.ts#Outside/run",
+            "entry.ts#Outside/count",
         ),
     ] {
         assert!(has_edge(&index, kind, from, to), "{kind:?} {from} {to}");
@@ -3618,11 +3626,11 @@ fn test_npm_entries_follow_extensions_folders_and_index_files() {
             .filter(|record| {
                 record
                     .identity()
-                    .is_some_and(|identity| identity.as_str().ends_with("/beacon/load"))
+                    .is_some_and(|identity| identity.as_str().ends_with("/beacon#load"))
             })
             .count();
         assert_eq!(placed, usize::from(entry.is_some()), "{metadata} {files:?}");
-        let own = entry.map(|entry| format!("%2F{}/load", entry.replace('/', "%2F")));
+        let own = entry.map(|entry| format!("@file/{entry}#load"));
         assert!(
             !view.normalized_graph().records().iter().any(|record| {
                 record.identity().is_some_and(|identity| {
@@ -3682,12 +3690,12 @@ fn test_npm_entries_outside_the_index_leave_the_package_index_its_own_path() {
             .iter()
             .filter_map(|record| record.identity())
             .map(|identity| identity.as_str().to_owned())
-            .filter(|identity| identity.ends_with("/load"))
+            .filter(|identity| identity.ends_with("#load"))
             .collect::<Vec<_>>();
         let expected = ["big.js", "index.js"]
             .into_iter()
             .filter(|path| !limited || *path == "index.js")
-            .map(|path| format!("rift://symbol/local/javascript/.%2F{path}/load"))
+            .map(|path| format!("rift://symbol/local/javascript/@file/{path}#load"))
             .collect::<Vec<_>>();
         assert_eq!(identities, expected, "{main}");
     }
@@ -3746,28 +3754,28 @@ module.exports = { use, refuse }
     for (kind, from, to) in [
         (
             EdgeKind::Imports,
-            "main.js/kDirect",
-            "literal.js/default/kDirect",
+            "main.js#kDirect",
+            "literal.js#default/kDirect",
         ),
         (
             EdgeKind::Imports,
-            "main.js/exist",
-            "literal.js/default/exist",
+            "main.js#exist",
+            "literal.js#default/exist",
         ),
-        (EdgeKind::Calls, "main.js/use", "literal.js/checkExistence"),
-        (EdgeKind::Calls, "main.js/use", "parser.js/helpers/add"),
-        (EdgeKind::Reads, "main.js/use", "parser.js/helpers"),
-        (EdgeKind::Reads, "main.js/use", "parser.js/helpers/add"),
+        (EdgeKind::Calls, "main.js#use", "literal.js#checkExistence"),
+        (EdgeKind::Calls, "main.js#use", "parser.js#helpers/add"),
+        (EdgeKind::Reads, "main.js#use", "parser.js#helpers"),
+        (EdgeKind::Reads, "main.js#use", "parser.js#helpers/add"),
         (
             EdgeKind::Contains,
-            "parser.js/helpers",
-            "parser.js/helpers/add",
+            "parser.js#helpers",
+            "parser.js#helpers/add",
         ),
     ] {
         assert!(has_edge(&index, kind, from, to), "{kind:?} {from} {to}");
     }
     assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("main.js/refuse")
+        edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("main.js#refuse")
     }));
     // A literal replaced later supplies nothing. A property written again is no longer the
     // literal's: the import names the assignment that declares the export's value.
@@ -3775,7 +3783,7 @@ module.exports = { use, refuse }
         assert!(
             !index.edges().edges().any(|edge| {
                 edge.kind() == EdgeKind::Imports
-                    && edge.from().as_str().ends_with(&format!("main.js/{name}"))
+                    && edge.from().as_str().ends_with(&format!("main.js#{name}"))
                     && edge.to().as_str().contains("/default/")
             }),
             "{name}"
@@ -3784,8 +3792,8 @@ module.exports = { use, refuse }
     assert!(has_edge(
         &index,
         EdgeKind::Imports,
-        "main.js/kWritten",
-        "written.js/kWritten"
+        "main.js#kWritten",
+        "written.js#kWritten"
     ));
     let javascript =
         rift_protocol::read::Language::from_identity_segment("javascript").expect("language");
@@ -3878,52 +3886,52 @@ fn test_commonjs_module_value_aliases_and_assigned_values_resolve() {
     for (kind, from, to) in [
         (
             EdgeKind::Calls,
-            "express.js/createApplication",
-            "application.js/app/init",
+            "express.js#createApplication",
+            "application.js#app/init",
         ),
         (
             EdgeKind::Calls,
-            "express.js/createApplication",
-            "application.js/handleRequest",
+            "express.js#createApplication",
+            "application.js#handleRequest",
         ),
         (
             EdgeKind::Calls,
-            "express.js/createApplication",
-            "utils.js/normalize",
+            "express.js#createApplication",
+            "utils.js#normalize",
         ),
         (
             EdgeKind::Calls,
-            "express.js/createApplication",
-            "utils.js/Client",
+            "express.js#createApplication",
+            "utils.js#Client",
         ),
         (
             EdgeKind::Calls,
-            "express.js/createApplication",
-            "utils.js/Client/make",
+            "express.js#createApplication",
+            "utils.js#Client/make",
         ),
         (
             EdgeKind::Reads,
-            "express.js/createApplication",
-            "utils.js/methods",
+            "express.js#createApplication",
+            "utils.js#methods",
         ),
         (
             EdgeKind::Reads,
-            "express.js/createApplication",
-            "utils.js/etag",
+            "express.js#createApplication",
+            "utils.js#etag",
         ),
         (
             EdgeKind::Reads,
-            "express.js/createApplication",
-            "utils.js/exports/taken",
+            "express.js#createApplication",
+            "utils.js#exports/taken",
         ),
-        (EdgeKind::Writes, "%2Futils.js", "utils.js/methods"),
-        (EdgeKind::Calls, "main.js/use", "utils.js/normalize"),
-        (EdgeKind::Calls, "main.js/use", "application2.js/run"),
-        (EdgeKind::Imports, "main.js/normalize", "utils.js/normalize"),
+        (EdgeKind::Writes, "/utils.js", "utils.js#methods"),
+        (EdgeKind::Calls, "main.js#use", "utils.js#normalize"),
+        (EdgeKind::Calls, "main.js#use", "application2.js#run"),
+        (EdgeKind::Imports, "main.js#normalize", "utils.js#normalize"),
         (
             EdgeKind::Contains,
-            "utils.js/Client",
-            "utils.js/Client/connect",
+            "utils.js#Client",
+            "utils.js#Client/connect",
         ),
     ] {
         assert!(has_edge(&index, kind, from, to), "{kind:?} {from} {to}");
@@ -3931,7 +3939,7 @@ fn test_commonjs_module_value_aliases_and_assigned_values_resolve() {
     assert!(!index.edges().edges().any(|edge| {
         edge.kind() == EdgeKind::Calls
             && (edge.to().as_str().contains("dynamic.js")
-                || edge.from().as_str().ends_with("main.js/refuse"))
+                || edge.from().as_str().ends_with("main.js#refuse"))
     }));
     // No write is owned by the declaration it writes.
     assert!(!index.edges().edges().any(|edge| {
@@ -3968,12 +3976,12 @@ function once() { library.once() }
 ";
         let (_directory, index) = workspace(&[("library.js", &library), ("main.js", main)]);
         assert!(
-            has_edge(&index, EdgeKind::Calls, "main.js/once", "library.js/first"),
+            has_edge(&index, EdgeKind::Calls, "main.js#once", "library.js#first"),
             "{alias}"
         );
-        for target in ["library.js/first", "library.js/second"] {
+        for target in ["library.js#first", "library.js#second"] {
             assert!(
-                !has_edge(&index, EdgeKind::Calls, "main.js/twice", target),
+                !has_edge(&index, EdgeKind::Calls, "main.js#twice", target),
                 "{alias} {target}"
             );
         }
@@ -4083,8 +4091,8 @@ module.exports[{key}] = {{ run }}
                 has_edge(
                     &index,
                     EdgeKind::Calls,
-                    "main.js/build",
-                    &format!("owner{position}.js/{member}")
+                    "main.js#build",
+                    &format!("owner{position}.js#{member}")
                 ),
                 position < SYMBOL_KEYS.len(),
                 "{import} {member}"
@@ -4184,7 +4192,7 @@ fn test_commonjs_module_values_declare_their_function_or_class() {
                 .any(|binding| binding.exported.is_none() && binding.local == symbol.name_range),
             "{path} binds its module value"
         );
-        let from = format!("use-{path}/use");
+        let from = format!("use-{path}#use");
         let mut expected = vec![
             (EdgeKind::Calls, (*name).to_owned()),
             (EdgeKind::Calls, "x".to_owned()),
@@ -4198,15 +4206,15 @@ fn test_commonjs_module_values_declare_their_function_or_class() {
                     has_edge(
                         &index,
                         EdgeKind::Contains,
-                        &format!("{path}/{name}"),
-                        &format!("{path}/{name}/{member}")
+                        &format!("{path}#{name}"),
+                        &format!("{path}#{name}/{member}")
                     ),
                     "{path} {member}"
                 );
             }
         }
         for (kind, to) in expected {
-            let to = format!("%2F{path}/{to}");
+            let to = format!("@file/{path}#{to}");
             assert!(has_edge(&index, kind, &from, &to), "{kind:?} {from} {to}");
         }
     }
