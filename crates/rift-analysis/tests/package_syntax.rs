@@ -530,7 +530,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .as_ref()
             .expect("root object")
             .0,
-        "rift://symbol/cargo/crates.io/beacon/rust/beacon/open"
+        "rift://symbol/cargo/beacon/rust/beacon#open"
     );
     assert_eq!(
         object_at(&reused, "src/changed.rs", "close")
@@ -538,7 +538,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .as_ref()
             .expect("module object")
             .0,
-        "rift://symbol/cargo/crates.io/beacon/rust/beacon/changed/close"
+        "rift://symbol/cargo/beacon/rust/beacon/changed#close"
     );
     assert_eq!(
         reused.publication().revision.to_string(),
@@ -546,10 +546,9 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
     );
     for symbol in &reused.publication().declarations {
         assert!(
-            symbol
-                .symbol
-                .0
-                .starts_with("rift://symbol/cargo/crates.io/beacon/"),
+            rift_protocol::identity::SymbolIdentity::parse(symbol.symbol.as_str())
+                .expect("canonical declaration")
+                .matches_owner(&reused.publication().owner),
             "{}",
             symbol.symbol.0
         );

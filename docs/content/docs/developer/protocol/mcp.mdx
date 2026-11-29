@@ -79,7 +79,7 @@ filters the acquired records:
 
 <ReadExample name="full-text" />
 
-`:query`, `:pattern`, `:scope`, `:target`, `:order`, `:rev`, `:paths`, `:packages`, `:include`,
+`:query`, `:pattern`, `:scope`, `:target`, `:order`, `:rev`, `:paths`, `:packages`, `:registry`, `:include`,
 `:change`, `:max_results`, `:page`, and `:view` retain their producer meanings inside the service. Structured inputs
 use `rdf:JSON` literals. Conflicting constant inputs refuse. Portable categories use `:kinds`. The language-specific string uses `:kind`.
 The `:include` input accepts an `rdf:JSON` array of `source`, `score`, and `providers`
@@ -368,21 +368,36 @@ release edge.
 ### Symbol ownership [#get_symbol-scope]
 
 A `local:name` owner in a symbol identity selects a profile defined in the root configuration.
-For example, `rift://symbol/local:docs/typescript/page/beacon` selects the `docs` profile.
+For example, `rift://symbol/local:docs/typescript/@file/src/page.ts#beacon` selects the `docs` profile.
 A `local@name:profile` owner selects a profile defined in an extra project's own configuration,
-such as `rift://symbol/local@sdk:docs/typescript/page/beacon`. Scopes and symbol IDs spell the
+such as `rift://symbol/local@sdk:docs/typescript/@file/src/page.ts#beacon`. Scopes and symbol IDs spell the
 owner identically.
 
-A `local@name` owner selects an extra project accepted by the connection:
+A `local@name` owner selects an extra project accepted by the connection.
 
-A package or runtime identity names its owner across releases, as
-`rift://symbol/cargo/crates.io/demo/rust/demo/beacon`, and `revision` selects the release to read,
-as `rift://revision/cargo/crates.io/demo@1.0.0`. Discover these identities through
-`SERVICE :search` using `:scope "global"` and `:packages`. When the request omits
-`revision`, the server reads a package at the version the workspace's dependencies pin, and otherwise
-the newest release the global index collected. The answer **MUST** carry the release it read as
-its `revision`. The declaration's `unit` keeps the physical defining owner even when the logical
-owner differs.
+A symbol ID uses `rift://symbol/<owner>/<language>/<namespace>#<declaration>`. The fragment
+carries the declaration path within the namespace. A namespace has no fragment. A file
+namespace begins with `@file/` and carries the relative filename, as in
+`rift://symbol/local/typescript/@file/src/main.ts#Task/run`.
+
+Package IDs carry a manager and package name. A scoped npm export can have the ID
+`rift://symbol/npm/@scope/parser/typescript/@scope/parser/sub#default` and the registry
+`npmjs.org`. Package symbol results carry `registry`. The caller **MAY** send `registry` to
+`get_symbol` or `facets` to select the defining registry. If the caller sends both `registry`
+and a release `revision`, they **MUST** select the same registry.
+
+Discover package results through `SERVICE :search`. A constant `:registry "npmjs.org"` inside
+the service selects package results from that registry. To select multiple registries, pass an
+`rdf:JSON` array, such as `:registry '["npmjs.org","registry.example/npm"]'^^rdf:JSON`.
+Bind the result's `:registry` and `:id` to carry both values into an exact read. A `:packages`
+entry can omit its registry to use its ecosystem's configured default.
+
+When a package exact read omits both `registry` and `revision`, the server uses the
+[configured registry](/docs/developer/configuration#package-registry-defaults).
+
+The answer reports the release it read as `revision`, such as
+`rift://revision/cargo/crates.io/demo@1.0.0`. The declaration's `unit` carries its physical
+defining owner.
 
 <ReadExample name="global-symbol-documentation" />
 
@@ -397,7 +412,7 @@ The server rejects a malformed symbol ID before lookup.
 
 <McpTool name="facets" />
 
-The request carries `symbol`, an optional `revision`, `page`, and `max_results`.
+The request carries `symbol` and can select `registry`, `revision`, `page`, and `max_results`.
 The server returns the symbol's declarations in symbol order. A facet is one declaration with
 its location, exact source, and edges that occur within its byte range.
 
@@ -661,7 +676,7 @@ declaration as it stands on `main`, whatever the working tree currently holds:
 
 ```json
 {
-  "id": "rift://symbol/local/rust/example_project/config/load_config",
+  "id": "rift://symbol/local/rust/example_project/config#load_config",
   "revision": "rift://revision/git/main"
 }
 ```

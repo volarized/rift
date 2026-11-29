@@ -167,12 +167,12 @@ fn conditional_keyof_selectors_follow_the_matching_true_branch() {
             assert!(
                 targets
                     .iter()
-                    .any(|target| target.ends_with("/Routes/one/response"))
+                    .any(|target| target.ends_with("#Routes/one/response"))
             );
             assert!(
                 targets
                     .iter()
-                    .any(|target| target.ends_with("/Routes/two/response"))
+                    .any(|target| target.ends_with("#Routes/two/response"))
             );
         }
     }
@@ -231,20 +231,20 @@ fn declaration_indexed_access_preserves_written_property_reference() {
             "Preferences[\"transport\"]",
             0,
             "Preferences".len(),
-            "/Preferences"
+            "#Preferences"
         ));
-        assert!(references("[Key]", 1, "Key".len(), "/Key"));
+        assert!(references("[Key]", 1, "Key".len(), "#Key"));
         assert!(!references(
             "[\"absent\"]",
             2,
             "absent".len(),
-            "/Preferences/transport"
+            "#Preferences/transport"
         ));
         assert!(references(
             "[\"transport\"]",
             2,
             "transport".len(),
-            "/Preferences/transport"
+            "#Preferences/transport"
         ));
     }
 }
@@ -373,7 +373,7 @@ fn checked_named_declaration_parameters_survive_a_separate_import_type() {
                 u64::try_from(source.find(name).expect("written identifier")).expect("byte offset");
             let end = start + u64::try_from(name.len()).expect("length");
             assert!(parameters.iter().any(|row| {
-                row.symbol.as_str().ends_with(&format!("/{owner}/{name}"))
+                row.symbol.as_str().ends_with(&format!("#{owner}/{name}"))
                     && row.range == (TextRange { start, end })
             }));
         }
@@ -466,7 +466,7 @@ fn checked_local_export_selectors_survive_a_separate_import_type() {
             let start = u64::try_from(SELECTORS.find(statement).expect("written selector"))
                 .expect("byte offset");
             let end = start + u64::try_from(name.len()).expect("identifier length");
-            let target = format!("{}/{name}", module.symbol.as_str());
+            let target = format!("{}#{name}", module.symbol.as_str());
             assert!(
                 references.iter().any(|edge| {
                     edge.from == module.symbol
@@ -486,8 +486,8 @@ fn checked_local_export_selectors_survive_a_separate_import_type() {
                 .edges
                 .iter()
                 .any(|edge| edge.kinds == [EdgeKind::Aliases]
-                    && edge.from.as_str().ends_with("/outward")
-                    && edge.to.as_str() == format!("{}/prepare", module.symbol.as_str()))
+                    && edge.from.as_str().ends_with("#outward")
+                    && edge.to.as_str() == format!("{}#prepare", module.symbol.as_str()))
         );
 
         assert_local_export_bounds(&publication, &semantics, &unit.unit, &references);
@@ -609,7 +609,7 @@ fn mapped_type_parameters_keep_their_exact_alias_and_distinct_bodies() {
                 assert!(
                     owner
                         .as_str()
-                        .ends_with(if index < 2 { "/Copy" } else { "/Remap" })
+                        .ends_with(if index < 2 { "#Copy" } else { "#Remap" })
                 );
                 let alias = rows
                     .clone()
@@ -791,7 +791,7 @@ fn callable_type_object_patterns_keep_their_written_bindings() {
             publication.declarations.iter().find_map(|row| {
                 let id = row.symbol.as_str();
                 (row.source == name
-                    && id.contains(&format!("/{owner}/$signature"))
+                    && id.contains(&format!("#{owner}/$signature"))
                     && id.ends_with(&format!("/{name}")))
                 .then(|| row.symbol.clone())
             })
@@ -814,7 +814,7 @@ fn callable_type_object_patterns_keep_their_written_bindings() {
                         && row
                             .symbol
                             .as_str()
-                            .contains(&format!("/{owner}/$signature"))
+                            .contains(&format!("#{owner}/$signature"))
                         && row.symbol.as_str().ends_with(tail)
                 })
                 .expect("authored binding");
@@ -863,7 +863,7 @@ fn callable_type_object_patterns_keep_their_written_bindings() {
             );
         }
         assert!(full.declarations.iter().any(|row| {
-            row.source == "label: string" && row.symbol.as_str().ends_with("/Options/label")
+            row.source == "label: string" && row.symbol.as_str().ends_with("#Options/label")
         }));
         for withheld in ["label", "amount", "skipped"] {
             assert!(parameter(&full, "Refused", withheld).is_none());

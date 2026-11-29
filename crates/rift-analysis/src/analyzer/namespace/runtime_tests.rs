@@ -1,5 +1,8 @@
 use rift_core::{ContributionOrigin, ProjectPath, SourceKind, SourceLocation};
-use rift_protocol::{identity::SymbolOwner, read::RuntimeIdentity};
+use rift_protocol::{
+    identity::{SymbolIdentity, SymbolOwner},
+    read::RuntimeIdentity,
+};
 
 use crate::{
     ExactPackageInput, ExactPackageLimits, PackageAnalyzer, PackageImportRoot,
@@ -69,6 +72,7 @@ fn assert_runtime_library_root(name: &str) {
         format!("rift://symbol/stdlib/{name}/python/json")
     );
     assert_eq!(module.name, "json");
+    assert!(module.registry.is_none());
     assert_eq!(module.documentation[0].text, "JSON module.");
     assert_eq!(publication.objects.len(), 3);
     for declaration_name in ["dumps", "loads"] {
@@ -77,10 +81,16 @@ fn assert_runtime_library_root(name: &str) {
             .iter()
             .find(|object| object.name == declaration_name)
             .expect("original declaration");
+        let id = object.id.as_ref().expect("canonical runtime object");
         assert_eq!(
-            object.id.as_ref().expect("canonical runtime object").0,
-            format!("rift://symbol/stdlib/{name}/python/json/{declaration_name}")
+            id.as_str(),
+            format!("rift://symbol/stdlib/{name}/python/json#{declaration_name}")
         );
+        let identity = SymbolIdentity::parse(id.as_str()).expect("canonical runtime address");
+        assert!(identity.matches_owner(&owner));
+        assert_eq!(identity.path().namespace(), ["json"]);
+        assert_eq!(identity.path().declarations(), [declaration_name]);
+        assert!(object.registry.is_none());
         assert!(
             publication
                 .declarations
@@ -362,29 +372,25 @@ fn explicit_python_reexports_alias_the_defining_declaration() {
         aliases,
         [
             (
-                "json/JSONDecoder".to_owned(),
-                "json/decoder/JSONDecoder".to_owned()
+                "json#JSONDecoder".to_owned(),
+                "json/decoder#JSONDecoder".to_owned()
             ),
             (
-                "json/JSONEncoder".to_owned(),
-                "json/encoder/JSONEncoder".to_owned()
+                "json#JSONEncoder".to_owned(),
+                "json/encoder#JSONEncoder".to_owned()
             ),
-            ("json/Reader".to_owned(), "json/reader/Reader".to_owned()),
+            ("json#Reader".to_owned(), "json/reader#Reader".to_owned()),
             (
-                "json/tool/Reader".to_owned(),
-                "json/reader/Reader".to_owned()
+                "json/tool#Reader".to_owned(),
+                "json/reader#Reader".to_owned()
             ),
         ]
     );
+    let decoder = format!("{prefix}json#JSONDecoder");
     let alias = publication
         .objects
         .iter()
-        .find(|object| {
-            object
-                .id
-                .as_ref()
-                .is_some_and(|id| id.0 == format!("{prefix}json/JSONDecoder"))
-        })
+        .find(|object| object.id.as_ref().is_some_and(|id| id.as_str() == decoder))
         .expect("the alias is an addressable symbol");
     assert_eq!(alias.name, "JSONDecoder");
 }

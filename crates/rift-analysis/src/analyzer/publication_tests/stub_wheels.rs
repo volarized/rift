@@ -4,7 +4,7 @@ use rift_protocol::read::{EdgeKind, SymbolId, SymbolKind};
 
 use super::publication;
 
-const PACKAGE: &str = "rift://symbol/pypi/pypi.org/click/python";
+const PACKAGE: &str = "rift://symbol/pypi/click/python";
 
 #[test]
 fn wheel_stub_directory_uses_the_admitted_logical_module_and_authored_units() {
@@ -20,8 +20,8 @@ fn wheel_stub_directory_uses_the_admitted_logical_module_and_authored_units() {
     ];
     let result = publication(&files, None, &["p"]);
     for (path, symbol) in [
-        ("p-stubs/__init__.pyi", "p/open"),
-        ("p-stubs/core.pyi", "p/core/run"),
+        ("p-stubs/__init__.pyi", "p#open"),
+        ("p-stubs/core.pyi", "p/core#run"),
     ] {
         let unit = result
             .units
@@ -38,12 +38,12 @@ fn wheel_stub_directory_uses_the_admitted_logical_module_and_authored_units() {
     }
     assert!(result.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Aliases]
-            && edge.from.as_str() == format!("{PACKAGE}/p/run")
-            && edge.to.as_str() == format!("{PACKAGE}/p/core/run")
+            && edge.from.as_str() == format!("{PACKAGE}/p#run")
+            && edge.to.as_str() == format!("{PACKAGE}/p/core#run")
     }));
     assert!(result.objects.iter().all(|object| {
         object.id.as_ref().is_none_or(|id| {
-            !["-stubs", "/untouched", "/flat", "/unlisted"]
+            !["-stubs", "#untouched", "#flat", "#unlisted"]
                 .iter()
                 .any(|name| id.as_str().contains(name))
         })
@@ -170,8 +170,7 @@ fn captured_wheel_metadata_establishes_the_original_stub_paths() {
             .find(|unit| unit.path.0 == stub.as_str())
             .expect("unchanged stored stub path");
         let declared = publication.declarations.iter().any(|declaration| {
-            declaration.symbol.as_str()
-                == "rift://symbol/pypi/pypi.org/types-widget/python/widget/run"
+            declaration.symbol.as_str() == "rift://symbol/pypi/types-widget/python/widget#run"
                 && declaration.unit == unit.unit
         });
         assert_eq!(
@@ -196,7 +195,7 @@ fn a_wheel_script_remains_separate_from_inferred_stub_import_roots() {
     const RECORD: &str = "widget-stubs/__init__.pyi,,\nwidget,,\n";
     const STUB: &str = "from widget import invoke\n\ndef run() -> int: ...\n";
     const SCRIPT: &str = "def local():\n    return 1\n\ndef invoke():\n    return local()\n";
-    const ROOT: &str = "rift://symbol/pypi/pypi.org/types-widget/python/widget/run";
+    const ROOT: &str = "rift://symbol/pypi/types-widget/python/widget#run";
 
     let package = PackageIdentity {
         manager: "pypi".to_owned(),
@@ -251,11 +250,14 @@ fn a_wheel_script_remains_separate_from_inferred_stub_import_roots() {
         .declarations
         .iter()
         .find(|row| {
-            row.unit.as_str() == physical_identity && row.symbol.as_str().ends_with("/invoke")
+            row.unit.as_str() == physical_identity && row.symbol.as_str().ends_with("#invoke")
         })
         .expect("authored standalone script declaration");
     let script_id = SymbolIdentity::parse(script.symbol.as_str()).expect("script identity");
-    assert_eq!(script_id.qualified_path(), ["./widget", "invoke"]);
+    assert_eq!(
+        script_id.path(),
+        &rift_protocol::identity::SymbolPath::file("widget", vec!["invoke".into()])
+    );
     assert!(publication.units.iter().any(|unit| {
         unit.unit == script.unit && unit.path.0 == "widget" && unit.source == SCRIPT
     }));
@@ -265,7 +267,7 @@ fn a_wheel_script_remains_separate_from_inferred_stub_import_roots() {
     let called = publication
         .declarations
         .iter()
-        .find(|row| row.unit == script.unit && row.symbol.as_str().ends_with("/local"))
+        .find(|row| row.unit == script.unit && row.symbol.as_str().ends_with("#local"))
         .expect("local declared function of the script");
     assert!(publication.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Calls] && edge.from == script.symbol && edge.to == called.symbol
@@ -296,7 +298,7 @@ fn a_captured_ordinary_python_root_prevents_stub_directory_projection() {
             &["p", "q"],
         );
         for (module, expected_path) in [("p", runtime_path), ("q", "q-stubs/__init__.pyi")] {
-            let id = format!("{PACKAGE}/{module}/run");
+            let id = format!("{PACKAGE}/{module}#run");
             let paths = result
                 .declarations
                 .iter()

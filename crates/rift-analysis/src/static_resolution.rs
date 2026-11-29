@@ -350,7 +350,7 @@ fn resolve_by<'source>(
         &'source [StaticSource<'source>],
         &'source [StaticSource<'source>],
     ),
-    namespace: &NamespaceInput<'_>,
+    namespace: &NamespaceInput<'source>,
     work_max: usize,
     files: impl FnOnce(&Index<'source>, &mut Work, &mut StaticResolution),
 ) -> StaticResolution {
@@ -787,12 +787,15 @@ impl Target<'_> {
     }
 
     fn admitted_path(self) -> Option<Vec<String>> {
+        Some(self.admitted_identity()?.path().as_components().to_vec())
+    }
+
+    fn admitted_identity(self) -> Option<rift_protocol::identity::SymbolIdentity> {
         let anchor = self
             .file
             .placement
             .logical_identity_for_symbol(self.symbol)?;
-        let identity = rift_protocol::identity::SymbolIdentity::parse(anchor.as_str()).ok()?;
-        Some(identity.qualified_path().to_vec())
+        rift_protocol::identity::SymbolIdentity::parse(anchor.as_str()).ok()
     }
 }
 
@@ -2034,7 +2037,7 @@ struct Index<'source> {
     rust_extern_files: Vec<&'source str>,
     rust: rust::Namespaces<'source>,
     javascript: javascript::PackageModes<'source>,
-    owners: external::Owners,
+    owners: external::Owners<'source>,
     edge_python: python_edges::EdgePythonModules,
     edge_python_classes: python_edges::ClassOrders<'source>,
     python_imports: python_edges::ImportTargets<'source>,
@@ -2057,7 +2060,7 @@ impl<'source> Index<'source> {
             &'source [StaticSource<'source>],
             &'source [StaticSource<'source>],
         ),
-        namespace: &NamespaceInput<'_>,
+        namespace: &NamespaceInput<'source>,
         work: &mut Work,
     ) -> Option<Self> {
         let mut files = BTreeMap::new();

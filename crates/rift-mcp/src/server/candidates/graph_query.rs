@@ -1884,7 +1884,8 @@ mod tests {
         assert!(
             crate::global::workspace_release(
                 published.reads.dependency_context(),
-                identity.owner()
+                identity.owner(),
+                None
             )
             .is_some(),
             "expected exact release in {:?}",

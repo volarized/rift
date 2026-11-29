@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, SourceRange, SourceUnitId};
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolIdentity, SymbolOwner, SymbolPath};
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol};
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{
@@ -1027,7 +1027,7 @@ fn unit_definitions<'publication>(
         let Ok(identity) = SymbolIdentity::parse(retained.symbol.as_str()) else {
             continue;
         };
-        if identity.owner() != &publication.owner
+        if !identity.matches_owner(&publication.owner)
             || identity.language() != &unit.language
             || identity.qualified_path().last() != Some(&symbol.name)
         {
@@ -1119,13 +1119,13 @@ fn collect_file<'a>(
         let Ok(module) = SymbolIdentity::parse(owner.symbol.as_str()) else {
             continue;
         };
-        if module.owner() != &publication.owner || module.language() != &unit.language {
+        if !module.matches_owner(&publication.owner) || module.language() != &unit.language {
             continue;
         }
         let scope = ObservedScope {
             unit,
             owner,
-            dependency: definition.identity.owner() != module.owner(),
+            dependency: !definition.revision.answers_for(&publication.owner),
             definition,
             expansion_digest,
             starts: &starts,
@@ -1224,7 +1224,7 @@ fn expansion_candidates(
     let (labels, existing, objects) = inventory;
     let site = &observation.site;
     let associated = owner.syntax_element_kind.as_deref() == Some("impl_item");
-    let local_scope = selected_in_scope(definition, unit, original, site, module);
+    let local_scope = selected_in_scope(definition, unit, original, site, module, dependency);
     let mut confirmed = Vec::new();
     let names = match labels {
         ExpansionLabels::Foreign(labels, imports) => {
@@ -1512,9 +1512,10 @@ fn selected_in_scope(
     original: &SyntaxDocument,
     site: &RustLspMacroSite,
     module: &SymbolIdentity,
+    dependency: bool,
 ) -> bool {
     let bare = site.name.start() == site.invocation.start();
-    if definition.identity.owner() != module.owner() {
+    if dependency {
         return !bare || !local_macro_shadows(original, definition, site.invocation);
     }
     if !bare {
@@ -1583,18 +1584,16 @@ fn module_owner<'a>(
     matches.next().is_none().then_some(first)
 }
 
-fn item_identity(module: &SymbolIdentity, relative: &[String]) -> Option<(SymbolId, SymbolId)> {
-    let mut path = module.qualified_path().to_vec();
-    path.extend_from_slice(relative);
-    let symbol = SymbolIdentity::new(
-        module.owner().clone(),
-        module.language().clone(),
-        path.clone(),
-    )
-    .ok()?;
-    path.pop()?;
-    let parent =
-        SymbolIdentity::new(module.owner().clone(), module.language().clone(), path).ok()?;
+fn item_identity(owner: &SymbolIdentity, relative: &[String]) -> Option<(SymbolId, SymbolId)> {
+    let (item, parent) = relative.split_last()?;
+    let parent_path = parent
+        .iter()
+        .cloned()
+        .fold(owner.path().clone(), SymbolPath::child);
+    let symbol = owner
+        .with_path(parent_path.clone().child(item.clone()))
+        .ok()?;
+    let parent = owner.with_path(parent_path).ok()?;
     Some((
         SymbolId::from_identity(&symbol),
         SymbolId::from_identity(&parent),
@@ -1791,6 +1790,7 @@ fn append(
         });
     }
     objects.push(Symbol {
+        registry: publication.owner.registry(),
         id: Some(row.symbol),
         language: row.unit.language.clone(),
         name: row.name.name,
@@ -2143,13 +2143,13 @@ pub enum Node<'a> {
             capped
                 .declarations
                 .iter()
-                .any(|row| row.symbol.as_str().ends_with("/Node/Leaf"))
+                .any(|row| row.symbol.as_str().ends_with("#Node/Leaf"))
         );
         assert!(
             capped
                 .declarations
                 .iter()
-                .any(|row| row.symbol.as_str().ends_with("/Node/Branch"))
+                .any(|row| row.symbol.as_str().ends_with("#Node/Branch"))
         );
         assert_eq!(apply(&mut capped, observation, limits).admitted, 2);
         assert_eq!(capped, complete);
@@ -2176,7 +2176,7 @@ pub enum Node<'a> {
             incomplete
                 .declarations
                 .iter()
-                .all(|row| !row.symbol.as_str().contains("/Node/Branch"))
+                .all(|row| !row.symbol.as_str().contains("#Node/Branch"))
         );
     }
 
@@ -2184,7 +2184,7 @@ pub enum Node<'a> {
         for (variant, written) in [("Leaf", "value: &'a str"), ("Branch", "value: u16")] {
             let start = u64::try_from(VARIANT_SOURCE.find(written).expect("written field"))
                 .expect("source offset");
-            let suffix = format!("/Node/{variant}/value");
+            let suffix = format!("#Node/{variant}/value");
             let field = complete
                 .declarations
                 .iter()
@@ -2228,17 +2228,21 @@ pub mod shadow {
 
     impl DependencyCase {
         fn new() -> Self {
+            Self::with_package("support", "crates.io")
+        }
+
+        fn with_package(name: &str, registry: &str) -> Self {
             let mut package = fixture::identity();
-            package.name = "support".to_owned();
+            package.name = name.to_owned();
+            package.registry = registry.to_owned();
             let owner = package.owner().expect("fixture owner");
             let origin = fixture::origin(&package);
             let language = fixture::language(ShippedLanguage::Rust);
             let unit = ProjectPath::new("src/lib.rs").expect("fixture unit");
             let manifest = ProjectPath::new("Cargo.toml").expect("fixture manifest");
-            let metadata = [crate::PackageSource::new(
-                &manifest,
-                "[package]\nname='support'\nversion='1.0.0'\nedition='2024'\n",
-            )];
+            let manifest_source =
+                format!("[package]\nname='{name}'\nversion='1.0.0'\nedition='2024'\n");
+            let metadata = [crate::PackageSource::new(&manifest, &manifest_source)];
             let sources = [crate::PackageSource::new(&unit, DEPENDENCY_SOURCE)];
             let limits = ExactPackageLimits::new(8, 16_384);
             let input = crate::ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
@@ -2420,6 +2424,29 @@ pub mod shadow {
     }
 
     #[test]
+    fn dependency_macro_definitions_keep_the_registry_when_coordinates_match() {
+        let fixture = DependencyCase::with_package("beacon", "mirror.example");
+        let digest = FileDigest::of(DEPENDENCY_SOURCE.as_bytes());
+        let accepted = fixture.observe(&[fixture.authority()], digest, fixture.limits, true);
+        assert_eq!(
+            accepted.declarations.len(),
+            fixture.base.declarations.len() + 4
+        );
+        let qualified = accepted
+            .objects
+            .iter()
+            .find(|object| object.name == "Qualified")
+            .expect("macro from the selected registry");
+        let proof =
+            &qualified.extensions.0[&ExtensionKey("org.lsp.rust-macro-name".to_owned())].data;
+        assert_eq!(
+            proof["dependency_definition"]["revision"],
+            serde_json::json!(fixture.dependency.revision)
+        );
+        assert_eq!(qualified.registry, fixture.base.owner.registry());
+    }
+
+    #[test]
     fn dependency_definition_refusals_and_caps_preserve_local_macro_names() {
         let fixture = DependencyCase::new();
         let digest = FileDigest::of(DEPENDENCY_SOURCE.as_bytes());
@@ -2584,9 +2611,9 @@ mod shadow {
         let fixture = MemberFixture::new();
         let result = fixture.collect(&[fixture.dependency.authority()], fixture.dependency.limits);
         for (relative, argument) in [
-            ("First/score", "amount"),
-            ("First/check", "delta"),
-            ("Second/score", "ticket"),
+            ("#First/score", "amount"),
+            ("#First/check", "delta"),
+            ("#Second/score", "ticket"),
         ] {
             let method = result
                 .declarations
@@ -2664,7 +2691,7 @@ mod shadow {
             !reduced
                 .declarations
                 .iter()
-                .any(|row| row.symbol.as_str().contains("/First/score"))
+                .any(|row| row.symbol.as_str().contains("#First/score"))
         );
     }
 
@@ -2831,7 +2858,7 @@ mod shadow {
         let trait_row = shifted
             .declarations
             .iter_mut()
-            .find(|row| row.symbol.as_str().ends_with("/Reader"))
+            .find(|row| row.symbol.as_str().ends_with("#Reader"))
             .expect("retained trait");
         trait_row.range.start += 1;
         assert_eq!(
@@ -2875,7 +2902,7 @@ mod shadow {
         labels: &[SourceRange],
     ) {
         for (name, label) in ["written_first", "written_second"].into_iter().zip(labels) {
-            let suffix = format!("/Reader/{name}");
+            let suffix = format!("#Reader/{name}");
             let row = graph
                 .declarations
                 .iter()
@@ -3002,9 +3029,9 @@ mod shadow {
     ) {
         let mut admitted = 0;
         for (name, suffix, (range, _)) in [
-            ("TOP", "/TOP", labels[0]),
-            ("SLOT", "/Board/SLOT", labels[1]),
-            ("SECOND", "/Board/SECOND", labels[2]),
+            ("TOP", "#TOP", labels[0]),
+            ("SLOT", "#Board/SLOT", labels[1]),
+            ("SECOND", "#Board/SECOND", labels[2]),
         ] {
             let row = graph
                 .declarations
@@ -3183,12 +3210,12 @@ mod shadow {
                 assert!(
                     names
                         .iter()
-                        .any(|name| name.ends_with("/first/item%23parameter0"))
+                        .any(|name| name.ends_with("#first/item%23parameter0"))
                 );
                 assert!(
                     names
                         .iter()
-                        .any(|name| name.ends_with("/second/item%23parameter0"))
+                        .any(|name| name.ends_with("#second/item%23parameter0"))
                 );
             }
         }
@@ -3261,7 +3288,7 @@ mod shadow {
         let created = accepted
             .declarations
             .iter()
-            .find(|row| row.symbol.as_str().ends_with("/api/Produced"))
+            .find(|row| row.symbol.as_str().ends_with("/api#Produced"))
             .expect("authored name facet");
         assert_eq!(created.source, "Produced");
         assert_eq!(created.range.start, name.start());
@@ -3273,7 +3300,7 @@ mod shadow {
             accepted
                 .declarations
                 .iter()
-                .all(|row| !row.symbol.as_str().ends_with("/Produced/generated"))
+                .all(|row| !row.symbol.as_str().ends_with("#Produced/generated"))
         );
         let owner = accepted
             .objects

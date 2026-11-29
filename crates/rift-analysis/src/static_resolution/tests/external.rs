@@ -36,16 +36,18 @@ fn rust_sites_name_registry_crates_and_the_standard_library() {
     );
     let calls = targets(&result, ReferenceRole::Call);
     assert!(
-        calls.contains("rift://symbol/cargo/crates.io/serde_json/rust/serde_json/to_string"),
+        calls.contains("rift://symbol/cargo/serde_json/rust/serde_json#to_string"),
         "{calls:?}"
     );
-    assert!(calls.contains("rift://symbol/cargo/crates.io/real-name/rust/real_name/open"));
-    assert!(calls.contains("rift://symbol/stdlib/rust/rust/alloc/vec/Vec/new"));
-    assert!(calls.contains("rift://symbol/stdlib/rust/rust/core/result/Result/Ok"));
+    assert!(calls.contains("rift://symbol/cargo/real-name/rust/real_name#open"));
+    assert!(calls.contains("rift://symbol/stdlib/rust/rust/alloc/vec#Vec/new"));
+    assert!(calls.contains("rift://symbol/stdlib/rust/rust/core/result#Result/Ok"));
     assert!(!calls.iter().any(|target| target.contains("sibling")));
     let imports = targets(&result, ReferenceRole::Import);
-    assert!(imports.contains("rift://symbol/stdlib/rust/rust/std/fmt"));
-    assert!(imports.contains("rift://symbol/cargo/crates.io/serde_json/rust/serde_json/to_string"));
+    assert_eq!(
+        imports,
+        BTreeSet::from(["rift://symbol/stdlib/rust/rust/std/fmt"])
+    );
     let implemented = result
         .external
         .iter()
@@ -63,8 +65,8 @@ fn rust_sites_name_registry_crates_and_the_standard_library() {
     assert_eq!(
         implemented,
         [(
-            Some("rift://symbol/local/rust/fixture/Task"),
-            "rift://symbol/stdlib/rust/rust/std/fmt/Display"
+            Some("rift://symbol/local/rust/fixture#Task"),
+            "rift://symbol/stdlib/rust/rust/std/fmt#Display"
         )]
     );
     assert!(
@@ -114,14 +116,15 @@ fn python_sites_name_distributions_builtins_and_standard_modules() {
     assert_eq!(
         calls,
         BTreeSet::from([
-            "rift://symbol/pypi/pypi.org/greeting/python/greeting/core/greet",
-            "rift://symbol/stdlib/cpython/python/builtins/len",
-            "rift://symbol/stdlib/cpython/python/json/dumps",
-            "rift://symbol/stdlib/cpython/python/os/path/join",
+            "rift://symbol/pypi/greeting/python/greeting/core#greet",
+            "rift://symbol/stdlib/cpython/python/builtins#len",
+            "rift://symbol/stdlib/cpython/python/json#dumps",
         ])
     );
     let imports = targets(&result, ReferenceRole::Import);
-    assert!(imports.contains("rift://symbol/pypi/pypi.org/greeting/python/greeting/core/Base"));
+    assert!(imports.contains("rift://symbol/stdlib/cpython/python/os"));
+    assert!(imports.contains("rift://symbol/stdlib/cpython/python/json"));
+    assert!(imports.contains("rift://symbol/pypi/greeting/python/greeting/core#Base"));
     let extended = result
         .external
         .iter()
@@ -130,7 +133,7 @@ fn python_sites_name_distributions_builtins_and_standard_modules() {
         .collect::<Vec<_>>();
     assert_eq!(
         extended,
-        ["rift://symbol/pypi/pypi.org/greeting/python/greeting/core/Base"]
+        ["rift://symbol/pypi/greeting/python/greeting/core#Base"]
     );
 }
 
@@ -149,8 +152,8 @@ fn test_python_dotted_imports_retain_same_name_alias_targets() {
     assert_eq!(
         targets(&result, ReferenceRole::Call),
         BTreeSet::from([
-            "rift://symbol/stdlib/cpython/python/http/client/HTTPConnection",
-            "rift://symbol/stdlib/cpython/python/http/server/HTTPServer",
+            "rift://symbol/stdlib/cpython/python/http/client#HTTPConnection",
+            "rift://symbol/stdlib/cpython/python/http/server#HTTPServer",
         ]),
     );
 }
@@ -172,8 +175,8 @@ fn test_python_dotted_imports_resolve_authored_external_module_paths() {
     assert_eq!(
         targets(&result, ReferenceRole::Call),
         BTreeSet::from([
-            "rift://symbol/stdlib/cpython/python/http/client/HTTPConnection",
-            "rift://symbol/stdlib/cpython/python/http/cookies/SimpleCookie",
+            "rift://symbol/stdlib/cpython/python/http/client#HTTPConnection",
+            "rift://symbol/stdlib/cpython/python/http/cookies#SimpleCookie",
         ]),
     );
 }
@@ -202,14 +205,14 @@ fn typescript_sites_name_packages_and_node_modules() {
     assert_eq!(
         calls,
         BTreeSet::from([
-            "rift://symbol/npm/npmjs.org/@scope/parser/typescript/@scope%2Fparser%2Fsub/default",
-            "rift://symbol/npm/npmjs.org/real/typescript/real/other",
-            "rift://symbol/npm/npmjs.org/zod/typescript/zod/z/string",
-            "rift://symbol/stdlib/node/typescript/fs/readFileSync",
+            "rift://symbol/npm/@scope/parser/typescript/@scope/parser/sub#default",
+            "rift://symbol/npm/real/typescript/real#other",
+            "rift://symbol/npm/zod/typescript/zod#z/string",
+            "rift://symbol/stdlib/node/typescript/fs#readFileSync",
         ])
     );
     let imports = targets(&result, ReferenceRole::Import);
-    assert!(imports.contains("rift://symbol/npm/npmjs.org/zod/typescript/zod/ZodType"));
+    assert!(imports.contains("rift://symbol/npm/zod/typescript/zod#ZodType"));
     assert!(!imports.iter().any(|target| target.contains("undeclared")));
     let implemented = result
         .external
@@ -219,7 +222,7 @@ fn typescript_sites_name_packages_and_node_modules() {
         .collect::<Vec<_>>();
     assert_eq!(
         implemented,
-        ["rift://symbol/npm/npmjs.org/zod/typescript/zod/ZodType"]
+        ["rift://symbol/npm/zod/typescript/zod#ZodType"]
     );
     assert!(
         result
@@ -274,19 +277,19 @@ export function scoped<Imported>(value: Imported): Imported { return value; }
             (
                 schema,
                 "Imported",
-                "rift://symbol/npm/npmjs.org/zod/typescript/zod/ZodType",
+                "rift://symbol/npm/zod/typescript/zod#ZodType",
             ),
             (
                 encoder,
                 "node.TextEncoder",
-                "rift://symbol/stdlib/node/typescript/util/TextEncoder",
+                "rift://symbol/stdlib/node/typescript/util#TextEncoder",
             ),
         ])
     );
     assert!(result.occurrences.iter().any(|occurrence| {
         occurrence.role == ReferenceRole::Type
             && matches!(&occurrence.target, rift_provider::NormalizedTarget::Symbol(id)
-                if id.as_str() == "rift://symbol/local/typescript/.%2Fnear.ts/Local")
+                if id.as_str() == "rift://symbol/local/typescript/@file/near.ts#Local")
     }));
     assert_eq!(result.omitted.get(&EdgeKind::HasType), Some(&2));
     let exhausted = resolution("typescript", &sources, &metadata, 0);
@@ -308,11 +311,11 @@ fn python_annotation_sites_name_owned_types_without_crossing_generic_bindings() 
     );
     let types = targets(&result, ReferenceRole::Type);
     assert!(
-        types.contains("rift://symbol/pypi/pypi.org/greeting/python/greeting/Base"),
+        types.contains("rift://symbol/pypi/greeting/python/greeting#Base"),
         "{types:?}"
     );
     assert!(
-        !types.contains("rift://symbol/pypi/pypi.org/greeting/python/greeting/T"),
+        !types.contains("rift://symbol/pypi/greeting/python/greeting#T"),
         "{types:?}"
     );
 }

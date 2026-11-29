@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::SymbolId;
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::{SymbolIdentity, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_syntax::{ShippedLanguage, SyntaxExportBinding, SyntaxExportKind};
 
@@ -44,11 +44,18 @@ fn established_module(
     }
     let identity = prepared.anchors.get(file.path.as_str())?.get(".")?;
     let identity = SymbolIdentity::parse(identity.as_str()).ok()?;
-    let module = identity.qualified_path();
-    module
-        .iter()
-        .all(|part| python_identifier_is_valid(part))
-        .then(|| module.to_vec())
+    Some(importable_namespace(identity.path())?.to_vec())
+}
+
+/// The logical module components that Python imports can name.
+pub(crate) fn importable_namespace(path: &SymbolPath) -> Option<&[String]> {
+    let namespace = path.namespace();
+    (!path.is_file()
+        && path.declarations().is_empty()
+        && namespace
+            .iter()
+            .all(|part| python_identifier_is_valid(part)))
+    .then_some(namespace)
 }
 
 /// Leading dots climb from the importing package without passing its top level.
@@ -182,8 +189,10 @@ fn export(
     anchors: &BTreeSet<&SymbolId>,
 ) -> Option<ExportBinding> {
     let (target, target_path, target_qualified_name) = defined;
-    let mut alias_path = request.module.clone();
-    alias_path.push(request.name.clone());
+    let alias_path = rift_protocol::identity::SymbolPath::declaration(
+        request.module.clone(),
+        vec![request.name.clone()],
+    );
     let identity = SymbolIdentity::new(
         input.owner().clone(),
         ShippedLanguage::Python.language(),

@@ -408,7 +408,7 @@ fn default_get_symbol_params_page() -> u64 {
         "hits": [
             {
                 "symbol": {
-                    "id": "rift://symbol/local/rust/app/config/load_config",
+                    "id": "rift://symbol/local/rust/app/config#load_config",
                     "language": "rust",
                     "name": "load_config",
                     "kind": "function",
@@ -437,7 +437,7 @@ fn default_get_symbol_params_page() -> u64 {
                                         "start": 42,
                                         "end": 48
                                     },
-                                    "symbol": "rift://symbol/local/rust/app/config/Config"
+                                    "symbol": "rift://symbol/local/rust/app/config#Config"
                                 }
                             ],
                             "language": "rust",
@@ -484,7 +484,7 @@ fn default_get_symbol_params_page() -> u64 {
                     "end": 355
                 },
                 "history": {
-                    "symbol": "rift://symbol/local/rust/app/config/load_config",
+                    "symbol": "rift://symbol/local/rust/app/config#load_config",
                     "edges": [
                         {
                             "edge": "changed_in",
@@ -515,7 +515,7 @@ fn default_get_symbol_params_page() -> u64 {
                         },
                         {
                             "edge": "co_changes",
-                            "symbol": "rift://symbol/local/rust/app/config/Config",
+                            "symbol": "rift://symbol/local/rust/app/config#Config",
                             "commits": 2
                         }
                     ],
@@ -802,13 +802,16 @@ pub struct FacetRegion {
 #[schemars(extend("rift:since" = "v0.0.4"))]
 #[schemars(extend("examples" = [
     {
-        "symbol": "rift://symbol/local/rust/app/config/load_config"
+        "symbol": "rift://symbol/local/rust/app/config#load_config"
     }
 ]))]
 pub struct FacetsParams {
     /// The symbol whose declarations the server reads. A package or runtime symbol is read
     /// through the global API.
     pub symbol: SymbolId,
+    /// Defining registry of a package symbol. A release revision can also select it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<crate::identity::Registry>,
     /// Results per page, at most 100.
     #[serde(default = "default_max_results")]
     #[schemars(range(min = 1_u64, max = FACETS_MAX_RESULTS))]
@@ -829,6 +832,7 @@ impl FacetsParams {
     pub fn of(symbol: SymbolId) -> Self {
         Self {
             symbol,
+            registry: None,
             page: PAGE_DEFAULT,
             max_results: MAX_RESULTS_DEFAULT,
             revision: None,
@@ -856,7 +860,7 @@ fn default_page() -> u64 {
 #[schemars(transform = schema::declare_facets_result_empty_defaults)]
 #[schemars(extend("examples" = [
     {
-        "symbol": "rift://symbol/local/rust/app/config/Config",
+        "symbol": "rift://symbol/local/rust/app/config#Config",
         "declarations": [
             {
                 "declaration": 0,
@@ -2527,6 +2531,9 @@ pub struct Symbol {
     /// identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<SymbolId>,
+    /// Defining registry of a package symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<crate::identity::Registry>,
     /// The language this symbol belongs to.
     pub language: Language,
     /// The human-readable name, as written in the source: `parseConfig`. Rendered
@@ -2828,7 +2835,8 @@ impl SymbolHistory {
         self.co_changes_truncated.is_none()
             && self.edges.iter().all(|edge| {
                 edge.release().is_some_and(|revision| {
-                    revision.answers_for(owner) && revision.release_version().is_some()
+                    revision.answers_for_symbol(&identity, None)
+                        && revision.release_version().is_some()
                 })
             })
     }
@@ -4405,9 +4413,9 @@ mod tests {
         let schema = serde_json::to_value(schema_for!(SymbolId)).expect("symbol schema");
         let validator = jsonschema::validator_for(&schema).expect("symbol validator");
         for value in [
-            "rift://symbol/local/python/app/member",
-            "rift://symbol/cargo/crates.io/example/rust/example/member",
-            "rift://symbol/stdlib/python/python/sys/version",
+            "rift://symbol/local/python/app#member",
+            "rift://symbol/cargo/example/rust/example#member",
+            "rift://symbol/stdlib/python/python/sys#version",
         ] {
             let parsed: SymbolId = serde_json::from_value(json!(value)).expect("canonical ID");
             assert_eq!(
@@ -4417,7 +4425,7 @@ mod tests {
             assert!(validator.is_valid(&json!(value)), "{value}");
         }
         for value in [
-            "rift://symbol/rust/src/lib.rs/member",
+            "rift://symbol/rust/src/lib.rs/member#",
             "rift://symbol/local/python/app//member",
             "rift://symbol/local/python/app/../member",
         ] {

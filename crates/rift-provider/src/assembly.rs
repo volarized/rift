@@ -178,13 +178,20 @@ impl AssembledSymbol {
     /// Portable Contribution admission remains separate from this factual projection.
     #[must_use]
     pub fn wire_facts(facts: &PortableSymbolFacts, origin: &ContributionOrigin) -> Symbol {
+        let origin = wire_symbol_origin(origin);
+        let registry = origin
+            .package
+            .as_ref()
+            .filter(|_| origin.location == Some(SourceLocationKind::Dependency))
+            .and_then(|package| rift_protocol::identity::Registry::parse(&package.registry).ok());
         Symbol {
             id: None,
+            registry,
             language: facts.language().clone(),
             name: facts.name().to_owned(),
             kind: facts.kind().clone(),
             kinds: facts.symbol_kinds().to_vec(),
-            origin: wire_symbol_origin(origin),
+            origin,
             container: None,
             modifiers: facts.modifier_words().to_vec(),
             visibility: facts.visibility_spelling().map(str::to_owned),

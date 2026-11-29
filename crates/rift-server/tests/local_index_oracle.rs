@@ -257,7 +257,10 @@ fn symbol_page_validation_rejects_incomplete_or_invalid_misses() -> TestResult {
                 name: "rust".to_owned(),
                 dialect: None
             },
-            vec!["beacon".to_owned(), "Unknown".to_owned()],
+            rift_protocol::identity::SymbolPath::declaration(
+                vec!["beacon".into()],
+                vec!["Unknown".into()]
+            ),
         )
         .expect("canonical unknown fixture identity")
         .wire_identity()

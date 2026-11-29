@@ -20,14 +20,13 @@ fn local_scope_matches_canonical_symbol_owner() {
         let identity = SymbolIdentity::new(
             owner.clone(),
             Language::from_identity_segment("rust").expect("language"),
-            vec!["beacon".to_owned()],
+            SymbolPath::module(vec!["beacon".to_owned()]),
         )
         .expect("canonical logical identity");
-        assert_eq!(
+        assert!(
             SymbolIdentity::parse(&identity.wire_identity())
                 .expect("canonical owner roundtrip")
-                .owner(),
-            &owner,
+                .matches_owner(&owner)
         );
         match owner {
             SymbolOwner::NamedLocal { name } | SymbolOwner::ProfileLocal { name } => {
@@ -128,23 +127,23 @@ fn profile_scope_and_extra_scope_keep_same_name_distinct() {
     let identity = SymbolIdentity::new(
         profile,
         Language::from_identity_segment("rust").expect("language"),
-        vec!["app".to_owned(), "load".to_owned()],
+        SymbolPath::declaration(vec!["app".to_owned()], vec!["load".to_owned()]),
     )
     .expect("profile identity");
     assert_eq!(
         identity.wire_identity(),
-        "rift://symbol/local:docs/rust/app/load"
+        "rift://symbol/local:docs/rust/app#load"
     );
     assert_eq!(
         SymbolIdentity::parse(&identity.wire_identity()).expect("profile identity parses"),
         identity
     );
     for invalid in [
-        "rift://symbol/local#docs/rust/app/load",
-        "rift://symbol/local%23docs/rust/app/load",
-        "rift://symbol/local%3Adocs/rust/app/load",
-        "rift://symbol/local:Docs/rust/app/load",
-        "rift://symbol/local:all/rust/app/load",
+        "rift://symbol/local#docs/rust/app#load",
+        "rift://symbol/local%23docs/rust/app#load",
+        "rift://symbol/local%3Adocs/rust/app#load",
+        "rift://symbol/local:Docs/rust/app#load",
+        "rift://symbol/local:all/rust/app#load",
     ] {
         assert!(SymbolIdentity::parse(invalid).is_err(), "{invalid}");
     }
@@ -196,7 +195,7 @@ fn profile_symbol_bound_counts_scope_separator() {
     let identity = SymbolIdentity::new(
         SymbolOwner::ProfileLocal { name: name.clone() },
         language.clone(),
-        vec!["beacon".to_owned()],
+        SymbolPath::module(vec!["beacon".to_owned()]),
     )
     .expect("exact bound");
     assert_eq!(identity.wire_identity().len(), SYMBOL_ID_BYTES_MAX);
@@ -209,7 +208,7 @@ fn profile_symbol_bound_counts_scope_separator() {
             name: format!("{name}x"),
         },
         language,
-        vec!["beacon".to_owned()],
+        SymbolPath::module(vec!["beacon".to_owned()]),
     );
     assert!(
         overbound.is_err(),
@@ -234,12 +233,12 @@ fn extra_profile_scope_keeps_extra_primary_and_root_profile_distinct() {
     let identity = SymbolIdentity::new(
         extra_profile,
         Language::from_identity_segment("rust").expect("language"),
-        vec!["app".to_owned(), "load".to_owned()],
+        SymbolPath::declaration(vec!["app".to_owned()], vec!["load".to_owned()]),
     )
     .expect("extra profile identity");
     assert_eq!(
         identity.wire_identity(),
-        "rift://symbol/local@cloud:docs/rust/app/load"
+        "rift://symbol/local@cloud:docs/rust/app#load"
     );
     assert_eq!(
         SymbolIdentity::parse(&identity.wire_identity()).expect("extra profile identity parses"),
@@ -249,15 +248,15 @@ fn extra_profile_scope_keeps_extra_primary_and_root_profile_distinct() {
     let validator = jsonschema::validator_for(&schema).expect("identity schema compiles");
     assert!(validator.is_valid(&serde_json::json!(identity.wire_identity())));
     for invalid in [
-        "rift://symbol/local@cloud#docs/rust/app/load",
-        "rift://symbol/local@cloud%23docs/rust/app/load",
-        "rift://symbol/local@cloud%3Adocs/rust/app/load",
-        "rift://symbol/local@cloud:Docs/rust/app/load",
-        "rift://symbol/local@cloud:all/rust/app/load",
-        "rift://symbol/local@all:docs/rust/app/load",
-        "rift://symbol/local@cloud:/rust/app/load",
-        "rift://symbol/local@:docs/rust/app/load",
-        "rift://symbol/local@cloud:docs:api/rust/app/load",
+        "rift://symbol/local@cloud#docs/rust/app#load",
+        "rift://symbol/local@cloud%23docs/rust/app#load",
+        "rift://symbol/local@cloud%3Adocs/rust/app#load",
+        "rift://symbol/local@cloud:Docs/rust/app#load",
+        "rift://symbol/local@cloud:all/rust/app#load",
+        "rift://symbol/local@all:docs/rust/app#load",
+        "rift://symbol/local@cloud:/rust/app#load",
+        "rift://symbol/local@:docs/rust/app#load",
+        "rift://symbol/local@cloud:docs:api/rust/app#load",
     ] {
         assert!(SymbolIdentity::parse(invalid).is_err(), "{invalid}");
     }
@@ -319,7 +318,7 @@ fn extra_profile_scope_accepts_exact_byte_bound() {
             name: "x".repeat(SYMBOL_ID_BYTES_MAX - fixed),
         },
         language.clone(),
-        vec!["beacon".to_owned()],
+        SymbolPath::module(vec!["beacon".to_owned()]),
     )
     .expect("exact bound");
     assert_eq!(identity.wire_identity().len(), SYMBOL_ID_BYTES_MAX);
@@ -330,7 +329,7 @@ fn extra_profile_scope_accepts_exact_byte_bound() {
                 name: "x".repeat(SYMBOL_ID_BYTES_MAX - fixed + 1),
             },
             language,
-            vec!["beacon".to_owned()],
+            SymbolPath::module(vec!["beacon".to_owned()]),
         )
         .is_err(),
         "owner separator counts toward the symbol bound"

@@ -108,7 +108,7 @@ fn python_repeated_declarations_share_one_identity() {
             .collect::<Vec<_>>(),
         [
             "rift://symbol/local/python/main",
-            "rift://symbol/local/python/main/beacon"
+            "rift://symbol/local/python/main#beacon"
         ]
     );
 }

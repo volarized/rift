@@ -13,13 +13,17 @@ use serde_json::{Value, json};
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn identity(names: &[&str]) -> String {
+    let (&namespace, declarations) = names.split_first().expect("fixture namespace");
     rift_protocol::identity::SymbolIdentity::new(
         rift_protocol::identity::SymbolOwner::Local,
         rift_protocol::read::Language {
             name: "rust".to_owned(),
             dialect: None,
         },
-        names.iter().map(|name| (*name).to_owned()).collect(),
+        rift_protocol::identity::SymbolPath::declaration(
+            vec![namespace.into()],
+            declarations.iter().map(|name| (*name).to_owned()).collect(),
+        ),
     )
     .expect("canonical fixture identity")
     .wire_identity()

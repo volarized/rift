@@ -525,7 +525,7 @@ fn validate_modules(
         SymbolIdentity::new(
             input.owner.clone(),
             input.language.clone(),
-            vec![module.module.to_owned()],
+            rift_protocol::identity::SymbolPath::module_specifier(module.module, Vec::new()),
         )
         .map_err(|_| invalid())?;
         references = references

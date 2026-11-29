@@ -4159,7 +4159,7 @@ impl WorkspaceIndex {
             return None;
         }
         let identity = rift_protocol::identity::SymbolIdentity::parse(key.as_str()).ok()?;
-        if identity.owner() != &self.owner
+        if !identity.matches_owner(&self.owner)
             || !identity.owner().is_local()
             || !matches!(
                 identity.language().name.as_str(),
@@ -4168,10 +4168,11 @@ impl WorkspaceIndex {
         {
             return None;
         }
-        let [namespace, _] = identity.qualified_path() else {
+        let namespace = identity.path();
+        if !namespace.is_file() || namespace.declarations().len() != 1 {
             return None;
-        };
-        let path = ProjectPath::new(namespace.strip_prefix("./")?).ok()?;
+        }
+        let path = ProjectPath::new(namespace.namespace().join("/")).ok()?;
         let file = self.file(&path)?;
         let syntax = file.syntax();
         if !syntax.left_out_symbols().is_empty()
@@ -7782,6 +7783,7 @@ mod tests {
 
     use super::*;
     use rift_core::symbol_identity;
+    use rift_protocol::identity::SymbolPath;
     use rift_ranking::IdentifierMatchClass;
     use rift_syntax::SyntaxDocument;
     use rift_syntax::{RustSyntaxProvider, SyntaxLimits};
@@ -11163,7 +11165,7 @@ mod tests {
         let identity = rift_protocol::identity::SymbolIdentity::new(
             rift_protocol::identity::SymbolOwner::Local,
             rift_protocol::read::Language::from_identity_segment("rust").expect("Rust language"),
-            vec!["fixture".into(), "Rift".into(), "update".into()],
+            SymbolPath::declaration(vec!["fixture".into()], vec!["Rift".into(), "update".into()]),
         )
         .expect("canonical current anchor")
         .wire_identity();
@@ -13502,7 +13504,7 @@ mod tests {
             .clone();
         let parsed = rift_protocol::identity::SymbolIdentity::parse(identity.as_str())
             .expect("canonical named identity");
-        assert_eq!(parsed.owner(), owner);
+        assert!(parsed.matches_owner(owner));
         assert_eq!(named.owner(), owner);
         assert_ne!(
             primary
@@ -14253,7 +14255,7 @@ mod tests {
                 SymbolOwner::Local,
                 rift_protocol::read::Language::from_identity_segment("rust")
                     .expect("Rust language"),
-                vec![name.to_owned(), "beacon_0".to_owned()],
+                SymbolPath::declaration(vec![name.to_owned()], vec!["beacon_0".into()]),
             )
             .expect("canonical identity")
             .wire_identity()
@@ -14368,13 +14370,14 @@ mod tests {
             let owner = rift_protocol::identity::SymbolIdentity::parse(id.as_str())
                 .expect("owner")
                 .owner()
-                .clone();
+                .with_registry(None)
+                .expect("local owner");
             let language = rift_protocol::read::Language::from_identity_segment("json")
                 .expect("JSON language");
             let identity = rift_protocol::identity::SymbolIdentity::new(
                 owner,
                 language,
-                vec!["package.json".to_owned(), "name".to_owned()],
+                SymbolPath::file("package.json", vec!["name".into()]),
             )
             .expect("document identity");
             SymbolId::new(identity.wire_identity()).expect("canonical identity")
@@ -14528,7 +14531,7 @@ mod tests {
         for identity in &examples {
             let parsed = rift_protocol::identity::SymbolIdentity::parse(identity.as_str())
                 .expect("canonical sample");
-            assert_eq!(parsed.owner(), index.owner());
+            assert!(parsed.matches_owner(index.owner()));
             assert_eq!(
                 index
                     .symbols_by_identity(identity, 1)
@@ -14585,7 +14588,7 @@ mod tests {
         let document = rift_protocol::identity::SymbolIdentity::new(
             index.owner().clone(),
             rift_protocol::read::Language::from_identity_segment("json").expect("language"),
-            vec!["package.json".to_owned(), "name".to_owned()],
+            SymbolPath::file("package.json", vec!["name".into()]),
         )
         .expect("document identity");
         assert_eq!(examples[1].as_str(), document.wire_identity());
@@ -14739,7 +14742,7 @@ mod tests {
         let identity = rift_protocol::identity::SymbolIdentity::new(
             SymbolOwner::Local,
             Language::from_identity_segment("rust").expect("language"),
-            vec!["beacon".to_owned(), "kept".to_owned()],
+            SymbolPath::declaration(vec!["beacon".into()], vec!["kept".into()]),
         )
         .expect("canonical identity");
         let identity = SymbolId::new(identity.wire_identity()).expect("symbol");
@@ -14807,7 +14810,7 @@ mod tests {
         let missing = rift_protocol::identity::SymbolIdentity::new(
             SymbolOwner::Local,
             Language::from_identity_segment("rust").expect("language"),
-            vec!["beacon".to_owned(), "missing".to_owned()],
+            SymbolPath::declaration(vec!["beacon".into()], vec!["missing".into()]),
         )
         .expect("valid exact miss");
         let missing = SymbolId::new(missing.wire_identity()).expect("symbol");

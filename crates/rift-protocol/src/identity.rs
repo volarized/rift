@@ -7,6 +7,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::read::Language;
 
+mod path;
+mod registry;
+
+pub use path::SymbolPath;
+pub use registry::{Registry, RegistryFilter, SEARCH_REGISTRIES_MAX};
+
 /// Maximum encoded size of a symbol identity in bytes.
 pub const SYMBOL_ID_BYTES_MAX: usize = 8_192;
 
@@ -35,10 +41,12 @@ pub const SYMBOL_URI_PREFIX: &str = "rift://symbol/";
 pub const SYMBOL_ID_PATTERN: &str = concat!(
     r"^rift://symbol/(?:local(?:@[a-z][a-z0-9_-]*)?(?::[a-z][a-z0-9_-]*)?/",
     r"|stdlib/[a-z][a-z0-9_-]*/",
-    r"|[a-z][a-z0-9_-]*/[^/?#]+/(?:@[a-z0-9._-]+/)?[a-z0-9._-]+/)",
+    r"|[a-z][a-z0-9_-]*/(?:@[a-z0-9._-]+/)?[a-z0-9._-]+/)",
     r"[a-z][a-z0-9._-]*(?::[a-z][a-z0-9._-]*)?/",
     r"(?:[A-Za-z0-9._!$&'()*+,;=:@-]|%[0-9A-F]{2})+",
-    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@-]|%[0-9A-F]{2})+)*$"
+    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@-]|%[0-9A-F]{2})+)*",
+    r"(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@-]|%[0-9A-F]{2})+",
+    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@-]|%[0-9A-F]{2})+)*)?$"
 );
 
 /// Structural physical source pattern. The codec also validates decoded paths and spelling.
@@ -94,7 +102,7 @@ const SOURCE_UNIT_ESCAPE_SET: &AsciiSet = &COMPONENT_ESCAPE_SET.remove(b'/').rem
     Clone, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd, Hash, schemars::JsonSchema, Serialize,
 )]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SymbolOwner {
+pub enum SymbolOwner<RegistryField = String> {
     /// The project served by the current workspace.
     Local,
     /// An explicitly registered project in the current connection.
@@ -120,7 +128,7 @@ pub enum SymbolOwner {
         /// Package manager or ecosystem name.
         manager: String,
         /// Canonical registry authority and optional endpoint path.
-        registry: String,
+        registry: RegistryField,
         /// Canonical package name, including an npm scope when present.
         name: String,
     },
@@ -131,6 +139,9 @@ pub enum SymbolOwner {
         runtime: String,
     },
 }
+
+/// Owner selected by a symbol address. Package registry selection travels separately.
+pub type SymbolAddressOwner = SymbolOwner<()>;
 
 /// Complete lowercase SHA-256 digest of immutable source bytes.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
@@ -192,9 +203,9 @@ fn source_digest_is_valid(value: &str) -> bool {
 /// Validated owner, language and logical hierarchy of one symbol.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SymbolIdentity {
-    owner: SymbolOwner,
+    owner: SymbolAddressOwner,
     language: Language,
-    qualified_path: Vec<String>,
+    path: SymbolPath,
 }
 
 impl schemars::JsonSchema for SymbolIdentity {
@@ -208,15 +219,15 @@ impl schemars::JsonSchema for SymbolIdentity {
             "minLength": 1,
             "maxLength": SYMBOL_ID_BYTES_MAX,
             "pattern": SYMBOL_ID_PATTERN,
-            "not": {"pattern": "/\\.{1,2}(?:/|$)"},
-            "description": "Canonical logical symbol identity with local, profile, registered local, registered local profile, package or runtime ownership. A package or runtime owner names no version: a release revision selects one. The portable codec validates owner coordinates, UTF-8 and canonical percent-encoding before lookup.",
+            "not": {"pattern": "[/#]\\.{1,2}(?:[/#]|$)"},
+            "description": "Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.",
             "examples": [
-                "rift://symbol/local/rust/app/parser/parse",
-                "rift://symbol/local@cloud/rust/app/load",
-                "rift://symbol/local:docs/typescript/page/beacon",
-                "rift://symbol/local@cloud:docs/typescript/page/beacon",
-                "rift://symbol/npm/npmjs.org/@types/node/typescript/node/buffer/Buffer",
-                "rift://symbol/stdlib/cpython/python/builtins/len"
+                "rift://symbol/local/rust/app/parser#parse",
+                "rift://symbol/local@sdk/rust/app#load",
+                "rift://symbol/local:docs/typescript/@file/src/page.ts#beacon",
+                "rift://symbol/local@sdk:docs/typescript/@file/src/page.ts#beacon",
+                "rift://symbol/npm/@types/node/typescript/node:buffer#Buffer",
+                "rift://symbol/stdlib/cpython/python/builtins#len"
             ]
         })
     }
@@ -263,30 +274,37 @@ impl From<SymbolIdentityViolation> for RiftError {
 }
 
 impl SymbolIdentity {
-    /// Constructs a canonical identity from accepted ownership and logical names.
+    /// Constructs a canonical address from a defining owner and a logical path.
     ///
     /// # Errors
-    /// Returns a violation for invalid components or an encoded identity above the byte limit.
+    /// Returns a violation for invalid components or an encoded address above the byte limit.
     pub fn new(
         owner: SymbolOwner,
         language: Language,
-        qualified_path: Vec<String>,
+        path: SymbolPath,
+    ) -> Result<Self, RiftError> {
+        owner.validate()?;
+        Self::from_address(owner.map_registry(|_| ()), language, path)
+    }
+
+    fn from_address(
+        owner: SymbolAddressOwner,
+        language: Language,
+        path: SymbolPath,
     ) -> Result<Self, RiftError> {
         let identity = Self {
             owner,
             language,
-            qualified_path,
+            path,
         };
         identity.validated_wire_identity()?;
         Ok(identity)
     }
 
-    /// Parses a canonical symbol address without performing lookup or I/O.
-    ///
-    /// Work and decoded allocation are bounded by [`SYMBOL_ID_BYTES_MAX`].
+    /// Parses a canonical symbol address without selecting a registry or performing lookup.
     ///
     /// # Errors
-    /// Returns a violation for malformed ownership, hierarchy, qualifiers or encoding.
+    /// Returns a violation for malformed ownership, hierarchy, fragment, or encoding.
     pub fn parse(value: &str) -> Result<Self, RiftError> {
         if value.len() > SYMBOL_ID_BYTES_MAX {
             return Err(SymbolIdentityViolation::Length.into());
@@ -294,18 +312,16 @@ impl SymbolIdentity {
         let remainder = value
             .strip_prefix(SYMBOL_URI_PREFIX)
             .ok_or(SymbolIdentityViolation::Structure)?;
-        let mut segments = remainder.split('/');
+        let mut segments = remainder.splitn(6, '/').peekable();
         let scope = next_segment(&mut segments)?;
-        let owner = parse_owner(scope, &mut segments)?;
+        let owner = parse_owner(scope, &mut segments, |_| Ok(()))?;
         let language = Language::from_identity_segment(next_segment(&mut segments)?)
             .map_err(|_| RiftError::from(SymbolIdentityViolation::Language))?;
-        let qualified_path = segments
-            .map(decode_component)
-            .collect::<Result<Vec<_>, _>>()?;
+        let body = segments.collect::<Vec<_>>().join("/");
         let identity = Self {
             owner,
             language,
-            qualified_path,
+            path: SymbolPath::parse(&body)?,
         };
         if identity.validated_wire_identity()? != value {
             return Err(SymbolIdentityViolation::Noncanonical.into());
@@ -313,10 +329,16 @@ impl SymbolIdentity {
         Ok(identity)
     }
 
-    /// Returns the defining owner.
+    /// Returns the owner coordinates the address names.
     #[must_use]
-    pub fn owner(&self) -> &SymbolOwner {
+    pub fn owner(&self) -> &SymbolAddressOwner {
         &self.owner
+    }
+
+    /// Tests whether a defining owner has the coordinates named by this address.
+    #[must_use]
+    pub fn matches_owner(&self, owner: &SymbolOwner) -> bool {
+        self.owner == owner.address_owner()
     }
 
     /// Returns the semantic language and optional dialect.
@@ -325,91 +347,68 @@ impl SymbolIdentity {
         &self.language
     }
 
-    /// Returns decoded names in hierarchy order.
+    /// Returns the namespace and declaration hierarchy.
     #[must_use]
-    pub fn qualified_path(&self) -> &[String] {
-        &self.qualified_path
+    pub fn path(&self) -> &SymbolPath {
+        &self.path
     }
 
-    /// Serializes the validated identity with readable hierarchy and canonical escaping.
+    /// Returns decoded components in namespace and declaration order.
+    #[must_use]
+    pub fn qualified_path(&self) -> &[String] {
+        self.path.as_components()
+    }
+
+    /// Replaces the logical path within the same owner and language.
+    ///
+    /// # Errors
+    /// Returns a violation for an invalid path or encoded address above the byte limit.
+    pub fn with_path(&self, path: SymbolPath) -> Result<Self, RiftError> {
+        Self::from_address(self.owner.clone(), self.language.clone(), path)
+    }
+
+    /// Serializes the validated address.
+    ///
+    /// # Panics
+    /// Panics if the address violates the invariant established by the constructor.
     #[must_use]
     pub fn wire_identity(&self) -> String {
-        let owner = self.owner.wire_owner();
-        let language = &self.language;
-        // Every parse serializes once to prove the spelling canonical, so the text is
-        // written into one buffer sized for the unescaped spelling.
-        let path_bytes = self
-            .qualified_path
-            .iter()
-            .map(|part| part.len().saturating_add(1))
-            .fold(0usize, usize::saturating_add);
-        let mut wire = String::with_capacity(
-            SYMBOL_URI_PREFIX
-                .len()
-                .saturating_add(owner.len())
-                .saturating_add(language.name.len())
-                .saturating_add(language.dialect.as_ref().map_or(0, String::len))
-                .saturating_add(2)
-                .saturating_add(path_bytes),
-        );
-        wire.push_str(SYMBOL_URI_PREFIX);
-        wire.push_str(&owner);
-        wire.push('/');
-        wire.push_str(&language.name);
-        if let Some(dialect) = &language.dialect {
-            wire.push(':');
-            wire.push_str(dialect);
-        }
-        wire.push('/');
-        for (position, part) in self.qualified_path.iter().enumerate() {
-            if position > 0 {
-                wire.push('/');
-            }
-            wire.extend(utf8_percent_encode(part, COMPONENT_ESCAPE_SET));
-        }
-        wire
+        self.validated_wire_identity()
+            .expect("validated symbol address")
     }
 
     fn validated_wire_identity(&self) -> Result<String, RiftError> {
-        self.validate_input_length()?;
-        self.owner.validate()?;
+        self.owner.validate_coordinates()?;
         Language::from_identity_segment(&self.language.identity_segment())
             .map_err(|_| RiftError::from(SymbolIdentityViolation::Language))?;
-        if self.qualified_path.is_empty()
-            || self
-                .qualified_path
-                .iter()
-                .any(|part| !valid_component(part))
-        {
-            return Err(SymbolIdentityViolation::QualifiedPath.into());
-        }
-        let spelling = self.wire_identity();
+        let owner = self.owner.wire_owner(|()| None);
+        let language = self.language.identity_segment();
+        let path = self.path.wire()?;
+        let spelling = format!("{SYMBOL_URI_PREFIX}{owner}/{language}/{path}");
         if spelling.len() > SYMBOL_ID_BYTES_MAX {
             return Err(SymbolIdentityViolation::Length.into());
         }
         Ok(spelling)
     }
+}
 
-    fn validate_input_length(&self) -> Result<(), RiftError> {
-        let owner_bytes = self.owner.input_bytes();
-        let path_bytes = self.qualified_path.iter().try_fold(0usize, |total, part| {
-            total
-                .checked_add(part.len())?
-                .checked_add(1)
-                .filter(|total| *total <= SYMBOL_ID_BYTES_MAX)
-        });
-        let language_bytes = self
-            .language
-            .name
-            .len()
-            .saturating_add(self.language.dialect.as_ref().map_or(0, String::len));
-        let total = path_bytes
-            .and_then(|path| path.checked_add(owner_bytes))
-            .and_then(|total| total.checked_add(language_bytes));
-        if total.is_none_or(|total| total > SYMBOL_ID_BYTES_MAX) {
-            return Err(SymbolIdentityViolation::Length.into());
+impl SymbolAddressOwner {
+    /// Binds the address owner to the defining registry selected by the read.
+    ///
+    /// # Errors
+    /// Returns an owner violation when a package has no registry or another owner has one.
+    pub fn with_registry(&self, registry: Option<&Registry>) -> Result<SymbolOwner, RiftError> {
+        match (self, registry) {
+            (Self::Package { .. }, Some(registry)) => {
+                Ok(self.clone().map_registry(|()| registry.as_str().to_owned()))
+            }
+            (Self::Package { .. }, None) | (_, Some(_)) => {
+                Err(SymbolIdentityViolation::Owner.into())
+            }
+            (_, None) => Ok(self
+                .clone()
+                .map_registry(|()| unreachable!("non-package owner"))),
         }
-        Ok(())
     }
 }
 
@@ -430,7 +429,22 @@ impl SymbolOwner {
         }
     }
 
-    /// Validates an owner before it enters a source or symbol identity.
+    /// Returns the defining package registry.
+    #[must_use]
+    pub fn registry(&self) -> Option<Registry> {
+        let Self::Package { registry, .. } = self else {
+            return None;
+        };
+        Registry::parse(registry).ok()
+    }
+
+    /// Returns the owner coordinates carried by symbol addresses.
+    #[must_use]
+    pub fn address_owner(&self) -> SymbolAddressOwner {
+        self.clone().map_registry(|_| ())
+    }
+
+    /// Validates a defining owner before it enters a source or symbol identity.
     ///
     /// # Errors
     /// Returns the violated owner or length bound.
@@ -438,30 +452,9 @@ impl SymbolOwner {
         if self.input_bytes() > SYMBOL_ID_BYTES_MAX {
             return Err(SymbolIdentityViolation::Length.into());
         }
-        let accepted = match self {
-            Self::Local => true,
-            Self::NamedLocal { name } | Self::ProfileLocal { name } => {
-                valid_registration_name(name)
-            }
-            Self::NamedProfileLocal { project, name } => {
-                valid_registration_name(project) && valid_registration_name(name)
-            }
-            Self::Package {
-                manager,
-                registry,
-                name,
-            } => {
-                manager.len() <= 128
-                    && registry.len() <= 4096
-                    && name.len() <= 4096
-                    && valid_manager(manager)
-                    && valid_registry(registry)
-                    && valid_package_name(manager, name)
-            }
-            Self::Runtime { runtime } => runtime.len() <= 128 && valid_word(runtime),
-        };
-        if !accepted {
-            return Err(SymbolIdentityViolation::Owner.into());
+        self.validate_coordinates()?;
+        if let Self::Package { registry, .. } = self {
+            Registry::validate(registry)?;
         }
         Ok(())
     }
@@ -477,23 +470,11 @@ impl SymbolOwner {
             return Err(SymbolIdentityViolation::Owner.into());
         }
         self.validate()?;
-        let scope = self.wire_owner();
+        let scope = self.wire_owner(|registry| Some(registry.as_str()));
         if scope.len() > SYMBOL_ID_BYTES_MAX {
             return Err(SymbolIdentityViolation::Length.into());
         }
         Ok(scope)
-    }
-
-    /// Whether this owner selects a project tree rather than a released package or runtime.
-    #[must_use]
-    pub const fn is_local(&self) -> bool {
-        matches!(
-            self,
-            Self::Local
-                | Self::NamedLocal { .. }
-                | Self::ProfileLocal { .. }
-                | Self::NamedProfileLocal { .. }
-        )
     }
 
     /// Whether `version` names one exact release of this package or runtime owner, in the
@@ -517,10 +498,77 @@ impl SymbolOwner {
     /// owner: `cargo/crates.io/demo@1.0.0`, `stdlib/cpython@3.12.9`. Absent for a local
     /// owner.
     pub(crate) fn release_spelling(&self, version: &str) -> Option<String> {
-        (!self.is_local()).then(|| format!("{}@{}", self.wire_owner(), encode_component(version)))
+        (!self.is_local()).then(|| {
+            format!(
+                "{}@{}",
+                self.wire_owner(|registry| Some(registry.as_str())),
+                encode_component(version)
+            )
+        })
+    }
+}
+
+impl<R> SymbolOwner<R> {
+    /// Whether this owner selects a project tree rather than a released package or runtime.
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        matches!(
+            self,
+            Self::Local
+                | Self::NamedLocal { .. }
+                | Self::ProfileLocal { .. }
+                | Self::NamedProfileLocal { .. }
+        )
     }
 
-    fn wire_owner(&self) -> String {
+    fn map_registry<T>(self, map: impl FnOnce(R) -> T) -> SymbolOwner<T> {
+        match self {
+            Self::Local => SymbolOwner::Local,
+            Self::NamedLocal { name } => SymbolOwner::NamedLocal { name },
+            Self::ProfileLocal { name } => SymbolOwner::ProfileLocal { name },
+            Self::NamedProfileLocal { project, name } => {
+                SymbolOwner::NamedProfileLocal { project, name }
+            }
+            Self::Package {
+                manager,
+                registry,
+                name,
+            } => SymbolOwner::Package {
+                manager,
+                registry: map(registry),
+                name,
+            },
+            Self::Runtime { runtime } => SymbolOwner::Runtime { runtime },
+        }
+    }
+
+    fn validate_coordinates(&self) -> Result<(), RiftError> {
+        let accepted = match self {
+            Self::Local => true,
+            Self::NamedLocal { name } | Self::ProfileLocal { name } => {
+                valid_registration_name(name) && name.len() <= SYMBOL_ID_BYTES_MAX
+            }
+            Self::NamedProfileLocal { project, name } => {
+                valid_registration_name(project)
+                    && valid_registration_name(name)
+                    && project.len().saturating_add(name.len()) <= SYMBOL_ID_BYTES_MAX
+            }
+            Self::Package { manager, name, .. } => {
+                manager.len() <= 128
+                    && name.len() <= 4096
+                    && valid_manager(manager)
+                    && valid_package_name(manager, name)
+            }
+            Self::Runtime { runtime } => runtime.len() <= 128 && valid_word(runtime),
+        };
+        if accepted {
+            Ok(())
+        } else {
+            Err(SymbolIdentityViolation::Owner.into())
+        }
+    }
+
+    fn wire_owner<'a>(&'a self, registry_text: impl FnOnce(&'a R) -> Option<&'a str>) -> String {
         match self {
             Self::Local => LOCAL_SCOPE_PREFIX.to_owned(),
             Self::NamedLocal { name } => {
@@ -542,7 +590,10 @@ impl SymbolOwner {
                     .map(encode_component)
                     .collect::<Vec<_>>()
                     .join("/");
-                format!("{manager}/{}/{name}", encode_component(registry))
+                registry_text(registry).map_or_else(
+                    || format!("{manager}/{name}"),
+                    |registry| format!("{manager}/{}/{name}", encode_component(registry)),
+                )
             }
             Self::Runtime { runtime } => format!("stdlib/{runtime}"),
         }
@@ -562,10 +613,11 @@ impl<'de> Deserialize<'de> for SymbolIdentity {
     }
 }
 
-fn parse_owner<'a>(
+fn parse_owner<'a, R, I: Iterator<Item = &'a str>>(
     scope: &str,
-    segments: &mut impl Iterator<Item = &'a str>,
-) -> Result<SymbolOwner, RiftError> {
+    segments: &mut I,
+    registry: impl FnOnce(&mut I) -> Result<R, RiftError>,
+) -> Result<SymbolOwner<R>, RiftError> {
     if let Some(owner) = local_owner(scope) {
         return Ok(owner);
     }
@@ -573,14 +625,14 @@ fn parse_owner<'a>(
         "stdlib" => Ok(SymbolOwner::Runtime {
             runtime: decode_component(next_segment(segments)?)?,
         }),
-        manager => parse_package_owner(manager, segments),
+        manager => parse_package_owner(manager, registry(segments)?, segments),
     }
 }
 
 /// Splits `local`, `local:profile`, `local@name`, or `local@name:profile` into its owner.
 ///
 /// Absent when the value does not start with a local scope; names stay unvalidated.
-fn local_owner(value: &str) -> Option<SymbolOwner> {
+fn local_owner<R>(value: &str) -> Option<SymbolOwner<R>> {
     let selection = value.strip_prefix(LOCAL_SCOPE_PREFIX)?;
     let (registration, profile) = match selection.split_once(PROFILE_SEPARATOR) {
         Some((registration, profile)) => (registration, Some(profile)),
@@ -605,11 +657,11 @@ fn local_owner(value: &str) -> Option<SymbolOwner> {
     })
 }
 
-fn parse_package_owner<'a>(
+fn parse_package_owner<'a, R>(
     manager: &str,
+    registry: R,
     segments: &mut impl Iterator<Item = &'a str>,
-) -> Result<SymbolOwner, RiftError> {
-    let registry = decode_component(next_segment(segments)?)?;
+) -> Result<SymbolOwner<R>, RiftError> {
     let first = next_segment(segments)?;
     let name = match (manager, first.starts_with('@')) {
         ("npm", true) => format!(
@@ -635,7 +687,9 @@ pub(crate) fn parse_release_owner(value: &str) -> Result<(SymbolOwner, String), 
         .ok_or(SymbolIdentityViolation::Structure)?;
     let mut segments = owner.split('/');
     let scope = next_segment(&mut segments)?;
-    let owner = parse_owner(scope, &mut segments)?;
+    let owner = parse_owner(scope, &mut segments, |segments| {
+        decode_component(next_segment(segments)?)
+    })?;
     if owner.is_local() || segments.next().is_some() {
         return Err(SymbolIdentityViolation::Structure.into());
     }
@@ -720,7 +774,7 @@ fn valid_manager(value: &str) -> bool {
 /// Whether an endpoint is canonical and within the defining registry byte bound.
 #[must_use]
 pub fn registry_endpoint_is_valid(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 4096 && valid_registry(value)
+    Registry::validate(value).is_ok()
 }
 
 fn valid_registry(value: &str) -> bool {
@@ -847,7 +901,10 @@ pub fn released_source_identity(owner: &SymbolOwner, path: &str) -> Result<Strin
         .map(encode_component)
         .collect::<Vec<_>>()
         .join("/");
-    let value = format!("rift://source/{}/{path}", owner.wire_owner());
+    let value = format!(
+        "rift://source/{}/{path}",
+        owner.wire_owner(|registry| Some(registry.as_str()))
+    );
     if value.len() > SYMBOL_ID_BYTES_MAX {
         return Err(SymbolIdentityViolation::Length.into());
     }
@@ -870,7 +927,9 @@ pub fn parse_released_source_identity(value: &str) -> Result<(SymbolOwner, Strin
     if !released_source_resolver_is_valid(scope) {
         return Err(SymbolIdentityViolation::Owner.into());
     }
-    let owner = parse_owner(scope, &mut parts)?;
+    let owner = parse_owner(scope, &mut parts, |parts| {
+        decode_component(next_segment(parts)?)
+    })?;
     let path = parts
         .map(|part| {
             let decoded = decode_component(part)?;

@@ -525,7 +525,7 @@ fn symbol_edges(request: &Value) -> Value {
     let target = collected_identity(SymbolFixture::Valid, "helper_beacon");
     let symbol = |id: &Value, name: &str| {
         json!({
-            "symbol": {"id": id, "name": name, "language": "rust", "kind": "function",
+            "symbol": {"id": id, "name": name, "language": "rust", "kind": "function", "registry": "crates.io",
                        "origin": {"source_kind": "synthetic"}},
             "declarations": []
         })
@@ -637,19 +637,19 @@ pub(crate) fn named_unit(named: &NamedPosition) -> String {
 pub(crate) fn named_identity(named: &NamedPosition) -> String {
     use rift_protocol::identity::SymbolIdentity;
     let owner = named_owner(named);
-    let mut logical = named
+    let namespace = named
         .path
         .trim_end_matches(".py")
         .trim_end_matches(".pyi")
         .split('/')
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    logical.push(named.qualified_name.to_owned());
+    let declarations = named.qualified_name.split('.').map(str::to_owned).collect();
     SymbolIdentity::new(
         owner,
         rift_protocol::read::Language::from_identity_segment("python")
             .expect("fixture language is supported"),
-        logical,
+        rift_protocol::identity::SymbolPath::declaration(namespace, declarations),
     )
     .expect("fixture logical declaration")
     .wire_identity()
@@ -769,7 +769,7 @@ fn release_revision(id: &str) -> Value {
         .iter()
         .map(|named| (named_owner(named), named.package.2))
         .chain(std::iter::once((collected, version)))
-        .find(|(owner, _)| owner == identity.owner())
+        .find(|(owner, _)| identity.matches_owner(owner))
         .and_then(|(owner, version)| {
             rift_protocol::revision::Revision::release(&owner, version).ok()
         });
@@ -927,7 +927,7 @@ fn greeting_symbol() -> Value {
         "outcome":"found",
         "revision":release_revision(&named_identity(&NAMED_POSITIONS[1])),
         "symbol":{
-            "id":named_identity(&NAMED_POSITIONS[1]), "language":"python",
+            "id":named_identity(&NAMED_POSITIONS[1]), "language":"python", "registry":origin["package"]["registry"],
             "name":"greet", "kind":"function", "origin":origin
         },
         "declarations":[declaration]
@@ -1155,7 +1155,10 @@ pub(crate) fn collected_identity(fixture: SymbolFixture, declaration: &str) -> S
         },
         rift_protocol::read::Language::from_identity_segment("rust")
             .expect("fixture language is supported"),
-        vec![root.to_owned(), declaration.to_owned()],
+        rift_protocol::identity::SymbolPath::declaration(
+            vec![root.into()],
+            vec![declaration.into()],
+        ),
     )
     .expect("fixture package and literal public declaration are canonical")
     .wire_identity()
@@ -1175,6 +1178,7 @@ fn collected_hit(fixture: SymbolFixture, declaration: &str, with_source: bool) -
         "package": package,
         "symbol": {
             "id": collected_identity(fixture, declaration),
+            "registry": package["registry"],
             "kind": "function",
             "language": "rust",
             "name": declaration,

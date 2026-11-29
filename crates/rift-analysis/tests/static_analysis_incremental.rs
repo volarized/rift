@@ -96,11 +96,11 @@ fn workspace_edits_match_cold_calls_and_keep_held_evidence() {
     );
     let job = document("job.cjs", "function start() {} module.exports = { start };");
     let jobs_id =
-        SymbolId::new("rift://symbol/local/javascript/.%2Fjobs.mjs/start").expect("target");
+        SymbolId::new("rift://symbol/local/javascript/@file/jobs.mjs#start").expect("target");
     let tasks_id =
-        SymbolId::new("rift://symbol/local/javascript/.%2Ftasks.mjs/start").expect("target");
+        SymbolId::new("rift://symbol/local/javascript/@file/tasks.mjs#start").expect("target");
     let common_id =
-        SymbolId::new("rift://symbol/local/javascript/.%2Fjob.cjs/start").expect("target");
+        SymbolId::new("rift://symbol/local/javascript/@file/job.cjs#start").expect("target");
     let held = workspace(&[&main, &barrel, &jobs, &common, &job], "commonjs", 1, None);
     let mut previous = workspace(&[&main, &barrel, &jobs, &common, &job], "commonjs", 1, None);
     for (revision, files, mode, expected) in [
@@ -276,7 +276,7 @@ fn assert_export_target(analysis: &PackageAnalysis, name: &str) {
     let [edge] = edges.as_slice() else {
         panic!("expected one explicit dependency alias: {edges:?}");
     };
-    let target = format!("rift://symbol/cargo/crates.io/{name}/rust/{name}/start");
+    let target = format!("rift://symbol/cargo/{name}/rust/{name}#start");
     assert_eq!(edge.to.as_str(), target);
     let occurrence = edge.occurrence.as_ref().expect("export occurrence");
     let source = &publication

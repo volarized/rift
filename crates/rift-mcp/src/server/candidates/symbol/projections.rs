@@ -343,6 +343,7 @@ async fn release_sources(
     let last = offset.saturating_add(declarations.len().saturating_sub(1)) / per_page + 1;
     let mut remaining = FACETS_SOURCE_BYTES_MAX;
     let mut request = FacetsParams {
+        registry: None,
         symbol: id.clone(),
         revision: Some(revision.clone()),
         page: first as u64,
@@ -391,6 +392,7 @@ async fn release_history(
     revision: &Revision,
 ) -> Option<SymbolHistory> {
     let request = ExactSymbolParams {
+        registry: None,
         id: id.clone(),
         revision: Some(revision.clone()),
         page: 1,

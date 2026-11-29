@@ -31,7 +31,10 @@ fn pattern_symbol_identity(package: &str, registry: &str, language: &str) -> Str
             name: package.to_owned(),
         },
         rift_protocol::read::Language::from_identity_segment(language).expect("fixture language"),
-        vec!["library".to_owned(), "demo".to_owned()],
+        rift_protocol::identity::SymbolPath::declaration(
+            vec!["library".into()],
+            vec!["demo".into()],
+        ),
     )
     .expect("canonical declaration identity")
     .wire_identity()
@@ -102,6 +105,7 @@ fn pattern_pages_preserve_optional_original_views_including_complete_empty() {
 pub(super) fn pattern_request() -> PackagePatternRequest {
     PackagePatternRequest {
         revision: None,
+        registry: None,
         pattern: r"fn\s+demo".to_owned(),
         packages: Some(vec![package_request()]),
         include: None,

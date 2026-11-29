@@ -654,11 +654,15 @@ impl PackageCallee {
         } = declaration;
         let parsed = rift_protocol::identity::SymbolIdentity::parse(id.as_str()).ok()?;
         let language = parsed.language().clone();
-        let version = revision
-            .release_version()
-            .filter(|_| revision.answers_for(parsed.owner()))?
-            .to_owned();
-        let origin = match parsed.owner() {
+        let rift_protocol::revision::RevisionPoint::Release(owner, version) = revision.point()
+        else {
+            return None;
+        };
+        if !parsed.matches_owner(owner) {
+            return None;
+        }
+        let version = version.to_owned();
+        let origin = match owner {
             rift_protocol::identity::SymbolOwner::Package {
                 manager,
                 registry,
@@ -687,6 +691,7 @@ impl PackageCallee {
         };
         Some(Symbol {
             id: Some(id.clone()),
+            registry: owner.registry(),
             kind: kind.clone(),
             language,
             name: self.name.clone(),

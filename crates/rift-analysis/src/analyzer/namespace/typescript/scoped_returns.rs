@@ -71,13 +71,9 @@ pub(super) fn place(
         {
             continue;
         }
-        let mut path = owner.identity.qualified_path().to_vec();
-        path.push(property.name.clone());
-        let Ok(identity) = SymbolIdentity::new(
-            owner.identity.owner().clone(),
-            owner.identity.language().clone(),
-            path,
-        ) else {
+        let identity = &owner.identity;
+        let Ok(identity) = identity.with_path(identity.path().clone().child(property.name.clone()))
+        else {
             continue;
         };
         let Ok(id) = SymbolId::new(identity.wire_identity()) else {

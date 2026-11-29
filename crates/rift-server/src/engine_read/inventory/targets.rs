@@ -427,7 +427,12 @@ impl Mapping<'_> {
                             .source
                             .as_ref()
                             .is_none_or(|source| source.unit.0 != *unit)
-                            || edge.target.package().owner().as_ref() != Some(identity.owner())
+                            || edge
+                                .target
+                                .package()
+                                .owner()
+                                .as_ref()
+                                .is_none_or(|owner| !identity.matches_owner(owner))
                         {
                             continue;
                         }

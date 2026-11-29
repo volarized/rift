@@ -219,8 +219,8 @@ fn supplemental_python_read_keeps_primary_package_calls_at_the_edge_cap() {
     assert!(room.semantics.edges().is_complete());
     assert!(room.semantics.edges().edges().any(|edge| {
         edge.kind() == rift_protocol::read::EdgeKind::Reads
-            && edge.from().as_str().ends_with("/alpha")
-            && edge.to().as_str().ends_with("/callee")
+            && edge.from().as_str().ends_with("#alpha")
+            && edge.to().as_str().ends_with("#callee")
     }));
 }
 
@@ -549,7 +549,7 @@ fn class_orders_past_their_share_keep_the_other_edges_and_report_it() {
             super::fixture::package_analysis(ShippedLanguage::Python, vec![("mod.py", source)]);
         let edges = analysis.semantics.edges();
         let called = edges.edges().any(|edge| {
-            edge.from().as_str().ends_with("/sentinel") && edge.to().as_str().ends_with("/Zed/m")
+            edge.from().as_str().ends_with("#sentinel") && edge.to().as_str().ends_with("#Zed/m")
         });
         (called, edges.is_complete(), edges.dropped_edges())
     };
@@ -595,12 +595,12 @@ fn supplemental_rust_macro_import_keeps_prior_edges_at_the_cap() {
     let mut supplemental = 0;
     let mut root_additions = 0;
     for edge in edges.edges() {
-        if edge.kind() == EdgeKind::Imports && edge.to().as_str().ends_with("/chosen") {
+        if edge.kind() == EdgeKind::Imports && edge.to().as_str().ends_with("#chosen") {
             supplemental += 1;
         } else if (edge.kind() == EdgeKind::Contains
-            && edge.from().as_str() == "rift://symbol/cargo/crates.io/beacon/rust/beacon")
+            && edge.from().as_str() == "rift://symbol/cargo/beacon/rust/beacon")
             || (edge.kind() == EdgeKind::Reads
-                && edge.to().as_str() == "rift://symbol/cargo/crates.io/beacon/rust/beacon")
+                && edge.to().as_str() == "rift://symbol/cargo/beacon/rust/beacon")
         {
             root_additions += 1;
         } else {
@@ -634,7 +634,7 @@ fn supplemental_rust_macro_import_keeps_prior_edges_at_the_cap() {
 fn supplemental_rust_extern_crate_aliases_keep_prior_edges_at_the_cap() {
     use rift_protocol::read::EdgeKind;
 
-    const ROOT: &str = "rift://symbol/cargo/crates.io/beacon/rust/beacon";
+    const ROOT: &str = "rift://symbol/cargo/beacon/rust/beacon";
     let body = format!(
         "use std::fmt::Debug;\npub fn leaf() {{}}\n\
          pub fn alpha() {{ facade::leaf(); platform::thread::yield_now(); }}\n\
@@ -684,8 +684,8 @@ fn supplemental_rust_extern_crate_aliases_keep_prior_edges_at_the_cap() {
             .iter()
             .all(|edge| edges.edges().any(|row| row == *edge))
     );
-    let alpha = format!("{ROOT}/alpha");
-    let leaf = format!("{ROOT}/leaf");
+    let alpha = format!("{ROOT}#alpha");
+    let leaf = format!("{ROOT}#leaf");
     for (kind, from, to, authored) in [
         (
             EdgeKind::Imports,
@@ -697,7 +697,7 @@ fn supplemental_rust_extern_crate_aliases_keep_prior_edges_at_the_cap() {
         (
             EdgeKind::Calls,
             &alpha,
-            "rift://symbol/stdlib/rust/rust/std/thread/yield_now",
+            "rift://symbol/stdlib/rust/rust/std/thread#yield_now",
             "platform::thread::yield_now()",
         ),
     ] {

@@ -9,7 +9,6 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
-use percent_encoding::percent_decode_str;
 use rift_cloud_client::{
     Config, DECLARATION_POSITIONS_MAX, GlobalClient, PACKAGES_MAX,
     PackageAvailability as WireAvailability, PackageContextEntry as WireContextEntry,
@@ -22,7 +21,9 @@ use rift_cloud_client::{
 use rift_dependency::DependencyContext;
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::GlobalConfiguration;
-use rift_protocol::dependencies::{PackageAvailability, PackageContextEntry, RequestedPackage};
+use rift_protocol::dependencies::{
+    PackageAvailability, PackageContextEntry, REQUESTED_PACKAGES_MAX, RequestedPackage,
+};
 use rift_protocol::read::{
     DEPENDENCY_WARNINGS_MAX, ExactKind, GlobalFailureClass, GlobalPageWarningCode, PackageIdentity,
     Pagination, ReadWarning, ResultOrder, SearchHit, SearchHitTarget, SearchParams,
@@ -99,7 +100,7 @@ pub(crate) struct ReadContext<'a> {
     /// The snapshot's own context.
     snapshot: &'a Arc<DependencyContext>,
     /// The request's `packages`.
-    requested: &'a [RequestedPackage],
+    requested: Cow<'a, [RequestedPackage]>,
 }
 
 impl<'a> ReadContext<'a> {
@@ -114,9 +115,30 @@ impl<'a> ReadContext<'a> {
         scope: &SearchScope,
         revision: Option<&rift_protocol::revision::Revision>,
         requested: &'a [RequestedPackage],
+        registries: &rift_protocol::configuration::RegistryConfiguration,
     ) -> Result<Self, RiftError> {
+        let mut requested = Cow::Borrowed(requested);
+        if requested.len() <= REQUESTED_PACKAGES_MAX
+            && requested.iter().any(|package| package.registry.is_none())
+        {
+            for package in requested.to_mut() {
+                if package.registry.is_none() {
+                    package.registry = Some(
+                        registries
+                            .for_manager(&package.manager)
+                            .ok_or_else(|| {
+                                errors::server::read_invalid()
+                                    .field("packages")
+                                    .violation("package manager has no default registry")
+                                    .error()
+                            })?
+                            .to_string(),
+                    );
+                }
+            }
+        }
         Ok(Self {
-            context: reads.read_context(scope, revision, requested)?,
+            context: reads.read_context(scope, revision, &requested)?,
             snapshot: reads.dependency_context(),
             requested,
         })
@@ -127,7 +149,7 @@ impl<'a> ReadContext<'a> {
         Self {
             context: Arc::clone(reads.dependency_context()),
             snapshot: reads.dependency_context(),
-            requested: &[],
+            requested: Cow::Borrowed(&[]),
         }
     }
 
@@ -137,7 +159,7 @@ impl<'a> ReadContext<'a> {
         if self.context.entries().len() <= entries_max {
             Arc::clone(&self.context)
         } else {
-            Arc::new(self.snapshot.with_requested(self.requested, entries_max))
+            Arc::new(self.snapshot.with_requested(&self.requested, entries_max))
         }
     }
 }
@@ -401,7 +423,7 @@ impl GlobalState {
                 .upgrade()
                 .is_some_and(|snapshot| Arc::ptr_eq(&snapshot, read.snapshot))
             && cached.entries_max == entries_max
-            && cached.requested == read.requested
+            && cached.requested == read.requested.as_ref()
         {
             return Ok((Arc::clone(&cached.context), Arc::clone(&cached.prepared)));
         }
@@ -469,30 +491,26 @@ impl GlobalState {
 /// several versions; the global API then answers the newest release it collected.
 pub(crate) fn workspace_release(
     context: &DependencyContext,
-    owner: &rift_protocol::identity::SymbolOwner,
+    owner: &rift_protocol::identity::SymbolAddressOwner,
+    registry: Option<&rift_protocol::identity::Registry>,
 ) -> Option<rift_protocol::revision::Revision> {
-    let rift_protocol::identity::SymbolOwner::Package {
-        manager,
-        registry,
-        name,
-    } = owner
-    else {
+    let rift_protocol::identity::SymbolOwner::Package { manager, name, .. } = owner else {
         return None;
     };
-    let mut versions = context
-        .entries()
-        .iter()
-        .filter(|entry| {
-            &entry.manager == manager
-                && &entry.name == name
-                && entry.registry.as_ref() == Some(registry)
-        })
-        .filter_map(|entry| entry.version.as_deref());
-    let version = versions.next()?;
-    if versions.any(|other| other != version) {
-        return None;
-    }
-    rift_protocol::revision::Revision::release(owner, version).ok()
+    let mut releases = context.entries().iter().filter_map(|entry| {
+        if &entry.manager != manager || &entry.name != name {
+            return None;
+        }
+        let candidate =
+            rift_protocol::identity::Registry::parse(entry.registry.as_deref()?).ok()?;
+        if registry.is_some_and(|registry| registry != &candidate) {
+            return None;
+        }
+        let defining = owner.with_registry(Some(&candidate)).ok()?;
+        rift_protocol::revision::Revision::release(&defining, entry.version.as_deref()?).ok()
+    });
+    let release = releases.next()?;
+    releases.all(|other| other == release).then_some(release)
 }
 
 /// Asks the global API which declaration holds each callee's position, one request per
@@ -606,9 +624,11 @@ async fn captured_callee_source(
             return Ok(false);
         };
         if position.revision.as_ref() != Some(&release)
-            || parsed
-                .ok()
-                .is_none_or(|identity| runtime.owner().ok().as_ref() != Some(identity.owner()))
+            || parsed.ok().is_none_or(|identity| {
+                runtime
+                    .owner()
+                    .map_or(true, |owner| !identity.matches_owner(&owner))
+            })
         {
             return Ok(false);
         }
@@ -882,6 +902,7 @@ pub(crate) async fn package_patterns(
         return Ok(GlobalPatternMatches::default());
     };
     let request = PackagePatternRequest {
+        registry: params.registry.clone(),
         revision: None,
         pattern,
         packages: Some(packages.to_vec()),
@@ -953,6 +974,7 @@ fn search_request(
     phase: QueryPhase,
 ) -> PackageSearchRequest {
     PackageSearchRequest {
+        registry: params.registry.clone(),
         revision: None,
         query: Some(query.source().to_owned()),
         terms: Some(
@@ -1042,17 +1064,10 @@ impl CalleeDeclarations {
     }
 }
 
-/// The qualified name a symbol address carries, percent-encoded, in its final segment.
-fn encoded_qualified_name(identity: &SymbolId) -> Result<Cow<'_, str>, RiftError> {
-    let encoded = identity
-        .0
-        .rsplit_once('/')
-        .map_or(identity.0.as_str(), |(_, name)| name);
-    percent_decode_str(encoded).decode_utf8().map_err(|_| {
-        errors::mcp::project_hit_identity_undecodable()
-            .hit(&identity.0)
-            .error()
-    })
+/// Returns the decoded declaration path used for identifier ranking.
+fn symbol_qualified_name(identity: &SymbolId) -> Result<String, RiftError> {
+    let parsed = rift_protocol::identity::SymbolIdentity::parse(identity.as_str())?;
+    Ok(parsed.qualified_path().join("/"))
 }
 
 /// Merges package candidates into local search hits while retaining traversal-only hits,
@@ -1159,7 +1174,7 @@ fn ranked_search_hit(
     let Some(symbol_id) = &symbol.id else {
         return Ok(ranked);
     };
-    let qualified_name = encoded_qualified_name(symbol_id)?;
+    let qualified_name = symbol_qualified_name(symbol_id)?;
     let matched = query
         .candidates()
         .iter()
@@ -1191,7 +1206,10 @@ pub(crate) fn merge_patterns(
     for matched in remote.matches {
         if params.target != SearchParamsTarget::File
             && let Some(declaration) = matched.declaration
-            && declared.insert(search_hit_key(&declaration).to_owned())
+            && declared.insert((
+                search_hit_key(&declaration).to_owned(),
+                search_hit_registry(&declaration).cloned(),
+            ))
         {
             hits.push(declaration);
         }
@@ -1309,7 +1327,7 @@ fn unit_identity(
             .hit(&symbol_id.0)
             .error()
     })?;
-    let qualified_name = encoded_qualified_name(symbol_id)?;
+    let qualified_name = symbol_qualified_name(symbol_id)?;
     DocumentIdentity::for_unit(&unit, &qualified_name).map_err(|error| {
         errors::mcp::project_hit_identity_refused()
             .hit(&symbol_id.0)
@@ -1332,6 +1350,13 @@ pub(crate) fn order_search_hits(hits: &mut [SearchHit], order: ResultOrder) {
         ResultOrder::Identity => {
             hits.sort_by(|left, right| search_hit_key(left).cmp(search_hit_key(right)));
         }
+    }
+}
+
+fn search_hit_registry(hit: &SearchHit) -> Option<&rift_protocol::identity::Registry> {
+    match &hit.hit {
+        SearchHitTarget::Symbol { symbol } => symbol.registry.as_ref(),
+        _ => None,
     }
 }
 
@@ -1746,6 +1771,7 @@ fn failure_state(error: &RiftError) -> RouteState {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::error::Error as _;
     use std::sync::{Arc, Mutex};
 
@@ -2187,7 +2213,7 @@ mod tests {
         super::ReadContext {
             context: Arc::clone(context),
             snapshot: context,
-            requested: &[],
+            requested: Cow::Borrowed(&[]),
         }
     }
 
@@ -2282,7 +2308,7 @@ mod tests {
                 replacement.with_requested(&requested, rift_dependency::PACKAGES_MAX),
             ),
             snapshot: &replacement,
-            requested: &requested,
+            requested: Cow::Borrowed(&requested),
         };
         let (bounded, named) = state
             .prepared_resolution_request(&requested_read, 3)
@@ -2297,7 +2323,7 @@ mod tests {
                 replacement.with_requested(&requested, rift_dependency::PACKAGES_MAX),
             ),
             snapshot: &replacement,
-            requested: &requested,
+            requested: Cow::Borrowed(&requested),
         };
         let (again, retained) = state.prepared_resolution_request(&next_read, 3).await?;
         assert!(
@@ -2625,7 +2651,8 @@ mod tests {
             name: "demo".to_owned(),
         };
         let release = |context: &DependencyContext, owner: &SymbolOwner| {
-            super::workspace_release(context, owner).map(|revision| revision.to_string())
+            super::workspace_release(context, &owner.address_owner(), None)
+                .map(|revision| revision.to_string())
         };
         assert_eq!(
             release(&pinned(&[("demo", Some("1.0.0"))]), &owner).as_deref(),

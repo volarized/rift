@@ -112,11 +112,12 @@ impl AdjacencyWalk<'_> {
                 named.push(None);
                 continue;
             }
+            let selected_revision = RevisionIri::parse(&declaration.revision.to_string())?;
             if self
                 .acquired
                 .named_package_symbols
                 .get(&declaration.id)
-                .is_some_and(|(_, held)| held.as_str() != declaration.revision.to_string())
+                .is_some_and(|(_, held)| held != &selected_revision)
             {
                 named.push(None);
                 continue;
@@ -146,10 +147,9 @@ impl AdjacencyWalk<'_> {
                     named.push(None);
                     continue;
                 }
-                self.acquired.named_package_symbols.insert(
-                    declaration.id.clone(),
-                    (*symbol, RevisionIri::parse(&revision.to_string())?),
-                );
+                self.acquired
+                    .named_package_symbols
+                    .insert(declaration.id.clone(), (*symbol, selected_revision));
             }
             if type_target(kind)
                 && self
@@ -287,11 +287,11 @@ fn release_matches(
 ) -> Result<bool, RiftError> {
     let identity = SymbolIdentity::parse(identity.as_str())?;
     let observed = match callee.package() {
-        CalleePackage::Installed(package) if &package.owner()? == identity.owner() => {
+        CalleePackage::Installed(package) if identity.matches_owner(&package.owner()?) => {
             Some(package.release()?)
         }
-        CalleePackage::Runtime(runtime) if &runtime.owner()? == identity.owner() => {
-            Some(Revision::release(identity.owner(), &runtime.version)?)
+        CalleePackage::Runtime(runtime) if identity.matches_owner(&runtime.owner()?) => {
+            Some(runtime.release()?)
         }
         _ => selected_release(context, identity.owner()),
     };

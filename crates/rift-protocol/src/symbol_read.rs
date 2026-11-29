@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     documentation::DocumentationContext,
+    identity::{Registry, SymbolIdentity},
     read::{
         GetSymbolInclude, PAGE_LIMIT_MAX, ProjectPath, ReadWarning, SourceUnitId, Symbol,
         SymbolHistory, SymbolId, SymbolOrigin, TextRange,
@@ -116,17 +117,20 @@ pub struct CapturedView {
 #[schemars(extend("rift:since" = "v0.0.4"))]
 #[schemars(extend("examples" = [
     {
-        "id": "rift://symbol/local/rust/app/parser/parse",
+        "id": "rift://symbol/local/rust/app/parser#parse",
         "include": {
             "documentation": true
         }
     }
 ]))]
 pub struct GetSymbolParams {
-    /// Canonical identity. Ownership and language come from this address.
+    /// Canonical symbol address.
     #[serde(deserialize_with = "deserialize_symbol_id")]
     #[schemars(with = "crate::identity::SymbolIdentity")]
     pub id: SymbolId,
+    /// Selects the defining registry of a package symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<Registry>,
     /// Requested projections. Omitted requests none. A declaration's source is read by
     /// `facets` with `symbol`.
     #[serde(default, skip_serializing_if = "GetSymbolInclude::is_empty")]
@@ -238,6 +242,9 @@ pub struct SymbolAlternative {
     #[serde(deserialize_with = "deserialize_symbol_id")]
     #[schemars(with = "crate::identity::SymbolIdentity")]
     pub id: SymbolId,
+    /// Defining registry of a package alternative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<crate::identity::Registry>,
     /// The candidate's displayed name.
     #[schemars(length(max = 4096))]
     pub name: String,
@@ -288,7 +295,7 @@ pub enum SymbolUnavailableReason {
 #[schemars(extend("examples" = [
     {
         "outcome": "unavailable",
-        "id": "rift://symbol/local/rust/app/parser/parse",
+        "id": "rift://symbol/local/rust/app/parser#parse",
         "reason": "insufficient_coverage"
     }
 ]))]
@@ -356,12 +363,22 @@ impl GetSymbolResult {
     /// serving boundary.
     #[must_use]
     pub fn is_valid_for(&self, requested: &SymbolId) -> bool {
-        let Ok(identity) = crate::identity::SymbolIdentity::parse(requested.as_str()) else {
+        self.is_valid_for_selection(requested, None)
+    }
+
+    /// Checks an exact answer against its requested address and defining registry.
+    #[must_use]
+    pub fn is_valid_for_request(&self, request: &GetSymbolParams) -> bool {
+        self.is_valid_for_selection(&request.id, request.registry.as_ref())
+    }
+
+    fn is_valid_for_selection(&self, requested: &SymbolId, registry: Option<&Registry>) -> bool {
+        let Ok(identity) = SymbolIdentity::parse(requested.as_str()) else {
             return false;
         };
         let answered = self
             .revision()
-            .is_none_or(|revision| revision.answers_for(identity.owner()));
+            .is_none_or(|revision| revision.answers_for_symbol(&identity, registry));
         answered
             && match self {
                 Self::Found {

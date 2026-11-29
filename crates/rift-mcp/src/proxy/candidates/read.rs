@@ -1,9 +1,9 @@
 use super::{CANDIDATE_BYTES_MAX, RiftProxy, invalid};
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::{Registry, SymbolAddressOwner, SymbolIdentity};
 use rift_protocol::mcp_facets::FacetsResult;
 use rift_protocol::mcp_symbol::{GetSymbolParams, GetSymbolResult};
-use rift_protocol::read::FacetsParams;
+use rift_protocol::read::{FacetsParams, SymbolId};
 use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResponse, ClientRequest, ServerResult,
@@ -40,14 +40,18 @@ impl RiftProxy {
                 return Ok(Some(self.forward_read(request.clone()).await?));
             }
         };
-        let owner = SymbolIdentity::parse(params.id.as_str())?.owner().clone();
-        let backend = self.call_backend(request)?;
-        let key = super::super::identity::backend_key(&owner);
+        let identity = SymbolIdentity::parse(params.id.as_str())?;
+        refuse_local_registry(identity.owner(), params.registry.as_ref())?;
+        let key = super::super::identity::backend_key(identity.owner());
         let name = key.as_deref().unwrap_or("local");
+        let backend = match key {
+            Some(ref key) => self.project_backend(request, key)?,
+            None => self,
+        };
         let mut dispatched = params.clone();
         dispatched.id = super::super::identity::dispatch_id(&params.id, name)?;
         let mut response = backend
-            .forward_read(symbol_request(request, &dispatched)?)
+            .forward_read(request_with_arguments(request, &dispatched)?)
             .await?;
         if let Ok(CallToolResponse::Complete(result)) = &response
             && result.is_error != Some(true)
@@ -66,17 +70,25 @@ impl RiftProxy {
         &self,
         request: &CallToolRequestParams,
     ) -> Result<Option<Result<CallToolResponse, rmcp::ErrorData>>, RiftError> {
-        let Some(arguments) = request.arguments.as_ref() else {
+        let Ok(params) = facets_params(request) else {
             return Ok(None);
         };
-        let Some(symbol) = arguments.get("symbol").and_then(serde_json::Value::as_str) else {
+        let identity = SymbolIdentity::parse(params.symbol.as_str())?;
+        refuse_local_registry(identity.owner(), params.registry.as_ref())?;
+        let Some(name) = super::super::identity::backend_key(identity.owner()) else {
             return Ok(None);
         };
-        let owner = SymbolIdentity::parse(symbol)?.owner().clone();
-        let Some(name) = super::super::identity::backend_key(&owner) else {
-            return Ok(None);
-        };
-        self.project_read(request, &name).await.map(Some)
+        self.project_read(request, params, &name).await.map(Some)
+    }
+
+    fn project_backend(
+        &self,
+        request: &CallToolRequestParams,
+        name: &str,
+    ) -> Result<&Self, RiftError> {
+        self.backends
+            .get(name)
+            .ok_or_else(|| self.extra.refusal(name, &request.name, "scope"))
     }
 
     /// Forwards one read to the backend `request` selects with its identities dispatched to
@@ -84,13 +96,12 @@ impl RiftProxy {
     async fn project_read(
         &self,
         request: &CallToolRequestParams,
+        mut params: FacetsParams,
         name: &str,
     ) -> Result<Result<CallToolResponse, rmcp::ErrorData>, RiftError> {
-        let backend = self
-            .backends
-            .get(name)
-            .ok_or_else(|| self.extra.refusal(name, &request.name, "scope"))?;
-        let upstream = dispatch_facets_request(request, name)?;
+        let backend = self.project_backend(request, name)?;
+        params.symbol = super::super::identity::dispatch_id(&params.symbol, name)?;
+        let upstream = request_with_arguments(request, &params)?;
         let mut response = backend.forward_read(upstream).await?;
         if let Ok(CallToolResponse::Complete(result)) = &response
             && result.is_error != Some(true)
@@ -104,7 +115,7 @@ impl RiftProxy {
                 )
             })?;
             let meta = result.meta.clone();
-            response = qualified_facets_response(value, name)?;
+            response = qualified_facets_response(value, &params.symbol, name)?;
             if let Ok(CallToolResponse::Complete(answered)) = &mut response {
                 answered.meta = meta;
             }
@@ -131,39 +142,53 @@ impl RiftProxy {
     }
 }
 
+fn facets_params(request: &CallToolRequestParams) -> serde_json::Result<FacetsParams> {
+    serde_json::from_value(request.arguments.clone().unwrap_or_default().into())
+}
+
+fn refuse_local_registry(
+    owner: &SymbolAddressOwner,
+    registry: Option<&Registry>,
+) -> Result<(), RiftError> {
+    if owner.is_local() && registry.is_some() {
+        return Err(invalid(
+            "registry",
+            "a local symbol has no defining registry",
+        ));
+    }
+    Ok(())
+}
+
 /// `request` with its selector dispatched to `backend`'s own `local` owner.
+#[cfg(test)]
 pub(in crate::proxy) fn dispatch_facets_request(
     request: &CallToolRequestParams,
     backend: &str,
 ) -> Result<CallToolRequestParams, RiftError> {
-    let mut params: FacetsParams = serde_json::from_value(
-        request.arguments.clone().unwrap_or_default().into(),
-    )
-    .map_err(|source| {
+    let mut params = facets_params(request).map_err(|source| {
         errors::mcp::parameter_invalid()
             .tool("facets")
             .field("arguments")
             .accepted(source.to_string())
             .error()
     })?;
+    let identity = SymbolIdentity::parse(params.symbol.as_str())?;
+    refuse_local_registry(identity.owner(), params.registry.as_ref())?;
     params.symbol = super::super::identity::dispatch_id(&params.symbol, backend)?;
-    let value = serde_json::to_value(params)
-        .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-    let mut upstream = request.clone();
-    let arguments = value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| invalid("arguments", "facets request is not an object"))?;
-    upstream.arguments = Some(arguments);
-    Ok(upstream)
+    request_with_arguments(request, &params)
 }
 
 fn qualified_facets_response(
     value: serde_json::Value,
+    requested: &SymbolId,
     backend: &str,
 ) -> Result<Result<CallToolResponse, rmcp::ErrorData>, RiftError> {
     let mut result: FacetsResult = serde_json::from_value(value)
         .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+    let identity = SymbolIdentity::parse(requested.as_str())?;
+    if result.symbol != *requested || !result.revision.answers_for_symbol(&identity, None) {
+        return Err(invalid("symbol", "the project answered another symbol"));
+    }
     super::super::identity::qualify_facets(&mut result, backend)?;
     bounded_response(crate::output::Json(result).into_call_tool_result())
 }
@@ -178,9 +203,9 @@ fn bounded_response(
     Ok(response)
 }
 
-fn symbol_request(
+fn request_with_arguments(
     request: &CallToolRequestParams,
-    params: &GetSymbolParams,
+    params: &impl serde::Serialize,
 ) -> Result<CallToolRequestParams, RiftError> {
     let mut upstream = request.clone();
     let value = serde_json::to_value(params)
@@ -189,7 +214,7 @@ fn symbol_request(
         value
             .as_object()
             .cloned()
-            .ok_or_else(|| invalid("arguments", "symbol request is not an object"))?,
+            .ok_or_else(|| invalid("arguments", "request arguments are not an object"))?,
     );
     Ok(upstream)
 }
@@ -223,7 +248,7 @@ fn symbol_response(
 }
 
 fn validate_symbol(params: &GetSymbolParams, result: &GetSymbolResult) -> Result<(), RiftError> {
-    if !result.is_valid_for(&params.id) {
+    if !result.is_valid_for_request(params) {
         return Err(invalid("id", "the project answered another symbol"));
     }
     Ok(())

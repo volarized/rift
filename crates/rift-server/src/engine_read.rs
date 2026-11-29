@@ -4279,14 +4279,14 @@ pub fn unlocated() {}
                 .id
                 .as_ref()
                 .map(|id| id.0.as_str()),
-            Some("rift://symbol/local/toml/settings.toml/beacon")
+            Some("rift://symbol/local/toml/@file/settings.toml#beacon")
         );
         let language = rift_protocol::read::Language::from_identity_segment("toml")?;
         let identity = |name: &str| {
             rift_protocol::identity::SymbolIdentity::new(
                 rift_protocol::identity::SymbolOwner::Local,
                 language.clone(),
-                vec!["settings.toml".to_owned(), name.to_owned()],
+                rift_protocol::identity::SymbolPath::file("settings.toml", vec![name.to_owned()]),
             )
             .map(|identity| identity.wire_identity())
         };

@@ -852,6 +852,7 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<PackageIdentity>();
     let _ = generator.subschema_for::<SourceUnitId>();
     let _ = generator.subschema_for::<Symbol>();
+    let _ = generator.subschema_for::<rift_protocol::identity::RegistryFilter>();
     let _ = generator.subschema_for::<SymbolId>();
     let _ = generator.subschema_for::<DocumentationHit>();
     let _ = generator.subschema_for::<DocumentationContext>();

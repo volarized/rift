@@ -105,7 +105,7 @@ async fn the_map_resource_answers_revision_languages_modules_and_entry_points() 
     let main = rift_protocol::identity::SymbolIdentity::new(
         rift_protocol::identity::SymbolOwner::Local,
         rift_protocol::read::Language::from_identity_segment("rust")?,
-        vec!["probe".to_owned(), "main".to_owned()],
+        rift_protocol::identity::SymbolPath::declaration(vec!["probe".into()], vec!["main".into()]),
     )?
     .wire_identity();
     assert_eq!(body["entry_points"], serde_json::json!([main]), "{body:#}");

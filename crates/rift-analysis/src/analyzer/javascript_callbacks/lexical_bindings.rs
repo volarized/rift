@@ -261,9 +261,6 @@ impl Records {
 }
 
 fn local_identity(module: &SymbolIdentity, name: String) -> Option<SymbolId> {
-    let mut path = module.qualified_path().to_vec();
-    path.push(name);
-    let identity =
-        SymbolIdentity::new(module.owner().clone(), module.language().clone(), path).ok()?;
+    let identity = module.with_path(module.path().clone().child(name)).ok()?;
     Some(SymbolId(identity.wire_identity()))
 }

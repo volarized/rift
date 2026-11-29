@@ -483,14 +483,15 @@ impl RiftMcp {
             .as_deref()
             .ok_or_else(|| unavailable("search query is required"))?;
         let query = rift_ranking::ParsedQuery::parse(query).map_err(read_failure)?;
+        let configuration = resolved.published.configuration.global_configuration();
         let context = crate::global::ReadContext::accepted(
             &resolved.published.reads,
             &params.scope,
             params.revision.as_ref(),
             &params.packages,
+            &configuration.registries,
         )
         .map_err(read_failure)?;
-        let configuration = resolved.published.configuration.global_configuration();
         let (route, mut captured) = self
             .global_read(
                 deadline,

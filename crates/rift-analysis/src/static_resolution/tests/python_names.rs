@@ -56,15 +56,15 @@ fn test_python_direct_local_reads_keep_their_physical_binding() {
     assert_eq!(
         found,
         [
-            "4 main/choose/nested reads main/choose/nested/local",
-            "5 main/choose reads main/choose/local",
+            "4 main#choose/nested reads main#choose/nested/local",
+            "5 main#choose reads main#choose/local",
         ]
     );
     let starts =
         |text| u64::try_from(source.find(text).expect("source anchor")).expect("source offset");
     for (suffix, read, declaration) in [
         ("/nested/local", "local\n", "local = 7"),
-        ("/choose/local", "local +", "local = parameter"),
+        ("#choose/local", "local +", "local = parameter"),
     ] {
         let site = result
             .occurrences
@@ -94,9 +94,9 @@ fn test_python_local_reads_follow_captures_and_refuse_unavailable_values() {
     assert_eq!(
         found,
         [
-            "2 main/run/capture reads main/run/local",
-            "22 main/run/separate reads main/run/separate/local",
-            "23 main/run reads main/run/local",
+            "2 main#run/capture reads main#run/local",
+            "22 main#run/separate reads main#run/separate/local",
+            "23 main#run reads main#run/local",
         ]
     );
 }
@@ -108,16 +108,16 @@ fn test_python_direct_local_reads_preserve_calls_qualifiers_and_writes() {
     let owners = result
         .occurrences
         .iter()
-        .filter(|site| site.role == ReferenceRole::Call && target(site).ends_with("/other/leaf"))
+        .filter(|site| site.role == ReferenceRole::Call && target(site).ends_with("/other#leaf"))
         .map(|site| source_of(site, source))
         .collect::<Vec<_>>();
     assert_eq!(owners, ["alias()", "mod.leaf()"]);
     assert_eq!(
         found,
         [
-            "2 main/run reads other",
-            "5 main/run reads other",
-            "6 main/run reads main/run/alias",
+            "2 main#run reads other",
+            "5 main#run reads other",
+            "6 main#run reads main#run/alias",
         ]
     );
 }
@@ -140,7 +140,8 @@ fn test_python_direct_local_read_work_keeps_older_edges() {
             .occurrences
             .iter()
             .filter(|site| {
-                !(site.role == ReferenceRole::Read && target(site).ends_with("/run/local"))
+                !(site.role == ReferenceRole::Read
+                    && super::target_path_ends_with(site, &["run", "local"]))
             })
             .map(|site| {
                 (
@@ -209,7 +210,7 @@ fn below(body: &str) -> Vec<String> {
         .map(|access| {
             let (line, rest) = access.split_once(' ').expect("line");
             let line = line.parse::<usize>().expect("line") - NAMES.lines().count();
-            format!("{line} {rest}").replace("main/", "")
+            format!("{line} {rest}").replace("main#", "")
         })
         .collect()
 }
@@ -278,34 +279,34 @@ fn test_python_lexical_reads_follow_definite_deletions() {
     for (source, expected) in [
         (
             "def old(): pass\ndef run():\n    global old\n    saved = old\n    del old\n    return old\n",
-            &["3 main/run reads main/old"][..],
+            &["3 main#run reads main#old"][..],
         ),
         (
             "def old(): pass\ndef new(): pass\ndef run():\n    global old\n    del old\n    old = new\n    old()\n    return old\n",
-            &["5 main/run reads main/new", "7 main/run reads main/old"][..],
+            &["5 main#run reads main#new", "7 main#run reads main#old"][..],
         ),
         (
             "def outer():\n    def old(): pass\n    def run():\n        nonlocal old\n        saved = old\n        del old\n        return old\n",
-            &["4 main/outer/run reads main/outer/old"][..],
+            &["4 main#outer/run reads main#outer/old"][..],
         ),
         (
             "def outer():\n    def old(): pass\n    def new(): pass\n    def run():\n        nonlocal old\n        del old\n        old = new\n        old()\n        return old\n",
             &[
-                "6 main/outer/run reads main/outer/new",
-                "8 main/outer/run reads main/outer/old",
+                "6 main#outer/run reads main#outer/new",
+                "8 main#outer/run reads main#outer/old",
             ][..],
         ),
         (
             "def run():\n    def old(): pass\n    saved = old\n    del old\n    return old\n",
-            &["2 main/run reads main/run/old"][..],
+            &["2 main#run reads main#run/old"][..],
         ),
         (
             "def run():\n    def old(): pass\n    del old\n    def old(): pass\n    return old\n",
-            &["4 main/run reads main/run/old"][..],
+            &["4 main#run reads main#run/old"][..],
         ),
         (
             "def old(): pass\ndef run():\n    global old\n    if False:\n        del old\n    return old\n",
-            &["5 main/run reads main/old"][..],
+            &["5 main#run reads main#old"][..],
         ),
     ] {
         let (mut found, _) = module(source);
@@ -523,36 +524,36 @@ fn imported(body: &str) -> (Vec<String>, u64) {
 #[test]
 fn test_python_imported_names_read_the_declaration_the_import_ends_at() {
     for (body, expected, refused) in [
-        ("from pkg.leaf import g\nx = g\n", "1  reads pkg/leaf/g", 0),
-        ("from pkg import h\nx = h\n", "1  reads pkg/leaf/g", 0),
+        ("from pkg.leaf import g\nx = g\n", "1  reads pkg/leaf#g", 0),
+        ("from pkg import h\nx = h\n", "1  reads pkg/leaf#g", 0),
         (
             "from pkg.leaf import K as L\ndef f(): return L\n",
-            "1 main/f reads pkg/leaf/K",
+            "1 main#f reads pkg/leaf#K",
             0,
         ),
-        ("from pkg.leaf import V\nx = V\n", "1  reads pkg/leaf/V", 0),
+        ("from pkg.leaf import V\nx = V\n", "1  reads pkg/leaf#V", 0),
         ("from pkg import leaf\nx = leaf\n", "1  reads pkg/leaf", 0),
         ("import pkg.leaf as m\nx = m\n", "1  reads pkg/leaf", 0),
         ("import pkg.leaf\nx = pkg\n", "1  reads pkg", 0),
         (
             "def f():\n    from pkg.leaf import g\n    return g\n",
-            "2 main/f reads pkg/leaf/g",
+            "2 main#f reads pkg/leaf#g",
             0,
         ),
         (
             "try: from pkg.leaf import g\nexcept ImportError: from pkg import h as g\nx = g\n",
-            "2  reads pkg/leaf/g",
+            "2  reads pkg/leaf#g",
             0,
         ),
         (
             "from pkg.leaf import both\nx = both\n",
-            "1  reads pkg/base/both",
+            "1  reads pkg/base#both",
             0,
         ),
         ("import os\nx = os\n", "os", 0),
         (
             "from os import path as p\ndef f(): return p\n",
-            "os/path",
+            "os#path",
             0,
         ),
         ("from pkg.leaf import two\nx = two\n", "", 1),

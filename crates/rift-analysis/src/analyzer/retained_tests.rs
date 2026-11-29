@@ -65,7 +65,7 @@ fn explicit_retention_keeps_complete_source_and_current_declaration_ranges() {
     let cut_run = cut
         .declarations
         .iter()
-        .find(|row| row.symbol.as_str().ends_with("/run"))
+        .find(|row| row.symbol.as_str().ends_with("#run"))
         .expect("original function");
     let full_run = &complete.declarations[0];
     assert_eq!(full_run.symbol, cut_run.symbol);

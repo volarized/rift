@@ -11,6 +11,14 @@ use crate::{ExactPackageInput, ExactPackageLimits, NamespaceInput, PackageSource
 
 const MANIFEST: &str = "[package]\nname='crate-root'\nversion='1.0.0'\n";
 
+fn crate_owner() -> SymbolOwner {
+    SymbolOwner::Package {
+        manager: "cargo".to_owned(),
+        registry: "crates.io".to_owned(),
+        name: "crate-root".to_owned(),
+    }
+}
+
 fn anchors(
     metadata: &[(&str, &str)],
     path: &str,
@@ -36,11 +44,7 @@ fn selected_anchors(
     qualified_name: Option<&str>,
     restored_paths: bool,
 ) -> super::super::Anchors {
-    let owner =
-        SymbolIdentity::parse("rift://symbol/cargo/crates.io/crate-root/rust/crate_root/Example")
-            .expect("exact owner")
-            .owner()
-            .clone();
+    let owner = crate_owner();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: PackageIdentity {
@@ -271,11 +275,11 @@ fn captured_cargo_library_root_and_inline_members_have_logical_namespace() {
     );
     assert_eq!(
         found["start"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/start"
+        "rift://symbol/cargo/crate-root/rust/crate_root#start"
     );
     assert_eq!(
         found["inner::Runner::run"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/inner/Runner/run"
+        "rift://symbol/cargo/crate-root/rust/crate_root/inner#Runner/run"
     );
     assert!(
         !found
@@ -378,7 +382,7 @@ fn explicit_library_name_and_path_replace_physical_layout() {
     );
     assert_eq!(
         found["Runner"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/actual_library/Runner"
+        "rift://symbol/cargo/crate-root/rust/actual_library#Runner"
     );
 }
 
@@ -386,7 +390,7 @@ fn explicit_library_name_and_path_replace_physical_layout() {
 fn repeated_declarations_share_one_identity() {
     let source = "pub fn repeat() {}\npub fn repeat() {}";
     let found = anchors(&[("Cargo.toml", MANIFEST)], "src/lib.rs", source);
-    let expected = "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/repeat";
+    let expected = "rift://symbol/cargo/crate-root/rust/crate_root#repeat";
     assert_eq!(found.len(), 1, "both declarations spell one qualified name");
     assert_eq!(found["repeat"].as_str(), expected);
 }
@@ -464,7 +468,7 @@ fn current_folder_segments_keep_the_target_path() {
         );
         assert_eq!(
             found["Runner"].as_str(),
-            "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/Runner",
+            "rift://symbol/cargo/crate-root/rust/crate_root#Runner",
             "{path}"
         );
         let found = anchors(
@@ -480,7 +484,7 @@ fn current_folder_segments_keep_the_target_path() {
         );
         assert_eq!(
             found["src/lib.rs"]["Root"].as_str(),
-            "rift://symbol/local/rust/crate_root/Root",
+            "rift://symbol/local/rust/crate_root#Root",
             "{path}"
         );
     }
@@ -529,11 +533,11 @@ fn hyphenated_library_names_form_crate_names() {
     );
     assert_eq!(
         found["src/lib.rs"]["Runner"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/actual_library_name/Runner"
+        "rift://symbol/cargo/crate-root/rust/actual_library_name#Runner"
     );
     assert_eq!(
         found["src/a.rs"]["Sender"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/actual_library_name/a/Sender"
+        "rift://symbol/cargo/crate-root/rust/actual_library_name/a#Sender"
     );
     let selected = [("src/lib.rs", "pub struct Root;")];
     let local = project_anchors(
@@ -543,12 +547,12 @@ fn hyphenated_library_names_form_crate_names() {
     );
     assert_eq!(
         local["src/lib.rs"]["Root"].as_str(),
-        "rift://symbol/local/rust/actual_library_name/Root"
+        "rift://symbol/local/rust/actual_library_name#Root"
     );
     let runtime = runtime_anchors(&[("Cargo.toml", &manifest)], &selected);
     assert_eq!(
         runtime["src/lib.rs"]["Root"].as_str(),
-        "rift://symbol/stdlib/rust/rust/actual_library_name/Root"
+        "rift://symbol/stdlib/rust/rust/actual_library_name#Root"
     );
 }
 
@@ -585,9 +589,7 @@ fn helper_uses_exact_package_owner_without_runtime_or_registry_defaults() {
     );
     let identity =
         SymbolIdentity::parse(found["Runner"].as_str()).expect("canonical logical identity");
-    assert!(
-        matches!(identity.owner(), SymbolOwner::Package {manager,registry,name} if manager == "cargo" && registry == "crates.io" && name == "crate-root")
-    );
+    assert!(identity.matches_owner(&crate_owner()));
 }
 
 #[test]
@@ -604,11 +606,11 @@ fn declared_sibling_modules_keep_distinct_logical_paths() {
     );
     assert_eq!(
         found["src/a.rs"]["Sender"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/a/Sender"
+        "rift://symbol/cargo/crate-root/rust/crate_root/a#Sender"
     );
     assert_eq!(
         found["src/b.rs"]["Sender"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/b/Sender"
+        "rift://symbol/cargo/crate-root/rust/crate_root/b#Sender"
     );
     assert_ne!(found["src/a.rs"]["Sender"], found["src/b.rs"]["Sender"]);
 }
@@ -629,11 +631,11 @@ fn declared_default_modules_follow_file_and_inline_directories() {
     );
     assert_eq!(
         found["src/a/b/c.rs"]["Third"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/a/b/c/Third"
+        "rift://symbol/cargo/crate-root/rust/crate_root/a/b/c#Third"
     );
     assert_eq!(
         found["src/outer/leaf.rs"]["run"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/outer/leaf/run"
+        "rift://symbol/cargo/crate-root/rust/crate_root/outer/leaf#run"
     );
 }
 
@@ -654,11 +656,11 @@ fn documented_modules_keep_default_external_and_inline_graph() {
     );
     assert_eq!(
         found["src/a.rs"]["Sender"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/a/Sender"
+        "rift://symbol/cargo/crate-root/rust/crate_root/a#Sender"
     );
     assert_eq!(
         found["src/outer/leaf.rs"]["run"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/outer/leaf/run"
+        "rift://symbol/cargo/crate-root/rust/crate_root/outer/leaf#run"
     );
 }
 
@@ -849,11 +851,11 @@ fn local_cargo_root_and_modules_keep_local_owner() {
     );
     assert_eq!(
         found["src/lib.rs"]["Root"].as_str(),
-        "rift://symbol/local/rust/crate_root/Root"
+        "rift://symbol/local/rust/crate_root#Root"
     );
     assert_eq!(
         found["src/a.rs"]["Sender"].as_str(),
-        "rift://symbol/local/rust/crate_root/a/Sender"
+        "rift://symbol/local/rust/crate_root/a#Sender"
     );
     assert_eq!(found.len(), 2);
 }
@@ -873,7 +875,7 @@ fn named_project_keeps_registered_owner_and_captured_crate_target() {
     );
     assert_eq!(
         found["root.rs"]["Root"].as_str(),
-        "rift://symbol/local@extra/rust/compass/Root"
+        "rift://symbol/local@extra/rust/compass#Root"
     );
     assert_eq!(found.len(), 1);
 }
@@ -934,19 +936,19 @@ fn runtime_cargo_roots_keep_acquisition_version_and_distinct_crates() {
     );
     assert_eq!(
         found["core/src/lib.rs"]["Root"].as_str(),
-        "rift://symbol/stdlib/rust/rust/core/Root"
+        "rift://symbol/stdlib/rust/rust/core#Root"
     );
     assert_eq!(
         found["core/src/option.rs"]["Option"].as_str(),
-        "rift://symbol/stdlib/rust/rust/core/option/Option"
+        "rift://symbol/stdlib/rust/rust/core/option#Option"
     );
     assert_eq!(
         found["alloc/src/lib.rs"]["Root"].as_str(),
-        "rift://symbol/stdlib/rust/rust/alloc/Root"
+        "rift://symbol/stdlib/rust/rust/alloc#Root"
     );
     assert_eq!(
         found["std/src/lib.rs"]["io::read"].as_str(),
-        "rift://symbol/stdlib/rust/rust/std/io/read"
+        "rift://symbol/stdlib/rust/rust/std/io#read"
     );
     assert_eq!(found.len(), 4);
 }
@@ -1013,7 +1015,7 @@ fn runtime_explicit_target_and_inherited_package_version_keep_runtime_owner() {
     );
     assert_eq!(
         found["wrapper/lib.rs"]["Root"].as_str(),
-        "rift://symbol/stdlib/rust/rust/actual_core/Root"
+        "rift://symbol/stdlib/rust/rust/actual_core#Root"
     );
 }
 
@@ -1214,11 +1216,7 @@ fn transparent_item_macros_refuse_unproved_forwarding_and_changed_items() {
 
 #[test]
 fn selected_non_test_library_context_requires_original_owner_manifest_and_root() {
-    let owner =
-        SymbolIdentity::parse("rift://symbol/cargo/crates.io/crate-root/rust/crate_root/Example")
-            .expect("exact owner")
-            .owner()
-            .clone();
+    let owner = crate_owner();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: PackageIdentity {
@@ -1303,11 +1301,7 @@ fn selected_non_test_library_context_requires_original_owner_manifest_and_root()
 
 #[test]
 fn selected_library_context_refuses_admitted_manifest_with_wrong_release_or_target() {
-    let owner =
-        SymbolIdentity::parse("rift://symbol/cargo/crates.io/crate-root/rust/crate_root/Example")
-            .expect("exact owner")
-            .owner()
-            .clone();
+    let owner = crate_owner();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: PackageIdentity {
@@ -1352,11 +1346,7 @@ fn selected_library_context_refuses_admitted_manifest_with_wrong_release_or_targ
 
 #[test]
 fn selected_library_context_accepts_a_hyphenated_library_name() {
-    let owner =
-        SymbolIdentity::parse("rift://symbol/cargo/crates.io/crate-root/rust/crate_root/Example")
-            .expect("exact owner")
-            .owner()
-            .clone();
+    let owner = crate_owner();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: PackageIdentity {
@@ -1406,11 +1396,7 @@ fn complete_mixed_scope_keeps_selected_library_modules_after_literal_items() {
         ("src/macros.rs", definition),
         ("src/runtime.rs", "pub struct Runtime;"),
     ];
-    let owner =
-        SymbolIdentity::parse("rift://symbol/cargo/crates.io/crate-root/rust/crate_root/Example")
-            .expect("actual package owner")
-            .owner()
-            .clone();
+    let owner = crate_owner();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: PackageIdentity {
@@ -1449,11 +1435,7 @@ fn complete_mixed_scope_keeps_selected_library_modules_after_literal_items() {
 fn complete_mixed_scope_refuses_later_alias_glob_nested_and_unknown_import_effects() {
     let definition =
         "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
-    let owner =
-        SymbolIdentity::parse("rift://symbol/cargo/crates.io/crate-root/rust/crate_root/Example")
-            .expect("actual owner")
-            .owner()
-            .clone();
+    let owner = crate_owner();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: PackageIdentity {
@@ -1680,11 +1662,7 @@ fn conditional_documentation_keeps_complete_selected_library_scope() {
     let definition =
         "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
     let source = "#[macro_use] mod macros; #[cfg_attr(docsrs, doc(cfg(feature = \"rt\")))] pub mod task; compile_error!(\"unsupported target\"); cfg_rt! { pub mod runtime; }";
-    let owner =
-        SymbolIdentity::parse("rift://symbol/cargo/crates.io/crate-root/rust/crate_root/Example")
-            .expect("actual package owner")
-            .owner()
-            .clone();
+    let owner = crate_owner();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: PackageIdentity {
@@ -1712,7 +1690,7 @@ fn conditional_documentation_keeps_complete_selected_library_scope() {
     );
     let identity = SymbolIdentity::parse(found["src/runtime.rs"]["Runtime"].as_str())
         .expect("captured module identity");
-    assert_eq!(identity.owner(), &owner);
+    assert!(identity.matches_owner(&owner));
     assert_eq!(
         identity.qualified_path(),
         ["crate_root", "runtime", "Runtime"]
@@ -1723,11 +1701,7 @@ fn conditional_documentation_keeps_complete_selected_library_scope() {
 fn conditional_documentation_refuses_mixed_unknown_path_and_macro_import_effects() {
     let definition =
         "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
-    let owner =
-        SymbolIdentity::parse("rift://symbol/cargo/crates.io/crate-root/rust/crate_root/Example")
-            .expect("actual package owner")
-            .owner()
-            .clone();
+    let owner = crate_owner();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: PackageIdentity {
@@ -1834,7 +1808,7 @@ fn cold_serde_core_original_sources_keep_required_defining_anchors() {
         );
         let identity =
             SymbolIdentity::parse(found[path][name].as_str()).expect("original defining identity");
-        assert_eq!(identity.owner(), &owner);
+        assert!(identity.matches_owner(&owner));
         let module = if name == "Serialize" { "ser" } else { "de" };
         assert_eq!(identity.qualified_path(), ["serde_core", module, name]);
     }
@@ -1848,12 +1822,7 @@ fn documented_module_prefix_keeps_complete_selected_library_scope() {
         let source = format!(
             "#[macro_use] mod macros;{newline}/// Original module documentation.{newline}/// ```{newline}/// use crate_root::runtime::Runtime;{newline}/// ```{newline}pub mod stream {{}}{newline}cfg_rt! {{ pub mod runtime; }}"
         );
-        let owner = SymbolIdentity::parse(
-            "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/Example",
-        )
-        .expect("actual package owner")
-        .owner()
-        .clone();
+        let owner = crate_owner();
         let origin = ContributionOrigin::new(
             Some(SourceLocation::Dependency {
                 package: PackageIdentity {
@@ -1881,7 +1850,7 @@ fn documented_module_prefix_keeps_complete_selected_library_scope() {
         );
         let identity = SymbolIdentity::parse(found["src/runtime.rs"]["Runtime"].as_str())
             .expect("captured module identity");
-        assert_eq!(identity.owner(), &owner);
+        assert!(identity.matches_owner(&owner));
         assert_eq!(
             identity.qualified_path(),
             ["crate_root", "runtime", "Runtime"]
@@ -1893,11 +1862,7 @@ fn documented_module_prefix_keeps_complete_selected_library_scope() {
 fn documented_module_prefix_refuses_unknown_path_and_macro_import_effects() {
     let definition =
         "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
-    let owner =
-        SymbolIdentity::parse("rift://symbol/cargo/crates.io/crate-root/rust/crate_root/Example")
-            .expect("actual package owner")
-            .owner()
-            .clone();
+    let owner = crate_owner();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: PackageIdentity {
@@ -1937,11 +1902,7 @@ fn cfg_expression_anchors(prefix: &str, suffix: &str, expression: &str) -> super
     let source = format!(
         "{prefix}#[macro_use] mod macros; cfg_rt! {{ const BOX_FUTURE_THRESHOLD: usize = if {expression} {{ 2048 }} else {{ 16384 }}; pub mod runtime; }} {suffix}"
     );
-    let owner =
-        SymbolIdentity::parse("rift://symbol/cargo/crates.io/crate-root/rust/crate_root/Example")
-            .expect("actual package owner")
-            .owner()
-            .clone();
+    let owner = crate_owner();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: PackageIdentity {
@@ -2197,11 +2158,7 @@ fn function_body_anchors(
     let source = format!(
         "{prefix}{definition} cfg_rt! {{ pub fn spawn<F>(future: F) -> JoinHandle<F::Output> where F: Future + Send + 'static, F::Output: Send + 'static, {{ {body} }} }} {suffix} pub fn plain() {{}}"
     );
-    let owner =
-        SymbolIdentity::parse("rift://symbol/cargo/crates.io/crate-root/rust/crate_root/Example")
-            .expect("actual package owner")
-            .owner()
-            .clone();
+    let owner = crate_owner();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: PackageIdentity {
@@ -2620,9 +2577,8 @@ fn assert_local_alias(
     name: &str,
     module: &str,
 ) {
-    let alias = format!("rift://symbol/cargo/crates.io/serde_core/rust/serde_core/{name}");
-    let target =
-        format!("rift://symbol/cargo/crates.io/serde_core/rust/serde_core/{module}/{name}");
+    let alias = format!("rift://symbol/cargo/serde_core/rust/serde_core#{name}");
+    let target = format!("rift://symbol/cargo/serde_core/rust/serde_core/{module}#{name}");
     let object = publication
         .objects
         .iter()
@@ -2655,7 +2611,7 @@ fn assert_local_alias(
     assert!(binding.source.contains("pub use crate::"));
     let identity = SymbolIdentity::parse(object.id.as_ref().expect("canonical alias").as_str())
         .expect("owner-preserving identity");
-    assert_eq!(identity.owner(), &publication.owner);
+    assert!(identity.matches_owner(&publication.owner));
     let edge = publication
         .edges
         .iter()
@@ -2720,7 +2676,7 @@ fn literal_root_public_reexports_refuse_missing_and_conflicting_targets() {
         object
             .id
             .as_ref()
-            .is_some_and(|id| id.as_str().ends_with("/serde_core/Deserialize"))
+            .is_some_and(|id| id.as_str().ends_with("/serde_core#Deserialize"))
     }));
     assert_local_alias(analysis.publication(), "Serialize", "ser");
     let conflicting = "macro_rules! crate_root { () => { pub mod de; pub mod ser; pub use crate::de::Deserialize as Shared; pub use crate::ser::Serialize as Shared; }; }\n";
@@ -2730,13 +2686,13 @@ fn literal_root_public_reexports_refuse_missing_and_conflicting_targets() {
         object
             .id
             .as_ref()
-            .is_some_and(|id| id.as_str().ends_with("/serde_core/Shared"))
+            .is_some_and(|id| id.as_str().ends_with("/serde_core#Shared"))
     }));
     assert!(analysis.publication().objects.iter().any(|object| {
         object
             .id
             .as_ref()
-            .is_some_and(|id| id.as_str().ends_with("/serde_core/ser/Serialize"))
+            .is_some_and(|id| id.as_str().ends_with("/serde_core/ser#Serialize"))
     }));
 }
 
@@ -2753,7 +2709,7 @@ fn literal_root_public_reexports_refuse_opaque_and_unknown_attributes() {
             !analysis.publication().objects.iter().any(|object| object
                 .id
                 .as_ref()
-                .is_some_and(|id| id.as_str().ends_with("/serde_core/Serialize"))),
+                .is_some_and(|id| id.as_str().ends_with("/serde_core#Serialize"))),
             "opaque or unattested binding: {definition}"
         );
     }
@@ -2906,8 +2862,8 @@ fn external_alias_analysis(
 }
 
 fn assert_external_alias(publication: &rift_protocol::index::PackagePublication, name: &str) {
-    let alias = format!("rift://symbol/cargo/crates.io/serde/rust/serde/{name}");
-    let target = format!("rift://symbol/cargo/crates.io/serde_core/rust/serde_core/{name}");
+    let alias = format!("rift://symbol/cargo/serde/rust/serde#{name}");
+    let target = format!("rift://symbol/cargo/serde_core/rust/serde_core#{name}");
     let object = publication
         .objects
         .iter()
@@ -2922,7 +2878,7 @@ fn assert_external_alias(publication: &rift_protocol::index::PackagePublication,
         SymbolIdentity::parse(object.id.as_ref().expect("alias identity").as_str())
             .expect("source owner")
             .owner(),
-        &publication.owner
+        &publication.owner.address_owner()
     );
     let binding = publication
         .declarations
@@ -2997,8 +2953,8 @@ fn external_public_reexports_keep_original_alias_chain_and_defining_owner() {
         target.publication().edges.iter().any(|edge| edge
             .from
             .as_str()
-            .ends_with("/serde_core/Serialize")
-            && edge.to.as_str().ends_with("/serde_core/ser/Serialize"))
+            .ends_with("/serde_core#Serialize")
+            && edge.to.as_str().ends_with("/serde_core/ser#Serialize"))
     );
 }
 
@@ -3018,8 +2974,8 @@ fn relative_public_reexports_alias_the_child_module_item() {
         "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n",
     );
     for (alias, item) in [
-        ("/serde_core/Round", "/serde_core/shapes/Circle"),
-        ("/serde_core/Square", "/serde_core/shapes/Square"),
+        ("/serde_core#Round", "/serde_core/shapes#Circle"),
+        ("/serde_core#Square", "/serde_core/shapes#Square"),
     ] {
         assert!(
             target.publication().edges.iter().any(|edge| edge
@@ -3058,11 +3014,11 @@ fn rust_public_reexports_keep_rust_identity_in_a_mixed_workspace() {
     assert_eq!(prepared.exports.len(), 1);
     assert_eq!(
         prepared.exports[0].identity.as_str(),
-        "rift://symbol/local/rust/crate_root/Round"
+        "rift://symbol/local/rust/crate_root#Round"
     );
     assert_eq!(
         prepared.exports[0].target.as_str(),
-        "rift://symbol/local/rust/crate_root/shapes/Circle"
+        "rift://symbol/local/rust/crate_root/shapes#Circle"
     );
 }
 
@@ -3098,16 +3054,16 @@ fn public_reexports_resolve_only_one_public_declaration_per_target() {
         exports,
         [
             (
-                "rift://symbol/local/rust/crate_root/Round",
-                "rift://symbol/local/rust/crate_root/shapes/Circle"
+                "rift://symbol/local/rust/crate_root#Round",
+                "rift://symbol/local/rust/crate_root/shapes#Circle"
             ),
             (
-                "rift://symbol/local/rust/crate_root/Square",
-                "rift://symbol/local/rust/crate_root/shapes/Square"
+                "rift://symbol/local/rust/crate_root#Square",
+                "rift://symbol/local/rust/crate_root/shapes#Square"
             ),
             (
-                "rift://symbol/local/rust/crate_root/Disc",
-                "rift://symbol/local/rust/crate_root/shapes/Circle"
+                "rift://symbol/local/rust/crate_root#Disc",
+                "rift://symbol/local/rust/crate_root/shapes#Circle"
             ),
         ],
         "a private target and a target two declarations share stay unresolved"
@@ -3130,8 +3086,8 @@ fn public_reexports_remain_when_an_external_crate_is_declared() {
         target.publication().edges.iter().any(|edge| edge
             .from
             .as_str()
-            .ends_with("/serde_core/Round")
-            && edge.to.as_str().ends_with("/serde_core/shapes/Circle"))
+            .ends_with("/serde_core#Round")
+            && edge.to.as_str().ends_with("/serde_core/shapes#Circle"))
     );
 }
 
@@ -3166,12 +3122,12 @@ fn package_edges_reach_dependency_and_standard_library_owners() {
             .filter(|edge| !edge.to.as_str().contains("/serde/rust/"))
             .map(|edge| {
                 (
-                    edge.from
-                        .as_str()
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned(),
+                    SymbolIdentity::parse(edge.from.as_str())
+                        .expect("source identity")
+                        .qualified_path()
+                        .last()
+                        .expect("source name")
+                        .clone(),
                     edge.kinds.clone(),
                     edge.to.as_str().to_owned(),
                     edge.derivation,
@@ -3180,25 +3136,25 @@ fn package_edges_reach_dependency_and_standard_library_owners() {
             .collect::<std::collections::BTreeSet<_>>()
     };
     let run = "run".to_owned();
-    let core = "rift://symbol/cargo/crates.io/serde_core/rust/serde_core";
+    let core = "rift://symbol/cargo/serde_core/rust/serde_core";
     let declared = edges(true);
     for expected in [
         (
             run.clone(),
             vec![EdgeKind::Calls],
-            format!("{core}/ser/encode"),
+            format!("{core}/ser#encode"),
             EdgeDerivation::Resolution,
         ),
         (
             run.clone(),
             vec![EdgeKind::Calls],
-            "rift://symbol/stdlib/rust/rust/alloc/vec/Vec/new".to_owned(),
+            "rift://symbol/stdlib/rust/rust/alloc/vec#Vec/new".to_owned(),
             EdgeDerivation::Syntax,
         ),
         (
             "Wrapper".to_owned(),
             vec![EdgeKind::Implements],
-            format!("{core}/ser/Serialize"),
+            format!("{core}/ser#Serialize"),
             EdgeDerivation::Resolution,
         ),
     ] {
@@ -3208,25 +3164,22 @@ fn package_edges_reach_dependency_and_standard_library_owners() {
         );
     }
     let spelled = edges(false);
-    for expected in [
-        (
+    for target in [
+        format!("{core}#encode"),
+        "rift://symbol/stdlib/rust/rust/alloc/vec#Vec/new".to_owned(),
+    ] {
+        assert!(spelled.contains(&(
             run.clone(),
             vec![EdgeKind::Calls],
-            format!("{core}/encode"),
-            EdgeDerivation::Syntax,
-        ),
-        (
-            "Wrapper".to_owned(),
-            vec![EdgeKind::Implements],
-            format!("{core}/ser/Serialize"),
-            EdgeDerivation::Syntax,
-        ),
-    ] {
-        assert!(
-            spelled.contains(&expected),
-            "{expected:?} not in {spelled:#?}"
-        );
+            target,
+            EdgeDerivation::Syntax
+        )));
     }
+    assert!(
+        spelled
+            .iter()
+            .all(|(_, _, target, _)| target != &format!("{core}/ser#Serialize"))
+    );
 }
 
 #[test]
@@ -3443,15 +3396,15 @@ fn library_modules_keep_identities_beside_parse_errors() {
     );
     assert_eq!(
         found["src/lib.rs"]["a"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/a"
+        "rift://symbol/cargo/crate-root/rust/crate_root/a"
     );
     assert_eq!(
         found["src/a.rs"]["b"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/a/b"
+        "rift://symbol/cargo/crate-root/rust/crate_root/a/b"
     );
     assert_eq!(
         found["src/a/b.rs"]["Sender"].as_str(),
-        "rift://symbol/cargo/crates.io/crate-root/rust/crate_root/a/b/Sender"
+        "rift://symbol/cargo/crate-root/rust/crate_root/a/b#Sender"
     );
 }
 
@@ -3524,7 +3477,7 @@ fn library_and_binary_with_parse_errors_keep_the_shared_module_library_identity(
     );
     assert_eq!(
         prepared.anchors["src/shared.rs"]["Sender"].as_str(),
-        "rift://symbol/local/rust/crate_root/shared/Sender"
+        "rift://symbol/local/rust/crate_root/shared#Sender"
     );
     assert_eq!(
         prepared.outside_namespaces.into_iter().collect::<Vec<_>>(),
@@ -3551,11 +3504,11 @@ fn ordinary_restricted_reexports_keep_non_public_bindings() {
                 declaration
                     .symbol
                     .as_str()
-                    .ends_with("/serde_core/bridge/Serialize")
+                    .ends_with("/serde_core/bridge#Serialize")
             })
             .expect("restricted alias identity");
         let identity = SymbolIdentity::parse(declaration.symbol.as_str()).expect("identity");
-        assert_eq!(identity.owner(), &publication.owner);
+        assert!(identity.matches_owner(&publication.owner));
         let unit = publication
             .units
             .iter()
@@ -3577,7 +3530,7 @@ fn ordinary_restricted_reexports_keep_non_public_bindings() {
                 .iter()
                 .any(|edge| edge.from == declaration.symbol
                     && edge.kind.0 == rift_protocol::read::EdgeKind::Aliases.as_ref()
-                    && edge.to.as_str().ends_with("/serde_core/ser/Serialize"))
+                    && edge.to.as_str().ends_with("/serde_core/ser#Serialize"))
         );
         assert!(
             !declaration.public,
@@ -3634,7 +3587,7 @@ fn partial_library_extraction_keeps_original_source_and_incomplete_coverage() {
         .expect("valid module declaration");
     assert_eq!(
         sender.id.as_ref().expect("library identity").as_str(),
-        "rift://symbol/cargo/crates.io/serde_core/rust/serde_core/a/Sender"
+        "rift://symbol/cargo/serde_core/rust/serde_core/a#Sender"
     );
     assert!(publication.objects.iter().all(|object| object.id.is_some()));
     let root = publication
@@ -3696,13 +3649,13 @@ fn scanned_export(
 #[test]
 fn export_paths_answer_and_charge_what_a_scan_in_order_does() {
     let identities = [
-        "rift://symbol/local/rust/root/a/Item",
-        "rift://symbol/local/rust/root/b/Item",
-        "rift://symbol/local/rust/root/a/Item",
-        "rift://symbol/local/typescript/root/b/Item",
+        "rift://symbol/local/rust/root/a#Item",
+        "rift://symbol/local/rust/root/b#Item",
+        "rift://symbol/local/rust/root/a#Item",
+        "rift://symbol/local/typescript/root/b#Item",
         "not a symbol identity",
-        "rift://symbol/local/rust/root/c/Item",
-        "rift://symbol/local/rust/root/b/Item",
+        "rift://symbol/local/rust/root/c#Item",
+        "rift://symbol/local/rust/root/b#Item",
     ];
     let paths = [
         vec!["root".to_owned(), "a".to_owned(), "Item".to_owned()],
@@ -4183,7 +4136,7 @@ fn registry_conditional_chain_admits_the_authored_nested_module() {
             object
                 .id
                 .as_ref()
-                .is_some_and(|id| id.as_str().ends_with("/crate_root/engines/chosen/Chosen"))
+                .is_some_and(|id| id.as_str().ends_with("/crate_root/engines/chosen#Chosen"))
         });
         assert_eq!(found, selected, "{dependency} {import}");
         if selected {
@@ -4191,13 +4144,13 @@ fn registry_conditional_chain_admits_the_authored_nested_module() {
                 declaration
                     .symbol
                     .as_str()
-                    .ends_with("/crate_root/engines/chosen/Chosen")
+                    .ends_with("/crate_root/engines/chosen#Chosen")
                     && declaration.source == "pub struct Chosen;"
                     && declaration.unit.0.ends_with("/src/engines/chosen.rs")
             }));
         }
         let call = |module: &str| {
-            let target = format!("/crate_root/engines/{module}/target");
+            let target = format!("/crate_root/engines/{module}#target");
             publication.edges.iter().any(|edge| {
                 edge.kind.0 == rift_protocol::read::EdgeKind::Calls.as_ref()
                     && edge.to.as_str().ends_with(&target)
@@ -4994,15 +4947,15 @@ fn assert_guarded_module(
     assert_eq!(unit.source, GUARDED_CHILD);
     assert!(unit.source_complete);
     assert!(publication.declarations.iter().any(|row| {
-        row.symbol.as_str().ends_with("/direct/preserved") && row.unit.0.ends_with("/src/direct.rs")
+        row.symbol.as_str().ends_with("/direct#preserved") && row.unit.0.ends_with("/src/direct.rs")
     }));
     let module = path
         .rsplit('/')
         .next()
         .and_then(|file| file.strip_suffix(".rs"))
         .expect("module name");
-    let caller = format!("/{module}/used");
-    let target = format!("/{module}/leaf");
+    let caller = format!("/{module}#used");
+    let target = format!("/{module}#leaf");
     let used = publication.declarations.iter().any(|row| {
         row.symbol.as_str().ends_with(&caller)
             && row.unit == unit.unit

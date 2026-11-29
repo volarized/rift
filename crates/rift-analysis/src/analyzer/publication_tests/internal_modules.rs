@@ -23,10 +23,11 @@ pub(super) fn analyze(manifest: &str, files: &[(&str, &str)]) -> PackageAnalysis
 }
 
 fn spelled(identity: &str) -> Vec<String> {
-    SymbolIdentity::parse(identity)
-        .expect("published identity")
-        .qualified_path()
-        .to_vec()
+    let identity = SymbolIdentity::parse(identity).expect("published identity");
+    let path = identity.path();
+    std::iter::once(path.specifier())
+        .chain(path.declarations().iter().cloned())
+        .collect()
 }
 
 /// Every published declaration by its module, name path, and file, with its public flag.

@@ -64,13 +64,13 @@ fn test_python_established_member_callees_are_calls_alone() {
     read.sort_unstable();
     let member = |name| format!("rift://symbol/local/python/{name}");
     let expected = [
-        ("Item", member("main/Item")),
-        ("Item", member("main/Item")),
-        ("Item.value", member("main/Item/value")),
-        ("item.m", member("main/Item/m")),
-        ("item.p", member("main/Item/p")),
-        ("item.value", member("main/Item/value")),
-        ("mod.f", member("mod/f")),
+        ("Item", member("main#Item")),
+        ("Item", member("main#Item")),
+        ("Item.value", member("main#Item/value")),
+        ("item.m", member("main#Item/m")),
+        ("item.p", member("main#Item/p")),
+        ("item.value", member("main#Item/value")),
+        ("mod.f", member("mod#f")),
     ];
     let read = read
         .into_iter()
@@ -98,7 +98,8 @@ fn test_python_callees_of_a_dependency_are_calls_alone() {
         (19, 21)
     );
     assert!(result.external.iter().any(|call| {
-        call.role == ReferenceRole::Call && call.target.as_str().ends_with("/os/getcwd")
+        call.role == ReferenceRole::Call
+            && call.target.as_str() == "rift://symbol/stdlib/cpython/python/os#getcwd"
     }));
 }
 
@@ -107,7 +108,7 @@ fn test_python_callees_read_through_another_name_keep_their_read() {
     let source = "class Item:\n    def m(self): pass\nclass Owner:\n    kind = Item\n    def make(self): return self.kind()\n    def take(self, items: list[Item]):\n        for item in items: print(item.m)\n";
     let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
     let called = calls(&result, "main.py").map(target).collect::<Vec<_>>();
-    assert_eq!(called, ["rift://symbol/local/python/main/Item"]);
+    assert_eq!(called, ["rift://symbol/local/python/main#Item"]);
     let read = result
         .occurrences
         .iter()
@@ -115,10 +116,10 @@ fn test_python_callees_read_through_another_name_keep_their_read() {
         .map(|access| (source_of(access, source), target(access)))
         .collect::<Vec<_>>();
     for (text, declaration) in [
-        ("self.kind", "rift://symbol/local/python/main/Owner/kind"),
-        ("item.m", "rift://symbol/local/python/main/Item/m"),
+        ("self.kind", "rift://symbol/local/python/main#Owner/kind"),
+        ("item.m", "rift://symbol/local/python/main#Item/m"),
     ] {
         assert!(read.contains(&(text, declaration)), "{read:?}");
     }
-    assert!(!read.contains(&("self.kind", "rift://symbol/local/python/main/Item")));
+    assert!(!read.contains(&("self.kind", "rift://symbol/local/python/main#Item")));
 }

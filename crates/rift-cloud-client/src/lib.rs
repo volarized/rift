@@ -2314,7 +2314,7 @@ fn validate_canonical_hit(
     location: HitLocation<'_>,
     packages: Option<&HashSet<(String, String, String, String)>>,
     source_bytes_max: usize,
-) -> Result<(), RiftError> {
+) -> Result<rift_protocol::identity::Registry, RiftError> {
     validate_hit_fields(package, symbol, location, packages, source_bytes_max)?;
     let invalid = || {
         failure::response_invalid(
@@ -2339,10 +2339,24 @@ fn validate_canonical_hit(
         .map_err(|_| invalid())?;
     let language = rift_protocol::read::Language::from_identity_segment(&symbol.language)
         .map_err(|_| invalid())?;
-    if identity.owner() != &owner || identity.language() != &language {
+    if !identity.matches_owner(&owner) || identity.language() != &language {
         return Err(invalid());
     }
-    Ok(())
+    let registry_error = || {
+        failure::response_invalid(
+            "validate_canonical_hit",
+            "registry",
+            "field failed validation",
+            None,
+        )
+    };
+    let registry = symbol
+        .registry
+        .as_deref()
+        .and_then(|value| rift_protocol::identity::Registry::parse(value).ok())
+        .filter(|registry| owner.registry().as_ref() == Some(registry))
+        .ok_or_else(registry_error)?;
+    Ok(registry)
 }
 
 fn validate_hit_fields(

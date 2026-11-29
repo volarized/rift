@@ -89,10 +89,7 @@ pub(super) fn place(
         {
             continue;
         }
-        let mut path = owner.qualified_path().to_vec();
-        path.push(property.name.clone());
-        let Ok(identity) =
-            SymbolIdentity::new(owner.owner().clone(), owner.language().clone(), path)
+        let Ok(identity) = owner.with_path(owner.path().clone().child(property.name.clone()))
         else {
             continue;
         };

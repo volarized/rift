@@ -73,7 +73,7 @@ fn exact_requests_validate_identity_and_reject_removed_fields() {
     }
     for malformed in [
         "parse",
-        "rift://symbol/rust/src/lib.rs/parse",
+        "rift://symbol/rust/src/lib.rs/parse#",
         "rift://symbol/local/rust/app/%70arse",
     ] {
         assert!(serde_json::from_value::<GetSymbolParams>(json!({"id": malformed})).is_err());
@@ -283,18 +283,18 @@ fn exact_request_schema_advertises_codec_owners_and_declaration_bounds() {
     let validator = jsonschema::validator_for(&schema).expect("schema compiles");
     for id in [
         ID,
-        "rift://symbol/local@cloud/rust/app/load",
-        "rift://symbol/local:docs/typescript/page/beacon",
-        "rift://symbol/local@cloud:docs/typescript/page/beacon",
-        "rift://symbol/npm/npmjs.org/@types/node/typescript/node/buffer/Buffer",
-        "rift://symbol/stdlib/cpython/python/builtins/len",
-        "rift://symbol/cargo/packages.example%2Freleases/demo/rust/demo/run",
+        "rift://symbol/local@sdk/rust/app#load",
+        "rift://symbol/local:docs/typescript/page#beacon",
+        "rift://symbol/local@sdk:docs/typescript/page#beacon",
+        "rift://symbol/npm/@types/node/typescript/node:buffer#Buffer",
+        "rift://symbol/stdlib/cpython/python/builtins#len",
+        "rift://symbol/cargo/demo/rust/demo#run",
     ] {
         SymbolId::parse(id).expect("canonical fixture");
         assert!(validator.is_valid(&json!({"id": id})), "{id}");
     }
     for value in [
-        json!({"id": "rift://symbol/rust/src/lib.rs/parse"}),
+        json!({"id": "rift://symbol/rust/src/lib.rs/parse#"}),
         json!({"id": ID, "max_results": 0}),
         json!({"id": ID, "max_results": 10001}),
         json!({"id": ID, "declaration_cursor": ""}),
@@ -309,7 +309,7 @@ fn exact_request_schema_advertises_codec_owners_and_declaration_bounds() {
     assert!(!view_validator.is_valid(&json!(VIEW.to_uppercase())));
 }
 
-const PACKAGE_ID: &str = "rift://symbol/cargo/crates.io/demo/rust/demo/run";
+const PACKAGE_ID: &str = "rift://symbol/cargo/demo/rust/demo#run";
 
 /// A found package symbol whose history lists three release edges, newest release first.
 fn released_symbol() -> Value {

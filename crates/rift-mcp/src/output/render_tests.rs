@@ -103,6 +103,7 @@ fn pagination(page: u64, pages: u64) -> Pagination {
 fn symbol(id: Option<&str>, name: &str) -> Symbol {
     Symbol {
         id: id.map(|id| SymbolId(id.to_owned())),
+        registry: None,
         language: rust(),
         name: name.to_owned(),
         kind: ExactKind("struct".to_owned()),
@@ -938,9 +939,17 @@ fn fixture_symbol_id(at: &str) -> String {
         ),
         _ => panic!("the fixture supplies no canonical identity for {at}"),
     };
-    SymbolIdentity::new(owner, rust(), path.into_iter().map(str::to_owned).collect())
-        .expect("the fixture supplies a valid canonical identity")
-        .wire_identity()
+    let (&namespace, declarations) = path.split_first().expect("fixture namespace");
+    SymbolIdentity::new(
+        owner,
+        rust(),
+        rift_protocol::identity::SymbolPath::declaration(
+            vec![namespace.into()],
+            declarations.iter().map(|name| (*name).to_owned()).collect(),
+        ),
+    )
+    .expect("the fixture supplies a valid canonical identity")
+    .wire_identity()
 }
 
 /// A hop over the edge `from` to `to` with the given kinds, followed in `direction`.

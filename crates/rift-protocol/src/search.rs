@@ -599,6 +599,9 @@ pub struct SearchParams {
     /// together with `traversal`, since a walk runs over local declarations.
     #[serde(default)]
     pub scope: SearchScope,
+    /// Selects package results from one registry or any registry in a list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<crate::identity::RegistryFilter>,
     /// Packages `query` and `pattern` search beside the ones the workspace's manifests and
     /// lockfiles name, at most 64. An entry naming a package the workspace depends on replaces that
     /// package's versions for this search, and an entry naming another package adds it.

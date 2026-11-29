@@ -599,6 +599,29 @@ It logs `package_absent` for a package with no collected release, or `package_re
 for a declared requirement. A package no public registry serves - a path outside the workspace,
 a git repository, a private registry, or a URL - stays local and the server logs `package_unavailable`.
 
+### Package registry defaults
+
+`[global.registries]` selects the defining endpoint used when a package search entry or exact
+symbol read omits its registry. Each key is optional. Cargo defaults to `crates.io`, npm to
+`npmjs.org`, and PyPI to `pypi.org`. Specify a canonical authority and optional path, such as
+`registry.example/npm`.
+
+```toml
+[global.registries]
+npm = "registry.example/npm"
+
+[profiles.docs]
+root = "docs"
+
+[profiles.docs.registries]
+npm = "registry.example/docs"
+```
+
+`RIFT_GLOBAL_REGISTRIES_CARGO`, `RIFT_GLOBAL_REGISTRIES_NPM`, and
+`RIFT_GLOBAL_REGISTRIES_PYPI` override the corresponding root keys. A profile's explicit
+endpoint takes precedence over the root value. The profile inherits the other root endpoints.
+An explicit read selector takes precedence over configuration.
+
 ## Languages and LSP
 
 <VersionBadge version="v0.0.25" />

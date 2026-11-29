@@ -3,7 +3,8 @@ use rift_error::RiftError;
 
 use rift_protocol::{
     identity::{SymbolIdentity, SymbolOwner},
-    read::{FACETS_SOURCE_BYTES_MAX, FacetsParams, FacetsResult, SymbolId, SyntaxElement},
+    read::{FACETS_SOURCE_BYTES_MAX, FacetsParams, FacetsResult, Language, SyntaxElement},
+    revision::RevisionPoint,
 };
 
 use crate::{
@@ -19,12 +20,6 @@ const FACETS_FEATURE: &str = "facets";
 struct FacetsPageBounds {
     facets_max: usize,
     syntax_element_source_bytes_max: usize,
-}
-
-/// The symbol a facets request lists, and the package or runtime release its identity names.
-struct RequestedSymbol<'request> {
-    id: &'request SymbolId,
-    identity: SymbolIdentity,
 }
 
 impl GlobalClient {
@@ -62,7 +57,9 @@ impl GlobalClient {
                 )
                 .await;
             let raw = self.observed(raw).await?;
-            let parsed = self.observed(response::facets(raw, symbol.id)).await?;
+            let parsed = self
+                .observed(response::facets(raw, &request.symbol))
+                .await?;
             let page_items_max = usize::try_from(PAGE_LIMIT_MAX).unwrap_or(usize::MAX);
             let bounds = FacetsPageBounds {
                 facets_max: smaller_bound(capabilities.bounds.page_limit_max, page_items_max),
@@ -90,46 +87,34 @@ impl GlobalClient {
 /// The symbol `request` lists the facets of, once the request holds the one form the global
 /// API serves: a package or runtime `symbol`, with no `path` or `position`, and no `revision`
 /// other than a release of the symbol's owner.
-fn validate_request(request: &FacetsParams) -> Result<RequestedSymbol<'_>, RiftError> {
+fn validate_request(request: &FacetsParams) -> Result<SymbolIdentity, RiftError> {
     let invalid =
         |field| failure::request_invalid("validate_request", field, "field failed validation");
-    let id = &request.symbol;
-    let identity = SymbolIdentity::parse(id.as_str())?;
-    let owner = identity.owner();
-    if !is_release_owner(owner) {
-        return Err(invalid("symbol"));
-    }
-    let other_revision = request
-        .revision
-        .as_ref()
-        .is_some_and(|revision| !revision.answers_for(owner));
-    let unserved = [("revision", other_revision)];
-    if let Some((field, _)) = unserved.into_iter().find(|(_, present)| *present) {
-        return Err(invalid(field));
-    }
+    let identity = crate::symbol::validate_release_selector(
+        &request.symbol,
+        "symbol",
+        request.registry.as_ref(),
+        request.revision.as_ref(),
+    )?;
     if request.page == 0 {
         return Err(invalid("page"));
     }
     if !(1..=rift_protocol::read::FACETS_MAX_RESULTS).contains(&request.max_results) {
         return Err(invalid("max_results"));
     }
-    Ok(RequestedSymbol { id, identity })
-}
-
-fn is_release_owner(owner: &SymbolOwner) -> bool {
-    matches!(
-        owner,
-        SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
-    )
+    Ok(identity)
 }
 
 /// Validates the selected symbol, exact release, syntax element sources, page bounds and pagination.
 fn valid_result(
     request: &FacetsParams,
-    symbol: &RequestedSymbol<'_>,
+    symbol: &SymbolIdentity,
     result: &FacetsResult,
     bounds: &FacetsPageBounds,
 ) -> bool {
+    let RevisionPoint::Release(owner, _) = result.revision.point() else {
+        return false;
+    };
     let within_page = result.declarations.len() <= bounds.facets_max
         && result.declarations.len() as u64 <= request.max_results;
     let ordered = result
@@ -156,7 +141,7 @@ fn valid_result(
                     && element.range.start >= root.range.start
                     && element.range.end <= root.range.end
                     && source_matches(root, element)
-                    && valid_syntax_element(element, symbol)
+                    && valid_syntax_element(element, owner, symbol.language())
                     && element.source.len() <= bounds.syntax_element_source_bytes_max
             })
     });
@@ -184,7 +169,9 @@ fn valid_result(
                 request.max_results,
                 result.pagination.total,
             );
-    let revision_valid = result.revision.answers_for(symbol.identity.owner())
+    let revision_valid = result
+        .revision
+        .answers_for_symbol(symbol, request.registry.as_ref())
         && request
             .revision
             .as_ref()
@@ -195,7 +182,7 @@ fn valid_result(
         && within_source
         && pagination_valid
         && revision_valid
-        && result.symbol == *symbol.id
+        && result.symbol == request.symbol
 }
 
 /// Every syntax element quotes the same bytes as the declaration's complete source.
@@ -216,13 +203,15 @@ fn source_matches(root: &SyntaxElement, element: &SyntaxElement) -> bool {
 }
 
 /// Checks the syntax element's source identity and the exact number of bytes its range spans.
-fn valid_syntax_element(syntax_element: &SyntaxElement, symbol: &RequestedSymbol<'_>) -> bool {
-    let identity = &symbol.identity;
-    let owner = identity.owner();
+fn valid_syntax_element(
+    syntax_element: &SyntaxElement,
+    owner: &SymbolOwner,
+    language: &Language,
+) -> bool {
     let in_release = SourceUnitId::parse(syntax_element.unit.as_str()).is_ok_and(|unit| {
         unit.source_owner() == Some(owner)
-            || (&syntax_element.language == identity.language()
-                && crate::symbol::typeshed_stdlib_unit(&unit, owner, identity.language()))
+            || (&syntax_element.language == language
+                && crate::symbol::typeshed_stdlib_unit(&unit, owner, language))
     });
     let spans_source = syntax_element
         .range

@@ -344,7 +344,7 @@ impl LocalSymbolViewInput {
 
         if let SymbolSelection::Identified(selected) = selection {
             let identity = rift_protocol::identity::SymbolIdentity::parse(selected)?;
-            if identity.owner() != self.owner() {
+            if !identity.matches_owner(self.owner()) {
                 return errors::server::search_coverage_unavailable()
                     .operation("graph symbol acquisition")
                     .fail();

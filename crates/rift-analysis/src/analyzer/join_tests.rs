@@ -112,19 +112,19 @@ fn named_commonjs_forwarding_places_the_declaration_and_exact_export_edge() {
         .expect("defining package identity");
     assert_eq!(
         root_id.qualified_path(),
-        ["beacon/lib/request.js", "requestRoot"]
+        ["beacon", "lib", "request.js", "requestRoot"]
     );
     let alias = cold
         .publication()
         .declarations
         .iter()
-        .find(|row| row.symbol.as_str().ends_with("/request"))
+        .find(|row| row.symbol.as_str().ends_with("#request"))
         .expect("named forward published");
     let alias_id = rift_protocol::identity::SymbolIdentity::parse(alias.symbol.as_str())
         .expect("forwarded package identity");
     assert_eq!(
         alias_id.qualified_path(),
-        ["beacon/lib/entry.js", "request"]
+        ["beacon", "lib", "entry.js", "request"]
     );
     assert!(alias.public);
     assert_eq!(alias.source, COMMONJS_FORWARDED_EXPORT);
@@ -202,14 +202,14 @@ fn named_commonjs_forwarding_refuses_unproved_or_colliding_owners() {
         });
         assert_eq!(
             root,
-            (!conflict).then(|| ["beacon/lib/request.js", "requestRoot"]
+            (!conflict).then(|| ["beacon", "lib", "request.js", "requestRoot"]
                 .map(str::to_owned)
                 .to_vec()),
             "{entry:?}, {target:?}, conflicting subpath={conflict}"
         );
         assert!(
             !result.publication().declarations.iter().any(|row| {
-                row.symbol.as_str().ends_with("/request") && row.source == COMMONJS_FORWARDED_EXPORT
+                row.symbol.as_str().ends_with("#request") && row.source == COMMONJS_FORWARDED_EXPORT
             }),
             "{entry:?}, {target:?}, conflicting subpath={conflict}"
         );
@@ -1397,7 +1397,7 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
     let start = symbol_at(&analysis, "beacon/__init__.py", "start").expect("start joins");
     assert_eq!(
         start.symbol.0,
-        "rift://symbol/pypi/pypi.org/beacon/python/beacon/start"
+        "rift://symbol/pypi/beacon/python/beacon#start"
     );
     assert_eq!(
         binding_signature_displays(

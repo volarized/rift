@@ -14,7 +14,10 @@ pub(super) fn canonical_symbol(language: &str, namespace: &str, qualified_name: 
     let identity = rift_protocol::identity::SymbolIdentity::new(
         rift_protocol::identity::SymbolOwner::Local,
         language,
-        vec![namespace.to_owned(), qualified_name.to_owned()],
+        rift_protocol::identity::SymbolPath::declaration(
+            vec![namespace.to_owned()],
+            vec![qualified_name.to_owned()],
+        ),
     )
     .expect("fixture identity");
     SymbolId::parse(&identity.wire_identity()).expect("canonical fixture symbol")

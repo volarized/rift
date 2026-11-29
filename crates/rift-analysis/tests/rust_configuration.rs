@@ -61,9 +61,9 @@ fn test_rust_captured_configuration_selects_stored_facts_without_guessing() {
             "every declaration keeps its identity"
         );
         for (kind, from, to) in [
-            (EdgeKind::Calls, "/fixture/run", "/fixture/leaf"),
-            (EdgeKind::Reads, "/Item/read", "/Item/value"),
-            (EdgeKind::Contains, "/fixture/Item", "/Item/value"),
+            (EdgeKind::Calls, "/fixture#run", "/fixture#leaf"),
+            (EdgeKind::Reads, "#Item/read", "#Item/value"),
+            (EdgeKind::Contains, "/fixture#Item", "#Item/value"),
         ] {
             let edges = analysis
                 .publication()
@@ -278,11 +278,11 @@ fn test_rust_target_conditions_follow_the_selected_target() {
                     .any(|object| object.name == method && object.id.is_some()),
                 "{flags:?} {target:?}: {method} keeps its declaration and identity"
             );
-            let from = format!("/Item/{method}");
+            let from = format!("#Item/{method}");
             for (kind, from, to) in [
-                (EdgeKind::Calls, from.as_str(), "/fixture/leaf"),
-                (EdgeKind::Reads, from.as_str(), "/Item/value"),
-                (EdgeKind::Contains, "/fixture/Item", from.as_str()),
+                (EdgeKind::Calls, from.as_str(), "/fixture#leaf"),
+                (EdgeKind::Reads, from.as_str(), "#Item/value"),
+                (EdgeKind::Contains, "/fixture#Item", from.as_str()),
             ] {
                 let found = publication.edges.iter().any(|edge| {
                     edge.kinds.contains(&kind)

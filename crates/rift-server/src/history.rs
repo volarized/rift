@@ -1632,6 +1632,7 @@ mod tests {
         let matched = service.index().symbols("tick", 1)?[0];
         let mut request = GetSymbolParams {
             id: timeline_identity(&service, matched)?,
+            registry: None,
             include: rift_protocol::read::GetSymbolInclude {
                 history: true,
                 ..rift_protocol::read::GetSymbolInclude::default()
@@ -1676,6 +1677,7 @@ mod tests {
         let matched = service.index().symbols("beacon_one", 1)?[0];
         let request = GetSymbolParams {
             id: timeline_identity(&service, matched)?,
+            registry: None,
             include: rift_protocol::read::GetSymbolInclude {
                 history: true,
                 ..rift_protocol::read::GetSymbolInclude::default()

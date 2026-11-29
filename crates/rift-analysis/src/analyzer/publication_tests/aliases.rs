@@ -52,7 +52,10 @@ fn identity(owner: &SymbolOwner, names: &[&str]) -> SymbolId {
     let identity = rift_protocol::identity::SymbolIdentity::new(
         owner.clone(),
         Language::from_identity_segment("javascript").expect("language"),
-        names.iter().map(|name| (*name).to_owned()).collect(),
+        rift_protocol::identity::SymbolPath::module_specifier(
+            names.first().expect("fixture module"),
+            names[1..].iter().map(|name| (*name).to_owned()).collect(),
+        ),
     )
     .expect("logical defining identity");
     SymbolId::parse(&identity.wire_identity()).expect("canonical wire identity")

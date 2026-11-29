@@ -180,7 +180,7 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
     let local = SymbolIdentity::new(
         SymbolOwner::Local,
         rift_protocol::read::Language::from_identity_segment("rust")?,
-        vec!["beacon".to_owned()],
+        rift_protocol::identity::SymbolPath::module(vec!["beacon".into()]),
     )?
     .wire_identity();
     for (identity, reaches_dependencies) in [(package, true), (runtime, true), (local, false)] {
@@ -396,12 +396,12 @@ async fn absent_request(
     use rift_protocol::identity::SymbolIdentity;
     let anchor = workspace_client::captured_seed(client, "beacon_one", "lib.rs").await?;
     let anchor = SymbolIdentity::parse(&anchor)?;
-    let mut path = anchor.qualified_path().to_vec();
-    name.clone_into(path.last_mut().ok_or("observed terminal name")?);
+    let mut declarations = anchor.path().declarations().to_vec();
+    name.clone_into(declarations.last_mut().ok_or("observed declaration name")?);
     let missing = SymbolIdentity::new(
-        anchor.owner().clone(),
+        anchor.owner().with_registry(None)?,
         rift_protocol::read::Language::from_identity_segment(language)?,
-        path,
+        anchor.path().with_declarations(declarations),
     )?;
     let mut request = json!({"id":missing.wire_identity(),"include":[]});
     if let Some(revision) = revision {

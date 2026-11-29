@@ -87,6 +87,12 @@ impl ReadService {
         ready: bool,
         allow_direct: bool,
     ) -> Result<GetSymbolResult, RiftError> {
+        if request.registry.is_some() {
+            return errors::server::read_invalid()
+                .field("registry")
+                .violation("registry selects a package symbol")
+                .fail();
+        }
         let identity = SymbolIdentity::parse(request.id.as_str())?;
         let limit = super::accepted_max_results(
             request.max_results,
@@ -236,25 +242,17 @@ fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolIdentity)
     if identity.language().name != "javascript" || !identity.owner().is_local() {
         return true;
     }
-    let Some(namespace) = identity.qualified_path().first() else {
-        return false;
-    };
-    if namespace.starts_with("./") {
+    if identity.path().is_file() {
         return true;
     }
-    // Standalone module anchors name their physical path. Only admitted package
-    // namespace anchors can establish absence inside a bare JavaScript namespace.
-    let Ok(namespace) = SymbolIdentity::new(
-        identity.owner().clone(),
-        identity.language().clone(),
-        vec![namespace.clone()],
-    ) else {
+    let Ok(namespace) = identity.with_path(identity.path().with_declarations(Vec::new())) else {
         return false;
     };
-    let prefix = format!("{}/", namespace.wire_identity());
-    index
-        .objects()
-        .any(|(candidate, _)| candidate.as_str().starts_with(&prefix))
+    let namespace = namespace.wire_identity();
+    let prefix = format!("{namespace}#");
+    index.objects().any(|(candidate, _)| {
+        candidate.as_str() == namespace || candidate.as_str().starts_with(&prefix)
+    })
 }
 
 /// The bounded documentation that refers to the requested symbol.
@@ -297,6 +295,7 @@ fn symbol_alternatives(
             continue;
         }
         alternatives.push(SymbolAlternative {
+            registry: None,
             id: key,
             name: name.to_owned(),
             match_context: vec![

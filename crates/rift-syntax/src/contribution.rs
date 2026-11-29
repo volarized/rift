@@ -788,7 +788,8 @@ impl DocumentPlacement {
         let parsed = module
             .as_ref()
             .and_then(|module| SymbolIdentity::parse(module.as_str()).ok());
-        self.module_path = parsed.map_or_else(Vec::new, |module| module.qualified_path().to_vec());
+        self.module_path =
+            parsed.map_or_else(Vec::new, |module| module.path().namespace().to_vec());
         self.module = module.filter(|_| !self.module_path.is_empty());
         self
     }
@@ -840,14 +841,18 @@ impl DocumentPlacement {
             .scoped_identity_anchors
             .get(&symbol.qualified_name)?
             .get(&symbol.declaration_ordinal)?;
-        let (parent, _) = scoped.as_str().rsplit_once('/')?;
-        let (_, name) = parent.rsplit_once('/')?;
-        let owner = *earlier.get(name)?;
+        let scoped = rift_protocol::identity::SymbolIdentity::parse(scoped.as_str()).ok()?;
+        let parent = scoped.path().parent()?;
+        let owner = *earlier.get(parent.declarations().last()?.as_str())?;
+        let parent = scoped.with_path(parent).ok()?;
         (owner.syntax_element_kind == Some("variable_declarator")
             && owner.kind == "variable"
             && owner.container.is_none()
-            && self.logical_identity_for_symbol(owner)?.as_str() == parent)
-            .then_some(owner)
+            && rift_protocol::identity::SymbolIdentity::parse(
+                self.logical_identity_for_symbol(owner)?.as_str(),
+            )
+            .is_ok_and(|identity| identity == parent))
+        .then_some(owner)
     }
 
     fn syntax_identity_anchor(&self, symbol: &crate::SyntaxSymbol) -> Option<&SymbolId> {
@@ -1266,7 +1271,7 @@ impl crate::SyntaxSymbol {
         let Some(module) = module else {
             return self.facts(language);
         };
-        let path = module.qualified_path();
+        let path = module.path().namespace();
         let Some(name) = path.last() else {
             return self.facts(language);
         };

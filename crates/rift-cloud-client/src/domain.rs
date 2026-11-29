@@ -90,7 +90,7 @@ fn declaration_hit(
 ) -> Result<rift_protocol::read::SearchHit, RiftError> {
     let source_bytes_max = usize::try_from(rift_protocol::configuration::GLOBAL_SOURCE_BYTES_MAX)
         .map_err(|source| invalid_source("source", source))?;
-    crate::validate_canonical_hit(
+    let registry = crate::validate_canonical_hit(
         package,
         &declaration.symbol,
         HitLocation {
@@ -106,7 +106,7 @@ fn declaration_hit(
         u64::try_from(declaration.line).map_err(|source| invalid_source("location", source))?;
     Ok(rift_protocol::read::SearchHit {
         hit: rift_protocol::read::SearchHitTarget::Symbol {
-            symbol: Box::new(convert_symbol(&declaration.symbol)?),
+            symbol: Box::new(convert_symbol(&declaration.symbol, registry)?),
         },
         score: None,
         matched_by: vec![rift_protocol::read::MatchedField::Content],
@@ -148,7 +148,7 @@ impl TryFrom<&PackageSearchHit> for PackageSearchCandidate {
         let source_bytes_max =
             usize::try_from(rift_protocol::configuration::GLOBAL_SOURCE_BYTES_MAX)
                 .map_err(|source| invalid_source("source", source))?;
-        crate::validate_canonical_hit(
+        let registry = crate::validate_canonical_hit(
             &value.package,
             &value.symbol,
             HitLocation {
@@ -163,15 +163,7 @@ impl TryFrom<&PackageSearchHit> for PackageSearchCandidate {
         crate::validate_ranked_qualified_name(&value.qualified_name)?;
         let line =
             u64::try_from(value.line).map_err(|source| invalid_source("location", source))?;
-        let package = package_identity(&value.package);
-        let symbol = convert_symbol(&value.symbol)?;
-        let id = symbol
-            .id
-            .as_ref()
-            .ok_or_else(|| invalid("symbol_identity"))?;
-        let identity = rift_ranking::DocumentIdentity::new(id.0.clone())
-            .map_err(|source| invalid_source("symbol_identity", source))?;
-        let match_class = crate::search_match_class(&value.match_class)?;
+        let symbol = convert_symbol(&value.symbol, registry)?;
         let hit = rift_protocol::read::SearchHit {
             hit: rift_protocol::read::SearchHitTarget::Symbol {
                 symbol: Box::new(symbol),
@@ -187,12 +179,9 @@ impl TryFrom<&PackageSearchHit> for PackageSearchCandidate {
             distance: None,
             change: None,
         };
-        Ok(Self {
-            package: Some(package),
-            identity,
-            hit,
-            match_class,
-        })
+        let mut candidate = canonical_candidate(hit)?;
+        candidate.match_class = crate::search_match_class(&value.match_class)?;
+        Ok(candidate)
     }
 }
 
@@ -281,24 +270,26 @@ fn canonical_candidate(
         return Err(invalid("symbol"));
     }
     let package = match parsed.owner() {
-        owner @ SymbolOwner::Package { .. } => {
-            let package = symbol
-                .origin
-                .package
-                .as_ref()
-                .filter(|package| package.owner().is_ok_and(|actual| &actual == owner));
+        SymbolOwner::Package { .. } => {
+            let package = symbol.origin.package.as_ref().filter(|package| {
+                package.owner().is_ok_and(|owner| {
+                    parsed.matches_owner(&owner)
+                        && owner.registry().as_ref() == symbol.registry.as_ref()
+                })
+            });
             if package.is_none() || symbol.origin.runtime.is_some() {
                 return Err(invalid("symbol.origin"));
             }
             package.cloned()
         }
-        owner @ SymbolOwner::Runtime { .. } => {
-            if symbol.origin.package.is_some()
-                || symbol
-                    .origin
-                    .runtime
-                    .as_ref()
-                    .is_none_or(|runtime| runtime.owner().ok().as_ref() != Some(owner))
+        SymbolOwner::Runtime { .. } => {
+            if symbol.registry.is_some()
+                || symbol.origin.package.is_some()
+                || symbol.origin.runtime.as_ref().is_none_or(|runtime| {
+                    runtime
+                        .owner()
+                        .map_or(true, |owner| !parsed.matches_owner(&owner))
+                })
             {
                 return Err(invalid("symbol.origin"));
             }
@@ -313,6 +304,10 @@ fn canonical_candidate(
     };
     let identity = rift_ranking::DocumentIdentity::new(id.0.clone())
         .map_err(|source| invalid_source("symbol.id", source))?;
+    let identity = match &symbol.registry {
+        Some(registry) => identity.scoped(&[registry.as_str()]),
+        None => identity,
+    };
     Ok(PackageSearchCandidate {
         package,
         identity,
@@ -597,9 +592,14 @@ fn matched_fields(
     fields
 }
 
-fn convert_symbol(value: &Symbol) -> Result<rift_protocol::read::Symbol, RiftError> {
+fn convert_symbol(
+    value: &Symbol,
+    registry: rift_protocol::identity::Registry,
+) -> Result<rift_protocol::read::Symbol, RiftError> {
+    let origin = convert_origin(value.origin.as_ref());
     Ok(rift_protocol::read::Symbol {
         id: value.id.clone().map(rift_protocol::read::SymbolId),
+        registry: Some(registry),
         language: language(&value.language)?,
         name: value.name.clone(),
         kind: rift_protocol::read::ExactKind::try_from(value.kind.clone())
@@ -611,7 +611,7 @@ fn convert_symbol(value: &Symbol) -> Result<rift_protocol::read::Symbol, RiftErr
             .iter()
             .map(convert_symbol_kind)
             .collect(),
-        origin: convert_origin(value.origin.as_ref()),
+        origin,
         container: value.container.clone().map(rift_protocol::read::SymbolId),
         modifiers: value.modifiers.clone().unwrap_or_default(),
         visibility: value.visibility.clone(),
@@ -929,9 +929,10 @@ mod tests {
     }
 
     fn symbol(package: &PackageIdentity) -> Symbol {
-        let id = "rift://symbol/cargo/crates.io/helper/rust/helper/helper_beacon".to_owned();
+        let id = "rift://symbol/cargo/helper/rust/helper#helper_beacon".to_owned();
         Symbol {
             id: Some(id),
+            registry: Some(package.registry.clone()),
             language: "rust".to_owned(),
             name: "helper_beacon".to_owned(),
             kind: "function".to_owned(),
@@ -1177,8 +1178,12 @@ mod tests {
             Some(rift_ranking::IdentifierMatchClass::NameExact)
         );
         assert_eq!(
-            candidate.identity.as_str(),
-            "rift://symbol/cargo/crates.io/helper/rust/helper/helper_beacon"
+            candidate.identity,
+            rift_ranking::DocumentIdentity::new(
+                "rift://symbol/cargo/helper/rust/helper#helper_beacon"
+            )
+            .expect("document identity")
+            .scoped(&["crates.io"])
         );
         assert_eq!(candidate.hit.line, Some(3));
         assert_eq!(candidate.hit.matched_by.len(), 2);
@@ -1253,7 +1258,7 @@ mod tests {
         };
         assert_eq!(
             symbol.id.as_ref().expect("id").0,
-            "rift://symbol/cargo/crates.io/helper/rust/helper/helper_beacon"
+            "rift://symbol/cargo/helper/rust/helper#helper_beacon"
         );
         assert_eq!(symbol.documentation[0].text, "Beacon docs");
         assert_eq!(
@@ -1271,6 +1276,7 @@ mod tests {
             serde_json::from_value::<rift_protocol::read::SearchHit>(serde_json::json!({
                 "hit": {"target": "symbol", "symbol": {
                     "id": id, "language": language, "name": "beacon", "kind": "function",
+                    "registry": origin.pointer("/package/registry"),
                     "origin": origin
                 }},
                 "matched_by": ["name"], "range": {"start": 0, "end": 4}, "line": 1,
@@ -1288,8 +1294,8 @@ mod tests {
                 "runtime": name, "version": "3.12.9"
             }})
         };
-        let package_id = "rift://symbol/cargo/crates.io/demo/rust/demo/beacon";
-        let runtime_id = "rift://symbol/stdlib/cpython/python/builtins/beacon";
+        let package_id = "rift://symbol/cargo/demo/rust/demo#beacon";
+        let runtime_id = "rift://symbol/stdlib/cpython/python/builtins#beacon";
         assert!(canonical_candidate(hit(package_id, "rust", package("demo"))).is_ok());
         assert!(canonical_candidate(hit(runtime_id, "python", runtime("cpython"))).is_ok());
         for (id, language, origin) in [

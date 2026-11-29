@@ -258,8 +258,7 @@ impl Records {
         }
         let module = SymbolIdentity::parse(file.module.as_str())?;
         let name = format!("$callback#{}", caller.ordinal);
-        let mut qualified = module.qualified_path().to_vec();
-        qualified.push(name.clone());
+        let qualified = module.path().clone().child(name.clone());
         let language = file.file.file.syntax().language();
         let Ok(identity) = SymbolIdentity::new(owner.clone(), language.clone(), qualified) else {
             return Ok(None);

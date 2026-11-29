@@ -12,7 +12,7 @@
 //! One [`EnclosingDefinitions`] per unit holds those ranges, built once from every
 //! `Contribution::source` binding a record's contributions carry, and resolves each
 //! occurrence against it. A reference outside every declaration uses the source module's
-//! canonical identity, derived from the common parent of the unit's declarations.
+//! canonical identity, derived from the shared namespace of the unit's declarations.
 //!
 //! An edge's `kind` is [`role_kind`]'s mapping of the reference's [`ReferenceRole`].
 //!
@@ -25,6 +25,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use rift_core::{DeclarationBinding, LoopBudget, ReferenceRole, SourceUnitId, SymbolId};
+use rift_protocol::identity::{SymbolIdentity, SymbolPath};
 use rift_protocol::read::EdgeKind;
 use rift_provider::{NormalizedGraph, NormalizedReference, NormalizedTarget};
 
@@ -207,15 +208,14 @@ impl UnitDefinitions {
         #[cfg(test)]
         DEFINITION_BUILDS.set(DEFINITION_BUILDS.get() + 1);
         let mut by_unit: BTreeMap<SourceUnitId, Vec<(u64, u64, SymbolId)>> = BTreeMap::new();
-        let mut parents = BTreeMap::<SourceUnitId, &str>::new();
+        let mut namespaces = BTreeMap::<SourceUnitId, (SymbolIdentity, usize)>::new();
         let mut declared_edge_modules = BTreeMap::<SourceUnitId, SymbolId>::new();
         for record in graph.records() {
             let Some(identity) = record.identity() else {
                 continue;
             };
-            // The record's Contributions are read once: the module facts and the parent
-            // identity belong to the record, and reading them per declaring binding
-            // visited every Contribution again and parsed the identity again.
+            // The module facts and parsed identity belong to the record. Reuse them
+            // across its declaring bindings.
             let contributions = record
                 .contributions()
                 .iter()
@@ -227,20 +227,14 @@ impl UnitDefinitions {
                 .filter_map(|contribution| contribution.source())
             {
                 let range = binding.range();
-                let (is_module, parent) = declared.get_or_insert_with(|| {
+                let (is_module, address) = declared.get_or_insert_with(|| {
                     let is_module = contributions
                         .iter()
                         .filter_map(|contribution| contribution.facts())
                         .any(|facts| {
                             facts.language().name == "python" && facts.kind().0 == "module"
                         });
-                    (
-                        is_module,
-                        identity
-                            .as_str()
-                            .rsplit_once('/')
-                            .map_or("", |(parent, _)| parent),
-                    )
+                    (is_module, SymbolIdentity::parse(identity.as_str()).ok())
                 });
                 if *is_module {
                     // The module owns occurrences outside its declarations. An exact
@@ -248,10 +242,14 @@ impl UnitDefinitions {
                     declared_edge_modules.insert(binding.unit().clone(), identity.clone());
                     continue;
                 }
-                parents
-                    .entry(binding.unit().clone())
-                    .and_modify(|common| *common = common_module_path(common, parent))
-                    .or_insert(*parent);
+                if let Some(address) = address {
+                    namespaces
+                        .entry(binding.unit().clone())
+                        .and_modify(|(first, shared)| {
+                            *shared = shared_namespace_len(first, address, *shared);
+                        })
+                        .or_insert_with(|| (address.clone(), address.path().namespace().len()));
+                }
                 by_unit.entry(binding.unit().clone()).or_default().push((
                     range.start(),
                     range.end(),
@@ -263,14 +261,20 @@ impl UnitDefinitions {
             .into_iter()
             .map(|(unit, spans)| (unit, EnclosingDefinitions::new(spans)))
             .collect();
-        // Every established identity came from a canonical anchor. A literal slash
-        // separates whole encoded segments. Validate the final prefix once per unit:
-        // a shared owner or language alone does not name a module.
-        let mut edge_modules = parents
+        let mut edge_modules = namespaces
             .into_iter()
-            .filter_map(|(unit, parent)| {
-                rift_protocol::identity::SymbolIdentity::parse(parent).ok()?;
-                Some((unit, SymbolId::new(parent).ok()?))
+            .filter_map(|(unit, (address, shared))| {
+                if shared == 0 {
+                    return None;
+                }
+                let path = address.path();
+                let namespace = if shared == path.namespace().len() {
+                    path.with_declarations(Vec::new())
+                } else {
+                    SymbolPath::module(path.namespace()[..shared].to_vec())
+                };
+                let module = address.with_path(namespace).ok()?;
+                Some((unit, SymbolId::new(module.wire_identity()).ok()?))
             })
             .collect::<BTreeMap<_, _>>();
         edge_modules.extend(declared_edge_modules);
@@ -296,18 +300,26 @@ impl DefinitionSpans {
     }
 }
 
-/// The longest shared prefix ending at a whole encoded path segment.
-fn common_module_path<'a>(left: &'a str, right: &str) -> &'a str {
-    if left == right {
-        return left;
+/// Number of leading namespace components the unit's declarations share.
+fn shared_namespace_len(first: &SymbolIdentity, next: &SymbolIdentity, limit: usize) -> usize {
+    if first.owner() != next.owner() || first.language() != next.language() {
+        return 0;
     }
-    let shared_bytes = left
-        .split('/')
-        .zip(right.split('/'))
+    let first = first.path();
+    let next = next.path();
+    if first.is_file() || next.is_file() {
+        // A shared directory cannot identify a source file.
+        return if first.is_file() == next.is_file() && first.namespace() == next.namespace() {
+            limit
+        } else {
+            0
+        };
+    }
+    first.namespace()[..limit]
+        .iter()
+        .zip(next.namespace())
         .take_while(|(left, right)| left == right)
-        .map(|(segment, _)| segment.len() + 1)
-        .sum::<usize>();
-    &left[..shared_bytes.saturating_sub(1)]
+        .count()
 }
 
 /// Maps one reference's portable [`ReferenceRole`] onto the wire [`EdgeKind`] this
@@ -695,6 +707,20 @@ impl EdgeStore {
                 .saturating_add(u64::try_from(edges.len() - fits).unwrap_or(u64::MAX));
             remaining -= fits;
             changed |= fits > 0;
+            if fits > 0
+                && fits < edges.len()
+                && let Ok(source) = SymbolIdentity::parse(from.as_str())
+            {
+                // Give edges within the source namespace priority in a partial batch.
+                let namespace_len = source.path().namespace().len();
+                edges.sort_by_cached_key(|edge| {
+                    !SymbolIdentity::parse(edge.to.as_str()).is_ok_and(|target| {
+                        target.path().namespace().len() == namespace_len
+                            && shared_namespace_len(&source, &target, namespace_len)
+                                == namespace_len
+                    })
+                });
+            }
             edges.truncate(fits);
             if edges.is_empty() {
                 continue;
@@ -759,7 +785,7 @@ impl EdgeStore {
     }
 
     /// Builds graph adjacency whose units' modules are `modules` where placement
-    /// established one, else the common parent of the unit's declarations.
+    /// established one, else the shared namespace of the unit's declarations.
     pub(crate) fn build_placed(
         graph: &NormalizedGraph,
         modules: BTreeMap<SourceUnitId, SymbolId>,
@@ -970,7 +996,10 @@ mod tests {
                 name: "rust".to_owned(),
                 dialect: None,
             },
-            vec!["fixture".to_owned(), name.to_owned()],
+            rift_protocol::identity::SymbolPath::declaration(
+                vec!["fixture".to_owned()],
+                vec![name.to_owned()],
+            ),
         )
         .expect("canonical fixture identity");
         SymbolId::new(identity.wire_identity()).expect("fixture symbol")
@@ -1158,15 +1187,11 @@ mod tests {
     }
 
     #[test]
-    fn reference_outside_every_definition_yields_no_edge() {
+    fn reference_without_an_established_namespace_yields_no_edge() {
         let occurrence = binding("src/lib.rs", 100, 105);
+        let alpha = symbol("rift://symbol/local/rust/invalid%2fanchor#alpha");
         let contributions = vec![
-            definition(
-                "alpha",
-                "rift://symbol/rust/src/lib.rs/alpha",
-                "src/lib.rs",
-                (0, 40),
-            ),
+            definition("alpha", alpha.as_str(), "src/lib.rs", (0, 40)),
             reference(
                 "module_ref_alpha",
                 occurrence,
@@ -1176,7 +1201,6 @@ mod tests {
         ];
         let store = EdgeStore::build(&graph(contributions));
 
-        let alpha = symbol("rift://symbol/rust/src/lib.rs/alpha");
         assert!(store.incoming(&alpha).is_empty());
         assert!(store.is_complete());
     }
@@ -1187,49 +1211,64 @@ mod tests {
         let unit = source_unit(path);
         let cases = [
             (
-                "rift://symbol/local/rust/crate/a%2Fb/one",
-                "rift://symbol/local/rust/crate/a%2Fb/two",
+                "rift://symbol/local/rust/crate/a%2Fb#one",
+                "rift://symbol/local/rust/crate/a%2Fb#two/child",
                 Some("rift://symbol/local/rust/crate/a%2Fb"),
             ),
             (
-                "rift://symbol/local/rust/crate/mod/one",
-                "rift://symbol/local/rust/crate/modx/two",
+                "rift://symbol/local/rust/crate/mod#one",
+                "rift://symbol/local/rust/crate/modx#two",
                 Some("rift://symbol/local/rust/crate"),
             ),
             (
-                "rift://symbol/local/rust/crate/one",
-                "rift://symbol/local/rust/crate/child/two",
+                "rift://symbol/local/rust/crate#one",
+                "rift://symbol/local/rust/crate/child#two",
                 Some("rift://symbol/local/rust/crate"),
             ),
             (
-                "rift://symbol/local/rust/one",
-                "rift://symbol/local/rust/two",
+                "rift://symbol/local/rust/one#item",
+                "rift://symbol/local/rust/two#item",
                 None,
             ),
             (
-                "rift://symbol/local/rust/crate/one",
-                "rift://symbol/local@other/rust/crate/two",
+                "rift://symbol/local/rust/crate#one",
+                "rift://symbol/local@other/rust/crate#two",
                 None,
             ),
             (
-                "rift://symbol/local/rust/crate/one",
-                "rift://symbol/local/python/crate/two",
+                "rift://symbol/local/rust/crate#one",
+                "rift://symbol/local/python/crate#two",
                 None,
             ),
             (
-                "rift://symbol/npm/npmjs.org/@types/node/typescript/node/one",
-                "rift://symbol/npm/npmjs.org/@types/node/typescript/node/two",
-                Some("rift://symbol/npm/npmjs.org/@types/node/typescript/node"),
+                "rift://symbol/npm/@types/node/typescript/node#one",
+                "rift://symbol/npm/@types/node/typescript/node#two",
+                Some("rift://symbol/npm/@types/node/typescript/node"),
             ),
             (
-                "rift://symbol/stdlib/cpython/python/builtins/one",
-                "rift://symbol/stdlib/cpython/python/builtins/two",
+                "rift://symbol/stdlib/cpython/python/builtins#one",
+                "rift://symbol/stdlib/cpython/python/builtins#two",
                 Some("rift://symbol/stdlib/cpython/python/builtins"),
             ),
             (
-                "rift://symbol/local/rust/crate/one",
-                "rift://symbol/local/rust/invalid%2fanchor/two",
+                "rift://symbol/local/rust/crate#one",
+                "rift://symbol/local/rust/invalid%2fanchor#two",
                 Some("rift://symbol/local/rust/crate"),
+            ),
+            (
+                "rift://symbol/local/typescript/@file/src/lib.ts#one",
+                "rift://symbol/local/typescript/@file/src/lib.ts#two/child",
+                Some("rift://symbol/local/typescript/@file/src/lib.ts"),
+            ),
+            (
+                "rift://symbol/local/typescript/@file/src/lib.ts#one",
+                "rift://symbol/local/typescript/@file/src/main.ts#two",
+                None,
+            ),
+            (
+                "rift://symbol/local/typescript/@file/src/lib.ts#one",
+                "rift://symbol/local/typescript/src/lib.ts#two",
+                None,
             ),
         ];
         for (left, right, expected) in cases {
@@ -1273,14 +1312,9 @@ mod tests {
 
     #[test]
     fn unresolved_reference_target_yields_no_edge_edge() {
-        let caller = symbol("rift://symbol/rust/src/lib.rs/caller");
+        let caller = fixture_symbol("caller");
         let store = EdgeStore::build(&graph(vec![
-            definition(
-                "caller",
-                "rift://symbol/rust/src/lib.rs/caller",
-                "src/lib.rs",
-                (0, 40),
-            ),
+            definition("caller", caller.as_str(), "src/lib.rs", (0, 40)),
             reference(
                 "caller_ref_missing",
                 binding("src/lib.rs", 5, 11),
@@ -1300,13 +1334,13 @@ mod tests {
         let contributions = vec![
             definition(
                 "beta",
-                "rift://symbol/rust/src/lib.rs/beta",
+                fixture_symbol("beta").as_str(),
                 "src/lib.rs",
                 (0, 40),
             ),
             definition(
                 "alpha",
-                "rift://symbol/rust/src/lib.rs/alpha",
+                fixture_symbol("alpha").as_str(),
                 "src/lib.rs",
                 (40, 60),
             ),

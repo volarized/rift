@@ -33,7 +33,10 @@ async fn beacons(
     let mut hits = BTreeMap::new();
     for hit in query::rows(&answer)? {
         let id = query::iri(hit, "symbol")?;
-        let owner = SymbolIdentity::parse(id)?.owner().local_scope()?;
+        let owner = SymbolIdentity::parse(id)?
+            .owner()
+            .with_registry(None)?
+            .local_scope()?;
         let source = query::literal(hit, "source").ok().map(str::to_owned);
         let previous = hits.insert(owner, (id.to_owned(), source));
         assert!(previous.is_none(), "each project answers once: {answer}");

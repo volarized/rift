@@ -158,7 +158,7 @@ impl FindDeclarationsResult {
                             id, kind, revision, ..
                         } => {
                             crate::identity::SymbolIdentity::parse(id.as_str())
-                                .is_ok_and(|identity| revision.answers_for(identity.owner()))
+                                .is_ok_and(|identity| revision.answers_for_symbol(&identity, None))
                                 && ExactKind::try_from(kind.0.clone()).is_ok()
                         }
                         _ => true,

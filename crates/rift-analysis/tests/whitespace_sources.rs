@@ -102,11 +102,8 @@ fn python_packages_keep_modules_without_tokens() {
             .collect::<Vec<_>>();
         declared.sort();
         for (path, identity) in [
-            (
-                "pkg/__init__.py",
-                "rift://symbol/pypi/pypi.org/pkg/python/pkg",
-            ),
-            ("pkg/a.py", "rift://symbol/pypi/pypi.org/pkg/python/pkg/a"),
+            ("pkg/__init__.py", "rift://symbol/pypi/pkg/python/pkg"),
+            ("pkg/a.py", "rift://symbol/pypi/pkg/python/pkg/a"),
         ] {
             assert!(
                 declared

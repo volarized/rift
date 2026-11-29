@@ -699,12 +699,13 @@ impl Records {
             let Ok(identity) = SymbolIdentity::parse(module.as_str()) else {
                 continue;
             };
-            let [name] = identity.qualified_path() else {
+            if !identity.path().declarations().is_empty() {
                 continue;
-            };
+            }
+            let name = identity.path().specifier();
             let language = file.file.syntax().language();
             let id = SymbolId(module.as_str().to_owned());
-            if identity.owner() != owner
+            if !identity.matches_owner(owner)
                 || identity.language() != language
                 || declared.contains(&id)
             {
@@ -740,7 +741,7 @@ impl Records {
                 position
             } else {
                 let position = self.objects.len();
-                if !self.publish_file_module(language, name, module) {
+                if !self.publish_file_module(owner, language, &name, module) {
                     return Ok(());
                 }
                 position
@@ -816,7 +817,9 @@ fn commonjs_expression_entries<'file>(
             && syntax.declaration_syntax_complete()
             && complete.contains(file.placement.unit().to_string().as_str())
             && SymbolIdentity::parse(module.as_str()).is_ok_and(|identity| {
-                identity.owner() == owner && identity.qualified_path() == [name.as_str()]
+                identity.matches_owner(owner)
+                    && identity.path().declarations().is_empty()
+                    && identity.path().specifier() == *name
             })
             && syntax.static_facts().is_some_and(|facts| {
                 facts.has_commonjs_expression_export() && !facts.has_javascript_module_syntax()
@@ -872,7 +875,9 @@ fn checked_relative_require_sources<'file, 'edge>(
             && (existing.is_none() || source_complete)
             && complete.contains(physical.as_str())
             && SymbolIdentity::parse(module.as_str()).is_ok_and(|identity| {
-                identity.owner() == owner && identity.qualified_path() == [format!("{name}/{path}")]
+                identity.matches_owner(owner)
+                    && identity.path().declarations().is_empty()
+                    && identity.path().specifier() == format!("{name}/{path}")
             });
         let mut loads = BTreeMap::<_, Option<&Edge>>::new();
         if complete_source {

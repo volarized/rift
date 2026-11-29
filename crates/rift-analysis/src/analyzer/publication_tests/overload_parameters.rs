@@ -19,7 +19,7 @@ const SOURCE: &str = concat!(
 );
 
 fn parameter(id: &str) -> bool {
-    id.ends_with("/choose/value")
+    id.ends_with("#choose/value") || id.ends_with("#Item/choose/value")
 }
 
 fn name_range(start: usize) -> TextRange {
@@ -54,7 +54,7 @@ fn package_python_overloads_keep_each_written_parameter_and_the_implementation_r
         published
             .declarations
             .iter()
-            .filter(|declaration| declaration.symbol.as_str().ends_with("/choose"))
+            .filter(|declaration| declaration.symbol.as_str().ends_with("#choose"))
             .count(),
         3
     );
@@ -62,12 +62,12 @@ fn package_python_overloads_keep_each_written_parameter_and_the_implementation_r
         !published
             .declarations
             .iter()
-            .any(|declaration| declaration.symbol.as_str().ends_with("/repeat/value"))
+            .any(|declaration| declaration.symbol.as_str().ends_with("#repeat/value"))
     );
     let read = name_range(SOURCE.find("return value").expect("implementation body") + 7);
     assert!(published.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Reads]
-            && edge.from.as_str().ends_with("/choose")
+            && edge.from.as_str().ends_with("#choose")
             && parameter(edge.to.as_str())
             && edge
                 .occurrence
@@ -76,8 +76,8 @@ fn package_python_overloads_keep_each_written_parameter_and_the_implementation_r
     }));
     assert!(published.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Calls]
-            && edge.from.as_str().ends_with("/run")
-            && edge.to.as_str().ends_with("/choose")
+            && edge.from.as_str().ends_with("#run")
+            && edge.to.as_str().ends_with("#choose")
     }));
     let prior_declarations = published
         .declarations
@@ -135,7 +135,7 @@ fn package_python_overload_parameters_refuse_competing_declarations() {
         !published
             .declarations
             .iter()
-            .any(|entry| entry.symbol.as_str().ends_with("/ordinary/value"))
+            .any(|entry| entry.symbol.as_str().ends_with("#ordinary/value"))
     );
     assert_eq!(
         published
@@ -203,7 +203,7 @@ fn package_python_checked_overload_parameters_keep_their_physical_sites() {
         let read = name_range(source.find("return value").expect("implementation") + 7);
         assert!(result.edges.iter().any(|edge| {
             edge.kinds == [EdgeKind::Reads]
-                && edge.from.as_str().ends_with("/Item/choose")
+                && edge.from.as_str().ends_with("#Item/choose")
                 && parameter(edge.to.as_str())
                 && edge
                     .occurrence
@@ -242,7 +242,7 @@ fn package_python_stub_overloads_keep_each_written_parameter() {
     let control = published
         .declarations
         .iter()
-        .find(|row| row.symbol.as_str().ends_with("/Item/control/checked"))
+        .find(|row| row.symbol.as_str().ends_with("#Item/control/checked"))
         .expect("ordinary parameter in the same stub");
     assert_eq!(control.source, "checked");
 
@@ -284,8 +284,8 @@ fn package_python_stub_overloads_keep_each_written_parameter() {
     );
 
     assert!(!published.declarations.iter().any(|row| {
-        row.symbol.as_str().ends_with("/executable/argument")
-            || row.symbol.as_str().ends_with("/ambiguous/binding")
+        row.symbol.as_str().ends_with("#executable/argument")
+            || row.symbol.as_str().ends_with("#ambiguous/binding")
     }));
     let runtime = publication(&[("click/__init__.py", STUB)], None, &["click"]);
     assert!(!runtime.declarations.iter().any(|row| {

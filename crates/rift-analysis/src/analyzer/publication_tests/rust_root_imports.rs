@@ -3,9 +3,9 @@
 use super::*;
 use rift_protocol::read::{EdgeDerivation, EdgeProvider};
 
-const ROOT: &str = "rift://symbol/cargo/crates.io/beacon/rust/beacon";
-const DEBUG: &str = "rift://symbol/stdlib/rust/rust/std/fmt/Debug";
-const VEC_NEW: &str = "rift://symbol/stdlib/rust/rust/alloc/vec/Vec/new";
+const ROOT: &str = "rift://symbol/cargo/beacon/rust/beacon";
+const DEBUG: &str = "rift://symbol/stdlib/rust/rust/std/fmt#Debug";
+const VEC_NEW: &str = "rift://symbol/stdlib/rust/rust/alloc/vec#Vec/new";
 const MANIFEST: &str = "[package]\nname='beacon'\nversion='1.0.0'\nedition='2024'\n";
 const SOURCE: &str = "// é\nuse std::fmt::Debug;\nuse untracked::Thing;\n\
     pub mod sibling;\nuse crate::sibling::Local;\n\
@@ -85,31 +85,31 @@ fn package_resolves_rust_self_crate_aliases_with_written_module_precedence() {
         panic!("one authored library unit");
     };
     for (owner, target, invocation) in [
-        ("call_root", "leaf", "facade::leaf()"),
-        ("inherited/call_child", "leaf", "facade::leaf()"),
+        ("#call_root", "#leaf", "facade::leaf()"),
+        ("/inherited#call_child", "#leaf", "facade::leaf()"),
         (
-            "shadowed/call_shadow",
-            "shadowed/facade/leaf",
+            "/shadowed#call_shadow",
+            "/shadowed/facade#leaf",
             "facade::leaf()",
         ),
-        ("nested_alias/call_nested", "leaf", "local_facade::leaf()"),
+        ("/nested_alias#call_nested", "#leaf", "local_facade::leaf()"),
         (
-            "nested_alias/call_relative",
-            "nested_alias/leaf",
+            "/nested_alias#call_relative",
+            "/nested_alias#leaf",
             "self::leaf()",
         ),
         (
-            "inactive_alias/call_active",
-            "inactive_alias/disabled/leaf",
+            "/inactive_alias#call_active",
+            "/inactive_alias/disabled#leaf",
             "disabled::leaf()",
         ),
         (
-            "glob_shadowed/call_glob",
-            "imports/facade/leaf",
+            "/glob_shadowed#call_glob",
+            "/imports/facade#leaf",
             "facade::leaf()",
         ),
     ] {
-        let function = owner.rsplit('/').next().expect("authored function");
+        let function = owner.rsplit('#').next().expect("authored function");
         let function_start = source
             .find(&format!("fn {function}("))
             .expect("function source");
@@ -122,13 +122,13 @@ fn package_resolves_rust_self_crate_aliases_with_written_module_precedence() {
             .edges
             .iter()
             .filter(|edge| {
-                edge.kinds == [EdgeKind::Calls] && edge.from.as_str() == format!("{ROOT}/{owner}")
+                edge.kinds == [EdgeKind::Calls] && edge.from.as_str() == format!("{ROOT}{owner}")
             })
             .collect::<Vec<_>>();
         let [call] = calls.as_slice() else {
             panic!("one authored call for {owner}");
         };
-        assert_eq!(call.to.as_str(), format!("{ROOT}/{target}"));
+        assert_eq!(call.to.as_str(), format!("{ROOT}{target}"));
         let site = call.occurrence.as_ref().expect("authored invocation");
         assert_eq!(site.unit, unit.unit);
         assert_eq!((site.range.start, site.range.end), (start, end));
@@ -138,8 +138,8 @@ fn package_resolves_rust_self_crate_aliases_with_written_module_precedence() {
             && edge
                 .from
                 .as_str()
-                .ends_with("/external_shadowed/call_external")
-            && edge.to.as_str() == format!("{ROOT}/thread/yield_now")
+                .ends_with("/external_shadowed#call_external")
+            && edge.to.as_str() == format!("{ROOT}/thread#yield_now")
     }));
 }
 
@@ -158,10 +158,10 @@ pub mod enclosing {
     let analysis = analyze_rust_root(vec![("src/lib.rs", source)], MANIFEST);
     let publication = analysis.publication();
     assert!(publication.declarations.iter().any(|declaration| {
-        declaration.symbol.as_str() == format!("{ROOT}/enclosing/child/caller")
+        declaration.symbol.as_str() == format!("{ROOT}/enclosing/child#caller")
     }));
     assert!(!publication.edges.iter().any(|edge| {
-        edge.kinds == [EdgeKind::Calls] && edge.from.as_str().ends_with("/enclosing/child/caller")
+        edge.kinds == [EdgeKind::Calls] && edge.from.as_str().ends_with("/enclosing/child#caller")
     }));
 }
 
@@ -194,13 +194,13 @@ fn package_publishes_stdlib_imports_and_calls_through_rust_extern_crate_aliases(
             RUST_RUNTIME_ALIAS_SOURCE,
             "std",
             "platform::thread::yield_now()",
-            "thread/yield_now",
+            "thread#yield_now",
         ),
         (
             RUST_NO_STD_RUNTIME_ALIAS_SOURCE,
             "core",
             "platform::hint::black_box(1u8)",
-            "hint/black_box",
+            "hint#black_box",
         ),
     ] {
         let analysis = analyze_rust_root(vec![("src/lib.rs", source)], MANIFEST);
@@ -208,7 +208,7 @@ fn package_publishes_stdlib_imports_and_calls_through_rust_extern_crate_aliases(
         let [unit] = publication.units.as_slice() else {
             panic!("one authored library unit");
         };
-        let root_caller = format!("{ROOT}/caller");
+        let root_caller = format!("{ROOT}#caller");
         let runtime_target = format!("{RUNTIME}/{runtime}/{target}");
         for (kind, from, to, authored) in [
             (
@@ -251,12 +251,12 @@ fn package_publishes_stdlib_imports_and_calls_through_rust_extern_crate_aliases(
                 .iter()
                 .find(|edge| {
                     edge.kinds == [EdgeKind::Calls]
-                        && edge.from.as_str().ends_with("/shadowed/caller")
+                        && edge.from.as_str().ends_with("/shadowed#caller")
                 })
                 .expect("local call");
             assert_eq!(
                 call.to.as_str(),
-                format!("{ROOT}/shadowed/platform/thread/yield_now")
+                format!("{ROOT}/shadowed/platform/thread#yield_now")
             );
         }
     }
@@ -276,7 +276,7 @@ pub fn unknown() { platform::thread::yield_now(); }
 ";
     let analysis = analyze_rust_root(vec![("src/lib.rs", source)], MANIFEST);
     let publication = analysis.publication();
-    for caller in ["/inactive", "/unknown"] {
+    for caller in ["#inactive", "#unknown"] {
         assert!(
             publication
                 .declarations
@@ -333,43 +333,43 @@ pub mod outer {
     pub mod child { pub fn caller() -> u8 { core::beacon::run() } }
 }
 ";
-    const RUNTIME: &str = "rift://symbol/stdlib/rust/rust/core/hint/spin_loop";
-    let package_target = format!("{ROOT}/beacon/run");
-    let shadow_target = format!("{ROOT}/core/beacon/run");
+    const RUNTIME: &str = "rift://symbol/stdlib/rust/rust/core/hint#spin_loop";
+    let package_target = format!("{ROOT}/beacon#run");
+    let shadow_target = format!("{ROOT}/core/beacon#run");
     for (source, caller, target, invocation) in [
         (
             SELF_AS_CORE,
-            "caller",
+            "#caller",
             package_target.as_str(),
             "core::beacon::run()",
         ),
-        (CORE_AS_STD, "caller", RUNTIME, "std::hint::spin_loop()"),
+        (CORE_AS_STD, "#caller", RUNTIME, "std::hint::spin_loop()"),
         (
             LOCAL_SHADOW,
-            "caller",
+            "#caller",
             shadow_target.as_str(),
             "core::beacon::run()",
         ),
         (
             INACTIVE_OR_OUTSIDE,
-            "caller",
+            "#caller",
             RUNTIME,
             "core::hint::spin_loop()",
         ),
         (
             NESTED_CHILD_RUNTIME,
-            "outer/child/caller",
+            "/outer/child#caller",
             RUNTIME,
             "core::hint::spin_loop()",
         ),
         (
             NESTED_CHILD_ROOT_ALIAS,
-            "outer/child/caller",
+            "/outer/child#caller",
             package_target.as_str(),
             "core::beacon::run()",
         ),
     ] {
-        let caller = format!("{ROOT}/{caller}");
+        let caller = format!("{ROOT}{caller}");
         let analysis = analyze_rust_root(vec![("src/lib.rs", source)], MANIFEST);
         let publication = analysis.publication();
         let [unit] = publication.units.as_slice() else {
@@ -405,7 +405,7 @@ fn package_refuses_a_runtime_spelling_owned_by_an_unobserved_extern_crate() {
     let source = "extern crate untracked as alloc;\npub fn caller() { alloc::vec::Vec::new(); }";
     let analysis = analyze_rust_root(vec![("src/lib.rs", source)], MANIFEST);
     let publication = analysis.publication();
-    let caller = format!("{ROOT}/caller");
+    let caller = format!("{ROOT}#caller");
     assert!(
         publication
             .declarations
@@ -439,7 +439,7 @@ fn disjoint_same_name_extern_bindings_keep_the_ordinary_runtime_call() {
     source.push_str(CALLER);
     let analysis = analyze_rust_root(vec![("src/lib.rs", &source)], MANIFEST);
     let publication = analysis.publication();
-    let caller = format!("{ROOT}/caller");
+    let caller = format!("{ROOT}#caller");
     let calls = publication
         .edges
         .iter()
@@ -450,7 +450,7 @@ fn disjoint_same_name_extern_bindings_keep_the_ordinary_runtime_call() {
     };
     assert_eq!(
         call.to.as_str(),
-        "rift://symbol/stdlib/rust/rust/core/hint/spin_loop"
+        "rift://symbol/stdlib/rust/rust/core/hint#spin_loop"
     );
     let site = call.occurrence.as_ref().expect("physical call range");
     let start = caller_start + CALLER.find("core::").expect("written path");
@@ -496,7 +496,7 @@ fn package_publishes_direct_macro_export_visibility() {
         ("conditional", false),
         ("private_macro", false),
     ] {
-        let id = format!("{ROOT}/{name}");
+        let id = format!("{ROOT}#{name}");
         let declaration = macros
             .iter()
             .find(|row| row.symbol.as_str() == id)
@@ -594,13 +594,13 @@ pub fn run() -> (u8, u8, u8, u16) {
     }
     assert!(publication.declarations.iter().all(|declaration| {
         let name = declaration.symbol.as_str();
-        !name.ends_with("/OpaqueName") && !name.ends_with("/DecoyName")
+        !name.ends_with("#OpaqueName") && !name.ends_with("#DecoyName")
     }));
     assert!(publication.declarations.iter().any(|declaration| {
         declaration
             .symbol
             .as_str()
-            .ends_with("/conditional/ElsewhereName")
+            .ends_with("/conditional#ElsewhereName")
             && declaration.unit.as_str().ends_with("src/elsewhere.rs")
     }));
 }
@@ -675,20 +675,20 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
     let captured = semantics.edges().outgoing(&module);
     assert!(captured.iter().any(|edge| &edge.to_protocol() == external));
     assert!(captured.iter().any(|edge| {
-        edge.kind() == EdgeKind::Imports && edge.to().as_str() == format!("{ROOT}/sibling/Local")
+        edge.kind() == EdgeKind::Imports && edge.to().as_str() == format!("{ROOT}/sibling#Local")
     }));
     assert_eq!(
         semantics.static_targets_omitted().get(&EdgeKind::Imports),
         Some(&1)
     );
     assert!(publication.edges.iter().any(|edge| {
-        edge.from.as_str() == format!("{ROOT}/run")
+        edge.from.as_str() == format!("{ROOT}#run")
             && edge.to.as_str() == VEC_NEW
             && edge.kinds == [EdgeKind::Calls]
     }));
     assert!(publication.edges.iter().any(|edge| {
-        edge.from.as_str() == format!("{ROOT}/PublicType")
-            && edge.to.as_str() == format!("{ROOT}/sibling/AliasSource")
+        edge.from.as_str() == format!("{ROOT}#PublicType")
+            && edge.to.as_str() == format!("{ROOT}/sibling#AliasSource")
             && edge.kinds == [EdgeKind::Aliases]
     }));
     assert!(publication.objects.iter().any(|object| {
@@ -705,7 +705,7 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
     assert!(sibling.placement().logical_identity(".").is_none());
     assert!(publication.edges.iter().any(|edge| {
         edge.from.as_str() == format!("{ROOT}/sibling")
-            && edge.to.as_str() == "rift://symbol/stdlib/rust/rust/std/fmt/Write"
+            && edge.to.as_str() == "rift://symbol/stdlib/rust/rust/std/fmt#Write"
             && edge.kinds == [EdgeKind::Imports]
             && edge.occurrence.as_ref().is_some_and(|span| {
                 span.unit.0 == sibling.placement().unit().to_string()
@@ -786,7 +786,7 @@ pub fn all() -> u8 { ordinary() + crate::exported!() + local!() }
         MANIFEST,
     );
     let publication = publication.publication();
-    let caller = format!("{ROOT}/all");
+    let caller = format!("{ROOT}#all");
     let calls = publication
         .edges
         .iter()
@@ -799,9 +799,9 @@ pub fn all() -> u8 { ordinary() + crate::exported!() + local!() }
         .find(|unit| unit.path.0 == "src/lib.rs")
         .expect("source unit");
     for (authored, target) in [
-        ("ordinary()", "ordinary"),
-        ("crate::exported!()", "exported/exported"),
-        ("local!()", "local"),
+        ("ordinary()", "#ordinary"),
+        ("crate::exported!()", "/exported#exported"),
+        ("local!()", "#local"),
     ] {
         let start = source.rfind(authored).expect("invocation site");
         let range = TextRange {
@@ -809,7 +809,7 @@ pub fn all() -> u8 { ordinary() + crate::exported!() + local!() }
             end: u64::try_from(start + authored.len()).expect("invocation byte end"),
         };
         assert!(calls.iter().any(|edge| {
-            edge.to.as_str() == format!("{ROOT}/{target}")
+            edge.to.as_str() == format!("{ROOT}{target}")
                 && edge.occurrence.as_ref().is_some_and(|occurrence| {
                     occurrence.unit == unit.unit && occurrence.range == range
                 })
@@ -906,21 +906,21 @@ fn named_macro_imports_keep_the_written_path_and_defining_module() {
             (
                 "src/consumer.rs",
                 "crate::local_export",
-                "definitions/local_export"
+                "definitions#local_export"
             ),
             (
                 "src/consumer.rs",
                 "crate::root_export",
-                "definitions/root_export"
+                "definitions#root_export"
             ),
-            ("src/consumer.rs", "source", "definitions/source"),
-            ("src/consumer.rs", "source", "definitions/source"),
-            ("src/definitions.rs", "hidden", "definitions/hidden"),
-            ("src/definitions.rs", "source", "definitions/source"),
+            ("src/consumer.rs", "source", "definitions#source"),
+            ("src/consumer.rs", "source", "definitions#source"),
+            ("src/definitions.rs", "hidden", "definitions#hidden"),
+            ("src/definitions.rs", "source", "definitions#source"),
         ]
     );
 
-    let root_macro = format!("{ROOT}/definitions/root_export");
+    let root_macro = format!("{ROOT}/definitions#root_export");
     assert!(analysis.semantics.edges().edges().any(|edge| {
         edge.from().as_str() == ROOT
             && edge.to().as_str() == root_macro
@@ -931,9 +931,9 @@ fn named_macro_imports_keep_the_written_path_and_defining_module() {
             && edge.to.as_str() == root_macro
             && edge.kinds == [EdgeKind::Imports]
     }));
-    let before = format!("{ROOT}/consumer/before_shadow");
-    let after = format!("{ROOT}/consumer/after_shadow");
-    let target = format!("{ROOT}/consumer/alias");
+    let before = format!("{ROOT}/consumer#before_shadow");
+    let after = format!("{ROOT}/consumer#after_shadow");
+    let target = format!("{ROOT}/consumer#alias");
     assert!(
         !publication
             .edges
@@ -985,8 +985,8 @@ path='sources/library.rs'
                     end: source.len() as u64,
                 })
     }));
-    for (name, written) in [("top", "top"), ("Thing", "Thing"), ("nested", "nested")] {
-        let target = format!("{ROOT}/{name}");
+    for (suffix, written) in [("#top", "top"), ("#Thing", "Thing"), ("/nested", "nested")] {
+        let target = format!("{ROOT}{suffix}");
         let start = source.find(written).expect("top-level written name") as u64;
         let end = start + written.len() as u64;
         assert!(publication.edges.iter().any(|edge| {
@@ -1003,7 +1003,7 @@ path='sources/library.rs'
         publication
             .edges
             .iter()
-            .all(|edge| { edge.from.as_str() != ROOT || !edge.to.as_str().ends_with("/main") })
+            .all(|edge| { edge.from.as_str() != ROOT || !edge.to.as_str().ends_with("#main") })
     );
     publication.validate_facts().expect("covered publication");
 }
@@ -1075,8 +1075,8 @@ pub fn run() { crate::leaf(); imported(); }
         assert_eq!(actual, expected, "{source}");
     }
     assert!(publication.edges.iter().any(|edge| {
-        edge.from.as_str().ends_with("/call")
-            && edge.to.as_str().ends_with("/leaf")
+        edge.from.as_str().ends_with("#call")
+            && edge.to.as_str().ends_with("#leaf")
             && edge.kinds == [EdgeKind::Calls]
     }));
     assert!(publication.edges.iter().all(|edge| {
@@ -1168,7 +1168,7 @@ pub fn read(clock: &Clock) -> u8 { clock.hour() }
     let analysis = analyze_rust_root(vec![("src/lib.rs", source)], MANIFEST);
     let publication = analysis.publication();
     for name in ["hour", "minute", "with_second"] {
-        let key = format!("/Clock/{name}");
+        let key = format!("#Clock/{name}");
         let declaration = publication
             .declarations
             .iter()
@@ -1185,7 +1185,7 @@ pub fn read(clock: &Clock) -> u8 { clock.hour() }
         assert!(declaration.signature_indices.is_empty());
     }
     for name in ["denied", "absent", "unrelated"] {
-        let key = format!("/Clock/{name}");
+        let key = format!("#Clock/{name}");
         assert!(
             !publication
                 .declarations
@@ -1195,8 +1195,8 @@ pub fn read(clock: &Clock) -> u8 { clock.hour() }
     }
     assert!(publication.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Calls]
-            && edge.from.as_str().ends_with("/read")
-            && edge.to.as_str().ends_with("/Clock/hour")
+            && edge.from.as_str().ends_with("#read")
+            && edge.to.as_str().ends_with("#Clock/hour")
     }));
 }
 
@@ -1230,7 +1230,7 @@ pub fn read(value: &Plain) -> u8 { Reader::from_macro(value) }
     let declaration = publication
         .declarations
         .iter()
-        .find(|row| row.symbol.as_str().ends_with("/Reader/from_macro"))
+        .find(|row| row.symbol.as_str().ends_with("#Reader/from_macro"))
         .expect("written default method");
     let start = usize::try_from(declaration.range.start).expect("fixture range");
     let end = usize::try_from(declaration.range.end).expect("fixture range");
@@ -1245,24 +1245,24 @@ pub fn read(value: &Plain) -> u8 { Reader::from_macro(value) }
         publication
             .declarations
             .iter()
-            .any(|row| { row.symbol.as_str().ends_with("/Restricted/restricted") && !row.public })
+            .any(|row| { row.symbol.as_str().ends_with("#Restricted/restricted") && !row.public })
     );
     assert!(
         publication
             .declarations
             .iter()
-            .any(|row| { row.symbol.as_str().ends_with("/Reader/explicit") })
+            .any(|row| { row.symbol.as_str().ends_with("#Reader/explicit") })
     );
     assert!(publication.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Calls]
-            && edge.from.as_str().ends_with("/read")
+            && edge.from.as_str().ends_with("#read")
             && edge.to == declaration.symbol
     }));
     assert!(
         !publication
             .declarations
             .iter()
-            .any(|row| { row.symbol.as_str().ends_with("/Inactive/hidden") })
+            .any(|row| { row.symbol.as_str().ends_with("#Inactive/hidden") })
     );
 }
 
@@ -1283,13 +1283,13 @@ pub fn call() -> u8 { child::answer() }";
             .declarations
             .iter()
             .find(|row| {
-                row.symbol.as_str().ends_with("/child/answer")
+                row.symbol.as_str().ends_with("/child#answer")
                     && row.unit.as_str().ends_with("/src/child.rs")
             })
             .expect("checked documentation attribute keeps the module path");
         assert!(publication.edges.iter().any(|edge| {
             edge.kinds == [EdgeKind::Calls]
-                && edge.from.as_str().ends_with("/call")
+                && edge.from.as_str().ends_with("#call")
                 && edge.to == declaration.symbol
         }));
     }
@@ -1314,7 +1314,7 @@ pub fn call() { selected::entry(); }";
             .publication()
             .declarations
             .iter()
-            .find(|row| row.symbol.as_str().ends_with("/selected/entry"))
+            .find(|row| row.symbol.as_str().ends_with("/selected#entry"))
             .expect("selected child declaration");
         assert!(declaration.unit.as_str().ends_with(physical));
         assert!(
@@ -1323,7 +1323,7 @@ pub fn call() { selected::entry(); }";
                 .edges
                 .iter()
                 .any(|row| row.kinds == [EdgeKind::Calls]
-                    && row.from.as_str().ends_with("/call")
+                    && row.from.as_str().ends_with("#call")
                     && row.to == declaration.symbol)
         );
     }
@@ -1338,7 +1338,7 @@ pub fn call() { selected::entry(); }";
                 .publication()
                 .declarations
                 .iter()
-                .all(|row| !row.symbol.as_str().ends_with("/selected/entry")),
+                .all(|row| !row.symbol.as_str().ends_with("/selected#entry")),
             "{refused}"
         );
     }
@@ -1402,8 +1402,8 @@ impl Holder { pub fn keep(&self) -> &Self { self } }
         assert_eq!(actual, expected, "{path}");
     }
     assert!(publication.edges.iter().any(|edge| {
-        edge.from.as_str() == format!("{ROOT}/child/touch")
-            && edge.to.as_str() == format!("{ROOT}/check")
+        edge.from.as_str() == format!("{ROOT}/child#touch")
+            && edge.to.as_str() == format!("{ROOT}#check")
             && edge.kinds == [EdgeKind::Calls]
     }));
     let outside = LIBRARY

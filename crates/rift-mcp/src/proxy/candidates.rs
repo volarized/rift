@@ -801,7 +801,7 @@ fn validate_inputs(
             if let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &item.hit.hit {
                 if let Some(id) = &symbol.id {
                     let identity = SymbolIdentity::parse(&id.0)?;
-                    if identity.owner() != owner {
+                    if !identity.matches_owner(owner) {
                         return Err(invalid(
                             "symbol.id",
                             "candidate owner does not match accepted project",
@@ -1015,7 +1015,10 @@ mod tests {
         let id = SymbolIdentity::new(
             SymbolOwner::Local,
             serde_json::from_value(json!("rust")).expect("language"),
-            vec!["fixture".to_owned(), "beacon".to_owned()],
+            rift_protocol::identity::SymbolPath::declaration(
+                vec!["fixture".into()],
+                vec!["beacon".into()],
+            ),
         )
         .expect("modeled logical identity")
         .wire_identity();

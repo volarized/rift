@@ -292,7 +292,8 @@ impl<'a> Supplement<'a> {
             let Ok(callable) = SymbolIdentity::parse(owner.symbol.as_str()) else {
                 continue;
             };
-            if callable.owner() != &publication.owner || callable.language() != &unit.language {
+            if !callable.matches_owner(&publication.owner) || callable.language() != &unit.language
+            {
                 continue;
             }
             let start = usize::try_from(range.start()).unwrap_or(usize::MAX);
@@ -310,11 +311,7 @@ impl<'a> Supplement<'a> {
             if ranges.contains(&(range.start(), range.end())) {
                 continue;
             }
-            let mut qualified = callable.qualified_path().to_vec();
-            qualified.push(component);
-            let Ok(identity) =
-                SymbolIdentity::new(publication.owner.clone(), unit.language.clone(), qualified)
-            else {
+            let Ok(identity) = callable.with_path(callable.path().clone().child(component)) else {
                 continue;
             };
             let symbol = SymbolId::from_identity(&identity);
@@ -392,6 +389,7 @@ impl<'a> Supplement<'a> {
             },
         );
         self.objects.push(Symbol {
+            registry: publication.owner.registry(),
             id: Some(symbol),
             language: unit.language.clone(),
             name: name.to_owned(),

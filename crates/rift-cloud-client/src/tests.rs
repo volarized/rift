@@ -860,9 +860,10 @@ fn package_json(name: &str) -> serde_json::Value {
 
 fn symbol_json(package: &str, suffix: &str) -> serde_json::Value {
     serde_json::json!({
-        "id":format!("rift://symbol/cargo/crates.io/{package}/rust/{package}/{suffix}/demo"),
+        "id":format!("rift://symbol/cargo/{package}/rust/{package}/{suffix}#demo"),
         "kind":"function",
         "language":"rust",
+        "registry":"crates.io",
         "name":"demo",
         "origin":{"location":"dependency","package":package_json(package),"source_kind":"authored"}
     })
@@ -2272,6 +2273,7 @@ fn test_query_term_and_name_bounds_count_characters() {
 fn traversal_request() -> PackageSearchRequest {
     PackageSearchRequest {
         revision: None,
+        registry: None,
         query: None,
         terms: None,
         identifiers: None,
@@ -2363,6 +2365,7 @@ fn empty_search_page_requires_original_captured_view() {
 fn search_request() -> PackageSearchRequest {
     PackageSearchRequest {
         revision: None,
+        registry: None,
         query: Some("demo".to_owned()),
         terms: Some(vec![QueryTerm {
             text: "demo".to_owned(),
@@ -2381,7 +2384,7 @@ fn search_request() -> PackageSearchRequest {
 
 fn symbol_request() -> GetSymbolParams {
     serde_json::from_value(serde_json::json!({
-        "id": "rift://symbol/cargo/crates.io/demo/rust/demo"
+        "id": "rift://symbol/cargo/demo/rust/demo"
     }))
     .expect("canonical symbol request")
 }
@@ -2389,8 +2392,8 @@ fn symbol_request() -> GetSymbolParams {
 fn symbol_result_json(package: &str, suffix: &str) -> serde_json::Value {
     serde_json::json!({
         "outcome": "found", "symbol": {
-            "id": format!("rift://symbol/cargo/crates.io/{package}/rust/{package}"),
-            "language": "rust", "name": package, "kind": "function",
+            "id": format!("rift://symbol/cargo/{package}/rust/{package}"),
+            "language": "rust", "name": package, "kind": "function", "registry": "crates.io",
             "origin": {"location": "dependency", "package": package_json(package), "source_kind": "authored"}
         },
         "revision": format!("rift://revision/cargo/crates.io/{package}@1.0.0"),
@@ -2568,8 +2571,8 @@ async fn source_declaration_batch_refuses_reordering_views_and_whole_batch_missi
 async fn exact_symbol_request_carries_one_immutable_id_and_no_query_selectors() {
     use rift_protocol::read::SymbolId;
     use rift_protocol::symbol_read::{GetSymbolParams, GetSymbolResult};
-    let id = SymbolId::parse("rift://symbol/cargo/crates.io/demo/rust/demo/Thing")
-        .expect("canonical fixture");
+    let id =
+        SymbolId::parse("rift://symbol/cargo/demo/rust/demo/Thing").expect("canonical fixture");
     let request: GetSymbolParams =
         serde_json::from_value(serde_json::json!({"id":id})).expect("request");
     for answer in [
@@ -2968,7 +2971,7 @@ async fn test_hits_accept_the_symbol_identity_package_analysis_mints() {
         value["symbol"]["id"] = serde_json::json!(id);
         serde_json::from_value::<PackageSearchHit>(value).expect("search hit fixture")
     };
-    let minted = "rift://symbol/cargo/crates.io/demo/rust/demo/surface/demo";
+    let minted = "rift://symbol/cargo/demo/rust/demo/surface/demo";
     let candidate = PackageSearchCandidate::try_from(&hit(minted));
     assert!(candidate.is_ok(), "{minted}: {candidate:?}");
     let refused = [
@@ -3177,7 +3180,7 @@ fn generated_read_warning_preserves_bound_and_source_evidence() {
 #[test]
 fn generated_exact_symbol_shapes_keep_shared_requests_and_typed_outcomes() {
     use rift_protocol::symbol_read::{GetSymbolParams, GetSymbolResult};
-    const ID: &str = "rift://symbol/cargo/crates.io/tokio/rust/tokio/Beacon";
+    const ID: &str = "rift://symbol/cargo/tokio/rust/tokio#Beacon";
     let request: GetSymbolParams = serde_json::from_value(json!({
         "id": ID, "include": {"history": true, "documentation": true}, "max_results": 5,
     }))
@@ -3191,6 +3194,7 @@ fn generated_exact_symbol_shapes_keep_shared_requests_and_typed_outcomes() {
         }),
         max_results: Some(request.max_results),
         page: Some(request.page),
+        registry: request.registry.as_ref().map(ToString::to_string),
         revision: request.revision.as_ref().map(ToString::to_string),
     };
     assert_eq!(

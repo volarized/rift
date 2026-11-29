@@ -252,11 +252,11 @@ fn checked_typescript_variance_completes_package_identities_and_preserves_edges(
         })
     };
     for (from, kind, to, text) in [
-        ("/Mid", EdgeKind::Extends, "/Base", "Base"),
-        ("/Leaf", EdgeKind::Extends, "/Mid", "Mid"),
-        ("/Mid", EdgeKind::Contains, "/Mid/value", "value"),
-        ("/Box", EdgeKind::Contains, "/Box/item", "item"),
-        ("/Held", EdgeKind::Contains, "/Held/held", "held"),
+        ("#Mid", EdgeKind::Extends, "#Base", "Base"),
+        ("#Leaf", EdgeKind::Extends, "#Mid", "Mid"),
+        ("#Mid", EdgeKind::Contains, "#Mid/value", "value"),
+        ("#Box", EdgeKind::Contains, "#Box/item", "item"),
+        ("#Held", EdgeKind::Contains, "#Held/held", "held"),
     ] {
         let span = &stored(from, kind, to)
             .expect("retained package edge")
@@ -268,8 +268,8 @@ fn checked_typescript_variance_completes_package_identities_and_preserves_edges(
         let end = usize::try_from(span.end).expect("fixture end");
         assert_eq!(&VARIANCE_SOURCE[start..end], text);
     }
-    assert!(stored("/Held", EdgeKind::HasType, "/T").is_none());
-    assert!(stored("/Held/held", EdgeKind::HasType, "/T").is_none());
+    assert!(stored("#Held", EdgeKind::HasType, "#T").is_none());
+    assert!(stored("#Held/held", EdgeKind::HasType, "#T").is_none());
 }
 
 #[test]

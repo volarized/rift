@@ -855,7 +855,10 @@ mod tests {
         let identity = rift_protocol::identity::SymbolIdentity::new(
             rift_protocol::identity::SymbolOwner::Local,
             document.language().clone(),
-            vec!["fixture".to_owned(), "beacon".to_owned()],
+            rift_protocol::identity::SymbolPath::declaration(
+                vec!["fixture".to_owned()],
+                vec!["beacon".to_owned()],
+            ),
         )
         .expect("canonical fixture identity");
         let identity = rift_core::SymbolId::new(identity.wire_identity()).expect("fixture symbol");

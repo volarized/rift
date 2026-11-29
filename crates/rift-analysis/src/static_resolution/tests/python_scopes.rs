@@ -9,12 +9,11 @@ fn called(body: &str) -> Vec<String> {
     let source = format!("{NAMES}{body}");
     let result = resolution("python", &[("main.py", &source)], &[], WORK_MAX);
     assert!(!result.exhausted);
-    let prefix = "rift://symbol/local/python/main";
     let name = |identity: &str| {
-        identity
-            .trim_start_matches(prefix)
-            .trim_start_matches('/')
-            .to_owned()
+        let identity = rift_protocol::identity::SymbolIdentity::parse(identity)
+            .expect("canonical Python declaration");
+        assert_eq!(identity.path().namespace(), ["main"]);
+        identity.path().declarations().join("/")
     };
     calls(&result, "main.py")
         .map(|call| {
@@ -254,9 +253,9 @@ fn test_python_external_names_follow_the_same_scopes() {
     assert_eq!(
         called,
         [
-            Some("builtins/len"),
-            Some("re/escape"),
-            Some("builtins/len")
+            Some("builtins#len"),
+            Some("re#escape"),
+            Some("builtins#len")
         ]
     );
 }

@@ -8,7 +8,7 @@ use serde_json::json;
 use super::publication;
 use crate::analyzer::PackagePublication;
 
-const ECHO: &str = "rift://symbol/pypi/pypi.org/click/python/click/core/echo";
+const ECHO: &str = "rift://symbol/pypi/click/python/click/core#echo";
 
 fn click() -> PackagePublication {
     publication(

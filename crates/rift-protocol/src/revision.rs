@@ -5,7 +5,9 @@ use std::fmt;
 use rift_error::{RiftError, errors};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::identity::{SYMBOL_ID_BYTES_MAX, SymbolOwner, parse_release_owner};
+use crate::identity::{
+    Registry, SYMBOL_ID_BYTES_MAX, SymbolIdentity, SymbolOwner, parse_release_owner,
+};
 use crate::read::RevisionId;
 
 /// Prefix shared by every revision IRI.
@@ -187,6 +189,22 @@ impl Revision {
         match &self.0 {
             Point::Release(release, _) => release == owner,
             Point::Commit(_) | Point::Tree(_) => owner.is_local(),
+            Point::Reference(_) => false,
+        }
+    }
+
+    /// Tests whether this revision answers a symbol address and an optional defining registry.
+    #[must_use]
+    pub fn answers_for_symbol(&self, symbol: &SymbolIdentity, registry: Option<&Registry>) -> bool {
+        match &self.0 {
+            Point::Release(owner, _) => {
+                symbol.matches_owner(owner)
+                    && registry.is_none_or(|registry| {
+                        matches!(owner, SymbolOwner::Package { registry: name, .. }
+                            if name == registry.as_str())
+                    })
+            }
+            Point::Commit(_) | Point::Tree(_) => registry.is_none() && symbol.owner().is_local(),
             Point::Reference(_) => false,
         }
     }

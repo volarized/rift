@@ -753,7 +753,8 @@ impl<'source> Index<'source> {
         let file = self.files.get(path)?;
         let bindings = file.python_held_bindings(name);
         if bindings.is_empty() {
-            let module = file.qualified_target(".")?.admitted_path()?.join(".");
+            let identity = file.qualified_target(".")?.admitted_identity()?;
+            let module = super::importable_namespace(identity.path())?.join(".");
             return self.python_module_target(&format!("{module}.{name}"));
         }
         let imported = bindings.iter().copied().any(imports);

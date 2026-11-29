@@ -50,6 +50,7 @@ fn open_identity(service: &ReadService) -> TestResult<SymbolId> {
 fn request(id: SymbolId) -> GetSymbolParams {
     GetSymbolParams {
         id,
+        registry: None,
         include: GetSymbolInclude {
             documentation: true,
             ..GetSymbolInclude::default()

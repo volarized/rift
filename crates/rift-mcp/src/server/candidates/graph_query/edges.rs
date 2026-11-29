@@ -9,11 +9,11 @@ use rift_protocol::edge_read::{
     EdgeInclude, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult, EdgeSelection,
     QueryOccurrence,
 };
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{Registry, SymbolAddressOwner, SymbolIdentity, SymbolOwner};
 use rift_protocol::read::{
     EdgeKind, PackageIdentity, ReadWarning, RuntimeIdentity, Symbol, SymbolId, TraversalDirection,
 };
-use rift_protocol::revision::Revision;
+use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
 use rift_search::sparql::{
@@ -35,6 +35,13 @@ use inventory::InventoryRead;
 const REQUESTS_MAX: u64 = 64;
 const RECORDS_MAX: u64 = 10_000;
 
+struct RemoteRevision {
+    registry: Option<Registry>,
+    iri: RevisionIri,
+}
+
+type RemoteRevisions = BTreeMap<SymbolAddressOwner, Option<RemoteRevision>>;
+
 #[derive(Default)]
 pub(super) struct AcquiredAdjacency {
     pages: Vec<(EdgeSearchPage, SymbolRelation)>,
@@ -44,7 +51,7 @@ pub(super) struct AcquiredAdjacency {
     captured_inventory: Option<rift_search::sparql::SemanticInventory>,
     named_package_symbols: BTreeMap<SymbolId, (Symbol, RevisionIri)>,
     installed: BTreeMap<SymbolId, Arc<InstalledTarget>>,
-    revisions: BTreeMap<SymbolOwner, RevisionIri>,
+    revisions: RemoteRevisions,
     view: Option<CapturedView>,
     warnings: Vec<ReadWarning>,
     incomplete: bool,
@@ -423,16 +430,21 @@ impl AcquiredAdjacency {
             for item in &page.symbols {
                 if let Some(symbol) = &item.symbol.id {
                     let identity = SymbolIdentity::parse(symbol.as_str())?;
-                    let revision = self
-                        .revisions
-                        .get(identity.owner())
-                        .ok_or_else(coverage_failure)?;
+                    let revision = self.remote_revision(&identity)?;
+                    if item
+                        .symbol
+                        .registry
+                        .as_ref()
+                        .is_some_and(|registry| Some(registry) != revision.registry.as_ref())
+                    {
+                        return Err(coverage_failure());
+                    }
                     dataset.insert(GraphFact::SymbolDetails {
                         address: SymbolAddress::Established(symbol),
                         name: &item.symbol.name,
                         kind: &item.symbol.kind.0,
                         language: &item.symbol.language,
-                        revision,
+                        revision: &revision.iri,
                     })?;
                 }
             }
@@ -474,6 +486,14 @@ impl AcquiredAdjacency {
         }
         Ok(())
     }
+
+    fn remote_revision(&self, identity: &SymbolIdentity) -> Result<&RemoteRevision, RiftError> {
+        self.revisions
+            .get(identity.owner())
+            .and_then(Option::as_ref)
+            .ok_or_else(coverage_failure)
+    }
+
     fn admit_references(&mut self, seed: &SymbolId, occurrences: Vec<QueryOccurrence>) {
         for occurrence in occurrences {
             if let Some(caller) = &occurrence.enclosing {
@@ -502,6 +522,23 @@ impl AcquiredAdjacency {
             .ok_or_else(coverage_failure)?;
         self.partial |= page.groups.iter().any(|group| !group.complete);
         for group in &page.groups {
+            let endpoints = group
+                .edges
+                .iter()
+                .flat_map(|record| [&record.edge.from, &record.edge.to])
+                .chain(group.occurrences.iter().flat_map(|record| {
+                    std::iter::once(&record.occurrence.target).chain(&record.occurrence.enclosing)
+                }));
+            for endpoint in endpoints {
+                let identity = SymbolIdentity::parse(endpoint.as_str())?;
+                if self
+                    .revisions
+                    .get(identity.owner())
+                    .is_some_and(Option::is_none)
+                {
+                    return Err(coverage_failure());
+                }
+            }
             let records: BTreeSet<_> = group
                 .edges
                 .iter()
@@ -1256,13 +1293,8 @@ impl<'request> AdjacencyWalk<'request> {
         for seeds in remote_seeds.chunks(seeds_max) {
             let remote = self.remote.as_ref().ok_or_else(coverage_failure)?;
             for seed in seeds {
-                if !self
-                    .acquired
-                    .revisions
-                    .contains_key(SymbolIdentity::parse(seed.as_str())?.owner())
-                {
-                    return Err(coverage_failure());
-                }
+                self.acquired
+                    .remote_revision(&SymbolIdentity::parse(seed.as_str())?)?;
             }
             let request = EdgeSearchRequest {
                 edges: EdgeSelection {
@@ -1423,12 +1455,13 @@ struct RemoteSelection {
 struct ExactDomain {
     packages: Vec<PackageIdentity>,
     runtimes: Vec<RuntimeIdentity>,
-    revisions: BTreeMap<SymbolOwner, RevisionIri>,
+    revisions: RemoteRevisions,
     complete: bool,
 }
 
 fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDomain, RiftError> {
-    let mut entries = BTreeMap::<SymbolOwner, Option<(String, Option<PackageIdentity>)>>::new();
+    let mut entries =
+        BTreeMap::<SymbolAddressOwner, Option<(Revision, Option<PackageIdentity>)>>::new();
     let mut complete = !context.is_degraded();
     for entry in context.entries() {
         if entry.availability != rift_protocol::dependencies::PackageAvailability::Canonical {
@@ -1466,15 +1499,16 @@ fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDom
             };
             (package.owner()?, Some(package))
         };
-        match entries.entry(owner) {
+        let revision = Revision::release(&owner, version)?;
+        match entries.entry(owner.address_owner()) {
             std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(Some((version.clone(), package)));
+                slot.insert(Some((revision, package)));
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
                 if slot
                     .get()
                     .as_ref()
-                    .is_some_and(|(previous, _)| previous != version)
+                    .is_some_and(|(previous, _)| previous != &revision)
                 {
                     slot.insert(None);
                 }
@@ -1482,23 +1516,30 @@ fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDom
         }
     }
     let mut domain = ExactDomain::default();
-    for (owner, selection) in entries {
-        let Some((version, package)) = selection else {
+    for (address, selection) in entries {
+        let Some((revision, package)) = selection else {
             complete = false;
+            domain.revisions.insert(address, None);
             continue;
         };
-        let revision = Revision::release(&owner, &version)?;
+        let RevisionPoint::Release(owner, version) = revision.point() else {
+            return Err(coverage_failure());
+        };
         if let Some(package) = package {
             domain.packages.push(package);
-        } else if let SymbolOwner::Runtime { runtime } = &owner {
+        } else if let SymbolOwner::Runtime { runtime } = owner {
             domain.runtimes.push(RuntimeIdentity {
                 runtime: runtime.clone(),
-                version,
+                version: version.to_owned(),
             });
         }
-        domain
-            .revisions
-            .insert(owner, RevisionIri::parse(&revision.to_string())?);
+        domain.revisions.insert(
+            address,
+            Some(RemoteRevision {
+                registry: owner.registry(),
+                iri: RevisionIri::parse(&revision.to_string())?,
+            }),
+        );
     }
     domain.complete = complete;
     Ok(domain)
@@ -1540,8 +1581,54 @@ pub(super) fn coverage_failure() -> RiftError {
 #[cfg(test)]
 mod budget_tests {
     use super::{
-        AcquisitionBudget, EdgeReadLimits, RECORDS_MAX, REQUESTS_MAX, charge_records, claim_request,
+        AcquiredAdjacency, AcquisitionBudget, EdgeReadLimits, RECORDS_MAX, REQUESTS_MAX,
+        SymbolIdentity, charge_records, claim_request, exact_domain,
     };
+
+    #[test]
+    fn remote_adjacency_refuses_a_symbol_address_shared_by_two_registries() {
+        use rift_dependency::DependencyContext;
+        use rift_protocol::dependencies::RequestedPackage;
+
+        let requested = |registry: &str| RequestedPackage {
+            manager: "npm".to_owned(),
+            registry: Some(registry.to_owned()),
+            name: "@scope/parser".to_owned(),
+            version: Some("1.0.0".to_owned()),
+        };
+        let public = requested("npmjs.org");
+        let other = requested("registry.example/npm");
+        let symbol = SymbolIdentity::parse(
+            "rift://symbol/npm/@scope/parser/typescript/@scope/parser/sub#default",
+        )
+        .expect("canonical package symbol");
+        let workspace = DependencyContext::default();
+        let unique = exact_domain(&workspace.with_requested(std::slice::from_ref(&public), 2))
+            .expect("exact package domain");
+        assert!(unique.complete);
+        let acquired = AcquiredAdjacency {
+            revisions: unique.revisions,
+            ..AcquiredAdjacency::default()
+        };
+        assert_eq!(
+            acquired
+                .remote_revision(&symbol)
+                .expect("exact release")
+                .iri
+                .as_str(),
+            "rift://revision/npm/npmjs.org/@scope/parser@1.0.0"
+        );
+
+        let ambiguous = exact_domain(&workspace.with_requested(&[public, other], 2))
+            .expect("ambiguous package domain");
+        assert!(!ambiguous.complete);
+        assert!(ambiguous.packages.is_empty());
+        let acquired = AcquiredAdjacency {
+            revisions: ambiguous.revisions,
+            ..AcquiredAdjacency::default()
+        };
+        assert!(acquired.remote_revision(&symbol).is_err());
+    }
 
     fn budget() -> EdgeReadLimits {
         EdgeReadLimits {

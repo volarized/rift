@@ -64,6 +64,15 @@ def write_client(destination: Path) -> None:
     # oas3-gen leaves these u64 bounds unsuffixed. validator also records each as an
     # error parameter, where Rust otherwise infers i32 and refuses the literal.
     source = destination.read_text(encoding="utf-8")
+    marker = "pub enum RegistryFilter {"
+    registry = source.index(marker)
+    start = source.rindex("#[derive(", 0, registry)
+    end = source.index("\n}", registry) + 2
+    source = (
+        source[:start]
+        + "pub type RegistryFilter = rift_protocol::identity::RegistryFilter;"
+        + source[end:]
+    )
     destination.write_text(
         source.replace(f"//! Source: {source_contract}", f"//! Source: {OPENAPI}")
         .replace(

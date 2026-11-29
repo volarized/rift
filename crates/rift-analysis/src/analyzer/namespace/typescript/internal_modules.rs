@@ -314,11 +314,9 @@ fn held_modules(prepared: &PreparedNamespace) -> BTreeMap<(String, String), Opti
             let Ok(identity) = SymbolIdentity::parse(anchor.as_str()) else {
                 continue;
             };
-            let Some(module) = identity.qualified_path().first() else {
-                continue;
-            };
+            let module = identity.path().specifier();
             modules
-                .entry((identity.language().name.clone(), module.clone()))
+                .entry((identity.language().name.clone(), module))
                 .and_modify(|holder: &mut Option<String>| {
                     if holder.as_deref() != Some(path) {
                         *holder = None;

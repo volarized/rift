@@ -313,8 +313,8 @@ pub(super) fn checked_units<'a>(
             let identity = SymbolIdentity::parse(id.as_str()).ok()?;
             (object.language.name == "rust"
                 && object.kinds.contains(&SymbolKind::Callable)
-                && identity.owner() == &publication.owner)
-                .then_some((id, object))
+                && identity.matches_owner(&publication.owner))
+            .then_some((id, object))
         })
         .collect::<BTreeMap<_, _>>();
     let mut declarations = BTreeMap::new();
@@ -439,8 +439,8 @@ pub fn combine(left: Counter, right: Counter) -> Counter {
         let [edge] = selected.edges.as_slice() else {
             panic!("one checked operator call: {selected:?}");
         };
-        assert!(edge.from.as_str().ends_with("/combine"));
-        assert!(edge.to.as_str().ends_with("/Counter/add"));
+        assert!(edge.from.as_str().ends_with("#combine"));
+        assert!(edge.to.as_str().ends_with("#Counter/add"));
         assert_eq!(edge.provider, EdgeProvider::Lsp);
         assert_eq!(edge.kinds, [EdgeKind::Calls]);
         assert_eq!(

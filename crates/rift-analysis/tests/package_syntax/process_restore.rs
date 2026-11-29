@@ -333,14 +333,7 @@ fn restored_facts_in_child() {
     for declaration in &restored.publication().declarations {
         let identity = rift_protocol::identity::SymbolIdentity::parse(&declaration.symbol.0)
             .expect("current canonical identity");
-        assert_eq!(
-            identity.owner(),
-            &rift_protocol::identity::SymbolOwner::Package {
-                manager: "cargo".into(),
-                registry: "crates.io".into(),
-                name: "beacon".into(),
-            }
-        );
+        assert!(identity.matches_owner(&restored.publication().owner));
         assert_eq!(
             restored.publication().revision.to_string(),
             "rift://revision/cargo/crates.io/beacon@2.0.0"

@@ -33,34 +33,48 @@ pub(super) fn validate_page(
             .clone()
             .ok_or_else(|| invalid("edge symbol identity is absent"))?;
         let identity = SymbolIdentity::parse(id.as_str())?;
-        let owner = identity.owner();
         let origin = &symbol.symbol.origin;
-        let version = versions.get(owner).copied().or_else(|| {
-            origin
-                .package
-                .as_ref()
-                .map(|package| package.version.as_str())
-                .or_else(|| {
-                    origin
-                        .runtime
-                        .as_ref()
-                        .map(|runtime| runtime.version.as_str())
-                })
+        let package = origin.package.as_ref();
+        let runtime = origin.runtime.as_ref();
+        let origin_owner = package
+            .map(rift_protocol::read::PackageIdentity::owner)
+            .or_else(|| runtime.map(rift_protocol::read::RuntimeIdentity::owner))
+            .transpose()?;
+        let explicit_owner = origin_owner.or_else(|| {
+            identity
+                .owner()
+                .with_registry(symbol.symbol.registry.as_ref())
+                .ok()
         });
+        let mut candidates = versions
+            .keys()
+            .filter(|owner| identity.matches_owner(owner));
+        let owner = explicit_owner
+            .or_else(|| {
+                let first = candidates.next()?;
+                candidates.next().is_none().then(|| first.clone())
+            })
+            .filter(|owner| identity.matches_owner(owner))
+            .ok_or_else(|| invalid("edge symbol has no unique defining owner"))?;
+        let version = versions
+            .get(&owner)
+            .copied()
+            .or_else(|| package.map(|package| package.version.as_str()))
+            .or_else(|| runtime.map(|runtime| runtime.version.as_str()));
         let synthetic = symbol.declarations.is_empty()
             && origin.source_kind == SourceKind::Synthetic
             && origin.location.is_none()
-            && origin.package.is_none()
-            && origin.runtime.is_none();
+            && package.is_none()
+            && runtime.is_none();
         if identity.language() != &symbol.symbol.language
-            || !(synthetic || crate::symbol::valid_origin(origin, owner, version))
+            || !(synthetic || crate::symbol::valid_origin(origin, &owner, version))
             || u64::try_from(symbol.declarations.len()).map_or(true, |len| len > PAGE_LIMIT_MAX)
             || !symbol.declarations.iter().all(|declaration| {
                 declaration.is_valid_for(&symbol.symbol)
-                    && crate::symbol::valid_origin(&declaration.origin, owner, version)
+                    && crate::symbol::valid_origin(&declaration.origin, &owner, version)
                     && declaration.unit.as_ref().is_some_and(|unit| {
                         parse_source_unit_identity(unit.as_str())
-                            .is_ok_and(|(owner, _)| owner.as_ref() == Some(identity.owner()))
+                            .is_ok_and(|(physical, _)| physical.as_ref() == Some(&owner))
                     })
             })
         {

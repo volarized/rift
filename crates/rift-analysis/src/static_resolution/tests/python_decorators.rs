@@ -25,12 +25,12 @@ fn test_python_bare_decorators_call_their_resolved_targets() {
         })
         .collect::<Vec<_>>();
     for expected in [
-        (Some("main/bare"), "decorate", Some("main/decorate")),
-        (Some("main/called"), "decorate()", Some("main/decorate")),
-        (Some("main/stacked"), "Wrap", Some("main/Wrap")),
-        (Some("main/stacked"), "decorate", Some("main/decorate")),
-        (Some("main/Dotted"), "helpers.mark", Some("helpers/mark")),
-        (Some("main/Owner/method"), "decorate", Some("main/decorate")),
+        (Some("main#bare"), "decorate", Some("main#decorate")),
+        (Some("main#called"), "decorate()", Some("main#decorate")),
+        (Some("main#stacked"), "Wrap", Some("main#Wrap")),
+        (Some("main#stacked"), "decorate", Some("main#decorate")),
+        (Some("main#Dotted"), "helpers.mark", Some("helpers#mark")),
+        (Some("main#Owner/method"), "decorate", Some("main#decorate")),
     ] {
         assert!(observed.contains(&expected), "{expected:?}\n{observed:?}");
     }

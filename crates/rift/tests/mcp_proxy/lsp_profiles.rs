@@ -189,13 +189,11 @@ async fn named_missing_read(
 ) -> TestResult {
     let found = &hit.id;
     let identity = SymbolIdentity::parse(found.as_str())?;
-    let mut path = identity.qualified_path().to_vec();
-    "beacpn".clone_into(path.last_mut().ok_or("symbol path absent")?);
-    let missing = rift_protocol::read::SymbolId::from_identity(&SymbolIdentity::new(
-        identity.owner().clone(),
-        identity.language().clone(),
-        path,
-    )?);
+    let mut declarations = identity.path().declarations().to_vec();
+    "beacpn".clone_into(declarations.last_mut().ok_or("symbol declaration absent")?);
+    let missing = rift_protocol::read::SymbolId::from_identity(
+        &identity.with_path(identity.path().with_declarations(declarations))?,
+    );
     for _ in 0..2 {
         let arguments = json!({"id":missing});
         let response = within(

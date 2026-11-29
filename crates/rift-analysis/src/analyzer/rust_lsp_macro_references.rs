@@ -193,7 +193,7 @@ fn macro_targets<'a>(
         .filter_map(|object| {
             let identity = object.id.as_ref()?;
             let owner = SymbolIdentity::parse(identity.as_str()).ok()?;
-            (owner.owner() == &publication.owner
+            (owner.matches_owner(&publication.owner)
                 && object.language.name == "rust"
                 && matches!(
                     object.kind.0.as_str(),
@@ -659,42 +659,42 @@ pub fn unrelated() -> u8 {
                 "Node::Leaf { value: 7",
                 "define!(Node",
                 "Node",
-                "/Node",
+                "#Node",
                 EdgeKind::References,
             ),
             (
                 "Node::Leaf { value: 7",
                 "define!(Node { Leaf",
                 "Leaf",
-                "/Node/Leaf",
+                "#Node/Leaf",
                 EdgeKind::References,
             ),
             (
                 "Node::Leaf { value: 7",
                 "Leaf { value: u8",
                 "value",
-                "/Node/Leaf/value",
+                "#Node/Leaf/value",
                 EdgeKind::Writes,
             ),
             (
                 "Node::Count(1)",
                 "value: u8 }, Count",
                 "Count",
-                "/Node/Count",
+                "#Node/Count",
                 EdgeKind::Calls,
             ),
             (
                 "Node::Leaf { value: written",
                 "Leaf { value: u8",
                 "value",
-                "/Node/Leaf/value",
+                "#Node/Leaf/value",
                 EdgeKind::Reads,
             ),
             (
                 "Node::Count(value)",
                 "value: u8 }, Count",
                 "Count",
-                "/Node/Count",
+                "#Node/Count",
                 EdgeKind::References,
             ),
         ];
@@ -710,7 +710,7 @@ pub fn unrelated() -> u8 {
         for ((_, _, _, target, role), (edge, row)) in
             written.into_iter().zip(checked.edges.iter().zip(observed))
         {
-            assert!(edge.from.as_str().ends_with("/use_nodes"));
+            assert!(edge.from.as_str().ends_with("#use_nodes"));
             assert!(edge.to.as_str().ends_with(target));
             assert_eq!(edge.kinds, [role]);
             let occurrence = edge.occurrence.as_ref().expect("exact occurrence");
@@ -731,7 +731,7 @@ pub fn unrelated() -> u8 {
         assert_eq!(capped.edges, checked.edges[..1]);
         assert_eq!(capped.dropped_at_limit, written.len() - 1);
         assert!(publication.edges.iter().any(|edge| {
-            edge.to.as_str().ends_with("/Ordinary/Plain/value")
+            edge.to.as_str().ends_with("#Ordinary/Plain/value")
                 && edge.kinds.contains(&EdgeKind::Writes)
         }));
         publication
@@ -854,9 +854,9 @@ pub fn unrelated() -> u8 {
         for (edge, (row, suffix)) in report
             .edges
             .iter()
-            .zip([(base, "/BASE"), (slot, "/Board/SLOT")])
+            .zip([(base, "#BASE"), (slot, "#Board/SLOT")])
         {
-            assert!(edge.from.as_str().ends_with("/use_constants"));
+            assert!(edge.from.as_str().ends_with("#use_constants"));
             assert!(edge.to.as_str().ends_with(suffix));
             assert_eq!(edge.kinds, [EdgeKind::References]);
             let occurrence = edge.occurrence.as_ref().expect("original use");
@@ -986,7 +986,7 @@ pub fn unrelated() -> u8 {
             .iter()
             .zip([(EdgeKind::Writes, write), (EdgeKind::Reads, read)])
         {
-            assert!(edge.to.as_str().ends_with("/Node/Leaf/value"));
+            assert!(edge.to.as_str().ends_with("#Node/Leaf/value"));
             assert_eq!(edge.kinds, [role]);
             let span = edge.occurrence.as_ref().expect("original field token");
             assert_eq!(

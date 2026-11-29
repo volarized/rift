@@ -27,32 +27,33 @@ type Package = { manager: string; registry: string; name: string; version?: stri
 
 const ITOA: Package = { manager: "cargo", registry: "crates.io", name: "itoa", version: "1.0.18" };
 const ITOA_REVISION = "rift://revision/cargo/crates.io/itoa@1.0.18";
-const ITOA_BUFFER = "rift://symbol/cargo/crates.io/itoa/rust/itoa/Buffer";
+const ITOA_BUFFER = "rift://symbol/cargo/itoa/rust/itoa#Buffer";
 
 /**
  * A ranked search of one package's symbols. The global index answers a search
  * for the packages it names: each entry carries its `registry`, and one without
  * a `version` reads the newest collected release.
  */
-function symbolSearch(text: string, target: Package, projection = "?symbol ?name"): string {
+function symbolSearch(text: string, target: Package, projection = "?id ?registry ?name"): string {
   const source = projection.includes("?source") ? " :source ?source;" : "";
   return `SELECT ${projection} {
   SERVICE :search {
     ?hit :query "${text}"; :target "symbol"; :scope "global";
          :packages '${JSON.stringify([target])}'^^rdf:JSON;
          :symbol ?symbol;${source} :index ?index .
-    ?symbol :name ?name
+    ?symbol :id ?id; :registry ?registry; :name ?name
   }
 }
 ORDER BY ?index
 LIMIT 5`;
 }
 
-const PATTERN_SEARCH = `SELECT ?symbol ?source {
+const PATTERN_SEARCH = `SELECT ?id ?registry ?source {
   SERVICE :search {
     ?hit :pattern "pub fn format"; :target "symbol"; :scope "global";
          :packages '${JSON.stringify([ITOA])}'^^rdf:JSON;
-         :symbol ?symbol; :source ?source
+         :symbol ?symbol; :source ?source .
+    ?symbol :id ?id; :registry ?registry
   }
 }
 LIMIT 5`;
@@ -77,7 +78,7 @@ export const GLOBAL_EXAMPLES: Record<string, ToolExample[]> = {
     },
     {
       label: "Symbols with source",
-      arguments: { query: symbolSearch("Buffer", ITOA, "?symbol ?name ?source") },
+      arguments: { query: symbolSearch("Buffer", ITOA, "?id ?registry ?name ?source") },
     },
     { label: "Regex match", arguments: { query: PATTERN_SEARCH } },
     {
@@ -109,13 +110,14 @@ export const GLOBAL_EXAMPLES: Record<string, ToolExample[]> = {
     {
       label: "Python class",
       arguments: {
-        id: "rift://symbol/pypi/pypi.org/requests/python/requests/sessions/Session",
+        id: "rift://symbol/pypi/requests/python/requests/sessions#Session",
+        registry: "pypi.org",
         include: ["documentation"],
       },
     },
     {
       label: "Node runtime",
-      arguments: { id: "rift://symbol/stdlib/node/javascript/fs/readFile" },
+      arguments: { id: "rift://symbol/stdlib/node/javascript/fs#readFile" },
     },
   ],
   facets: [
@@ -130,7 +132,8 @@ export const GLOBAL_EXAMPLES: Record<string, ToolExample[]> = {
     {
       label: "Python method",
       arguments: {
-        symbol: "rift://symbol/pypi/pypi.org/requests/python/requests/sessions/Session/get",
+        symbol: "rift://symbol/pypi/requests/python/requests/sessions#Session/get",
+        registry: "pypi.org",
       },
     },
   ],
@@ -143,7 +146,8 @@ export const GLOBAL_EXAMPLES: Record<string, ToolExample[]> = {
     {
       label: "Python method",
       arguments: {
-        symbol: "rift://symbol/pypi/pypi.org/requests/python/requests/sessions/Session/get",
+        symbol: "rift://symbol/pypi/requests/python/requests/sessions#Session/get",
+        registry: "pypi.org",
       },
     },
     {

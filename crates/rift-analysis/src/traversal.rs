@@ -136,7 +136,10 @@ mod tests {
         let identity = SymbolIdentity::new(
             SymbolOwner::Local,
             Language::from_identity_segment("rust").expect("fixture language"),
-            vec!["beacon".to_owned(), name.to_owned()],
+            rift_protocol::identity::SymbolPath::declaration(
+                vec!["beacon".to_owned()],
+                vec![name.to_owned()],
+            ),
         )
         .expect("fixture identity");
         SymbolId::new(identity.wire_identity()).expect("checked identity")

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use rift_core::{ProjectPath, SymbolId};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolIdentity, SymbolOwner, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
     ByteRange, LogicalDeclaration, ScopedIdentityAnchors, SyntaxExportKind, SyntaxFacts,
@@ -250,7 +250,7 @@ fn prepare_anchors(
         prepared.unresolved_exports |= previous != &anchors;
         return previous == &anchors;
     }
-    let (exports, unresolved) = export_bindings(input, file, module, &anchors);
+    let (exports, unresolved) = export_bindings(file, module, &anchors);
     if !scoped.is_empty() {
         prepared
             .scoped_anchors
@@ -316,10 +316,7 @@ fn place_scoped_function_parameters(
         let Ok(owner) = SymbolIdentity::parse(identity.as_str()) else {
             continue;
         };
-        let mut path = owner.qualified_path().to_vec();
-        path.push(parameter.name.clone());
-        let Ok(identity) =
-            SymbolIdentity::new(owner.owner().clone(), owner.language().clone(), path)
+        let Ok(identity) = owner.with_path(owner.path().clone().child(parameter.name.clone()))
         else {
             continue;
         };
@@ -334,7 +331,6 @@ fn place_scoped_function_parameters(
 
 /// Resolves same-module aliases through recorded declaration and export facts.
 fn export_bindings(
-    input: &NamespaceInput<'_>,
     file: &SelectedFile<'_>,
     module: &str,
     anchors: &BTreeMap<String, SymbolId>,
@@ -342,6 +338,7 @@ fn export_bindings(
     let Some(bindings) = file.syntax.export_bindings() else {
         return (Vec::new(), true);
     };
+    let module = SymbolPath::module_specifier(module, Vec::new());
     let mut exports = Vec::new();
     let mut unresolved = false;
     let targets = declaration_targets(file.syntax, anchors);
@@ -384,20 +381,30 @@ fn export_bindings(
             unresolved = true;
             continue;
         };
-        let mut path = target_identity.qualified_path().to_vec();
-        if binding.container.is_some() && path.last() == Some(&name) {
+        let target_path = target_identity.path();
+        let declarations = target_path.declarations();
+        if binding.container.is_some()
+            && declarations
+                .last()
+                .map_or_else(|| target_path.specifier() == name, |last| last == &name)
+        {
             // A declaration of an ambient module exports its own name.
             continue;
         }
-        if path.first().map(String::as_str) != Some(module) || path.pop().is_none() {
+        let Some((_, containers)) = declarations.split_last().filter(|_| {
+            target_path.is_file() == module.is_file()
+                && target_path.namespace() == module.namespace()
+        }) else {
             unresolved = true;
             continue;
-        }
-        path.push(name.clone());
-        let Some(identity) =
-            SymbolIdentity::new(input.owner().clone(), file.syntax.language().clone(), path)
-                .ok()
-                .and_then(|identity| SymbolId::new(identity.wire_identity()).ok())
+        };
+        let path = target_path
+            .with_declarations(containers.to_vec())
+            .child(name.clone());
+        let Some(identity) = target_identity
+            .with_path(path)
+            .ok()
+            .and_then(|identity| SymbolId::new(identity.wire_identity()).ok())
         else {
             unresolved = true;
             continue;
@@ -1618,13 +1625,14 @@ fn declaration_anchors_with_public(
 ) -> BTreeMap<String, SymbolId> {
     let syntax = file.syntax;
     let source = file.source;
-    let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if let Some(module) = module {
+    let module = module.map(|name| SymbolPath::module_specifier(name, Vec::new()));
+    let mut paths = BTreeMap::<String, SymbolPath>::new();
+    if let Some(module) = &module {
         // An export assignment whose name a module-scope declaration takes is declared
         // under `exports`, the module's own object.
         paths.insert(
             EXPORTS_NAME.to_owned(),
-            vec![module.to_owned(), EXPORTS_NAME.to_owned()],
+            module.clone().child(EXPORTS_NAME.to_owned()),
         );
     }
     let mut anchors = BTreeMap::new();
@@ -1668,19 +1676,25 @@ fn declaration_anchors_with_public(
         let literal = declared_module_name(symbol, source);
         let parameter_scope = supplemental_parameter_scope(symbol);
         let Some(mut path) = literal
-            .as_ref()
-            .map(|name| vec![name.clone()])
-            .or_else(|| container_path(symbol, &paths, module))
+            .as_deref()
+            .map(|name| SymbolPath::module_specifier(name, Vec::new()))
+            .or_else(|| {
+                match &symbol.container {
+                    Some(container) => paths.get(container),
+                    None => module.as_ref(),
+                }
+                .cloned()
+            })
         else {
             continue;
         };
         if let Some(scope) = parameter_scope {
-            path.push(scope.to_owned());
+            path = path.child(scope.to_owned());
         } else if symbol.qualified_name != defining_name(symbol) {
             continue;
         }
         if literal.is_none() {
-            path.push(symbol.name.clone());
+            path = path.child(symbol.name.clone());
         }
         let Ok(identity) = SymbolIdentity::new(
             input.owner().clone(),
@@ -1696,11 +1710,8 @@ fn declaration_anchors_with_public(
     }
     let mut anchors = super::retain_valid_declarations(input, file, anchors);
     if let Some(module) = module
-        && let Ok(identity) = SymbolIdentity::new(
-            input.owner().clone(),
-            syntax.language().clone(),
-            vec![module.to_owned()],
-        )
+        && let Ok(identity) =
+            SymbolIdentity::new(input.owner().clone(), syntax.language().clone(), module)
         && let Ok(identity) = SymbolId::new(identity.wire_identity())
     {
         anchors.insert(".".to_owned(), identity);
@@ -1835,17 +1846,6 @@ fn export_container(symbol: &SyntaxSymbol) -> Option<&str> {
         .container
         .as_deref()
         .filter(|container| *container != EXPORTS_NAME)
-}
-
-fn container_path(
-    symbol: &SyntaxSymbol,
-    paths: &BTreeMap<String, Vec<String>>,
-    module: Option<&str>,
-) -> Option<Vec<String>> {
-    match &symbol.container {
-        Some(container) => paths.get(container).cloned(),
-        None => module.map(|module| vec![module.to_owned()]),
-    }
 }
 
 #[cfg(test)]

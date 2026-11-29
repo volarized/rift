@@ -414,8 +414,13 @@ impl RiftProxy {
             })
             .map(rift_protocol::identity::SymbolIdentity::parse)
             .transpose()?
-            .map(|identity| identity.owner().clone())
-            .filter(SymbolOwner::is_local);
+            .and_then(|identity| {
+                identity
+                    .owner()
+                    .is_local()
+                    .then(|| identity.owner().with_registry(None).ok())
+                    .flatten()
+            });
         let scope = arguments
             .get("scope")
             .map(|value| serde_json::from_value::<rift_protocol::read::SearchScope>(value.clone()))
@@ -441,7 +446,10 @@ impl RiftProxy {
                 .fail();
         }
         let selected = scope_owner.or(identity_owner);
-        match selected.as_ref().and_then(identity::backend_key) {
+        match selected
+            .as_ref()
+            .and_then(|owner| identity::backend_key(&owner.address_owner()))
+        {
             Some(name) => {
                 if matches!(scope, Some(rift_protocol::read::SearchScope::Global))
                     || (traversal.is_none()
@@ -3454,7 +3462,7 @@ mod tests {
                     assert!(matches!(pattern, "beacon" | "partial"));
                     let answer: rift_protocol::search_read::SearchReadResult = serde_json::from_value(json!({
                         "results": [{"hit":{"target":"symbol", "symbol":{
-                            "id":"rift://symbol/local/rust/app/beacon", "language":"rust", "name":"beacon", "kind":"function"
+                            "id":"rift://symbol/local/rust/app#beacon", "language":"rust", "name":"beacon", "kind":"function"
                         }}, "path":"lib.rs", "source":"fn beacon() {}", "range":{"start":0,"end":14}, "line":1}],
                         "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
                     })).expect("typed latest search result");
@@ -3743,7 +3751,7 @@ mod tests {
             },
             rift_protocol::read::Language::from_identity_segment("rust")
                 .expect("a canonical fixture language"),
-            vec!["beacon".to_owned()],
+            rift_protocol::identity::SymbolPath::module(vec!["beacon".into()]),
         )
         .expect("a canonical named fixture identity")
         .wire_identity();
@@ -4097,12 +4105,12 @@ mod tests {
         let arguments = upstream.arguments.ok_or("dispatched arguments")?;
         assert_eq!(
             arguments.get("symbol"),
-            Some(&json!("rift://symbol/local/rust/app/beacon"))
+            Some(&json!("rift://symbol/local/rust/app#beacon"))
         );
         assert_eq!(arguments.get("page"), Some(&json!(2)));
         assert_eq!(arguments.get("max_results"), Some(&json!(10)));
         let primary_request = CallToolRequestParams::new("facets").with_arguments(
-            serde_json::from_value(json!({"symbol": "rift://symbol/local/rust/app/beacon"}))?,
+            serde_json::from_value(json!({"symbol": "rift://symbol/local/rust/app#beacon"}))?,
         );
         assert!(std::ptr::eq(
             proxy.call_backend(&primary_request)?,
@@ -4149,7 +4157,10 @@ mod tests {
         let id = rift_protocol::identity::SymbolIdentity::new(
             owner.clone(),
             rift_protocol::read::Language::from_identity_segment("rust").expect("fixture language"),
-            vec!["app".to_owned(), "beacon".to_owned()],
+            rift_protocol::identity::SymbolPath::declaration(
+                vec!["app".into()],
+                vec!["beacon".into()],
+            ),
         )?
         .wire_identity();
         let by_identity = CallToolRequestParams::new("get_symbol")
@@ -4157,7 +4168,7 @@ mod tests {
         assert!(std::ptr::eq(proxy.call_backend(&by_identity)?, backend));
         let dispatched =
             super::identity::dispatch_id(&rift_protocol::read::SymbolId(id.clone()), "cloud:docs")?;
-        assert_eq!(dispatched.as_str(), "rift://symbol/local/rust/app/beacon");
+        assert_eq!(dispatched.as_str(), "rift://symbol/local/rust/app#beacon");
         assert!(
             super::identity::dispatch_id(&rift_protocol::read::SymbolId(id.clone()), "cloud")
                 .is_err()
@@ -4532,7 +4543,7 @@ mod tests {
         let id = rift_protocol::identity::SymbolIdentity::new(
             rift_protocol::identity::SymbolOwner::Local,
             rift_protocol::read::Language::from_identity_segment("rust").expect("fixture language"),
-            vec!["beacon".to_owned()],
+            rift_protocol::identity::SymbolPath::module(vec!["beacon".into()]),
         )?
         .wire_identity();
         for arguments in [

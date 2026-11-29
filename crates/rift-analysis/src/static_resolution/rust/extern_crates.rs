@@ -119,15 +119,18 @@ impl<'source> Index<'source> {
                 result.occurrences.push(occurrence);
             }
             Some(ExternCallee::Runtime(path)) => {
-                let Some(occurrence) = self.rust_external_path(file, &path).and_then(|target| {
-                    Self::external_occurrence(
-                        file,
-                        call.range,
-                        call.callee_range,
-                        ReferenceRole::Call,
-                        target,
-                    )
-                }) else {
+                let Some(occurrence) = self
+                    .rust_external_path(file, &path, ReferenceRole::Call, work)
+                    .and_then(|target| {
+                        Self::external_occurrence(
+                            file,
+                            call.range,
+                            call.callee_range,
+                            ReferenceRole::Call,
+                            target,
+                        )
+                    })
+                else {
                     return false;
                 };
                 result.external.push(occurrence);
@@ -154,7 +157,8 @@ impl<'source> Index<'source> {
         {
             return None;
         }
-        let target = self.rust_external_path(file, &[name.to_owned()])?;
+        let target =
+            self.rust_external_path(file, &[name.to_owned()], ReferenceRole::Import, work)?;
         let mut occurrence =
             Self::external_occurrence(file, crate_name, crate_name, ReferenceRole::Import, target)?;
         occurrence.edge_from = Some(file.document.placement.module()?.clone());
