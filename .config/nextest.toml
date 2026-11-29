@@ -89,6 +89,15 @@ priority = 10
 [profile.ci.junit]
 path = "junit.xml"
 
+# Two archived Linux runs reached 480 s with over 300 tests still waiting.
+# Allow another minute for that suite while retaining its per-test deadlines.
+[profile.ci-linux-archive]
+inherits = "ci"
+global-timeout = "540s"
+
+[profile.ci-linux-archive.junit]
+path = "junit.xml"
+
 # The Windows publisher requires the compiled CLI and an explicitly selected
 # ignored parent. Its separate run keeps the unit suite's JUnit report intact.
 [profile.ci-windows-update]

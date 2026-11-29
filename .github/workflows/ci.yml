@@ -259,9 +259,11 @@ jobs:
     needs: rust-build
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    # Allow the measured 22m42s archive delivery, 12 minutes for the tests,
+    # Allow the measured 22m42s archive delivery, 13 minutes for the tests,
     # and 5 minutes for the coverage report, with time for setup and uploads.
     timeout-minutes: 45
+    env:
+      NEXTEST_PROFILE: ci-linux-archive
     permissions:
       contents: read
 
@@ -296,19 +298,15 @@ jobs:
           rustup toolchain install 1.98 --profile minimal
           --component rustfmt,clippy,llvm-tools-preview,rust-src
 
-      # Nextest bounds the tests at the `ci` profile's 480 s global timeout.
-      # The test step also covers the coverage clean and archive extraction.
+      # The 540 s suite deadline leaves time for the measured 171 s of
+      # coverage cleanup and archive extraction inside this step.
       - name: Run Rust tests
         run: just test target/fast.tar.zst --no-report
         id: rust_tests
-        timeout-minutes: 12
-        env:
-          NEXTEST_PROFILE: ci
+        timeout-minutes: 13
       - name: Report Rust coverage
         run: uv run --locked --project dev rift-dev test unit-report target/fast.tar.zst
         timeout-minutes: 5
-        env:
-          NEXTEST_PROFILE: ci
       - name: Preserve Rust coverage and test results
         if: ${{ !cancelled() && steps.rust_tests.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7.0.2
@@ -316,8 +314,8 @@ jobs:
           name: fast-results
           path: |
             lcov.info
-            target/nextest/ci/junit.xml
-            target/nextest/ci/failure-windows/
+            target/nextest/${{ env.NEXTEST_PROFILE }}/junit.xml
+            target/nextest/${{ env.NEXTEST_PROFILE }}/failure-windows/
             target/integration/nextest/
             !target/integration/nextest/**/archive/**
           if-no-files-found: error
@@ -341,7 +339,7 @@ jobs:
         with:
           disable_search: true
           fail_ci_if_error: true
-          files: target/nextest/ci/junit.xml
+          files: target/nextest/${{ env.NEXTEST_PROFILE }}/junit.xml
           flags: gate
           name: rift-gate
           report_type: test_results
