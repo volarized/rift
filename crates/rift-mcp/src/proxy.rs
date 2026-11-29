@@ -3951,7 +3951,7 @@ mod tests {
         else {
             return Err("complete selected search".into());
         };
-        assert_selected_pattern(answer, "rift://symbol/local@cloud/rust/app/beacon")?;
+        assert_selected_pattern(answer, "rift://symbol/local@cloud/rust/app#beacon")?;
         assert_eq!(proxy.upstream.lock().await.generation_next, 0);
         upstream.cancel().await?;
         Ok(())
@@ -4067,8 +4067,8 @@ mod tests {
         let extra = tempfile::tempdir()?;
         let proxy = extra_profile_proxy(primary.path(), extra.path())?;
         for id in [
-            "rift://symbol/cargo/crates.io/demo/rust/demo/beacon",
-            "rift://symbol/stdlib/cpython/python/builtins/len",
+            "rift://symbol/cargo/demo/rust/demo#beacon",
+            "rift://symbol/stdlib/cpython/python/builtins#len",
         ] {
             let request = CallToolRequestParams::new("facets").with_arguments(
                 serde_json::from_value(json!({"symbol": id, "page": 1, "max_results": 10}))?,
@@ -4090,7 +4090,7 @@ mod tests {
         let primary = tempfile::tempdir()?;
         let extra = tempfile::tempdir()?;
         let proxy = extra_profile_proxy(primary.path(), extra.path())?;
-        let id = "rift://symbol/local@cloud:docs/rust/app/beacon";
+        let id = "rift://symbol/local@cloud:docs/rust/app#beacon";
         let request = CallToolRequestParams::new("facets").with_arguments(serde_json::from_value(
             json!({"symbol": id, "page": 2, "max_results": 10}),
         )?);
@@ -4222,7 +4222,7 @@ mod tests {
         else {
             return Err("complete selected search".into());
         };
-        assert_selected_pattern(answer, "rift://symbol/local@cloud:docs/rust/app/beacon")?;
+        assert_selected_pattern(answer, "rift://symbol/local@cloud:docs/rust/app#beacon")?;
         assert_eq!(proxy.upstream.lock().await.generation_next, 0);
         assert_eq!(
             proxy.backends["cloud"]
@@ -4336,7 +4336,7 @@ mod tests {
         for (row, name) in rows.iter().zip(["zulu", "alpha"]) {
             assert_eq!(
                 row["symbol"]["value"],
-                format!("rift://symbol/local@cloud/rust/app/{name}")
+                format!("rift://symbol/local@cloud/rust/app#{name}")
             );
         }
     }
@@ -4383,12 +4383,12 @@ mod tests {
                 let request: serde_json::Value = serde_json::from_str(&line)?;
                 assert_eq!(
                     request["params"]["arguments"]["id"],
-                    "rift://symbol/local/rust/app/load"
+                    "rift://symbol/local/rust/app#load"
                 );
                 assert_eq!(request["params"]["arguments"]["revision"], HEAD);
                 assert_eq!(request["params"]["arguments"]["exclude"], json!(["source"]));
                 let answer = json!({"content":[],"structuredContent":{
-                    "symbol":{"id":"rift://symbol/local/rust/app/load", "language":"rust", "name":"load", "kind":"function"},
+                    "symbol":{"id":"rift://symbol/local/rust/app#load", "language":"rust", "name":"load", "kind":"function"},
                     "revision":COMMIT_REVISION,"pagination":{"page":1,"pages":1,"max_results":10,"total":1},
                     "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
                 }});
@@ -4400,7 +4400,7 @@ mod tests {
             }
             Ok::<_, std::io::Error>(count)
         });
-        let arguments = json!({"id":"rift://symbol/local@cloud/rust/app/load","revision":HEAD,"exclude":["source"]});
+        let arguments = json!({"id":"rift://symbol/local@cloud/rust/app#load","revision":HEAD,"exclude":["source"]});
         let request = CallToolRequestParams::new("get_symbol")
             .with_arguments(serde_json::from_value(arguments.clone())?);
         let first_response = proxy
@@ -4481,12 +4481,12 @@ mod tests {
                     .as_str()
                     .expect("forwarded SPARQL");
                 assert!(
-                    query.contains("<rift://symbol/local/rust/app/load>"),
+                    query.contains("<rift://symbol/local/rust/app#load>"),
                     "{query}"
                 );
                 assert!(!query.contains("local@cloud"), "{query}");
                 let rows: Vec<_> = ["zulu", "alpha"].into_iter().map(|name| json!({
-                    "symbol":{"type":"iri", "value":format!("rift://symbol/local/rust/app/{name}")}
+                    "symbol":{"type":"iri", "value":format!("rift://symbol/local/rust/app#{name}")}
                 })).collect();
                 let answer = json!({"content":[], "structuredContent":{
                     "answer":{"result":"bindings", "variables":["symbol"], "bindings":rows},
@@ -4501,7 +4501,7 @@ mod tests {
             Ok::<_, std::io::Error>(2)
         });
         let initial = CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
-            "query":"SELECT ?symbol { ?symbol :references <rift://symbol/local@cloud/rust/app/load> } ORDER BY DESC(?symbol)"
+            "query":"SELECT ?symbol { ?symbol :references <rift://symbol/local@cloud/rust/app#load> } ORDER BY DESC(?symbol)"
         }))?);
         let CallToolResponse::Complete(initial) = proxy
             .routed_read(&initial)
@@ -4517,7 +4517,7 @@ mod tests {
         symlink(second.path(), &registration_path)?;
         let held =
             CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
-                "query":"SELECT ?symbol { ?symbol :references <rift://symbol/local@cloud/rust/app/load> } ORDER BY DESC(?symbol)","page":1
+                "query":"SELECT ?symbol { ?symbol :references <rift://symbol/local@cloud/rust/app#load> } ORDER BY DESC(?symbol)","page":1
             }))?);
         let CallToolResponse::Complete(continued) =
             proxy.routed_read(&held).await?.ok_or("held walk")??

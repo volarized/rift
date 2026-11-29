@@ -1197,7 +1197,7 @@ mod tests {
         let (seeds, _) = reads.local_search_view_input(true)?.inventory_seeds()?;
         let caller = seeds
             .into_iter()
-            .find(|seed| seed.as_str().ends_with("/caller"))
+            .find(|seed| seed.as_str().ends_with("#caller"))
             .ok_or("caller")?;
         assert_eq!(
             inventory_call_sites(&reads, file, &BTreeSet::from([caller]))?.len(),
@@ -1225,11 +1225,11 @@ mod tests {
         let (seeds, _) = reads.local_search_view_input(true)?.inventory_seeds()?;
         let caller = seeds
             .iter()
-            .find(|seed| seed.as_str().ends_with("/caller"))
+            .find(|seed| seed.as_str().ends_with("#caller"))
             .ok_or("caller")?;
         let local = seeds
             .iter()
-            .find(|seed| seed.as_str().ends_with("/local"))
+            .find(|seed| seed.as_str().ends_with("#local"))
             .ok_or("local")?;
         let sites = inventory_call_sites(&reads, file, &BTreeSet::from([caller.clone()]))?;
         assert_eq!(
@@ -1291,7 +1291,7 @@ mod tests {
         let (seeds, _) = reads.local_search_view_input(true)?.inventory_seeds()?;
         let caller = seeds
             .into_iter()
-            .find(|seed| seed.as_str().ends_with("/caller"))
+            .find(|seed| seed.as_str().ends_with("#caller"))
             .ok_or("caller")?;
         let sites = inventory_call_sites(&reads, file, &BTreeSet::from([caller.clone()]))?;
         let package = rift_core::PackageIdentity {
@@ -1328,8 +1328,7 @@ mod tests {
             panic!("one caller")
         };
         assert!(answer.complete);
-        let spelled =
-            SymbolId("rift://symbol/cargo/crates.io/dependency/rust/dependency/alias".to_owned());
+        let spelled = SymbolId("rift://symbol/cargo/dependency/rust/dependency#alias".to_owned());
         assert_eq!(
             answer.local,
             vec![(spelled.clone(), vec![sites[0].source.clone()])]
@@ -1397,11 +1396,11 @@ mod tests {
         let (seeds, _) = reads.local_search_view_input(true)?.inventory_seeds()?;
         let parent = seeds
             .iter()
-            .find(|seed| seed.as_str().ends_with("/Parent"))
+            .find(|seed| seed.as_str().ends_with("#Parent"))
             .ok_or("Parent")?;
         let direct = seeds
             .iter()
-            .find(|seed| seed.as_str().ends_with("/Direct"))
+            .find(|seed| seed.as_str().ends_with("#Direct"))
             .ok_or("Direct")?;
         let path = ProjectPath::new("graph.ts")?;
         let uri = rift_lsp::TreeRoot::new(directory.path())?.document_uri(&path)?;
@@ -1464,7 +1463,7 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| format!("seed {name}"))
         };
-        let shape = seed("/Shape")?;
+        let shape = seed("#Shape")?;
         let path = ProjectPath::new("lib.rs")?;
         let uri = rift_lsp::TreeRoot::new(directory.path())?.document_uri(&path)?;
         // `impl Shape for Square {`: the implementing type starts at column 15.
@@ -1497,8 +1496,8 @@ mod tests {
         assert_eq!(
             pairs,
             [
-                (seed("/Square")?, shape.clone(), EdgeProvider::Lsp),
-                (seed("/Circle")?, shape, EdgeProvider::Lsp),
+                (seed("#Square")?, shape.clone(), EdgeProvider::Lsp),
+                (seed("#Circle")?, shape, EdgeProvider::Lsp),
             ],
             "each impl header confirms its own stored edge: {edges:?}"
         );

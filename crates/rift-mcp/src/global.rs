@@ -1066,7 +1066,13 @@ impl CalleeDeclarations {
 
 /// Returns the decoded declaration path used for identifier ranking.
 fn symbol_qualified_name(identity: &SymbolId) -> Result<String, RiftError> {
-    let parsed = rift_protocol::identity::SymbolIdentity::parse(identity.as_str())?;
+    let parsed =
+        rift_protocol::identity::SymbolIdentity::parse(identity.as_str()).map_err(|error| {
+            errors::mcp::project_hit_identity_undecodable()
+                .hit(&identity.0)
+                .cause(error)
+                .error()
+        })?;
     Ok(parsed.qualified_path().join("/"))
 }
 
@@ -2050,8 +2056,8 @@ mod tests {
         .expect("a commit hit");
         let block = search_hit_key(&documentation_hit).to_owned();
         let parsed_unit = rift_core::SourceUnitId::parse(unit).expect("a source unit");
-        let unit_identity =
-            DocumentIdentity::for_unit(&parsed_unit, "load_config").expect("a unit identity");
+        let unit_identity = DocumentIdentity::for_unit(&parsed_unit, "app/config/load_config")
+            .expect("a unit identity");
         let block_identity =
             DocumentIdentity::for_documentation_block(&block).expect("a block identity");
         let hits = [
@@ -2062,7 +2068,7 @@ mod tests {
             commit_hit,
         ];
         let expected = [
-            "rift://symbol/local/rust/app/config/load_config",
+            "rift://symbol/local/rust/app/config#load_config",
             unit_identity.as_str(),
             "src/lib.rs",
             block_identity.as_str(),
@@ -2131,12 +2137,12 @@ mod tests {
 
         let example: SearchResult = authored_example();
         let symbol = &example.results[0];
-        let undecodable = "rift://symbol/rust/src/config.rs/%FF";
+        let undecodable = "rift://symbol/local/rust/app#%FF";
         let oversized = format!(
-            "rift://symbol/rust/src/config.rs/{}",
+            "rift://symbol/local/rust/app#{}",
             "a".repeat(rift_ranking::IDENTITY_BYTES_MAX)
         );
-        let placed = "rift://symbol/local/rust/app/config/load_config";
+        let placed = "rift://symbol/local/rust/app/config#load_config";
         let with_unit = |hit: SearchHit, unit: &str| SearchHit {
             unit: Some(SourceUnitId(unit.to_owned())),
             ..hit
@@ -3076,7 +3082,7 @@ mod tests {
         };
         let declaration = hit(json!({
             "hit": {"target": "symbol", "symbol": {
-                "id": "rift://symbol/rust/cargo/demo/src/lib.rs/helper_beacon",
+                "id": "rift://symbol/cargo/demo/rust/demo#helper_beacon",
                 "language": "rust", "name": "helper_beacon", "kind": "function",
                 "origin": {"location": "dependency", "package": package, "source_kind": "authored"}
             }},
@@ -3166,7 +3172,7 @@ mod captured_runtime_tests {
     use super::declared_kinds_match;
     use rift_protocol::read::{FacetsResult, SymbolId};
 
-    const ID: &str = "rift://symbol/stdlib/cpython/python/builtins/len";
+    const ID: &str = "rift://symbol/stdlib/cpython/python/builtins#len";
     const UNIT: &str = "rift://source/stdlib/cpython/builtins.pyi";
     const STUB: &str = "x = 1\ndef len(obj): ...\n";
     const DECLARED: &str = "def len(obj): ...";
@@ -3187,7 +3193,7 @@ mod captured_runtime_tests {
     fn answer(symbol: Option<&str>, facets: &[serde_json::Value]) -> FacetsResult {
         let revision = "rift://revision/stdlib/cpython@3.12.3";
         let root = &facets[0];
-        let answer = serde_json::json!({"symbol":symbol.unwrap_or("rift://symbol/stdlib/cpython/python/builtins/other"),"revision":revision,"pagination":{"page":1,"pages":1,"max_results":10,"total":1},"declarations":[{
+        let answer = serde_json::json!({"symbol":symbol.unwrap_or("rift://symbol/stdlib/cpython/python/builtins#other"),"revision":revision,"pagination":{"page":1,"pages":1,"max_results":10,"total":1},"declarations":[{
             "declaration":root["declaration"],"kind":root["kind"],"range":root["range"],
             "source":{"span":{"unit":root["unit"],"range":root["range"]},"text":root["source"]},"syntax":facets
         }]});

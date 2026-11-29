@@ -544,7 +544,7 @@ mod tests {
         let accepted = limits.with_symbol_alternatives_configuration(&accepted)?;
         let complete = super::symbols(&index, rust_files(&index), "x", None, accepted)?;
         assert_eq!(complete.len(), 1);
-        assert!(complete[0].0.ends_with("/beacon"));
+        assert!(complete[0].0.ends_with("#beacon"));
         Ok(())
     }
 
@@ -557,7 +557,7 @@ mod tests {
         assert!(symbols_with_work(&index, rust_files(&index), "x", None, 132).is_err());
         let complete = symbols_with_work(&index, rust_files(&index), "x", None, 1_000)
             .map_err(|_| "complete ranking refused")?;
-        assert!(complete[0].0.ends_with("/x"));
+        assert!(complete[0].0.ends_with("#x"));
         Ok(())
     }
 

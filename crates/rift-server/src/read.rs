@@ -2571,7 +2571,7 @@ pub(crate) mod tests {
         assert!(
             symbol["id"]
                 .as_str()
-                .is_some_and(|id| id.contains("/Beacon"))
+                .is_some_and(|id| id.ends_with("#Beacon"))
         );
         assert!(
             symbol.get("origin").is_none(),

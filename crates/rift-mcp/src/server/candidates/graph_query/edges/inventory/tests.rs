@@ -200,7 +200,7 @@ async fn package_calls_spend_inventory_records_before_naming()
     let engines = server.engine_pool_for(&resolved.published).await;
     let reads = &resolved.published.reads;
     let roots = rift_server::CalleeRoots::read(reads, &engines);
-    let seed = SymbolId("rift://symbol/local/rust/fixture/encode".to_owned());
+    let seed = SymbolId("rift://symbol/local/rust/fixture#encode".to_owned());
     let mut calls = Box::pin(rift_server::graph_calls(
         reads,
         &engines,
@@ -226,9 +226,7 @@ async fn package_calls_spend_inventory_records_before_naming()
     let (callee, occurrences) = calls.packages.pop().ok_or("package target")?;
     calls.name_package_call(
         &callee,
-        SymbolId(
-            "rift://symbol/cargo/crates.io/serde_json/rust/serde_json/ser/to_string".to_owned(),
-        ),
+        SymbolId("rift://symbol/cargo/serde_json/rust/serde_json/ser#to_string".to_owned()),
         occurrences,
     );
     assert_eq!(

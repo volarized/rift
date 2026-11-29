@@ -325,12 +325,18 @@ fn rust_trait_method(reads: &ReadService, target: &SymbolId, method: &SymbolId) 
     if !identity.owner().is_local() || identity.language().name != "rust" {
         return None;
     }
-    let (trait_id, trait_method) = target.as_str().rsplit_once('/')?;
-    let (owner, method_name) = method.as_str().rsplit_once('/')?;
-    if trait_method != method_name {
+    let target = SymbolIdentity::parse(target.as_str()).ok()?;
+    let (trait_method, trait_membership) = target.path().declarations().split_last()?;
+    let (method_name, method_membership) = identity.path().declarations().split_last()?;
+    if trait_membership.is_empty() || method_membership.is_empty() || trait_method != method_name {
         return None;
     }
-    let owner = CoreSymbolId::new(owner).ok()?;
+    let trait_id = target
+        .with_path(target.path().parent()?)
+        .ok()?
+        .wire_identity();
+    let owner = identity.with_path(identity.path().parent()?).ok()?;
+    let owner = CoreSymbolId::new(owner.wire_identity()).ok()?;
     let method = CoreSymbolId::new(method.as_str()).ok()?;
     let (declarations, total) = reads.index().symbols_by_identity_page(&method, 0, 1).ok()?;
     let [declaration] = declarations.as_slice() else {
@@ -532,7 +538,7 @@ mod tests {
             unit,
             range: super::TextRange { start, end },
         };
-        let target = SymbolId("rift://symbol/local/rust/app/leaf".to_owned());
+        let target = SymbolId("rift://symbol/local/rust/app#leaf".to_owned());
         let record = super::CallCorroboration {
             authored: span(unit.clone(), 0, text.len() as u64),
             callee: super::TextRange { start: 0, end: 4 },
@@ -586,7 +592,7 @@ mod tests {
             ("leaf", super::TraversalDirection::Outgoing, 0),
         ] {
             let seed = super::CoreSymbolId::new(format!(
-                "rift://symbol/local/javascript/.%2Fentry.mjs/{name}"
+                "rift://symbol/local/javascript/@file/entry.mjs#{name}"
             ))
             .expect("identity");
             let answer = super::CapturedCalls::read(&reads, &seed, direction)
@@ -611,7 +617,7 @@ mod tests {
         .expect("captured workspace");
         let identity = |name| {
             super::CoreSymbolId::new(format!(
-                "rift://symbol/local/javascript/.%2Fentry.mjs/{name}"
+                "rift://symbol/local/javascript/@file/entry.mjs#{name}"
             ))
             .expect("identity")
         };
@@ -663,7 +669,7 @@ mod tests {
             rift_protocol::configuration::HistoryConfiguration::default(),
         )
         .expect("captured workspace");
-        let leaf = super::CoreSymbolId::new("rift://symbol/local/javascript/.%2Fentry.mjs/leaf")
+        let leaf = super::CoreSymbolId::new("rift://symbol/local/javascript/@file/entry.mjs#leaf")
             .expect("identity");
         let answer = super::CapturedCalls::read(&reads, &leaf, super::TraversalDirection::Incoming)
             .answer()
@@ -678,7 +684,7 @@ mod tests {
         for (source, static_owner) in [
             (
                 "function callee() {}\nexport function outer() { const token = callee(); return token; }\nfunction other() {}\n",
-                "/outer",
+                "#outer",
             ),
             (
                 "function callee() {}\nexport function outer() { const token = () => callee(); return token; }\nfunction other() {}\n",
@@ -706,7 +712,7 @@ mod tests {
         .expect("captured workspace");
         let identity = |name| {
             super::CoreSymbolId::new(format!(
-                "rift://symbol/local/javascript/.%2Fentry.mjs/{name}"
+                "rift://symbol/local/javascript/@file/entry.mjs#{name}"
             ))
             .expect("canonical identity")
         };
@@ -719,7 +725,7 @@ mod tests {
             panic!("expected one static call");
         };
         let initializer = SymbolId(edge.from().as_str().to_owned());
-        assert_eq!(initializer == outer, static_owner == "/outer");
+        assert_eq!(initializer == outer, static_owner == "#outer");
         assert!(
             initializer.as_str().ends_with(static_owner),
             "{initializer:?}"
@@ -820,7 +826,7 @@ mod tests {
             rift_protocol::configuration::HistoryConfiguration::default(),
         )
         .expect("captured workspace");
-        let caller = SymbolId("rift://symbol/local/rust/fixture/make".to_owned());
+        let caller = SymbolId("rift://symbol/local/rust/fixture#make".to_owned());
         let caller_id = super::CoreSymbolId::new(caller.as_str()).expect("caller identity");
         let capture =
             || super::CapturedCalls::read(&reads, &caller_id, TraversalDirection::Outgoing);
@@ -830,8 +836,8 @@ mod tests {
         };
         let authored = authored.to_protocol();
         let occurrence = authored.occurrence.clone().expect("call site");
-        let shape = SymbolId("rift://symbol/local/rust/fixture/Shape/default".to_owned());
-        let other = SymbolId("rift://symbol/local/rust/fixture/Other/default".to_owned());
+        let shape = SymbolId("rift://symbol/local/rust/fixture#Shape/default".to_owned());
+        let other = SymbolId("rift://symbol/local/rust/fixture#Other/default".to_owned());
         for (targets, complete) in [
             (vec![shape.clone()], true),
             (vec![other.clone()], false),

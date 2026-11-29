@@ -359,6 +359,8 @@ fn target_language(owner: &SymbolOwner, extension: &str) -> Result<&'static str,
 
 #[cfg(test)]
 mod tests {
+    use rift_protocol::identity::SymbolIdentity;
+
     use super::*;
 
     const SOURCE: &str = "pub mod sys { #[cfg(unix)] pub fn native() {} #[cfg(windows)] pub fn other() {} }\n#[cfg(unix)] pub fn run() { sys::native() }\n#[cfg(windows)] pub fn call() { sys::other() }\n";
@@ -399,10 +401,12 @@ mod tests {
         let context = context_sources(&sources.context);
         let input = sources.input(&files, &context).expect("installed input");
         let analysis = PackageAnalyzer::analyze(input, 1).expect("installed analysis");
-        ["/native", "/other"].map(|callee| {
+        ["native", "other"].map(|callee| {
             analysis.publication().edges.iter().any(|edge| {
                 edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls)
-                    && edge.to.as_str().ends_with(callee)
+                    && SymbolIdentity::parse(edge.to.as_str()).is_ok_and(|identity| {
+                        identity.path().declarations().last().map(String::as_str) == Some(callee)
+                    })
             })
         })
     }

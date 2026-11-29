@@ -228,7 +228,7 @@ mod tests {
 
     fn request() -> TestResult<GetSymbolParams> {
         Ok(serde_json::from_value(json!({
-            "id": "rift://symbol/local/typescript/.%2Findex.ts/known",
+            "id": "rift://symbol/local/typescript/@file/index.ts#known",
             "exclude": ["documentation"]
         }))?)
     }
@@ -339,7 +339,7 @@ mod tests {
         assert_eq!(
             edges
                 .iter()
-                .filter(|edge| edge.kind.0 == "calls" && edge.symbol.as_str().ends_with("/helper"))
+                .filter(|edge| edge.kind.0 == "calls" && edge.symbol.as_str().ends_with("#helper"))
                 .count(),
             1,
             "repeated calls share a target and kind: {edges:#?}"
@@ -347,7 +347,7 @@ mod tests {
         assert!(
             edges.iter().any(|edge| edge.kind.0 == "calls"
                 && edge.direction == rift_protocol::read::TraversalDirection::Incoming
-                && edge.symbol.as_str().ends_with("/caller")),
+                && edge.symbol.as_str().ends_with("#caller")),
             "{edges:#?}"
         );
 
@@ -359,13 +359,13 @@ mod tests {
         assert!(
             edges.iter().any(|edge| edge.kind.0 == "calls"
                 && edge.direction == rift_protocol::read::TraversalDirection::Outgoing
-                && edge.symbol.as_str().ends_with("/helper")),
+                && edge.symbol.as_str().ends_with("#helper")),
             "{edges:#?}"
         );
         assert!(
             !edges
                 .iter()
-                .any(|edge| edge.symbol.as_str().ends_with("/caller")),
+                .any(|edge| edge.symbol.as_str().ends_with("#caller")),
             "{edges:#?}"
         );
         Ok(())

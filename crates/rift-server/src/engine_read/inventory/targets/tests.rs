@@ -52,7 +52,7 @@ fn authored_sites_share_reference_type_and_heritage_positions_with_a_bound() -> 
         .iter()
         .find(|site| site.kinds.contains(&EdgeKind::Extends))
         .ok_or("authored base")?;
-    assert!(heritage.caller.as_str().ends_with("/Child"));
+    assert!(heritage.caller.as_str().ends_with("#Child"));
     assert_eq!(heritage.name, "Base");
     assert!(
         found
@@ -92,7 +92,7 @@ fn external_types_and_heritage_never_reenter_the_local_mapper() -> TestResult {
         .inventory_seeds()?
         .0
         .into_iter()
-        .find(|seed| seed.as_str().ends_with("/Child"))
+        .find(|seed| seed.as_str().ends_with("#Child"))
         .ok_or("Child")?;
     let package = rift_core::PackageIdentity {
         manager: "pypi".to_owned(),
@@ -141,7 +141,7 @@ fn external_types_and_heritage_never_reenter_the_local_mapper() -> TestResult {
         assert!(found.heritage.is_empty());
         assert!(found.warnings.is_empty());
         assert_eq!(found.packages.len(), 3);
-        let id = SymbolId("rift://symbol/pypi/pypi.org/greeting/python/core/Foreign".to_owned());
+        let id = SymbolId("rift://symbol/pypi/greeting/python/core#Foreign".to_owned());
         for target in found.packages {
             assert_eq!(target.target.path().as_str(), "core.py");
             assert_eq!(target.target.position(), location.range.start);
@@ -171,7 +171,7 @@ fn unadmitted_targets_report_each_missing_kind_once() -> TestResult {
         .inventory_seeds()?
         .0
         .into_iter()
-        .find(|seed| seed.as_str().ends_with("/Child"))
+        .find(|seed| seed.as_str().ends_with("#Child"))
         .ok_or("Child")?;
     let location = Location {
         uri: TreeRoot::new(outside.path())?.document_uri(&ProjectPath::new("other.py")?)?,
@@ -209,7 +209,7 @@ fn a_file_only_position_names_no_first_declaration() -> TestResult {
         .inventory_seeds()?
         .0
         .into_iter()
-        .find(|seed| seed.as_str().ends_with("/Child"))
+        .find(|seed| seed.as_str().ends_with("#Child"))
         .ok_or("Child")?;
     let root = TreeRoot::new(package.path())?;
     let owner = rift_core::PackageIdentity {
@@ -297,7 +297,7 @@ fn local_type_sites_keep_definition_answers_in_the_type_inventory() -> TestResul
     )?;
     assert_eq!(edges.len(), 1);
     assert_eq!(edges[0].from, caller);
-    assert!(edges[0].to.as_str().ends_with("/Foreign"));
+    assert!(edges[0].to.as_str().ends_with("#Foreign"));
     assert_eq!(edges[0].kinds, vec![EdgeKind::HasType]);
     assert_eq!(edges[0].provider, EdgeProvider::Lsp);
     Ok(())
@@ -339,7 +339,7 @@ fn engine_targets_at_statically_named_sites_take_the_static_name_of_their_owner(
     let site = |name: &str| {
         found
             .iter()
-            .find(|site| site.name == name && site.caller.as_str().ends_with("/serve"))
+            .find(|site| site.name == name && site.caller.as_str().ends_with("#serve"))
             .cloned()
             .ok_or(format!("site {name}"))
     };
@@ -377,7 +377,7 @@ fn engine_targets_at_statically_named_sites_take_the_static_name_of_their_owner(
             },
         ],
     )?;
-    let int = "rift://symbol/stdlib/cpython/python/builtins/int";
+    let int = "rift://symbol/stdlib/cpython/python/builtins#int";
     let mut named = resolved
         .packages
         .iter()

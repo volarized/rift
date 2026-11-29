@@ -2776,7 +2776,8 @@ async fn assert_original_identifier(
     let id = hit["hit"]["symbol"]["id"]
         .as_str()
         .ok_or("symbol carries identity")?;
-    assert!(id.ends_with(&format!("/{name}")), "{id}");
+    let identity = rift_protocol::identity::SymbolIdentity::parse(id)?;
+    assert_eq!(identity.path().declarations(), [name], "{id}");
     let answer = call_tool(client, "get_symbol", json!({"id": id})).await?;
     assert_eq!(answer["symbol"]["id"], id, "{scope}: {answer:#}");
     assert_eq!(answer["symbol"]["name"], name, "{scope}: {answer:#}");
