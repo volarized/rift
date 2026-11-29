@@ -1,4 +1,4 @@
-import { CubicBezierCurve, Float32BufferAttribute, MathUtils, PlaneGeometry, Vector2 } from "three";
+import { CubicBezierCurve, MathUtils, Vector2 } from "three";
 import { ImprovedNoise } from "three/addons/math/ImprovedNoise.js";
 
 export const STOP_SPACING = 22;
@@ -66,107 +66,18 @@ export function traceWidth(progress: number) {
   return 0.17 + 2.75 * Math.abs(Math.cos(progress * Math.PI)) ** 1.65;
 }
 
-export function buildTerrain(lastStop: number, road: ReturnType<typeof buildRoad>) {
-  const routeLength = lastStop * STOP_SPACING;
-  const depth = routeLength + 106;
-  const columns = 312;
-  const rows = Math.ceil(depth / 0.33);
-  const pitch = columns + 1;
-  const terrain = new PlaneGeometry(102, depth, columns, rows);
-  terrain.rotateX(-Math.PI / 2);
-  terrain.translate(0, 0, -routeLength / 2);
-
-  const points = terrain.getAttribute("position");
-  const distances = new Float32Array(points.count);
+export function terrainHeight(lastStop: number, road: ReturnType<typeof buildRoad>) {
   const route = new Vector2();
 
-  const crossSection = (along: number) => {
+  return (across: number, along: number) => {
     const progress = -along / STOP_SPACING;
     const center = road(progress, route).x;
     const ascent = MathUtils.clamp(progress / lastStop, 0, 1);
-    const base = roadElevation(progress);
-    const height = (across: number) =>
-      base +
+
+    return (
+      roadElevation(progress) +
       MathUtils.smoothstep(Math.abs(across - center), 0.06, 6.7) *
-        mountainRelief(across, along, ascent);
-    return { center, height, width: traceWidth(progress) };
-  };
-
-  for (let row = 0; row <= rows; row++) {
-    const start = row * pitch;
-    const { center, height, width } = crossSection(points.getZ(start));
-    for (let col = 0; col <= columns; col++) {
-      const index = start + col;
-      const across = points.getX(index);
-      points.setY(index, height(across));
-      distances[index] = (across - center) / (width + 0.3);
-    }
-  }
-  terrain.setAttribute("traceDistance", new Float32BufferAttribute(distances, 1));
-  terrain.computeVertexNormals();
-
-  return {
-    geometry: terrain,
-    height: (across: number, along: number) => crossSection(along).height(across),
+        mountainRelief(across, along, ascent)
+    );
   };
 }
-
-export const terrainShaders = {
-  vertexShader: `
-    attribute float traceDistance;
-    varying float fromTrace;
-    varying vec3 mapPoint;
-    varying vec3 mapNormal;
-    void main() {
-      fromTrace = traceDistance;
-      mapPoint = position;
-      mapNormal = normal;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    }
-  `,
-  fragmentShader: `
-    varying float fromTrace;
-    varying vec3 mapPoint;
-    varying vec3 mapNormal;
-    uniform vec2 focus;
-    uniform vec3 paper;
-    uniform vec3 ink;
-    uniform vec3 ruby;
-    uniform float lightMode;
-    uniform vec2 animation;
-
-    float contour(float level) {
-      float distanceToLine = abs(fract(level + 0.5) - 0.5);
-      float pixel = max(0.012, fwidth(level));
-      return (1.0 - smoothstep(pixel * 0.14, pixel * 1.25, distanceToLine)) *
-        (1.0 - smoothstep(0.19, 0.47, pixel));
-    }
-
-    void main() {
-      vec2 offset = (mapPoint.xz - focus) * vec2(0.85, 1.0);
-      float distanceToFocus = length(offset);
-      float spotlight = 1.0 - smoothstep(6.0, 36.0, distanceToFocus);
-      float core = 1.0 - smoothstep(2.5, 21.0, distanceToFocus);
-      vec3 normal = normalize(mapNormal);
-      float facing = max(0.0, dot(normal, normalize(vec3(-0.66, 0.48, -0.56))));
-      float slope = 1.0 - abs(normal.y);
-      float relief = mix(0.014, 0.25, pow(facing, 1.65)) * (0.38 + slope * 0.62);
-      vec3 ground = mix(paper, ink, relief * spotlight * mix(0.60, 1.0, lightMode));
-      ground = mix(ground, ruby, core * (0.014 + 0.018 * slope));
-
-      float heightBand = (mapPoint.y + 0.08) / 0.145;
-      float fine = contour(heightBand);
-      float indexLine = contour(heightBand * 0.2);
-      vec3 lineColor = mix(ink, ruby, core * 0.30);
-      float strength = (fine * 0.070 + indexLine * 0.13) *
-        (0.13 + spotlight * 0.87) * (0.35 + facing * 0.65);
-      vec3 color = mix(ground, lineColor, strength);
-
-      float haze = exp(-fromTrace * fromTrace * 1.5) * (1.0 - animation.y);
-      color = mix(color, mix(ink, ruby, 0.55), haze * spotlight * 0.022);
-
-      gl_FragColor = vec4(color, 1.0);
-      #include <colorspace_fragment>
-    }
-  `,
-};

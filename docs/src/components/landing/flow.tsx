@@ -6,25 +6,18 @@ import { useTheme } from "next-themes";
 import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { buildSphereIntake } from "./sphere";
-import {
-  buildRoad,
-  buildTerrain,
-  type RoadStop,
-  roadElevation,
-  terrainShaders,
-  viewHeight,
-} from "./terrain";
+import { buildRoad, type RoadStop, roadElevation, terrainHeight, viewHeight } from "./terrain";
 import { buildTracers, strandShaders, traceShaders } from "./tracers";
 
 const UP = new THREE.Vector3(0, 1, 0);
 const ISOMETRIC_YAW = Math.PI / 4;
 const ISOMETRIC_LIFT = Math.sqrt(2 / 3);
 
-const DARK = { paper: "#0c0d10", ink: "#9f9ba9", ruby: "#f04f38", stars: "#f2d8e3" };
-const LIGHT = { paper: "#f8f8fa", ink: "#4e4147", ruby: "#a51f15", stars: "#6e485e" };
+const DARK = { ruby: "#f04f38", stars: "#f2d8e3" };
+const LIGHT = { ruby: "#a51f15", stars: "#6e485e" };
 
 type SphereSlot = { across: number; down: number; radius: number };
-type MapLayout = { compact: boolean; stops: RoadStop[]; sphereSlot: SphereSlot };
+type FlowLayout = { compact: boolean; stops: RoadStop[]; sphereSlot: SphereSlot };
 
 function scrollBounds() {
   const root = document.documentElement;
@@ -42,7 +35,7 @@ function useRoute(host: RefObject<HTMLDivElement | null>, reduced: boolean) {
   useEffect(() => {
     const page = host.current?.parentElement;
     if (!page) return;
-    const sections = [...page.querySelectorAll<HTMLElement>("[data-map-stop]")];
+    const sections = [...page.querySelectorAll<HTMLElement>("[data-flow-stop]")];
     if (sections.length < 2) return;
     let stops: number[] = [];
     let frame = 0;
@@ -93,7 +86,7 @@ function useRoute(host: RefObject<HTMLDivElement | null>, reduced: boolean) {
 }
 
 function useRoadStops(host: RefObject<HTMLDivElement | null>, enabled: boolean) {
-  const [layout, setLayout] = useState<MapLayout>();
+  const [layout, setLayout] = useState<FlowLayout>();
   useEffect(() => {
     const element = host.current;
     if (!enabled || !element?.parentElement) return;
@@ -101,12 +94,12 @@ function useRoadStops(host: RefObject<HTMLDivElement | null>, enabled: boolean) 
     const sphere = page.querySelector<HTMLElement>(".landing-stop__sphere");
     if (!sphere?.parentElement) return;
     const finale = sphere.parentElement;
-    const panels = [...page.querySelectorAll<HTMLElement>(".landing-stop__panel")].flatMap(
-      (panel) => {
-        const section = panel.closest("[data-map-stop]");
-        return section ? [{ panel, section }] : [];
-      },
-    );
+    const panels = [
+      ...page.querySelectorAll<HTMLElement>("[data-flow-stop] .landing-panel"),
+    ].flatMap((panel) => {
+      const section = panel.closest("[data-flow-stop]");
+      return section ? [{ panel, section }] : [];
+    });
     let frame = 0;
 
     const measure = () => {
@@ -149,11 +142,11 @@ function useRoadStops(host: RefObject<HTMLDivElement | null>, enabled: boolean) 
         const snapped = THREE.MathUtils.clamp(scroll + sectionTop - start, 0, end);
         const hero = section.id === "overview";
         const left = box.left + box.width / 2 < center;
-        const edge = left ? box.right - 3 : box.left + 3;
+        const edge = hero ? box.left + box.width / 3 : left ? box.right - 3 : box.left + 3;
         const anchor = hero ? box.bottom - 3 : compact ? box.top + 2 : box.top + box.height * 0.6;
         const vertical = scroll + anchor - snapped - viewport.top - viewport.height / 2;
         return {
-          across: compact || hero ? 0 : (edge - center) * units,
+          across: compact ? 0 : (edge - center) * units,
           lift: (vertical * units) / ISOMETRIC_LIFT,
         };
       });
@@ -191,7 +184,7 @@ function useRoadStops(host: RefObject<HTMLDivElement | null>, enabled: boolean) 
   return layout;
 }
 
-function MapScene({
+function FlowScene({
   host,
   reduced,
   light,
@@ -202,12 +195,12 @@ function MapScene({
   host: RefObject<HTMLDivElement | null>;
   reduced: boolean;
   light: boolean;
-} & MapLayout) {
+} & FlowLayout) {
   const { progress, target } = useRoute(host, reduced);
   const palette = light ? LIGHT : DARK;
   const lastStop = stops.length - 1;
   const road = useMemo(() => buildRoad(stops, compact), [compact, stops]);
-  const terrain = useMemo(() => buildTerrain(lastStop, road), [lastStop, road]);
+  const heightAt = useMemo(() => terrainHeight(lastStop, road), [lastStop, road]);
   const { width, height } = useThree((state) => state.size);
   const sphere = useMemo(() => {
     const { across: x, down, radius } = sphereSlot;
@@ -218,21 +211,21 @@ function MapScene({
     // Move toward the isometric camera to clear the terrain while keeping
     // the projection centered in the reserved layout slot.
     for (let pass = 0; pass < 5; pass++) {
-      const clearance = terrain.height(x, z) + radius * 1.55 - y;
+      const clearance = heightAt(x, z) + radius * 1.55 - y;
       if (clearance <= 0.01) break;
       y += clearance;
       z += clearance * Math.SQRT2;
     }
     return { center: new THREE.Vector3(x, y, z), radius };
-  }, [lastStop, road, sphereSlot, stops, terrain]);
+  }, [heightAt, lastStop, road, sphereSlot, stops]);
   const intake = useMemo(() => {
     const view = viewHeight(width);
     const projected = new THREE.Vector2((view * width) / Math.max(1, height), view);
     return buildSphereIntake(sphere.center, sphere.radius, compact, projected, sphereSlot.down);
   }, [sphere, compact, width, height, sphereSlot.down]);
   const tracers = useMemo(
-    () => buildTracers(lastStop, road, terrain.height, intake),
-    [lastStop, road, terrain, intake],
+    () => buildTracers(lastStop, road, heightAt, intake),
+    [lastStop, road, heightAt, intake],
   );
   const routeFlow = useRef<THREE.InstancedMesh>(null);
   const sphereFlow = useRef<THREE.InstancedMesh>(null);
@@ -241,8 +234,7 @@ function MapScene({
   const uniforms = useMemo(
     () => ({
       focus: { value: new THREE.Vector2() },
-      paper: { value: new THREE.Color(palette.paper) },
-      ink: { value: new THREE.Color(palette.ink) },
+      opacityGain: { value: 1 },
       ruby: { value: new THREE.Color(palette.ruby) },
       stars: { value: new THREE.Color(palette.stars) },
       traceRoute: { value: tracers.route },
@@ -256,9 +248,8 @@ function MapScene({
       feedLength: { value: intake.feedLength },
       routeLength: { value: tracers.routeLength },
       baseTraceCount: { value: tracers.count },
-      lightMode: { value: Number(light) },
     }),
-    [light, palette, sphere, tracers, intake],
+    [palette, sphere, tracers, intake],
   );
 
   const lookAt = useMemo(() => new THREE.Vector3(), []);
@@ -275,7 +266,6 @@ function MapScene({
     return () => document.removeEventListener("visibilitychange", syncVisibility);
   }, [invalidate, reduced]);
 
-  useEffect(() => () => terrain.geometry.dispose(), [terrain]);
   useEffect(
     () => () => {
       tracers.geometry.dispose();
@@ -297,6 +287,8 @@ function MapScene({
         ? target.current
         : THREE.MathUtils.damp(progress.current, target.current, 8, Math.min(delta, 0.06));
     const position = progress.current;
+    const opening = 1 - THREE.MathUtils.smoothstep(position, 0, 0.75);
+    uniforms.opacityGain.value = compact ? 1 + 0.55 * opening : 1;
     const gathering = THREE.MathUtils.smoothstep(position, lastStop - 0.82, lastStop - 0.04);
     uniforms.animation.value.set(phase.current, gathering);
     const count = gathering > 0.34 ? tracers.finaleCount : tracers.count;
@@ -329,9 +321,6 @@ function MapScene({
 
   return (
     <group rotation={[0, ISOMETRIC_YAW, 0]}>
-      <mesh geometry={terrain.geometry}>
-        <shaderMaterial {...terrainShaders} uniforms={uniforms} toneMapped={false} />
-      </mesh>
       <instancedMesh
         ref={routeFlow}
         args={[undefined, undefined, tracers.finaleCount]}
@@ -368,7 +357,7 @@ function MapScene({
   );
 }
 
-export function LandingMap() {
+export function ParticleFlow() {
   const host = useRef<HTMLDivElement>(null);
   const reduced = useReducedMotion() === true;
   const { resolvedTheme } = useTheme();
@@ -383,7 +372,7 @@ export function LandingMap() {
   }, []);
 
   return (
-    <div ref={host} className="landing-map" aria-hidden="true">
+    <div ref={host} className="landing-flow" aria-hidden="true">
       {layout && (
         <Canvas
           orthographic
@@ -392,7 +381,7 @@ export function LandingMap() {
           dpr={[1, 1.75]}
           gl={{ antialias: true, alpha: true, powerPreference: "low-power" }}
         >
-          <MapScene host={host} reduced={reduced} light={resolvedTheme === "light"} {...layout} />
+          <FlowScene host={host} reduced={reduced} light={resolvedTheme === "light"} {...layout} />
         </Canvas>
       )}
     </div>

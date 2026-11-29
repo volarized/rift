@@ -234,6 +234,7 @@ export const traceShaders = {
     varying float seed;
     varying float intakeLight;
     uniform vec2 focus;
+    uniform float opacityGain;
     uniform vec3 ruby;
     uniform vec3 stars;
 
@@ -243,7 +244,7 @@ export const traceShaders = {
         (1.0 - smoothstep(-0.25, 0.5, alongTrace));
       vec3 color = mix(stars, ruby, pow(seed, 2.0) * 0.72);
       float brightness = mix(0.20, 0.99, pow(seed, 2.4));
-      gl_FragColor = vec4(color, amount * tail * brightness * edgeFade);
+      gl_FragColor = vec4(color, clamp(amount * tail * brightness * edgeFade * opacityGain, 0.0, 1.0));
       #include <colorspace_fragment>
     }
   `,
