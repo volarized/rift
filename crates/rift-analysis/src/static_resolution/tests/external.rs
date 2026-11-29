@@ -27,7 +27,8 @@ fn rust_sites_name_registry_crates_and_the_standard_library() {
                   impl fmt::Display for Task {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) }\n}\n\
                   pub fn encode() -> String { to_string(&1).unwrap() }\n\
                   pub fn build() { let _ = Vec::<u8>::new(); let _ = renamed::open(); let _ = sibling::open(); }\n\
-                  pub fn value() { serde_json::from_str::<u8>(\"1\").ok(); }\n";
+                  pub fn value() { serde_json::from_str::<u8>(\"1\").ok(); }\n\
+                  pub fn draw(value: u8, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n    fmt::Display::fmt(&value, f)\n}\n";
     let result = resolution(
         "rust",
         &[("src/lib.rs", source)],
@@ -42,6 +43,7 @@ fn rust_sites_name_registry_crates_and_the_standard_library() {
     assert!(calls.contains("rift://symbol/cargo/real-name/rust/real_name#open"));
     assert!(calls.contains("rift://symbol/stdlib/rust/rust/alloc/vec#Vec/new"));
     assert!(calls.contains("rift://symbol/stdlib/rust/rust/core/result#Result/Ok"));
+    assert!(calls.contains("rift://symbol/stdlib/rust/rust/std/fmt#Display/fmt"));
     assert!(!calls.iter().any(|target| target.contains("sibling")));
     let imports = targets(&result, ReferenceRole::Import);
     assert_eq!(

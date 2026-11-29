@@ -228,6 +228,7 @@ impl<'source> Owners<'source> {
         if matches!(owner, SymbolOwner::Runtime { .. }) {
             let namespace_len = match (prelude, spelled.len(), role) {
                 (true, 3.., _) | (false, 3, _) => 2,
+                (false, 4, ReferenceRole::Call) if names::rust_formatting_trait(&spelled) => 2,
                 (false, 2, ReferenceRole::Import) => {
                     return self.identity(owner, language, SymbolPath::module(spelled));
                 }

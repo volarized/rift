@@ -448,6 +448,30 @@ pub(in crate::static_resolution) fn rust_prelude(name: &str) -> Option<&'static 
     })
 }
 
+/// The standard formatting traits establish the module boundary of their member paths.
+pub(in crate::static_resolution) fn rust_formatting_trait(path: &[String]) -> bool {
+    let [library, module, declaration, _] = path else {
+        return false;
+    };
+    matches!(
+        (library.as_str(), module.as_str(), declaration.as_str()),
+        (
+            "core" | "std",
+            "fmt",
+            "Binary"
+                | "Debug"
+                | "Display"
+                | "LowerExp"
+                | "LowerHex"
+                | "Octal"
+                | "Pointer"
+                | "UpperExp"
+                | "UpperHex"
+                | "Write"
+        )
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
