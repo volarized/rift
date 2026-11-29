@@ -527,8 +527,7 @@ fn an_explicit_nested_main_does_not_fall_through_an_unavailable_runtime_file() {
                 .filter(|edge| edge.kinds == [kind] && occurrence(edge, CALLER, written))
                 .map(|edge| edge.to.as_str())
                 .collect::<Vec<_>>();
-            let target =
-                expected.map(|path| format!("/beacon%2F{}/work", path.replace('/', "%2F")));
+            let target = expected.map(|path| format!("/beacon/{path}#work"));
             assert_eq!(
                 edges.len(),
                 usize::from(target.is_some()),

@@ -8490,7 +8490,7 @@ mod tests {
             lazy_view.retained_material_bytes()
         );
         assert!(prepared.documentation_layer().is_ok());
-        let leaf = "rift://symbol/local/typescript/.%2Fa.ts/leaf";
+        let leaf = "rift://symbol/local/typescript/@file/a.ts#leaf";
         assert_eq!(
             prepared
                 .symbols_by_provider_identity(leaf, 2)
@@ -8554,7 +8554,7 @@ mod tests {
         let leaf = ProjectPath::new("a.ts").expect("leaf path");
         let caller = ProjectPath::new("b.ts").expect("caller path");
         let target =
-            SymbolId::new("rift://symbol/local/typescript/.%2Fa.ts/leaf").expect("leaf identity");
+            SymbolId::new("rift://symbol/local/typescript/@file/a.ts#leaf").expect("leaf identity");
 
         // The file a partial publication holds has no call at all. A static pass over it
         // alone would answer complete coverage; the publication answers unavailable.
@@ -13741,7 +13741,7 @@ mod tests {
                 .expect("retained facts")
                 .identity()
                 .map(rift_core::SymbolId::as_str),
-            Some("rift://symbol/local/python/fastapi/serve")
+            Some("rift://symbol/local/python/fastapi#serve")
         );
     }
 
@@ -13818,7 +13818,7 @@ mod tests {
         Option<&'static str>,
     );
 
-    const COMMONJS_FOLDER_INDEX: &str = "rift://symbol/local/javascript/.%2Fsub%2Findex.js/open";
+    const COMMONJS_FOLDER_INDEX: &str = "rift://symbol/local/javascript/@file/sub/index.js#open";
 
     #[test]
     fn captured_commonjs_folder_observes_earlier_runtime_paths() {
@@ -13884,28 +13884,28 @@ mod tests {
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js"),
                 true,
-                Some("rift://symbol/local/javascript/.%2Fsub%2Fentry.js/open"),
+                Some("rift://symbol/local/javascript/@file/sub/entry.js#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js"),
                 false,
-                Some("rift://symbol/local/javascript/.%2Fsub%2Fentry.js/open"),
+                Some("rift://symbol/local/javascript/@file/sub/entry.js#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js.js"),
                 true,
-                Some("rift://symbol/local/javascript/.%2Fsub%2Fentry.js.js/open"),
+                Some("rift://symbol/local/javascript/@file/sub/entry.js.js#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js/index.js"),
                 true,
-                Some("rift://symbol/local/javascript/.%2Fsub%2Fentry.js%2Findex.js/open"),
+                Some("rift://symbol/local/javascript/@file/sub/entry.js/index.js#open"),
             ),
         ]);
     }
@@ -13961,11 +13961,11 @@ mod tests {
             for (kind, source) in [
                 (
                     EdgeKind::Aliases,
-                    "rift://symbol/local/javascript/beacon/open",
+                    "rift://symbol/local/javascript/beacon#open",
                 ),
                 (
                     EdgeKind::Calls,
-                    "rift://symbol/local/javascript/.%2Fuser.js/use",
+                    "rift://symbol/local/javascript/@file/user.js#use",
                 ),
             ] {
                 let source = rift_core::SymbolId::new(source).expect("source identity");
@@ -14040,11 +14040,11 @@ mod tests {
             ("javascript", None),
             (
                 "typescript",
-                Some("rift://symbol/local/typescript/.%2Fsub%2Ftypes.d.ts/open"),
+                Some("rift://symbol/local/typescript/@file/sub/types.d.ts#open"),
             ),
         ] {
             let source =
-                rift_core::SymbolId::new(format!("rift://symbol/local/{language}/beacon/open"))
+                rift_core::SymbolId::new(format!("rift://symbol/local/{language}/beacon#open"))
                     .expect("entry identity");
             assert_eq!(
                 workspace
@@ -14192,7 +14192,7 @@ mod tests {
                 .expect("retained facts")
                 .identity()
                 .map(rift_core::SymbolId::as_str),
-            Some("rift://symbol/local/python/main/serve")
+            Some("rift://symbol/local/python/main#serve")
         );
         contents
             .capture_build_paths(root.path(), WorkspaceIndexLimits::default(), &|| false)
@@ -14223,7 +14223,7 @@ mod tests {
                 .expect("retained facts")
                 .identity()
                 .map(rift_core::SymbolId::as_str),
-            Some("rift://symbol/local/python/main/serve")
+            Some("rift://symbol/local/python/main#serve")
         );
     }
 

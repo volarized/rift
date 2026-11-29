@@ -1271,6 +1271,7 @@ fn helper_beacon_pattern_hits() -> Value {
                 "target": "symbol",
                 "symbol": {
                     "id": global_api::collected_identity(SymbolFixture::Valid, "helper_beacon"),
+                    "registry": "crates.io",
                     "language": "rust",
                     "name": "helper_beacon",
                     "kind": "function",

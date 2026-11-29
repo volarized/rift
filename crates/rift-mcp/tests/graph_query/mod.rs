@@ -588,7 +588,7 @@ async fn embedded_edge_provider_filters_inferred_python_calls() -> TestResult {
         outgoing
             .iter()
             .any(|edge| edge.kind() == rift_protocol::read::EdgeKind::Calls
-                && edge.to().as_str().ends_with("/direct")),
+                && edge.to().as_str().ends_with("#direct")),
         "the static fixture captures the direct call: {outgoing:?}"
     );
     assert!(

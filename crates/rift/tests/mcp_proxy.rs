@@ -1908,7 +1908,7 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
         .find_map(|row| {
             query::iri(row, "caller")
                 .ok()
-                .filter(|id| id.ends_with("/total"))
+                .filter(|id| id.ends_with("#total"))
         })
         .ok_or_else(|| format!("incoming references must reach total: {result}"))?;
     let exact = proxied_call(&client, "get_symbol", &json!({"id":caller})).await?;
