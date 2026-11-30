@@ -517,13 +517,14 @@ jobs:
           # and none of those crates ever hit. `/Brepro` makes the link
           # reproducible.
           - os: windows-2025
+            profile: ci-windows
             target: x86_64-pc-windows-msvc
             rustflags: -C link-arg=/Brepro
           # `cryptography`, which the MCP client needs, publishes no Windows
           # ARM wheel, so `rift-dev` runs on x64 Python under the runner's
           # x64 emulation; what it starts, sccache, is the native binary.
           - os: windows-11-arm
-            profile: ci-windows-arm
+            profile: ci-windows
             target: aarch64-pc-windows-msvc
             python: cpython-3.12-windows-x86_64-none
             rustflags: -C link-arg=/Brepro
