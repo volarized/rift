@@ -1413,6 +1413,9 @@ class Corpus:
             with self.server() as server:
                 async with server.connect() as client:
                     await await_startup_publication(server)
+                    # Churn measures steady reads under edits; the first lexical commit
+                    # seeds a Git corpus's repository index and settles before it starts.
+                    await await_lexical_settled(server)
                     await self.churn(
                         client, server, probe.relative_to(self.root).as_posix()
                     )
@@ -1942,6 +1945,21 @@ async def await_startup_publication(server: Server) -> None:
                     for row in published
                 ):
                     return
+            await asyncio.sleep(POLL_SECONDS)
+
+
+async def await_lexical_settled(server: Server) -> None:
+    """Wait for the server's first lexical commit to settle."""
+    async with gate_deadline("lexical settle", LOCAL_PREPARATION_SECONDS):
+        while True:
+            server.check_running()
+            if "lexical commit settled" in server.read_log():
+                return
+            if server.output_cut and any(
+                row.operation == "search.commit" and row.label("outcome") == "ok"
+                for row in await logged(server, "search")
+            ):
+                return
             await asyncio.sleep(POLL_SECONDS)
 
 
