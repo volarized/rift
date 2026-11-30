@@ -195,9 +195,18 @@ impl DeclarationBinding {
 /// Where one provider fact came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContributionOrigin {
-    location: Option<SourceLocation>,
+    location: ContributionLocation,
     source_kind: SourceKind,
 }
+
+#[derive(Debug, Clone, PartialEq)]
+enum ContributionLocation {
+    Missing,
+    Project,
+    Other(Box<SourceLocation>),
+}
+
+static UNOWNED_PROJECT: SourceLocation = SourceLocation::Project { package: None };
 
 impl ContributionOrigin {
     /// Constructs authored or generated origin.
@@ -215,6 +224,11 @@ impl ContributionOrigin {
                 .field("origin")
                 .fail();
         }
+        let location = match location {
+            None => ContributionLocation::Missing,
+            Some(SourceLocation::Project { package: None }) => ContributionLocation::Project,
+            Some(location) => ContributionLocation::Other(Box::new(location)),
+        };
         Ok(Self {
             location,
             source_kind,
@@ -224,7 +238,11 @@ impl ContributionOrigin {
     /// Returns source location.
     #[must_use]
     pub const fn location(&self) -> Option<&SourceLocation> {
-        self.location.as_ref()
+        match &self.location {
+            ContributionLocation::Missing => None,
+            ContributionLocation::Project => Some(&UNOWNED_PROJECT),
+            ContributionLocation::Other(location) => Some(location),
+        }
     }
 
     /// Returns source kind.
@@ -439,7 +457,9 @@ pub enum EquivalenceEvidence {
 }
 
 /// Portable role of one semantic reference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray, serde::Serialize, serde::Deserialize,
+)]
 pub enum ReferenceRole {
     /// Reference declares its target.
     Definition,
@@ -590,10 +610,16 @@ impl ContributionEdge {
 }
 
 /// One immutable provider record.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Contribution {
     key: ContributionKey,
     applicability: SourceApplicability,
+    material: Arc<ContributionMaterial>,
+}
+
+/// Evidence admitted together and retained unchanged across exact source revisions.
+#[derive(Debug)]
+struct ContributionMaterial {
     facts: Option<PortableSymbolFacts>,
     origin: ContributionOrigin,
     source: Option<DeclarationBinding>,
@@ -605,11 +631,9 @@ pub struct Contribution {
     namespaced_material_bytes: usize,
 }
 
-impl PartialEq for Contribution {
+impl PartialEq for ContributionMaterial {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
-            && self.applicability == other.applicability
-            && self.facts == other.facts
+        self.facts == other.facts
             && self.origin == other.origin
             && self.source == other.source
             && self.identity_anchor == other.identity_anchor
@@ -623,8 +647,8 @@ impl PartialEq for Contribution {
 impl Contribution {
     /// Material retained by validated provider-specific facts, including clones.
     #[must_use]
-    pub const fn namespaced_material_bytes(&self) -> usize {
-        self.namespaced_material_bytes
+    pub fn namespaced_material_bytes(&self) -> usize {
+        self.material.namespaced_material_bytes
     }
 
     /// Starts one Contribution builder with portable facts.
@@ -635,21 +659,7 @@ impl Contribution {
         facts: PortableSymbolFacts,
         origin: ContributionOrigin,
     ) -> ContributionBuilder {
-        ContributionBuilder {
-            contribution: Self {
-                key,
-                applicability,
-                facts: Some(facts),
-                origin,
-                source: None,
-                identity_anchor: None,
-                equivalence: Vec::new(),
-                references: Vec::new(),
-                edges: Vec::new(),
-                namespaced: Extensions(std::collections::BTreeMap::new()),
-                namespaced_material_bytes: 0,
-            },
-        }
+        ContributionBuilder::new(key, applicability, Some(facts), origin)
     }
 
     /// Starts one Contribution builder without portable facts.
@@ -659,21 +669,7 @@ impl Contribution {
         applicability: SourceApplicability,
         origin: ContributionOrigin,
     ) -> ContributionBuilder {
-        ContributionBuilder {
-            contribution: Self {
-                key,
-                applicability,
-                facts: None,
-                origin,
-                source: None,
-                identity_anchor: None,
-                equivalence: Vec::new(),
-                references: Vec::new(),
-                edges: Vec::new(),
-                namespaced: Extensions(std::collections::BTreeMap::new()),
-                namespaced_material_bytes: 0,
-            },
-        }
+        ContributionBuilder::new(key, applicability, None, origin)
     }
 
     /// Carries a previously admitted exact contribution into a new captured revision.
@@ -717,99 +713,124 @@ impl Contribution {
 
     /// Returns portable facts when supplied.
     #[must_use]
-    pub const fn facts(&self) -> Option<&PortableSymbolFacts> {
-        self.facts.as_ref()
+    pub fn facts(&self) -> Option<&PortableSymbolFacts> {
+        self.material.facts.as_ref()
     }
 
     /// Returns fact origin.
     #[must_use]
-    pub const fn origin(&self) -> &ContributionOrigin {
-        &self.origin
+    pub fn origin(&self) -> &ContributionOrigin {
+        &self.material.origin
     }
 
     /// Returns declaration binding.
     #[must_use]
-    pub const fn source(&self) -> Option<&DeclarationBinding> {
-        self.source.as_ref()
+    pub fn source(&self) -> Option<&DeclarationBinding> {
+        self.material.source.as_ref()
     }
 
     /// Returns established identity anchor.
     #[must_use]
-    pub const fn identity_anchor(&self) -> Option<&SymbolId> {
-        self.identity_anchor.as_ref()
+    pub fn identity_anchor(&self) -> Option<&SymbolId> {
+        self.material.identity_anchor.as_ref()
     }
 
     /// Returns association evidence.
     #[must_use]
     pub fn equivalence(&self) -> &[EquivalenceEvidence] {
-        &self.equivalence
+        &self.material.equivalence
     }
 
     /// Returns semantic references.
     #[must_use]
     pub fn references(&self) -> &[SemanticReference] {
-        &self.references
+        &self.material.references
     }
 
     /// Returns declared edges.
     #[must_use]
     pub fn edges(&self) -> &[ContributionEdge] {
-        &self.edges
+        &self.material.edges
     }
 
     /// Returns provider-specific facts.
     #[must_use]
-    pub const fn namespaced(&self) -> &Extensions {
-        &self.namespaced
+    pub fn namespaced(&self) -> &Extensions {
+        &self.material.namespaced
     }
 }
 
 /// Builder for one validated immutable Contribution.
 #[derive(Debug)]
 pub struct ContributionBuilder {
-    contribution: Contribution,
+    key: ContributionKey,
+    applicability: SourceApplicability,
+    material: ContributionMaterial,
 }
 
 impl ContributionBuilder {
+    fn new(
+        key: ContributionKey,
+        applicability: SourceApplicability,
+        facts: Option<PortableSymbolFacts>,
+        origin: ContributionOrigin,
+    ) -> Self {
+        Self {
+            key,
+            applicability,
+            material: ContributionMaterial {
+                facts,
+                origin,
+                source: None,
+                identity_anchor: None,
+                equivalence: Vec::new(),
+                references: Vec::new(),
+                edges: Vec::new(),
+                namespaced: Extensions(std::collections::BTreeMap::new()),
+                namespaced_material_bytes: 0,
+            },
+        }
+    }
+
     /// Sets exact declaration binding.
     #[must_use]
     pub fn source(mut self, source: DeclarationBinding) -> Self {
-        self.contribution.source = Some(source);
+        self.material.source = Some(source);
         self
     }
 
     /// Sets a semantic identity anchor, with or without a source declaration.
     #[must_use]
     pub fn identity_anchor(mut self, identity: SymbolId) -> Self {
-        self.contribution.identity_anchor = Some(identity);
+        self.material.identity_anchor = Some(identity);
         self
     }
 
     /// Sets association evidence.
     #[must_use]
     pub fn equivalence(mut self, evidence: Vec<EquivalenceEvidence>) -> Self {
-        self.contribution.equivalence = evidence;
+        self.material.equivalence = evidence;
         self
     }
 
     /// Sets semantic references.
     #[must_use]
     pub fn references(mut self, references: Vec<SemanticReference>) -> Self {
-        self.contribution.references = references;
+        self.material.references = references;
         self
     }
 
     /// Sets declared edges.
     #[must_use]
     pub fn edges(mut self, edges: Vec<ContributionEdge>) -> Self {
-        self.contribution.edges = edges;
+        self.material.edges = edges;
         self
     }
 
     /// Sets provider-specific facts.
     #[must_use]
     pub fn namespaced(mut self, namespaced: Extensions) -> Self {
-        self.contribution.namespaced = namespaced;
+        self.material.namespaced = namespaced;
         self
     }
 
@@ -819,10 +840,14 @@ impl ContributionBuilder {
     ///
     /// Returns [`RiftError`] for invalid facts, bounds, origin, or identity evidence.
     pub fn build(mut self) -> Result<Contribution, RiftError> {
-        validate_contribution(&self.contribution)?;
-        self.contribution.namespaced_material_bytes =
-            retained_extensions::compact(&mut self.contribution.namespaced);
-        Ok(self.contribution)
+        validate_contribution(&self.key, &self.material)?;
+        self.material.namespaced_material_bytes =
+            retained_extensions::compact(&mut self.material.namespaced);
+        Ok(Contribution {
+            key: self.key,
+            applicability: self.applicability,
+            material: Arc::new(self.material),
+        })
     }
 }
 
@@ -843,7 +868,28 @@ pub struct SymbolRecord {
     index_revision: IndexRevision,
     identity: Option<SymbolId>,
     resolution: SymbolResolution,
-    contributions: Vec<ContributionKey>,
+    contributions: RecordMembers,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum RecordMembers {
+    One(ContributionKey),
+    Many(Box<[ContributionKey]>),
+}
+
+impl RecordMembers {
+    fn as_slice(&self) -> &[ContributionKey] {
+        match self {
+            Self::One(key) => std::slice::from_ref(key),
+            Self::Many(keys) => keys,
+        }
+    }
+}
+
+impl std::fmt::Debug for RecordMembers {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), formatter)
+    }
 }
 
 impl SymbolRecord {
@@ -858,6 +904,38 @@ impl SymbolRecord {
         resolution: SymbolResolution,
         contributions: Vec<ContributionKey>,
     ) -> Result<Self, RiftError> {
+        let members = match <[ContributionKey; 1]>::try_from(contributions) {
+            Ok([key]) => RecordMembers::One(key),
+            Err(keys) => RecordMembers::Many(keys.into_boxed_slice()),
+        };
+        Self::with_members(index_revision, identity, resolution, members)
+    }
+
+    /// Constructs a normalized record with one provider key stored inline.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same identity and resolution errors as [`Self::new`].
+    pub fn singleton(
+        index_revision: IndexRevision,
+        identity: Option<SymbolId>,
+        resolution: SymbolResolution,
+        key: ContributionKey,
+    ) -> Result<Self, RiftError> {
+        Self::with_members(
+            index_revision,
+            identity,
+            resolution,
+            RecordMembers::One(key),
+        )
+    }
+
+    fn with_members(
+        index_revision: IndexRevision,
+        identity: Option<SymbolId>,
+        resolution: SymbolResolution,
+        contributions: RecordMembers,
+    ) -> Result<Self, RiftError> {
         let identity_matches = matches!(
             (resolution, identity.is_some()),
             (SymbolResolution::Established, true)
@@ -866,7 +944,9 @@ impl SymbolRecord {
                     false
                 )
         );
-        if !identity_matches || contributions.is_empty() {
+        if !identity_matches
+            || matches!(&contributions, RecordMembers::Many(keys) if keys.is_empty())
+        {
             return errors::core::contribution_invalid_record()
                 .field("symbol_record")
                 .fail();
@@ -900,7 +980,7 @@ impl SymbolRecord {
     /// Returns associated Contribution keys.
     #[must_use]
     pub fn contributions(&self) -> &[ContributionKey] {
-        &self.contributions
+        self.contributions.as_slice()
     }
 }
 
@@ -937,8 +1017,11 @@ pub enum ContributionViolation {
     InvalidRecord,
 }
 
-fn validate_contribution(contribution: &Contribution) -> Result<(), RiftError> {
-    validate_provider_symbol(contribution)?;
+fn validate_contribution(
+    key: &ContributionKey,
+    contribution: &ContributionMaterial,
+) -> Result<(), RiftError> {
+    validate_provider_symbol(key)?;
     if let Some(facts) = &contribution.facts {
         validate_portable_facts(facts)?;
     }
@@ -954,8 +1037,8 @@ fn validate_contribution(contribution: &Contribution) -> Result<(), RiftError> {
     validate_namespaced(&contribution.namespaced)
 }
 
-fn validate_provider_symbol(contribution: &Contribution) -> Result<(), RiftError> {
-    let value = contribution.key.reference.symbol.as_str();
+fn validate_provider_symbol(key: &ContributionKey) -> Result<(), RiftError> {
+    let value = key.reference.symbol.as_str();
     if value.len() > PROVIDER_SYMBOL_ID_BYTES_MAX {
         return errors::core::contribution_invalid_name()
             .field("provider_symbol")
@@ -1005,7 +1088,7 @@ fn validate_portable_facts(facts: &PortableSymbolFacts) -> Result<(), RiftError>
     Ok(())
 }
 
-fn validate_source_and_origin(contribution: &Contribution) -> Result<(), RiftError> {
+fn validate_source_and_origin(contribution: &ContributionMaterial) -> Result<(), RiftError> {
     if contribution.source.is_none()
         && let Some(anchor) = &contribution.identity_anchor
     {
@@ -1030,7 +1113,7 @@ fn validate_source_and_origin(contribution: &Contribution) -> Result<(), RiftErr
     Ok(())
 }
 
-fn validate_evidence(contribution: &Contribution) -> Result<(), RiftError> {
+fn validate_evidence(contribution: &ContributionMaterial) -> Result<(), RiftError> {
     if contribution.equivalence.len() > CONTRIBUTION_EVIDENCE_MAX {
         return errors::core::contribution_too_much_evidence()
             .field("equivalence")
@@ -1237,6 +1320,48 @@ mod tests {
     }
 
     #[test]
+    fn exact_carry_shares_admitted_material_and_charges_its_heap_once() {
+        use get_size2::{GetSize as _, StandardTracker};
+
+        let prior = contribution();
+        let held = (source_revision(1), tree_revision(1));
+        let current = (publication(2), source_revision(3), tree_revision(4));
+        assert!(
+            prior
+                .at_exact_revision((held.0, tree_revision(9)), current)
+                .is_none()
+        );
+        assert!(
+            prior
+                .at_exact_revision((source_revision(9), held.1), current)
+                .is_none()
+        );
+        let next = prior
+            .at_exact_revision(held, current)
+            .expect("same held source and tree");
+        assert!(std::sync::Arc::ptr_eq(&prior.material, &next.material));
+        assert_eq!(prior.key().reference(), next.key().reference());
+        assert_eq!(prior.key().publication(), publication(1));
+        assert_eq!(next.key().publication(), current.0);
+        assert!(prior.applicability().applies_to(held.0, held.1));
+        assert!(next.applicability().applies_to(current.1, current.2));
+        assert_ne!(prior, next);
+        let (first, tracker) = prior.get_heap_size_with_tracker(StandardTracker::new());
+        assert!(first >= std::mem::size_of::<super::ContributionMaterial>());
+        let (key_heap, tracker) = next.key().get_heap_size_with_tracker(tracker);
+        let (second, _) = next.get_size_with_tracker(tracker);
+        assert_eq!(second, std::mem::size_of::<Contribution>() + key_heap);
+        let independent = Contribution::fact_builder(
+            prior.key().clone(),
+            SourceApplicability::Independent,
+            origin(),
+        )
+        .build()
+        .expect("independent authored fact");
+        assert!(independent.at_exact_revision(held, current).is_none());
+    }
+
+    #[test]
     fn contribution_builds_with_exact_source_anchor() {
         let contribution = contribution();
         let key = contribution.key();
@@ -1286,6 +1411,25 @@ mod tests {
         assert!(exact.applies_to(source_revision(2), tree_revision(3)));
         assert!(!exact.applies_to(source_revision(2), tree_revision(4)));
         assert!(SourceApplicability::Independent.applies_to(source_revision(9), tree_revision(9)));
+    }
+
+    #[test]
+    fn project_origins_share_the_package_free_location() {
+        let first = origin();
+        let second = origin();
+        let location = first.location().expect("project location");
+        assert_eq!(location, &SourceLocation::Project { package: None });
+        assert!(std::ptr::eq(
+            location,
+            second.location().expect("second project location"),
+        ));
+        assert_eq!(get_size2::GetSize::get_heap_size(&first), 0);
+
+        let external = SourceLocation::External {};
+        let other = ContributionOrigin::new(Some(external.clone()), SourceKind::Authored)
+            .expect("external origin");
+        assert_eq!(other.location(), Some(&external));
+        assert!(get_size2::GetSize::get_heap_size(&other) >= std::mem::size_of::<SourceLocation>());
     }
 
     #[test]
@@ -1743,6 +1887,46 @@ mod tests {
             );
             assert!(std::error::Error::source(&error).is_none());
         }
+    }
+
+    #[test]
+    fn singleton_record_stores_its_key_inline_and_charges_only_owned_members() {
+        use get_size2::{GetSize as _, StandardTracker};
+        let key = contribution().key().clone();
+        let revision = IndexRevision::new(2).expect("revision");
+        let single =
+            SymbolRecord::singleton(revision, None, SymbolResolution::Unresolved, key.clone())
+                .expect("one key");
+        let accepted = SymbolRecord::new(
+            revision,
+            None,
+            SymbolResolution::Unresolved,
+            vec![key.clone()],
+        )
+        .expect("ordinary one-key record");
+        assert_eq!(single, accepted);
+        assert_eq!(single.contributions(), std::slice::from_ref(&key));
+        let multi = SymbolRecord::new(
+            revision,
+            None,
+            SymbolResolution::Unresolved,
+            vec![key.clone(), key.clone()],
+        )
+        .expect("multi-key record");
+        assert_eq!(multi.contributions(), [key.clone(), key.clone()]);
+        let (_, tracker) = key.get_heap_size_with_tracker(StandardTracker::default());
+        let (key_heap, tracker) = key.get_heap_size_with_tracker(tracker);
+        let (single_bytes, tracker) = single.get_heap_size_with_tracker(tracker);
+        assert_eq!(single_bytes, key_heap);
+        assert_eq!(
+            multi.get_heap_size_with_tracker(tracker).0,
+            2 * (std::mem::size_of::<ContributionKey>() + key_heap)
+        );
+        assert!(
+            std::mem::size_of::<super::RecordMembers>()
+                < std::mem::size_of::<Vec<ContributionKey>>()
+                    + std::mem::size_of::<ContributionKey>()
+        );
     }
 
     #[test]

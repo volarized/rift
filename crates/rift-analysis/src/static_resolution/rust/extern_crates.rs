@@ -293,7 +293,7 @@ impl<'source> Namespaces<'source> {
             && !work.exhausted
     }
 
-    fn extern_local_callee(
+    pub(super) fn extern_local_callee(
         &self,
         file: &File<'source>,
         position: u64,

@@ -77,6 +77,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 
+use rift_core::ProjectPath;
 use rift_core::line::{LINE_FEED, LineEnding, lines_inclusive, without_ending};
 use rift_error::errors;
 use rift_protocol::read::{Documentation, DocumentationFormat, Language, SymbolKind, SyntaxKind};
@@ -2501,6 +2502,28 @@ fn package_capture<'source>(
     }
 }
 
+const DECLARATION_TS: u8 = 1;
+const DECLARATION_MTS_CTS: u8 = 2;
+
+/// Classifies the path-dependent facts produced by a shipped syntax provider.
+/// Equal source bytes may share facts within the same language, bounds and mode.
+/// TypeScript recovers parameters in `.d.ts` and inline import types in all three
+/// declaration file extensions. Other source paths use mode zero.
+#[must_use]
+pub fn syntax_cache_path_mode(language: &Language, path: &ProjectPath) -> u8 {
+    if language.name != "typescript" {
+        return 0;
+    }
+    let path = path.as_str();
+    if path.ends_with(".d.ts") {
+        DECLARATION_TS
+    } else if path.ends_with(".d.mts") || path.ends_with(".d.cts") {
+        DECLARATION_MTS_CTS
+    } else {
+        0
+    }
+}
+
 fn finish_package_type_recovery(
     language: &Language,
     parser: &mut Parser,
@@ -2513,10 +2536,10 @@ fn finish_package_type_recovery(
     if !original_unit || language.name != "typescript" || !root.has_error() {
         return false;
     }
-    if [".d.ts", ".d.mts", ".d.cts"]
-        .iter()
-        .any(|suffix| source.path.as_str().ends_with(suffix))
-    {
+    if matches!(
+        syntax_cache_path_mode(language, source.path),
+        DECLARATION_TS | DECLARATION_MTS_CTS
+    ) {
         let _ = inline_import_types::recover_type_aliases(parser, root, source, limits, symbols);
     }
     variance::accounts_for_parse_errors(parser, root, source.text, limits)
@@ -2625,7 +2648,7 @@ fn append_package_parameters(
     facts: &crate::StaticFacts,
 ) {
     if root.has_error() {
-        if language.name == "typescript" && source.path.as_str().ends_with(".d.ts") {
+        if syntax_cache_path_mode(language, source.path) == DECLARATION_TS {
             append_parameters(symbols, candidates.values, facts, Some(root));
         }
         return;

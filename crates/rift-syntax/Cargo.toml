@@ -16,7 +16,8 @@ rift-error.workspace = true
 rift-protocol.workspace = true
 get-size2.workspace = true
 strum.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
 rift-provider.workspace = true
 tree-sitter.workspace = true
 tree-sitter-angular.workspace = true
@@ -40,5 +41,4 @@ tree-sitter-yaml.workspace = true
 
 [dev-dependencies]
 cpu-time.workspace = true
-serde_json.workspace = true
 rift-tracing.workspace = true

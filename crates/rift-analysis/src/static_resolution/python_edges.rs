@@ -1166,15 +1166,15 @@ impl File<'_> {
     /// generator expression inside `class`, whose names it does not read.
     fn python_class_hidden(&self, class: ByteRange, position: u64) -> bool {
         let end = position.saturating_add(1);
-        let runs = |callable: &&SyntaxSymbol| {
+        let runs = |callable: &SyntaxSymbol| {
             class.encloses(callable.item_range)
                 && callable
                     .body_range
                     .is_some_and(|body| body.contains(position))
         };
-        let callable = match self.callables.containing(position, end) {
+        let callable = match self.callables_containing(position, end) {
             Some(mut around) => around.any(runs),
-            None => self.callables.resolve(position, end).is_some_and(runs),
+            None => self.callable_at(position, end).is_some_and(runs),
         };
         let nested = |inner: &&SyntaxSymbol| {
             let inner = inner.item_range;

@@ -5,11 +5,11 @@ use rift_core::{
     Contribution, ContributionKey, ContributionOrigin, ContributionReference, ExactKind,
     PortableSymbolFacts, ProjectPath, ProviderId, ProviderRevision, ProviderSymbolId,
     SourceApplicability, SourceKind, SourceLocation, SourceRange, SourceRevision, SourceUnitId,
-    SymbolId, TreeRevision, declaration_address, encode_path,
+    SymbolId, TreeRevision, declaration_address,
 };
 use rift_error::RiftError;
 use rift_protocol::identity::SymbolIdentity;
-use rift_provider::{ProviderPublication, PublicationLimits};
+use rift_provider::{ProviderPublication, PublicationLimits, SourceBlock};
 
 use crate::{SyntaxDocument, SyntaxFacts};
 
@@ -632,8 +632,8 @@ pub struct DocumentPlacement {
     origin: ContributionOrigin,
     unit: SourceUnitId,
     identity_path: String,
-    identity_anchors: BTreeMap<String, SymbolId>,
-    scoped_identity_anchors: ScopedIdentityAnchors,
+    identity_anchors: Option<Arc<BTreeMap<String, SymbolId>>>,
+    scoped_identity_anchors: Option<Arc<ScopedIdentityAnchors>>,
     module: Option<SymbolId>,
     module_path: Vec<String>,
     aliases: Vec<PlacedAlias>,
@@ -652,8 +652,8 @@ impl DocumentPlacement {
             origin,
             unit,
             identity_path: identity_path.into(),
-            identity_anchors: BTreeMap::new(),
-            scoped_identity_anchors: BTreeMap::new(),
+            identity_anchors: None,
+            scoped_identity_anchors: None,
             module: None,
             module_path: Vec::new(),
             aliases: Vec::new(),
@@ -686,6 +686,16 @@ impl DocumentPlacement {
         ))
     }
 
+    /// Copies the checked physical source identity before applying current namespace placement.
+    #[must_use]
+    pub fn physical_source(&self) -> Self {
+        Self::new(
+            self.origin.clone(),
+            self.unit.clone(),
+            self.identity_path.clone(),
+        )
+    }
+
     /// Heap material held by this placement, charging shared identity allocations through
     /// the supplied tracker.
     #[must_use]
@@ -694,14 +704,32 @@ impl DocumentPlacement {
         let (origin, tracker) = self.origin.get_heap_size_with_tracker(tracker);
         let (unit, tracker) = self.unit.get_heap_size_with_tracker(tracker);
         let (module, tracker) = self.module.get_heap_size_with_tracker(tracker);
-        let (anchors, tracker) = rift_protocol::retained_map_material(
-            &self.identity_anchors,
-            tracker,
-            GetSize::get_heap_size_with_tracker,
-        );
-        let (scoped_anchors, tracker) = self
-            .scoped_identity_anchors
-            .get_heap_size_with_tracker(tracker);
+        let (anchors, tracker) = match &self.identity_anchors {
+            Some(anchors) => {
+                rift_protocol::retained_arc_material(anchors, tracker, |anchors, tracker| {
+                    rift_protocol::retained_map_material(
+                        anchors,
+                        tracker,
+                        GetSize::get_heap_size_with_tracker,
+                    )
+                })
+            }
+            None => (0, tracker),
+        };
+        let (scoped_anchors, tracker) = match &self.scoped_identity_anchors {
+            Some(anchors) => {
+                rift_protocol::retained_arc_material(anchors, tracker, |anchors, tracker| {
+                    rift_protocol::retained_map_material(anchors, tracker, |ranges, tracker| {
+                        rift_protocol::retained_map_material(
+                            ranges,
+                            tracker,
+                            GetSize::get_heap_size_with_tracker,
+                        )
+                    })
+                })
+            }
+            None => (0, tracker),
+        };
         let (mappings, mut tracker) = rift_protocol::retained_map_material(
             &self.logical_declarations,
             tracker,
@@ -745,6 +773,64 @@ impl DocumentPlacement {
         (bytes, tracker)
     }
 
+    /// Full digest of the source placement and its ordered declaration mappings.
+    #[must_use]
+    pub fn placement_digest(&self) -> Option<rift_core::FileDigest> {
+        let anchors = self
+            .identity_anchors
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .map(|(name, id)| (name, id.as_str()))
+            .collect::<Vec<_>>();
+        let scoped = self
+            .scoped_identity_anchors
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .map(|(name, anchors)| {
+                let anchors = anchors
+                    .iter()
+                    .map(|(ordinal, id)| (ordinal, id.as_str()))
+                    .collect::<Vec<_>>();
+                (name, anchors)
+            })
+            .collect::<Vec<_>>();
+        let aliases = self
+            .aliases
+            .iter()
+            .map(|alias| {
+                (
+                    &alias.name,
+                    &alias.qualified_name,
+                    alias.identity.as_str(),
+                    &alias.target_identity,
+                    alias.range,
+                    &alias.visibility,
+                )
+            })
+            .collect::<Vec<_>>();
+        let declarations = self
+            .logical_declarations
+            .iter()
+            .map(|(name, declaration)| (name, declaration.identity.as_str(), &declaration.language))
+            .collect::<Vec<_>>();
+        let material = (
+            self.origin.location(),
+            self.origin.source_kind(),
+            self.unit.to_string(),
+            &self.identity_path,
+            anchors,
+            scoped,
+            self.module.as_ref().map(SymbolId::as_str),
+            &self.module_path,
+            aliases,
+            declarations,
+        );
+        let encoded = serde_json::to_vec(&material).ok()?;
+        Some(rift_core::FileDigest::of(&encoded))
+    }
+
     /// Where the declarations came from.
     #[must_use]
     pub const fn origin(&self) -> &ContributionOrigin {
@@ -769,16 +855,34 @@ impl DocumentPlacement {
     /// key never becomes a public identity.
     #[must_use]
     pub fn with_identity_anchors(mut self, anchors: BTreeMap<String, SymbolId>) -> Self {
-        self.identity_anchors = anchors;
-        self.scoped_identity_anchors.clear();
+        self.identity_anchors = (!anchors.is_empty()).then(|| Arc::new(anchors));
+        self.scoped_identity_anchors = None;
         self
     }
 
     /// Supplies distinct identities for declarations of one name in separate scopes.
     #[must_use]
     pub fn with_scoped_identity_anchors(mut self, anchors: ScopedIdentityAnchors) -> Self {
-        self.scoped_identity_anchors = anchors;
+        self.scoped_identity_anchors = (!anchors.is_empty()).then(|| Arc::new(anchors));
         self
+    }
+
+    /// Uses shared ordinary and scoped identities from the same namespace preparation.
+    #[must_use]
+    pub fn with_shared_identity_anchors(
+        mut self,
+        anchors: Option<Arc<BTreeMap<String, SymbolId>>>,
+        scoped: Option<Arc<ScopedIdentityAnchors>>,
+    ) -> Self {
+        self.identity_anchors = anchors.filter(|anchors| !anchors.is_empty());
+        self.scoped_identity_anchors = scoped.filter(|anchors| !anchors.is_empty());
+        self
+    }
+
+    /// Shares the ordinary identity anchors held by this placement.
+    #[must_use]
+    pub const fn shared_identity_anchors(&self) -> Option<&Arc<BTreeMap<String, SymbolId>>> {
+        self.identity_anchors.as_ref()
     }
 
     /// Supplies the established module of the document; an identity that is not
@@ -813,7 +917,7 @@ impl DocumentPlacement {
         self.logical_declarations
             .get(qualified_name)
             .map(|declaration| &declaration.identity)
-            .or_else(|| self.identity_anchors.get(qualified_name))
+            .or_else(|| self.identity_anchors.as_ref()?.get(qualified_name))
     }
 
     /// Returns the identity of this physical declaration, including any scoped override.
@@ -839,6 +943,7 @@ impl DocumentPlacement {
         }
         let scoped = self
             .scoped_identity_anchors
+            .as_ref()?
             .get(&symbol.qualified_name)?
             .get(&symbol.declaration_ordinal)?;
         let scoped = rift_protocol::identity::SymbolIdentity::parse(scoped.as_str()).ok()?;
@@ -857,9 +962,10 @@ impl DocumentPlacement {
 
     fn syntax_identity_anchor(&self, symbol: &crate::SyntaxSymbol) -> Option<&SymbolId> {
         self.scoped_identity_anchors
-            .get(&symbol.qualified_name)
+            .as_ref()
+            .and_then(|groups| groups.get(&symbol.qualified_name))
             .and_then(|anchors| anchors.get(&symbol.declaration_ordinal))
-            .or_else(|| self.identity_anchors.get(&symbol.qualified_name))
+            .or_else(|| self.identity_anchors.as_ref()?.get(&symbol.qualified_name))
     }
 
     /// Supplies source-backed export aliases beside existing declarations.
@@ -900,7 +1006,9 @@ pub struct SyntaxPublicationBuilder {
     source_revision: SourceRevision,
     tree_revision: TreeRevision,
     limits: PublicationLimits,
-    contributions: Vec<Contribution>,
+    blocks: Vec<SourceBlock>,
+    admitted: usize,
+    carried: Vec<(std::ops::Range<usize>, usize)>,
 }
 
 impl SyntaxPublicationBuilder {
@@ -922,7 +1030,9 @@ impl SyntaxPublicationBuilder {
             source_revision,
             tree_revision,
             limits,
-            contributions: Vec::new(),
+            blocks: Vec::new(),
+            admitted: 0,
+            carried: Vec::new(),
         })
     }
 
@@ -935,13 +1045,13 @@ impl SyntaxPublicationBuilder {
     pub fn declarations_remaining(&self) -> usize {
         self.limits
             .contributions_per_provider_max()
-            .saturating_sub(self.contributions.len())
+            .saturating_sub(self.admitted)
     }
 
     /// Number of rows already admitted in provider order.
     #[must_use]
     pub fn admitted_len(&self) -> usize {
-        self.contributions.len()
+        self.admitted
     }
 
     /// Copies a previously admitted source block under this publication's revision.
@@ -956,22 +1066,33 @@ impl SyntaxPublicationBuilder {
         unit: &SourceUnitId,
         revision: (SourceRevision, TreeRevision),
     ) -> bool {
-        let Some(rows) = held.contributions().get(range) else {
-            return false;
-        };
-        if held.provider() != &self.provider || rows.len() > self.declarations_remaining() {
+        if held.provider() != &self.provider
+            || range.start > range.end
+            || range.len() > self.declarations_remaining()
+        {
             return false;
         }
-        let start = self.admitted_len();
-        let current = (self.publication, self.source_revision, self.tree_revision);
-        for row in rows {
-            if row.source().map(rift_core::DeclarationBinding::unit) == Some(unit)
-                && let Some(row) = row.at_exact_revision(revision, current)
+        let start = self.admitted;
+        let Some(block) = held.carry_source(
+            range.clone(),
+            unit,
+            revision,
+            (self.publication, self.source_revision, self.tree_revision),
+        ) else {
+            return false;
+        };
+        self.admitted += block.len();
+        if !block.is_empty() {
+            self.blocks.push(block);
+        }
+        if !range.is_empty() {
+            if let Some((prior, target)) = self.carried.last_mut()
+                && prior.end == range.start
+                && *target + prior.len() == start
             {
-                self.contributions.push(row);
+                prior.end = range.end;
             } else {
-                self.contributions.truncate(start);
-                return false;
+                self.carried.push((range, start));
             }
         }
         true
@@ -1107,7 +1228,16 @@ impl SyntaxPublicationBuilder {
             additions.push(contribution.build()?);
         }
         self.add_alias_contributions(syntax, placement, &mut additions)?;
-        self.contributions.extend(additions);
+        if !additions.is_empty() {
+            let block = SourceBlock::new(
+                &self.provider,
+                placement.unit(),
+                (self.publication, self.source_revision, self.tree_revision),
+                additions,
+            )?;
+            self.admitted += block.len();
+            self.blocks.push(block);
+        }
         *binding_slots = remaining;
         Ok(())
     }
@@ -1183,6 +1313,23 @@ impl SyntaxPublicationBuilder {
         Ok(())
     }
 
+    /// Reuses the prior publication's ordinals for carried source rows.
+    ///
+    /// # Errors
+    /// Returns the same validation failures as [`Self::build`].
+    pub fn build_reusing(
+        self,
+        held: &ProviderPublication,
+    ) -> Result<ProviderPublication, RiftError> {
+        ProviderPublication::from_source_blocks(
+            self.provider,
+            (self.publication, self.source_revision, self.tree_revision),
+            self.blocks,
+            self.limits,
+            Some((held, &self.carried)),
+        )
+    }
+
     /// Validates and returns complete syntax provider publication.
     ///
     /// # Errors
@@ -1190,11 +1337,12 @@ impl SyntaxPublicationBuilder {
     /// Returns [`RiftError`] when publication bounds or keys are
     /// invalid.
     pub fn build(self) -> Result<ProviderPublication, RiftError> {
-        ProviderPublication::new(
+        ProviderPublication::from_source_blocks(
             self.provider,
-            self.publication,
-            self.contributions,
+            (self.publication, self.source_revision, self.tree_revision),
+            self.blocks,
             self.limits,
+            None,
         )
     }
 }
@@ -1230,10 +1378,7 @@ pub fn source_unit(document: &SyntaxDocument) -> Result<SourceUnitId, RiftError>
 ///
 /// Returns [`RiftError`] when the path breaks source-unit rules.
 pub fn source_unit_for_path(path: &ProjectPath) -> Result<SourceUnitId, RiftError> {
-    SourceUnitId::parse(&format!(
-        "rift://source/project/{}",
-        encode_path(path.as_str())
-    ))
+    SourceUnitId::for_project(path)
 }
 
 impl crate::SyntaxSymbol {
@@ -1318,6 +1463,52 @@ mod tests {
 
     fn tree_revision(value: u64) -> TreeRevision {
         TreeRevision::new(value).expect("tree revision")
+    }
+
+    #[test]
+    fn placement_shares_nonempty_anchors_and_preserves_owned_identity() {
+        use std::{collections::BTreeMap, sync::Arc};
+        let baseline = DocumentPlacement::project_path(&ProjectPath::new("file.ts").expect("path"))
+            .expect("placement");
+        let id = SymbolId::new("original").expect("id");
+        let anchors = Arc::new(BTreeMap::from([("f".into(), id.clone())]));
+        let scoped = Arc::new(BTreeMap::from([(
+            "f".into(),
+            BTreeMap::from([(1, SymbolId::new("physical").expect("id"))]),
+        )]));
+        let shared = baseline
+            .clone()
+            .with_shared_identity_anchors(Some(Arc::clone(&anchors)), Some(Arc::clone(&scoped)));
+        let owned = baseline
+            .clone()
+            .with_identity_anchors(anchors.as_ref().clone())
+            .with_scoped_identity_anchors(scoped.as_ref().clone());
+        assert_eq!(shared, owned);
+        assert_eq!(
+            shared.placement_digest().expect("digest"),
+            owned.placement_digest().expect("digest")
+        );
+        let next = shared.clone();
+        let (first_bytes, tracker) = shared.retained_heap(get_size2::StandardTracker::default());
+        let (next_bytes, _) = next.retained_heap(tracker);
+        assert!(next_bytes < first_bytes);
+
+        assert!(Arc::ptr_eq(
+            next.identity_anchors.as_ref().expect("anchors"),
+            &anchors
+        ));
+        assert!(Arc::ptr_eq(
+            next.scoped_identity_anchors.as_ref().expect("scoped"),
+            &scoped
+        ));
+        assert_eq!(next.with_identity_anchors(BTreeMap::new()), baseline);
+        assert_eq!(shared.logical_identity("f"), Some(&id));
+        assert_eq!(
+            baseline
+                .clone()
+                .with_shared_identity_anchors(Some(Arc::default()), Some(Arc::default())),
+            baseline
+        );
     }
 
     #[test]

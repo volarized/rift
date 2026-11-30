@@ -22,7 +22,7 @@ pub(super) fn prepare(
         {
             continue;
         }
-        let Some(implementation) = selected_file(input, selected, observation.implementation())
+        let Some(implementation) = selected_file(files, selected, observation.implementation())
         else {
             prepared.unresolved_exports = true;
             continue;
@@ -44,7 +44,7 @@ pub(super) fn prepare(
             continue;
         }
         for source in observation.declarations() {
-            let Some(declarations) = selected_file(input, selected, *source) else {
+            let Some(declarations) = selected_file(files, selected, *source) else {
                 prepared.unresolved_exports = true;
                 continue;
             };
@@ -106,11 +106,11 @@ pub(super) fn observed_files<'input>(
 ) -> BTreeMap<(&'static str, &'input str), BTreeSet<&'input ProjectPath>> {
     let mut observed = BTreeMap::<_, BTreeSet<_>>::new();
     for observation in input.modules() {
-        let Some(implementation) = javascript_file(input, selected, observation) else {
+        let Some(implementation) = javascript_file(files, selected, observation) else {
             continue;
         };
         let module = observation.module();
-        let joined = joined_files(input, files, metadata, selected, observation);
+        let joined = joined_files(files, metadata, selected, observation);
         let admitted = if observation.declarations().is_empty() {
             let import = observation.export_conditions().contains(&"import");
             if imported.contains(module) {
@@ -150,8 +150,8 @@ pub(super) fn import_builds<'input>(
         .modules()
         .iter()
         .filter(|observation| {
-            javascript_file(input, selected, observation).is_some()
-                && !joined_files(input, files, metadata, selected, observation).is_empty()
+            javascript_file(files, selected, observation).is_some()
+                && !joined_files(files, metadata, selected, observation).is_empty()
         })
         .map(|observation| observation.module())
         .collect::<BTreeSet<_>>();
@@ -163,7 +163,7 @@ pub(super) fn import_builds<'input>(
             observation.declarations().is_empty()
                 && observation.export_conditions().contains(&"import")
                 && !joined.contains(module)
-                && javascript_file(input, selected, observation).is_some()
+                && javascript_file(files, selected, observation).is_some()
                 && entries
                     .get(observation.implementation().path())
                     .map(Option::as_deref)
@@ -175,17 +175,16 @@ pub(super) fn import_builds<'input>(
 }
 
 fn javascript_file<'selected, 'source>(
-    input: &NamespaceInput<'_>,
+    files: &PackageFiles<'_>,
     selected: &'selected [SelectedFile<'source>],
     observation: &NamespaceModule<'_>,
 ) -> Option<&'selected SelectedFile<'source>> {
-    selected_file(input, selected, observation.implementation())
+    selected_file(files, selected, observation.implementation())
         .filter(|file| file.syntax.language().name == "javascript")
 }
 
 /// The selected declaration files the observation joins to its module.
 fn joined_files<'input>(
-    input: &NamespaceInput<'_>,
     files: &PackageFiles<'_>,
     metadata: &PackageMetadata,
     selected: &[SelectedFile<'_>],
@@ -195,7 +194,7 @@ fn joined_files<'input>(
         .declarations()
         .iter()
         .filter(|source| {
-            selected_file(input, selected, **source).is_some_and(|file| {
+            selected_file(files, selected, **source).is_some_and(|file| {
                 file.syntax.language().name == "typescript"
                     && package_observation(files, metadata, observation, file)
             })
@@ -221,7 +220,7 @@ fn describes_build(metadata: &PackageMetadata, observation: &NamespaceModule<'_>
 }
 
 fn selected_file<'selected, 'source>(
-    input: &NamespaceInput<'_>,
+    files: &PackageFiles<'_>,
     selected: &'selected [SelectedFile<'source>],
     source: crate::PackageSource<'_>,
 ) -> Option<&'selected SelectedFile<'source>> {
@@ -229,7 +228,7 @@ fn selected_file<'selected, 'source>(
     let file = matches.next()?;
     (matches.next().is_none()
         && file.source == source.text()
-        && selected_source_is_valid(input, file))
+        && selected_source_is_valid(files, file))
     .then_some(file)
 }
 

@@ -41,15 +41,14 @@ pub(super) fn reached_modules(
             Some((scope, manifest))
         })
         .collect::<PackageScopes<'_>>();
-    let mut admitted = declaration_modules(input, files, selected, foreign, &imports, &scopes);
+    let mut admitted = declaration_modules(files, selected, foreign, &imports, &scopes);
     admitted.extend(runtime::modules(
-        input, files, selected, foreign, &imports, &scopes, metadata,
+        files, selected, foreign, &imports, &scopes, metadata,
     ));
     admitted
 }
 
 fn declaration_modules(
-    input: &NamespaceInput<'_>,
     files: &PackageFiles<'_>,
     selected: &[SelectedFile<'_>],
     foreign: &BTreeSet<String>,
@@ -67,11 +66,11 @@ fn declaration_modules(
                 && is_foreign(path, foreign)
                 && !is_script(file)
                 && file.syntax.declaration_syntax_complete()
-                && selected_source_is_valid(input, file))
+                && selected_source_is_valid(files, file))
             .then_some((file.path, (file, scope)))
         })
         .collect::<BTreeMap<_, _>>();
-    let roots = import_specifiers(input, selected, scopes).filter_map(|name| {
+    let roots = import_specifiers(files, selected, scopes).filter_map(|name| {
         if !imports.exact.contains_key(name) {
             return None;
         }
@@ -116,7 +115,7 @@ fn nearest_scope<'a, 'manifest>(
 }
 
 fn import_specifiers<'a, 'source>(
-    input: &'a NamespaceInput<'_>,
+    files: &'a PackageFiles<'_>,
     selected: &'a [SelectedFile<'source>],
     scopes: &'a PackageScopes<'source>,
 ) -> impl Iterator<Item = &'source str> + 'a {
@@ -126,7 +125,7 @@ fn import_specifiers<'a, 'source>(
             nearest_scope(file.path.as_str(), scopes).is_none()
                 && file.source.contains('#')
                 && file.syntax.declaration_syntax_complete()
-                && selected_source_is_valid(input, file)
+                && selected_source_is_valid(files, file)
         })
         .flat_map(|file| {
             file.syntax

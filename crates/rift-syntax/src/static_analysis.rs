@@ -1,9 +1,11 @@
 //! Compact syntax evidence for source-based name resolution.
 
+mod call_positions;
 mod heritage_edges;
 mod javascript;
 mod python_edges;
 mod rust;
+pub use call_positions::{StaticCallLookup, StaticCallMatch};
 pub use heritage_edges::HeritageEdge;
 
 use rift_core::ReferenceRole;
@@ -15,7 +17,7 @@ use crate::extract::{Visited, byte_range};
 use crate::{ByteRange, SyntaxLimits};
 
 /// One authored call expression and its supported callee shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticCall {
     /// Complete invocation range.
     pub range: ByteRange,
@@ -26,7 +28,7 @@ pub struct StaticCall {
 }
 
 /// Source evidence for an initializer generated from a decorated Python class.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticPythonInitializer {
     /// The complete authored class declaration.
     pub class: ByteRange,
@@ -39,7 +41,7 @@ pub struct StaticPythonInitializer {
 }
 
 /// The authored name and annotation of one initializer field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticPythonInitializerField {
     /// The field's identifier.
     pub name: ByteRange,
@@ -48,7 +50,7 @@ pub struct StaticPythonInitializerField {
 }
 
 /// One authored value access or type reference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticReference {
     /// Name or member expression naming the target.
     pub target: ByteRange,
@@ -57,7 +59,7 @@ pub struct StaticReference {
 }
 
 /// One written Rust path in a value expression or a pattern.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticRustValueRead {
     /// Complete written path, including its qualifiers.
     pub range: ByteRange,
@@ -66,7 +68,7 @@ pub struct StaticRustValueRead {
 }
 
 /// One written Rust macro invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticRustMacroCall {
     /// Complete authored invocation.
     pub range: ByteRange,
@@ -75,7 +77,7 @@ pub struct StaticRustMacroCall {
 }
 
 /// A Rust macro declaration's name, item and textual scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticRustMacroDefinition {
     /// Written name of the declaration.
     pub name: ByteRange,
@@ -86,7 +88,7 @@ pub struct StaticRustMacroDefinition {
 }
 
 /// One named field in a Rust struct literal or pattern.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticRustFieldSite {
     /// Written path of the struct or variant owning the field.
     pub owner: ByteRange,
@@ -97,7 +99,7 @@ pub struct StaticRustFieldSite {
 }
 
 /// One member expression with its original receiver and property spans.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticMember {
     /// Complete member expression.
     pub range: ByteRange,
@@ -108,7 +110,7 @@ pub struct StaticMember {
 }
 
 /// Authored names of two callable members assigned the same function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticMemberAlias {
     /// Name of the member on the outer assignment.
     pub name: ByteRange,
@@ -117,7 +119,7 @@ pub struct StaticMemberAlias {
 }
 
 /// A plain assignment that copies an authored `this` member to the same named member.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticMemberCopy {
     /// Complete assignment expression.
     pub assignment: ByteRange,
@@ -128,7 +130,7 @@ pub struct StaticMemberCopy {
 }
 
 /// Syntactic form of the callee in a captured call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StaticCallee {
     /// Unqualified name.
     Direct,
@@ -148,7 +150,7 @@ pub enum StaticCallee {
 }
 
 /// One name binding and the source interval in which it takes precedence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticBinding {
     /// Authored local name.
     pub name: ByteRange,
@@ -161,7 +163,7 @@ pub struct StaticBinding {
 }
 
 /// One direct call result assigned in an ECMAScript statement block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticAssignedCall {
     /// The written lexical target.
     pub target: ByteRange,
@@ -172,7 +174,7 @@ pub struct StaticAssignedCall {
 }
 
 /// One direct object literal assigned to a local name in an ECMAScript statement block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticAssignedObject {
     /// The written lexical target.
     pub target: ByteRange,
@@ -183,7 +185,7 @@ pub struct StaticAssignedObject {
 }
 
 /// One member of an ECMAScript object literal, type literal or class.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticBodyMember {
     /// Complete member.
     pub member: ByteRange,
@@ -197,7 +199,7 @@ pub struct StaticBodyMember {
 }
 
 /// A written object type that is one branch of a union owned by an alias or return type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticTypeUnionBranch {
     /// The written type alias or callable declaration.
     pub owner: ByteRange,
@@ -208,7 +210,7 @@ pub struct StaticTypeUnionBranch {
 }
 
 /// Syntactic evidence held by one name binding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StaticBindingKind {
     /// The name range belongs to a local declaration.
     Local,
@@ -359,7 +361,7 @@ pub enum StaticBindingKind {
 }
 
 /// Place of one name in a Python target that unpacks a value without a starred name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PythonPosition {
     /// Zero-based place of the name.
     pub index: u32,
@@ -368,7 +370,7 @@ pub struct PythonPosition {
 }
 
 /// One named export forwarded directly from another module.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticReexport {
     /// Name visible to consumers of this module.
     pub name: ByteRange,
@@ -379,7 +381,7 @@ pub struct StaticReexport {
 }
 
 /// One Rust use path, including its enclosing groups.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticRustUse {
     /// Leaf path or wildcard range.
     pub range: ByteRange,
@@ -394,7 +396,7 @@ pub struct StaticRustUse {
 }
 
 /// One Rust implementation and the type its methods belong to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticInherentImpl {
     /// Authored implementation range.
     pub range: ByteRange,
@@ -403,7 +405,7 @@ pub struct StaticInherentImpl {
 }
 
 /// One Rust configuration attribute and the item whose presence it controls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticConditionalItem {
     /// Item or enclosing body controlled by the attribute.
     pub range: ByteRange,
@@ -412,7 +414,7 @@ pub struct StaticConditionalItem {
 }
 
 /// One simple parameter of function-like syntax, by position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticParameter {
     /// The function, method, signature or function type that declares the parameter.
     pub function: ByteRange,
@@ -425,7 +427,7 @@ pub struct StaticParameter {
 }
 
 /// One named type a function's declared return type writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticDeclaredReturn {
     /// Name of the declaration the function belongs to.
     pub owner: ByteRange,
@@ -438,7 +440,7 @@ pub struct StaticDeclaredReturn {
 }
 
 /// The written place that types a function value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StaticFunctionContext {
     /// The function initializes the declaration with this name.
     Initializer(ByteRange),
@@ -454,7 +456,7 @@ pub enum StaticFunctionContext {
 }
 
 /// An unannotated function parameter in an object literal assigned to a typed member.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticMemberCallback {
     /// The parameter that takes its type from the assignment.
     pub parameter: ByteRange,
@@ -470,7 +472,7 @@ pub struct StaticMemberCallback {
 
 /// A direct `CommonJS` default write whose wrapper uses were checked in the same file.
 /// A literal default has no authored local initializer in this witness.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticCommonJsExport {
     /// The complete default assignment.
     pub assignment: ByteRange,
@@ -500,7 +502,7 @@ impl StaticCommonJsExport {
 }
 
 /// A direct type annotation use with its written generic binding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticRustGenericReference {
     /// Original use token.
     pub range: ByteRange,
@@ -511,7 +513,7 @@ pub struct StaticRustGenericReference {
 }
 
 /// Collections retained by static syntax capture.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct StaticFactsParts {
     /// Whether ECMAScript syntax requires module interpretation without an explicit mode.
     pub javascript_module_syntax: bool,
@@ -678,11 +680,29 @@ pub struct StaticFactsParts {
 }
 
 /// Calls and binding evidence retained after the syntax tree is released.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct StaticFacts(StaticFactsParts);
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(transparent)]
+pub struct StaticFacts(
+    StaticFactsParts,
+    #[serde(skip)] std::sync::OnceLock<Box<call_positions::Positions>>,
+);
+
+impl Clone for StaticFacts {
+    fn clone(&self) -> Self {
+        Self(self.0.clone(), std::sync::OnceLock::new())
+    }
+}
+
+impl PartialEq for StaticFacts {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for StaticFacts {}
 
 /// A Python `del` target and the block in its function that executes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PythonDeletion {
     /// The deleted name.
     pub name: ByteRange,
@@ -930,7 +950,7 @@ impl StaticFacts {
         limits: SyntaxLimits,
         parts: StaticFactsParts,
     ) -> Result<Self, RiftError> {
-        let facts = Self(parts);
+        let facts = Self(parts, std::sync::OnceLock::new());
         facts.validate(source, limits)?;
         Ok(facts)
     }
@@ -939,6 +959,19 @@ impl StaticFacts {
     #[must_use]
     pub fn calls(&self) -> &[StaticCall] {
         &self.0.calls
+    }
+
+    /// Prepares range lookups for the calls in these facts. Documents sharing the
+    /// same facts share the ordinals, including calls with duplicate ranges.
+    #[must_use]
+    pub fn call_lookup(&self) -> StaticCallLookup<'_> {
+        let calls = self.calls();
+        StaticCallLookup {
+            calls,
+            positions: self
+                .1
+                .get_or_init(|| Box::new(call_positions::Positions::new(calls))),
+        }
     }
 
     /// Captured lexical bindings.
@@ -1199,6 +1232,14 @@ impl StaticFacts {
         &self.0.non_none_guards
     }
 
+    fn retained_call_bytes(&self) -> usize {
+        vector_capacity(&self.0.calls).saturating_add(
+            self.1
+                .get()
+                .map_or(0, |positions| positions.retained_bytes()),
+        )
+    }
+
     pub(crate) fn retained_bytes(&self) -> usize {
         [
             self.commonjs_export()
@@ -1224,7 +1265,7 @@ impl StaticFacts {
             vector_capacity(&self.0.function_scopes),
             vector_capacity(&self.0.static_blocks),
             vector_capacity(&self.0.heritage_edges),
-            vector_capacity(&self.0.calls),
+            self.retained_call_bytes(),
             vector_capacity(&self.0.bindings),
             vector_capacity(&self.0.reexports),
             vector_capacity(&self.0.assignments),

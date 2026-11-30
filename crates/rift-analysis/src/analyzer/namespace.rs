@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Included, Unbounded},
+    sync::Arc,
 };
 
 use rift_core::SymbolId;
@@ -15,9 +16,12 @@ use crate::{ExactPackageInput, NamespaceInput, PackageImportRoot, PackageImportR
 mod errors;
 pub(crate) mod python;
 mod rust;
+mod rust_cache;
 pub(crate) mod typescript;
 
 use self::errors::retain_valid_declarations;
+pub(crate) use rust_cache::{CapturedNamespaces, RustNamespaceCache, prepare_captured_context};
+pub(crate) use typescript::cache::TypeScriptNamespaceCache;
 
 /// One selected file with its retained, path-independent syntax facts.
 pub(crate) struct SelectedFile<'source> {
@@ -27,7 +31,7 @@ pub(crate) struct SelectedFile<'source> {
 }
 
 /// Original file paths and exact provider declaration names mapped to established IDs.
-pub(super) type Anchors = BTreeMap<String, BTreeMap<String, SymbolId>>;
+pub(super) type Anchors = BTreeMap<String, Arc<BTreeMap<String, SymbolId>>>;
 
 #[cfg(test)]
 mod digest_tests;
@@ -35,6 +39,7 @@ mod digest_tests;
 mod symbol_ids;
 
 /// One export binding whose defining declaration and logical owner are established.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExportBinding {
     pub(crate) path: String,
     pub(crate) binding: rift_syntax::SyntaxExportBinding,
@@ -47,10 +52,10 @@ pub(crate) struct ExportBinding {
 }
 
 /// Established declaration anchors and explicit export bindings from one selected inventory.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PreparedNamespace {
     pub(crate) anchors: Anchors,
-    pub(crate) scoped_anchors: BTreeMap<String, ScopedIdentityAnchors>,
+    pub(crate) scoped_anchors: BTreeMap<String, Arc<ScopedIdentityAnchors>>,
     /// The source path and accepted crate namespace of a Cargo library root.
     pub(crate) rust_package_root: Option<(String, SymbolId)>,
     /// The module of each Rust file a captured library's module tree reaches.
@@ -120,6 +125,7 @@ pub(crate) fn placed_aliases(
     selected: &[SelectedFile<'_>],
     placements: &[&rift_syntax::DocumentPlacement],
     aliases_max: usize,
+    captured: Option<crate::static_resolution::ReexportCapture<'_>>,
     invalid: impl Fn() -> rift_error::RiftError,
 ) -> Result<BTreeMap<String, Vec<rift_syntax::PlacedAlias>>, rift_error::RiftError> {
     crate::static_resolution::prepare_javascript_reexports(
@@ -128,6 +134,7 @@ pub(crate) fn placed_aliases(
         selected,
         placements,
         aliases_max,
+        captured,
     );
     let positions = selected
         .iter()
@@ -210,8 +217,37 @@ pub(crate) fn prepare_context(
     input: &NamespaceInput<'_>,
     selected: &[SelectedFile<'_>],
 ) -> PreparedNamespace {
-    let mut prepared = typescript::prepare(input, selected);
-    let rust = rust::prepare(input, selected);
+    let (prepared, rust) = prepare_partitions(
+        || typescript::prepare(input, selected),
+        || rust::prepare(input, selected),
+    );
+    finish_context(input, selected, prepared, rust, &|_| None)
+}
+
+fn prepare_partitions<T: Send, R: Send>(
+    typescript: impl FnOnce() -> T + Send,
+    rust: impl FnOnce() -> R + Send,
+) -> (T, R) {
+    #[cfg(feature = "parallel")]
+    {
+        rayon::join(typescript, rust)
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        (typescript(), rust())
+    }
+}
+
+type HeldDocumentAnchors<'a> =
+    dyn Fn(&SelectedFile<'_>) -> Option<Arc<BTreeMap<String, SymbolId>>> + 'a;
+
+fn finish_context(
+    input: &NamespaceInput<'_>,
+    selected: &[SelectedFile<'_>],
+    mut prepared: PreparedNamespace,
+    rust: PreparedNamespace,
+    held_documents: &HeldDocumentAnchors<'_>,
+) -> PreparedNamespace {
     prepared.anchors.extend(rust.anchors);
     prepared.rust_package_root = rust.rust_package_root;
     prepared.rust_modules = rust.rust_modules;
@@ -281,14 +317,15 @@ pub(crate) fn prepare_context(
                             &roots,
                             &ordinary_python_paths,
                         )
-                    }),
+                    })
+                    .into(),
             );
         }
     }
     if roots_accepted {
         python::prepare_exports(input, selected, &captured, &roots, &mut prepared);
     }
-    prepare_documents(input, selected, &captured, &mut prepared);
+    prepare_documents(input, selected, &captured, &mut prepared, held_documents);
     prepared
 }
 
@@ -297,7 +334,9 @@ fn prepare_documents(
     selected: &[SelectedFile<'_>],
     captured: &BTreeMap<&str, crate::PackageSource<'_>>,
     prepared: &mut PreparedNamespace,
+    held: &HeldDocumentAnchors<'_>,
 ) {
+    let mut reused = 0usize;
     for file in selected {
         let language = file.syntax.language();
         let document = matches!(
@@ -318,24 +357,35 @@ fn prepare_documents(
         {
             continue;
         }
-        let anchors = file
-            .syntax
-            .symbols()
-            .iter()
-            .filter_map(|symbol| {
-                let path =
-                    SymbolPath::file(file.path.as_str(), vec![symbol.qualified_name.clone()]);
-                let identity =
-                    SymbolIdentity::new(input.owner().clone(), language.clone(), path).ok()?;
-                let identity = SymbolId::new(identity.wire_identity()).ok()?;
-                Some((symbol.qualified_name.clone(), identity))
-            })
-            .collect();
-        prepared.anchors.insert(
-            file.path.as_str().to_owned(),
-            retain_valid_declarations(input, file, anchors),
-        );
+        let anchors = if let Some(anchors) = held(file) {
+            reused += 1;
+            anchors
+        } else {
+            let anchors = file
+                .syntax
+                .symbols()
+                .iter()
+                .filter_map(|symbol| {
+                    let path =
+                        SymbolPath::file(file.path.as_str(), vec![symbol.qualified_name.clone()]);
+                    let identity =
+                        SymbolIdentity::new(input.owner().clone(), language.clone(), path).ok()?;
+                    let identity = SymbolId::new(identity.wire_identity()).ok()?;
+                    Some((symbol.qualified_name.clone(), identity))
+                })
+                .collect();
+            retain_valid_declarations(input, file, anchors).into()
+        };
+        prepared
+            .anchors
+            .insert(file.path.as_str().to_owned(), anchors);
     }
+    rift_tracing::debug!(
+        component = "analysis",
+        operation = "analysis.document_namespace",
+        reused,
+        "Prepared document namespaces"
+    );
 }
 
 fn identity_anchors_with_roots(
@@ -758,8 +808,8 @@ pub(crate) fn namespace_paths(
     rust::namespace_paths(input, documents, contains, selected, files_max)
 }
 
-pub(crate) use rust::chain_modules as rust_chain_modules;
 pub(crate) use rust::configuration::{
     Configuration as RustConfiguration, Configurations as RustConfigurations,
 };
 pub(crate) use rust::file_scope as rust_file_scope;
+pub(crate) use rust::{cargo_library_target, chain_modules as rust_chain_modules};

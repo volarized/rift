@@ -51,7 +51,7 @@ pub struct SyntaxFactsParts {
 }
 
 /// All Markdown fields needed for checked construction.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct MarkdownFactsParts {
     /// Blocks in source order.
     pub blocks: Vec<MarkdownBlockFact>,

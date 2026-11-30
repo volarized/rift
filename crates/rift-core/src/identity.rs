@@ -2,7 +2,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rift_error::{RiftError, errors};
@@ -353,7 +353,9 @@ impl fmt::Display for SourceResolverId {
 pub struct SourceUnitId {
     resolver: SourceResolverId,
     key: SourcePath,
-    owner: Option<rift_protocol::identity::SymbolOwner>,
+    // Local units make up most declaration and occurrence bindings. Keep the optional
+    // released owner out of the common value and share it when a released unit is cloned.
+    owner: Option<Arc<rift_protocol::identity::SymbolOwner>>,
 }
 
 impl SourceUnitId {
@@ -389,6 +391,23 @@ impl SourceUnitId {
                 .fail();
         }
         Ok(identity)
+    }
+
+    /// The unit of a file at a validated project path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an identity error for the root path or an oversized source key.
+    pub fn for_project(path: &ProjectPath) -> Result<Self, RiftError> {
+        static PROJECT: LazyLock<SourceResolverId> =
+            LazyLock::new(|| SourceResolverId(Arc::from("project")));
+        let key = SourcePath::from_project(path).map_err(|cause| {
+            errors::core::source_unit_id_invalid_key()
+                .identity("source_unit")
+                .cause(cause)
+                .error()
+        })?;
+        Self::new(PROJECT.clone(), key)
     }
 
     /// The unit of one file inside its defining registry package.
@@ -440,8 +459,8 @@ impl SourceUnitId {
 
     /// Defining released owner, absent for a generic resolver unit.
     #[must_use]
-    pub const fn source_owner(&self) -> Option<&rift_protocol::identity::SymbolOwner> {
-        self.owner.as_ref()
+    pub fn source_owner(&self) -> Option<&rift_protocol::identity::SymbolOwner> {
+        self.owner.as_deref()
     }
 
     /// The source unit established by an exact released owner and relative path.
@@ -468,7 +487,7 @@ impl SourceUnitId {
         Ok(Self {
             resolver,
             key,
-            owner: Some(owner),
+            owner: Some(Arc::new(owner)),
         })
     }
 
@@ -643,7 +662,14 @@ impl get_size2::GetSize for SourceUnitId {
         let (resolver, tracker) =
             get_size2::GetSize::get_heap_size_with_tracker(&self.resolver, tracker);
         let (key, tracker) = get_size2::GetSize::get_heap_size_with_tracker(&self.key, tracker);
-        let (owner, tracker) = get_size2::GetSize::get_heap_size_with_tracker(&self.owner, tracker);
+        let (owner, tracker) = match &self.owner {
+            Some(owner) => rift_protocol::retained_arc_material(
+                owner,
+                tracker,
+                get_size2::GetSize::get_heap_size_with_tracker,
+            ),
+            None => (0, tracker),
+        };
         (resolver.saturating_add(key).saturating_add(owner), tracker)
     }
 }
@@ -1008,7 +1034,7 @@ mod tests {
         let runtime = "rift://source/stdlib/cpython/Lib/sys.py";
         let id = SourceUnitId::parse(runtime).expect("runtime source owner");
         assert!(matches!(
-            id.owner.as_ref(),
+            id.source_owner(),
             Some(rift_protocol::identity::SymbolOwner::Runtime { .. })
         ));
         assert_eq!(id.to_string(), runtime);
@@ -1018,6 +1044,35 @@ mod tests {
         ] {
             assert!(SourceUnitId::parse(value).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn project_source_units_keep_the_canonical_codec_and_share_the_validated_path() {
+        for name in ["src/a.rs", "docs/café #~%.md", "src/call+name@main.rs"] {
+            let path = ProjectPath::new(name).expect("valid project path");
+            let expected = format!("rift://source/project/{}", encode_path(name));
+            let current = SourceUnitId::for_project(&path).expect("project source identity");
+            assert_eq!(current.to_string(), expected);
+            assert_eq!(current, SourceUnitId::parse(&expected).expect("source URI"));
+            assert!(std::ptr::eq(current.key().as_str(), path.as_str()));
+        }
+        let root = ProjectPath::new("").expect("workspace root");
+        let current = SourceUnitId::for_project(&root).expect_err("missing source path");
+        let parsed = SourceUnitId::parse("rift://source/project/").expect_err("missing URI key");
+        assert_eq!(current.slug(), parsed.slug());
+    }
+
+    #[test]
+    fn source_unit_clones_share_the_released_owner() {
+        let unit = SourceUnitId::parse("rift://source/stdlib/cpython/Lib/sys.py")
+            .expect("runtime source owner");
+        let clone = unit.clone();
+        assert_eq!(unit, clone);
+        assert!(std::ptr::eq(
+            unit.source_owner().expect("original owner"),
+            clone.source_owner().expect("cloned owner"),
+        ));
+        assert_eq!(unit.cmp(&clone), std::cmp::Ordering::Equal);
     }
 
     #[test]

@@ -37,8 +37,18 @@ impl ResolvedExport<'_> {
     }
 }
 
+pub(super) trait ExportFiles<'source> {
+    fn get(&self, path: &str) -> Option<&File<'source>>;
+}
+
+impl<'source> ExportFiles<'source> for super::replay::Files<'source> {
+    fn get(&self, path: &str) -> Option<&File<'source>> {
+        self.get(path)
+    }
+}
+
 pub(super) struct Exports<'index, 'source> {
-    pub(super) files: &'index BTreeMap<&'source str, File<'source>>,
+    pub(super) files: &'index dyn ExportFiles<'source>,
     pub(super) modes: &'index PackageModes<'source>,
     /// The names files export, for a caller that resolves every one of them.
     pub(super) names: Option<&'index NameIndex<'source>>,
@@ -130,7 +140,12 @@ impl<'source> Exports<'_, 'source> {
         role: rift_core::ReferenceRole,
         work: &mut Work,
     ) -> Option<ResolvedExport<'source>> {
-        let imported = if mode == ModuleMode::CommonJs && self.modes.exact_import(module) {
+        let workspace = (mode == ModuleMode::Esm)
+            .then(|| workspace_import_file(self.files, self.modes, from, module, work))
+            .flatten();
+        let imported = if let Some(workspace) = workspace {
+            workspace
+        } else if mode == ModuleMode::CommonJs && self.modes.exact_import(module) {
             package_import_file(self.files, self.modes, from, module, true, work)?
         } else {
             self.imported_for(from, module, name, work)?
@@ -800,7 +815,7 @@ fn names_source(module: &str) -> bool {
 /// Resolves a checked package import alias under its own manifest. A declaration
 /// consumer can use typed source substitution, while runtime reads keep the selected file.
 pub(super) fn package_import_file<'index, 'source>(
-    files: &'index BTreeMap<&'source str, File<'source>>,
+    files: &'index dyn ExportFiles<'source>,
     modes: &PackageModes<'source>,
     from: &File<'source>,
     specifier: &str,
@@ -824,6 +839,30 @@ pub(super) fn package_import_file<'index, 'source>(
     })
 }
 
+/// Resolves an explicit workspace dependency to its captured ES module entry.
+pub(super) fn workspace_import_file<'index, 'source>(
+    files: &'index dyn ExportFiles<'source>,
+    modes: &PackageModes<'source>,
+    from: &File<'source>,
+    specifier: &str,
+    work: &mut Work,
+) -> Option<&'index File<'source>> {
+    let current = from.document.path.as_str();
+    let path = modes.workspace_entry(current, specifier, work)?.as_str();
+    if is_declaration_file(current)
+        || is_declaration_file(path)
+        || super::javascript::typescript_commonjs(current)
+        || super::javascript::typescript_commonjs(path)
+        || modes.mode(current, work) == ModuleMode::CommonJs
+        || modes.mode(path, work) != ModuleMode::Esm
+    {
+        return None;
+    }
+    let imported = files.get(path)?;
+    imported.document.placement.logical_identity(".")?;
+    Some(imported)
+}
+
 /// Whether the file declares types alone.
 pub(crate) fn is_declaration_file(path: &str) -> bool {
     [".d.ts", ".d.mts", ".d.cts"]
@@ -835,7 +874,7 @@ pub(crate) fn is_declaration_file(path: &str) -> bool {
 /// substituted for a runtime spelling, or the corresponding shipped declaration. Two of one
 /// rank name none. A folder names its manifest's types or `main` entry, else its index.
 pub(super) fn declared_file<'index, 'source>(
-    files: &'index BTreeMap<&'source str, File<'source>>,
+    files: &'index dyn ExportFiles<'source>,
     modes: &PackageModes<'source>,
     path: &str,
 ) -> Option<&'index File<'source>> {
@@ -912,7 +951,7 @@ pub(crate) fn declared_extensions(
 }
 
 fn typed_file<'index, 'source>(
-    files: &'index BTreeMap<&'source str, File<'source>>,
+    files: &'index dyn ExportFiles<'source>,
     path: &str,
 ) -> Option<&'index File<'source>> {
     files
@@ -922,7 +961,7 @@ fn typed_file<'index, 'source>(
 
 /// The one source of the stems, else their one declaration file.
 fn first_declared<'index, 'source>(
-    files: &'index BTreeMap<&'source str, File<'source>>,
+    files: &'index dyn ExportFiles<'source>,
     stems: &[String],
     sources: &[&str],
     declarations: &[&str],
@@ -946,7 +985,7 @@ fn first_declared<'index, 'source>(
 }
 
 pub(super) fn module_file<'index, 'source>(
-    files: &'index BTreeMap<&'source str, File<'source>>,
+    files: &'index dyn ExportFiles<'source>,
     modes: &PackageModes<'source>,
     path: &str,
     declarations: bool,
@@ -955,7 +994,7 @@ pub(super) fn module_file<'index, 'source>(
 }
 
 pub(super) fn module_file_with_runtime_observations<'index, 'source>(
-    files: &'index BTreeMap<&'source str, File<'source>>,
+    files: &'index dyn ExportFiles<'source>,
     modes: &PackageModes<'source>,
     path: &str,
     declarations: bool,
@@ -1025,7 +1064,7 @@ enum Candidate<'index, 'source> {
 
 /// The one file of a stem.
 fn one_file<'index, 'source>(
-    files: &'index BTreeMap<&'source str, File<'source>>,
+    files: &'index dyn ExportFiles<'source>,
     stem: &str,
     extensions: &[&str],
 ) -> Candidate<'index, 'source> {
@@ -1042,7 +1081,7 @@ fn one_file<'index, 'source>(
 }
 
 fn folder_index<'index, 'source>(
-    files: &'index BTreeMap<&'source str, File<'source>>,
+    files: &'index dyn ExportFiles<'source>,
     directory: &str,
 ) -> Candidate<'index, 'source> {
     folder_path(directory, "index")
@@ -1052,7 +1091,7 @@ fn folder_index<'index, 'source>(
 /// The file Node loads for a folder: what `main` of its manifest names, as a file or as a
 /// folder with an index, else the folder's index.
 fn folder_file<'index, 'source>(
-    files: &'index BTreeMap<&'source str, File<'source>>,
+    files: &'index dyn ExportFiles<'source>,
     modes: &PackageModes<'source>,
     specifier: &str,
     commonjs: bool,
@@ -1485,12 +1524,12 @@ impl<'source> File<'source> {
 
     /// The name of a module-scope function a declaration file writes by signatures alone.
     pub(super) fn declared_signature(&self, name: &str) -> Option<rift_syntax::ByteRange> {
-        let declarations = self.by_qualified_name.get(name)?;
+        let mut declarations = self.named(name);
         (is_declaration_file(self.document.path.as_str())
             && declarations
-                .iter()
+                .clone()
                 .all(|symbol| symbol.syntax_element_kind == Some("function_signature")))
-        .then(|| declarations.first()?.name_range)?
+        .then(|| declarations.next()?.name_range)?
     }
 
     /// The module a binding of the module value requires.

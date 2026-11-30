@@ -320,6 +320,47 @@ impl DocumentationCollection {
         self.resolution_cache.as_ref()
     }
 
+    /// Reopens validated source inputs for the same bytes, syntax, and partition bounds.
+    /// Selection, cumulative bounds, and declaration resolution still use this build's inputs.
+    #[cfg(feature = "collector")]
+    #[must_use]
+    pub fn reuse_source_input<'source>(
+        &self,
+        identity: &DocumentationContentIdentity,
+        text: &'source std::sync::Arc<String>,
+        syntax: Option<&std::sync::Arc<rift_syntax::SyntaxFacts>>,
+        format: rift_protocol::documentation::DocumentationSourceFormat,
+        chunk_bytes: usize,
+        limits: super::DocumentationLimits,
+    ) -> Option<super::DocumentationInput<'source>> {
+        self.extraction_cache()?
+            .sources
+            .get(identity)?
+            .prepared
+            .as_ref()?
+            .reuse(
+                self.source(identity)?,
+                text,
+                syntax,
+                format,
+                chunk_bytes,
+                limits,
+            )
+    }
+
+    /// Looks up every declaration answer that can affect this complete collection.
+    ///
+    /// The returned proof applies while the selected sources, extraction inputs, and
+    /// collection limits are unchanged. Without a complete dependency cache, the
+    /// caller must resolve the collection again.
+    #[cfg(feature = "collector")]
+    #[must_use]
+    pub fn declaration_dependencies(
+        &self,
+    ) -> Option<super::DocumentationDeclarationDependencies<'_>> {
+        self.resolution_cache()?.declaration_dependencies()
+    }
+
     #[cfg(feature = "collector")]
     pub(super) fn with_resolution_cache(
         mut self,

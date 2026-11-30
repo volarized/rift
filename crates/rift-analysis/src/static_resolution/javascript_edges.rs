@@ -58,25 +58,21 @@ impl<'source> Index<'source> {
         let range = export.local?;
         if export.kind != SyntaxExportKind::Named
             || export.source.is_some()
-            || file.by_range.contains_key(&range)
+            || file.declaration_at(range)
             || file.blocked(range.start, work)
             || !matches_export_form(file.text(export.range)?, ModuleMode::Esm)
         {
             return None;
         }
-        let mut scopes = file
-            .by_qualified_name
-            .get(export.container.as_deref()?)?
-            .iter()
-            .filter(|symbol| {
-                symbol.syntax_element_kind == Some("internal_module")
-                    && symbol.item_range.encloses(export.range)
-                    && symbol
-                        .name_range
-                        .and_then(|name| file.text(name))
-                        .is_some_and(|name| name == symbol.name)
-            });
-        let scope = *scopes.next()?;
+        let mut scopes = file.named(export.container.as_deref()?).filter(|symbol| {
+            symbol.syntax_element_kind == Some("internal_module")
+                && symbol.item_range.encloses(export.range)
+                && symbol
+                    .name_range
+                    .and_then(|name| file.text(name))
+                    .is_some_and(|name| name == symbol.name)
+        });
+        let scope = scopes.next()?;
         if scopes.next().is_some() {
             return None;
         }
@@ -265,7 +261,7 @@ impl<'source> Index<'source> {
         if export.kind != SyntaxExportKind::Named
             || export.source.is_some()
             || export.container.is_some()
-            || file.by_range.contains_key(&range)
+            || file.declaration_at(range)
             || !matches_export_form(file.text(export.range)?, ModuleMode::Esm)
         {
             return None;
@@ -399,7 +395,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<SymbolId> {
         let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
-        let callable = scopes.callables.resolve(range.start, range.end).copied();
+        let callable = scopes.callable(file, range.start, range.end);
         let value = scopes.function_values.resolve(range.start, range.end);
         let holder = match (value, callable) {
             // A callable declared inside the function value is the nearer caller.
@@ -411,13 +407,11 @@ impl<'source> Index<'source> {
             // The call runs when the function value does. The innermost declaration
             // holding that value is the caller: the callable it defines, or the
             // variable, field or object member whose initializer builds it.
-            (Some(value), _) => scopes.definitions.resolve(value.start, value.end).copied(),
+            (Some(value), _) => scopes.definition(file, value.start, value.end),
             // Outside every function, fields own their initializer calls. In package
             // facts, variable and literal property initializers also name their holder.
             (None, None) => scopes
-                .definitions
-                .resolve(range.start, range.end)
-                .copied()
+                .definition(file, range.start, range.end)
                 .filter(|symbol| match symbol.syntax_element_kind {
                     Some("field_definition" | "public_field_definition") => true,
                     Some("variable_declarator" | "pair") => {
@@ -756,7 +750,7 @@ impl<'source> Index<'source> {
             return None;
         }
         let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
-        let symbol = scopes.definitions.resolve(range.start, range.end)?;
+        let symbol = scopes.definition(file, range.start, range.end)?;
         let assignment = symbol.syntax_element_kind == Some("assignment_expression");
         // The write of `this.name = value` belongs to the code that runs it, also when the
         // assignment declares the member (D46); so do the reads of a value that is no
@@ -809,7 +803,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<SymbolId> {
         let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
-        if scopes.definitions.resolve(range.start, range.end).is_some() {
+        if scopes.definition(file, range.start, range.end).is_some() {
             return None;
         }
         self.javascript_module_identity(file, work)
@@ -878,10 +872,8 @@ impl<'source> Index<'source> {
         if child.symbol.syntax_element_kind != Some("property_signature") {
             return None;
         }
-        let [left, right] = file
-            .by_qualified_name
-            .get(child.symbol.container.as_deref()?)?
-            .as_slice()
+        let mut parents = file.named(child.symbol.container.as_deref()?);
+        let (Some(left), Some(right), None) = (parents.next(), parents.next(), parents.next())
         else {
             return None;
         };
@@ -889,8 +881,8 @@ impl<'source> Index<'source> {
             return None;
         }
         let (alias, namespace) = match (left.syntax_element_kind, right.syntax_element_kind) {
-            (Some("type_alias_declaration"), Some("internal_module")) => (*left, *right),
-            (Some("internal_module"), Some("type_alias_declaration")) => (*right, *left),
+            (Some("type_alias_declaration"), Some("internal_module")) => (left, right),
+            (Some("internal_module"), Some("type_alias_declaration")) => (right, left),
             _ => return None,
         };
         if alias.container != namespace.container
@@ -1498,6 +1490,17 @@ impl<'source> Index<'source> {
                 require,
                 work,
             );
+        }
+        if !require
+            && let Some(imported) = javascript_exports::workspace_import_file(
+                &self.files,
+                &self.javascript,
+                file,
+                specifier,
+                work,
+            )
+        {
+            return Some(imported);
         }
         let path = javascript_exports::relative_path(current, specifier, work)?;
         let declaration_only = javascript_exports::is_declaration_file(current);

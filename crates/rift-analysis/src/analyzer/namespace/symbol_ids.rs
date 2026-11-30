@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rift_core::{ProjectPath, SymbolId};
+use rift_core::ProjectPath;
 use rift_protocol::identity::{SymbolIdentity, SymbolOwner, SymbolPath};
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
@@ -261,10 +261,7 @@ fn document_declarations_use_original_paths_and_qualified_names() {
 #[test]
 fn python_invalid_module_paths_remain_unresolved() {
     let found = prepared(&[("invalid-dir/main.py", "def beacon():\n    pass\n")], &[]);
-    assert_eq!(
-        found.anchors["invalid-dir/main.py"],
-        BTreeMap::<String, SymbolId>::new()
-    );
+    assert!(found.anchors["invalid-dir/main.py"].is_empty());
 }
 
 #[test]

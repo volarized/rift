@@ -287,6 +287,13 @@ impl<'graph> AssemblySources<'graph> {
 #[derive(Debug)]
 pub struct SymbolAssembler;
 
+#[derive(Clone, Copy)]
+enum AssemblyRelationships<'graph, 'sources> {
+    Scan,
+    Indexed(&'sources AssemblySources<'graph>),
+    Omit,
+}
+
 impl SymbolAssembler {
     /// Assembles one normalized record.
     ///
@@ -301,7 +308,7 @@ impl SymbolAssembler {
         record: &SymbolRecord,
         precedence: &[ProviderId],
     ) -> Option<AssembledSymbol> {
-        Self::assemble_with(graph, record, precedence, None)
+        Self::assemble_with(graph, record, precedence, AssemblyRelationships::Scan)
     }
 
     /// Assembles one normalized record of the graph `sources` was built from.
@@ -316,14 +323,30 @@ impl SymbolAssembler {
         record: &SymbolRecord,
         precedence: &[ProviderId],
     ) -> Option<AssembledSymbol> {
-        Self::assemble_with(graph, record, precedence, Some(sources))
+        Self::assemble_with(
+            graph,
+            record,
+            precedence,
+            AssemblyRelationships::Indexed(sources),
+        )
+    }
+
+    /// Assembles the portable facts of one record for validating its declaration bindings.
+    /// This projection does not collect reference or edge rows.
+    #[must_use]
+    pub fn assemble_declaration_facts(
+        graph: &NormalizedGraph,
+        record: &SymbolRecord,
+        precedence: &[ProviderId],
+    ) -> Option<AssembledSymbol> {
+        Self::assemble_with(graph, record, precedence, AssemblyRelationships::Omit)
     }
 
     fn assemble_with(
         graph: &NormalizedGraph,
         record: &SymbolRecord,
         precedence: &[ProviderId],
-        sources: Option<&AssemblySources<'_>>,
+        relationships_to_read: AssemblyRelationships<'_, '_>,
     ) -> Option<AssembledSymbol> {
         if record.index_revision() != graph.index_revision() {
             return None;
@@ -389,7 +412,8 @@ impl SymbolAssembler {
                 )
             })
             .collect();
-        let (references, edges) = relationships(graph, record, sources, &contributions);
+        let (references, edges) =
+            relationships(graph, record, relationships_to_read, &contributions);
         Some(AssembledSymbol {
             index_revision: record.index_revision(),
             identity: record.identity().cloned(),
@@ -430,11 +454,12 @@ impl SymbolAssembler {
 fn relationships(
     graph: &NormalizedGraph,
     record: &SymbolRecord,
-    sources: Option<&AssemblySources<'_>>,
+    relationships_to_read: AssemblyRelationships<'_, '_>,
     contributions: &[(ContributionKey, &Contribution)],
 ) -> (Vec<crate::NormalizedReference>, Vec<crate::NormalizedEdge>) {
-    match sources {
-        Some(sources) => (
+    match relationships_to_read {
+        AssemblyRelationships::Omit => (Vec::new(), Vec::new()),
+        AssemblyRelationships::Indexed(sources) => (
             AssemblySources::positions(&sources.references, record)
                 .into_iter()
                 .filter_map(|position| graph.references().get(position))
@@ -446,13 +471,14 @@ fn relationships(
                 .cloned()
                 .collect(),
         ),
-        None if contributions.iter().all(|(_, contribution)| {
-            contribution.references().is_empty() && contribution.edges().is_empty()
-        }) =>
+        AssemblyRelationships::Scan
+            if contributions.iter().all(|(_, contribution)| {
+                contribution.references().is_empty() && contribution.edges().is_empty()
+            }) =>
         {
             (Vec::new(), Vec::new())
         }
-        None => (
+        AssemblyRelationships::Scan => (
             graph
                 .references()
                 .iter()
@@ -1033,7 +1059,11 @@ mod tests {
     #[test]
     fn assembles_facts_answers_what_assembly_answers_without_assembling() {
         let graph = graph();
-        for record in graph.records() {
+        for (position, record) in graph.records().iter().enumerate() {
+            assert_eq!(
+                graph.record_assembles_facts(position),
+                SymbolAssembler::assembles_facts(&graph, record)
+            );
             let assembled = SymbolAssembler::assemble(&graph, record, &[provider("syntax")]);
             assert_eq!(
                 SymbolAssembler::assembles_facts(&graph, record),
@@ -1396,6 +1426,7 @@ mod tests {
             SymbolAssembler::assemble(&graph, &graph.records()[0], &[]).expect("assembled fact");
 
         assert!(assembled.facts().is_none());
+        assert!(!graph.record_assembles_facts(0));
         assert_eq!(assembled.namespaced(), &[(provider("git"), namespaced)]);
         let bytes = get_size2::GetSize::get_heap_size(&assembled);
         assert!(bytes > 0 && bytes < usize::MAX);

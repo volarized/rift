@@ -1113,15 +1113,15 @@ impl<'source> File<'source> {
         let inside = |range: ByteRange| {
             scope.module || (scope.range != range && scope.range.encloses(range))
         };
-        let runs = |callable: &&SyntaxSymbol| {
+        let runs = |callable: &SyntaxSymbol| {
             inside(callable.item_range)
                 && callable
                     .body_range
                     .is_some_and(|body| body.contains(position))
         };
-        let deferred = match self.callables.containing(position, end) {
+        let deferred = match self.callables_containing(position, end) {
             Some(mut around) => around.any(runs),
-            None => self.callables.resolve(position, end).is_some_and(runs),
+            None => self.callable_at(position, end).is_some_and(runs),
         };
         let mut expressions = self.python_expressions.containing(position, end);
         !deferred

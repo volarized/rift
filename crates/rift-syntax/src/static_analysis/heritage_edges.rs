@@ -10,7 +10,7 @@ use super::{StaticFactsParts, field, kind};
 use crate::extract::{Visited, byte_range};
 
 /// One syntax header connecting a declaration to a base or implemented type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeritageEdge {
     /// Name or type path of the source declaration.
     pub from: crate::ByteRange,

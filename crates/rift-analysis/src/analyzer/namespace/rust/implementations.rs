@@ -84,7 +84,7 @@ pub(super) fn place(
             continue;
         };
         if let Some(moved) = moved_anchors(anchors, name, &owner) {
-            anchors.extend(moved);
+            std::sync::Arc::make_mut(anchors).extend(moved);
         }
     }
 }

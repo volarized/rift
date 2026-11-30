@@ -8,13 +8,12 @@ use rift_syntax::{ByteRange, StaticBindingKind};
 
 use super::super::super::{Loader, binding_name, observations};
 use super::{
-    NamespaceInput, PackageFiles, PackageImports, PackageMetadata, PackageScopes, ProjectPath,
-    SelectedFile, is_foreign, nearest_scope, selected_source_is_valid,
+    PackageFiles, PackageImports, PackageMetadata, PackageScopes, ProjectPath, SelectedFile,
+    is_foreign, nearest_scope, selected_source_is_valid,
 };
 use crate::{EnclosingDefinitions, static_resolution::commonjs_literal_require};
 
 pub(super) fn modules(
-    input: &NamespaceInput<'_>,
     files: &PackageFiles<'_>,
     selected: &[SelectedFile<'_>],
     foreign: &BTreeSet<String>,
@@ -24,7 +23,7 @@ pub(super) fn modules(
 ) -> BTreeSet<ProjectPath> {
     let mut available = BTreeMap::new();
     let mut pending = BTreeSet::new();
-    for file in selected.iter().filter(|file| checked(input, file)) {
+    for file in selected.iter().filter(|file| checked(files, file)) {
         let path = file.path.as_str();
         match nearest_scope(path, scopes) {
             None if file.source.contains('#') => {
@@ -86,10 +85,10 @@ pub(super) fn modules(
     reached
 }
 
-fn checked(input: &NamespaceInput<'_>, file: &SelectedFile<'_>) -> bool {
+fn checked(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -> bool {
     file.syntax.language().name == "javascript"
         && file.syntax.declaration_syntax_complete()
-        && selected_source_is_valid(input, file)
+        && selected_source_is_valid(files, file)
 }
 
 fn loader(file: &SelectedFile<'_>, module_type: Option<&str>) -> Option<Loader> {

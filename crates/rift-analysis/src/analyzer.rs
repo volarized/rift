@@ -137,6 +137,10 @@ impl AnalyzedFile {
             path: self.file.path(),
             source: self.file.source(),
             facts: self.placed_syntax(),
+            captured: None,
+            replay_facts: None,
+            replay_content: None,
+            replay_placement: None,
             placement: &self.placement,
         }
     }
@@ -1171,6 +1175,7 @@ fn place_namespace(
         &selected,
         &placements,
         input.limits().declarations_max(),
+        None,
         || {
             errors::analysis::package_provider_failed()
                 .package(package_label(package))
@@ -1189,14 +1194,12 @@ fn place_namespace(
         if namespace.unreached_modules.contains_key(path.as_str()) {
             held.retain_exposed(exposed.get(path.as_str()));
         }
-        let mut assigned = namespace
-            .anchors
-            .remove(held.file.path().as_str())
-            .unwrap_or_default();
+        let mut assigned = namespace.anchors.remove(held.file.path().as_str());
         if let Some((path, root)) = namespace.rust_package_root.as_ref()
             && path == held.file.path().as_str()
         {
-            assigned.insert(".".to_owned(), root.clone());
+            std::sync::Arc::make_mut(assigned.get_or_insert_with(Default::default))
+                .insert(".".to_owned(), root.clone());
             place_rust_library_root(held, root);
         }
         if namespace.rust_module_sources.remove(path.as_str())
@@ -1222,7 +1225,7 @@ fn place_namespace(
         held.placement = held
             .placement
             .clone()
-            .with_identity_anchors(assigned)
+            .with_shared_identity_anchors(assigned, None)
             .with_module(namespace.rust_modules.remove(held.file.path().as_str()))
             .with_logical_declarations(
                 namespace
@@ -1273,9 +1276,13 @@ fn place_scoped_anchors(
             continue;
         };
         if !reserve_fits {
-            anchors.retain(|name, _| held.placement.logical_identity(name).is_some());
+            std::sync::Arc::make_mut(&mut anchors)
+                .retain(|name, _| held.placement.logical_identity(name).is_some());
         }
-        held.placement = held.placement.clone().with_scoped_identity_anchors(anchors);
+        held.placement = held
+            .placement
+            .clone()
+            .with_scoped_identity_anchors(std::sync::Arc::unwrap_or_clone(anchors));
     }
 }
 

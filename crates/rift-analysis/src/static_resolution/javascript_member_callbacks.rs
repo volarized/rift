@@ -26,9 +26,7 @@ impl<'source> Index<'source> {
             }
             let owner = self.javascript_declared_type(file, asserted, work)?;
             let source = self.files.get(owner.file.path.as_str())?;
-            let declarations = source
-                .by_qualified_name
-                .get(owner.symbol.qualified_name.as_str())?;
+            let declarations = source.named(owner.symbol.qualified_name.as_str());
             if declarations.len() != 1 {
                 return None;
             }
@@ -67,12 +65,7 @@ fn contextual_property<'source>(
 ) -> Option<Property<'source>> {
     let qualified = format!("{owner}.{member}");
     let mut found = None;
-    for &symbol in file
-        .by_qualified_name
-        .get(qualified.as_str())
-        .into_iter()
-        .flatten()
-    {
+    for symbol in file.named(qualified.as_str()) {
         if !work.charge() {
             return None;
         }

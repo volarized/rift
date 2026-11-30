@@ -247,7 +247,7 @@ pub(in crate::analyzer::namespace) fn prepare(
     let anchors = prepared
         .anchors
         .values()
-        .flat_map(BTreeMap::values)
+        .flat_map(|anchors| anchors.values())
         .collect::<BTreeSet<_>>();
     let mut resolved = BTreeMap::new();
     let mut exports = Vec::new();

@@ -1,0 +1,291 @@
+use get_size2::{GetSize, GetSizeTracker};
+use rift_protocol::{btree_material_bytes, retained_arc_material, retained_map_material};
+use rift_syntax::SyntaxFacts;
+
+use super::PRIMARY_ROWS_HEADER;
+use super::{Deferred, Entry, GraphRead, Primary, RustContext, Source, StaticReplay};
+
+impl StaticReplay {
+    pub(crate) fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let mut tracker = tracker;
+        let publication = self.publication.as_ref().map_or(0, |publication| {
+            if publication.strong_count() == 0 && tracker.track(publication.as_ptr().cast::<()>()) {
+                std::mem::size_of::<rift_provider::PublicationSet>()
+                    + 2 * std::mem::size_of::<usize>()
+            } else {
+                0
+            }
+        });
+        let (sources, tracker) =
+            retained_map_material(&self.sources, tracker, |source, tracker| match source {
+                Some(source) => retained_arc_material(source, tracker, Source::retained_size),
+                None => (0, tracker),
+            });
+        let (entries, tracker) = retained_map_material(&self.entries, tracker, |entry, tracker| {
+            retained_arc_material(entry, tracker, Entry::retained_size)
+        });
+        let (declarations, tracker) =
+            retained_map_material(&self.declarations, tracker, |lookup, tracker| {
+                retained_arc_material(lookup, tracker, super::Declarations::retained_size)
+            });
+        let (scopes, tracker) = retained_map_material(&self.scopes, tracker, |scopes, tracker| {
+            retained_arc_material(scopes, tracker, super::Scopes::retained_size)
+        });
+        let (rust_references, tracker) =
+            retained_map_material(&self.rust_references, tracker, |phase, tracker| {
+                let (entry, tracker) =
+                    retained_arc_material(&phase.result, tracker, Entry::retained_size);
+                (
+                    entry.saturating_add(std::mem::size_of_val(phase.macro_imports.as_ref())),
+                    tracker,
+                )
+            });
+        let (javascript, tracker) = match &self.javascript {
+            Some(context) => {
+                let (modules, tracker) = context.modules.retained_size(tracker);
+                let (dependencies, tracker) =
+                    context.dependencies.get_heap_size_with_tracker(tracker);
+                (modules.saturating_add(dependencies), tracker)
+            }
+            None => (0, tracker),
+        };
+        let (rust, tracker) = match &self.rust {
+            Some(context) => context.retained_size(tracker),
+            None => (0, tracker),
+        };
+        let (imports, tracker) = match &self.rust_tables.imports {
+            Some(imports) => retained_arc_material(imports, tracker, super::Imports::retained_size),
+            None => (0, tracker),
+        };
+        let (members, tracker) = match &self.rust_tables.member_types {
+            Some(members) => {
+                retained_arc_material(members, tracker, super::PreparedMembers::retained_size)
+            }
+            None => (0, tracker),
+        };
+        let (emissions, tracker) = match &self.rust_tables.emissions {
+            Some(emissions) => {
+                retained_arc_material(emissions, tracker, super::Emissions::retained)
+            }
+            None => (0, tracker),
+        };
+        let (returns, tracker) = match &self.rust_tables.returns {
+            Some(returns) => {
+                retained_arc_material(returns, tracker, super::PreparedReturns::retained_size)
+            }
+            None => (0, tracker),
+        };
+        let (paths, tracker) = self.rust_paths.get_heap_size_with_tracker(tracker);
+        let (units, tracker) = self.units.iter().fold(
+            (std::mem::size_of_val(self.units.as_ref()), tracker),
+            |(bytes, tracker), stamp| {
+                let (heap, tracker) = stamp.retained_heap(tracker);
+                (bytes.saturating_add(heap), tracker)
+            },
+        );
+        let (graph_reads, tracker) =
+            retained_arc_material(&self.graph_reads, tracker, |_, tracker| (0, tracker));
+        (
+            sources
+                .saturating_add(entries)
+                .saturating_add(javascript)
+                .saturating_add(rust)
+                .saturating_add(imports)
+                .saturating_add(members)
+                .saturating_add(returns)
+                .saturating_add(emissions)
+                .saturating_add(paths)
+                .saturating_add(graph_reads)
+                .saturating_add(units)
+                .saturating_add(rust_references)
+                .saturating_add(declarations)
+                .saturating_add(scopes)
+                .saturating_add(publication),
+            tracker,
+        )
+    }
+}
+
+impl RustContext {
+    fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (configuration, tracker) = self.configuration.get_heap_size_with_tracker(tracker);
+        self.manifests.iter().fold(
+            (
+                vec_bytes(&self.manifests)
+                    .saturating_add(configuration)
+                    .saturating_add(self.owner.capacity()),
+                tracker,
+            ),
+            |(bytes, tracker), (path, _)| {
+                let (path, tracker) = path.get_heap_size_with_tracker(tracker);
+                (bytes.saturating_add(path), tracker)
+            },
+        )
+    }
+}
+
+impl Source {
+    fn retained_size<T: GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
+        let released =
+            if self.facts.strong_count() == 0 && tracker.track(self.facts.as_ptr().cast::<()>()) {
+                std::mem::size_of::<SyntaxFacts>() + 2 * std::mem::size_of::<usize>()
+            } else {
+                0
+            };
+        let content = match &self.content {
+            super::SourceContent::Shared(source)
+                if source.strong_count() == 0 && tracker.track(source.as_ptr().cast::<()>()) =>
+            {
+                std::mem::size_of::<String>() + 2 * std::mem::size_of::<usize>()
+            }
+            _ => 0,
+        };
+        let (placement, tracker) = retained_arc_material(
+            &self.placement,
+            tracker,
+            rift_syntax::DocumentPlacement::retained_heap,
+        );
+        let bytes = placement
+            .saturating_add(self.package_binding_admission.capacity())
+            .saturating_add(released)
+            .saturating_add(content);
+        (bytes, tracker)
+    }
+}
+
+impl Entry {
+    pub(super) fn measure(&mut self) {
+        let (direct, tracker) = self.direct_size(get_size2::StandardTracker::new());
+        // Charge the entry, its Arc, and the two directory rows retaining the entry.
+        self.direct_bytes = direct
+            .saturating_add(std::mem::size_of::<Self>())
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(128)
+            .saturating_add(
+                self.primary_rows
+                    .as_ref()
+                    .map_or(0, super::PrimaryWitness::bytes),
+            );
+        self.bytes = self.units.iter().fold(
+            self.direct_bytes.saturating_add(self.probe_size(tracker).0),
+            |bytes, claim| bytes.saturating_add(claim.shared_bytes()),
+        );
+    }
+
+    fn direct_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (files, tracker) = self.files.get_heap_size_with_tracker(tracker);
+        let (primary, tracker) =
+            retained_arc_material(&self.primary, tracker, Primary::retained_size);
+        let slots = std::mem::size_of_val(self.targets.as_ref());
+        let units = self.units.iter().fold(
+            std::mem::size_of_val(self.units.as_ref()),
+            |bytes, claim| bytes.saturating_add(claim.local_bytes()),
+        );
+        (
+            files
+                .saturating_add(primary)
+                .saturating_add(slots)
+                .saturating_add(units),
+            tracker,
+        )
+    }
+
+    fn probe_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        self.targets
+            .iter()
+            .fold((0_usize, tracker), |(bytes, tracker), read| {
+                let (target, tracker) =
+                    retained_arc_material(read, tracker, GraphRead::retained_size);
+                (bytes.saturating_add(target), tracker)
+            })
+    }
+
+    fn retained_size<T: GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
+        let released = self.primary_rows.as_ref().map_or(0, |anchor| {
+            let rows = &anchor.rows;
+            if rows.strong_count() == 0 && tracker.track(rows.as_ptr().cast::<()>()) {
+                PRIMARY_ROWS_HEADER
+            } else {
+                0
+            }
+        });
+        let (direct, tracker) = self.direct_size(tracker);
+        let (probes, tracker) = self.probe_size(tracker);
+        (
+            direct.saturating_add(probes).saturating_add(released),
+            tracker,
+        )
+    }
+}
+
+impl GraphRead {
+    pub(super) fn allocation_bytes(&self) -> usize {
+        // Overcharge any subordinate allocations shared with another payload.
+        // The live table charges this GraphRead, its Arc, and its graph_reads slot once.
+        let (heap, _) = self.retained_size(get_size2::NoTracker::new(true));
+        heap.saturating_add(std::mem::size_of::<Self>())
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(std::mem::size_of::<std::sync::Arc<Self>>())
+    }
+
+    fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (reference, tracker) = self.reference.get_heap_size_with_tracker(tracker);
+        let (value, tracker) = self.expected.get_heap_size_with_tracker(tracker);
+        (reference.saturating_add(value), tracker)
+    }
+}
+
+impl Primary {
+    fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (mut bytes, mut tracker) = self.occurrences.retained_size(tracker);
+        if let Some(coverage) = &self.edge_calls {
+            let (language, next) = coverage.language.get_heap_size_with_tracker(tracker);
+            bytes = bytes
+                .saturating_add(language)
+                .saturating_add(vec_bytes(&coverage.unresolved));
+            tracker = next;
+        }
+        bytes = bytes.saturating_add(vec_bytes(&self.external));
+        for occurrence in &self.external {
+            let (target, next) = occurrence.target.get_heap_size_with_tracker(tracker);
+            let (source, next) = occurrence.binding.get_heap_size_with_tracker(next);
+            let (from, next) = occurrence.edge_from.get_heap_size_with_tracker(next);
+            bytes = bytes
+                .saturating_add(target)
+                .saturating_add(source)
+                .saturating_add(from);
+            tracker = next;
+        }
+        let aliases = self.lexical_alias_candidates.as_ref().map_or(0, vec_bytes);
+        let members = self.assigned_members.as_ref().map_or(0, vec_bytes);
+        let namespaces = self.namespace_type_sites.as_ref().map_or(0, vec_bytes);
+        let externs = self.extern_candidates.as_ref().map_or(0, vec_bytes);
+        let parents = self.call_parent_sites.as_ref().map_or(0, |ranges| {
+            btree_material_bytes::<rift_syntax::ByteRange, ()>(ranges.len())
+        });
+        let parameters = self.deferred.as_ref().map_or(0, |deferred| match deferred {
+            Deferred::JavaScript { reads, .. } => {
+                vec_bytes(&reads.functions).saturating_add(vec_bytes(&reads.methods))
+            }
+            Deferred::Rust { macro_imports, .. } => vec_bytes(macro_imports),
+        });
+        let omitted = if self.omitted.is_empty() {
+            0
+        } else {
+            btree_material_bytes::<rift_protocol::read::EdgeKind, u64>(self.omitted.len())
+        };
+        let bytes = bytes
+            .saturating_add(aliases)
+            .saturating_add(members)
+            .saturating_add(namespaces)
+            .saturating_add(parameters)
+            .saturating_add(externs)
+            .saturating_add(parents)
+            .saturating_add(omitted);
+        (bytes, tracker)
+    }
+}
+
+fn vec_bytes<V>(values: &Vec<V>) -> usize {
+    values.capacity().saturating_mul(std::mem::size_of::<V>())
+}

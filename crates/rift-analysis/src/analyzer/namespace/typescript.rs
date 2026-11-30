@@ -1,20 +1,22 @@
 //! TypeScript and JavaScript module identities from captured package metadata.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use rift_core::{ProjectPath, SymbolId};
 use rift_protocol::identity::{SymbolIdentity, SymbolOwner, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, LogicalDeclaration, ScopedIdentityAnchors, SyntaxExportKind, SyntaxFacts,
-    SyntaxSymbol,
+    ByteRange, LogicalDeclaration, ScopedIdentityAnchors, SyntaxExportBinding, SyntaxExportKind,
+    SyntaxFacts, SyntaxSymbol,
 };
 use serde::{Deserialize, Deserializer, de};
 
 use super::{ExportBinding, PreparedNamespace, SelectedFile};
 use crate::NamespaceInput;
 
+pub(crate) mod cache;
 pub(crate) mod commonjs;
 mod entry;
 mod internal_modules;
@@ -31,6 +33,19 @@ pub(crate) use entry::{PackageFiles, folder_path, nested_runtime_candidates};
 pub(super) fn prepare(
     input: &NamespaceInput<'_>,
     selected: &[SelectedFile<'_>],
+) -> PreparedNamespace {
+    let mut prepared = prepare_with(input, selected, |_, file, prepared| {
+        let module = format!("./{}", file.path.as_str());
+        prepare_file(input, file, &module, prepared);
+    });
+    retain_unique_scoped_identities(&mut prepared, |_, _, _| true);
+    prepared
+}
+
+fn prepare_with(
+    input: &NamespaceInput<'_>,
+    selected: &[SelectedFile<'_>],
+    local_file: impl FnMut(usize, &SelectedFile<'_>, &mut PreparedNamespace),
 ) -> PreparedNamespace {
     let metadata = captured_metadata(input);
     let mut prepared = PreparedNamespace::default();
@@ -92,13 +107,13 @@ pub(super) fn prepare(
             else {
                 continue;
             };
-            if !selected_source_is_valid(input, file) {
+            if !selected_source_is_valid(&files, file) {
                 continue;
             }
             prepare_file(input, file, module, &mut prepared);
         }
-        prepare_ambient_modules(input, selected, &mut prepared);
-        map_declared_types(input, &files, metadata, selected, &mut prepared);
+        prepare_ambient_modules(input, &files, selected, &mut prepared);
+        map_declared_types(&files, metadata, selected, &mut prepared);
     }
     observations::prepare(
         input,
@@ -118,33 +133,86 @@ pub(super) fn prepare(
             &mut prepared,
         );
     }
-    if input.owner().is_local() {
-        for file in selected {
-            let language = file.syntax.language();
-            let supported = matches!(language.name.as_str(), "javascript" | "typescript")
-                && matches!(language.dialect.as_deref(), None | Some("tsx"));
-            if supported
-                && !prepared.anchors.contains_key(file.path.as_str())
-                && selected_source_is_valid(input, file)
-            {
-                // A relative module path names this source in the selected local owner.
-                // Bare names are reserved for admitted package entries and observations.
-                let module = format!("./{}", file.path.as_str());
-                prepare_file(input, file, &module, &mut prepared);
+    rift_tracing::traced!(
+        component = "analysis",
+        operation = "analysis.typescript_local_namespace",
+        {
+            if input.owner().is_local() {
+                prepare_relative_files(&files, selected, &mut prepared, local_file);
             }
         }
-    }
-    retain_unique_scoped_identities(&mut prepared);
+    );
     prepared
 }
 
-fn retain_unique_scoped_identities(prepared: &mut PreparedNamespace) {
+/// The package entries and observation passes have already claimed their selected files.
+fn prepare_relative_files(
+    files: &PackageFiles<'_>,
+    selected: &[SelectedFile<'_>],
+    prepared: &mut PreparedNamespace,
+    mut local_file: impl FnMut(usize, &SelectedFile<'_>, &mut PreparedNamespace),
+) {
+    for (position, file) in selected.iter().enumerate() {
+        let language = file.syntax.language();
+        let supported = matches!(language.name.as_str(), "javascript" | "typescript")
+            && matches!(language.dialect.as_deref(), None | Some("tsx"));
+        if supported
+            && !prepared.anchors.contains_key(file.path.as_str())
+            && selected_source_is_valid(files, file)
+        {
+            local_file(position, file, prepared);
+        }
+    }
+}
+
+// Equal identities share the owner, language and namespace. Escaped declaration names
+// cannot contain `#`, so the first `#` starts the fragment.
+fn scope_prefix(identity: &SymbolId) -> Option<&str> {
+    let wire = identity.as_str();
+    wire.strip_prefix("rift://symbol/")?;
+    // The fragment names the declaration; everything before it names the namespace.
+    Some(
+        wire.split_once('#')
+            .map_or(wire, |(namespace, _)| namespace),
+    )
+}
+
+#[rift_tracing::timed("analysis.typescript_scoped_identities", component = "analysis")]
+fn retain_unique_scoped_identities(
+    prepared: &mut PreparedNamespace,
+    may_own: impl Fn(&str, &Arc<BTreeMap<String, SymbolId>>, &HashSet<&str>) -> bool,
+) {
     if prepared.scoped_anchors.is_empty() {
         return;
     }
+    // Only an original or override mentioned by a scoped group can disqualify it.
+    // A path can be skipped only when its established namespace excludes every candidate.
+    let mut candidates = HashSet::new();
+    for (path, groups) in &prepared.scoped_anchors {
+        for (name, overrides) in groups.iter() {
+            candidates.extend(overrides.values());
+            if let Some(original) = prepared
+                .anchors
+                .get(path)
+                .and_then(|anchors| anchors.get(name))
+            {
+                candidates.insert(original);
+            }
+        }
+    }
+    let candidate_scopes = candidates
+        .iter()
+        .filter_map(|id| scope_prefix(id))
+        .collect();
     let mut owners = BTreeMap::<&SymbolId, Option<&str>>::new();
     for (path, anchors) in &prepared.anchors {
-        for identity in anchors.values() {
+        if !may_own(path, anchors, &candidate_scopes) {
+            continue;
+        }
+        for identity in anchors
+            .values()
+            .filter(|identity| candidates.contains(*identity))
+        {
             owners
                 .entry(identity)
                 .and_modify(|owner| {
@@ -159,6 +227,7 @@ fn retain_unique_scoped_identities(prepared: &mut PreparedNamespace) {
         .exports
         .iter()
         .map(|binding| &binding.identity)
+        .filter(|identity| candidates.contains(*identity))
         .collect::<BTreeSet<_>>();
     let mut physical_groups = BTreeMap::<SymbolId, usize>::new();
     for groups in prepared.scoped_anchors.values() {
@@ -170,7 +239,7 @@ fn retain_unique_scoped_identities(prepared: &mut PreparedNamespace) {
     }
     let anchors = &prepared.anchors;
     prepared.scoped_anchors.retain(|path, scoped| {
-        scoped.retain(|name, overrides| {
+        let accepted = |name: &String, overrides: &BTreeMap<usize, SymbolId>| {
             let Some(anchors) = anchors.get(path) else {
                 return false;
             };
@@ -187,14 +256,29 @@ fn retain_unique_scoped_identities(prepared: &mut PreparedNamespace) {
                 && overrides
                     .values()
                     .all(|identity| !owners.contains_key(identity) && !aliases.contains(identity))
-        });
-        !scoped.is_empty()
+        };
+        let refused = scoped
+            .iter()
+            .filter(|(name, overrides)| !accepted(name, overrides))
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        if refused.len() == scoped.len() {
+            return false;
+        }
+        if !refused.is_empty() {
+            let scoped = std::sync::Arc::make_mut(scoped);
+            for name in refused {
+                scoped.remove(&name);
+            }
+        }
+        true
     });
 }
 
 /// Names what the files of a package declare in ambient modules.
 fn prepare_ambient_modules(
     input: &NamespaceInput<'_>,
+    files: &PackageFiles<'_>,
     selected: &[SelectedFile<'_>],
     prepared: &mut PreparedNamespace,
 ) {
@@ -202,14 +286,14 @@ fn prepare_ambient_modules(
         return;
     }
     for file in selected {
-        if file.syntax.language().name == "typescript" && selected_source_is_valid(input, file) {
+        if file.syntax.language().name == "typescript" && selected_source_is_valid(files, file) {
             let ambient = declaration_anchors(input, file, None);
             if !ambient.is_empty() {
-                prepared
+                let anchors = prepared
                     .anchors
                     .entry(file.path.as_str().to_owned())
-                    .or_default()
-                    .extend(ambient);
+                    .or_default();
+                std::sync::Arc::make_mut(anchors).extend(ambient);
             }
         }
     }
@@ -247,20 +331,20 @@ fn prepare_anchors(
         scoped_assignment_properties::place(file, &anchors, &mut scoped);
     }
     if let Some(previous) = prepared.anchors.get(file.path.as_str()) {
-        prepared.unresolved_exports |= previous != &anchors;
-        return previous == &anchors;
+        prepared.unresolved_exports |= previous.as_ref() != &anchors;
+        return previous.as_ref() == &anchors;
     }
     let (exports, unresolved) = export_bindings(file, module, &anchors);
     if !scoped.is_empty() {
         prepared
             .scoped_anchors
-            .insert(file.path.as_str().to_owned(), scoped);
+            .insert(file.path.as_str().to_owned(), scoped.into());
     }
     prepared.unresolved_exports |= unresolved;
     prepared.exports.extend(exports);
     prepared
         .anchors
-        .insert(file.path.as_str().to_owned(), anchors);
+        .insert(file.path.as_str().to_owned(), anchors.into());
     true
 }
 
@@ -329,6 +413,12 @@ fn place_scoped_function_parameters(
     }
 }
 
+fn has_local_named_binding(bindings: &[SyntaxExportBinding]) -> bool {
+    bindings
+        .iter()
+        .any(|binding| binding.kind == SyntaxExportKind::Named && binding.source.is_none())
+}
+
 /// Resolves same-module aliases through recorded declaration and export facts.
 fn export_bindings(
     file: &SelectedFile<'_>,
@@ -338,6 +428,10 @@ fn export_bindings(
     let Some(bindings) = file.syntax.export_bindings() else {
         return (Vec::new(), true);
     };
+    if !has_local_named_binding(bindings) {
+        // Only a local named binding can consult this file's declaration targets.
+        return (Vec::new(), !bindings.is_empty());
+    }
     let module = SymbolPath::module_specifier(module, Vec::new());
     let mut exports = Vec::new();
     let mut unresolved = false;
@@ -352,17 +446,8 @@ fn export_bindings(
             unresolved = true;
             continue;
         }
-        let Some(local) = binding
-            .local
-            .and_then(|range| binding_name(file.source, range))
-        else {
-            unresolved = true;
-            continue;
-        };
-        let Some(name) = binding
-            .exported
-            .and_then(|range| binding_name(file.source, range))
-        else {
+        let names = |range: Option<ByteRange>| range.and_then(|r| binding_name(file.source, r));
+        let (Some(local), Some(name)) = (names(binding.local), names(binding.exported)) else {
             unresolved = true;
             continue;
         };
@@ -524,15 +609,12 @@ fn declaration_targets<'facts>(
     targets
 }
 
-fn selected_source_is_valid(input: &NamespaceInput<'_>, file: &SelectedFile<'_>) -> bool {
+fn selected_source_is_valid(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -> bool {
     matches!(
         file.syntax.language().name.as_str(),
         "typescript" | "javascript"
     ) && file.syntax.source_digest().is_some()
-        && input
-            .files()
-            .iter()
-            .any(|source| source.path() == file.path && source.text().len() == file.source.len())
+        && files.contains_source(file.path, file.source.len())
 }
 
 /// Whether the selected package manifest permits `CommonJS` resolution of `.js` files.
@@ -802,6 +884,20 @@ fn export_subpath_is_valid(path: &str) -> bool {
             .all(|segment| !matches!(segment, "" | "." | ".." | "node_modules"))
 }
 
+/// The captured package's unconditional export of its root.
+pub(crate) fn direct_root_export(manifest: &str) -> Option<ProjectPath> {
+    #[derive(Deserialize)]
+    struct RootExport {
+        exports: Exports,
+    }
+
+    let metadata = serde_json::from_str::<RootExport>(manifest).ok()?;
+    let path = metadata.exports.direct_root()?.strip_prefix("./")?;
+    export_subpath_is_valid(path)
+        .then(|| ProjectPath::new(path).ok())
+        .flatten()
+}
+
 fn entry_path(metadata: &PackageMetadata, language: &str) -> Option<ProjectPath> {
     let target = entry_target(metadata, language)?;
     let path = ProjectPath::new(target.strip_prefix("./").unwrap_or(target)).ok()?;
@@ -812,7 +908,6 @@ fn entry_path(metadata: &PackageMetadata, language: &str) -> Option<ProjectPath>
 /// Callable facts establish category, not parameter or return equivalence.
 /// Export conditions that name several implementation files associate none of them.
 fn map_declared_types(
-    input: &NamespaceInput<'_>,
     files: &PackageFiles<'_>,
     metadata: &PackageMetadata,
     selected: &[SelectedFile<'_>],
@@ -853,8 +948,8 @@ fn map_declared_types(
         || implementations.next().is_some()
         || types_file.syntax.language().name != "typescript"
         || implementation.syntax.language().name != "javascript"
-        || !selected_source_is_valid(input, types_file)
-        || !selected_source_is_valid(input, implementation)
+        || !selected_source_is_valid(files, types_file)
+        || !selected_source_is_valid(files, implementation)
     {
         return;
     }
@@ -1091,6 +1186,7 @@ enum CapturedPackageImports {
 
 type ImportTargets = [[Option<String>; 2]; 2];
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct PackageImportPattern {
     prefix: String,
     suffix: String,
@@ -1098,12 +1194,43 @@ struct PackageImportPattern {
 }
 
 /// The captured package's own import aliases. No alias leaves this package.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct PackageImports {
     exact: BTreeMap<String, ImportTargets>,
     patterns: Vec<PackageImportPattern>,
 }
 
 impl PackageImports {
+    pub(crate) fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        use get_size2::GetSize as _;
+        let (exact, tracker) =
+            rift_protocol::retained_map_material(&self.exact, tracker, |targets, tracker| {
+                targets.get_heap_size_with_tracker(tracker)
+            });
+        self.patterns.iter().fold(
+            (
+                exact.saturating_add(
+                    self.patterns
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<PackageImportPattern>()),
+                ),
+                tracker,
+            ),
+            |(bytes, tracker), pattern| {
+                let (prefix, tracker) = pattern.prefix.get_heap_size_with_tracker(tracker);
+                let (suffix, tracker) = pattern.suffix.get_heap_size_with_tracker(tracker);
+                let (target, tracker) = pattern.targets.get_heap_size_with_tracker(tracker);
+                (
+                    bytes
+                        .saturating_add(prefix)
+                        .saturating_add(suffix)
+                        .saturating_add(target),
+                    tracker,
+                )
+            },
+        )
+    }
+
     pub(crate) fn captured(input: &NamespaceInput<'_>) -> Option<Self> {
         let CapturedPackageImports::Routes(routes) = captured_metadata(input)?.imports? else {
             return None;

@@ -16,7 +16,7 @@ pub const MARKDOWN_PROGRESS_CALLBACKS_MAX: usize = 131_072;
 pub const MARKDOWN_INLINE_RANGES_MAX: usize = 65_536;
 
 /// Kind of searchable content a Markdown block carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MarkdownBlockKind {
     /// Authored prose or a heading.
     Prose,
@@ -25,7 +25,7 @@ pub enum MarkdownBlockKind {
 }
 
 /// Structure of one Markdown block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MarkdownBlockStructure {
     /// A heading line.
     Heading,
@@ -44,7 +44,7 @@ pub enum MarkdownBlockStructure {
 }
 
 /// One block range and its heading context.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MarkdownBlockFact {
     /// Half-open byte range in the original source.
     pub range: ByteRange,
@@ -61,7 +61,7 @@ pub struct MarkdownBlockFact {
 }
 
 /// One Markdown heading linked to its syntax declaration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MarkdownHeadingFact {
     /// Index of this heading in [`SyntaxDocument::symbols`].
     pub symbol_index: usize,
@@ -74,7 +74,7 @@ pub struct MarkdownHeadingFact {
 }
 
 /// Kind of authored Markdown link fact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MarkdownLinkKind {
     /// An inline link or image destination.
     Authored,
@@ -85,7 +85,7 @@ pub enum MarkdownLinkKind {
 }
 
 /// One authored link or link reference and its source ranges.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MarkdownLinkFact {
     /// Kind of link fact.
     pub kind: MarkdownLinkKind,
@@ -102,7 +102,7 @@ pub struct MarkdownLinkFact {
 }
 
 /// One inline code span that can name a declaration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MarkdownReferenceCandidate {
     /// Range of the block that contains this candidate.
     pub block_range: ByteRange,
@@ -113,7 +113,7 @@ pub struct MarkdownReferenceCandidate {
 mod retained_size;
 
 /// Markdown structure and edge facts from one syntax document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct MarkdownFacts {
     blocks: Vec<MarkdownBlockFact>,
     headings: Vec<MarkdownHeadingFact>,

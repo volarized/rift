@@ -14,8 +14,16 @@ impl FileDigest {
     /// Digests file bytes and executable metadata for workspace observation.
     #[must_use]
     pub fn of_file_state(bytes: &[u8], executable: bool) -> Self {
+        Self::of(bytes).file_state(executable)
+    }
+
+    /// The file-state digest of the content this digest names. It folds the 32 digest
+    /// bytes and the executable bit, so a caller holding the content digest never reads
+    /// the file bytes again.
+    #[must_use]
+    pub fn file_state(self, executable: bool) -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(bytes);
+        hasher.update(self.0);
         hasher.update([u8::from(executable)]);
         Self(hasher.finalize().into())
     }
@@ -25,11 +33,8 @@ impl FileDigest {
     /// A capture that needs both pays one pass over the bytes.
     #[must_use]
     pub fn of_content_and_file_state(bytes: &[u8], executable: bool) -> (Self, Self) {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        let content = Self(hasher.clone().finalize().into());
-        hasher.update([u8::from(executable)]);
-        (content, Self(hasher.finalize().into()))
+        let content = Self::of(bytes);
+        (content, content.file_state(executable))
     }
 
     /// The digest's bytes, as workspace identity material absorbs them.
@@ -59,9 +64,7 @@ mod tests {
                     FileDigest::of_content_and_file_state(bytes, executable);
                 assert_eq!(combined_content, content);
                 assert_eq!(combined_state, FileDigest::of_file_state(bytes, executable));
-                let mut state_bytes = bytes.to_vec();
-                state_bytes.push(u8::from(executable));
-                assert_eq!(combined_state, FileDigest::of(&state_bytes));
+                assert_eq!(combined_state, content.file_state(executable));
                 assert_ne!(combined_state.as_bytes(), content.as_bytes());
                 states.push(combined_state);
             }

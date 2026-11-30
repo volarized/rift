@@ -157,6 +157,17 @@ impl SourcePath {
         Ok(Self(Arc::from(value)))
     }
 
+    pub(crate) fn from_project(path: &ProjectPath) -> Result<Self, RiftError> {
+        let value = path.as_str();
+        if value.is_empty() {
+            return errors::core::path_empty().path_kind("source").fail();
+        }
+        if value.len() > SOURCE_PATH_BYTES_MAX {
+            return errors::core::path_too_long().path_kind("source").fail();
+        }
+        Ok(Self(Arc::clone(&path.0)))
+    }
+
     /// Returns location-relative path text.
     #[must_use]
     pub fn as_str(&self) -> &str {

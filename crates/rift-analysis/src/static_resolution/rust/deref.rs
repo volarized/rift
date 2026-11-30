@@ -174,10 +174,7 @@ impl<'source> Namespaces<'source> {
         let StaticBindingKind::RustValue { initializer } = receiver_binding.kind else {
             return None;
         };
-        let call = self
-            .initializers
-            .get(&(file.document.path.as_str(), initializer))?
-            .as_ref()?;
+        let call = self.initializer(file, initializer).unique()?;
         if !matches!(call.callee, StaticCallee::Direct | StaticCallee::Qualified) {
             return None;
         }

@@ -537,6 +537,11 @@ fn rust_module_path_facts_restore_exact_source_and_keep_old_facts_unknown() {
         .expect("exact module path facts");
     assert_eq!(&restored, document.facts());
 
+    let encoded = document.facts().encode().expect("encoded module path");
+    let decoded = SyntaxFacts::decode(source, SyntaxLimits::default(), &encoded)
+        .expect("recorded module path");
+    assert_eq!(decoded, restored);
+
     let mut old = captured.clone();
     old.symbols[0].module_path = None;
     let restored = SyntaxFacts::from_parts(source, SyntaxLimits::default(), old)
@@ -737,6 +742,10 @@ fn complete_facts_restore_for_every_shipped_language() {
             SyntaxFacts::from_parts(text, SyntaxLimits::default(), parts(document.facts()))
                 .expect("complete restored facts");
         assert_eq!(&restored, document.facts(), "{shipped:?}");
+        let bytes = document.facts().encode().expect("captured bytes");
+        let decoded =
+            SyntaxFacts::decode(text, SyntaxLimits::default(), &bytes).expect("stored facts");
+        assert_eq!(&decoded, document.facts(), "{shipped:?}");
         let names = SyntaxNames::new(document.language()).expect("shipped names");
         for symbol in restored.symbols() {
             let resolved_kind = {

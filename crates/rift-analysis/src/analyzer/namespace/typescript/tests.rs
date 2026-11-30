@@ -197,6 +197,7 @@ fn one(metadata: &str, path: &str, source: &str) -> BTreeMap<String, SymbolId> {
         &[(path, source)],
     )
     .remove(path)
+    .map(std::sync::Arc::unwrap_or_clone)
     .unwrap_or_default()
     .into_iter()
     .filter(|(name, _)| name != ".")
@@ -903,12 +904,17 @@ fn false_main_keeps_written_subpaths_without_guessing_an_entry() {
             r#"{"name":"prettier","version":"3.8.5","main":false,"exports":"./run.js"}"#,
         ] {
             let refused = prepared(language, &[("package.json", metadata)], &files);
-            assert!(refused.anchors.get(entry).is_none_or(BTreeMap::is_empty));
+            assert!(
+                refused
+                    .anchors
+                    .get(entry)
+                    .is_none_or(|anchors| anchors.is_empty())
+            );
             assert!(
                 refused
                     .anchors
                     .get(index.as_str())
-                    .is_none_or(BTreeMap::is_empty)
+                    .is_none_or(|anchors| anchors.is_empty())
             );
         }
     }

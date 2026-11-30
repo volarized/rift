@@ -105,6 +105,14 @@ error_namespace! {
         },
     }
 
+    publication_source_mismatch {
+        message = "contribution binding belongs to a different source unit",
+        action = "publish each source block under its bound source unit and retry",
+        fields = {
+            field: required(string),
+        },
+    }
+
     publication_zero_limit {
         message = "provider publication limit is zero",
         action = "set each provider publication limit above zero and retry",

@@ -23,11 +23,13 @@ pub use composition::{
 };
 pub use normalization::{
     AssociationCandidate, AssociationState, NormalizedEdge, NormalizedGraph, NormalizedReference,
-    NormalizedTarget, Normalizer, Scope,
+    NormalizedSyntaxUnit, NormalizedTarget, Normalizer, Scope, SyntaxUnitReceipt,
+    VerifiedSyntaxUnit,
 };
 pub use publication::{
     CONTRIBUTIONS_PER_PROVIDER_MAX_DEFAULT, CONTRIBUTIONS_TOTAL_MAX_DEFAULT, PROVIDERS_MAX_DEFAULT,
-    ProviderPublication, PublicationLimits, PublicationSet, PublicationStore,
+    ProviderPublication, PublicationLimits, PublicationSet, PublicationStore, SourceBindings,
+    SourceBlock,
 };
 
 /// Compile-time marker for provider-layer ownership.

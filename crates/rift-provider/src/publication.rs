@@ -1,7 +1,18 @@
+mod blocks;
+mod positions;
+
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use rift_core::{Contribution, ContributionKey, ProviderId, ProviderRevision, ProviderSymbolId};
+use rift_core::{
+    Contribution, ContributionKey, ProviderId, ProviderRevision, ProviderSymbolId, SourceRevision,
+    SourceUnitId, TreeRevision,
+};
+
+pub(crate) use blocks::SourcePart;
+use blocks::{Blocks, Rows, SharedSource};
+pub use blocks::{SourceBindings, SourceBlock};
 use rift_error::{RiftError, errors};
 
 /// Default provider count bound for one publication set.
@@ -77,13 +88,15 @@ impl Default for PublicationLimits {
     }
 }
 
+type CarriedPositions<'a> = (&'a ProviderPublication, &'a [(Range<usize>, usize)]);
+
 /// One provider's immutable Contribution publication.
 #[derive(Debug)]
 pub struct ProviderPublication {
     provider: ProviderId,
     revision: ProviderRevision,
-    contributions: Box<[Contribution]>,
-    positions: BTreeMap<ProviderSymbolId, usize>,
+    contributions: Rows,
+    positions: positions::Positions,
 }
 
 impl ProviderPublication {
@@ -103,13 +116,159 @@ impl ProviderPublication {
                 .field("contributions")
                 .fail();
         }
+        let contributions = Rows::Dense(contributions.into_boxed_slice());
         let positions = validate_keys(&provider, revision, &contributions)?;
         Ok(Self {
             provider,
             revision,
-            contributions: contributions.into_boxed_slice(),
+            contributions,
             positions,
         })
+    }
+
+    /// Builds with a prior ordinal index when ordered ranges carry identical symbol keys.
+    /// Each pair identifies a prior row range and its starting ordinal in the new rows.
+    /// Unusable ranges take the ordinary checked construction path.
+    ///
+    /// # Errors
+    /// Returns the same publication bounds and key failures as [`Self::new`].
+    pub fn new_reusing(
+        provider: ProviderId,
+        revision: ProviderRevision,
+        contributions: Vec<Contribution>,
+        limits: PublicationLimits,
+        held: &Self,
+        carries: &[(std::ops::Range<usize>, usize)],
+    ) -> Result<Self, RiftError> {
+        Self::from_rows(
+            provider,
+            revision,
+            Rows::Dense(contributions.into_boxed_slice()),
+            limits,
+            Some((held, carries)),
+        )
+    }
+
+    /// Publishes checked source blocks in their admitted order.
+    ///
+    /// # Errors
+    /// Returns source, provider, key uniqueness, and capacity errors.
+    pub fn from_source_blocks(
+        provider: ProviderId,
+        scope: (ProviderRevision, SourceRevision, TreeRevision),
+        blocks: Vec<SourceBlock>,
+        limits: PublicationLimits,
+        held: Option<CarriedPositions<'_>>,
+    ) -> Result<Self, RiftError> {
+        let blocks = Blocks::new(
+            &provider,
+            scope,
+            blocks,
+            limits.contributions_per_provider_max(),
+        )?;
+        Self::from_rows(provider, scope.0, Rows::Captured(blocks), limits, held)
+    }
+
+    fn from_rows(
+        provider: ProviderId,
+        revision: ProviderRevision,
+        contributions: Rows,
+        limits: PublicationLimits,
+        held: Option<CarriedPositions<'_>>,
+    ) -> Result<Self, RiftError> {
+        if contributions.len() > limits.contributions_per_provider {
+            return errors::provider::publication_provider_contribution_limit()
+                .field("contributions")
+                .fail();
+        }
+        let reused = held.and_then(|(held, carries)| {
+            positions::Positions::reuse(held, &provider, revision, &contributions, carries)
+        });
+        let positions = match reused {
+            Some(positions) => positions,
+            None => validate_keys(&provider, revision, &contributions)?,
+        };
+        Ok(Self {
+            provider,
+            revision,
+            contributions,
+            positions,
+        })
+    }
+
+    /// Borrows source material from the exact previous provider scope. The caller establishes
+    /// that the source and its full placement still agree before requesting a new revision.
+    #[must_use]
+    pub fn carry_source(
+        &self,
+        range: Range<usize>,
+        unit: &SourceUnitId,
+        previous: (SourceRevision, TreeRevision),
+        next: (ProviderRevision, SourceRevision, TreeRevision),
+    ) -> Option<SourceBlock> {
+        self.contributions.extract(
+            range,
+            &self.provider,
+            unit,
+            (self.revision, previous.0, previous.1),
+            next,
+        )
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.contributions.len()
+    }
+    pub(crate) fn at(&self, i: usize) -> Option<&Contribution> {
+        self.contributions.at(i)
+    }
+    pub(crate) fn template(&self, i: usize) -> Option<&Contribution> {
+        self.contributions.chunk(i)?.first()
+    }
+    /// The revision-independent keys and physical bindings of one whole admitted source block.
+    #[must_use]
+    pub fn source_bindings(
+        &self,
+        range: Range<usize>,
+        unit: &SourceUnitId,
+    ) -> Option<SourceBindings<'_>> {
+        self.contributions.source_bindings(range, unit)
+    }
+
+    pub(crate) fn source_parts(&self) -> Option<impl Iterator<Item = SourcePart<'_>>> {
+        self.contributions.source_parts()
+    }
+
+    pub(crate) fn shared_source<'a>(
+        &'a self,
+        i: usize,
+        other: &Self,
+        j: usize,
+    ) -> Option<SharedSource<'a>> {
+        self.contributions.shared(i, &other.contributions, j)
+    }
+    pub(crate) fn exact_sources(&self, scope: (SourceRevision, TreeRevision)) -> bool {
+        self.contributions.exact(scope)
+    }
+    pub(crate) fn relations(&self) -> impl Iterator<Item = &Contribution> {
+        let (dense, blocks) = match &self.contributions {
+            Rows::Dense(rows) => (Some(rows.as_ref()), None),
+            Rows::Captured(blocks) => (None, Some(blocks)),
+        };
+        dense
+            .into_iter()
+            .flatten()
+            .chain(blocks.into_iter().flat_map(Blocks::relation_templates))
+    }
+    pub(crate) fn rows(&self) -> impl Iterator<Item = &Contribution> {
+        self.contributions.iter_current()
+    }
+    pub(crate) fn current_key(&self, row: &Contribution) -> ContributionKey {
+        let reference = row.key().reference();
+        ContributionKey::new(
+            reference.provider().clone(),
+            self.revision,
+            reference.symbol().clone(),
+        )
     }
 
     /// Returns provider identity.
@@ -125,34 +284,42 @@ impl ProviderPublication {
     }
 
     pub(crate) fn ordinal(&self, symbol: &ProviderSymbolId) -> Option<usize> {
-        self.positions.get(symbol).copied()
+        self.positions.get(symbol)
+    }
+
+    /// Number of carried rows materialized under this revision by a point or slice read.
+    #[must_use]
+    pub fn rebound_source_rows(&self) -> usize {
+        self.contributions.rebound_rows()
     }
 
     /// Returns immutable Contributions in provider order.
     #[must_use]
-    pub const fn contributions(&self) -> &[Contribution] {
-        &self.contributions
+    pub fn contributions(&self) -> &[Contribution] {
+        self.contributions.current()
     }
 }
 
 fn validate_keys(
     provider: &ProviderId,
     revision: ProviderRevision,
-    contributions: &[Contribution],
-) -> Result<BTreeMap<ProviderSymbolId, usize>, RiftError> {
+    contributions: &Rows,
+) -> Result<positions::Positions, RiftError> {
     let mut positions = BTreeMap::new();
-    for (position, contribution) in contributions.iter().enumerate() {
+    let mut key_bytes = 0usize;
+    for (position, contribution) in contributions.templates(0..contributions.len()).enumerate() {
         let key = contribution.key();
         if key.reference().provider() != provider {
             return errors::provider::publication_provider_mismatch()
                 .field("contribution.provider")
                 .fail();
         }
-        if key.publication() != revision {
+        if matches!(contributions, Rows::Dense(_)) && key.publication() != revision {
             return errors::provider::publication_revision_mismatch()
                 .field("contribution.publication")
                 .fail();
         }
+        key_bytes = key_bytes.saturating_add(positions::key_bytes(key.reference().symbol()));
         if positions
             .insert(key.reference().symbol().clone(), position)
             .is_some()
@@ -162,7 +329,7 @@ fn validate_keys(
                 .fail();
         }
     }
-    Ok(positions)
+    Ok(positions::Positions::full(positions, key_bytes))
 }
 
 /// One immutable set of captured provider publications.
@@ -245,7 +412,7 @@ impl PublicationSet {
             return None;
         }
         let position = publication.positions.get(reference.symbol())?;
-        publication.contributions.get(*position)
+        publication.at(position)
     }
 
     /// Returns publications in provider identity order.
@@ -337,17 +504,10 @@ impl get_size2::GetSize for ProviderPublication {
         let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.provider, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
-        let (field, next) = rift_protocol::retained_sequence_material(
-            self.contributions.iter(),
-            std::mem::size_of_val(self.contributions.as_ref()),
-            tracker,
-            get_size2::GetSize::get_heap_size_with_tracker,
-        );
+        let (field, next) = self.contributions.retained(tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
-        // Each position key shares its symbol string with the admitted Contribution.
-        let positions =
-            rift_protocol::btree_material_bytes::<ProviderSymbolId, usize>(self.positions.len());
+        let (positions, tracker) = self.positions.retained(tracker);
         (bytes.saturating_add(positions), tracker)
     }
 }
@@ -660,7 +820,10 @@ mod tests {
             let charged = publication
                 .get_heap_size_with_tracker(StandardTracker::new())
                 .0;
-            let positions = std::mem::take(&mut publication.positions);
+            let positions = std::mem::replace(
+                &mut publication.positions,
+                super::positions::Positions::full(std::collections::BTreeMap::new(), 0),
+            );
             let without = publication
                 .get_heap_size_with_tracker(StandardTracker::new())
                 .0;

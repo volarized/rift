@@ -1,0 +1,452 @@
+//! Local namespace insertions from one complete, checked Rust source preparation.
+
+use std::collections::BTreeMap;
+use std::mem::{size_of, size_of_val};
+use std::sync::Arc;
+
+use get_size2::GetSizeTracker;
+use rift_core::{LoopBudget, ProjectPath};
+use rift_protocol::read::SymbolKind;
+
+use super::{
+    File, FileNamespace, Method, Namespaces, Target, Work, inherent_member, insert,
+    structural_owner,
+};
+use crate::static_resolution::replay::StaticReplay;
+
+const RETAINED_MAX: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+enum Item {
+    Member,
+    Value,
+    Constant,
+    Type,
+    Method(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    InactiveModule,
+    Structural,
+    Module(bool),
+    Item(Item),
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Emission {
+    action: Action,
+    conditional: bool,
+}
+
+/// Separators between the components of a symbol address path.
+const PATH_DELIMITERS: [char; 2] = ['/', '#'];
+
+#[derive(Debug)]
+struct Saved {
+    symbol: usize,
+    path_start: u16,
+    emission: Emission,
+}
+
+#[derive(Debug)]
+pub(in crate::static_resolution) struct FileEmissions {
+    rows: Box<[Saved]>,
+    used: usize,
+}
+
+impl Saved {
+    // A literal suffix can borrow its components from the checked placement. Escaped
+    // components retain the ordinary address decoder. Namespace components end in `/`
+    // and the fragment starts at `#`.
+    fn new(symbol: usize, identity: &str, path: &[String], emission: Emission) -> Self {
+        let mut rest = identity;
+        let literal = path.iter().rev().all(|part| {
+            let Some((prefix, raw)) = rest.rsplit_once(PATH_DELIMITERS) else {
+                return false;
+            };
+            rest = prefix;
+            raw == part
+        });
+        let path_start = if literal {
+            u16::try_from(rest.len() + 1).unwrap_or(u16::MAX)
+        } else {
+            u16::MAX
+        };
+        Self {
+            symbol,
+            path_start,
+            emission,
+        }
+    }
+
+    fn path(&self, target: Target<'_>) -> Vec<String> {
+        let identity = target
+            .file
+            .placement
+            .logical_identity_for_symbol(target.symbol)
+            .expect("same syntax, placement, and previously admitted symbol");
+        if self.path_start == u16::MAX {
+            return rift_protocol::identity::SymbolIdentity::parse(identity.as_str())
+                .expect("previously checked identity")
+                .qualified_path()
+                .to_vec();
+        }
+        identity.as_str()[usize::from(self.path_start)..]
+            .split(PATH_DELIMITERS)
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::static_resolution) enum PriorEmissions<'prior> {
+    Complete(&'prior Emissions),
+    PerFile(&'prior StaticReplay),
+}
+
+impl<'prior> PriorEmissions<'prior> {
+    fn file(self, file: &File<'_>) -> Option<&'prior Arc<FileEmissions>> {
+        match self {
+            Self::Complete(emissions) => emissions.file(file.document.path),
+            Self::PerFile(replay) => replay.rust_emissions_for(file),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(in crate::static_resolution) struct Emissions {
+    files: BTreeMap<ProjectPath, Arc<FileEmissions>>,
+    rows_bytes: usize,
+    pub(in crate::static_resolution) reused: usize,
+}
+
+impl Emissions {
+    pub(in crate::static_resolution) fn file(
+        &self,
+        path: &ProjectPath,
+    ) -> Option<&Arc<FileEmissions>> {
+        self.files.get(path)
+    }
+
+    pub(in crate::static_resolution) fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub(in crate::static_resolution) fn bytes(&self) -> usize {
+        (size_of::<Self>() + 2 * size_of::<usize>())
+            .saturating_add(self.rows_bytes)
+            .saturating_add(rift_protocol::btree_material_bytes::<
+                ProjectPath,
+                Arc<FileEmissions>,
+            >(self.files.len()))
+    }
+
+    pub(in crate::static_resolution) fn retained<T: GetSizeTracker>(
+        &self,
+        tracker: T,
+    ) -> (usize, T) {
+        rift_protocol::retained_map_material(&self.files, tracker, |rows, tracker| {
+            rift_protocol::retained_arc_material(rows, tracker, |rows, tracker| {
+                (size_of_val(rows.rows.as_ref()), tracker)
+            })
+        })
+    }
+
+    fn room(&self, path: &ProjectPath) -> usize {
+        let next = rift_protocol::btree_material_bytes::<ProjectPath, Arc<FileEmissions>>(
+            self.files.len() + 1,
+        );
+        RETAINED_MAX.saturating_sub(self.rows_bytes.saturating_add(next).saturating_add(
+            size_of::<Self>()
+                + path.as_str().len()
+                + size_of::<FileEmissions>()
+                + 6 * size_of::<usize>(),
+        )) / size_of::<Saved>()
+    }
+
+    fn retain(&mut self, path: &ProjectPath, file: Arc<FileEmissions>) {
+        self.rows_bytes += size_of_val(file.rows.as_ref())
+            + size_of::<FileEmissions>()
+            + path.as_str().len()
+            + 4 * size_of::<usize>();
+        self.files.insert(path.clone(), file);
+    }
+}
+
+impl<'source> Namespaces<'source> {
+    pub(super) fn index_file(
+        &mut self,
+        file: &File<'source>,
+        admitted: &impl Fn(Target<'source>) -> bool,
+        work: &mut Work,
+        previous: Option<PriorEmissions<'_>>,
+        capture: bool,
+        saved: &mut Emissions,
+    ) -> Option<()> {
+        let mut ns = FileNamespace {
+            base: file.document.placement.module_path().to_vec(),
+            inline: vec![],
+        };
+        let before = work.budget.remaining();
+        let room = if capture
+            && file
+                .document
+                .replay_facts
+                .is_some_and(|facts| std::ptr::eq(facts.as_ref(), file.document.facts))
+        {
+            saved.room(file.document.path)
+        } else {
+            0
+        };
+        if let Some(prior) = previous
+            .and_then(|prior| prior.file(file))
+            .filter(|prior| !work.exhausted && prior.used <= before)
+        {
+            for row in &prior.rows {
+                let target = Target {
+                    file: file.document,
+                    symbol: &file.document.facts.symbols()[row.symbol],
+                };
+                self.emit(file, target, row.path(target), row.emission, &mut ns);
+            }
+            work.budget = LoopBudget::new(before - prior.used);
+            if room > 0 && prior.rows.len() <= room {
+                saved.retain(file.document.path, Arc::clone(prior));
+            }
+            saved.reused += 1;
+        } else {
+            let mut rows = (!work.exhausted && room > 0).then(Vec::new);
+            for (ordinal, symbol) in file.document.facts.symbols().iter().enumerate() {
+                if symbol.is_rust_local_binding() || symbol.is_rust_library_root() {
+                    continue;
+                }
+                if !work.charge() {
+                    return None;
+                }
+                let target = Target {
+                    file: file.document,
+                    symbol,
+                };
+                if symbol.is_rust_macro_method() && !admitted(target) {
+                    continue;
+                }
+                let Some(id) = file.document.placement.logical_identity_for_symbol(symbol) else {
+                    continue;
+                };
+                let Ok(identity) = rift_protocol::identity::SymbolIdentity::parse(id.as_str())
+                else {
+                    continue;
+                };
+                let path = identity.qualified_path().to_vec();
+                let Some(emission) = Self::select(file, target, work) else {
+                    continue;
+                };
+                if let Some(current) = &mut rows {
+                    if current.len() == room {
+                        rows = None;
+                    } else {
+                        current.push(Saved::new(ordinal, id.as_str(), &path, emission));
+                    }
+                }
+                self.emit(file, target, path, emission, &mut ns);
+            }
+            if let Some(rows) = rows.filter(|_| !work.exhausted) {
+                saved.retain(
+                    file.document.path,
+                    Arc::new(FileEmissions {
+                        rows: rows.into_boxed_slice(),
+                        used: before - work.budget.remaining(),
+                    }),
+                );
+            }
+        }
+        if let [crate_name] = ns.base.as_slice() {
+            self.crate_roots
+                .entry(crate_name.clone())
+                .and_modify(|root| *root = None)
+                .or_insert(Some(file.document.path.as_str()));
+        }
+        self.bases.insert(ns.base.clone());
+        self.files.insert(file.document.path.as_str(), ns);
+        Some(())
+    }
+
+    fn select(file: &File<'source>, target: Target<'source>, work: &mut Work) -> Option<Emission> {
+        let symbol = target.symbol;
+        if file.inactive(symbol.item_range, work) {
+            return (symbol.kind == "module").then_some(Emission {
+                action: Action::InactiveModule,
+                conditional: false,
+            });
+        }
+        let conditional = file.conditional(symbol.item_range, work);
+        let action = match symbol.kind {
+            "impl_item" if structural_owner(target) => Action::Structural,
+            "impl_item" if conditional => Action::Unavailable,
+            "impl_item" => return None,
+            "module" => Action::Module(file.conditional(symbol.item_range, work)),
+            _ => {
+                let item = if matches!(symbol.kind, "constant" | "static")
+                    && file.is_module_item(symbol)
+                {
+                    Item::Constant
+                } else if symbol.kind == "variant" {
+                    Item::Value
+                } else if symbol.kinds.contains(&SymbolKind::Type) && file.is_module_item(symbol) {
+                    Item::Type
+                } else if symbol.kinds.contains(&SymbolKind::Callable) {
+                    if let Some(implementation) = inherent_member(file, symbol, work) {
+                        Item::Method(
+                            file.facts
+                                .inherent_impls()
+                                .element_offset(implementation)
+                                .expect("member of source implementations"),
+                        )
+                    } else if file.is_module_item(symbol) {
+                        Item::Value
+                    } else {
+                        Item::Member
+                    }
+                } else {
+                    Item::Member
+                };
+                if matches!(item, Item::Member)
+                    && !conditional
+                    && symbol.container.is_none()
+                    && !(symbol.kind == "macro" && symbol.visibility.as_deref() == Some("pub"))
+                {
+                    return None;
+                }
+                Action::Item(item)
+            }
+        };
+        Some(Emission {
+            action,
+            conditional,
+        })
+    }
+
+    fn emit(
+        &mut self,
+        file: &File<'source>,
+        target: Target<'source>,
+        path: Vec<String>,
+        emission: Emission,
+        ns: &mut FileNamespace<'source>,
+    ) {
+        let symbol = target.symbol;
+        if emission.conditional {
+            self.unavailable
+                .insert((file.document.path.as_str(), symbol.item_range));
+        }
+        match emission.action {
+            Action::InactiveModule => {
+                self.inactive_modules.insert(path);
+            }
+            Action::Structural if self.available(target) => {
+                let key = (path[0].clone(), symbol.name.clone());
+                self.structural_types
+                    .entry(key)
+                    .and_modify(|previous| {
+                        if previous.is_some_and(|old| {
+                            old.admitted_path().as_deref() != Some(path.as_slice())
+                        }) {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert(Some(target));
+            }
+            Action::Structural | Action::Unavailable => {}
+            Action::Module(conditional) => {
+                if conditional {
+                    self.conditional_modules.insert(path.clone());
+                }
+                if symbol.body_range.is_some() {
+                    ns.inline.push((symbol, path.clone()));
+                }
+                insert(&mut self.types, path.clone(), target);
+                insert(&mut self.modules, path, target);
+            }
+            Action::Item(item) => {
+                if symbol.container.is_some() {
+                    let table = if symbol.kind == "field_declaration" {
+                        &mut self.fields
+                    } else {
+                        &mut self.members
+                    };
+                    insert(table, path.clone(), target);
+                }
+                if symbol.kind == "macro" && symbol.visibility.as_deref() == Some("pub") {
+                    insert(
+                        &mut self.exported_macros,
+                        vec![path[0].clone(), symbol.name.clone()],
+                        target,
+                    );
+                }
+                match item {
+                    Item::Member => {}
+                    Item::Value => insert(&mut self.values, path, target),
+                    Item::Constant => insert(&mut self.constants_and_statics, path, target),
+                    Item::Type => insert(&mut self.types, path, target),
+                    Item::Method(ordinal) => self.methods.entry(path).or_default().push(Method {
+                        target,
+                        implementation: &file.facts.inherent_impls()[ordinal],
+                    }),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, Emission, Saved};
+
+    #[test]
+    fn stored_suffix_uses_only_exact_wire_components() {
+        let start = |raw: &str, components: &[&str]| {
+            let path = components
+                .iter()
+                .copied()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            Saved::new(
+                0,
+                raw,
+                &path,
+                Emission {
+                    action: Action::Structural,
+                    conditional: false,
+                },
+            )
+            .path_start
+        };
+        let raw = "rift://symbol/local/rust/fixture/Thing/method";
+        assert_eq!(
+            &raw[usize::from(start(raw, &["fixture", "Thing", "method"]))..],
+            "fixture/Thing/method"
+        );
+        let raw = "rift://symbol/local/rust/fixture#Thing/method";
+        assert_eq!(
+            &raw[usize::from(start(raw, &["fixture", "Thing", "method"]))..],
+            "fixture#Thing/method"
+        );
+        assert_eq!(
+            start(
+                "rift://symbol/local/rust/fixture/a%2Fb",
+                &["fixture", "a/b"]
+            ),
+            u16::MAX
+        );
+        assert_eq!(
+            start("rift://symbol/local/rust/fixture/a/b", &["fixture", "a/b"]),
+            u16::MAX
+        );
+        assert_eq!(
+            start("rift://symbol/local/rust/fixture/%25", &["fixture", "%"]),
+            u16::MAX
+        );
+    }
+}

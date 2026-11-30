@@ -1,5 +1,8 @@
 //! Admits ECMAScript re-export declarations before graph normalization.
 
+pub(super) mod directory;
+
+use directory::{Directory, Row};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{ProjectPath, ReferenceRole, SymbolId};
@@ -23,6 +26,7 @@ pub(super) fn prepare(
     selected: &[SelectedFile<'_>],
     placements: &[&DocumentPlacement],
     aliases_max: usize,
+    captured: Option<super::ReexportCapture<'_>>,
 ) {
     if !selected.iter().any(|file| {
         matches!(
@@ -32,30 +36,64 @@ pub(super) fn prepare(
     }) {
         return;
     }
+    let Some(mut documents) = sources(selected, placements, captured) else {
+        prepared.unresolved_exports = true;
+        return;
+    };
+    if captured.is_some() {
+        documents.retain(|document| {
+            matches!(
+                document.facts.language().name.as_str(),
+                "javascript" | "typescript"
+            )
+        });
+    }
+    let unresolved = prepared.unresolved_exports;
+    if !prepare_directory(input, prepared, &documents, aliases_max, captured) {
+        // An unchanged, successful file should have its recorded charge. If that
+        // invariant fails, restart the same bounded pass without any receipts.
+        prepared.unresolved_exports = unresolved;
+        let _ = prepare_directory(input, prepared, &documents, aliases_max, None);
+    }
+}
+
+fn prepare_directory(
+    input: &NamespaceInput<'_>,
+    prepared: &mut PreparedNamespace,
+    documents: &[StaticSource<'_>],
+    aliases_max: usize,
+    captured: Option<super::ReexportCapture<'_>>,
+) -> bool {
     let mut work = Work::new(aliases_max.saturating_mul(WORK_PER_DECLARATION));
-    let documents = selected
-        .iter()
-        .enumerate()
-        .map(|(index, file)| {
-            Some(StaticSource {
-                path: file.path,
-                source: file.source,
-                facts: file.syntax,
-                placement: *placements.get(index)?,
-            })
-        })
-        .collect::<Option<Vec<_>>>();
-    let Some(documents) = documents else {
+    let files = rift_tracing::traced!(
+        component = "analysis",
+        operation = "analysis.javascript_reexport_files",
+        {
+            match captured {
+                Some(capture) => super::preparation::PreparedFiles::ecmascript(
+                    documents,
+                    &mut work,
+                    capture.previous,
+                    |document| {
+                        capture.namespace?.reexport_work(
+                            document.path,
+                            document.replay_content?,
+                            document.replay_facts?,
+                        )
+                    },
+                )
+                .map(Directory::captured),
+                None => files(documents, &mut work).map(Directory::eager),
+            }
+        }
+    );
+    let Some(files) = files else {
         prepared.unresolved_exports = true;
-        return;
+        return true;
     };
-    let Some(files) = files(&documents, &mut work) else {
+    let Some(modes) = PackageModes::new(input, &BTreeMap::new(), &mut work, None) else {
         prepared.unresolved_exports = true;
-        return;
-    };
-    let Some(modes) = PackageModes::new(input, &BTreeMap::new(), &mut work) else {
-        prepared.unresolved_exports = true;
-        return;
+        return true;
     };
     let names = NameIndex::default();
     let resolver = Exports {
@@ -64,29 +102,34 @@ pub(super) fn prepare(
         names: Some(&names),
     };
     let mut additions = Vec::new();
-    for file in files.values() {
-        if !work.charge() {
-            break;
+    rift_tracing::traced!(
+        component = "analysis",
+        operation = "analysis.javascript_reexport_lookup",
+        {
+            files.visit(|row| {
+                work.charge().then_some(())?;
+                match row {
+                    Row::Ready(file) => collect(
+                        &resolver,
+                        file,
+                        prepared,
+                        &mut additions,
+                        aliases_max,
+                        &mut work,
+                    ),
+                    Row::Deferred(file) => {
+                        commonjs_source(&resolver, file.document, file.facts, &mut work);
+                        charge_local_bindings(file.document, &mut work);
+                    }
+                }
+                Some(())
+            });
         }
-        collect(
-            &resolver,
-            file,
-            prepared,
-            &mut additions,
-            aliases_max,
-            &mut work,
-        );
+    );
+    if !files.complete() {
+        return false;
     }
-    // A declaration of any file, as in an ambient module, keeps its identity.
-    let held = prepared
-        .anchors
-        .values()
-        .flat_map(BTreeMap::values)
-        .collect::<BTreeSet<_>>();
-    let placed = additions.len();
-    additions.retain(|alias: &ExportBinding| !held.contains(&alias.identity));
-    prepared.unresolved_exports |= additions.len() < placed;
-    prepared.exports.extend(additions);
+    append_unclaimed(prepared, additions);
     collect_commonjs_modules(input, &resolver, prepared, aliases_max, &mut work);
     prepared.unresolved_exports |= work.exhausted;
     let refused =
@@ -95,6 +138,57 @@ pub(super) fn prepare(
     prepared
         .exports
         .retain(|export| !refused.contains(export.identity.as_str()));
+    true
+}
+
+fn append_unclaimed(prepared: &mut PreparedNamespace, mut additions: Vec<ExportBinding>) {
+    // A declaration of any file, as in an ambient module, keeps its identity.
+    if !additions.is_empty() {
+        let candidates = additions
+            .iter()
+            .map(|alias| &alias.identity)
+            .collect::<BTreeSet<_>>();
+        let held = prepared
+            .anchors
+            .values()
+            .flat_map(|anchors| anchors.values())
+            .filter(|identity| candidates.contains(*identity))
+            .collect::<BTreeSet<_>>();
+        let placed = additions.len();
+        additions.retain(|alias: &ExportBinding| !held.contains(&alias.identity));
+        prepared.unresolved_exports |= additions.len() < placed;
+        prepared.exports.extend(additions);
+    }
+}
+
+fn sources<'source>(
+    selected: &[SelectedFile<'source>],
+    placements: &[&'source DocumentPlacement],
+    captured: Option<super::ReexportCapture<'source>>,
+) -> Option<Vec<StaticSource<'source>>> {
+    selected
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            let document = captured
+                .and_then(|capture| capture.documents.get(index))
+                .filter(|document| {
+                    document.path() == file.path
+                        && std::ptr::eq(document.syntax(), file.syntax)
+                        && std::ptr::eq(document.source(), file.source)
+                });
+            Some(StaticSource {
+                path: file.path,
+                source: file.source,
+                facts: file.syntax,
+                captured: None,
+                replay_facts: document.map(|doc| doc.syntax_facts()),
+                replay_content: document.map(|doc| doc.source_content()),
+                replay_placement: None,
+                placement: *placements.get(index)?,
+            })
+        })
+        .collect()
 }
 
 struct CommonJsModules<'input> {
@@ -274,9 +368,18 @@ fn commonjs_file<'source>(
     file: &File<'source>,
     work: &mut Work,
 ) -> bool {
-    file.document.facts.language().name == "javascript"
-        && !file.facts.has_javascript_module_syntax()
-        && resolver.modes.mode(file.document.path.as_str(), work) == ModuleMode::CommonJs
+    commonjs_source(resolver, file.document, file.facts, work)
+}
+
+fn commonjs_source(
+    resolver: &Exports<'_, '_>,
+    document: &StaticSource<'_>,
+    facts: &rift_syntax::StaticFacts,
+    work: &mut Work,
+) -> bool {
+    document.facts.language().name == "javascript"
+        && !facts.has_javascript_module_syntax()
+        && resolver.modes.mode(document.path.as_str(), work) == ModuleMode::CommonJs
 }
 
 fn commonjs_value<'source>(
@@ -388,7 +491,7 @@ fn commonjs_forward<'source>(
 fn files<'source>(
     documents: &'source [StaticSource<'source>],
     work: &mut Work,
-) -> Option<BTreeMap<&'source str, File<'source>>> {
+) -> Option<super::replay::Files<'source>> {
     let mut files = BTreeMap::new();
     for document in documents.iter().filter(|document| {
         matches!(
@@ -407,7 +510,7 @@ fn files<'source>(
             File::new(document, facts, None, &|_| false, work)?,
         );
     }
-    Some(files)
+    Some(super::replay::Files(std::sync::Arc::new(files)))
 }
 
 fn collect<'source>(
@@ -455,6 +558,31 @@ fn collect<'source>(
     }
 }
 
+/// These bindings return from `Forwarding::names` before looking up another file.
+pub(super) fn local_bindings(file: &File<'_>) -> bool {
+    file.document
+        .facts
+        .export_bindings()
+        .unwrap_or_default()
+        .iter()
+        .all(|binding| binding.source.is_none() && local_binding(file, binding))
+}
+
+fn local_binding(file: &File<'_>, binding: &SyntaxExportBinding) -> bool {
+    binding.container.is_some()
+        || binding
+            .local
+            .is_none_or(|local| file.target_at(local).is_some())
+}
+
+fn charge_local_bindings(document: &StaticSource<'_>, work: &mut Work) {
+    for _ in document.facts.export_bindings().unwrap_or_default() {
+        if !work.charge() {
+            break;
+        }
+    }
+}
+
 /// What the export bindings of one file give to names of other files.
 struct Forwarding<'resolver, 'index, 'source> {
     resolver: &'resolver Exports<'index, 'source>,
@@ -485,13 +613,7 @@ impl<'source> Forwarding<'_, '_, 'source> {
                 let default = commonjs.then_some(DEFAULT_NAME);
                 return Some(names.iter().copied().chain(default).collect());
             }
-        } else if binding.source.is_some()
-            || binding.container.is_some()
-            || commonjs
-            || binding
-                .local
-                .is_none_or(|local| file.target_at(local).is_some())
-        {
+        } else if binding.source.is_some() || commonjs || local_binding(file, binding) {
             return None;
         }
         let name = match binding.kind {
@@ -664,4 +786,162 @@ fn placed_target(
         name: name.to_owned(),
         qualified_name: name.to_owned(),
     })
+}
+
+#[cfg(test)]
+mod preparation_tests {
+    use super::super::javascript_exports::ExportFiles as _;
+    use super::*;
+    use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
+
+    fn check_local_binding_charges(local: &File<'_>) {
+        let bindings = local
+            .document
+            .facts
+            .export_bindings()
+            .expect("export bindings");
+        assert!(!bindings.is_empty() && local_bindings(local));
+        let namespace = NamespaceInput::project(
+            &SymbolOwner::Local,
+            local.document.facts.language(),
+            &[],
+            &[],
+            &[],
+            crate::ExactPackageLimits::new(32, 32_768),
+        )
+        .expect("test namespace");
+        let modes = PackageModes::new(&namespace, &BTreeMap::new(), &mut Work::new(1024), None)
+            .expect("modes");
+        let files = super::super::replay::Files::default();
+        let resolver = Exports {
+            files: &files,
+            modes: &modes,
+            names: None,
+        };
+        for limit in 0..=bindings.len() + 1 {
+            let mut actual = Work::new(limit);
+            commonjs_source(&resolver, local.document, local.facts, &mut actual);
+            charge_local_bindings(local.document, &mut actual);
+            let mut expected = Work::new(limit);
+            let mut prepared = PreparedNamespace::default();
+            let mut additions = Vec::new();
+            collect(
+                &resolver,
+                local,
+                &mut prepared,
+                &mut additions,
+                1024,
+                &mut expected,
+            );
+            assert!(additions.is_empty() && !prepared.unresolved_exports);
+            assert_eq!(
+                (actual.budget.remaining(), actual.exhausted),
+                (expected.budget.remaining(), expected.exhausted)
+            );
+        }
+    }
+
+    #[test]
+    fn captured_reexport_tables_keep_sequential_work_and_cutoff_for_each_budget() {
+        let texts = [
+            "export function a() { return 1; }",
+            "export { a } from './a';",
+            "function f(x) { return x; }",
+            "import { a } from './a'; export { a };",
+        ];
+        let paths = ["a.ts", "b.ts", "c.ts", "d.ts"]
+            .map(|path| ProjectPath::new(path).expect("source path"));
+        let placements = paths
+            .each_ref()
+            .map(|path| DocumentPlacement::project_path(path).expect("placement"));
+        let parsed: [_; 4] = std::array::from_fn(|index| {
+            registry::provider_for_extension("ts")
+                .expect("TypeScript")
+                .analyze(
+                    SyntaxSource {
+                        path: &paths[index],
+                        text: texts[index],
+                    },
+                    SyntaxLimits::default(),
+                )
+                .expect("source syntax")
+                .into_facts()
+        });
+        let docs: [_; 4] = std::array::from_fn(|index| StaticSource {
+            path: &paths[index],
+            source: texts[index],
+            facts: &parsed[index],
+            captured: None,
+            replay_facts: Some(&parsed[index]),
+            replay_content: None,
+            replay_placement: None,
+            placement: &placements[index],
+        });
+        let receipts = paths.each_ref().map(|_| std::sync::OnceLock::new());
+        let receipt_for = |doc: &StaticSource<'_>| {
+            paths
+                .iter()
+                .position(|path| path == doc.path)
+                .map(|index| &receipts[index])
+        };
+        let recorded = super::super::preparation::PreparedFiles::ecmascript(
+            &docs,
+            &mut Work::new(1024),
+            None,
+            receipt_for,
+        )
+        .expect("initial work");
+        assert!(recorded.deferred.is_empty());
+        assert!(receipts[0].get().is_some());
+        assert!(receipts[1].get().is_none());
+        assert!(receipts[2].get().is_some());
+        assert!(receipts[3].get().is_none());
+        check_local_binding_charges(&recorded.files["a.ts"]);
+        let mut full = Work::new(1024);
+        let ordinary = files(&docs, &mut full).expect("complete sequential re-export preparation");
+        assert_eq!(ordinary.0.len(), 4);
+        let complete = 1024 - full.budget.remaining();
+        for budget in (0..=complete + 1).chain(std::iter::once(65_536)) {
+            let mut sequential = Work::new(budget);
+            let baseline = files(&docs, &mut sequential);
+            let mut captured = Work::new(budget);
+            let result = super::super::preparation::PreparedFiles::ecmascript(
+                &docs,
+                &mut captured,
+                None,
+                receipt_for,
+            );
+            assert_eq!(baseline.is_some(), result.is_some(), "budget={budget}");
+            assert_eq!(
+                (sequential.budget.remaining(), sequential.exhausted),
+                (captured.budget.remaining(), captured.exhausted),
+                "budget={budget}"
+            );
+            if let (Some(expected), Some(result)) = (baseline, result) {
+                assert_eq!(
+                    result.deferred.keys().copied().collect::<Vec<_>>(),
+                    ["a.ts", "c.ts"]
+                );
+                let directory = Directory::captured(result);
+                let mut paths = Vec::new();
+                directory.visit(|row| {
+                    paths.push(match row {
+                        Row::Ready(file) => file.document.path.as_str(),
+                        Row::Deferred(file) => file.document.path.as_str(),
+                    });
+                    Some(())
+                });
+                assert_eq!(paths, expected.0.keys().copied().collect::<Vec<_>>());
+                assert_eq!(
+                    directory
+                        .get("c.ts")
+                        .expect("deferred lookup")
+                        .document
+                        .source,
+                    texts[2]
+                );
+                assert!(directory.complete());
+            }
+        }
+    }
 }

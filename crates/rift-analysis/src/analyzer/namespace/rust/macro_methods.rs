@@ -77,6 +77,7 @@ pub(super) fn retain(
                 .public_names
                 .entry(file.path.as_str().to_owned())
                 .or_default();
+            let anchors = std::sync::Arc::make_mut(anchors);
             for (method, identity) in &methods {
                 anchors.insert(method.qualified_name.clone(), identity.clone());
                 if method

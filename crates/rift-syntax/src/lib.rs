@@ -1,6 +1,7 @@
 //! Syntax fact extraction.
 
 mod angular;
+mod codec;
 mod contribution;
 mod css;
 mod document;
@@ -29,6 +30,7 @@ mod web_component;
 mod yaml;
 
 pub use angular::{AngularComponent, AngularTemplate, angular_components};
+pub use codec::{SYNTAX_FACTS_BYTES_MAX, SYNTAX_FACTS_FORMAT_REVISION};
 pub use contribution::{
     DocumentPlacement, LogicalDeclaration, PackageBindingSlots, PlacedAlias, SYNTAX_PROVIDER_ID,
     ScopedIdentityAnchors, SyntaxPublicationBuilder, source_unit, source_unit_for_path,
@@ -39,7 +41,9 @@ pub use document::{
     SyntaxElement, SyntaxExportBinding, SyntaxExportKind, SyntaxFacts, SyntaxHolder, SyntaxMatch,
     SyntaxOrigin, SyntaxPlace, SyntaxSymbol,
 };
-pub use ecmascript::{CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector};
+pub use ecmascript::{
+    CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, syntax_cache_path_mode,
+};
 pub use html::HtmlSyntaxProvider;
 pub use javascript::JavaScriptSyntaxProvider;
 pub use json::JsonSyntaxProvider;
@@ -55,13 +59,13 @@ pub use python::PythonSyntaxProvider;
 pub use rust::{RustQuery, RustQueryCapture, RustSyntaxProvider};
 pub use static_analysis::{
     HeritageEdge, PythonDeletion, PythonPosition, StaticAssignedCall, StaticAssignedObject,
-    StaticBinding, StaticBindingKind, StaticBodyMember, StaticCall, StaticCallee,
-    StaticCommonJsExport, StaticConditionalItem, StaticDeclaredReturn, StaticFacts,
-    StaticFactsParts, StaticFunctionContext, StaticInherentImpl, StaticMember, StaticMemberAlias,
-    StaticMemberCallback, StaticMemberCopy, StaticParameter, StaticPythonInitializer,
-    StaticPythonInitializerField, StaticReexport, StaticReference, StaticRustFieldSite,
-    StaticRustGenericReference, StaticRustMacroCall, StaticRustMacroDefinition, StaticRustUse,
-    StaticRustValueRead, StaticTypeUnionBranch,
+    StaticBinding, StaticBindingKind, StaticBodyMember, StaticCall, StaticCallLookup,
+    StaticCallMatch, StaticCallee, StaticCommonJsExport, StaticConditionalItem,
+    StaticDeclaredReturn, StaticFacts, StaticFactsParts, StaticFunctionContext, StaticInherentImpl,
+    StaticMember, StaticMemberAlias, StaticMemberCallback, StaticMemberCopy, StaticParameter,
+    StaticPythonInitializer, StaticPythonInitializerField, StaticReexport, StaticReference,
+    StaticRustFieldSite, StaticRustGenericReference, StaticRustMacroCall,
+    StaticRustMacroDefinition, StaticRustUse, StaticRustValueRead, StaticTypeUnionBranch,
 };
 pub use toml::TomlSyntaxProvider;
 pub use typescript::{TypeScriptDialect, TypeScriptSyntaxProvider};

@@ -567,7 +567,6 @@ pub fn run() -> (u8, u8, u8, u16) {
     };
     let calls = semantics
         .static_occurrences()
-        .iter()
         .filter(|row| row.role == ReferenceRole::Call)
         .map(|row| {
             let span = row.binding.range();

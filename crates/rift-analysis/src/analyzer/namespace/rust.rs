@@ -116,7 +116,7 @@ pub(super) fn prepare(
         let declared = file_anchors(input, file.syntax, &namespace, &admitted);
         anchors.insert(
             path.clone(),
-            super::retain_valid_declarations(input, file, declared),
+            super::retain_valid_declarations(input, file, declared).into(),
         );
         if !queue_module_children(
             input.owner(),
@@ -929,22 +929,10 @@ fn library_roots(
         if source.text().len() > input.syntax().source_bytes_max() {
             continue;
         }
-        let Ok(metadata) = toml::from_str::<RuntimeCargoMetadata>(source.text()) else {
+        let Some((_, name, root)) = cargo_library_target(parent, source.text()) else {
             continue;
         };
-        let Some(package) = metadata.package else {
-            continue;
-        };
-        let enabled = package.autolib != Some(false) || metadata.lib.is_some();
-        let library = metadata.lib.unwrap_or_default();
-        let name = crate_name(package.name, library.name);
-        if !crate_name_is_valid(&name) {
-            continue;
-        }
-        let root = enabled
-            .then(|| library.path.as_deref().unwrap_or("src/lib.rs"))
-            .and_then(|path| target_path(parent, path))
-            .filter(|root| contains(root));
+        let root = root.filter(|root| contains(root));
         match libraries.entry(name) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(root);
@@ -965,6 +953,24 @@ fn library_roots(
             (roots.get(&root) == Some(&1)).then_some((root, name))
         })
         .collect()
+}
+
+pub(crate) fn cargo_library_target(
+    directory: &str,
+    manifest: &str,
+) -> Option<(String, String, Option<String>)> {
+    let metadata = toml::from_str::<RuntimeCargoMetadata>(manifest).ok()?;
+    let package = metadata.package?;
+    let enabled = package.autolib != Some(false) || metadata.lib.is_some();
+    let library = metadata.lib.unwrap_or_default();
+    let name = crate_name(package.name.clone(), library.name);
+    if !crate_name_is_valid(&name) {
+        return None;
+    }
+    let path = enabled
+        .then(|| library.path.as_deref().unwrap_or("src/lib.rs"))
+        .and_then(|path| target_path(directory, path));
+    Some((package.name, name, path))
 }
 
 fn source_identifier(name: &str) -> Option<String> {
@@ -1512,7 +1518,7 @@ fn local_declarations<'input>(
         by_path: BTreeMap::new(),
         identities: anchors
             .values()
-            .flat_map(BTreeMap::values)
+            .flat_map(|anchors| anchors.values())
             .map(SymbolId::as_str)
             .collect(),
     };
