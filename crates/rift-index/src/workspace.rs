@@ -3924,6 +3924,30 @@ impl WorkspaceIndex {
         (visibility, commits_max): (&SourceVisibility, usize),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, RiftError> {
+        self.publish_repository_generation_on(
+            policy,
+            (unit_bytes_max, None),
+            refresh,
+            changed,
+            (visibility, commits_max),
+            cancelled,
+        )
+    }
+
+    /// Publishes on the caller's blocking thread and uses the supplied pool for parallel
+    /// lexical projection. With no pool it uses the caller's existing Rayon context.
+    ///
+    /// # Errors
+    /// Returns the same Git, index and storage errors as [`Self::publish_repository_generation`].
+    pub fn publish_repository_generation_on(
+        &self,
+        policy: &str,
+        projections: (usize, Option<&rayon::ThreadPool>),
+        refresh: bool,
+        changed: Option<(&WorkspaceFingerprint, &BTreeSet<ProjectPath>)>,
+        (visibility, commits_max): (&SourceVisibility, usize),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool, RiftError> {
         use crate::repository_generation::PublishResult;
 
         let cache = if self.content_cache.has_repository() {
@@ -3969,7 +3993,7 @@ impl WorkspaceIndex {
                 &view,
                 identity,
                 default.as_ref().and_then(|head| head.commit.as_deref()),
-                unit_bytes_max,
+                projections,
             )?
         {
             return Ok(true);
@@ -4001,7 +4025,7 @@ impl WorkspaceIndex {
             (expected, parent),
             identity,
             delta,
-            unit_bytes_max,
+            projections,
         )? {
             PublishResult::Published(_) => Ok(true),
             PublishResult::Conflict => errors::index::database_failed()
@@ -4019,7 +4043,7 @@ impl WorkspaceIndex {
         view: &crate::repository_generation::RepositoryView,
         (revision, commit): (&str, Option<&str>),
         default_commit: Option<&str>,
-        unit_bytes_max: usize,
+        projections: (usize, Option<&rayon::ThreadPool>),
     ) -> Result<bool, RiftError> {
         use crate::repository_generation::PublishResult;
 
@@ -4051,7 +4075,7 @@ impl WorkspaceIndex {
             (None, Some(peer.id)),
             (revision, commit),
             self.repository_delta(&mut known, false),
-            unit_bytes_max,
+            projections,
         )
         .map(|result| matches!(result, PublishResult::Published(_)))
     }
@@ -4062,20 +4086,29 @@ impl WorkspaceIndex {
         (expected, parent): (Option<i64>, Option<i64>),
         (revision, commit): (&str, Option<&str>),
         changes: Vec<crate::repository_generation::GenerationChange<'_>>,
-        unit_bytes_max: usize,
+        projections: (usize, Option<&rayon::ThreadPool>),
     ) -> Result<crate::repository_generation::PublishResult, RiftError> {
         let projections = rift_tracing::traced!(
             component = "index",
             operation = "index.repository_projections",
             paths = changes.len(),
             {
-                self.repository_lexical_rows(
-                    changes
-                        .iter()
-                        .filter(|change| change.file.is_some())
-                        .map(|change| change.path),
-                    unit_bytes_max,
-                )
+                let derive = || {
+                    self.repository_lexical_rows(
+                        changes
+                            .iter()
+                            .filter(|change| change.file.is_some())
+                            .map(|change| change.path),
+                        projections.0,
+                    )
+                };
+                match projections.1 {
+                    Some(pool) => {
+                        let parent = rift_tracing::Span::current();
+                        pool.install(|| parent.in_scope(derive))
+                    }
+                    None => derive(),
+                }
             }
         )?;
         let semantic = changes

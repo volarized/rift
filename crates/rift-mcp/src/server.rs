@@ -316,6 +316,24 @@ impl BlockingExecutor {
     where
         Output: Send + 'static,
     {
+        self.run_on_blocking_thread(operation, cancellation, move |token, pool| {
+            let parent = rift_tracing::Span::current();
+            pool.install(move || parent.in_scope(|| work(token)))
+        })
+        .await
+    }
+
+    /// Admits one operation under the same workspace permit as parser work. A serial
+    /// database write runs on Tokio's blocking thread; its CPU batches can enter the pool.
+    pub(crate) async fn run_on_blocking_thread<Output>(
+        &self,
+        operation: &'static str,
+        cancellation: CancellationToken,
+        work: impl FnOnce(&CancellationToken, &ThreadPool) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError>
+    where
+        Output: Send + 'static,
+    {
         // The admission's timer and lock records, and the held permit the run carries, live
         // on the heap: every blocking operation awaits this body, and its callers' futures
         // sit near `clippy::large_futures`.
@@ -343,11 +361,9 @@ impl BlockingExecutor {
                 // the current one explicitly rather than opening a disconnected trace.
                 let parent = rift_tracing::Span::current();
                 tokio::task::spawn_blocking(move || {
-                    let result = rayon_pool.install(move || {
-                        parent.in_scope(|| {
-                            rift_tracing::debug!(work = operation, "worker execution started");
-                            work(&cancellation)
-                        })
+                    let result = parent.in_scope(|| {
+                        rift_tracing::debug!(work = operation, "worker execution started");
+                        work(&cancellation, &rayon_pool)
                     });
                     // Explicit success-path release; unwinding also drops the owned permit.
                     drop(permit);
@@ -6623,6 +6639,51 @@ done
             queued_started.load(Ordering::SeqCst),
             "queued work must start after capacity returns"
         );
+    }
+
+    #[tokio::test]
+    async fn a_serial_writer_keeps_its_permit_and_releases_both_projection_workers() -> TestResult {
+        let executor = BlockingExecutor::isolated(2, 2_000);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let writer_executor = executor.clone();
+        let writer = tokio::spawn(async move {
+            writer_executor
+                .run_on_blocking_thread(
+                    "transaction",
+                    tokio_util::sync::CancellationToken::new(),
+                    move |_, pool| {
+                        assert_eq!(pool.install(rayon::current_num_threads), 2);
+                        assert!(pool.current_thread_index().is_none());
+                        let mut db = rusqlite::Connection::open_in_memory().expect("test database");
+                        let transaction = db.transaction().expect("test transaction");
+                        transaction
+                            .execute_batch("CREATE TABLE writer(i)")
+                            .expect("write");
+                        let _ = started.send(());
+                        let _ = wait.recv_timeout(Duration::from_secs(8));
+                        transaction.commit().expect("commit");
+                        Ok(())
+                    },
+                )
+                .await
+        });
+        ready.await?;
+        assert_eq!(executor.operations.available_permits(), 1);
+        let read = tokio::time::timeout(
+            Duration::from_secs(4),
+            executor.run("foreground", || {
+                Ok(rayon::broadcast(|worker| worker.index()))
+            }),
+        )
+        .await;
+        let _ = release.send(());
+        writer.await??;
+        let mut workers = read??;
+        workers.sort_unstable();
+        assert_eq!(workers, [0, 1]);
+        assert_eq!(executor.operations.available_permits(), 2);
+        Ok(())
     }
 
     #[tokio::test]

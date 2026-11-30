@@ -921,9 +921,33 @@ impl ReadService {
         base: (&SourceVisibility, usize),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, RiftError> {
-        self.index.publish_repository_generation(
+        self.publish_repository_generation_on(
             policy,
-            unit_bytes_max,
+            (unit_bytes_max, None),
+            refresh,
+            changed,
+            base,
+            cancelled,
+        )
+    }
+
+    /// Publishes on the caller's blocking thread and uses the supplied pool for parallel
+    /// lexical projection. With no pool it uses the caller's existing Rayon context.
+    ///
+    /// # Errors
+    /// Returns the same Git, index and storage errors as [`Self::publish_repository_generation`].
+    pub fn publish_repository_generation_on(
+        &self,
+        policy: &str,
+        projections: (usize, Option<&rayon::ThreadPool>),
+        refresh: bool,
+        changed: Option<(&WorkspaceFingerprint, &BTreeSet<CoreProjectPath>)>,
+        base: (&SourceVisibility, usize),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool, RiftError> {
+        self.index.publish_repository_generation_on(
+            policy,
+            projections,
             refresh,
             changed,
             base,

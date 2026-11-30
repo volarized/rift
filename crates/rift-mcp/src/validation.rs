@@ -4022,13 +4022,13 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             .unwrap_or(usize::MAX);
             let shared = self
                 .blocking
-                .run_with_cancellation(
+                .run_on_blocking_thread(
                     "repository index publication",
                     self.cancellation.clone(),
-                    move |token| {
-                        reads.publish_repository_generation(
+                    move |token, workers| {
+                        reads.publish_repository_generation_on(
                             &policy,
-                            unit_bytes_max,
+                            (unit_bytes_max, Some(workers)),
                             refresh,
                             changed.as_ref().map(|(base, paths)| (base, paths)),
                             (&visibility, revisions_max),
