@@ -495,7 +495,7 @@ fn resolve_by_prepared<'source>(
             files(&index, &mut work, &mut resolution);
         }
     );
-    let resolution = rift_tracing::traced!(
+    rift_tracing::traced!(
         component = "analysis",
         operation = "analysis.static_late",
         {
@@ -508,13 +508,7 @@ fn resolve_by_prepared<'source>(
                 resolution,
             )
         }
-    );
-    rift_tracing::traced!(
-        component = "analysis",
-        operation = "analysis.static_release",
-        { index.release() }
-    );
-    resolution
+    )
 }
 
 fn resolve_late<'source>(
@@ -2632,28 +2626,6 @@ impl<'source> Index<'source> {
             })
             .and_then(|position| graph.record_state(position))
             .is_some_and(|(state, _)| state == rift_core::SymbolResolution::Established)
-    }
-
-    /// Frees the lookup tables across the worker pool. Each file holds its own tables,
-    /// so their release divides across files.
-    fn release(self) {
-        let Self {
-            files,
-            rust_namespaces,
-            javascript,
-            ..
-        } = self;
-        #[cfg(feature = "parallel")]
-        {
-            use rayon::prelude::IntoParallelIterator;
-            rayon::join(move || drop(rust_namespaces), move || drop(javascript));
-            // The Rust namespaces shared the file directory, so it is now the last owner.
-            if let Ok(files) = Arc::try_unwrap(files.0) {
-                files.into_par_iter().for_each(drop);
-            }
-        }
-        #[cfg(not(feature = "parallel"))]
-        drop((files, rust_namespaces, javascript));
     }
 
     /// The Rust namespaces of this selection. A carried preparation builds them here on
