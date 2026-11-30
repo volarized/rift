@@ -51,9 +51,9 @@ fn occurrence_in_index(edge: &StoredEdge, source: &str, written: &str) -> bool {
 fn returned_member_calls_keep_shorthand_and_resolve_an_explicit_callable_value() {
     let original = analyze_returned_calls(ORIGINAL_INDEX, ORIGINAL_ROUTE);
     for (written, path) in [
-        ("router.prepareRoute('/')", "/buildRouting/prepareRoute"),
-        ("router.routeHandler()", "/buildRouting/routeHandler"),
-        ("made.inner()", "/local/inner"),
+        ("router.prepareRoute('/')", "#buildRouting/prepareRoute"),
+        ("router.routeHandler()", "#buildRouting/routeHandler"),
+        ("made.inner()", "#local/inner"),
     ] {
         assert!(original.publication().edges.iter().any(|edge| {
             edge.kinds == [EdgeKind::Calls]
@@ -97,7 +97,7 @@ fn returned_member_calls_keep_shorthand_and_resolve_an_explicit_callable_value()
         .logical_identity("app")
         .expect("authored app identity");
     assert_eq!(call.from.as_str(), app.as_str());
-    assert!(call.to.as_str().ends_with("/buildRouting/prepareRoute"));
+    assert!(call.to.as_str().ends_with("#buildRouting/prepareRoute"));
     assert_eq!(call.provider, EdgeProvider::Static);
     assert_eq!(call.derivation, EdgeDerivation::Resolution);
     assert!(
@@ -109,7 +109,7 @@ fn returned_member_calls_keep_shorthand_and_resolve_an_explicit_callable_value()
     assert!(publication.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Reads]
             && occurrence_in_index(edge, ALIAS_INDEX, "router.explicit")
-            && edge.to.as_str().ends_with("/buildRouting/explicit")
+            && edge.to.as_str().ends_with("#buildRouting/explicit")
     }));
 }
 
@@ -128,7 +128,7 @@ fn returned_explicit_pairs_agree_on_one_callable_across_literals() {
             edge.kinds == [EdgeKind::Calls] && occurrence_in_index(edge, ALIAS_INDEX, ALIAS_CALL)
         })
         .expect("both returned fields name the same function");
-    assert!(call.to.as_str().ends_with("/buildRouting/prepareRoute"));
+    assert!(call.to.as_str().ends_with("#buildRouting/prepareRoute"));
     assert_eq!(call.provider, EdgeProvider::Static);
     assert_eq!(call.derivation, EdgeDerivation::Resolution);
     assert!(

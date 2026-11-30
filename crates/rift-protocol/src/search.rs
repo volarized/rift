@@ -471,7 +471,7 @@ impl SearchInclude {
     {
         "target": "symbol",
         "traversal": {
-            "seed": "rift://symbol/local/rust/rift_server/read/ReadService",
+            "seed": "rift://symbol/local/rust/rift_server/read#ReadService",
             "direction": "incoming",
             "depth": 2,
             "kinds": [
@@ -483,7 +483,7 @@ impl SearchInclude {
     {
         "target": "symbol",
         "traversal": {
-            "seed": "rift://symbol/local/rust/rift_server/engine_read/resolve_symbol_callees",
+            "seed": "rift://symbol/local/rust/rift_server/engine_read#resolve_symbol_callees",
             "direction": "outgoing",
             "kinds": [
                 "calls"
@@ -599,6 +599,9 @@ pub struct SearchParams {
     /// together with `traversal`, since a walk runs over local declarations.
     #[serde(default)]
     pub scope: SearchScope,
+    /// Selects package results from one registry or any registry in a list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<crate::identity::RegistryFilter>,
     /// Packages `query` and `pattern` search beside the ones the workspace's manifests and
     /// lockfiles name, at most 64. An entry naming a package the workspace depends on replaces that
     /// package's versions for this search, and an entry naming another package adds it.
@@ -699,7 +702,7 @@ pub enum SearchParamsTarget {
                 "hit": {
                     "target": "symbol",
                     "symbol": {
-                        "id": "rift://symbol/local/rust/app/config/load_config",
+                        "id": "rift://symbol/local/rust/app/config#load_config",
                         "language": "rust",
                         "name": "load_config",
                         "kind": "function",
@@ -728,7 +731,7 @@ pub enum SearchParamsTarget {
                                             "start": 42,
                                             "end": 48
                                         },
-                                        "symbol": "rift://symbol/local/rust/app/config/Config"
+                                        "symbol": "rift://symbol/local/rust/app/config#Config"
                                     }
                                 ],
                                 "language": "rust",
@@ -881,7 +884,7 @@ pub const SEARCH_TRAVERSAL_KINDS_MAX: usize = EdgeKind::VARIANTS.len();
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
     {
-        "seed": "rift://symbol/local/rust/rift_server/read/ReadService",
+        "seed": "rift://symbol/local/rust/rift_server/read#ReadService",
         "direction": "incoming",
         "depth": 1
     }
@@ -1292,7 +1295,7 @@ mod tests {
     #[test]
     fn search_traversal_rejects_an_unknown_field() {
         let result: Result<SearchTraversal, _> = serde_json::from_value(json!({
-            "seed": "rift://symbol/local/rust/app/beacon",
+            "seed": "rift://symbol/local/rust/app#beacon",
             "intent": "trace"
         }));
         assert!(
@@ -1305,7 +1308,7 @@ mod tests {
     fn search_params_with_traversal_and_no_query_parses() {
         let params: SearchParams = serde_json::from_value(json!({
             "traversal": {
-                "seed": "rift://symbol/local/rust/app/beacon"
+                "seed": "rift://symbol/local/rust/app#beacon"
             }
         }))
         .expect("a traversal-only request must parse");

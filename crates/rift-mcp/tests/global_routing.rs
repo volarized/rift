@@ -314,7 +314,7 @@ async fn await_local_caller(
     fixture: &GlobalFixture,
 ) -> TestResult {
     let incoming = json!({
-        "traversal": { "seed": "rift://symbol/local/rust/walk/beacon", "direction": "incoming" }
+        "traversal": { "seed": "rift://symbol/local/rust/walk#beacon", "direction": "incoming" }
     });
     let (answer, logged_warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         client,
@@ -326,7 +326,7 @@ async fn await_local_caller(
         .ok_or("the local caller walk returns results")?;
     assert_eq!(results.len(), 1, "{answer:#}");
     assert_eq!(
-        results[0]["hit"]["symbol"]["id"], "rift://symbol/local/rust/walk/caller",
+        results[0]["hit"]["symbol"]["id"], "rift://symbol/local/rust/walk#caller",
         "{answer:#}"
     );
     assert!(
@@ -404,7 +404,7 @@ async fn outgoing_walk_past_a_held_global_answer(hold: Hold) -> TestResult {
         .await?;
     await_local_caller(&client, &fixture).await?;
     let walk = json!({
-        "traversal": { "seed": "rift://symbol/local/rust/walk/caller", "direction": "outgoing" }
+        "traversal": { "seed": "rift://symbol/local/rust/walk#caller", "direction": "outgoing" }
     });
     let started = tokio::time::Instant::now();
     let (answer, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
@@ -506,7 +506,7 @@ async fn unversioned_python_runtime_positions_remain_unasked() -> TestResult {
     files.push((".python-version", "3.12.3\n"));
     let (_directory, client, server_task) = served_workspace(&files, Some(configuration)).await?;
     let walk = json!({
-        "traversal": {"seed": "rift://symbol/local/python/app/counted", "direction": "outgoing"}
+        "traversal": {"seed": "rift://symbol/local/python/app#counted", "direction": "outgoing"}
     });
     let (answer, logged_warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         &client,
@@ -1271,6 +1271,7 @@ fn helper_beacon_pattern_hits() -> Value {
                 "target": "symbol",
                 "symbol": {
                     "id": global_api::collected_identity(SymbolFixture::Valid, "helper_beacon"),
+                    "registry": "crates.io",
                     "language": "rust",
                     "name": "helper_beacon",
                     "kind": "function",
@@ -2776,7 +2777,8 @@ async fn assert_original_identifier(
     let id = hit["hit"]["symbol"]["id"]
         .as_str()
         .ok_or("symbol carries identity")?;
-    assert!(id.ends_with(&format!("/{name}")), "{id}");
+    let identity = rift_protocol::identity::SymbolIdentity::parse(id)?;
+    assert_eq!(identity.path().declarations(), [name], "{id}");
     let answer = call_tool(client, "get_symbol", json!({"id": id})).await?;
     assert_eq!(answer["symbol"]["id"], id, "{scope}: {answer:#}");
     assert_eq!(answer["symbol"]["name"], name, "{scope}: {answer:#}");
@@ -2827,6 +2829,7 @@ fn case_search_request(query: &str) -> TestResult<rift_cloud_client::PackageSear
     let parsed = rift_ranking::ParsedQuery::parse(query)?;
     Ok(PackageSearchRequest {
         revision: None,
+        registry: None,
         query: Some(query.to_owned()),
         terms: Some(
             parsed

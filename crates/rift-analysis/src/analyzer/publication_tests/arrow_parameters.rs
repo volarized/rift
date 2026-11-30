@@ -74,7 +74,7 @@ fn named_arrow_initializer_keeps_wrapped_parameters_in_its_written_scope() {
             ("ordinary", "value", "value =", "[value"),
             ("ordinary", "items", "items) {", ", items]"),
         ] {
-            let suffix = format!("/{owner}/{name}");
+            let suffix = format!("#{owner}/{name}");
             let declaration = rows
                 .clone()
                 .find(|row| row.symbol.as_str().ends_with(&suffix))
@@ -101,7 +101,7 @@ fn named_arrow_initializer_keeps_wrapped_parameters_in_its_written_scope() {
         }
         let seed = rows
             .clone()
-            .find(|row| row.symbol.as_str().ends_with("/seed"))
+            .find(|row| row.symbol.as_str().ends_with("#seed"))
             .expect("written default expression target");
         let start =
             source.find("fallback = seed").expect("default expression") + "fallback = ".len();

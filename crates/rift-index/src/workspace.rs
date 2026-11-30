@@ -4159,7 +4159,7 @@ impl WorkspaceIndex {
             return None;
         }
         let identity = rift_protocol::identity::SymbolIdentity::parse(key.as_str()).ok()?;
-        if identity.owner() != &self.owner
+        if !identity.matches_owner(&self.owner)
             || !identity.owner().is_local()
             || !matches!(
                 identity.language().name.as_str(),
@@ -4168,10 +4168,11 @@ impl WorkspaceIndex {
         {
             return None;
         }
-        let [namespace, _] = identity.qualified_path() else {
+        let namespace = identity.path();
+        if !namespace.is_file() || namespace.declarations().len() != 1 {
             return None;
-        };
-        let path = ProjectPath::new(namespace.strip_prefix("./")?).ok()?;
+        }
+        let path = ProjectPath::new(namespace.namespace().join("/")).ok()?;
         let file = self.file(&path)?;
         let syntax = file.syntax();
         if !syntax.left_out_symbols().is_empty()
@@ -7782,6 +7783,7 @@ mod tests {
 
     use super::*;
     use rift_core::symbol_identity;
+    use rift_protocol::identity::SymbolPath;
     use rift_ranking::IdentifierMatchClass;
     use rift_syntax::SyntaxDocument;
     use rift_syntax::{RustSyntaxProvider, SyntaxLimits};
@@ -8488,7 +8490,7 @@ mod tests {
             lazy_view.retained_material_bytes()
         );
         assert!(prepared.documentation_layer().is_ok());
-        let leaf = "rift://symbol/local/typescript/.%2Fa.ts/leaf";
+        let leaf = "rift://symbol/local/typescript/@file/a.ts#leaf";
         assert_eq!(
             prepared
                 .symbols_by_provider_identity(leaf, 2)
@@ -8552,7 +8554,7 @@ mod tests {
         let leaf = ProjectPath::new("a.ts").expect("leaf path");
         let caller = ProjectPath::new("b.ts").expect("caller path");
         let target =
-            SymbolId::new("rift://symbol/local/typescript/.%2Fa.ts/leaf").expect("leaf identity");
+            SymbolId::new("rift://symbol/local/typescript/@file/a.ts#leaf").expect("leaf identity");
 
         // The file a partial publication holds has no call at all. A static pass over it
         // alone would answer complete coverage; the publication answers unavailable.
@@ -11163,7 +11165,7 @@ mod tests {
         let identity = rift_protocol::identity::SymbolIdentity::new(
             rift_protocol::identity::SymbolOwner::Local,
             rift_protocol::read::Language::from_identity_segment("rust").expect("Rust language"),
-            vec!["fixture".into(), "Rift".into(), "update".into()],
+            SymbolPath::declaration(vec!["fixture".into()], vec!["Rift".into(), "update".into()]),
         )
         .expect("canonical current anchor")
         .wire_identity();
@@ -13502,7 +13504,7 @@ mod tests {
             .clone();
         let parsed = rift_protocol::identity::SymbolIdentity::parse(identity.as_str())
             .expect("canonical named identity");
-        assert_eq!(parsed.owner(), owner);
+        assert!(parsed.matches_owner(owner));
         assert_eq!(named.owner(), owner);
         assert_ne!(
             primary
@@ -13739,7 +13741,7 @@ mod tests {
                 .expect("retained facts")
                 .identity()
                 .map(rift_core::SymbolId::as_str),
-            Some("rift://symbol/local/python/fastapi/serve")
+            Some("rift://symbol/local/python/fastapi#serve")
         );
     }
 
@@ -13816,7 +13818,7 @@ mod tests {
         Option<&'static str>,
     );
 
-    const COMMONJS_FOLDER_INDEX: &str = "rift://symbol/local/javascript/.%2Fsub%2Findex.js/open";
+    const COMMONJS_FOLDER_INDEX: &str = "rift://symbol/local/javascript/@file/sub/index.js#open";
 
     #[test]
     fn captured_commonjs_folder_observes_earlier_runtime_paths() {
@@ -13882,28 +13884,28 @@ mod tests {
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js"),
                 true,
-                Some("rift://symbol/local/javascript/.%2Fsub%2Fentry.js/open"),
+                Some("rift://symbol/local/javascript/@file/sub/entry.js#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js"),
                 false,
-                Some("rift://symbol/local/javascript/.%2Fsub%2Fentry.js/open"),
+                Some("rift://symbol/local/javascript/@file/sub/entry.js#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js.js"),
                 true,
-                Some("rift://symbol/local/javascript/.%2Fsub%2Fentry.js.js/open"),
+                Some("rift://symbol/local/javascript/@file/sub/entry.js.js#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js/index.js"),
                 true,
-                Some("rift://symbol/local/javascript/.%2Fsub%2Fentry.js%2Findex.js/open"),
+                Some("rift://symbol/local/javascript/@file/sub/entry.js/index.js#open"),
             ),
         ]);
     }
@@ -13959,11 +13961,11 @@ mod tests {
             for (kind, source) in [
                 (
                     EdgeKind::Aliases,
-                    "rift://symbol/local/javascript/beacon/open",
+                    "rift://symbol/local/javascript/beacon#open",
                 ),
                 (
                     EdgeKind::Calls,
-                    "rift://symbol/local/javascript/.%2Fuser.js/use",
+                    "rift://symbol/local/javascript/@file/user.js#use",
                 ),
             ] {
                 let source = rift_core::SymbolId::new(source).expect("source identity");
@@ -14038,11 +14040,11 @@ mod tests {
             ("javascript", None),
             (
                 "typescript",
-                Some("rift://symbol/local/typescript/.%2Fsub%2Ftypes.d.ts/open"),
+                Some("rift://symbol/local/typescript/@file/sub/types.d.ts#open"),
             ),
         ] {
             let source =
-                rift_core::SymbolId::new(format!("rift://symbol/local/{language}/beacon/open"))
+                rift_core::SymbolId::new(format!("rift://symbol/local/{language}/beacon#open"))
                     .expect("entry identity");
             assert_eq!(
                 workspace
@@ -14190,7 +14192,7 @@ mod tests {
                 .expect("retained facts")
                 .identity()
                 .map(rift_core::SymbolId::as_str),
-            Some("rift://symbol/local/python/main/serve")
+            Some("rift://symbol/local/python/main#serve")
         );
         contents
             .capture_build_paths(root.path(), WorkspaceIndexLimits::default(), &|| false)
@@ -14221,7 +14223,7 @@ mod tests {
                 .expect("retained facts")
                 .identity()
                 .map(rift_core::SymbolId::as_str),
-            Some("rift://symbol/local/python/main/serve")
+            Some("rift://symbol/local/python/main#serve")
         );
     }
 
@@ -14253,7 +14255,7 @@ mod tests {
                 SymbolOwner::Local,
                 rift_protocol::read::Language::from_identity_segment("rust")
                     .expect("Rust language"),
-                vec![name.to_owned(), "beacon_0".to_owned()],
+                SymbolPath::declaration(vec![name.to_owned()], vec!["beacon_0".into()]),
             )
             .expect("canonical identity")
             .wire_identity()
@@ -14368,13 +14370,14 @@ mod tests {
             let owner = rift_protocol::identity::SymbolIdentity::parse(id.as_str())
                 .expect("owner")
                 .owner()
-                .clone();
+                .with_registry(None)
+                .expect("local owner");
             let language = rift_protocol::read::Language::from_identity_segment("json")
                 .expect("JSON language");
             let identity = rift_protocol::identity::SymbolIdentity::new(
                 owner,
                 language,
-                vec!["package.json".to_owned(), "name".to_owned()],
+                SymbolPath::file("package.json", vec!["name".into()]),
             )
             .expect("document identity");
             SymbolId::new(identity.wire_identity()).expect("canonical identity")
@@ -14528,7 +14531,7 @@ mod tests {
         for identity in &examples {
             let parsed = rift_protocol::identity::SymbolIdentity::parse(identity.as_str())
                 .expect("canonical sample");
-            assert_eq!(parsed.owner(), index.owner());
+            assert!(parsed.matches_owner(index.owner()));
             assert_eq!(
                 index
                     .symbols_by_identity(identity, 1)
@@ -14585,7 +14588,7 @@ mod tests {
         let document = rift_protocol::identity::SymbolIdentity::new(
             index.owner().clone(),
             rift_protocol::read::Language::from_identity_segment("json").expect("language"),
-            vec!["package.json".to_owned(), "name".to_owned()],
+            SymbolPath::file("package.json", vec!["name".into()]),
         )
         .expect("document identity");
         assert_eq!(examples[1].as_str(), document.wire_identity());
@@ -14739,7 +14742,7 @@ mod tests {
         let identity = rift_protocol::identity::SymbolIdentity::new(
             SymbolOwner::Local,
             Language::from_identity_segment("rust").expect("language"),
-            vec!["beacon".to_owned(), "kept".to_owned()],
+            SymbolPath::declaration(vec!["beacon".into()], vec!["kept".into()]),
         )
         .expect("canonical identity");
         let identity = SymbolId::new(identity.wire_identity()).expect("symbol");
@@ -14807,7 +14810,7 @@ mod tests {
         let missing = rift_protocol::identity::SymbolIdentity::new(
             SymbolOwner::Local,
             Language::from_identity_segment("rust").expect("language"),
-            vec!["beacon".to_owned(), "missing".to_owned()],
+            SymbolPath::declaration(vec!["beacon".into()], vec!["missing".into()]),
         )
         .expect("valid exact miss");
         let missing = SymbolId::new(missing.wire_identity()).expect("symbol");

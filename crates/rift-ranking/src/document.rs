@@ -343,6 +343,20 @@ impl DocumentIdentity {
         Ok(Self(value))
     }
 
+    /// Places a ranking identity in a defining scope.
+    #[must_use]
+    pub fn scoped(&self, scope: &[&str]) -> Self {
+        let mut digest = Sha256::new();
+        for value in scope.iter().copied().chain(std::iter::once(self.as_str())) {
+            digest.update((value.len() as u64).to_be_bytes());
+            digest.update(value.as_bytes());
+        }
+        Self(format!(
+            "rift://ranking/{}",
+            HEXLOWER.encode(&digest.finalize())
+        ))
+    }
+
     /// The identity one package declaration is addressed by: its source unit and the
     /// qualified name inside it.
     ///

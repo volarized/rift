@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use rift_core::{ProjectPath, SymbolId};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolIdentity, SymbolOwner, SymbolPath};
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
 use super::{PreparedNamespace, SelectedFile, prepare_context};
@@ -91,7 +91,16 @@ fn identity(found: &PreparedNamespace, path: &str, name: &str) -> SymbolIdentity
 
 #[test]
 fn typescript_local_files_and_tsx_use_relative_modules() {
-    for path in ["src/main.ts", "src/main.tsx"] {
+    for (path, address) in [
+        (
+            "src/main.ts",
+            "rift://symbol/local/typescript/@file/src/main.ts#beacon",
+        ),
+        (
+            "src/main.tsx",
+            "rift://symbol/local/typescript:tsx/@file/src/main.tsx#beacon",
+        ),
+    ] {
         let found = prepared(
             &[(path, "export function beacon(): number { return 1; }")],
             &[],
@@ -99,9 +108,10 @@ fn typescript_local_files_and_tsx_use_relative_modules() {
         let id = identity(&found, path, "beacon");
         assert_eq!(id.owner(), &SymbolOwner::Local);
         assert_eq!(
-            id.qualified_path(),
-            [format!("./{path}"), "beacon".to_owned()]
+            id.path(),
+            &SymbolPath::file(path, vec!["beacon".to_owned()])
         );
+        assert_eq!(found.anchors[path]["beacon"].as_str(), address);
     }
 }
 
@@ -131,9 +141,11 @@ fn assert_python_layouts(context: &[(&str, &str)]) {
             .unwrap_or(path)
             .strip_suffix(".py")
             .expect("module");
-        let mut parts = expected.split('/').map(str::to_owned).collect::<Vec<_>>();
-        parts.push("Model".to_owned());
-        assert_eq!(identity(&found, path, "Model").qualified_path(), parts);
+        let namespace = expected.split('/').map(str::to_owned).collect();
+        assert_eq!(
+            identity(&found, path, "Model").path(),
+            &SymbolPath::declaration(namespace, vec!["Model".to_owned()])
+        );
     }
 }
 
@@ -144,8 +156,8 @@ fn python_nested_projects_and_package_initializers_keep_module_names() {
         &[("nested/pyproject.toml", "[project]\nname='pkg'\n")],
     );
     assert_eq!(
-        identity(&found, "nested/src/pkg/__init__.py", "beacon").qualified_path(),
-        ["pkg", "beacon"]
+        identity(&found, "nested/src/pkg/__init__.py", "beacon").wire_identity(),
+        "rift://symbol/local/python/pkg#beacon"
     );
 }
 
@@ -185,7 +197,10 @@ fn python_module_keeps_id_with_broken_function() {
     let path = "pkg/bad.py";
     for text in ["def broken(: pass\n", "def broken(: pass"] {
         let found = prepared(&[(path, text)], &[]);
-        assert_eq!(identity(&found, path, ".").qualified_path(), ["pkg", "bad"]);
+        assert_eq!(
+            identity(&found, path, ".").wire_identity(),
+            "rift://symbol/local/python/pkg/bad"
+        );
         assert!(!found.anchors[path].contains_key("broken"));
     }
 }
@@ -214,24 +229,32 @@ fn python_declaration_inside_error_subtree_loses_id() {
 fn missing_container_token_keeps_valid_member_identity() {
     let found = prepared(&[("main.ts", "class Container { method() {}\n")], &[]);
     assert_eq!(
-        identity(&found, "main.ts", "method").qualified_path(),
-        ["./main.ts", "method"]
+        identity(&found, "main.ts", "method").wire_identity(),
+        "rift://symbol/local/typescript/@file/main.ts#method"
     );
     assert!(!found.anchors["main.ts"].contains_key("Container"));
 }
 
 #[test]
 fn document_declarations_use_original_paths_and_qualified_names() {
-    for (path, source, name) in [
-        ("README.md", "# Install\n\nText.\n", "Install"),
-        ("settings.json", "{\"port\": 8080}", "port"),
-        ("settings.yaml", "port: 8080\n", "port"),
-        ("settings.toml", "port = 8080\n", "port"),
+    for (language, path, source, name) in [
+        ("markdown", "README.md", "# Install\n\nText.\n", "Install"),
+        ("json", "settings.json", "{\"port\": 8080}", "port"),
+        ("yaml", "settings.yaml", "port: 8080\n", "port"),
+        ("toml", "settings.toml", "port = 8080\n", "port"),
     ] {
         let other = format!("nested/{path}");
         let found = prepared(&[(path, source), (&other, source)], &[]);
-        assert_eq!(identity(&found, path, name).qualified_path(), [path, name]);
-        assert_ne!(found.anchors[path][name], found.anchors[&other][name]);
+        for path in [path, other.as_str()] {
+            assert_eq!(
+                identity(&found, path, name).path(),
+                &SymbolPath::file(path, vec![name.to_owned()])
+            );
+            assert_eq!(
+                found.anchors[path][name].as_str(),
+                format!("rift://symbol/local/{language}/@file/{path}#{name}")
+            );
+        }
     }
 }
 
@@ -276,12 +299,12 @@ fn python_local_package_fallback_keeps_captured_roots_for_other_packages() {
         &paths,
     );
     assert_eq!(
-        identity(&found, "pdm/pkg/__init__.py", "pdm_beacon").qualified_path(),
-        ["pkg", "pdm_beacon"]
+        identity(&found, "pdm/pkg/__init__.py", "pdm_beacon").wire_identity(),
+        "rift://symbol/local/python/pkg#pdm_beacon"
     );
     assert_eq!(
-        identity(&found, "other/src/pkg/main.py", "beacon").qualified_path(),
-        ["pkg", "main", "beacon"]
+        identity(&found, "other/src/pkg/main.py", "beacon").wire_identity(),
+        "rift://symbol/local/python/pkg/main#beacon"
     );
 }
 
@@ -295,7 +318,7 @@ fn python_project_files_outside_distribution_keep_local_identity() {
         )],
     );
     assert_eq!(
-        identity(&found, "docs_src/tutorial.py", "Item").qualified_path(),
-        ["docs_src", "tutorial", "Item"]
+        identity(&found, "docs_src/tutorial.py", "Item").wire_identity(),
+        "rift://symbol/local/python/docs_src/tutorial#Item"
     );
 }

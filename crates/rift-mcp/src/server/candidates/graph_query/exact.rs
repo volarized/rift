@@ -78,8 +78,16 @@ impl RiftMcp {
         }
         let configuration = resolved.published.configuration.global_configuration();
         let context = resolved.published.reads.dependency_context();
-        let Some(revision) = selected_release(context, identity.owner())
-            .filter(|_| configuration.enabled && !query.names_local_graph())
+        let release = match identity.owner() {
+            SymbolOwner::Package { manager, .. } => crate::global::workspace_release(
+                context,
+                identity.owner(),
+                configuration.registries.for_manager(manager).as_ref(),
+            ),
+            owner => selected_release(context, owner),
+        };
+        let Some(revision) =
+            release.filter(|_| configuration.enabled && !query.names_local_graph())
         else {
             return Ok(Err(unavailable(
                 SymbolUnavailableReason::InsufficientCoverage,
@@ -214,6 +222,7 @@ fn record_facet_cut(bound: &'static str) {
 
 pub(super) fn exact_request(id: &SymbolId, revision: &Revision) -> GetSymbolParams {
     GetSymbolParams {
+        registry: None,
         id: id.clone(),
         include: rift_protocol::read::GetSymbolInclude::default(),
         revision: Some(revision.clone()),
@@ -224,10 +233,10 @@ pub(super) fn exact_request(id: &SymbolId, revision: &Revision) -> GetSymbolPara
 
 pub(super) fn selected_release(
     context: &rift_dependency::DependencyContext,
-    owner: &SymbolOwner,
+    owner: &rift_protocol::identity::SymbolAddressOwner,
 ) -> Option<Revision> {
     let SymbolOwner::Runtime { runtime } = owner else {
-        return crate::global::workspace_release(context, owner);
+        return crate::global::workspace_release(context, owner, None);
     };
     let versions: BTreeSet<_> = context
         .entries()
@@ -245,7 +254,7 @@ pub(super) fn selected_release(
     if versions.len() != 1 {
         return None;
     }
-    Revision::release(owner, versions.first()?).ok()
+    Revision::release(&owner.with_registry(None).ok()?, versions.first()?).ok()
 }
 
 #[cfg(test)]

@@ -93,7 +93,7 @@ exports.create = function create() { return new library.Bus(); };";
 fn assert_constructor_export(caller: &str, owner: &str, calls: bool, reads: bool) {
     let analysis = analyze_with_manifest(caller, owner, ROOT_ONLY_MANIFEST);
     let publication = analysis.publication();
-    let target = "/beacon%2Fliteral.js/Bus";
+    let target = "/beacon/literal.js#Bus";
     let found = |kind, written| {
         publication.edges.iter().any(|edge| {
             edge.kinds == [kind]
@@ -124,9 +124,9 @@ fn assert_constructor_export(caller: &str, owner: &str, calls: bool, reads: bool
 fn direct_literal_of_a_file_no_entry_names_keeps_its_path_module() {
     let analyzed = analyze_with_manifest(USER, OWNER, ROOT_ONLY_MANIFEST);
     for (kind, written, target) in [
-        (EdgeKind::Calls, "library.exist()", "/checkExistence"),
-        (EdgeKind::Calls, "exist()", "/checkExistence"),
-        (EdgeKind::Reads, "library.exist", "/default/exist"),
+        (EdgeKind::Calls, "library.exist()", "#checkExistence"),
+        (EdgeKind::Calls, "exist()", "#checkExistence"),
+        (EdgeKind::Reads, "library.exist", "#default/exist"),
     ] {
         assert!(
             analyzed.publication().edges.iter().any(|edge| {
@@ -135,7 +135,7 @@ fn direct_literal_of_a_file_no_entry_names_keeps_its_path_module() {
                     && edge
                         .to
                         .as_str()
-                        .ends_with(&format!("/beacon%2Fliteral.js{target}"))
+                        .ends_with(&format!("/beacon/literal.js{target}"))
             }),
             "{kind:?} {written}"
         );
@@ -198,7 +198,7 @@ fn final_commonjs_literal_pair_keeps_its_property_and_calls_its_local_function()
                 edge.kinds == [kind] && edge.to.as_str() == target && occurrence(edge, USER, text)
             })
             .expect("exact static edge at the written occurrence");
-        assert!(edge.from.as_str().ends_with("/use"));
+        assert!(edge.from.as_str().ends_with("#use"));
         assert_eq!(edge.provider, EdgeProvider::Static);
         assert_eq!(edge.derivation, EdgeDerivation::Resolution);
         assert!(
@@ -213,7 +213,7 @@ fn final_commonjs_literal_pair_keeps_its_property_and_calls_its_local_function()
         .iter()
         .find(|edge| edge.kinds == [EdgeKind::Imports] && occurrence(edge, USER, "kDirect"))
         .expect("destructuring imports the donor property");
-    assert!(value.to.as_str().ends_with("/default/kDirect"));
+    assert!(value.to.as_str().ends_with("#default/kDirect"));
     assert!(
         semantics
             .edges()
@@ -282,14 +282,14 @@ fn literal_pair_refuses_standalone_member_reads_without_a_checked_use() {
     assert!(!analyzed.publication().edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Reads]
             && occurrence(edge, user, "library.exist")
-            && edge.to.as_str().ends_with("/default/exist")
+            && edge.to.as_str().ends_with("#default/exist")
     }));
     let spread = "function checkExistence() { return 1 }\nmodule.exports = { exist: checkExistence, ...unknown }";
     let analyzed = analyze(user, spread);
     assert!(!analyzed.publication().edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Reads]
             && occurrence(edge, user, "library.exist")
-            && edge.to.as_str().ends_with("/default/exist")
+            && edge.to.as_str().ends_with("#default/exist")
     }));
 }
 
@@ -300,7 +300,7 @@ fn assert_no_literal_member_edges(user: &str, owner: &str) {
             (edge.kinds == [EdgeKind::Calls] && occurrence(edge, user, "library.exist()"))
                 || (edge.kinds == [EdgeKind::Reads]
                     && occurrence(edge, user, "library.exist")
-                    && edge.to.as_str().ends_with("/default/exist"))
+                    && edge.to.as_str().ends_with("#default/exist"))
         }),
         "{user}\n{owner}"
     );
@@ -316,7 +316,7 @@ module.exports = use";
         (edge.kinds == [EdgeKind::Calls] && occurrence(edge, user, "library.exist()"))
             || (edge.kinds == [EdgeKind::Reads]
                 && occurrence(edge, user, "library.exist")
-                && edge.to.as_str().ends_with("/default/exist"))
+                && edge.to.as_str().ends_with("#default/exist"))
     }));
 }
 
@@ -331,8 +331,8 @@ module.exports = use";
     ] {
         let analyzed = analyze(user, owner);
         for (kind, text, target) in [
-            (EdgeKind::Calls, "library.exist()", "/local"),
-            (EdgeKind::Reads, "library.exist", "/default/exist"),
+            (EdgeKind::Calls, "library.exist()", "#local"),
+            (EdgeKind::Reads, "library.exist", "#default/exist"),
         ] {
             assert!(
                 analyzed.publication().edges.iter().any(|edge| {
@@ -421,7 +421,7 @@ fn an_extensionless_nested_main_can_use_its_observed_outer_index() {
             .edges
             .iter()
             .filter(|row| {
-                row.to.as_str().ends_with("/beacon%2Flib%2Findex.js/work")
+                row.to.as_str().ends_with("/beacon/lib/index.js#work")
                     && matches!(row.kinds.as_slice(), [EdgeKind::Imports | EdgeKind::Calls])
             })
             .collect::<Vec<_>>();
@@ -527,8 +527,7 @@ fn an_explicit_nested_main_does_not_fall_through_an_unavailable_runtime_file() {
                 .filter(|edge| edge.kinds == [kind] && occurrence(edge, CALLER, written))
                 .map(|edge| edge.to.as_str())
                 .collect::<Vec<_>>();
-            let target =
-                expected.map(|path| format!("/beacon%2F{}/work", path.replace('/', "%2F")));
+            let target = expected.map(|path| format!("/beacon/{path}#work"));
             assert_eq!(
                 edges.len(),
                 usize::from(target.is_some()),

@@ -1372,7 +1372,10 @@ mod tests {
             let identity = rift_protocol::identity::SymbolIdentity::new(
                 rift_protocol::identity::SymbolOwner::Local,
                 language.clone(),
-                vec!["fixture".into(), name.into()],
+                rift_protocol::identity::SymbolPath::declaration(
+                    vec!["fixture".into()],
+                    vec![name.into()],
+                ),
             )
             .expect("canonical fixture identity");
             SymbolId::parse(&identity.wire_identity()).expect("accepted fixture identity")

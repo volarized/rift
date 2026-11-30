@@ -21,14 +21,13 @@ pub(super) use references::PythonNameSites;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::index::python_identifier_is_valid;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
     ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, SyntaxSymbol,
 };
 
 use super::{Binding, File, Index, StaticOccurrence, Target, Work};
-use crate::analyzer::namespace::python::python_import_target;
+use crate::analyzer::namespace::python::{importable_namespace, python_import_target};
 
 /// An established import terminal beside its written from-module token.
 pub(super) struct PythonImportQualifier<'source> {
@@ -74,12 +73,15 @@ impl EdgePythonModules {
             if !work.charge() {
                 return None;
             }
-            let Some(module) = file.qualified_target(".").and_then(Target::admitted_path) else {
+            let Some(identity) = file
+                .qualified_target(".")
+                .and_then(Target::admitted_identity)
+            else {
                 continue;
             };
-            if !module.iter().all(|part| python_identifier_is_valid(part)) {
+            let Some(module) = importable_namespace(identity.path()) else {
                 continue;
-            }
+            };
             let path = file.document.path.as_str();
             paths
                 .entry(module.join("."))
@@ -113,10 +115,8 @@ impl EdgePythonModules {
     }
 
     fn name(from: &File<'_>, module: &str) -> Option<String> {
-        let anchor = from.qualified_target(".")?.admitted_path()?;
-        if module.starts_with('.') && !anchor.iter().all(|part| python_identifier_is_valid(part)) {
-            return None;
-        }
+        let identity = from.qualified_target(".")?.admitted_identity()?;
+        let anchor = importable_namespace(identity.path()).unwrap_or_default();
         let package = from
             .document
             .path
@@ -124,7 +124,7 @@ impl EdgePythonModules {
             .rsplit('/')
             .next()
             .is_some_and(|name| matches!(name, "__init__.py" | "__init__.pyi"));
-        Some(python_import_target(&anchor, package, module)?.join("."))
+        Some(python_import_target(anchor, package, module)?.join("."))
     }
 }
 
@@ -761,7 +761,6 @@ impl<'source> Index<'source> {
         else {
             return None;
         };
-        file.qualified_target(".")?.admitted_path()?;
         let module = EdgePythonModules::name(file, file.text(module)?)?;
         let exported = file.text(export)?;
         let target = self.edge_python.path(&module)?;
@@ -836,7 +835,8 @@ impl<'source> Index<'source> {
             if !work.charge() || !visited.insert((file.document.path.as_str(), name)) {
                 return None;
             }
-            let module = file.qualified_target(".")?.admitted_path()?.join(".");
+            let identity = file.qualified_target(".")?.admitted_identity()?;
+            let module = importable_namespace(identity.path())?.join(".");
             let Some(bindings) = file.by_name.get(name) else {
                 return self.module_value(&format!("{module}.{name}"));
             };
@@ -1256,7 +1256,7 @@ impl File<'_> {
             .is_some_and(|(_, &end)| position < end)
     }
 
-    fn python_guard_available(
+    pub(super) fn python_guard_available(
         &self,
         selected: &StaticBinding,
         position: u64,

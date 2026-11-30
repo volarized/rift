@@ -251,7 +251,7 @@ pub struct RequestedPackage {
     /// Package name in that ecosystem.
     #[schemars(length(min = 1, max = 4096))]
     pub name: String,
-    /// Accepted defining registry endpoint. Absent when the registry is unresolved.
+    /// Defining registry endpoint. Omitted in search, uses the configured default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 4096))]
     pub registry: Option<String>,

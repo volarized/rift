@@ -20,9 +20,9 @@ use crate::located_syntax_element::SyntaxAddress;
 
 const SOURCE: &str =
     "def echo(value):\n    return value\n\ndef shout(value):\n    return echo(value)\n";
-const ECHO: &str = "rift://symbol/pypi/pypi.org/click/python/click/core/echo";
-const MODULE: &str = "rift://symbol/pypi/pypi.org/click/python/click/core";
-const SHOUT: &str = "rift://symbol/pypi/pypi.org/click/python/click/core/shout";
+const ECHO: &str = "rift://symbol/pypi/click/python/click/core#echo";
+const MODULE: &str = "rift://symbol/pypi/click/python/click/core";
+const SHOUT: &str = "rift://symbol/pypi/click/python/click/core#shout";
 /// A plain-text unit, which no syntax provider parses.
 const NOTES: &str = "echo returns its value\n";
 /// The `echo` call inside `shout`.

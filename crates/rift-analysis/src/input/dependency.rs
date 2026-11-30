@@ -162,7 +162,7 @@ impl<'input> PackageDependency<'input> {
             };
             charge(work, identity.as_str().len(), work_max)?;
             let parsed = SymbolIdentity::parse(identity.as_str()).ok()?;
-            if parsed.owner() == &self.publication.owner
+            if parsed.matches_owner(&self.publication.owner)
                 && parsed.language() == language
                 && parsed.qualified_path().get(1..) == path.get(1..)
                 && found.replace(identity).is_some()
@@ -220,7 +220,7 @@ impl<'input> PackageDependency<'input> {
         work_max: usize,
     ) -> Option<(&'input PackageSymbol, &'input PackageSourceUnit)> {
         let parsed = SymbolIdentity::parse(identity.as_str()).ok()?;
-        if parsed.owner() != &self.publication.owner
+        if !parsed.matches_owner(&self.publication.owner)
             || parsed.language().name != "rust"
             || parsed.language().dialect.is_some()
         {
@@ -481,7 +481,7 @@ mod tests {
             .publication
             .declarations
             .iter()
-            .find(|row| row.symbol.as_str().ends_with("/Serialize"))
+            .find(|row| row.symbol.as_str().ends_with("#Serialize"))
             .expect("observed trait")
             .symbol
     }
@@ -513,7 +513,7 @@ mod tests {
                 SymbolIdentity::parse(declaration.symbol.as_str())
                     .expect("identity")
                     .owner(),
-                &dependency.publication.owner
+                &dependency.publication.owner.address_owner()
             );
             assert!(work > 0);
         });

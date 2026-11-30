@@ -20,7 +20,7 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
             "src/lib.rs",
             "pub struct Item;\nimpl Item { pub fn push(&self) {} }\n",
             "push",
-            "example_crate/Item/push",
+            "example_crate#Item/push",
             "[package]\nname='example-crate'\nversion='1.0.0'\n",
         ),
         (
@@ -31,7 +31,7 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
             "greeting/core.pyi",
             "class Base:\n    def get(self) -> str: ...\n",
             "get",
-            "greeting/core/Base/get",
+            "greeting/core#Base/get",
             "",
         ),
         (
@@ -42,7 +42,7 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
             "index.d.ts",
             "export declare class Base { get(): string; }\n",
             "get",
-            "greeting/Base/get",
+            "greeting#Base/get",
             r#"{"name":"greeting","version":"1.0.0","types":"index.d.ts"}"#,
         ),
     ];
@@ -91,12 +91,10 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
         let analysis = PackageAnalyzer::analyze(input, 1)?;
         let offset = u64::try_from(text.find(target).ok_or("target position")?)?;
         let selected = declaration_at(&analysis, &path, offset)?;
+        assert_eq!(analysis.publication().owner, owner);
         assert_eq!(
             selected.symbol.as_str(),
-            format!(
-                "rift://symbol/{manager}/{registry}/{name}/{}/{suffix}",
-                language.name
-            )
+            format!("rift://symbol/{manager}/{name}/{}/{suffix}", language.name)
         );
         assert!(selected.range.start <= offset && offset < selected.range.end);
     }
@@ -140,7 +138,7 @@ fn captured_runtime_stub_uses_exact_runtime_owner() -> TestResult {
     )?;
     assert_eq!(
         selected.symbol.as_str(),
-        "rift://symbol/stdlib/cpython/python/builtins/list/append"
+        "rift://symbol/stdlib/cpython/python/builtins#list/append"
     );
     assert_eq!(
         analysis.publication().owner,
@@ -210,7 +208,7 @@ fn an_unnamed_declaration_never_selects_the_named_enclosing_module() -> TestResu
         assert_eq!(
             analysis.publication().declarations.iter().any(|item| {
                 item.symbol.as_str()
-                    == "rift://symbol/npm/npmjs.org/greeting/typescript/greeting%2Finternal.d.ts"
+                    == "rift://symbol/npm/greeting/typescript/greeting/internal.d.ts"
             }),
             has_module,
             "{text}",

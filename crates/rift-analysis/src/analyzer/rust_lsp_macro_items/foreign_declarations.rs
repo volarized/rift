@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, SourceRange};
 use rift_protocol::{
-    identity::SymbolIdentity,
     index::{PackagePublication, PackageSourceUnit, PackageSymbol},
     read::{SourceKind, SymbolId, SymbolKind},
 };
@@ -401,15 +400,11 @@ impl<'a> ImportedOwners<'a> {
         {
             return false;
         }
-        let mut path = definition.identity.qualified_path().to_vec();
-        if path.pop().is_none() || path.len() < 2 {
+        if definition.identity.path().namespace().len() < 2 {
             return false;
         }
-        let Ok(defining_module) = SymbolIdentity::new(
-            definition.identity.owner().clone(),
-            definition.identity.language().clone(),
-            path,
-        ) else {
+        let namespace = definition.identity.path().with_declarations(Vec::new());
+        let Ok(defining_module) = definition.identity.with_path(namespace) else {
             return false;
         };
         let defining_module = SymbolId::from_identity(&defining_module);

@@ -654,11 +654,15 @@ impl PackageCallee {
         } = declaration;
         let parsed = rift_protocol::identity::SymbolIdentity::parse(id.as_str()).ok()?;
         let language = parsed.language().clone();
-        let version = revision
-            .release_version()
-            .filter(|_| revision.answers_for(parsed.owner()))?
-            .to_owned();
-        let origin = match parsed.owner() {
+        let rift_protocol::revision::RevisionPoint::Release(owner, version) = revision.point()
+        else {
+            return None;
+        };
+        if !parsed.matches_owner(owner) {
+            return None;
+        }
+        let version = version.to_owned();
+        let origin = match owner {
             rift_protocol::identity::SymbolOwner::Package {
                 manager,
                 registry,
@@ -687,6 +691,7 @@ impl PackageCallee {
         };
         Some(Symbol {
             id: Some(id.clone()),
+            registry: owner.registry(),
             kind: kind.clone(),
             language,
             name: self.name.clone(),
@@ -1207,7 +1212,7 @@ mod tests {
     fn callee(package: CalleePackage, path: &str) -> PackageCallee {
         PackageCallee {
             provider: rift_protocol::read::EdgeProvider::Engine,
-            caller: CoreSymbolId::new("rift://symbol/python/app.py/hello").expect("caller id"),
+            caller: CoreSymbolId::new("rift://symbol/local/python/app#hello").expect("caller id"),
             package,
             path: ProjectPath::new(path).expect("callee path"),
             position: Position {
@@ -1399,7 +1404,7 @@ mod tests {
             CalleePackage::Installed(greeting.clone()),
             "greeting/core.py",
         );
-        let id = "rift://symbol/pypi/pypi.org/greeting/python/greeting/core/greet";
+        let id = "rift://symbol/pypi/greeting/python/greeting/core#greet";
         let symbol = held
             .symbol(&declaration(id, "function", &greeting))
             .ok_or("the id names a language")?;
@@ -1408,6 +1413,7 @@ mod tests {
             wire,
             serde_json::json!({
                 "id": id,
+                "registry": "pypi.org",
                 "language": "python",
                 "name": "greet",
                 "kind": "function",
@@ -1436,7 +1442,7 @@ mod tests {
             CalleePackage::StandardLibrary(StandardLibrary::Python),
             "builtins.pyi",
         );
-        let len = "rift://symbol/stdlib/cpython/python/builtins/len";
+        let len = "rift://symbol/stdlib/cpython/python/builtins#len";
         let symbol = stub
             .symbol(&CalleeDeclaration {
                 id: SymbolId(len.to_owned()),
@@ -1468,7 +1474,7 @@ mod tests {
         let physical = rift_core::SourceLocation::Dependency {
             package: package.clone(),
         };
-        let runtime_id = "rift://symbol/stdlib/python/python/sys/getsizeof";
+        let runtime_id = "rift://symbol/stdlib/python/python/sys#getsizeof";
         let symbol = held
             .symbol(&CalleeDeclaration {
                 id: SymbolId(runtime_id.to_owned()),
@@ -1479,6 +1485,7 @@ mod tests {
             .ok_or("canonical runtime identity")?;
         assert_eq!(symbol.id.as_ref().map(|id| id.0.as_str()), Some(runtime_id));
         assert_eq!(symbol.language.name, "python");
+        assert_eq!(symbol.registry, None);
         assert_eq!(symbol.origin.package, None);
         assert_eq!(
             symbol.origin.runtime,
@@ -1495,7 +1502,7 @@ mod tests {
         let runtime = rift_core::SourceLocation::Stdlib {
             runtime: symbol.origin.runtime.clone(),
         };
-        let package_id = "rift://symbol/pypi/pypi.org/runtime-stubs/python/helpers/size";
+        let package_id = "rift://symbol/pypi/runtime-stubs/python/helpers#size";
         let inverse = held
             .symbol(&CalleeDeclaration {
                 id: SymbolId(package_id.to_owned()),
@@ -1504,6 +1511,13 @@ mod tests {
                 revision: package.release()?,
             })
             .ok_or("canonical package identity")?;
+        assert_eq!(
+            inverse
+                .registry
+                .as_ref()
+                .map(rift_protocol::identity::Registry::as_str),
+            Some("pypi.org")
+        );
         assert_eq!(inverse.origin.package, Some(package.clone()));
         assert_eq!(inverse.origin.runtime, None);
         assert_eq!(
@@ -1512,7 +1526,7 @@ mod tests {
         );
         assert!(
             held.symbol(&CalleeDeclaration {
-                id: SymbolId("rift://symbol/local/python/helpers/size".to_owned()),
+                id: SymbolId("rift://symbol/local/python/helpers#size".to_owned()),
                 kind: ExactKind("function".to_owned()),
                 origin: runtime.clone(),
                 revision: release("rift://revision/stdlib/python@3.14.3"),
@@ -1550,7 +1564,7 @@ mod tests {
             }),
             "std/src/fs.rs",
         );
-        let id = "rift://symbol/stdlib/rustc/rust/std/fs/read_to_string";
+        let id = "rift://symbol/stdlib/rustc/rust/std/fs#read_to_string";
         let symbol = held
             .symbol(&CalleeDeclaration {
                 id: SymbolId(id.to_owned()),
@@ -1600,7 +1614,7 @@ mod tests {
                 .flat_map(|folder| folder_roots(folder, &[], spellings))
                 .collect(),
         );
-        let caller = CoreSymbolId::new("rift://symbol/rust/src/lib.rs/run")?;
+        let caller = CoreSymbolId::new("rift://symbol/local/rust/@file/src/lib.rs#run")?;
         let trees = [Path::new("/ws")];
         let classify = |path: &str| -> Result<String, Box<dyn std::error::Error>> {
             let uri: Uri = format!("file://{library}/{path}").parse()?;
@@ -1653,7 +1667,7 @@ mod tests {
 
     #[test]
     fn callee_files_split_by_the_root_holding_them() -> TestResult {
-        let caller = CoreSymbolId::new("rift://symbol/python/app.py/hello")?;
+        let caller = CoreSymbolId::new("rift://symbol/local/python/app#hello")?;
         let roots = CalleeRoots::from_packages(vec![PackageRoot::within(
             &TreeRoot::from_slash_form("/ws/.venv/lib/python3.12/site-packages")?,
             ProjectPath::new("greeting")?,

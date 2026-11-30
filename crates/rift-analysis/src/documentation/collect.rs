@@ -453,7 +453,10 @@ mod attachment_tests {
             let identity = rift_protocol::identity::SymbolIdentity::new(
                 rift_protocol::identity::SymbolOwner::Local,
                 language.clone(),
-                vec!["fixture".to_owned(), name.to_owned()],
+                rift_protocol::identity::SymbolPath::declaration(
+                    vec!["fixture".to_owned()],
+                    vec![name.to_owned()],
+                ),
             )
             .expect("canonical current identity");
             rift_protocol::read::SymbolId::parse(&identity.wire_identity())

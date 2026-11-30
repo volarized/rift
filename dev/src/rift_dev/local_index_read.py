@@ -52,7 +52,7 @@ def preparing_local(
 
     >>> preparing_local({"outcome": "unavailable", "reason": "index_preparing"}, selection="current")
     True
-    >>> preparing_local({"id": "rift://symbol/local/rust/lib/a", "reason": "index_preparing"}, selection="current")
+    >>> preparing_local({"id": "rift://symbol/local/rust/lib#a", "reason": "index_preparing"}, selection="current")
     True
     >>> preparing_local({"outcome": "unavailable", "reason": "insufficient_coverage"}, selection="current")
     False

@@ -2777,14 +2777,15 @@ impl RiftMcp {
             .await?
             .0;
         local.warnings.extend(warnings);
+        let configuration = resolved.published.configuration.global_configuration();
         let read_context = ReadContext::accepted(
             &resolved.published.reads,
             &params.scope,
             params.revision.as_ref(),
             &params.packages,
+            &configuration.registries,
         )
         .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
-        let configuration = resolved.published.configuration.global_configuration();
         let requested = &params;
         let parsed = &parsed;
         let (route, mut remote) = self
@@ -2829,14 +2830,15 @@ impl RiftMcp {
             .await?
             .0;
         local.warnings.extend(warnings);
+        let configuration = resolved.published.configuration.global_configuration();
         let read_context = ReadContext::accepted(
             &resolved.published.reads,
             &params.scope,
             params.revision.as_ref(),
             &params.packages,
+            &configuration.registries,
         )
         .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
-        let configuration = resolved.published.configuration.global_configuration();
         let requested = &params;
         let (route, remote) = self
             .global_read(deadline, &configuration, &read_context, |client, packages| async move {

@@ -641,11 +641,49 @@ pub const GLOBAL_EDGES_DEFAULT: u16 = 1_000;
 /// Default occurrence projections in one global edge group.
 pub const GLOBAL_OCCURRENCES_DEFAULT: u16 = 1_000;
 
+/// Default defining registries for package reads.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RegistryConfiguration {
+    /// Cargo registry. Defaults to `crates.io`.
+    pub cargo: Option<crate::identity::Registry>,
+    /// npm registry. Defaults to `npmjs.org`.
+    pub npm: Option<crate::identity::Registry>,
+    /// `PyPI` registry. Defaults to `pypi.org`.
+    pub pypi: Option<crate::identity::Registry>,
+}
+
+impl RegistryConfiguration {
+    /// Returns the configured or shipped defining registry for this ecosystem.
+    #[must_use]
+    pub fn for_manager(&self, manager: &str) -> Option<crate::identity::Registry> {
+        let configured = match manager {
+            "cargo" => &self.cargo,
+            "npm" => &self.npm,
+            "pypi" => &self.pypi,
+            _ => return None,
+        };
+        configured
+            .clone()
+            .or_else(|| crate::identity::Registry::default_for(manager))
+    }
+
+    fn with_overrides(&self, profile: &Self) -> Self {
+        Self {
+            cargo: profile.cargo.clone().or_else(|| self.cargo.clone()),
+            npm: profile.npm.clone().or_else(|| self.npm.clone()),
+            pypi: profile.pypi.clone().or_else(|| self.pypi.clone()),
+        }
+    }
+}
+
 /// The `[global]` table: global REST API access, request bounds, and cache lifetimes.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(transform = crate::configuration::declare_global_ranges)]
 pub struct GlobalConfiguration {
+    /// Defining registry defaults for package reads.
+    pub registries: RegistryConfiguration,
     /// Whether package reads use the global REST API.
     pub enabled: bool,
     /// Base URL for global REST API requests. The client validates its URL form.
@@ -699,6 +737,7 @@ impl Default for GlobalConfiguration {
     fn default() -> Self {
         Self {
             enabled: true,
+            registries: RegistryConfiguration::default(),
             endpoint: GLOBAL_ENDPOINT_DEFAULT.to_owned(),
             token_env: GLOBAL_TOKEN_ENV_DEFAULT.to_owned(),
             connect_timeout: Duration::from_millis(GLOBAL_CONNECT_TIMEOUT_MS_DEFAULT),

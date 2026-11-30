@@ -6,7 +6,7 @@ use std::{
 };
 
 use rift_core::SymbolId;
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolIdentity, SymbolOwner, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_syntax::{ScopedIdentityAnchors, SyntaxFacts};
 
@@ -323,7 +323,8 @@ fn prepare_documents(
             .symbols()
             .iter()
             .filter_map(|symbol| {
-                let path = vec![file.path.as_str().to_owned(), symbol.qualified_name.clone()];
+                let path =
+                    SymbolPath::file(file.path.as_str(), vec![symbol.qualified_name.clone()]);
                 let identity =
                     SymbolIdentity::new(input.owner().clone(), language.clone(), path).ok()?;
                 let identity = SymbolId::new(identity.wire_identity()).ok()?;
@@ -379,8 +380,8 @@ fn identity_anchors_with_roots(
         {
             continue;
         }
-        let qualified_path = if symbol.kind == "module" {
-            module.clone()
+        let declarations = if symbol.kind == "module" {
+            Vec::new()
         } else {
             let Some(name) = python_declaration_name(symbol) else {
                 continue;
@@ -406,15 +407,18 @@ fn identity_anchors_with_roots(
                 }
                 names
             };
-            let mut qualified_path = module.clone();
-            qualified_path.extend(names.into_iter().map(str::to_owned));
-            qualified_path
+            names.into_iter().map(str::to_owned).collect()
         };
-        let Ok(identity) = SymbolIdentity::new(
-            input.owner().clone(),
-            syntax.language().clone(),
-            qualified_path,
-        ) else {
+        let path = if let [script] = module.as_slice()
+            && let Some(file) = script.strip_prefix("./")
+        {
+            SymbolPath::file(file, declarations)
+        } else {
+            SymbolPath::declaration(module.clone(), declarations)
+        };
+        let Ok(identity) =
+            SymbolIdentity::new(input.owner().clone(), syntax.language().clone(), path)
+        else {
             continue;
         };
         if let Ok(identity) = SymbolId::new(identity.wire_identity()) {

@@ -9,7 +9,7 @@ use rift_syntax::ShippedLanguage;
 use super::fixture;
 use crate::{ExactPackageInput, ExactPackageLimits, PackageAnalyzer, PackageSource};
 
-const ROOT: &str = "rift://symbol/cargo/crates.io/beacon/rust/beacon";
+const ROOT: &str = "rift://symbol/cargo/beacon/rust/beacon";
 
 fn analyze(source: &str) -> PackagePublication {
     analyze_with_limits(source, ExactPackageLimits::new(2, 1 << 20))
@@ -81,7 +81,7 @@ fn package_rust_let_reads_follow_their_physical_shadowing_scope() {
             })
             .expect("written local read");
         assert_eq!(row.to, target.symbol);
-        assert!(row.from.as_str().ends_with("/choose"));
+        assert!(row.from.as_str().ends_with("#choose"));
     }
     let shifted = format!("// Added without changing a binding.\n{BODY}");
     let shifted_publication = analyze(&shifted);
@@ -111,8 +111,8 @@ fn package_rust_let_scope_keeps_closures_and_imported_value_paths() {
     for written in ["BASE;\n    let copied", "imported;\n    local"] {
         assert!(result.edges.iter().any(|row| {
             row.kinds == [EdgeKind::Reads]
-                && row.from.as_str().ends_with("/choose")
-                && row.to.as_str().ends_with("/items/BASE")
+                && row.from.as_str().ends_with("#choose")
+                && row.to.as_str().ends_with("/items#BASE")
                 && row
                     .occurrence
                     .as_ref()
@@ -264,8 +264,8 @@ fn package_rust_parameter_names_keep_their_callable_and_physical_read() {
     assert_ne!(first.symbol, second.symbol);
     assert!(!first.public && !second.public);
     for (parameter, function, read) in [
-        (first, "/choose", "parameter;"),
-        (second, "/alternate", "parameter }"),
+        (first, "#choose", "parameter;"),
+        (second, "#alternate", "parameter }"),
     ] {
         assert!(result.objects.iter().any(|symbol| {
             symbol.id.as_ref() == Some(&parameter.symbol)
@@ -305,7 +305,7 @@ fn package_rust_parameter_shadowing_keeps_the_initializer_and_call_owner() {
         let site = position(source, written);
         assert!(result.edges.iter().any(|row| {
             row.kinds == [EdgeKind::Reads]
-                && row.from.as_str().ends_with("/choose")
+                && row.from.as_str().ends_with("#choose")
                 && row.to == target.symbol
                 && row
                     .occurrence
@@ -315,8 +315,8 @@ fn package_rust_parameter_shadowing_keeps_the_initializer_and_call_owner() {
     }
     assert!(result.edges.iter().any(|row| {
         row.kinds == [EdgeKind::Calls]
-            && row.from.as_str().ends_with("/choose")
-            && row.to.as_str().ends_with("/leaf")
+            && row.from.as_str().ends_with("#choose")
+            && row.to.as_str().ends_with("#leaf")
     }));
 }
 
@@ -358,14 +358,22 @@ impl Counter {
 ";
     let result = analyze(source);
     for (written, method, expression) in [
-        ("self);", "/observe", None),
-        ("self) -> u8 { self.value", "/current", Some("self.value")),
+        ("self);", "#Observed/observe", None),
+        (
+            "self) -> u8 { self.value",
+            "#Counter/current",
+            Some("self.value"),
+        ),
         (
             "self) -> u8 { self.current",
-            "/owned",
+            "#Counter/owned",
             Some("self.current() + ZERO"),
         ),
-        ("self: Box<Self>", "/boxed", Some("self.current() + self::")),
+        (
+            "self: Box<Self>",
+            "#Counter/boxed",
+            Some("self.current() + self::"),
+        ),
     ] {
         let receiver = declaration_at(&result, source, written);
         assert!(!receiver.public);
@@ -398,14 +406,14 @@ impl Counter {
     }
     assert!(result.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Reads]
-            && edge.from.as_str().ends_with("/current")
-            && edge.to.as_str().ends_with("/value")
+            && edge.from.as_str().ends_with("#Counter/current")
+            && edge.to.as_str().ends_with("#Counter/value")
     }));
-    for method in ["/owned", "/boxed"] {
+    for method in ["#Counter/owned", "#Counter/boxed"] {
         assert!(result.edges.iter().any(|edge| {
             edge.kinds == [EdgeKind::Calls]
                 && edge.from.as_str().ends_with(method)
-                && edge.to.as_str().ends_with("/current")
+                && edge.to.as_str().ends_with("#Counter/current")
         }));
     }
 }
@@ -470,12 +478,12 @@ pub fn keep<U>(value: U) -> U { value }
 ";
     let result = analyze(source);
     let generics = [
-        ("T>(T)", "/Pair", SymbolKind::TypeParameter, 1),
-        ("T> Pair", "/Pair", SymbolKind::TypeParameter, 1),
-        ("'a, U", "/Pair/pick", SymbolKind::TypeParameter, 2),
-        ("U, const N", "/Pair/pick", SymbolKind::TypeParameter, 1),
-        ("N: usize", "/Pair/pick", SymbolKind::Parameter, 1),
-        ("U>(value", "/keep", SymbolKind::TypeParameter, 1),
+        ("T>(T)", "#Pair", SymbolKind::TypeParameter, 1),
+        ("T> Pair", "#Pair", SymbolKind::TypeParameter, 1),
+        ("'a, U", "#Pair/pick", SymbolKind::TypeParameter, 2),
+        ("U, const N", "#Pair/pick", SymbolKind::TypeParameter, 1),
+        ("N: usize", "#Pair/pick", SymbolKind::Parameter, 1),
+        ("U>(value", "#keep", SymbolKind::TypeParameter, 1),
     ];
     let mut identities = std::collections::BTreeSet::new();
     for (written, scope, kind, length) in generics {
@@ -534,7 +542,7 @@ pub fn parameter(Panel { item }: Panel) -> u8 {
     let field = result
         .declarations
         .iter()
-        .find(|row| row.symbol.as_str().ends_with("/Panel/item"))
+        .find(|row| row.symbol.as_str().ends_with("#Panel/item"))
         .expect("separate field declaration");
     assert!(field.public);
     for (name, at, range, reads) in [
@@ -551,7 +559,7 @@ pub fn parameter(Panel { item }: Panel) -> u8 {
             declaration
                 .symbol
                 .as_str()
-                .contains(&format!("/{name}/item%23shorthand"))
+                .contains(&format!("#{name}/item%23shorthand"))
         );
         let occurrences = result
             .edges
@@ -656,7 +664,7 @@ pub fn choose(panel: Panel) -> u8 {
         added
             .symbol
             .as_str()
-            .ends_with("/choose/item%23lsp_shorthand0")
+            .ends_with("#choose/item%23lsp_shorthand0")
     );
     assert_eq!(
         added.syntax_element_kind.as_deref(),
@@ -697,7 +705,7 @@ pub fn test(panel: Panel) -> bool {
         result
             .declarations
             .iter()
-            .any(|row| row.symbol.as_str().ends_with("/Panel/item"))
+            .any(|row| row.symbol.as_str().ends_with("#Panel/item"))
     );
     assert!(result.declarations.iter().all(|row| {
         row.range.start != position(source, "item }")
@@ -743,7 +751,7 @@ pub fn opaque(input: u16) -> u16 {
         assert!(full.edges.iter().any(|edge| {
             edge.kinds == [EdgeKind::Reads]
                 && edge.to == target.symbol
-                && edge.from.as_str().ends_with("/choose")
+                && edge.from.as_str().ends_with("#choose")
                 && edge
                     .occurrence
                     .as_ref()
@@ -906,7 +914,7 @@ pub fn choose(pair: (u8, u8)) -> u8 {
             object
                 .container
                 .as_ref()
-                .is_some_and(|container| container.as_str().ends_with("/choose"))
+                .is_some_and(|container| container.as_str().ends_with("#choose"))
         );
         assert!(object.document_local);
         assert_eq!(
@@ -980,7 +988,7 @@ fn rust_shared_source_preserves_semantic_bindings_and_refuses_ambiguous_shorthan
     let owners = base
         .declarations
         .iter()
-        .filter(|row| row.unit == unit.unit && row.symbol.as_str().ends_with("/choose"))
+        .filter(|row| row.unit == unit.unit && row.symbol.as_str().ends_with("#choose"))
         .collect::<Vec<_>>();
     let [first, other] = owners.as_slice() else {
         panic!("two checked callable owners");
@@ -1083,13 +1091,13 @@ pub fn inactive() -> u8 { consume(limits::MAXIMUM, leaf) }
     let full = analyze(source);
     let argument_reads = |edge: &rift_protocol::index::StoredEdge| {
         edge.kinds == [EdgeKind::Reads]
-            && edge.from.as_str().ends_with("/run")
-            && (edge.to.as_str().ends_with("/limits/MAXIMUM")
-                || edge.to.as_str().ends_with("/leaf"))
+            && edge.from.as_str().ends_with("#run")
+            && (edge.to.as_str().ends_with("/limits#MAXIMUM")
+                || edge.to.as_str().ends_with("#leaf"))
     };
     for (written, target, span) in [
-        ("MAXIMUM, leaf", "/limits/MAXIMUM", 7),
-        ("leaf) }", "/leaf", 4),
+        ("MAXIMUM, leaf", "/limits#MAXIMUM", 7),
+        ("leaf) }", "#leaf", 4),
     ] {
         assert!(full.edges.iter().any(|edge| {
             let start = position(source, written);
@@ -1103,15 +1111,15 @@ pub fn inactive() -> u8 { consume(limits::MAXIMUM, leaf) }
     }
     assert!(full.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Calls]
-            && edge.from.as_str().ends_with("/run")
-            && edge.to.as_str().ends_with("/consume")
+            && edge.from.as_str().ends_with("#run")
+            && edge.to.as_str().ends_with("#consume")
     }));
     assert!(full.edges.iter().all(|edge| {
         edge.kinds != [EdgeKind::Reads]
-            || !(edge.from.as_str().ends_with("/inactive")
-                || (edge.from.as_str().ends_with("/shadow")
-                    && edge.to.as_str().ends_with("/leaf")
-                    && !edge.to.as_str().contains("/shadow/")))
+            || !(edge.from.as_str().ends_with("#inactive")
+                || (edge.from.as_str().ends_with("#shadow")
+                    && edge.to.as_str().ends_with("#leaf")
+                    && !edge.to.as_str().contains("#shadow/")))
     }));
     let established = full
         .edges
@@ -1210,7 +1218,7 @@ fn package_rust_grouped_imports_keep_written_qualifiers_and_terminal_imports() {
     for terminal in ["Code", "Marker", "Base", "Late"] {
         assert!(full.edges.iter().any(|edge| {
             edge.kinds == [EdgeKind::Imports]
-                && edge.to.as_str() == format!("{ROOT}/serial/wire/{terminal}")
+                && edge.to.as_str() == format!("{ROOT}/serial/wire#{terminal}")
         }));
     }
 }

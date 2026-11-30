@@ -75,9 +75,9 @@ async fn test_static_usage_records_keep_kind_and_enclosing_symbol_together() -> 
     let rows = workspace_client::query::rows(&answer)?;
     assert_eq!(rows.len(), 2, "{answer}");
     for (row, (source, kind)) in rows.iter().zip([
-        ("rift://symbol/local/typescript/.%2Fentry.ts", "imports"),
+        ("rift://symbol/local/typescript/@file/entry.ts", "imports"),
         (
-            "rift://symbol/local/typescript/.%2Fentry.ts/tools",
+            "rift://symbol/local/typescript/@file/entry.ts#tools",
             "aliases",
         ),
     ]) {
@@ -909,9 +909,9 @@ async fn test_python_reexports_keep_imports_and_aliases() -> TestResult {
     ];
     let (_directory, client, task) = served_workspace(&files, None).await?;
     for query in [
-        "ASK { <rift://symbol/local/python/pkg> :imports <rift://symbol/local/python/pkg/models/Value> }",
-        "ASK { <rift://symbol/local/python/pkg/Value> :aliases <rift://symbol/local/python/pkg/models/Value> }",
-        "ASK { <rift://symbol/local/python/main/build> :calls <rift://symbol/local/python/pkg/models/Value> }",
+        "ASK { <rift://symbol/local/python/pkg> :imports <rift://symbol/local/python/pkg/models#Value> }",
+        "ASK { <rift://symbol/local/python/pkg#Value> :aliases <rift://symbol/local/python/pkg/models#Value> }",
+        "ASK { <rift://symbol/local/python/main#build> :calls <rift://symbol/local/python/pkg/models#Value> }",
     ] {
         let params = QueryParams {
             query: query.to_owned(),
@@ -935,8 +935,8 @@ async fn test_python_rebindings_share_the_existing_symbol_facets() -> TestResult
     let source = "shared = 0\ndef root():\n    active = False\n    def finish():\n        nonlocal active\n        active = True\n    def publish():\n        global shared\n        shared = 1\n";
     let (_directory, client, task) = served_workspace(&[("main.py", source)], None).await?;
     for expected in [
-        "rift://symbol/local/python/main/root/active",
-        "rift://symbol/local/python/main/shared",
+        "rift://symbol/local/python/main#root/active",
+        "rift://symbol/local/python/main#shared",
     ] {
         let query = QueryParams {
             query: format!("ASK {{ <{expected}> a :Symbol }}"),
@@ -957,7 +957,7 @@ async fn test_python_rebindings_share_the_existing_symbol_facets() -> TestResult
         assert_eq!(facets["pagination"]["total"], json!(2), "{facets}");
     }
     let params = QueryParams {
-        query: "ASK { <rift://symbol/local/python/main/root/finish/active> a :Symbol }".to_owned(),
+        query: "ASK { <rift://symbol/local/python/main#root/finish/active> a :Symbol }".to_owned(),
         language: QueryLanguage::Sparql,
         ..Default::default()
     };
@@ -985,20 +985,20 @@ async fn test_python_static_member_edges_are_read_through_sparql() -> TestResult
     let (_directory, client, task) = served_workspace(&files, None).await?;
     captured_seed(&client, "Child", "main.py").await?;
     for query in [
-        "ASK { <rift://symbol/local/python/main/alias> :writes <rift://symbol/local/python/models/Value/item> }",
-        "ASK { <rift://symbol/local/python/main/alias> :reads <rift://symbol/local/python/models/Value/item> }",
-        "ASK { <rift://symbol/local/python/main/alias> :writes <rift://symbol/local/python/models/current> }",
-        "ASK { <rift://symbol/local/python/main/checked> :writes <rift://symbol/local/python/models/Value/item> }",
-        "ASK { <rift://symbol/local/python/main/typed> :calls <rift://symbol/local/python/models/Value/run> }",
-        "ASK { <rift://symbol/local/python/main/typed> :reads <rift://symbol/local/python/models/Value/item> }",
-        "ASK { <rift://symbol/local/python/main/typed> :writes <rift://symbol/local/python/models/Value/item> }",
-        "ASK { <rift://symbol/local/python/main/typed> :writes <rift://symbol/local/python/models/current> }",
-        "ASK { <rift://symbol/local/python/main> :contains <rift://symbol/local/python/main/Child> }",
-        "ASK { <rift://symbol/local/python/main/Child> :contains <rift://symbol/local/python/main/Child/run> }",
-        "ASK { <rift://symbol/local/python/main/Child/run> :overrides <rift://symbol/local/python/main/Base/run> }",
-        "ASK { <rift://symbol/local/python/main/Child/run> :reads <rift://symbol/local/python/models/current> }",
-        "ASK { <rift://symbol/local/python/main/Child/run> :writes <rift://symbol/local/python/main/Base/value> }",
-        "ASK { <rift://symbol/local/python/main/Child/run> :hasType <rift://symbol/local/python/models/Value> }",
+        "ASK { <rift://symbol/local/python/main#alias> :writes <rift://symbol/local/python/models#Value/item> }",
+        "ASK { <rift://symbol/local/python/main#alias> :reads <rift://symbol/local/python/models#Value/item> }",
+        "ASK { <rift://symbol/local/python/main#alias> :writes <rift://symbol/local/python/models#current> }",
+        "ASK { <rift://symbol/local/python/main#checked> :writes <rift://symbol/local/python/models#Value/item> }",
+        "ASK { <rift://symbol/local/python/main#typed> :calls <rift://symbol/local/python/models#Value/run> }",
+        "ASK { <rift://symbol/local/python/main#typed> :reads <rift://symbol/local/python/models#Value/item> }",
+        "ASK { <rift://symbol/local/python/main#typed> :writes <rift://symbol/local/python/models#Value/item> }",
+        "ASK { <rift://symbol/local/python/main#typed> :writes <rift://symbol/local/python/models#current> }",
+        "ASK { <rift://symbol/local/python/main> :contains <rift://symbol/local/python/main#Child> }",
+        "ASK { <rift://symbol/local/python/main#Child> :contains <rift://symbol/local/python/main#Child/run> }",
+        "ASK { <rift://symbol/local/python/main#Child/run> :overrides <rift://symbol/local/python/main#Base/run> }",
+        "ASK { <rift://symbol/local/python/main#Child/run> :reads <rift://symbol/local/python/models#current> }",
+        "ASK { <rift://symbol/local/python/main#Child/run> :writes <rift://symbol/local/python/main#Base/value> }",
+        "ASK { <rift://symbol/local/python/main#Child/run> :hasType <rift://symbol/local/python/models#Value> }",
         "ASK { <rift://symbol/local/python/main> :imports <rift://symbol/local/python/models> }",
     ] {
         let params = QueryParams {
@@ -1056,12 +1056,12 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
         (
             "Item",
             "docs_src/tutorial.py",
-            "rift://symbol/local/python/docs_src/tutorial/Item",
+            "rift://symbol/local/python/docs_src/tutorial#Item",
         ),
         (
             "visited",
             "docs_src/tutorial.py",
-            "rift://symbol/local/python/docs_src/tutorial/build/visited",
+            "rift://symbol/local/python/docs_src/tutorial#build/visited",
         ),
     ] {
         assert_eq!(captured_seed(&client, name, path).await?, identity);

@@ -2,7 +2,7 @@
 
 use super::*;
 
-const ROOT: &str = "rift://symbol/cargo/crates.io/beacon/rust/beacon";
+const ROOT: &str = "rift://symbol/cargo/beacon/rust/beacon";
 const LIB: &str = "use std::fmt;\npub struct Version { pub major: u64 }\npub trait Parse { fn parse(text: &str) -> Self; }\npub fn leaf() {}\nmod display;\nmod parse;\nmod jobs;\n";
 const DISPLAY: &str = "use crate::Version;\nuse core::fmt;\nimpl fmt::Display for Version { fn fmt(&self, _f: &mut fmt::Formatter) -> fmt::Result { self.helper(); Ok(()) } }\n";
 const PARSE: &str = "use crate::{Parse, Version as Parsed};\nimpl Parse for Parsed { fn parse(_text: &str) -> Self { Parsed { major: 1 } } }\n";
@@ -35,14 +35,14 @@ fn implementations_are_facets_of_the_imported_type() {
                 .flat_map(|edge| [edge.from.as_str(), edge.to.as_str()]),
         )
     {
-        for moved in ["/display/Version", "/parse/Parsed", "/jobs/Version"] {
+        for moved in ["/display#Version", "/parse#Parsed", "/jobs#Version"] {
             assert!(
                 !identity.contains(moved),
                 "module-local identity {identity}"
             );
         }
     }
-    let version = format!("{ROOT}/Version");
+    let version = format!("{ROOT}#Version");
     let units = publication
         .declarations
         .iter()
@@ -67,8 +67,8 @@ fn implementations_are_facets_of_the_imported_type() {
     let edge = |kind: EdgeKind, from: &str, to: &str| {
         publication.edges.iter().any(|edge| {
             edge.kinds.contains(&kind)
-                && edge.from.as_str() == format!("{ROOT}/{from}")
-                && edge.to.as_str() == format!("{ROOT}/{to}")
+                && edge.from.as_str() == format!("{ROOT}#{from}")
+                && edge.to.as_str() == format!("{ROOT}#{to}")
         })
     };
     assert!(
@@ -135,10 +135,10 @@ fn a_reexporting_module_that_implements_the_type_publishes_both_symbols() {
             })
             .collect::<Vec<_>>();
         for (symbol, unit) in [
-            ("/task/Task", "task.rs"),
-            ("/task/Task", "facade.rs"),
-            ("/task/Task/start", "facade.rs"),
-            ("/facade/Task", "facade.rs"),
+            ("/task#Task", "task.rs"),
+            ("/task#Task", "facade.rs"),
+            ("/task#Task/start", "facade.rs"),
+            ("/facade#Task", "facade.rs"),
         ] {
             assert_eq!(
                 declared
@@ -150,9 +150,9 @@ fn a_reexporting_module_that_implements_the_type_publishes_both_symbols() {
             );
         }
         for (kind, from, to) in [
-            (EdgeKind::Aliases, "facade/Task", "task/Task"),
-            (EdgeKind::Contains, "task/Task", "task/Task/start"),
-            (EdgeKind::Reads, "task/Task/start", "task/Task/major"),
+            (EdgeKind::Aliases, "facade#Task", "task#Task"),
+            (EdgeKind::Contains, "task#Task", "task#Task/start"),
+            (EdgeKind::Reads, "task#Task/start", "task#Task/major"),
         ] {
             assert!(
                 publication.edges.iter().any(|edge| {
@@ -230,7 +230,7 @@ fn a_symbol_reads_as_its_definition_in_every_file_order() {
     ] {
         for module in ["facade", "zfacade"] {
             let defined = Defined {
-                symbol: "/task/Task",
+                symbol: "/task#Task",
                 kind,
                 name: "Task",
                 visibility,
@@ -255,7 +255,7 @@ fn a_field_and_a_method_of_one_path_read_as_the_field_in_every_file_order() {
                 ),
             ],
             &Defined {
-                symbol: "/task/Task/size",
+                symbol: "/task#Task/size",
                 kind: "field_declaration",
                 name: "size",
                 visibility: "pub",
@@ -281,7 +281,7 @@ fn a_member_of_several_implementations_reads_from_the_file_of_its_type() {
                 ),
             ],
             &Defined {
-                symbol: "/task/Task/size",
+                symbol: "/task#Task/size",
                 kind: "function",
                 name: "size",
                 visibility: "pub(crate)",
@@ -320,7 +320,7 @@ fn assert_defined(modules: &[(&str, &str)], defined: &Defined<'_>) {
     let container = defined
         .symbol
         .rsplit_once('/')
-        .filter(|(container, _)| container.ends_with("/Task"))
+        .filter(|(container, _)| container.ends_with("#Task"))
         .map(|(container, _)| format!("{ROOT}{container}"));
     let object = publication
         .objects
@@ -401,11 +401,11 @@ fn supported_rust_forms_keep_their_neighboring_package_calls() {
                 })
                 .count()
         };
-        assert_eq!(count("/run", "/leaf"), leaf_calls, "{body}");
-        assert_eq!(count("/run", "/U/k"), 1, "{body}");
-        assert_eq!(count("/after", "/leaf"), 1, "{body}");
-        assert_eq!(count("/after", "/U/k"), 1, "{body}");
-        assert_eq!(count("/run", "/f"), usize::from(foreign), "{body}");
+        assert_eq!(count("#run", "#leaf"), leaf_calls, "{body}");
+        assert_eq!(count("#run", "#U/k"), 1, "{body}");
+        assert_eq!(count("#after", "#leaf"), 1, "{body}");
+        assert_eq!(count("#after", "#U/k"), 1, "{body}");
+        assert_eq!(count("#run", "#f"), usize::from(foreign), "{body}");
     }
 }
 
@@ -430,10 +430,10 @@ fn a_foreign_type_defines_its_cross_module_implementation_identity() {
     .expect("Rust package with a foreign type and an implementation");
     let publication = analysis.publication();
     for (name, expected_kind) in [
-        ("task/Task", "extern_type"),
-        ("task/LIMIT", "static"),
-        ("task/external", "function"),
-        ("task/Task/start", "function"),
+        ("task#Task", "extern_type"),
+        ("task#LIMIT", "static"),
+        ("task#external", "function"),
+        ("task#Task/start", "function"),
     ] {
         let id = format!("{ROOT}/{name}");
         let object = publication
@@ -443,7 +443,7 @@ fn a_foreign_type_defines_its_cross_module_implementation_identity() {
             .unwrap_or_else(|| panic!("missing published object {name}"));
         assert_eq!(object.kind.0, expected_kind, "{name}");
     }
-    let type_id = format!("{ROOT}/task/Task");
+    let type_id = format!("{ROOT}/task#Task");
     let owners = publication
         .declarations
         .iter()

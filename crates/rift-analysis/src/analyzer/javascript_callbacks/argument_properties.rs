@@ -332,12 +332,14 @@ fn argument_property_identity(
     container: &SymbolId,
 ) -> Result<Option<SymbolIdentity>, RiftError> {
     let parent = SymbolIdentity::parse(container.as_str())?;
-    let mut path = parent.qualified_path().to_vec();
-    path.push(format!(
+    let path = parent.path().clone().child(format!(
         "{}#{}",
         property.name, property.declaration_ordinal
     ));
-    Ok(SymbolIdentity::new(owner.clone(), parent.language().clone(), path).ok())
+    Ok(parent
+        .matches_owner(owner)
+        .then(|| parent.with_path(path).ok())
+        .flatten())
 }
 
 fn written_callback(file: &CallbackFile<'_>, range: ByteRange) -> Option<Callback> {

@@ -489,7 +489,7 @@ path = "src/lib.rs"
         let identity = index.assembled_symbol(matches[0]).expect("captured object");
         assert_eq!(
             identity.identity().expect("established identity").as_str(),
-            "rift://symbol/local/rust/fixture/from/beacon",
+            "rift://symbol/local/rust/fixture/from#beacon",
         );
         assert_eq!(matches[0].file.source(), "pub fn beacon() {}\n");
         assert!(!has_symbol(&index, "other"));

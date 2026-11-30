@@ -31,6 +31,7 @@ const INPUT_FIELDS: &[&str] = &[
     "target",
     "order",
     "packages",
+    "registry",
     "paths",
     "include",
     "max_results",
@@ -222,38 +223,36 @@ fn request(
             }
         }
     }
+    decode_request(fields, inferred, flows)
+}
+
+fn decode_request(
+    mut fields: Map<String, Value>,
+    inferred: SearchInclude,
+    flows: bool,
+) -> Result<(SearchParams, ScopeChoice), RiftError> {
     let include = fields
         .remove("include")
         .map(serde_json::from_value::<RetrievalInclude>)
         .transpose()
         .map_err(|error| invalid(&error.to_string()))?;
-    let scope_choice = if flows || fields.contains_key(SCOPE_FIELD) {
+    let mut scope_choice = if flows || fields.contains_key(SCOPE_FIELD) {
         ScopeChoice::Service
     } else {
         ScopeChoice::Workspace
     };
     let mut request: SearchParams = serde_json::from_value(Value::Object(fields))
         .map_err(|error| invalid(&error.to_string()))?;
+    if request.registry.is_some() {
+        if flows || (scope_choice == ScopeChoice::Service && request.scope.is_project()) {
+            return Err(invalid("registry requires package search"));
+        }
+        request.scope = SearchScope::Global;
+        scope_choice = ScopeChoice::Service;
+    }
     request.include = include.map_or(inferred, SearchInclude::from);
-    refuse_unowned_packages(&request)?;
     Ok((request, scope_choice))
 }
-
-/// Refuses a `:packages` entry that names no registry. Such an entry carries no owner, so no
-/// release answers for it, and the read would end as an empty answer that names no cause.
-fn refuse_unowned_packages(request: &SearchParams) -> Result<(), RiftError> {
-    if request
-        .packages
-        .iter()
-        .any(|package| package.registry.is_none())
-    {
-        return Err(invalid(PACKAGE_REGISTRY_REQUIRED));
-    }
-    Ok(())
-}
-
-/// The refusal of a `:packages` entry that names no `registry`.
-const PACKAGE_REGISTRY_REQUIRED: &str = "every `:packages` entry names its `registry`, such as `{\"manager\":\"cargo\",\"registry\":\"crates.io\",\"name\":\"serde\"}`";
 
 /// Inputs that carry a structured value, written as an `rdf:JSON` literal, each with the
 /// value its refusal shows.
@@ -274,6 +273,12 @@ fn input(key: &str, object: &TermPattern) -> Result<Value, RiftError> {
         return Err(invalid(
             "retrieval query and pattern must be string literals",
         ));
+    }
+    if key == "registry"
+        && !matches!(object, TermPattern::Literal(value)
+            if *value.datatype() == xsd::STRING || value.datatype().as_str() == RDF_JSON)
+    {
+        return Err(invalid("registry must be a string or an rdf:JSON list"));
     }
     if let Some((_, example)) = JSON_FIELDS.iter().find(|(field, _)| *field == key)
         && !matches!(object, TermPattern::Literal(value) if value.datatype().as_str() == RDF_JSON)
@@ -530,6 +535,45 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn registry_selects_package_search_and_preserves_the_output_binding()
+    -> Result<(), rift_error::RiftError> {
+        let query = parsed(
+            "SELECT ?registry { SERVICE :search { ?hit :query 'parse'; :registry 'npmjs.org'; :symbol ?s . ?s :registry ?registry } }",
+        )?;
+        let [selection] = query.retrieval_requests() else {
+            panic!("one search service");
+        };
+        let registry = rift_protocol::identity::Registry::parse("npmjs.org")?;
+        assert_eq!(
+            selection.request.registry,
+            Some(rift_protocol::identity::RegistryFilter::One(registry))
+        );
+        assert_eq!(selection.request.scope, SearchScope::Global);
+        let multi = parsed(
+            r#"SELECT ?hit { SERVICE :search { ?hit :query 'parse'; :registry '["npmjs.org","registry.example/npm"]'^^rdf:JSON } }"#,
+        )?;
+        let filter = multi.retrieval_requests()[0]
+            .request
+            .registry
+            .as_ref()
+            .ok_or_else(|| super::invalid("missing registry filter"))?;
+        assert!(filter.contains(&rift_protocol::identity::Registry::parse(
+            "registry.example/npm"
+        )?));
+        assert!(!filter.contains(&rift_protocol::identity::Registry::parse("crates.io")?));
+        assert!(
+            parsed(
+                "SELECT ?hit { SERVICE :search { ?hit :query 'parse'; :registry '[]'^^rdf:JSON } }",
+            )
+            .is_err()
+        );
+        assert!(parsed(
+            "SELECT ?hit { SERVICE :search { ?hit :query 'parse'; :scope 'local'; :registry 'npmjs.org' } }",
+        ).is_err());
+        Ok(())
+    }
+
     /// The query every `:packages` test sends, with `packages` as the service's object.
     fn package_query(packages: &str) -> String {
         format!(
@@ -575,22 +619,14 @@ mod tests {
     }
 
     #[test]
-    fn test_packages_refuse_an_entry_naming_no_registry() {
-        for entries in [
-            r#"[{"manager":"cargo","name":"serde"}]"#,
-            r#"[{"manager":"npm","registry":"npmjs.org","name":"zod"},{"manager":"cargo","name":"serde"}]"#,
-        ] {
-            let error = parsed(&package_query(&format!("'{entries}'^^rdf:JSON")))
-                .expect_err("an entry with no registry matches no release");
-            assert_eq!(
-                error.slug(),
-                errors::search::query_syntax_invalid::SLUG,
-                "{entries}"
-            );
-            assert!(
-                error.to_string().contains("names its `registry`"),
-                "{entries}: {error}"
-            );
-        }
+    fn packages_may_use_the_configured_registry() -> Result<(), rift_error::RiftError> {
+        let query = package_query(r#"'[{"manager":"cargo","name":"serde"}]'^^rdf:JSON"#);
+        let graph = parsed(&query)?;
+        assert!(
+            graph.retrieval_requests()[0].request.packages[0]
+                .registry
+                .is_none()
+        );
+        Ok(())
     }
 }

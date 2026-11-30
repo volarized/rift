@@ -52,7 +52,7 @@ build-backend='setuptools.build_meta'
 [tool.setuptools]
 py-modules=['service']
 """
-STANDARD_INT = "rift://symbol/stdlib/cpython/python/builtins/int"
+STANDARD_INT = "rift://symbol/stdlib/cpython/python/builtins#int"
 PYTHON_CONFIGURATION = """
 [languages.python.lsp]
 embedded = "ty"
@@ -68,7 +68,8 @@ async def check_embedded_references(client: Client, root: Path) -> None:
     answer = await incoming_references(client, seed)
     callers = bindings(answer)
     require(
-        [iri(row, "caller").rsplit("/", 1)[-1] for row in callers] == ["caller"],
+        [iri(row, "caller") for row in callers]
+        == ["rift://symbol/local/python/service#caller"],
         f"callers: {answer}",
     )
     answer = await client.call("search", usage_request(seed))

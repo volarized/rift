@@ -289,6 +289,7 @@ pub(super) struct Described<'a> {
 pub(super) fn describe(symbol: &Symbol) -> Result<Described<'_>, TextError> {
     let Symbol {
         id,
+        registry,
         language: _,
         name,
         kind,
@@ -305,6 +306,11 @@ pub(super) fn describe(symbol: &Symbol) -> Result<Described<'_>, TextError> {
     } = symbol;
     let mut facts = Facts::default();
     facts.push(&origin_fact(origin)?);
+    if origin.package.is_none()
+        && let Some(registry) = registry
+    {
+        facts.push(registry.as_str());
+    }
     facts.push(source_kind_fact(origin.source_kind));
     if kinds.contains(&SymbolKind::Deprecated) {
         facts.push("deprecated");

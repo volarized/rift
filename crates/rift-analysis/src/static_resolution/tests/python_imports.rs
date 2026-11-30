@@ -39,12 +39,12 @@ fn test_python_module_qualifiers_keep_their_tokens_and_terminal_targets() {
         WORK_MAX,
     );
     let module = "rift://symbol/local/python/pkg/child";
-    let class = "rift://symbol/local/python/pkg/child/Thing";
+    let class = "rift://symbol/local/python/pkg/child#Thing";
     assert_eq!(
         imports(&result, path, package),
         [
             ("Thing", class),
-            ("helper", "rift://symbol/local/python/pkg/child/helper"),
+            ("helper", "rift://symbol/local/python/pkg/child#helper"),
             ("child", module),
             ("alias", module),
             (".child", module),
@@ -81,7 +81,7 @@ fn test_python_module_qualifiers_keep_their_tokens_and_terminal_targets() {
             ("Thing()", class),
             (
                 "child.run()",
-                "rift://symbol/local/python/pkg/child/Thing/run"
+                "rift://symbol/local/python/pkg/child#Thing/run"
             ),
         ],
     );
@@ -123,7 +123,7 @@ fn test_python_package_self_imports_bind_their_submodules() {
     for path in ["pkg/sibling.py", "main.py"] {
         assert_eq!(
             calls(&result, path).map(target).collect::<Vec<_>>(),
-            ["rift://symbol/local/python/pkg/leaf/target"],
+            ["rift://symbol/local/python/pkg/leaf#target"],
             "{path}: {result:?}"
         );
     }

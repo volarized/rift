@@ -94,14 +94,14 @@ fn inline_import_type_qualifiers_use_checked_relative_declarations() {
             .declarations
             .iter()
             .find(|row| {
-                row.symbol.as_str().ends_with("/Shape")
+                row.symbol.as_str().ends_with("#Shape")
                     && row.unit.as_str().ends_with("/lib/contract.d.ts")
             })
             .expect("written target declaration");
         assert!(
             references
                 .iter()
-                .any(|edge| { edge.to == target.symbol && edge.from.as_str().ends_with("/read") })
+                .any(|edge| { edge.to == target.symbol && edge.from.as_str().ends_with("#read") })
         );
     }
 }
@@ -110,7 +110,7 @@ fn inline_import_type_qualifiers_use_checked_relative_declarations() {
 fn inline_import_type_qualifiers_wait_for_remaining_publication_capacity() {
     let (publication, _, semantics, _) = analyze(INLINE, CONTRACT).into_parts();
     let (references, prior): (Vec<_>, Vec<_>) = publication.edges.into_iter().partition(|edge| {
-        edge.kinds == [EdgeKind::HasType] && edge.to.as_str().ends_with("contract.d.ts/Shape")
+        edge.kinds == [EdgeKind::HasType] && edge.to.as_str().ends_with("contract.d.ts#Shape")
     });
     assert_eq!(references.len(), 1);
     assert!(!prior.is_empty());
@@ -195,7 +195,7 @@ fn inline_import_specifiers_keep_the_written_declaration_module() {
 fn inline_import_module_edges_keep_earlier_edges_and_require_complete_modules() {
     let (publication, _, semantics, _) = analyze(INLINE, CONTRACT).into_parts();
     let (modules, prior): (Vec<_>, Vec<_>) = publication.edges.into_iter().partition(|edge| {
-        edge.kinds == [EdgeKind::Imports] && edge.to.as_str().ends_with("%2Flib%2Fcontract.d.ts")
+        edge.kinds == [EdgeKind::Imports] && edge.to.as_str().ends_with("/lib/contract.d.ts")
     });
     let [module] = modules.as_slice() else {
         panic!("one checked inline import module");
@@ -329,7 +329,7 @@ fn assert_checked_inline_alias(
                 && row
                     .symbol
                     .as_str()
-                    .ends_with(&format!("consumer.d.ts/{name}"))
+                    .ends_with(&format!("consumer.d.ts#{name}"))
         })
     };
     let stable = physical("Independent").expect("neighbor declaration");
@@ -351,7 +351,7 @@ fn assert_checked_inline_alias(
         publication.edges.iter().any(|edge| {
             edge.kinds == [EdgeKind::HasType]
                 && edge.from == declared.symbol
-                && edge.to.as_str().ends_with("contract.d.ts/Shape")
+                && edge.to.as_str().ends_with("contract.d.ts#Shape")
         }),
         resolved
     );
@@ -372,7 +372,7 @@ fn assert_checked_inline_alias(
         .iter()
         .filter(|edge| {
             edge.kinds == [EdgeKind::HasType]
-                && edge.from.as_str().ends_with("/read")
+                && edge.from.as_str().ends_with("#read")
                 && edge.to == declared.symbol
         })
         .map(|edge| {
@@ -398,7 +398,7 @@ fn checked_inline_import_type_alias_does_not_recover_a_competing_owner() {
         .iter()
         .filter(|row| {
             row.unit.as_str().ends_with("/lib/consumer.d.ts")
-                && row.symbol.as_str().ends_with("consumer.d.ts/Public")
+                && row.symbol.as_str().ends_with("consumer.d.ts#Public")
         })
         .map(|row| row.source.as_str())
         .collect::<Vec<_>>();
@@ -410,6 +410,6 @@ fn checked_inline_import_type_alias_does_not_recover_a_competing_owner() {
         ],
     );
     assert!(!publication.publication().edges.iter().any(|edge| {
-        edge.kinds == [EdgeKind::HasType] && edge.from.as_str().ends_with("consumer.d.ts/Public")
+        edge.kinds == [EdgeKind::HasType] && edge.from.as_str().ends_with("consumer.d.ts#Public")
     }));
 }

@@ -12,14 +12,17 @@ use serde_json::{Value, json};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-fn identity(names: &[&str]) -> String {
+fn identity(namespace: &[&str], declaration: &str) -> String {
     rift_protocol::identity::SymbolIdentity::new(
         rift_protocol::identity::SymbolOwner::Local,
         rift_protocol::read::Language {
             name: "rust".to_owned(),
             dialect: None,
         },
-        names.iter().map(|name| (*name).to_owned()).collect(),
+        rift_protocol::identity::SymbolPath::declaration(
+            namespace.iter().map(|name| (*name).to_owned()).collect(),
+            vec![declaration.to_owned()],
+        ),
     )
     .expect("canonical fixture identity")
     .wire_identity()
@@ -79,9 +82,9 @@ fn miss_orders_three_alternatives_by_distance_and_qualified_name() -> TestResult
     assert_eq!(
         alternatives(&result)?,
         [
-            identity(&["beacon", "beacon"]),
-            identity(&["beacon", "beacon_a"]),
-            identity(&["beacon", "beacon_b"]),
+            identity(&["beacon"], "beacon"),
+            identity(&["beacon"], "beacon_a"),
+            identity(&["beacon"], "beacon_b"),
         ]
     );
     assert_eq!(alternatives(&result)?.len(), SYMBOL_ALTERNATIVES_MAX);
@@ -106,9 +109,9 @@ fn miss_uses_unicode_characters_and_case_insensitive_names() -> TestResult {
     assert_eq!(
         alternatives(&result)?,
         [
-            identity(&["beacon", "cafè"]),
-            identity(&["beacon", "café"]),
-            identity(&["beacon", "cafaa"]),
+            identity(&["beacon"], "cafè"),
+            identity(&["beacon"], "café"),
+            identity(&["beacon"], "cafaa"),
         ]
     );
     Ok(())
@@ -138,8 +141,8 @@ fn miss_compares_qualified_names_and_orders_equal_names_by_path() -> TestResult 
     assert_eq!(
         &alternatives(&tied)?[..2],
         [
-            identity(&["beacon", "a", "beacon"]),
-            identity(&["beacon", "z", "beacon"]),
+            identity(&["beacon", "a"], "beacon"),
+            identity(&["beacon", "z"], "beacon"),
         ]
     );
     let qualified = lookup(&service, json!({"name": "Tower::lpad"}))?;

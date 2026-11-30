@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::documentation::DocumentationContext;
-use crate::identity::SymbolIdentity;
+use crate::identity::{Registry, SymbolIdentity};
 use crate::read::{
     ExactKind, GetSymbolInclude, MAX_RESULTS_DEFAULT, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination,
     ReadWarning, SourceExcerpt, SourceUnitId, Symbol, SymbolHistory, SymbolId, TraversalDirection,
@@ -37,14 +37,17 @@ pub enum SymbolSection {
 #[serde(deny_unknown_fields)]
 #[schemars(extend("rift:since" = "v0.0.4"))]
 #[schemars(extend("examples" = [
-    {"id": "rift://symbol/local/rust/app/parser/parse"},
-    {"id": "rift://symbol/local/rust/app/parser/parse", "include": ["history"], "exclude": ["source"]}
+    {"id": "rift://symbol/local/rust/app/parser#parse"},
+    {"id": "rift://symbol/local/rust/app/parser#parse", "include": ["history"], "exclude": ["source"]}
 ]))]
 pub struct GetSymbolParams {
-    /// Canonical identity. Ownership and language come from this address.
+    /// Canonical symbol address.
     #[serde(deserialize_with = "deserialize_symbol_id")]
     #[schemars(with = "SymbolIdentity")]
     pub id: SymbolId,
+    /// Selects the defining registry of a package symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<Registry>,
     /// Sections to add to the default `documentation`, `source`, and `edges` selections.
     #[serde(
         default,
@@ -104,6 +107,7 @@ impl GetSymbolParams {
     pub fn into_exact(self, sections: &SymbolSections) -> symbol_read::GetSymbolParams {
         symbol_read::GetSymbolParams {
             id: self.id,
+            registry: self.registry,
             include: GetSymbolInclude {
                 documentation: sections.contains(&SymbolSection::Documentation),
                 history: sections.contains(&SymbolSection::History),
@@ -216,7 +220,7 @@ fn missing_message(id: &SymbolId) -> String {
 #[serde(untagged, deny_unknown_fields)]
 #[schemars(transform = crate::schema::require_result_object)]
 #[schemars(extend("examples" = [
-    {"id": "rift://symbol/local/rust/app/parser/parse", "reason": "insufficient_coverage"}
+    {"id": "rift://symbol/local/rust/app/parser#parse", "reason": "insufficient_coverage"}
 ]))]
 pub enum GetSymbolResult {
     /// The exact identity was established.
@@ -316,6 +320,16 @@ impl GetSymbolResult {
     /// Checks the identity, revision, and projected declarations of a backend answer.
     #[must_use]
     pub fn is_valid_for(&self, requested: &SymbolId) -> bool {
+        self.is_valid_for_selection(requested, None)
+    }
+
+    /// Checks a backend answer against its requested address and defining registry.
+    #[must_use]
+    pub fn is_valid_for_request(&self, request: &GetSymbolParams) -> bool {
+        self.is_valid_for_selection(&request.id, request.registry.as_ref())
+    }
+
+    fn is_valid_for_selection(&self, requested: &SymbolId, registry: Option<&Registry>) -> bool {
         let Ok(identity) = SymbolIdentity::parse(requested.as_str()) else {
             return false;
         };
@@ -323,7 +337,7 @@ impl GetSymbolResult {
             Self::Found(found) => {
                 found.symbol.id.as_ref() == Some(requested)
                     && identity.language() == &found.symbol.language
-                    && found.revision.answers_for(identity.owner())
+                    && found.revision.answers_for_symbol(&identity, registry)
                     && found
                         .history
                         .as_ref()
@@ -343,7 +357,7 @@ impl GetSymbolResult {
                 id == requested
                     && revision
                         .as_ref()
-                        .is_none_or(|revision| revision.answers_for(identity.owner()))
+                        .is_none_or(|revision| revision.answers_for_symbol(&identity, registry))
             }
             Self::Missing {
                 symbol_not_found,
@@ -352,7 +366,7 @@ impl GetSymbolResult {
             } => {
                 symbol_not_found.id == *requested
                     && symbol_not_found.message == missing_message(requested)
-                    && revision.answers_for(identity.owner())
+                    && revision.answers_for_symbol(&identity, registry)
                     && symbol_not_found.alternatives.len() <= 3
             }
         }
@@ -364,7 +378,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const ID: &str = "rift://symbol/local/rust/app/parser/parse";
+    const ID: &str = "rift://symbol/local/rust/app/parser#parse";
     const REVISION: &str =
         "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11";
 
@@ -427,6 +441,30 @@ mod tests {
         for invalid in [json!({}), json!({"outcome":"missing"}), json!({"id":ID})] {
             assert!(!validator.is_valid(&invalid), "{invalid}");
             assert!(serde_json::from_value::<GetSymbolResult>(invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_answers_match_the_requested_defining_registry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PACKAGE_ID: &str = "rift://symbol/npm/@scope/parser/typescript/@scope/parser#parse";
+        let request: GetSymbolParams =
+            serde_json::from_value(json!({"id": PACKAGE_ID, "registry": "npmjs.org"}))?;
+        let exact = request.clone().into_exact(&request.selection());
+        assert_eq!(exact.registry, request.registry);
+        for (registry, answers) in [("npmjs.org", true), ("registry.example", false)] {
+            let answer: symbol_read::GetSymbolResult = serde_json::from_value(json!({
+                "outcome": "missing",
+                "symbol_not_found": {"id": PACKAGE_ID, "alternatives": []},
+                "revision": format!("rift://revision/npm/{registry}/@scope/parser@1.2.3")
+            }))?;
+            assert_eq!(answer.is_valid_for_request(&exact), answers);
+            assert_eq!(
+                GetSymbolResult::from_exact(answer, &request.selection())
+                    .is_valid_for_request(&request),
+                answers
+            );
         }
         Ok(())
     }

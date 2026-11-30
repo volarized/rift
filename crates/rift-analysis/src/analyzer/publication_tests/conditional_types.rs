@@ -71,7 +71,7 @@ fn typescript_secondary_aliases_keep_repeated_conditional_properties() {
                 entry,
             );
             assert!(found.declarations.iter().any(|row| {
-                row.symbol.as_str().ends_with("/Stable/state") && row.source == "state: number"
+                row.symbol.as_str().ends_with("#Stable/state") && row.source == "state: number"
             }));
             for written in ["fast: true", "slow?: true"] {
                 assert!(
@@ -86,8 +86,8 @@ fn typescript_secondary_aliases_keep_repeated_conditional_properties() {
                 .iter()
                 .filter(|edge| {
                     edge.kinds == [EdgeKind::HasType]
-                        && edge.from.as_str().ends_with("/Choice")
-                        && edge.to.as_str().contains("/Choice/$conditional%23")
+                        && edge.from.as_str().ends_with("#Choice")
+                        && edge.to.as_str().contains("#Choice/$conditional%23")
                 })
                 .map(|edge| &edge.to)
                 .collect::<BTreeSet<_>>();

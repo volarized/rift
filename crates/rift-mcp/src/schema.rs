@@ -49,8 +49,7 @@ impl RiftMcp {
 
 /// The symbol the examples of a server reading the global scope by default name: a trait of a
 /// crates.io release the global index holds.
-const GLOBAL_EXAMPLE_SYMBOL: &str =
-    "rift://symbol/cargo/crates.io/serde_core/rust/serde_core/ser/Serialize";
+const GLOBAL_EXAMPLE_SYMBOL: &str = "rift://symbol/cargo/serde_core/rust/serde_core/ser#Serialize";
 
 /// The release of [`GLOBAL_EXAMPLE_SYMBOL`]'s package the pinned examples read.
 const GLOBAL_EXAMPLE_REVISION: &str = "rift://revision/cargo/crates.io/serde_core@1.0.229";
@@ -58,9 +57,9 @@ const GLOBAL_EXAMPLE_REVISION: &str = "rift://revision/cargo/crates.io/serde_cor
 /// The search example of a server reading the global scope by default. Its `SERVICE :search`
 /// names no `:scope`, so the workspace's default scope selects the package it names.
 const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
-    "SELECT ?symbol ?name { SERVICE :search { ?hit :query \"Serialize\"; :target \"symbol\"; ",
+    "SELECT ?id ?registry ?name { SERVICE :search { ?hit :query \"Serialize\"; :target \"symbol\"; ",
     ":packages '[{\"manager\":\"cargo\",\"registry\":\"crates.io\",\"name\":\"serde_core\"}]'^^rdf:JSON; ",
-    ":symbol ?symbol; :index ?index . ?symbol :name ?name } } ORDER BY ?index LIMIT 5"
+    ":symbol ?symbol; :index ?index . ?symbol :id ?id; :registry ?registry; :name ?name } } ORDER BY ?index LIMIT 5"
 );
 
 /// Replaces the examples of `search`, `get_symbol`, and `facets` with ones that read a package

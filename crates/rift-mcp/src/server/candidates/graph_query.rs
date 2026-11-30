@@ -970,7 +970,7 @@ mod tests {
         let mut triples = vec![triple(
             "to",
             RdfTerm::Iri {
-                value: "rift://symbol/local/rust/app/callee".to_owned(),
+                value: "rift://symbol/local/rust/app#callee".to_owned(),
             },
         )];
         triples.extend(["engine", "lsp", "static"].map(|provider| {
@@ -1506,10 +1506,10 @@ mod tests {
         Ok(())
     }
 
-    const ROOT: &str = "rift://symbol/cargo/crates.io/demo/rust/root";
-    const A: &str = "rift://symbol/cargo/crates.io/demo/rust/a";
-    const B: &str = "rift://symbol/cargo/crates.io/dependency/rust/b";
-    const C: &str = "rift://symbol/cargo/crates.io/dependency/rust/c";
+    const ROOT: &str = "rift://symbol/cargo/demo/rust/demo#root";
+    const A: &str = "rift://symbol/cargo/demo/rust/demo#a";
+    const B: &str = "rift://symbol/cargo/dependency/rust/dependency#b";
+    const C: &str = "rift://symbol/cargo/dependency/rust/dependency#c";
     const VIEW: &str = "7acfa78d70b3a8211b44149026dbab4c5f28bbf93240d7817235d3722481069d";
 
     fn json_response(value: &Value) -> impl axum::response::IntoResponse + use<> {
@@ -1546,11 +1546,14 @@ mod tests {
     }
 
     fn graph_fixture_symbol(id: &str, source: bool) -> (Value, Option<Value>) {
-        let name = id.rsplit('/').next().expect("name in symbol identity");
+        let name = id
+            .split_once('#')
+            .expect("declaration in symbol identity")
+            .1;
         if !source {
             return (
                 json!({
-                    "symbol":{"id":id,"name":name,"language":"rust","kind":"function",
+                    "symbol":{"id":id,"registry":"crates.io","name":name,"language":"rust","kind":"function",
                         "origin":{"source_kind":"synthetic"}},
                     "declarations":[]
                 }),
@@ -1573,7 +1576,7 @@ mod tests {
             data_encoding::HEXLOWER.encode(rift_core::FileDigest::of(text.as_bytes()).as_bytes());
         (
             json!({
-                "symbol":{"id":id,"name":name,"language":"rust","kind":"function","origin":origin},
+                "symbol":{"id":id,"registry":"crates.io","name":name,"language":"rust","kind":"function","origin":origin},
                 "declarations":[{
                     "origin":origin,"unit":unit,"range":{"start":prefix.len(),"end":text.len()},"line":2,
                     "signature_indices":[],"type_indices":[],"documentation_indices":[]
@@ -1635,11 +1638,10 @@ mod tests {
             }))
     }
 
-    const PACKAGE_GREETING: &str =
-        "rift://symbol/pypi/pypi.org/greeting/python/greeting/core/greet";
-    const PACKAGE_BRIDGE: &str = "rift://symbol/pypi/pypi.org/otherpkg/python/otherpkg/bridge";
-    const PACKAGE_ENTRY: &str = "rift://symbol/pypi/pypi.org/otherpkg/python/otherpkg/entry";
-    const PACKAGE_OUTER: &str = "rift://symbol/pypi/pypi.org/otherpkg/python/otherpkg/outer";
+    const PACKAGE_GREETING: &str = "rift://symbol/pypi/greeting/python/greeting/core#greet";
+    const PACKAGE_BRIDGE: &str = "rift://symbol/pypi/otherpkg/python/otherpkg#bridge";
+    const PACKAGE_ENTRY: &str = "rift://symbol/pypi/otherpkg/python/otherpkg#entry";
+    const PACKAGE_OUTER: &str = "rift://symbol/pypi/otherpkg/python/otherpkg#outer";
 
     fn reverse_graph_routes() -> axum::Router {
         use axum::routing::{get, post};
@@ -1666,7 +1668,7 @@ mod tests {
                     _ => return json_response(&json!({"outcome":"unavailable","reason":"insufficient_coverage"})),
                 };
                 let symbol = |id: &str| json!({
-                    "symbol": {"id":id,"name":id.rsplit('/').next(),"language":"python",
+                    "symbol": {"id":id,"registry":"pypi.org","name":id.split_once('#').expect("declaration").1,"language":"python",
                         "kind":"function","origin":{"source_kind":"synthetic"}}, "declarations":[]
                 });
                 json_response(&json!({
@@ -1768,7 +1770,7 @@ mod tests {
         for (query, expected) in [
             (
                 query.clone(),
-                ["rift://symbol/local/python/app/hello", PACKAGE_BRIDGE].as_slice(),
+                ["rift://symbol/local/python/app#hello", PACKAGE_BRIDGE].as_slice(),
             ),
             (inverse, [PACKAGE_OUTER].as_slice()),
         ] {
@@ -1836,7 +1838,7 @@ mod tests {
         let QueryReadResult::Results(answer) = response else {
             return Err(format!("identified callers remain available: {response:?}").into());
         };
-        let expected = ["rift://symbol/local/python/app/hello", PACKAGE_BRIDGE];
+        let expected = ["rift://symbol/local/python/app#hello", PACKAGE_BRIDGE];
         assert!(
             matches!(&answer.answer, QueryAnswer::Bindings { bindings, .. }
         if bindings.len() == expected.len() && bindings.iter().all(|row|
@@ -1884,7 +1886,8 @@ mod tests {
         assert!(
             crate::global::workspace_release(
                 published.reads.dependency_context(),
-                identity.owner()
+                identity.owner(),
+                None
             )
             .is_some(),
             "expected exact release in {:?}",
@@ -2124,7 +2127,7 @@ mod tests {
             });
             json_response(&json!({
                 "outcome":"found", "revision":RELEASE, "pagination":{"page":1,"pages":1,"max_results":1,"total":1},
-                "symbol":{"id":ROOT,"name":"root","language":"rust","kind":"function","origin":origin},
+                "symbol":{"id":ROOT,"registry":"crates.io","name":"root","language":"rust","kind":"function","origin":origin},
                 "declarations":[{"origin":origin,"unit":UNIT,"range":{"start":0,"end":12},"line":1,
                     "signature_indices":[],"type_indices":[],"documentation_indices":[]}]
             }))
@@ -2532,8 +2535,8 @@ mod tests {
             &files,
             ":implements",
             &[
-                "rift://symbol/cargo/crates.io/serde_json/rust/serde_json/to_string",
-                "rift://symbol/stdlib/rust/rust/std/fmt/Display",
+                "rift://symbol/cargo/serde_json/rust/serde_json#to_string",
+                "rift://symbol/stdlib/rust/rust/std/fmt#Display",
             ],
         )
         .await
@@ -2556,9 +2559,9 @@ mod tests {
             &files,
             ":extends",
             &[
-                "rift://symbol/pypi/pypi.org/greeting/python/greeting/core/greet",
-                "rift://symbol/stdlib/cpython/python/builtins/len",
-                "rift://symbol/pypi/pypi.org/greeting/python/greeting/core/Base",
+                "rift://symbol/pypi/greeting/python/greeting/core#greet",
+                "rift://symbol/stdlib/cpython/python/builtins#len",
+                "rift://symbol/pypi/greeting/python/greeting/core#Base",
             ],
         )
         .await
@@ -2581,8 +2584,8 @@ mod tests {
             &files,
             ":implements",
             &[
-                "rift://symbol/npm/npmjs.org/zod/typescript/zod/parse",
-                "rift://symbol/npm/npmjs.org/zod/typescript/zod/ZodType",
+                "rift://symbol/npm/zod/typescript/zod#parse",
+                "rift://symbol/npm/zod/typescript/zod#ZodType",
             ],
         )
         .await

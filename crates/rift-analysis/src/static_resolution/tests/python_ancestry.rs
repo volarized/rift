@@ -17,7 +17,7 @@ fn test_python_explicit_object_base_orders_like_an_implicit_base() {
                 .filter(|edge| source_of(edge, &source) == "x.m()")
                 .map(target)
                 .collect::<Vec<_>>(),
-            ["rift://symbol/local/python/main/A/m"],
+            ["rift://symbol/local/python/main#A/m"],
             "{source}"
         );
         assert!(!result.exhausted);
@@ -31,7 +31,7 @@ fn test_python_local_object_base_keeps_its_members() {
     let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.py").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/local/python/main/object/m"]
+        ["rift://symbol/local/python/main#object/m"]
     );
     assert!(!result.exhausted);
 }
@@ -47,7 +47,7 @@ fn test_python_inconsistent_class_order_leaves_descendants_with_own_members() {
             calls(&result, "main.py")
                 .map(|edge| (source_of(edge, &source), target(edge)))
                 .collect::<Vec<_>>(),
-            [("y.y()", "rift://symbol/local/python/main/Y/y")],
+            [("y.y()", "rift://symbol/local/python/main#Y/y")],
             "{source}"
         );
         assert!(!result.exhausted);
@@ -63,12 +63,12 @@ fn test_python_generic_mro_keeps_the_shared_marker_order() {
         .expect("inherited leaf call");
     assert_eq!(
         target(leaf),
-        "rift://symbol/local/python/main/Right/leaf",
+        "rift://symbol/local/python/main#Right/leaf",
         "{result:?}"
     );
     assert_eq!(
         leaf.edge_from.as_ref().expect("caller").as_str(),
-        "rift://symbol/local/python/main/Child/use"
+        "rift://symbol/local/python/main#Child/use"
     );
 }
 
@@ -77,11 +77,11 @@ fn test_python_generic_mro_refuses_external_members_and_inconsistent_order() {
     for (source, refused) in [
         (
             "from typing import Generic, TypeVar\nT = TypeVar('T')\nclass Root:\n    @classmethod\n    def __class_getitem__(cls, item): return cls\nclass Left(Generic[T], Root):\n    def use(self): return super().__class_getitem__(int)\n",
-            "rift://symbol/local/python/main/Root/__class_getitem__",
+            "rift://symbol/local/python/main#Root/__class_getitem__",
         ),
         (
             "from typing import Generic, TypeVar\nT = TypeVar('T')\nclass Base(Generic[T]):\n    def leaf(self): pass\nclass Invalid(Generic[T], Base[T]):\n    def use(self): return self.leaf()\n",
-            "rift://symbol/local/python/main/Base/leaf",
+            "rift://symbol/local/python/main#Base/leaf",
         ),
     ] {
         let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
@@ -109,9 +109,9 @@ fn test_python_generic_ancestry_keeps_inherited_calls_and_overrides() {
         for pair in [
             (
                 "super().report()",
-                "rift://symbol/local/python/main/Base/report",
+                "rift://symbol/local/python/main#Base/report",
             ),
-            ("self.leaf()", "rift://symbol/local/python/main/Base/leaf"),
+            ("self.leaf()", "rift://symbol/local/python/main#Base/leaf"),
         ] {
             assert!(observed.contains(&pair), "{result:?}");
         }
@@ -120,9 +120,9 @@ fn test_python_generic_ancestry_keeps_inherited_calls_and_overrides() {
                 .occurrences
                 .iter()
                 .any(|edge| edge.edge_kind == Some(EdgeKind::Overrides)
-                    && target(edge) == "rift://symbol/local/python/main/Base/report"
+                    && target(edge) == "rift://symbol/local/python/main#Base/report"
                     && edge.edge_from.as_ref().is_some_and(
-                        |from| from.as_str() == "rift://symbol/local/python/main/Child/report"
+                        |from| from.as_str() == "rift://symbol/local/python/main#Child/report"
                     )
                     && source_of(edge, &source) == "report"),
             "{result:?}"
@@ -148,7 +148,7 @@ fn test_python_generic_ancestry_refuses_unknown_and_shadowed_bases() {
         let result = resolution("python", &[("main.py", &source)], &[], WORK_MAX);
         assert!(
             calls(&result, "main.py")
-                .all(|edge| target(edge) != "rift://symbol/local/python/main/Root/leaf"),
+                .all(|edge| target(edge) != "rift://symbol/local/python/main#Root/leaf"),
             "{source}\n{result:?}"
         );
     }

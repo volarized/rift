@@ -1113,6 +1113,12 @@ impl ReadService {
     /// Returns [`RiftError`] for an invalid symbol or revision, a `page` or `max_results` outside
     /// its bounds, or an absent symbol.
     pub fn facets(&self, params: &FacetsParams) -> Result<FacetsResult, RiftError> {
+        if params.registry.is_some() {
+            return errors::server::read_invalid()
+                .field("registry")
+                .violation("registry selects a package symbol")
+                .fail();
+        }
         self.accept_revision(params.revision.as_ref())?;
         let id = &params.symbol;
         let key = rift_core::SymbolId::new(id.as_str())?;
@@ -1948,13 +1954,18 @@ pub(crate) mod tests {
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
     pub(crate) fn local_identity(language: &str, names: &[&str]) -> String {
+        use rift_protocol::identity::SymbolPath;
+
+        let (&namespace, declarations) = names.split_first().expect("fixture namespace");
+        let declarations = declarations.iter().map(|name| (*name).to_owned()).collect();
+        let path = match language {
+            "markdown" | "toml" | "json" | "yaml" => SymbolPath::file(namespace, declarations),
+            _ => SymbolPath::declaration(vec![namespace.into()], declarations),
+        };
         rift_protocol::identity::SymbolIdentity::new(
             rift_protocol::identity::SymbolOwner::Local,
-            Language {
-                name: language.to_owned(),
-                dialect: None,
-            },
-            names.iter().map(|name| (*name).to_owned()).collect(),
+            Language::from_identity_segment(language).expect("fixture language"),
+            path,
         )
         .expect("canonical fixture identity")
         .wire_identity()
@@ -2043,7 +2054,10 @@ pub(crate) mod tests {
                 name: "rust".into(),
                 dialect: None,
             },
-            vec!["beacon".into(), "Beacon".into()],
+            rift_protocol::identity::SymbolPath::declaration(
+                vec!["beacon".into()],
+                vec!["Beacon".into()],
+            ),
         )
         .expect("canonical named identity")
         .wire_identity();
@@ -2557,7 +2571,7 @@ pub(crate) mod tests {
         assert!(
             symbol["id"]
                 .as_str()
-                .is_some_and(|id| id.contains("/Beacon"))
+                .is_some_and(|id| id.ends_with("#Beacon"))
         );
         assert!(
             symbol.get("origin").is_none(),
@@ -3081,13 +3095,13 @@ pub(crate) mod tests {
                 .any(|warning| matches!(warning, ReadWarning::SymbolNotFound { .. }))
         );
         let raw_address = format!(
-            "rift://symbol/local/rust/beacon/{}",
+            "rift://symbol/local/rust/beacon#{}",
             rift_core::encode_path(&retained),
         );
         let refused = rift_protocol::identity::SymbolIdentity::new(
             rift_protocol::identity::SymbolOwner::Local,
             Language::from_identity_segment("rust")?,
-            vec!["beacon".to_owned(), retained],
+            rift_protocol::identity::SymbolPath::declaration(vec!["beacon".into()], vec![retained]),
         );
         assert!(refused.is_err());
         assert!(

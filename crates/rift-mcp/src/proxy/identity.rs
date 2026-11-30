@@ -31,7 +31,7 @@ fn backend_owner(backend: &str) -> Option<SymbolOwner> {
     })
 }
 
-pub(super) fn backend_key(owner: &SymbolOwner) -> Option<String> {
+pub(super) fn backend_key<RegistryField>(owner: &SymbolOwner<RegistryField>) -> Option<String> {
     match owner {
         SymbolOwner::NamedLocal { name } => Some(name.clone()),
         SymbolOwner::ProfileLocal { name } => Some(profile_key(name)),
@@ -56,30 +56,29 @@ pub(super) fn profile_key(name: &str) -> String {
 }
 
 fn with_owner(identity: &SymbolIdentity, owner: SymbolOwner) -> Result<SymbolId, RiftError> {
-    let translated = SymbolIdentity::new(
-        owner,
-        identity.language().clone(),
-        identity.qualified_path().to_vec(),
-    )?;
+    let translated =
+        SymbolIdentity::new(owner, identity.language().clone(), identity.path().clone())?;
     Ok(SymbolId::from_identity(&translated))
 }
 
 pub(super) fn dispatch_id(id: &SymbolId, backend: &str) -> Result<SymbolId, RiftError> {
     let identity = SymbolIdentity::parse(id.as_str())?;
-    match backend_key(identity.owner()) {
-        Some(key) if key == backend => with_owner(&identity, SymbolOwner::Local),
-        Some(_) => errors::server::read_invalid()
+    if !identity.owner().is_local() || matches!(identity.owner(), SymbolOwner::Local) {
+        Ok(id.clone())
+    } else if backend_owner(backend).is_some_and(|owner| identity.matches_owner(&owner)) {
+        with_owner(&identity, SymbolOwner::Local)
+    } else {
+        errors::server::read_invalid()
             .field("id")
             .violation("symbol owner does not match the accepted project")
-            .fail(),
-        None => Ok(id.clone()),
+            .fail()
     }
 }
 
 pub(super) fn qualify_id(id: &mut SymbolId, backend: &str) -> Result<(), RiftError> {
     let identity = SymbolIdentity::parse(id.as_str())?;
     if matches!(identity.owner(), SymbolOwner::Local) {
-        *id = with_owner(&identity, public_owner(identity.owner(), backend)?)?;
+        *id = with_owner(&identity, public_owner(&SymbolOwner::Local, backend)?)?;
     }
     Ok(())
 }
@@ -245,10 +244,14 @@ mod tests {
 
     #[test]
     fn named_identity_roundtrip_preserves_escaping() -> Result<(), Box<dyn std::error::Error>> {
-        let original = SymbolId::parse("rift://symbol/local/rust/app/name%2Fpart%7E2")?;
+        let original =
+            SymbolId::parse("rift://symbol/local/typescript/@file/src/main.ts#name%2Fpart%7E2")?;
         let mut qualified = original.clone();
         qualify_id(&mut qualified, "cloud")?;
-        assert!(qualified.as_str().starts_with("rift://symbol/local@cloud/"));
+        assert_eq!(
+            qualified.as_str(),
+            "rift://symbol/local@cloud/typescript/@file/src/main.ts#name%2Fpart%7E2"
+        );
         assert_eq!(dispatch_id(&qualified, "cloud")?, original);
         assert!(dispatch_id(&qualified, "other").is_err());
         Ok(())
@@ -257,7 +260,7 @@ mod tests {
     #[test]
     fn profile_identity_roundtrip_keeps_extra_with_same_name_distinct()
     -> Result<(), Box<dyn std::error::Error>> {
-        let original = SymbolId::parse("rift://symbol/local/rust/app/name%2Fpart%7E2")?;
+        let original = SymbolId::parse("rift://symbol/local/rust/app#name%2Fpart%7E2")?;
         let mut profile = original.clone();
         let mut extra = original.clone();
         qualify_id(&mut profile, ":docs")?;
@@ -276,12 +279,12 @@ mod tests {
     #[test]
     fn extra_profile_identity_roundtrip_keeps_extra_and_root_profile_distinct()
     -> Result<(), Box<dyn std::error::Error>> {
-        let original = SymbolId::parse("rift://symbol/local/rust/app/beacon")?;
+        let original = SymbolId::parse("rift://symbol/local/rust/app#beacon")?;
         let mut extra_profile = original.clone();
         qualify_id(&mut extra_profile, "cloud:docs")?;
         assert_eq!(
             extra_profile.as_str(),
-            "rift://symbol/local@cloud:docs/rust/app/beacon"
+            "rift://symbol/local@cloud:docs/rust/app#beacon"
         );
         assert_eq!(dispatch_id(&extra_profile, "cloud:docs")?, original);
         for backend in ["cloud", ":docs", "cloud:api", "other:docs"] {
@@ -310,8 +313,8 @@ mod tests {
     fn named_identity_keeps_package_runtime_and_raw_facts_unchanged()
     -> Result<(), Box<dyn std::error::Error>> {
         for value in [
-            "rift://symbol/cargo/crates.io/serde/rust/serde/Serialize",
-            "rift://symbol/stdlib/rust/rust/core/Option",
+            "rift://symbol/cargo/serde/rust/serde#Serialize",
+            "rift://symbol/stdlib/rust/rust/core#Option",
         ] {
             let mut id = SymbolId::parse(value)?;
             let original = id.clone();
@@ -333,7 +336,7 @@ mod tests {
     fn named_projects_keep_same_local_object_distinct_without_changing_physical_source()
     -> Result<(), Box<dyn std::error::Error>> {
         let original: SearchHit = serde_json::from_value(serde_json::json!({
-            "hit":{"target":"symbol","symbol":{"id":"rift://symbol/local/rust/app/load", "language":"rust","name":"load","kind":"function"}},
+            "hit":{"target":"symbol","symbol":{"id":"rift://symbol/local/rust/app#load", "language":"rust","name":"load","kind":"function"}},
             "path":"lib.rs","range":{"start":0,"end":12},"line":1,"source":"fn load() {}"
         }))?;
         let mut first = original.clone();
@@ -354,7 +357,7 @@ mod tests {
         assert_ne!(first_symbol.id, second_symbol.id);
         assert_eq!(
             dispatch_id(first_symbol.id.as_ref().ok_or("first ID")?, "cloud")?,
-            SymbolId::parse("rift://symbol/local/rust/app/load")?
+            SymbolId::parse("rift://symbol/local/rust/app#load")?
         );
         assert_eq!(first.path, original.path);
         assert_eq!(second.path, original.path);
@@ -368,8 +371,8 @@ mod tests {
     #[test]
     fn named_symbol_links_change_only_typed_identities() -> Result<(), Box<dyn std::error::Error>> {
         let mut result: GetSymbolResult = serde_json::from_value(serde_json::json!({
-            "symbol":{"id":"rift://symbol/local/rust/app/load", "language":"rust", "name":"load", "kind":"function", "container":"rift://symbol/local/rust/app", "documentation":[{"format":"markdown","text":"rift://symbol/local/rust/app/load"}], "signatures":[{"display":"load()", "language":"rust", "links":[{"range":{"start":0,"end":4},"symbol":"rift://symbol/local/rust/app/load"}]}]},
-            "revision":"rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11", "edges":[{"direction":"outgoing","kind":"calls","symbol":"rift://symbol/local/rust/app/parse"}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}, "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
+            "symbol":{"id":"rift://symbol/local/rust/app#load", "language":"rust", "name":"load", "kind":"function", "container":"rift://symbol/local/rust/app", "documentation":[{"format":"markdown","text":"rift://symbol/local/rust/app#load"}], "signatures":[{"display":"load()", "language":"rust", "links":[{"range":{"start":0,"end":4},"symbol":"rift://symbol/local/rust/app#load"}]}]},
+            "revision":"rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11", "edges":[{"direction":"outgoing","kind":"calls","symbol":"rift://symbol/local/rust/app#parse"}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}, "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
         }))?;
         let original = result.clone();
         qualify_symbol_result(&mut result, "example")?;
@@ -383,15 +386,15 @@ mod tests {
         let old_declarations = &original.declarations;
         assert_eq!(
             found.edges.as_ref().expect("edges")[0].symbol.as_str(),
-            "rift://symbol/local@example/rust/app/parse"
+            "rift://symbol/local@example/rust/app#parse"
         );
         assert_eq!(
             symbol.id.as_ref().map(SymbolId::as_str),
-            Some("rift://symbol/local@example/rust/app/load")
+            Some("rift://symbol/local@example/rust/app#load")
         );
         assert_eq!(
             symbol.signatures[0].links[0].symbol.as_str(),
-            "rift://symbol/local@example/rust/app/load"
+            "rift://symbol/local@example/rust/app#load"
         );
         assert_eq!(symbol.documentation, old_symbol.documentation);
         assert_eq!(

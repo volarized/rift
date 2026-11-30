@@ -27,8 +27,8 @@ fn package_python_dataclass_keywords_reference_generated_fields() {
         .iter()
         .filter(|edge| {
             edge.kinds == [EdgeKind::Reads]
-                && edge.from.as_str().ends_with("/make")
-                && ["/Base/label", "/Options/value"]
+                && edge.from.as_str().ends_with("#make")
+                && ["#Base/label", "#Options/value"]
                     .iter()
                     .any(|suffix| edge.to.as_str().ends_with(suffix))
         })
@@ -42,29 +42,26 @@ fn package_python_dataclass_keywords_reference_generated_fields() {
     assert_eq!(
         keyword_reads,
         [
-            (
-                "label",
-                "rift://symbol/pypi/pypi.org/click/python/click/Base/label"
-            ),
+            ("label", "rift://symbol/pypi/click/python/click#Base/label"),
             (
                 "value",
-                "rift://symbol/pypi/pypi.org/click/python/click/Options/value"
+                "rift://symbol/pypi/click/python/click#Options/value"
             ),
         ],
     );
     assert!(publication.edges.iter().all(|edge| {
         !(edge.kinds == [EdgeKind::Reads]
-            && edge.from.as_str().ends_with("/refused")
+            && edge.from.as_str().ends_with("#refused")
             && edge.to.as_str().ends_with("/value"))
     }));
     let remaining = publication
         .edges
         .iter()
-        .filter(|edge| !(edge.kinds == [EdgeKind::Reads] && edge.from.as_str().ends_with("/make")))
+        .filter(|edge| !(edge.kinds == [EdgeKind::Reads] && edge.from.as_str().ends_with("#make")))
         .cloned()
         .collect::<Vec<_>>();
     assert!(remaining.iter().any(|edge| {
-        edge.kinds == [EdgeKind::Reads] && edge.to.as_str().ends_with("/Existing/value")
+        edge.kinds == [EdgeKind::Reads] && edge.to.as_str().ends_with("#Existing/value")
     }));
     let capped = python_publication_with_limits(
         &[("click.py", SOURCE)],
@@ -95,11 +92,11 @@ fn package_python_attrs_keywords_reference_the_declaring_fields() {
     );
     let files = [("click/model.py", MODEL), ("click/consumer.py", CONSUMER)];
     let complete = publication(&files, None, &["click"]);
-    for (owner, keyword) in [("/Base/label", "label"), ("/Options/value", "value")] {
+    for (owner, keyword) in [("#Base/label", "label"), ("#Options/value", "value")] {
         let start = CONSUMER.find(keyword).expect("written keyword");
         assert!(
             complete.edges.iter().any(|edge| {
-                edge.from.as_str().ends_with("/consumer/make")
+                edge.from.as_str().ends_with("/consumer#make")
                     && edge.to.as_str().ends_with(owner)
                     && edge.kinds == [EdgeKind::Reads]
                     && edge.occurrence.as_ref().is_some_and(|site| {
@@ -120,14 +117,14 @@ fn package_python_attrs_keywords_reference_the_declaring_fields() {
         .edges
         .iter()
         .filter(|edge| {
-            !(edge.kinds == [EdgeKind::Reads] && edge.from.as_str().ends_with("/consumer/make"))
+            !(edge.kinds == [EdgeKind::Reads] && edge.from.as_str().ends_with("/consumer#make"))
         })
         .cloned()
         .collect::<Vec<_>>();
     assert!(earlier.iter().any(|edge| {
         edge.kinds == [EdgeKind::Calls]
-            && edge.from.as_str().ends_with("/consumer/make")
-            && edge.to.as_str().ends_with("/model/Options")
+            && edge.from.as_str().ends_with("/consumer#make")
+            && edge.to.as_str().ends_with("/model#Options")
     }));
     let capped = python_publication_with_limits(
         &files,
@@ -163,11 +160,11 @@ fn package_python_attrs_keywords_require_a_proved_initializer() {
         "    return Disabled(value=1), Overrides(value=1), ClassOnly(value=1), Shadowed(value=1)\n",
     );
     let result = publication(&[("click.py", SOURCE)], None, &["click"]);
-    for owner in ["/Disabled", "/Overrides", "/ClassOnly", "/Shadowed"] {
+    for owner in ["#Disabled", "#Overrides", "#ClassOnly", "#Shadowed"] {
         assert!(
             result.edges.iter().any(|edge| {
                 edge.kinds == [EdgeKind::Calls]
-                    && edge.from.as_str().ends_with("/make")
+                    && edge.from.as_str().ends_with("#make")
                     && edge.to.as_str().ends_with(owner)
             }),
             "{owner}"
@@ -176,7 +173,7 @@ fn package_python_attrs_keywords_require_a_proved_initializer() {
         assert!(
             !result.edges.iter().any(|edge| {
                 edge.kinds == [EdgeKind::Reads]
-                    && edge.from.as_str().ends_with("/make")
+                    && edge.from.as_str().ends_with("#make")
                     && edge.to.as_str().ends_with(&field)
             }),
             "{field}"

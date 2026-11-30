@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use rift_core::{FileDigest, ProjectPath, SymbolId};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolIdentity, SymbolOwner, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_protocol::read::Language;
 use rift_syntax::{ShippedLanguage, SyntaxFacts, SyntaxLimits};
@@ -253,7 +253,13 @@ fn queue_module_children(
     for (child, local, child_scope) in children {
         let mut child_namespace = parent.to_vec();
         child_namespace.extend(local);
-        if SymbolIdentity::new(owner.clone(), language.clone(), child_namespace.clone()).is_err() {
+        if SymbolIdentity::new(
+            owner.clone(),
+            language.clone(),
+            SymbolPath::module(child_namespace.clone()),
+        )
+        .is_err()
+        {
             continue;
         }
         if let Some(previous) = assigned.get(&child) {
@@ -285,7 +291,7 @@ fn module_identity(input: &NamespaceInput<'_>, module: &[String]) -> Option<Symb
     let identity = SymbolIdentity::new(
         input.owner().clone(),
         ShippedLanguage::Rust.language(),
-        module.to_vec(),
+        SymbolPath::module(module.to_vec()),
     )
     .ok()?;
     SymbolId::new(identity.wire_identity()).ok()
@@ -308,7 +314,7 @@ fn retain_root_anchor(
         && let Ok(identity) = SymbolIdentity::new(
             input.owner().clone(),
             file.syntax.language().clone(),
-            namespace.clone(),
+            SymbolPath::module(namespace.clone()),
         )
         && let Ok(identity) = SymbolId::new(identity.wire_identity())
     {
@@ -544,7 +550,7 @@ fn library_root(
     if SymbolIdentity::new(
         input.owner().clone(),
         ShippedLanguage::Rust.language(),
-        namespace.clone(),
+        SymbolPath::module(namespace.clone()),
     )
     .is_err()
     {
@@ -746,6 +752,7 @@ fn file_anchors(
     };
     let mut anchors = BTreeMap::new();
     let mut owners = BTreeMap::<String, Vec<String>>::new();
+    let mut modules = std::collections::BTreeSet::new();
     for symbol in syntax.symbols().iter().filter(|symbol| supported(symbol)) {
         if symbol.is_rust_local_binding() {
             let Some(mut names) = symbol
@@ -767,7 +774,7 @@ fn file_anchors(
                 continue;
             }
             names.push(component.to_owned());
-            let path = namespace.iter().cloned().chain(names).collect();
+            let path = rust_symbol_path(namespace, &modules, &names);
             if let Ok(identity) =
                 SymbolIdentity::new(input.owner().clone(), syntax.language().clone(), path)
                 && let Ok(identity) = SymbolId::new(identity.wire_identity())
@@ -802,13 +809,13 @@ fn file_anchors(
         if structural {
             owners.insert(base, names.clone());
         }
-        let mut qualified_path = namespace.to_vec();
-        qualified_path.extend(names);
-        let Ok(identity) = SymbolIdentity::new(
-            input.owner().clone(),
-            syntax.language().clone(),
-            qualified_path,
-        ) else {
+        if symbol.kind == "module" {
+            modules.insert(names.clone());
+        }
+        let path = rust_symbol_path(namespace, &modules, &names);
+        let Ok(identity) =
+            SymbolIdentity::new(input.owner().clone(), syntax.language().clone(), path)
+        else {
             continue;
         };
         if let Ok(identity) = SymbolId::new(identity.wire_identity()) {
@@ -816,6 +823,20 @@ fn file_anchors(
         }
     }
     anchors
+}
+
+fn rust_symbol_path(
+    namespace: &[String],
+    modules: &std::collections::BTreeSet<Vec<String>>,
+    names: &[String],
+) -> SymbolPath {
+    let depth = (1..=names.len())
+        .rev()
+        .find(|depth| modules.contains(&names[..*depth]))
+        .unwrap_or(0);
+    let mut namespace = namespace.to_vec();
+    namespace.extend_from_slice(&names[..depth]);
+    SymbolPath::declaration(namespace, names[depth..].to_vec())
 }
 
 fn owner_path(base: &str, owners: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
@@ -1317,7 +1338,6 @@ fn export_target(
             return None;
         }
         local_target(
-            input,
             declarations,
             modules,
             (&target_path, namespace, visibility),
@@ -1368,8 +1388,7 @@ fn export_identity(
     namespace: &[String],
     name: &str,
 ) -> Option<SymbolId> {
-    let mut path = namespace.to_vec();
-    path.push(name.to_owned());
+    let path = SymbolPath::declaration(namespace.to_vec(), vec![name.to_owned()]);
     let identity = SymbolIdentity::new(
         input.owner().clone(),
         ShippedLanguage::Rust.language(),
@@ -1477,7 +1496,7 @@ type LocalDeclaration<'input> = (
 
 /// Cached declarations by identity, plus every established anchor for local-name checks.
 struct LocalDeclarations<'input> {
-    by_identity: BTreeMap<&'input str, Vec<LocalDeclaration<'input>>>,
+    by_path: BTreeMap<Vec<String>, Vec<LocalDeclaration<'input>>>,
     identities: std::collections::BTreeSet<&'input str>,
 }
 
@@ -1490,7 +1509,7 @@ fn local_declarations<'input>(
     work_max: usize,
 ) -> Option<LocalDeclarations<'input>> {
     let mut declarations = LocalDeclarations {
-        by_identity: BTreeMap::new(),
+        by_path: BTreeMap::new(),
         identities: anchors
             .values()
             .flat_map(BTreeMap::values)
@@ -1514,8 +1533,13 @@ fn local_declarations<'input>(
             }
             if let Some(identity) = anchors.get(&symbol.qualified_name) {
                 declarations
-                    .by_identity
-                    .entry(identity.as_str())
+                    .by_path
+                    .entry(
+                        SymbolIdentity::parse(identity.as_str())
+                            .ok()?
+                            .qualified_path()
+                            .to_vec(),
+                    )
                     .or_default()
                     .push((file, symbol, identity));
             }
@@ -1527,26 +1551,17 @@ fn local_declarations<'input>(
 /// The one active declaration `path` names with a source range in its file, when the
 /// re-export written in `namespace` at `visibility` (`None` for `pub`) may name it.
 fn local_target<'input>(
-    input: &NamespaceInput<'_>,
     declarations: &LocalDeclarations<'input>,
     modules: &Modules<'_, '_>,
     (path, namespace, visibility): (&[String], &[String], Option<&str>),
     work: &mut usize,
     work_max: usize,
 ) -> Option<LocalDeclaration<'input>> {
-    let requested = SymbolIdentity::new(
-        input.owner().clone(),
-        ShippedLanguage::Rust.language(),
-        path.to_vec(),
-    )
-    .ok()?
-    .wire_identity();
     *work = work.checked_add(1)?;
     if *work > work_max {
         return None;
     }
-    let [(file, symbol, identity)] = declarations.by_identity.get(requested.as_str())?.as_slice()
-    else {
+    let [(file, symbol, identity)] = declarations.by_path.get(path)?.as_slice() else {
         return None;
     };
     let admitted = modules.admitted(file, symbol.item_range);

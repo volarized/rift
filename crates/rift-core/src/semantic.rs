@@ -1375,8 +1375,8 @@ mod tests {
     fn test_source_less_identity_anchors_keep_owner_and_language() {
         for address in [
             "rift://symbol/local/rust/Beacon",
-            "rift://symbol/stdlib/rust/rust/core/Beacon",
-            "rift://symbol/cargo/crates.io/tokio/rust/tokio/Beacon",
+            "rift://symbol/stdlib/rust/rust/core#Beacon",
+            "rift://symbol/cargo/tokio/rust/tokio#Beacon",
         ] {
             let identity = SymbolId::new(address).expect("canonical identity");
             let contribution = Contribution::builder(

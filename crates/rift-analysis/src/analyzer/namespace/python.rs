@@ -1,6 +1,6 @@
 pub(super) mod exports;
 pub(super) use exports::prepare as prepare_exports;
-pub(crate) use exports::python_import_target;
+pub(crate) use exports::{importable_namespace, python_import_target};
 
 mod wheel;
 pub(super) use wheel::stub_wheel_root;

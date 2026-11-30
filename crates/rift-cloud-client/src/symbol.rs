@@ -2,8 +2,9 @@ use rift_core::SourceUnitId;
 use rift_error::RiftError;
 
 use rift_protocol::{
-    identity::{SymbolIdentity, SymbolOwner},
-    read::{Language, SourceKind, SourceLocationKind, SymbolOrigin},
+    identity::{Registry, SymbolIdentity, SymbolOwner},
+    read::{Language, SourceKind, SourceLocationKind, SymbolId, SymbolOrigin},
+    revision::{Revision, RevisionPoint},
     symbol_read::{GetSymbolParams, GetSymbolResult},
 };
 
@@ -114,28 +115,12 @@ impl GlobalClient {
 }
 
 fn validate_request(request: &GetSymbolParams) -> Result<(), RiftError> {
-    let identity = SymbolIdentity::parse(request.id.as_str())?;
-    if !matches!(
-        identity.owner(),
-        SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
-    ) {
-        return Err(failure::request_invalid(
-            "validate_request",
-            "id",
-            "field failed validation",
-        ));
-    }
-    if request
-        .revision
-        .as_ref()
-        .is_some_and(|revision| !revision.answers_for(identity.owner()))
-    {
-        return Err(failure::request_invalid(
-            "validate_request",
-            "revision",
-            "field failed validation",
-        ));
-    }
+    validate_release_selector(
+        &request.id,
+        "id",
+        request.registry.as_ref(),
+        request.revision.as_ref(),
+    )?;
     if !(1..=rift_protocol::symbol_read::GET_SYMBOL_MAX_RESULTS).contains(&request.max_results) {
         return Err(failure::request_invalid(
             "validate_request",
@@ -153,18 +138,39 @@ fn validate_request(request: &GetSymbolParams) -> Result<(), RiftError> {
     Ok(())
 }
 
+/// Admits a package or runtime address with its optional registry and release selectors.
+pub(crate) fn validate_release_selector(
+    id: &SymbolId,
+    id_field: &'static str,
+    registry: Option<&Registry>,
+    revision: Option<&Revision>,
+) -> Result<SymbolIdentity, RiftError> {
+    let invalid =
+        |field| failure::request_invalid("validate_request", field, "field failed validation");
+    let identity = SymbolIdentity::parse(id.as_str())?;
+    match identity.owner() {
+        SymbolOwner::Package { .. } => {}
+        SymbolOwner::Runtime { .. } if registry.is_none() => {}
+        SymbolOwner::Runtime { .. } => return Err(invalid("registry")),
+        _ => return Err(invalid(id_field)),
+    }
+    if revision.is_some_and(|revision| !revision.answers_for_symbol(&identity, registry)) {
+        return Err(invalid("revision"));
+    }
+    Ok(identity)
+}
+
 fn valid_result(
     request: &GetSymbolParams,
     result: &GetSymbolResult,
     source_bytes_max: usize,
 ) -> bool {
-    if !result.is_valid_for(&request.id) {
+    if !result.is_valid_for_request(request) {
         return false;
     }
     let Ok(identity) = SymbolIdentity::parse(request.id.as_str()) else {
         return false;
     };
-    let owner = identity.owner();
     let answered = result.revision();
     let other_release = answered
         .zip(request.revision.as_ref())
@@ -172,16 +178,26 @@ fn valid_result(
     if other_release {
         return false;
     }
-    let version = answered.and_then(|revision| revision.release_version());
     match result {
         GetSymbolResult::Found {
             symbol,
+            revision,
             declarations,
             pagination,
             history,
             documentation,
             ..
         } => {
+            let RevisionPoint::Release(owner, version) = revision.point() else {
+                return false;
+            };
+            let registry = symbol.registry.as_ref();
+            if registry.is_some() != matches!(owner, SymbolOwner::Package { .. })
+                || !revision.answers_for_symbol(&identity, registry)
+            {
+                return false;
+            }
+            let version = Some(version);
             super::validate_pagination(
                 pagination,
                 request.max_results,

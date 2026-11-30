@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use rift_core::{ContributionOrigin, ProjectPath, SourceUnitId, SymbolId};
 use rift_protocol::{
-    identity::SymbolIdentity,
+    identity::{SymbolAddressOwner, SymbolIdentity, SymbolOwner},
     read::{PackageIdentity, SourceKind, SourceLocation},
 };
 use rift_syntax::{
@@ -15,6 +15,15 @@ use crate::{ExactPackageInput, ExactPackageLimits, PackageSource};
 type PathStates = BTreeMap<rift_protocol::read::ProjectPath, Option<crate::ArchiveMemberKind>>;
 
 const TYPES: &str = r#"{"name":"prettier","version":"3.8.5","types":"./index.d.ts"}"#;
+
+fn npm_package(name: &str, version: &str) -> PackageIdentity {
+    PackageIdentity {
+        manager: "npm".to_owned(),
+        registry: "npmjs.org".to_owned(),
+        name: name.to_owned(),
+        version: version.to_owned(),
+    }
+}
 
 #[test]
 fn selected_conditions_keep_runtime_and_types_projections_separate() {
@@ -86,20 +95,10 @@ fn prepared_observed(
     languages: Option<&[ShippedLanguage]>,
     observed: Option<&PathStates>,
 ) -> super::PreparedNamespace {
-    let owner =
-        SymbolIdentity::parse("rift://symbol/npm/npmjs.org/prettier/typescript/prettier/format")
-            .expect("exact package owner")
-            .owner()
-            .clone();
+    let package = npm_package("prettier", "3.8.5");
+    let owner = package.owner().expect("exact package owner");
     let origin = ContributionOrigin::new(
-        Some(SourceLocation::Dependency {
-            package: PackageIdentity {
-                manager: "npm".to_owned(),
-                registry: "npmjs.org".to_owned(),
-                name: "prettier".to_owned(),
-                version: "3.8.5".to_owned(),
-            },
-        }),
+        Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,
     )
     .expect("captured package origin");
@@ -210,9 +209,9 @@ fn in_path_module(anchors: &BTreeMap<String, SymbolId>, module: &str) -> bool {
         && anchors.values().all(|identity| {
             SymbolIdentity::parse(identity.as_str())
                 .expect("canonical identity")
-                .qualified_path()
-                .first()
-                .is_some_and(|first| first == module)
+                .path()
+                .specifier()
+                == module
         })
 }
 
@@ -225,11 +224,11 @@ fn captured_types_root_and_container_members_have_defining_module_names() {
     );
     assert_eq!(
         found["format"].as_str(),
-        "rift://symbol/npm/npmjs.org/prettier/typescript/prettier/format"
+        "rift://symbol/npm/prettier/typescript/prettier#format"
     );
     assert_eq!(
         found["SemVer.format"].as_str(),
-        "rift://symbol/npm/npmjs.org/prettier/typescript/prettier/SemVer/format"
+        "rift://symbol/npm/prettier/typescript/prettier#SemVer/format"
     );
     assert_ne!(found["format"], found["SemVer.format"]);
 }
@@ -272,11 +271,11 @@ fn javascript_export_alias_keeps_defining_name_and_container_separate() {
     let found = &found["index.mjs"];
     assert_eq!(
         found["format2"].as_str(),
-        "rift://symbol/npm/npmjs.org/prettier/javascript/prettier/format2"
+        "rift://symbol/npm/prettier/javascript/prettier#format2"
     );
     assert_eq!(
         found["SemVer.format"].as_str(),
-        "rift://symbol/npm/npmjs.org/prettier/javascript/prettier/SemVer/format"
+        "rift://symbol/npm/prettier/javascript/prettier#SemVer/format"
     );
     assert!(
         !found.contains_key("format"),
@@ -308,8 +307,10 @@ fn explicit_alias_targets_the_defining_function_and_retains_its_export_range() {
     let target = SymbolIdentity::parse(binding.target.as_str()).expect("canonical target");
     assert_eq!(alias.owner(), target.owner());
     assert_eq!(alias.language(), target.language());
-    assert_eq!(alias.qualified_path(), ["prettier", "format"]);
-    assert_eq!(target.qualified_path(), ["prettier", "format2"]);
+    assert_eq!(alias.path().namespace(), ["prettier"]);
+    assert_eq!(target.path().namespace(), ["prettier"]);
+    assert_eq!(alias.path().declarations(), ["format"]);
+    assert_eq!(target.path().declarations(), ["format2"]);
     let start = usize::try_from(binding.binding.range.start).expect("export start");
     let end = usize::try_from(binding.binding.range.end).expect("export end");
     assert_eq!(&source[start..end], "export { format2 as format };");
@@ -343,19 +344,15 @@ fn typescript_overload_signatures_bind_one_function() {
     assert_eq!(found.len(), 3);
     assert_eq!(
         found["format"].as_str(),
-        "rift://symbol/npm/npmjs.org/prettier/typescript/prettier/format"
+        "rift://symbol/npm/prettier/typescript/prettier#format"
     );
     for ordinal in 0..2 {
         let key = format!("format.$overload#{ordinal}.value");
         let parameter = SymbolIdentity::parse(found[&key].as_str()).expect("scoped parameter");
+        assert_eq!(parameter.path().namespace(), ["prettier"]);
         assert_eq!(
-            parameter.qualified_path(),
-            [
-                "prettier",
-                "format",
-                &format!("$overload#{ordinal}"),
-                "value"
-            ]
+            parameter.path().declarations(),
+            ["format", &format!("$overload#{ordinal}"), "value"]
         );
     }
 }
@@ -365,8 +362,10 @@ fn competing_function_bodies_share_one_identity() {
     let source = "export function format() {}\nexport function format() {}";
     let found = one(TYPES, "index.d.ts", source);
     assert_eq!(found.len(), 1);
-    assert!(found.values().all(|identity| identity.as_str()
-        == "rift://symbol/npm/npmjs.org/prettier/typescript/prettier/format"));
+    assert_eq!(
+        found["format"].as_str(),
+        "rift://symbol/npm/prettier/typescript/prettier#format"
+    );
 }
 
 #[test]
@@ -380,9 +379,9 @@ fn members_of_a_repeated_container_take_its_one_path() {
     assert_eq!(
         identities,
         [
-            "rift://symbol/npm/npmjs.org/prettier/typescript/prettier/Tools",
-            "rift://symbol/npm/npmjs.org/prettier/typescript/prettier/Tools/a",
-            "rift://symbol/npm/npmjs.org/prettier/typescript/prettier/Tools/b",
+            "rift://symbol/npm/prettier/typescript/prettier#Tools",
+            "rift://symbol/npm/prettier/typescript/prettier#Tools/a",
+            "rift://symbol/npm/prettier/typescript/prettier#Tools/b",
         ]
         .into_iter()
         .collect(),
@@ -402,7 +401,8 @@ fn literal_occurrence_spelling_in_source_name_is_not_a_qualifier() {
         .find(|id| {
             SymbolIdentity::parse(id.as_str())
                 .expect("canonical identity")
-                .qualified_path()
+                .path()
+                .declarations()
                 .last()
                 .is_some_and(|name| name == "method~2")
         })
@@ -593,22 +593,25 @@ fn unknown_first_conditions_establish_every_published_entry_point() {
         )],
         &files,
     );
-    for (path, name, qualified) in [
-        ("index.d.cts", "ZodType", vec!["prettier", "ZodType"]),
+    for (path, name, module, declarations) in [
+        ("index.d.cts", "ZodType", "prettier", vec!["ZodType"]),
         (
             "index.d.cts",
             "ZodType.parse",
-            vec!["prettier", "ZodType", "parse"],
+            "prettier",
+            vec!["ZodType", "parse"],
         ),
         (
             "core/index.d.ts",
             "safeParse",
-            vec!["prettier/core", "safeParse"],
+            "prettier/core",
+            vec!["safeParse"],
         ),
     ] {
         let identity = SymbolIdentity::parse(found.anchors[path][name].as_str())
             .expect("published entry identity");
-        assert_eq!(identity.qualified_path(), qualified);
+        assert_eq!(identity.path().specifier(), module);
+        assert_eq!(identity.path().declarations(), declarations);
     }
     assert!(
         in_path_module(&found.anchors["src/index.ts"], "prettier/src/index.ts"),
@@ -805,7 +808,6 @@ fn prepared_project(
 
 #[test]
 fn captured_project_metadata_keeps_local_and_named_owners_distinct() {
-    use rift_protocol::identity::SymbolOwner;
     let local = prepared_project(&SymbolOwner::Local, Some(TYPES));
     let owner = SymbolOwner::NamedLocal {
         name: "cloud".to_owned(),
@@ -818,13 +820,12 @@ fn captured_project_metadata_keeps_local_and_named_owners_distinct() {
         SymbolIdentity::parse(local_id.as_str())
             .expect("local ID")
             .owner(),
-        &SymbolOwner::Local
+        &SymbolAddressOwner::Local
     );
-    assert_eq!(
+    assert!(
         SymbolIdentity::parse(named_id.as_str())
             .expect("named ID")
-            .owner(),
-        &owner
+            .matches_owner(&owner)
     );
 }
 
@@ -833,7 +834,7 @@ fn local_owner_without_captured_entry_metadata_uses_relative_module() {
     let result = prepared_project(&rift_protocol::identity::SymbolOwner::Local, None);
     assert_eq!(
         result.anchors["index.d.ts"]["format"].as_str(),
-        "rift://symbol/local/typescript/.%2Findex.d.ts/format"
+        "rift://symbol/local/typescript/@file/index.d.ts#format"
     );
     assert!(result.exports.is_empty());
     assert!(result.mappings.is_empty());
@@ -863,10 +864,8 @@ fn explicit_export_subpaths_establish_independent_captured_modules() {
     ] {
         let identity = SymbolIdentity::parse(found.anchors[path][name].as_str())
             .expect("captured export identity");
-        assert_eq!(
-            identity.qualified_path(),
-            &[module.to_owned(), name.to_owned()]
-        );
+        assert_eq!(identity.path().specifier(), module);
+        assert_eq!(identity.path().declarations(), &[name]);
     }
     assert!(!found.unresolved_exports);
 }
@@ -896,7 +895,8 @@ fn false_main_keeps_written_subpaths_without_guessing_an_entry() {
         let selected = prepared(language, &[("package.json", &target)], &files);
         let id = SymbolIdentity::parse(selected.anchors[entry]["run"].as_str())
             .expect("written subpath");
-        assert_eq!(id.qualified_path(), &["prettier/run", "run"]);
+        assert_eq!(id.path().specifier(), "prettier/run");
+        assert_eq!(id.path().declarations(), &["run"]);
         for metadata in [
             r#"{"name":"prettier","version":"3.8.5","main":false}"#,
             r#"{"name":"prettier","version":"3.8.5","main":true,"exports":{"./run":"./run.js"}}"#,
@@ -1000,7 +1000,7 @@ fn ambient_prepared(
     super::PreparedNamespace,
     std::sync::Arc<rift_syntax::SyntaxFacts>,
 ) {
-    use rift_protocol::{identity::SymbolOwner, read::RuntimeIdentity};
+    use rift_protocol::read::RuntimeIdentity;
     let path = ProjectPath::new("buffer.d.ts").expect("original path");
     let metadata_path = ProjectPath::new("package.json").expect("metadata path");
     let files = [PackageSource::new(&path, source)];
@@ -1064,11 +1064,10 @@ fn ambient_prepared(
     (super::prepare(&input, &selected), facts)
 }
 
-fn types_node_owner() -> rift_protocol::identity::SymbolOwner {
-    SymbolIdentity::parse("rift://symbol/npm/npmjs.org/@types/node/typescript/node:buffer/isUtf8")
-        .expect("exact declaration package owner")
+fn types_node_owner() -> SymbolOwner {
+    npm_package("@types/node", AMBIENT_RELEASE)
         .owner()
-        .clone()
+        .expect("declaration package owner")
 }
 
 #[test]
@@ -1097,9 +1096,10 @@ fn package_ambient_original_buffer_keeps_owner_ranges_and_unknown_entry() {
     assert_eq!(declaration.container.as_deref(), Some("\"node:buffer\""));
     let identity = &found.anchors["buffer.d.ts"][&declaration.qualified_name];
     let parsed = SymbolIdentity::parse(identity.as_str()).expect("Package ambient identity");
-    assert_eq!(parsed.owner(), &owner);
+    assert!(parsed.matches_owner(&owner));
     assert_eq!(parsed.language().name, "typescript");
-    assert_eq!(parsed.qualified_path(), ["node:buffer", "isUtf8"]);
+    assert_eq!(parsed.path().namespace(), ["node:buffer"]);
+    assert_eq!(parsed.path().declarations(), ["isUtf8"]);
     assert_eq!(
         facts.source_digest(),
         Some(&rift_core::FileDigest::of(source.as_bytes()))
@@ -1150,11 +1150,10 @@ fn package_ambient_requires_metadata_and_local_declarations_keep_their_owner() {
         assert!(facts.symbols().iter().any(|symbol| symbol.name == "isUtf8"));
         if owner.is_local() {
             let identity = &found.anchors["buffer.d.ts"]["\"node:buffer\".isUtf8"];
-            assert_eq!(
+            assert!(
                 SymbolIdentity::parse(identity.as_str())
                     .expect("local declaration")
-                    .owner(),
-                &owner
+                    .matches_owner(&owner)
             );
         } else {
             assert!(found.anchors.is_empty(), "{owner:?}");
@@ -1206,7 +1205,8 @@ fn package_ambient_module_keeps_id_with_malformed_members() {
         );
         let identity =
             SymbolIdentity::parse(anchors["\"node:buffer\""].as_str()).expect("module identity");
-        assert_eq!(identity.qualified_path(), ["node:buffer"]);
+        assert_eq!(identity.path().namespace(), ["node:buffer"]);
+        assert!(identity.path().declarations().is_empty());
     }
 }
 
@@ -1270,19 +1270,10 @@ fn commonjs_observed(
     super::PreparedNamespace,
     Vec<std::sync::Arc<rift_syntax::SyntaxFacts>>,
 ) {
-    let owner = SymbolIdentity::parse("rift://symbol/npm/npmjs.org/react/javascript/react/open")
-        .expect("captured package owner")
-        .owner()
-        .clone();
+    let package = npm_package("react", "19.3.0");
+    let owner = package.owner().expect("captured package owner");
     let origin = ContributionOrigin::new(
-        Some(SourceLocation::Dependency {
-            package: PackageIdentity {
-                manager: "npm".to_owned(),
-                registry: "npmjs.org".to_owned(),
-                name: "react".to_owned(),
-                version: "19.3.0".to_owned(),
-            },
-        }),
+        Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,
     )
     .expect("original package origin");
@@ -1682,8 +1673,10 @@ fn entry_files_observed(
                 .get(*path)
                 .and_then(|anchors| anchors.get("load"))
                 .is_some_and(|identity| {
-                    SymbolIdentity::parse(identity.as_str())
-                        .is_ok_and(|identity| identity.qualified_path() == ["prettier", "load"])
+                    SymbolIdentity::parse(identity.as_str()).is_ok_and(|identity| {
+                        identity.path().namespace() == ["prettier"]
+                            && identity.path().declarations() == ["load"]
+                    })
                 })
         })
         .map(|(path, _)| (*path).to_owned())
@@ -2015,19 +2008,10 @@ fn observed_declarations(
     files: &[(&str, &str)],
     observed: &[(&str, &[&str], bool)],
 ) -> super::PreparedNamespace {
-    let owner = SymbolIdentity::parse("rift://symbol/npm/npmjs.org/react/javascript/react/load")
-        .expect("package owner")
-        .owner()
-        .clone();
+    let package = npm_package("react", "19.3.0");
+    let owner = package.owner().expect("package owner");
     let origin = ContributionOrigin::new(
-        Some(SourceLocation::Dependency {
-            package: PackageIdentity {
-                manager: "npm".to_owned(),
-                registry: "npmjs.org".to_owned(),
-                name: "react".to_owned(),
-                version: "19.3.0".to_owned(),
-            },
-        }),
+        Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,
     )
     .expect("package origin");
@@ -2315,17 +2299,18 @@ fn export_arrays_keep_the_first_proven_entry_owner() {
             &files,
             Some(&sources),
         );
-        for (path, declaration, qualified) in [
-            (script, "select", vec!["prettier", "select"]),
-            (
-                declared,
-                "select.label",
-                vec!["prettier", "select", "label"],
-            ),
+        for (path, declaration, members) in [
+            (script, "select", vec!["select"]),
+            (declared, "select.label", vec!["select", "label"]),
         ] {
             let identity = SymbolIdentity::parse(found.anchors[path][declaration].as_str())
                 .expect("published entry identity");
-            assert_eq!(identity.qualified_path(), qualified, "{exports} {path}");
+            assert_eq!(
+                identity.path().namespace(),
+                ["prettier"],
+                "{exports} {path}"
+            );
+            assert_eq!(identity.path().declarations(), members, "{exports} {path}");
         }
         for (path, _) in files {
             if path == script || path == declared {
@@ -2391,7 +2376,7 @@ fn export_subpaths_of_one_file_keep_one_module() {
         (
             r#"{"./b":{"import":"./a.js"},"./a":{"import":"./a.js"}}"#,
             "a.js",
-            Some("prettier%2Fa"),
+            Some("prettier/a"),
             false,
         ),
         (
@@ -2409,7 +2394,7 @@ fn export_subpaths_of_one_file_keep_one_module() {
         (
             r#"{"./sub":{"require":"./s.cjs","import":"./s.mjs"}}"#,
             "s.mjs",
-            Some("prettier%2Fsub"),
+            Some("prettier/sub"),
             false,
         ),
     ] {
@@ -2420,9 +2405,12 @@ fn export_subpaths_of_one_file_keep_one_module() {
         let (modules, unresolved_exports) = published_modules(exports, &files);
         let held = modules
             .iter()
-            .map(|(module, paths)| (module.rsplit('/').next().expect("module"), paths.as_slice()))
+            .map(|(module, paths)| {
+                let identity = SymbolIdentity::parse(module).expect("published module");
+                (identity.path().specifier(), paths.as_slice())
+            })
             // The other file of a dual entry is named by its path.
-            .filter(|row| *row != ("prettier%2Fs.cjs", ["s.cjs".to_owned()].as_slice()))
+            .filter(|(module, paths)| module != "prettier/s.cjs" || *paths != ["s.cjs"])
             .collect::<Vec<_>>();
         assert_eq!(
             held.len() < modules.len(),
@@ -2430,7 +2418,11 @@ fn export_subpaths_of_one_file_keep_one_module() {
             "{exports} {modules:?}"
         );
         match expected {
-            Some(module) => assert_eq!(held, [(module, [path.to_owned()].as_slice())], "{exports}"),
+            Some(module) => assert_eq!(
+                held,
+                [(module.to_owned(), [path.to_owned()].as_slice())],
+                "{exports}"
+            ),
             None => assert!(held.is_empty(), "{exports}"),
         }
         if unresolved {

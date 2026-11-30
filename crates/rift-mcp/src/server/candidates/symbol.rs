@@ -25,7 +25,9 @@ impl RiftMcp {
             owner.owner(),
             SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
         ) {
-            return self.global_mcp_symbol(exact, &sections).await;
+            return self
+                .global_mcp_symbol(owner.owner(), exact, &sections)
+                .await;
         }
         let git = exact
             .revision
@@ -77,15 +79,14 @@ impl RiftMcp {
             .accepted_for_tool(super::wire::ErrorPhase::Read)?;
         let configuration = resolved.published.configuration.global_configuration();
         let mut selected = params.clone();
-        if selected.revision.is_none() {
-            selected.revision = Some(&selected.symbol).and_then(|symbol| {
-                let identity = SymbolIdentity::parse(symbol.as_str()).ok()?;
-                crate::global::workspace_release(
-                    resolved.published.reads.dependency_context(),
-                    identity.owner(),
-                )
-            });
-        }
+        let identity = SymbolIdentity::parse(selected.symbol.as_str()).map_err(read_failure)?;
+        select_package_release(
+            &configuration.registries,
+            resolved.published.reads.dependency_context(),
+            identity.owner(),
+            &mut selected.registry,
+            &mut selected.revision,
+        );
         let client =
             within_deadline(deadline, "facets", self.global.client(&configuration)).await?;
         let facets =
@@ -97,6 +98,7 @@ impl RiftMcp {
 
     async fn global_mcp_symbol(
         &self,
+        owner: &rift_protocol::identity::SymbolAddressOwner,
         mut exact: ExactSymbolParams,
         sections: &SymbolSections,
     ) -> Result<Json<GetSymbolResult>, super::ToolFailure> {
@@ -109,16 +111,13 @@ impl RiftMcp {
             .configuration
             .accepted_for_tool(super::wire::ErrorPhase::Read)?;
         let configuration = resolved.published.configuration.global_configuration();
-        if exact.revision.is_none() {
-            exact.revision = SymbolIdentity::parse(exact.id.as_str())
-                .ok()
-                .and_then(|identity| {
-                    crate::global::workspace_release(
-                        resolved.published.reads.dependency_context(),
-                        identity.owner(),
-                    )
-                });
-        }
+        select_package_release(
+            &configuration.registries,
+            resolved.published.reads.dependency_context(),
+            owner,
+            &mut exact.registry,
+            &mut exact.revision,
+        );
 
         let client =
             within_deadline(deadline, "get_symbol", self.global.client(&configuration)).await?;
@@ -136,6 +135,23 @@ impl RiftMcp {
             .await;
         }
         Ok(Json(answer))
+    }
+}
+
+fn select_package_release(
+    defaults: &rift_protocol::configuration::RegistryConfiguration,
+    context: &rift_dependency::DependencyContext,
+    owner: &rift_protocol::identity::SymbolAddressOwner,
+    registry: &mut Option<rift_protocol::identity::Registry>,
+    revision: &mut Option<rift_protocol::revision::Revision>,
+) {
+    if revision.is_none()
+        && let SymbolOwner::Package { manager, .. } = owner
+    {
+        if registry.is_none() {
+            *registry = defaults.for_manager(manager);
+        }
+        *revision = crate::global::workspace_release(context, owner, registry.as_ref());
     }
 }
 
@@ -182,9 +198,37 @@ mod tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+    #[test]
+    fn exact_reads_use_the_configured_registry_when_unselected() -> TestResult {
+        use rift_protocol::configuration::RegistryConfiguration;
+        use rift_protocol::identity::Registry;
+
+        let package = SymbolIdentity::parse("rift://symbol/npm/example/typescript/example#parse")?;
+        let context = rift_dependency::DependencyContext::default();
+        let configured = Registry::parse("registry.example/team")?;
+        let explicit = Registry::parse("npmjs.org")?;
+        let defaults = RegistryConfiguration {
+            npm: Some(configured.clone()),
+            ..RegistryConfiguration::default()
+        };
+        for (mut registry, expected) in [(None, configured), (Some(explicit.clone()), explicit)] {
+            let mut revision = None;
+            select_package_release(
+                &defaults,
+                &context,
+                package.owner(),
+                &mut registry,
+                &mut revision,
+            );
+            assert_eq!(registry, Some(expected));
+            assert!(revision.is_none());
+        }
+        Ok(())
+    }
+
     fn request() -> TestResult<GetSymbolParams> {
         Ok(serde_json::from_value(json!({
-            "id": "rift://symbol/local/typescript/.%2Findex.ts/known",
+            "id": "rift://symbol/local/typescript/@file/index.ts#known",
             "exclude": ["documentation"]
         }))?)
     }
@@ -295,7 +339,7 @@ mod tests {
         assert_eq!(
             edges
                 .iter()
-                .filter(|edge| edge.kind.0 == "calls" && edge.symbol.as_str().ends_with("/helper"))
+                .filter(|edge| edge.kind.0 == "calls" && edge.symbol.as_str().ends_with("#helper"))
                 .count(),
             1,
             "repeated calls share a target and kind: {edges:#?}"
@@ -303,7 +347,7 @@ mod tests {
         assert!(
             edges.iter().any(|edge| edge.kind.0 == "calls"
                 && edge.direction == rift_protocol::read::TraversalDirection::Incoming
-                && edge.symbol.as_str().ends_with("/caller")),
+                && edge.symbol.as_str().ends_with("#caller")),
             "{edges:#?}"
         );
 
@@ -315,13 +359,13 @@ mod tests {
         assert!(
             edges.iter().any(|edge| edge.kind.0 == "calls"
                 && edge.direction == rift_protocol::read::TraversalDirection::Outgoing
-                && edge.symbol.as_str().ends_with("/helper")),
+                && edge.symbol.as_str().ends_with("#helper")),
             "{edges:#?}"
         );
         assert!(
             !edges
                 .iter()
-                .any(|edge| edge.symbol.as_str().ends_with("/caller")),
+                .any(|edge| edge.symbol.as_str().ends_with("#caller")),
             "{edges:#?}"
         );
         Ok(())

@@ -12,6 +12,7 @@ Use `revision` to read a commit or release, or to pin the served working tree.
 Parameters:
 
 - `symbol` (required) - The symbol whose declarations the server reads.
+- `registry` - Defining registry of a package symbol.
 - `max_results` - Results per page, at most 100.
 - `page` - The 1-based page to read.
 - `revision` - The revision to read.
@@ -39,7 +40,8 @@ discover identities and `facets` to read syntax structure.
 
 Parameters:
 
-- `id` (required) - Canonical identity.
+- `id` (required) - Canonical symbol address.
+- `registry` - Selects the defining registry of a package symbol.
 - `include` - Sections to add to the default `documentation`, `source`, and `edges` selections.
 - `exclude` - Sections to remove after applying the defaults and `include`.
 - `revision` - Selects a commit, release, or served tree.

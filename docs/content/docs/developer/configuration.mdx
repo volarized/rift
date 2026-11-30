@@ -599,6 +599,29 @@ It logs `package_absent` for a package with no collected release, or `package_re
 for a declared requirement. A package no public registry serves - a path outside the workspace,
 a git repository, a private registry, or a URL - stays local and the server logs `package_unavailable`.
 
+### Package registry defaults
+
+`[global.registries]` selects the defining endpoint used when a package search entry or exact
+symbol read omits its registry. Each key is optional. Cargo defaults to `crates.io`, npm to
+`npmjs.org`, and PyPI to `pypi.org`. Specify a canonical authority and optional path, such as
+`registry.example/npm`.
+
+```toml
+[global.registries]
+npm = "registry.example/npm"
+
+[profiles.docs]
+root = "docs"
+
+[profiles.docs.registries]
+npm = "registry.example/docs"
+```
+
+`RIFT_GLOBAL_REGISTRIES_CARGO`, `RIFT_GLOBAL_REGISTRIES_NPM`, and
+`RIFT_GLOBAL_REGISTRIES_PYPI` override the corresponding root keys. A profile's explicit
+endpoint takes precedence over the root value. The profile inherits the other root endpoints.
+An explicit read selector takes precedence over configuration.
+
 ## Languages and LSP
 
 <VersionBadge version="v0.0.25" />
@@ -815,7 +838,7 @@ each source once.
 <VersionBadge version="v0.0.72" />
 
 Search selects the profile with `scope: "local:docs"`. Its symbol identities carry the
-`local:docs` owner, for example `rift://symbol/local:docs/typescript/page/beacon`.
+`local:docs` owner, for example `rift://symbol/local:docs/typescript/@file/page.ts#beacon`.
 The primary project's symbols keep the `local` owner. A ranked search with `:scope "all"` in `SERVICE :search`
 includes the primary project, profiles, registered [extra projects](#extra-projects) with their
 profiles, and global facts.
@@ -880,7 +903,7 @@ The connection then accepts these scopes:
 | `all` | Every scope above and global facts |
 
 Symbols carry the same owner as the scope that serves them, for example
-`rift://symbol/local@web:docs/typescript/page/beacon`. A scope naming a project or profile the
+`rift://symbol/local@web:docs/typescript/@file/page.ts#beacon`. A scope naming a project or profile the
 connection did not register, such as `local@web:api`, fails with `parameter_invalid` listing the
 accepted scopes.
 

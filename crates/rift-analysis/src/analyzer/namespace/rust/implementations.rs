@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::SymbolId;
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::{SymbolIdentity, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{ByteRange, StaticBindingKind, StaticFacts, SyntaxSymbol};
 
@@ -37,6 +37,7 @@ struct Declared {
     nominal: bool,
     /// Whether the configuration admits one of them.
     admitted: bool,
+    path: SymbolPath,
 }
 
 /// Counts the declarations, bindings, and path steps one placement pass reads.
@@ -82,7 +83,7 @@ pub(super) fn place(
         let Some(anchors) = anchors.get_mut(file) else {
             continue;
         };
-        if let Some(moved) = moved_anchors(input, anchors, name, &owner) {
+        if let Some(moved) = moved_anchors(anchors, name, &owner) {
             anchors.extend(moved);
         }
     }
@@ -90,15 +91,12 @@ pub(super) fn place(
 
 /// The identities of `name` and its members under `owner`, or none when one is invalid.
 fn moved_anchors(
-    input: &NamespaceInput<'_>,
     anchors: &BTreeMap<String, SymbolId>,
     name: &str,
-    owner: &[String],
+    owner: &SymbolPath,
 ) -> Option<Vec<(String, SymbolId)>> {
-    let depth = SymbolIdentity::parse(anchors.get(name)?.as_str())
-        .ok()?
-        .qualified_path()
-        .len();
+    let implementation = SymbolIdentity::parse(anchors.get(name)?.as_str()).ok()?;
+    let depth = implementation.path().declarations().len();
     let member = format!("{name}::");
     std::iter::once(name)
         .chain(
@@ -109,11 +107,11 @@ fn moved_anchors(
         )
         .map(|key| {
             let previous = SymbolIdentity::parse(anchors.get(key)?.as_str()).ok()?;
-            let mut path = owner.to_vec();
-            path.extend_from_slice(previous.qualified_path().get(depth..)?);
-            let identity =
-                SymbolIdentity::new(input.owner().clone(), previous.language().clone(), path)
-                    .ok()?;
+            let mut declarations = owner.declarations().to_vec();
+            declarations.extend_from_slice(previous.path().declarations().get(depth..)?);
+            let identity = previous
+                .with_path(owner.with_declarations(declarations))
+                .ok()?;
             Some((
                 key.to_owned(),
                 SymbolId::new(identity.wire_identity()).ok()?,
@@ -130,7 +128,7 @@ fn placements<'source>(
     modules: &Modules<'_, '_>,
     anchors: &Anchors,
     budget: &mut Budget,
-) -> Option<Vec<(&'source str, &'source str, Vec<String>)>> {
+) -> Option<Vec<(&'source str, &'source str, SymbolPath)>> {
     let mut files = Vec::new();
     for file in selected {
         let path = file.path.as_str();
@@ -154,7 +152,7 @@ fn placements<'source>(
     let mut placed = Vec::new();
     for (file, facts, module, anchors) in &files {
         let written = WrittenOwners::new(file, facts, module, budget)?;
-        let mut owners = BTreeMap::<&str, Option<Vec<String>>>::new();
+        let mut owners = BTreeMap::<&str, Option<SymbolPath>>::new();
         let items = module_items(file)
             .map(|symbol| symbol.item_range)
             .collect::<BTreeSet<_>>();
@@ -183,7 +181,7 @@ fn placements<'source>(
         placed.extend(owners.into_iter().filter_map(|(name, owner)| {
             let owner = owner?;
             let previous = SymbolIdentity::parse(anchors.get(name)?.as_str()).ok()?;
-            (previous.qualified_path() != owner).then(|| (file.path.as_str(), name, owner))
+            (previous.path() != &owner).then(|| (file.path.as_str(), name, owner))
         }));
     }
     Some(placed)
@@ -276,9 +274,13 @@ impl Types {
         self.declare_module(module.to_vec(), modules.file(file));
         for symbol in module_items(file) {
             budget.charge(1)?;
-            let Some(path) = anchored_path(anchors, &symbol.qualified_name) else {
+            let Some(identity) = anchors
+                .get(&symbol.qualified_name)
+                .and_then(|id| SymbolIdentity::parse(id.as_str()).ok())
+            else {
                 continue;
             };
+            let path = identity.qualified_path().to_vec();
             if symbol.kind == "module" {
                 if let Some(body) = symbol.body_range {
                     scopes.insert(body, path.clone());
@@ -300,8 +302,9 @@ impl Types {
             let declared = self.declared.entry(path).or_insert(Declared {
                 nominal,
                 admitted: false,
+                path: identity.path().clone(),
             });
-            declared.nominal &= nominal;
+            declared.nominal &= nominal && &declared.path == identity.path();
             declared.admitted |= admitted == Some(true);
         }
         let bindings = facts
@@ -367,7 +370,7 @@ impl Types {
     }
 
     /// The path of the one type `path` names, followed through the modules' import bindings.
-    fn named(&self, mut path: Vec<String>, budget: &mut Budget) -> Option<Vec<String>> {
+    fn named(&self, mut path: Vec<String>, budget: &mut Budget) -> Option<SymbolPath> {
         for _ in 0..IMPORTS_MAX {
             budget.charge(path.len())?;
             // The longest bound prefix is the innermost module that imports the next name.
@@ -382,7 +385,7 @@ impl Types {
                 let competes = !declared.admitted
                     && (bound.is_some()
                         || (1..path.len()).any(|length| self.globs.contains(&path[..length])));
-                return (declared.nominal && !competes).then_some(path);
+                return (declared.nominal && !competes).then(|| declared.path.clone());
             }
             let length = bound?;
             if self.modules.get(&path[..length]) == Some(&None) {

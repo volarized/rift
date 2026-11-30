@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ConfigurationViolation, ExecutionConfiguration, LanguageConfiguration, LspConfiguration,
-    WorkspaceConfiguration,
+    RegistryConfiguration, WorkspaceConfiguration,
 };
 use crate::dependencies::DependenciesConfiguration;
 use crate::identity::valid_registration_name;
@@ -32,6 +32,9 @@ pub struct ProfileConfiguration {
     /// Dependency settings for this folder. Absence inherits the root settings.
     #[serde(default)]
     pub dependencies: Option<DependenciesConfiguration>,
+    /// Defining registry defaults that override the root endpoints for this profile.
+    #[serde(default)]
+    pub registries: RegistryConfiguration,
     /// Execution bounds for this folder. Absence inherits the root settings.
     #[serde(default)]
     pub execution: Option<ExecutionConfiguration>,
@@ -102,6 +105,7 @@ impl WorkspaceConfiguration {
         selected.source = profile.source.clone();
         selected.languages.clone_from(&profile.languages);
         selected.lsp.extend(profile.lsp.clone());
+        selected.global.registries = self.global.registries.with_overrides(&profile.registries);
         if let Some(dependencies) = &profile.dependencies {
             selected.dependencies.clone_from(dependencies);
         }

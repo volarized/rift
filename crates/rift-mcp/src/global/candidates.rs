@@ -249,7 +249,10 @@ mod tests {
         let id = rift_protocol::identity::SymbolIdentity::new(
             rift_protocol::identity::SymbolOwner::Local,
             serde_json::from_value(serde_json::json!("rust")).expect("language"),
-            vec!["fixture".to_owned(), "beacon".to_owned()],
+            rift_protocol::identity::SymbolPath::declaration(
+                vec!["fixture".into()],
+                vec!["beacon".into()],
+            ),
         )
         .expect("modeled logical identity")
         .wire_identity();

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::RiftError;
 use rift_protocol::{
-    identity::SymbolOwner,
+    identity::{SymbolIdentity, SymbolOwner},
     read::{EdgeKind, SymbolId, SymbolKind},
 };
 use rift_syntax::{ByteRange, SyntaxSymbol};
@@ -40,7 +40,13 @@ impl Records {
                 row.syntax_element_kind.as_deref(),
                 Some("arrow_function" | "function_expression")
             ) && row.source_complete
-                && row.symbol.as_str().contains("/$callback%23")
+                && SymbolIdentity::parse(row.symbol.as_str()).is_ok_and(|identity| {
+                    identity
+                        .path()
+                        .declarations()
+                        .last()
+                        .is_some_and(|name| name.starts_with("$callback#"))
+                })
             {
                 callbacks
                     .entry((row.unit.clone(), range))

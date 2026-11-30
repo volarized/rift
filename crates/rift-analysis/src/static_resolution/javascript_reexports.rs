@@ -142,7 +142,7 @@ impl CommonJsModules<'_> {
         let Some(module_identity) = identity_for(
             input.owner(),
             imported.document.facts.language(),
-            vec![label.clone()],
+            rift_protocol::identity::SymbolPath::module_specifier(&label, Vec::new()),
         ) else {
             return;
         };
@@ -606,9 +606,10 @@ fn export_identity(file: &File<'_>, name: &str, prepared: &PreparedNamespace) ->
     }
     let source = module_id(file.document, prepared)?;
     let source = SymbolIdentity::parse(source.as_str()).ok()?;
-    let mut path = source.qualified_path().to_vec();
-    path.push(name.to_owned());
-    let identity = identity_for(source.owner(), source.language(), path)?;
+    let identity = source
+        .with_path(source.path().clone().child(name.to_owned()))
+        .ok()?;
+    let identity = SymbolId::new(identity.wire_identity()).ok()?;
     if prepared
         .anchors
         .get(file.document.path.as_str())?
@@ -623,7 +624,7 @@ fn export_identity(file: &File<'_>, name: &str, prepared: &PreparedNamespace) ->
 fn identity_for(
     owner: &SymbolOwner,
     language: &rift_protocol::read::Language,
-    path: Vec<String>,
+    path: rift_protocol::identity::SymbolPath,
 ) -> Option<SymbolId> {
     let identity = SymbolIdentity::new(owner.clone(), language.clone(), path).ok()?;
     SymbolId::new(identity.wire_identity()).ok()

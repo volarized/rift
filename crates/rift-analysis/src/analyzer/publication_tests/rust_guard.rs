@@ -24,7 +24,7 @@ impl Table {
 const TUPLE: &str = "impl Table { pub fn tuple(&mut self) { let _owner = guard((0, self), |(index, entry)| { *index += 1; entry.reset() }); } }\n";
 const INHERENT: &str = "impl<T, F: FnMut(&mut T)> Guard<T, F> { fn fill(&mut self) {} }\n";
 const DEREF_MUT: &str = "impl<T, F: FnMut(&mut T)> DerefMut for Guard<T, F> { fn deref_mut(&mut self) -> &mut T { &mut self.value } }\n";
-const PREFIX: &str = "rift://symbol/cargo/crates.io/beacon/rust/beacon";
+const PREFIX: &str = "rift://symbol/cargo/beacon/rust/beacon";
 
 fn analyze(source: &str) -> PackageAnalysis {
     fixture::package_result_with_metadata(
@@ -56,7 +56,7 @@ fn member_pair(source: &str, caller: &str, site: &str, target: Option<&str>) {
             .iter()
             .any(|call| call.range.start == start && call.range.end == end)
     );
-    let caller = format!("{PREFIX}/{caller}");
+    let caller = format!("{PREFIX}#{caller}");
     for (kind, end) in [(EdgeKind::Calls, end), (EdgeKind::Reads, end - 2)] {
         let range = TextRange { start, end };
         let complete = |edge: &rift_protocol::index::StoredEdge| {
@@ -83,7 +83,7 @@ fn member_pair(source: &str, caller: &str, site: &str, target: Option<&str>) {
                 unreachable!()
             };
             assert_eq!(edge.from.as_str(), caller);
-            assert_eq!(edge.to.as_str(), format!("{PREFIX}/{target}"));
+            assert_eq!(edge.to.as_str(), format!("{PREFIX}#{target}"));
             assert_eq!(
                 (edge.provider, edge.derivation),
                 (EdgeProvider::Static, EdgeDerivation::Resolution)

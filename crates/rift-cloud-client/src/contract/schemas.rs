@@ -424,6 +424,10 @@ fn search() -> [(&'static str, Value); 8] {
                         "$ref": "#/components/schemas/EdgeInclude",
                         "description": "Optional fields to include. An omitted member is `false`.",
                     },
+                    "registry": {
+                        "description": "Selects package results from one registry or any registry in a list.",
+                        "$ref": "#/components/schemas/RegistryFilter",
+                    },
                     "packages": {
                         "description": "Selected exact package versions. Omitted or empty, use the newest collected stable version of each package, or its newest prerelease when no stable version is collected.",
                         "items": { "$ref": "#/components/schemas/PackageIdentity" },
@@ -726,6 +730,10 @@ fn patterns() -> [(&'static str, Value); 4] {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": SEARCH_PATTERN_CHARS_MAX,
+                    },
+                    "registry": {
+                        "description": "Selects package results from one registry or any registry in a list.",
+                        "$ref": "#/components/schemas/RegistryFilter",
                     },
                     "packages": {
                         "description": "Selected exact package versions. Omitted or empty, use the newest collected stable version of each package, or its newest prerelease when no stable version is collected.",

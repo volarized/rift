@@ -95,7 +95,7 @@ const TYPESCRIPT_PACKAGE: (&str, &str) = (
     include_str!("fixtures/engine_facts/typescript/package.json"),
 );
 #[cfg(unix)]
-const TYPESCRIPT_OWNER: &str = "rift://symbol/local/typescript/.%2Fsrc%2F";
+const TYPESCRIPT_OWNER: &str = "rift://symbol/local/typescript/@file/src/";
 /// The live server's packages are installed into the workspace and left out of the index.
 #[cfg(unix)]
 const TYPESCRIPT_LIVE_SOURCES: &str = "[source]\nexclude = [\"node_modules/**\"]\n";
@@ -112,7 +112,7 @@ const RUST_FILES: &[(&str, &str)] = &[
         include_str!("fixtures/engine_facts/rust/src/lib.rs"),
     ),
 ];
-const RUST_OWNER: &str = "rift://symbol/local/rust/fixture/";
+const RUST_OWNER: &str = "rift://symbol/local/rust/fixture#";
 #[cfg(unix)]
 const RUST_RECORDED: &str = include_str!("fixtures/engine_facts/rust/recorded.sh");
 const RUST_LIVE: &str =
@@ -337,24 +337,24 @@ async fn python_embedded_engine_adds_facts_to_the_static_answer() -> TestResult 
     assert!(static_facts.structural["imports"].contains(&module_import));
     assert!(static_facts.pairs("references").contains(&module_import));
     for (from, to) in [
-        ("main/each", "shapes/Square/area"),
-        ("main/chained", "shapes/Circle/area"),
+        ("main#each", "shapes#Square/area"),
+        ("main#chained", "shapes#Circle/area"),
     ] {
         assert_eq!(engine.providers("calls", from, to), ["engine"]);
         assert_eq!(engine.providers("references", from, to), ["engine"]);
     }
     assert_eq!(
-        engine.providers("calls", "main/each", "shapes/Square"),
+        engine.providers("calls", "main#each", "shapes#Square"),
         ["engine", "static"],
         "a call both analyses establish names both"
     );
-    for class in ["shapes/Square", "shapes/Circle"] {
+    for class in ["shapes#Square", "shapes#Circle"] {
         assert_eq!(
-            engine.providers("extends", class, "shapes/Shape"),
+            engine.providers("extends", class, "shapes#Shape"),
             ["engine", "static"]
         );
         assert_eq!(
-            engine.providers("hasType", class, "shapes/Shape"),
+            engine.providers("hasType", class, "shapes#Shape"),
             ["engine", "static"]
         );
     }
@@ -390,10 +390,10 @@ async fn typescript_recorded_server_adds_facts_to_the_static_answer() -> TestRes
     );
     assert_more(&counts, &["calls", "references", "hasType"]);
     for (from, to) in [
-        ("main.ts/total", "shapes.ts/Square/area"),
-        ("main.ts/each", "shapes.ts/Square/area"),
-        ("main.ts/lookup", "shapes.ts/Circle/area"),
-        ("main.ts/mapped", "shapes.ts/Circle/area"),
+        ("main.ts#total", "shapes.ts#Square/area"),
+        ("main.ts#each", "shapes.ts#Square/area"),
+        ("main.ts#lookup", "shapes.ts#Circle/area"),
+        ("main.ts#mapped", "shapes.ts#Circle/area"),
     ] {
         assert_eq!(engine.providers("calls", from, to), ["lsp"]);
         assert_eq!(
@@ -403,17 +403,17 @@ async fn typescript_recorded_server_adds_facts_to_the_static_answer() -> TestRes
         );
     }
     for (from, to) in [
-        ("main.ts/fallback", "shapes.ts/Square"),
-        ("main.ts/total/shape", "shapes.ts/Square"),
-        ("main.ts/each/shape", "shapes.ts/Square"),
-        ("shapes.ts/make", "shapes.ts/Square"),
-        ("shapes.ts/registry/circle", "shapes.ts/Circle"),
+        ("main.ts#fallback", "shapes.ts#Square"),
+        ("main.ts#total/shape", "shapes.ts#Square"),
+        ("main.ts#each/shape", "shapes.ts#Square"),
+        ("shapes.ts#make", "shapes.ts#Square"),
+        ("shapes.ts#registry/circle", "shapes.ts#Circle"),
     ] {
         assert_eq!(engine.providers("hasType", from, to), ["lsp"]);
     }
-    for class in ["shapes.ts/Square", "shapes.ts/Circle"] {
+    for class in ["shapes.ts#Square", "shapes.ts#Circle"] {
         assert_eq!(
-            engine.providers("implements", class, "shapes.ts/Shape"),
+            engine.providers("implements", class, "shapes.ts#Shape"),
             ["lsp", "static"]
         );
     }
@@ -511,8 +511,8 @@ async fn live_ty_server_adds_facts_to_the_static_answer() -> TestResult {
     let counts = assert_engine_rule(&static_facts, &engine, "lsp");
     assert_more(&counts, &["calls", "references"]);
     for (from, to) in [
-        ("main/each", "shapes/Square/area"),
-        ("main/chained", "shapes/Circle/area"),
+        ("main#each", "shapes#Square/area"),
+        ("main#chained", "shapes#Circle/area"),
     ] {
         assert_eq!(engine.providers("calls", from, to), ["lsp"]);
     }
@@ -551,9 +551,9 @@ async fn live_typescript_language_server_adds_facts_to_the_static_answer() -> Te
     let counts = assert_engine_rule(&static_facts, &engine, "lsp");
     assert_more(&counts, &["calls", "references", "hasType"]);
     for (from, to) in [
-        ("main.ts/total", "shapes.ts/Square/area"),
-        ("main.ts/lookup", "shapes.ts/Circle/area"),
-        ("main.ts/mapped", "shapes.ts/Circle/area"),
+        ("main.ts#total", "shapes.ts#Square/area"),
+        ("main.ts#lookup", "shapes.ts#Circle/area"),
+        ("main.ts#mapped", "shapes.ts#Circle/area"),
     ] {
         assert_eq!(engine.providers("calls", from, to), ["lsp"]);
     }

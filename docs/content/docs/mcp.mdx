@@ -259,12 +259,13 @@ later declarations. The server refuses a tree revision once the index serves ano
 
 <span id="get_symbol-scope" />
 
-A named local identity such as `rift://symbol/local@sdk/rust/docs_sdk/load_config` selects an
+A named local identity such as `rift://symbol/local@sdk/rust/docs_sdk#load_config` selects an
 extra project accepted by the connection.
 
-A package or runtime identity names an owner across releases. Discover it with
-`:scope "global"` and `:packages` inside `SERVICE :search`, then pass the identity and selected
-`revision` to `get_symbol`.
+A package or runtime identity names a symbol across releases. Use
+`:registry "npmjs.org"` inside `SERVICE :search` to select that registry. Pass the reported
+`id` and `revision` to `get_symbol`, or pass `id` and `registry` to select the package's
+defining registry.
 
 <ReadExample name="global-symbol-documentation" />
 
@@ -362,7 +363,7 @@ project code by adding `revision` to either tool. For example, this reads the fu
 
 ```json
 {
-  "id": "rift://symbol/local/rust/example_project/config/load_config",
+  "id": "rift://symbol/local/rust/example_project/config#load_config",
   "revision": "rift://revision/git/main"
 }
 ```

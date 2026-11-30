@@ -45,7 +45,7 @@ fn independently_placed_commonjs_keeps_binding_and_shorthand_property() {
             .expect("selected CommonJS file");
         assert!(unit.source_complete);
         assert_eq!(unit.source, COMMONJS);
-        for suffix in ["/apply", "/apply/keyed"] {
+        for suffix in ["#apply", "#apply/keyed"] {
             assert!(
                 publication
                     .declarations
@@ -98,7 +98,7 @@ fn independently_placed_commonjs_refuses_competing_binding() {
         publication
             .declarations
             .iter()
-            .any(|row| &row.unit == unit && row.symbol.as_str().ends_with("/apply/keyed"))
+            .any(|row| &row.unit == unit && row.symbol.as_str().ends_with("#apply/keyed"))
     );
 }
 

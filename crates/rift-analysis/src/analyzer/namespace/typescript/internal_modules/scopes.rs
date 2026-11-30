@@ -248,11 +248,12 @@ fn private_variable_declaration(symbol: &SyntaxSymbol) -> bool {
 
 fn local_group_identity(original: &SymbolId, ordinal: usize) -> Option<SymbolId> {
     let original = SymbolIdentity::parse(original.as_str()).ok()?;
-    let mut path = original.qualified_path().to_vec();
+    let mut path = original.path().declarations().to_vec();
     let name = path.last_mut()?;
     *name = format!("{name}#{ordinal}");
-    let identity =
-        SymbolIdentity::new(original.owner().clone(), original.language().clone(), path).ok()?;
+    let identity = original
+        .with_path(original.path().with_declarations(path))
+        .ok()?;
     SymbolId::new(identity.wire_identity()).ok()
 }
 
@@ -1276,11 +1277,12 @@ impl<'source> FileScopes<'source> {
             let Some(ordinal) = scopes.get(&scope) else {
                 continue;
             };
-            let mut path = module.qualified_path().to_vec();
-            path.push(format!("$scope#{ordinal}"));
-            path.push(symbol.name.clone());
-            if let Ok(identity) =
-                SymbolIdentity::new(module.owner().clone(), module.language().clone(), path)
+            let path = module
+                .path()
+                .clone()
+                .child(format!("$scope#{ordinal}"))
+                .child(symbol.name.clone());
+            if let Ok(identity) = module.with_path(path)
                 && let Ok(id) = SymbolId::new(identity.wire_identity())
             {
                 placed
@@ -1887,10 +1889,9 @@ fn returned_literal_owners<'source>(
 }
 
 fn literal_property_identity(owner: &SymbolIdentity, name: &str) -> Option<SymbolId> {
-    let mut path = owner.qualified_path().to_vec();
-    path.push(name.to_owned());
-    let identity =
-        SymbolIdentity::new(owner.owner().clone(), owner.language().clone(), path).ok()?;
+    let identity = owner
+        .with_path(owner.path().clone().child(name.to_owned()))
+        .ok()?;
     SymbolId::new(identity.wire_identity()).ok()
 }
 

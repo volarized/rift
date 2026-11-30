@@ -1,6 +1,7 @@
 //! Python receivers taken from the declared element type of an iterated container.
 
 use super::{WORK_MAX, calls, resolution, source_of, target};
+use rift_protocol::identity::SymbolIdentity;
 
 const HEADER: &str = "import typing\nimport typing as t\nfrom typing import List, Sequence\nclass Item:\n    def read(self) -> int: return 1\nclass Other:\n    def read(self) -> int: return 2\n";
 
@@ -10,13 +11,14 @@ fn readers(body: &str) -> Vec<String> {
     calls(&result, "main.py")
         .filter(|edge| {
             source_of(edge, &source).ends_with(".read()")
-                && target(edge) == "rift://symbol/local/python/main/Item/read"
+                && target(edge) == "rift://symbol/local/python/main#Item/read"
         })
         .filter_map(|edge| edge.edge_from.as_ref())
         .map(|from| {
-            from.as_str()
-                .trim_start_matches("rift://symbol/local/python/main/")
-                .to_owned()
+            let identity = SymbolIdentity::parse(from.as_str()).expect("canonical caller");
+            assert!(identity.owner().is_local());
+            assert_eq!(identity.path().namespace(), ["main"]);
+            identity.path().declarations().join("/")
         })
         .collect()
 }
@@ -217,12 +219,12 @@ fn test_python_cyclic_elements_and_attributes_stay_within_their_budget() {
     assert_eq!(result.unavailable_sources, 0);
     assert!(!result.exhausted);
     let owners = calls(&result, "main.py")
-        .filter(|edge| target(edge).ends_with("/Item/read"))
+        .filter(|edge| super::target_path_ends_with(edge, &["Item", "read"]))
         .filter_map(|edge| edge.edge_from.as_ref())
         .map(|from| from.as_str().to_owned())
         .collect::<Vec<_>>();
-    let mut expected = vec!["rift://symbol/local/python/main/Owner/use"; names.len()];
-    expected.push("rift://symbol/local/python/main/use");
+    let mut expected = vec!["rift://symbol/local/python/main#Owner/use"; names.len()];
+    expected.push("rift://symbol/local/python/main#use");
     assert_eq!(owners, expected);
 }
 

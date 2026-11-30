@@ -3,9 +3,9 @@ use rift_error::{ErrorValue, RiftError};
 use rift_protocol::symbol_read::{GetSymbolParams, GetSymbolResult};
 use serde_json::{Value, json};
 
-const ID: &str = "rift://symbol/cargo/crates.io/tokio/rust/tokio/Beacon";
+const ID: &str = "rift://symbol/cargo/tokio/rust/tokio#Beacon";
 const RELEASE: &str = "rift://revision/cargo/crates.io/tokio@1.50.0";
-const OTHER_ID: &str = "rift://symbol/cargo/crates.io/tokio/rust/tokio/Other";
+const OTHER_ID: &str = "rift://symbol/cargo/tokio/rust/tokio#Other";
 
 fn error_field<'error>(error: &'error RiftError, key: &str) -> Option<&'error str> {
     error.fields().iter().find_map(|field| {
@@ -35,7 +35,7 @@ fn request() -> GetSymbolParams {
 fn found(declarations: Vec<Value>) -> GetSymbolResult {
     serde_json::from_value(json!({
         "outcome": "found",
-        "symbol": {"id": ID, "language": "rust", "name": "Beacon", "kind": "struct", "origin": {
+        "symbol": {"id": ID, "registry": "crates.io", "language": "rust", "name": "Beacon", "kind": "struct", "origin": {
             "location": "dependency", "source_kind": "authored", "package": {
                 "manager": "cargo", "registry": "crates.io", "name": "tokio", "version": "1.50.0"
             }
@@ -73,7 +73,7 @@ fn source_less_found_and_typed_absence_remain_distinct() {
     let missing = serde_json::from_value(json!({
         "outcome": "missing", "revision": RELEASE,
         "symbol_not_found": {"id": ID, "alternatives": [{
-            "id": OTHER_ID, "name": "Beacon", "match_context": ["version"]
+            "id": OTHER_ID, "registry": "crates.io", "name": "Beacon", "match_context": ["version"]
         }]}
     }))
     .expect("missing");
@@ -409,10 +409,14 @@ fn canonical_documentation_keeps_original_associations_and_refuses_tampered_fact
 
 #[test]
 fn canonical_runtime_documentation_preserves_exact_runtime_source_owner() {
-    let id = "rift://symbol/stdlib/node/javascript/fs/readFileSync";
+    let id = "rift://symbol/stdlib/node/javascript/fs#readFileSync";
     let unit = "rift://source/stdlib/node/doc/api/fs.md";
     let mut value = documented_result();
     value["symbol"]["id"] = json!(id);
+    value["symbol"]
+        .as_object_mut()
+        .expect("runtime symbol")
+        .remove("registry");
     value["symbol"]["language"] = json!("javascript");
     value["symbol"]["name"] = json!("readFileSync");
     value["symbol"]["origin"] = json!({"location": "stdlib", "source_kind": "authored", "runtime": {

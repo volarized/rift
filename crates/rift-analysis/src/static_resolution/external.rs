@@ -3,13 +3,13 @@
 //! A site reaches this pass only after resolution against the selected sources answered
 //! nothing. The authored path is expanded through the file's own bindings, and the owner of
 //! its root comes from the manifests captured with the selection or from the language's own
-//! standard-library names. The identity is the spelled public path under that owner. An
-//! admitted dependency publication replaces it with the defining identity.
+//! standard-library names. A declaration identity requires a module boundary established by
+//! the import form, the runtime declaration inventory, or an admitted dependency publication.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolIdentity, SymbolOwner, SymbolPath};
 use rift_protocol::read::{EdgeKind, Language};
 use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee};
 
@@ -58,8 +58,9 @@ pub(crate) struct ExternalOccurrence {
 }
 
 /// Dependency owners named by the manifests captured with one selection.
-pub(super) struct Owners {
+pub(super) struct Owners<'source> {
     owner: SymbolOwner,
+    dependencies: &'source [crate::PackageDependency<'source>],
     /// Manifest directory, then library name to registry package.
     cargo: Vec<(String, BTreeMap<String, String>)>,
     /// Manifest directory, then authored dependency name to registry package.
@@ -68,10 +69,11 @@ pub(super) struct Owners {
     pypi: BTreeSet<String>,
 }
 
-impl Owners {
-    pub(super) fn new(namespace: &NamespaceInput<'_>, work: &mut Work) -> Option<Self> {
+impl<'source> Owners<'source> {
+    pub(super) fn new(namespace: &NamespaceInput<'source>, work: &mut Work) -> Option<Self> {
         let mut owners = Self {
             owner: namespace.owner().clone(),
+            dependencies: namespace.dependencies(),
             cargo: Vec::new(),
             npm: Vec::new(),
             pypi: BTreeSet::new(),
@@ -211,11 +213,84 @@ impl Owners {
         Some((registry_package("npm", "npmjs.org", package), module))
     }
 
+    fn rust_identity(
+        &self,
+        owner: SymbolOwner,
+        language: &Language,
+        spelled: Vec<String>,
+        prelude: bool,
+        role: ReferenceRole,
+        work: &mut Work,
+    ) -> Option<rift_core::SymbolId> {
+        if spelled.len() == 1 {
+            return self.identity(owner, language, SymbolPath::module(spelled));
+        }
+        if matches!(owner, SymbolOwner::Runtime { .. }) {
+            let namespace_len = match (prelude, spelled.len(), role) {
+                (true, 3.., _) | (false, 3, _) => 2,
+                (false, 4, ReferenceRole::Call) if names::rust_formatting_trait(&spelled) => 2,
+                (false, 2, ReferenceRole::Import) => {
+                    return self.identity(owner, language, SymbolPath::module(spelled));
+                }
+                (false, 2, _) => 1,
+                _ => return None,
+            };
+            let (namespace, declarations) = spelled.split_at(namespace_len);
+            return self.identity(
+                owner,
+                language,
+                SymbolPath::declaration(namespace.to_vec(), declarations.to_vec()),
+            );
+        }
+        let maximum = work.budget.remaining();
+        let mut spent = 0usize;
+        let mut found = None;
+        let mut ambiguous = false;
+        for dependency in self.dependencies {
+            spent = spent.saturating_add(1);
+            if spent > maximum {
+                break;
+            }
+            if dependency.publication().owner != owner {
+                continue;
+            }
+            let mut path = spelled.clone();
+            dependency.name().clone_into(path.first_mut()?);
+            if let Some((target, _, _)) = dependency.target(&path, language, &mut spent, maximum)
+                && found.replace(target).is_some()
+            {
+                ambiguous = true;
+                break;
+            }
+        }
+        for _ in 0..spent.min(maximum) {
+            if !work.charge() {
+                return None;
+            }
+        }
+        work.exhausted |= spent > maximum;
+        if work.exhausted || ambiguous {
+            return None;
+        }
+        found.or_else(|| {
+            if matches!(role, ReferenceRole::Call | ReferenceRole::Type)
+                && let [root, name] = spelled.as_slice()
+            {
+                return self.identity(
+                    owner,
+                    language,
+                    SymbolPath::declaration(vec![root.clone()], vec![name.clone()]),
+                );
+            }
+            None
+        })
+    }
+
     fn identity(
         &self,
         owner: SymbolOwner,
         language: &Language,
-        path: Vec<String>,
+        path: SymbolPath,
     ) -> Option<rift_core::SymbolId> {
         if owner == self.owner {
             return None;
@@ -541,12 +616,11 @@ impl<'source> Index<'source> {
         match binding.kind {
             StaticBindingKind::RustUse { path } => {
                 let parts = self.rust.spelled_use(file, path, work)?;
-                let (owner, spelled) = self.owners.rust(file.document.path.as_str(), &parts)?;
-                self.owners.identity(owner, language, spelled)
+                self.rust_external_path(file, &parts, ReferenceRole::Import, work)
             }
             StaticBindingKind::PythonImport { .. } | StaticBindingKind::PythonModule { .. } => {
                 let path = python_binding_path(file, binding, work)?;
-                let owner = self.owners.python(&path)?;
+                let owner = self.owners.python(path.namespace())?;
                 self.owners.identity(owner, language, path)
             }
             StaticBindingKind::JavaScriptImport { .. }
@@ -556,8 +630,10 @@ impl<'source> Index<'source> {
                 let (owner, module) = self
                     .owners
                     .javascript(file.document.path.as_str(), specifier)?;
-                let mut path = vec![module];
-                path.extend(export.map(str::to_owned));
+                let path = SymbolPath::module_specifier(
+                    &module,
+                    export.map(str::to_owned).into_iter().collect(),
+                );
                 self.owners.identity(owner, language, path)
             }
             _ => None,
@@ -595,17 +671,38 @@ impl<'source> Index<'source> {
         let text = file.text(range)?;
         let text = without_generic_arguments(text, work)?;
         let parts = self.rust.spelled_path(file, position, &text, value, work)?;
-        self.rust_external_path(file, &parts)
+        let role = if value {
+            ReferenceRole::Call
+        } else {
+            ReferenceRole::Type
+        };
+        self.rust_external_path(file, &parts, role, work)
     }
 
     pub(super) fn rust_external_path(
         &self,
         file: &File<'source>,
         parts: &[String],
+        role: ReferenceRole,
+        work: &mut Work,
     ) -> Option<rift_core::SymbolId> {
         let (owner, spelled) = self.owners.rust(file.document.path.as_str(), parts)?;
-        self.owners
-            .identity(owner, file.document.facts.language(), spelled)
+        let prelude = owner == runtime("rust")
+            && parts.first().is_some_and(|head| {
+                names::rust_prelude(head).is_some_and(|path| {
+                    path.split("::")
+                        .zip(&spelled)
+                        .all(|(name, component)| name == component)
+                })
+            });
+        self.owners.rust_identity(
+            owner,
+            file.document.facts.language(),
+            spelled,
+            prelude,
+            role,
+            work,
+        )
     }
 
     fn external_python(
@@ -620,26 +717,63 @@ impl<'source> Index<'source> {
         if file.javascript_reassigned(head, None) {
             return None;
         }
-        let mut path = match self.python_binding(file, head, position, work) {
-            Binding::Found(binding)
-                if matches!(binding.kind, StaticBindingKind::PythonModule { .. }) =>
-            {
-                // A dotted import without an alias binds only the root name.
-                vec![head.clone()]
-            }
-            Binding::Found(binding) => python_binding_path(file, binding, work)?,
+        let (namespace, declarations) = match self.python_binding(file, head, position, work) {
+            Binding::Found(binding) => match binding.kind {
+                StaticBindingKind::PythonImport { module, export } => {
+                    let namespace = identifier_path(file.text(module)?, ".", work)?;
+                    let declarations = match export {
+                        Some(export) => std::iter::once(file.text(export)?.to_owned())
+                            .chain(tail.iter().cloned())
+                            .collect(),
+                        None if tail.len() == 1 => tail.to_vec(),
+                        None => return None,
+                    };
+                    (namespace, declarations)
+                }
+                StaticBindingKind::PythonModule { .. } => {
+                    let around = ByteRange {
+                        start: position,
+                        end: position.checked_add(1)?,
+                    };
+                    let (name, module) = parts.split_last()?;
+                    for candidate in file.bindings_around(head, around) {
+                        if !work.charge() {
+                            return None;
+                        }
+                        if candidate.scope == binding.scope
+                            && candidate.available_from <= position
+                            && let StaticBindingKind::PythonModule { module: imported } =
+                                candidate.kind
+                            && let Some(imported) = file.text(imported)
+                            && imported.split('.').eq(module.iter().map(String::as_str))
+                            && file.python_guard_available(candidate, position, work)
+                        {
+                            let owner = self.owners.python(module)?;
+                            return self.owners.identity(
+                                owner,
+                                file.document.facts.language(),
+                                SymbolPath::declaration(module.to_vec(), vec![name.clone()]),
+                            );
+                        }
+                    }
+                    return None;
+                }
+                _ => return None,
+            },
             Binding::Missing
                 if names::PYTHON_BUILTINS.binary_search(&head.as_str()).is_ok()
                     && file.qualified_target(head).is_none() =>
             {
-                vec!["builtins".to_owned(), head.clone()]
+                (vec!["builtins".to_owned()], parts)
             }
             Binding::Missing | Binding::Blocked => return None,
         };
-        path.extend(tail.iter().cloned());
-        let owner = self.owners.python(&path)?;
-        self.owners
-            .identity(owner, file.document.facts.language(), path)
+        let owner = self.owners.python(&namespace)?;
+        self.owners.identity(
+            owner,
+            file.document.facts.language(),
+            SymbolPath::declaration(namespace, declarations),
+        )
     }
 
     fn external_javascript(
@@ -720,9 +854,12 @@ impl<'source> Index<'source> {
         let (owner, module) = self
             .owners
             .javascript(file.document.path.as_str(), specifier)?;
-        let mut path = vec![module];
-        path.extend(export.map(str::to_owned));
-        path.extend(tail.iter().cloned());
+        let declarations = export
+            .map(str::to_owned)
+            .into_iter()
+            .chain(tail.iter().cloned())
+            .collect();
+        let path = SymbolPath::module_specifier(&module, declarations);
         self.owners
             .identity(owner, file.document.facts.language(), path)
     }
@@ -761,12 +898,12 @@ impl<'source> Index<'source> {
     }
 }
 
-/// Absolute module path one Python import binding spells.
+/// Absolute namespace and optional exported name one Python import spells.
 fn python_binding_path(
     file: &File<'_>,
     binding: &StaticBinding,
     work: &mut Work,
-) -> Option<Vec<String>> {
+) -> Option<SymbolPath> {
     let (module, export) = match binding.kind {
         StaticBindingKind::PythonImport { module, export } => (module, export),
         StaticBindingKind::PythonModule { module } => (module, None),
@@ -776,11 +913,12 @@ fn python_binding_path(
     if module.starts_with('.') {
         return None;
     }
-    let mut path = identifier_path(module, ".", work)?;
-    if let Some(export) = export {
-        path.push(file.text(export)?.to_owned());
-    }
-    Some(path)
+    let namespace = identifier_path(module, ".", work)?;
+    let declarations = match export {
+        Some(export) => vec![file.text(export)?.to_owned()],
+        None => Vec::new(),
+    };
+    Some(SymbolPath::declaration(namespace, declarations))
 }
 
 /// Replaces spelled Rust identities with the defining identities admitted dependency
@@ -799,7 +937,7 @@ pub(super) fn admit_declared(
             continue;
         };
         for dependency in namespace.dependencies() {
-            if dependency.publication().owner != *identity.owner() {
+            if !identity.matches_owner(&dependency.publication().owner) {
                 continue;
             }
             let mut path = identity.qualified_path().to_vec();

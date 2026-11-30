@@ -37,25 +37,25 @@ fn test_python_class_rebinding_keeps_wrapped_and_same_class_values() {
         ("pkg/socks.py", socks),
     ]);
     for expected in [
-        fact("Extends", "pkg/socks/Tunnel", "pkg/connection/Secure"),
-        fact("Extends", "pkg/socks/Mirror", "pkg/connection/Same"),
+        fact("Extends", "pkg/socks#Tunnel", "pkg/connection#Secure"),
+        fact("Extends", "pkg/socks#Mirror", "pkg/connection#Same"),
         fact(
             "Overrides",
-            "pkg/socks/Tunnel/connect",
-            "pkg/connection/Secure/connect",
+            "pkg/socks#Tunnel/connect",
+            "pkg/connection#Secure/connect",
         ),
         fact(
             "call",
-            "pkg/socks/Tunnel/connect",
-            "pkg/connection/Secure/connect",
+            "pkg/socks#Tunnel/connect",
+            "pkg/connection#Secure/connect",
         ),
         fact(
             "call",
-            "pkg/socks/Mirror/connect",
-            "pkg/connection/Same/connect",
+            "pkg/socks#Mirror/connect",
+            "pkg/connection#Same/connect",
         ),
-        fact("call", "pkg/socks/build", "pkg/connection/Secure"),
-        fact("call", "pkg/socks/build", "pkg/connection/Secure/connect"),
+        fact("call", "pkg/socks#build", "pkg/connection#Secure"),
+        fact("call", "pkg/socks#build", "pkg/connection#Secure/connect"),
     ] {
         assert!(observed.contains(&expected), "{expected:?}\n{observed:#?}");
     }
@@ -73,16 +73,16 @@ fn test_python_class_rebinding_resolves_module_reads_before_another_value() {
         ("pkg/socks.py", socks),
     ]);
     for expected in [
-        fact("Extends", "pkg/connection/Early", "pkg/connection/Secure"),
+        fact("Extends", "pkg/connection#Early", "pkg/connection#Secure"),
         fact(
             "Overrides",
-            "pkg/connection/Early/connect",
-            "pkg/connection/Secure/connect",
+            "pkg/connection#Early/connect",
+            "pkg/connection#Secure/connect",
         ),
         fact(
             "call",
-            "pkg/connection/Early/connect",
-            "pkg/connection/Secure/connect",
+            "pkg/connection#Early/connect",
+            "pkg/connection#Secure/connect",
         ),
     ] {
         assert!(observed.contains(&expected), "{expected:?}\n{observed:#?}");
@@ -90,15 +90,15 @@ fn test_python_class_rebinding_resolves_module_reads_before_another_value() {
     // Uses after another value is assigned stay unresolved: imports, later class statements
     // and function bodies.
     for refused in [
-        "pkg/socks/Tunnel",
-        "pkg/socks/build",
-        "pkg/connection/later",
+        "pkg/socks#Tunnel",
+        "pkg/socks#build",
+        "pkg/connection#later",
     ] {
         let found = sources_from(&observed, refused);
         assert!(
             found
                 .iter()
-                .all(|(_, _, target)| !target.contains("/connection/Secure")),
+                .all(|(_, _, target)| !target.contains("/connection#Secure")),
             "{refused}: {found:#?}"
         );
     }
@@ -118,11 +118,11 @@ fn test_python_class_rebinding_refuses_other_values_and_competing_classes() {
             ("pkg/connection.py", &connection),
             ("pkg/socks.py", socks),
         ]);
-        let found = sources_from(&observed, "pkg/socks/Tunnel");
+        let found = sources_from(&observed, "pkg/socks#Tunnel");
         assert!(
             found
                 .iter()
-                .all(|(_, _, target)| !target.contains("/connection/")),
+                .all(|(_, _, target)| !target.contains("/connection#")),
             "{connection}\n{found:#?}"
         );
     }
@@ -138,21 +138,21 @@ fn test_python_module_attribute_writes_name_the_written_declaration() {
         ("pkg/socks.py", socks),
         ("pkg/patch.py", patch),
     ]);
-    let writes = sources_from(&observed, "pkg/patch/inject")
+    let writes = sources_from(&observed, "pkg/patch#inject")
         .into_iter()
         .filter(|(label, _, _)| label == "Write")
         .collect::<Vec<_>>();
     assert_eq!(
         writes,
-        [fact("Write", "pkg/patch/inject", "pkg/connection/Base")],
+        [fact("Write", "pkg/patch#inject", "pkg/connection#Base")],
         "{observed:#?}"
     );
     // A class replaced at runtime from another module keeps its uses unresolved.
-    let found = sources_from(&observed, "pkg/socks/Plain");
+    let found = sources_from(&observed, "pkg/socks#Plain");
     assert!(
         found
             .iter()
-            .all(|(_, _, target)| !target.contains("/connection/Base")),
+            .all(|(_, _, target)| !target.contains("/connection#Base")),
         "{found:#?}"
     );
 }

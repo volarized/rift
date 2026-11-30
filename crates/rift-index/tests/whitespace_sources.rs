@@ -52,7 +52,7 @@ fn python_modules_without_tokens_are_declared_and_contained() {
         );
         for identity in [
             "rift://symbol/local/python/pkg",
-            "rift://symbol/local/python/pkg/x",
+            "rift://symbol/local/python/pkg#x",
             "rift://symbol/local/python/pkg/a",
         ] {
             assert!(declares(&index, identity), "{text:?}: {identity}");
@@ -61,7 +61,7 @@ fn python_modules_without_tokens_are_declared_and_contained() {
             index.edges().edges().any(|edge| {
                 edge.kind() == EdgeKind::Contains
                     && edge.from().as_str() == "rift://symbol/local/python/pkg"
-                    && edge.to().as_str() == "rift://symbol/local/python/pkg/x"
+                    && edge.to().as_str() == "rift://symbol/local/python/pkg#x"
             }),
             "{text:?}"
         );

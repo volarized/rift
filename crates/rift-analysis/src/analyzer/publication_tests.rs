@@ -140,7 +140,7 @@ fn declaration_bound_keeps_original_units_and_reports_incomplete_coverage() {
             ..rift_protocol::configuration::PackageConfiguration::default()
         },
     );
-    let id = "rift://symbol/pypi/pypi.org/click/python/click/core";
+    let id = "rift://symbol/pypi/click/python/click/core";
     assert_eq!(result.objects.len(), 1);
     assert_eq!(
         result.objects[0].id.as_ref().map(SymbolId::as_str),
@@ -201,7 +201,7 @@ fn same_module_keeps_implementation_and_stub_bindings_on_one_object() {
         Some("src"),
         &["click"],
     );
-    let id = "rift://symbol/pypi/pypi.org/click/python/click/core/echo";
+    let id = "rift://symbol/pypi/click/python/click/core#echo";
     assert_eq!(result.format_revision, PACKAGE_PUBLICATION_FORMAT_REVISION);
     assert_eq!(
         result.identity_format,
@@ -302,7 +302,7 @@ fn malformed_and_omitted_declarations_cannot_prove_complete_coverage() {
             assert_eq!(result.declarations.len(), 1);
             assert_eq!(
                 result.declarations[0].symbol.as_str(),
-                "rift://symbol/pypi/pypi.org/click/python/click/core"
+                "rift://symbol/pypi/click/python/click/core"
             );
             let range = result
                 .warnings
@@ -438,7 +438,7 @@ fn logical_runtime_object_keeps_released_physical_binding() {
     let id = object.id.as_ref().expect("established runtime identity");
     let parsed =
         rift_protocol::identity::SymbolIdentity::parse(id.as_str()).expect("canonical identity");
-    assert_eq!(parsed.owner(), &owner);
+    assert!(parsed.matches_owner(&owner));
     assert_eq!(object.origin.runtime, Some(runtime));
     assert!(object.origin.package.is_none());
     assert_eq!(
@@ -555,10 +555,13 @@ fn assert_archive_script_facts(publication: &PackagePublication, text: &str) {
     assert_eq!(declarations.len(), 4);
     let greet = declarations
         .iter()
-        .find(|row| row.symbol.as_str().ends_with("/greet"))
+        .find(|row| row.symbol.as_str().ends_with("#greet"))
         .expect("script declaration");
     let identity = SymbolIdentity::parse(greet.symbol.as_str()).expect("file-based identity");
-    assert_eq!(identity.qualified_path(), ["./bin/demo", "greet"]);
+    assert_eq!(
+        identity.path(),
+        &rift_protocol::identity::SymbolPath::file("bin/demo", vec!["greet".into()],)
+    );
     assert_eq!(
         greet.range.start,
         u64::try_from(text.find("def greet").expect("written declaration")).expect("byte offset")
@@ -569,11 +572,11 @@ fn assert_archive_script_facts(publication: &PackagePublication, text: &str) {
         .filter(|edge| edge.kinds == [EdgeKind::Calls] && edge.to == greet.symbol)
         .collect::<Vec<_>>();
     assert_eq!(local_calls.len(), 1);
-    assert!(local_calls[0].from.as_str().ends_with("/invoke"));
+    assert!(local_calls[0].from.as_str().ends_with("#invoke"));
     assert!(publication.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Calls]
-            && edge.from.as_str().ends_with("/package_call")
-            && edge.to.as_str().ends_with("/demo/example/sample")
+            && edge.from.as_str().ends_with("#package_call")
+            && edge.to.as_str().ends_with("/demo/example#sample")
     }));
     assert!(
         !publication
@@ -634,10 +637,17 @@ fn a_selected_python_script_under_an_import_root_retains_its_written_path() {
                 .find(|row| row.unit == unit.unit && row.symbol.as_str().ends_with(name))
                 .expect("written function declaration");
             let identity = SymbolIdentity::parse(row.symbol.as_str()).expect("function identity");
-            assert_eq!(identity.qualified_path()[0], owner);
+            assert_eq!(
+                identity.path().specifier(),
+                if owner.starts_with("./") {
+                    owner.to_owned()
+                } else {
+                    "runner/hooks/hook_run".to_owned()
+                }
+            );
             &row.symbol
         };
-        let (leaf, execute) = (declared("/leaf"), declared("/execute"));
+        let (leaf, execute) = (declared("#leaf"), declared("#execute"));
         assert!(publication.edges.iter().any(|edge| {
             edge.kinds == [EdgeKind::Calls]
                 && &edge.from == execute
@@ -701,7 +711,7 @@ fn unaliased_python_imports_agree_on_their_package_root() {
                     .is_some_and(|site| &site.unit == unit)
         })
     };
-    let expected = ["/demo/top", "/demo/parts/Item"];
+    let expected = ["/demo#top", "/demo/parts#Item"];
     let calls = targets("demo/checked.py", EdgeKind::Calls).collect::<Vec<_>>();
     assert_eq!(calls.len(), expected.len());
     for suffix in expected {
@@ -709,11 +719,11 @@ fn unaliased_python_imports_agree_on_their_package_root() {
     }
     assert!(
         targets("demo/checked.py", EdgeKind::HasType)
-            .any(|edge| edge.to.as_str().ends_with("/demo/parts/Item"))
+            .any(|edge| edge.to.as_str().ends_with("/demo/parts#Item"))
     );
     for path in ["demo/aliased.py", "demo/assigned.py"] {
         assert!(
-            !targets(path, EdgeKind::Calls).any(|edge| edge.to.as_str().ends_with("/demo/top"))
+            !targets(path, EdgeKind::Calls).any(|edge| edge.to.as_str().ends_with("/demo#top"))
         );
     }
 }
@@ -748,14 +758,14 @@ fn python_qualified_member_calls_keep_class_and_runtime_reads() {
     for (written, qualifier, callee, name) in [
         (
             "Tone.make()",
-            "/demo/child/Tone",
-            "/demo/parents/Base/make",
+            "/demo/child#Tone",
+            "/demo/parents#Base/make",
             "Tone",
         ),
         (
             "time.time()",
             "/cpython/python/time",
-            "/cpython/python/time/time",
+            "/cpython/python/time#time",
             "time",
         ),
     ] {
@@ -811,7 +821,7 @@ fn python_property_accessors_retain_each_written_receiver() {
     );
     let files = [("demo/__init__.py", source)];
     let result = publication(&files, None, &["demo"]);
-    let property_receiver = |id: &str| id.ends_with("/Box/amount/self");
+    let property_receiver = |id: &str| id.ends_with("#Box/amount/self");
     let offsets = |needle: &str| -> Vec<u64> {
         source
             .match_indices(needle)
@@ -831,7 +841,7 @@ fn python_property_accessors_retain_each_written_receiver() {
         starts.sort_unstable();
         starts
     };
-    assert_eq!(declarations("/Box/amount/self"), offsets("def amount(self"));
+    assert_eq!(declarations("#Box/amount/self"), offsets("def amount(self"));
     for receiver in result
         .declarations
         .iter()
@@ -840,17 +850,17 @@ fn python_property_accessors_retain_each_written_receiver() {
         assert_eq!(receiver.source, "self");
         assert_eq!(receiver.range.end - receiver.range.start, 4);
     }
-    assert_eq!(declarations("/Box/amount").len(), 3);
-    assert_eq!(declarations("/Box/amount/value").len(), 1);
+    assert_eq!(declarations("#Box/amount").len(), 3);
+    assert_eq!(declarations("#Box/amount/value").len(), 1);
     assert_eq!(
-        declarations("/Box/control/self"),
+        declarations("#Box/control/self"),
         offsets("def control(self")
     );
     let mut reads = result
         .edges
         .iter()
         .filter(|edge| {
-            edge.kinds == [EdgeKind::Reads] && edge.to.as_str().ends_with("/Box/amount/self")
+            edge.kinds == [EdgeKind::Reads] && edge.to.as_str().ends_with("#Box/amount/self")
         })
         .map(|edge| edge.occurrence.as_ref().expect("authored read").range.start)
         .collect::<Vec<_>>();
@@ -873,13 +883,13 @@ fn python_property_accessors_retain_each_written_receiver() {
             result
                 .declarations
                 .iter()
-                .all(|entry| { !entry.symbol.as_str().ends_with("/Box/amount/self") })
+                .all(|entry| { !entry.symbol.as_str().ends_with("#Box/amount/self") })
         );
         assert!(
             result
                 .declarations
                 .iter()
-                .any(|entry| { entry.symbol.as_str().ends_with("/Box/control/self") })
+                .any(|entry| { entry.symbol.as_str().ends_with("#Box/control/self") })
         );
     }
 }
@@ -936,8 +946,8 @@ fn python_annotations_keep_their_checked_root_module_tokens() {
         "    return demo.members.Item()\n",
         "def shadowed(demo):\n    item: demo.members.Item\n    return item\n",
     );
-    const ROOT: &str = "rift://symbol/pypi/pypi.org/click/python/demo";
-    const TYPE: &str = "rift://symbol/pypi/pypi.org/click/python/demo/members/Item";
+    const ROOT: &str = "rift://symbol/pypi/click/python/demo";
+    const TYPE: &str = "rift://symbol/pypi/click/python/demo/members#Item";
     let files = [
         ("demo/__init__.py", ""),
         ("demo/members.py", "class Item: pass\n"),
@@ -1067,7 +1077,7 @@ fn python_annotations_keep_checked_single_module_aliases() {
     }));
     for kind in [EdgeKind::Calls, EdgeKind::HasType, EdgeKind::Extends] {
         assert!(complete.edges.iter().any(|edge| {
-            edge.to.as_str().ends_with("/demo/helpers/Item") && edge.kinds == [kind]
+            edge.to.as_str().ends_with("/demo/helpers#Item") && edge.kinds == [kind]
         }));
     }
     let prior = complete
@@ -1135,7 +1145,7 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
     assert_eq!(module_ranges("/demo/wild.py"), [(5, 10), (18, 19)]);
     assert_eq!(module_ranges("/demo/named.py"), [(5, 10)]);
     assert!(complete.edges.iter().any(|edge| {
-        target(edge, "/demo/named.py", "/demo/leaf/Item")
+        target(edge, "/demo/named.py", "/demo/leaf#Item")
             && edge
                 .occurrence
                 .as_ref()
@@ -1171,7 +1181,7 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
     let tight_incumbents = prior
         .iter()
         .filter(|edge| {
-            edge.kinds == [EdgeKind::Contains] || target(edge, "/demo/named.py", "/demo/leaf/Item")
+            edge.kinds == [EdgeKind::Contains] || target(edge, "/demo/named.py", "/demo/leaf#Item")
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -1228,26 +1238,26 @@ fn python_loop_bodies_read_their_written_targets() {
     };
     for (suffix, declaration, use_context, name) in [
         (
-            "/via_loop/chosen",
+            "#via_loop/chosen",
             "def via_loop(source):\n    for chosen",
             "in source:\n        return chosen\n    else:",
             "chosen",
         ),
         (
-            "/tupled/left",
+            "#tupled/left",
             "for left, right",
             "return left, right",
             "left",
         ),
         (
-            "/tupled/right",
+            "#tupled/right",
             "for left, right",
             "return left, right",
             "right",
         ),
-        ("/async_loop/item", "async for item", "return item", "item"),
+        ("#async_loop/item", "async for item", "return item", "item"),
         (
-            "/shadowed/chosen",
+            "#shadowed/chosen",
             "def shadowed(source):\n    for chosen",
             "return nested(1), chosen",
             "chosen",
@@ -1267,14 +1277,14 @@ fn python_loop_bodies_read_their_written_targets() {
         assert_eq!(read.to, declaration.symbol);
     }
     for (suffix, context, name) in [
-        ("/direct/local", "return local", "local"),
+        ("#direct/local", "return local", "local"),
         (
-            "/via_loop/source",
+            "#via_loop/source",
             "def via_loop(source):\n    for chosen in source",
             "source",
         ),
         (
-            "/shadowed/nested/chosen",
+            "#shadowed/nested/chosen",
             "def nested(chosen):\n            return chosen",
             "chosen",
         ),
@@ -1285,9 +1295,9 @@ fn python_loop_bodies_read_their_written_targets() {
         );
     }
     for (suffix, context) in [
-        ("/via_loop/chosen", "else:\n        return chosen"),
-        ("/changed/chosen", "chosen = 0\n        return chosen"),
-        ("/iterable/chosen", "for chosen in chosen"),
+        ("#via_loop/chosen", "else:\n        return chosen"),
+        ("#changed/chosen", "chosen = 0\n        return chosen"),
+        ("#iterable/chosen", "for chosen in chosen"),
     ] {
         assert!(
             reads_at(context, "chosen").all(|edge| !edge.to.as_str().ends_with(suffix)),

@@ -67,13 +67,13 @@ fn test_python_reexports_keep_the_written_module_and_terminal_import() {
     let prefix = "rift://symbol/local/python/pkg/";
     for (kind, owner, target, spelling) in [
         ("imports", "use", "barrel", ".barrel"),
-        ("imports", "use", "model/Settings", "Selected"),
-        ("imports", "use", "model/Other", "Other"),
-        ("has_type", "use/enabled", "model/Settings", "Selected"),
+        ("imports", "use", "model#Settings", "Selected"),
+        ("imports", "use", "model#Other", "Other"),
+        ("has_type", "use#enabled", "model#Settings", "Selected"),
         (
             "reads",
-            "use/enabled",
-            "model/Settings/enabled",
+            "use#enabled",
+            "model#Settings/enabled",
             "record.enabled",
         ),
     ] {
@@ -110,7 +110,7 @@ fn test_python_reexports_keep_the_written_module_and_terminal_import() {
         direct,
         [
             (5, 11, format!("{prefix}model").as_str()),
-            (19, 27, format!("{prefix}model/Settings").as_str()),
+            (19, 27, format!("{prefix}model#Settings").as_str()),
         ]
     );
     assert_eq!(
@@ -138,13 +138,13 @@ fn test_python_generic_mro_stores_the_ordered_local_target() {
         .edges()
         .filter(|edge| {
             edge.kind().as_ref() == "calls"
-                && edge.from().as_str() == "rift://symbol/local/python/main/Child/use"
+                && edge.from().as_str() == "rift://symbol/local/python/main#Child/use"
         })
         .collect::<Vec<_>>();
     assert_eq!(calls.len(), 1);
     assert_eq!(
         calls[0].to().as_str(),
-        "rift://symbol/local/python/main/Right/leaf"
+        "rift://symbol/local/python/main#Right/leaf"
     );
     let binding = calls[0].occurrence();
     let start = usize::try_from(binding.range().start()).expect("start");
@@ -166,8 +166,8 @@ fn test_python_generic_ancestry_stores_inherited_calls_and_overrides() {
             .edges()
             .find(|edge| {
                 edge.kind().as_ref() == kind
-                    && edge.from().as_str() == format!("rift://symbol/local/python/main/{from}")
-                    && edge.to().as_str() == format!("rift://symbol/local/python/main/{to}")
+                    && edge.from().as_str() == format!("rift://symbol/local/python/main#{from}")
+                    && edge.to().as_str() == format!("rift://symbol/local/python/main#{to}")
             })
             .expect("stored inherited member");
         let binding = edge.occurrence();
@@ -190,8 +190,8 @@ fn test_python_overloads_store_implementation_calls_and_returned_receivers() {
             .edges()
             .find(|edge| {
                 edge.kind().as_ref() == "calls"
-                    && edge.from().as_str() == "rift://symbol/local/python/main/use"
-                    && edge.to().as_str() == format!("rift://symbol/local/python/main/{target}")
+                    && edge.from().as_str() == "rift://symbol/local/python/main#use"
+                    && edge.to().as_str() == format!("rift://symbol/local/python/main#{target}")
             })
             .expect("stored resolved call");
         let range = edge.occurrence().range();
@@ -213,15 +213,15 @@ fn test_python_property_returns_store_calls_and_property_reads() {
         .edges()
         .filter(|edge| {
             edge.kind().as_ref() == "calls"
-                && edge.to().as_str() == "rift://symbol/local/python/main/Item/read"
+                && edge.to().as_str() == "rift://symbol/local/python/main#Item/read"
         })
         .collect::<Vec<_>>();
     assert_eq!(calls.len(), 2, "{:?}", index.edges());
     for edge in calls {
         assert!(
             [
-                "rift://symbol/local/python/main/Owner/use",
-                "rift://symbol/local/python/main/use"
+                "rift://symbol/local/python/main#Owner/use",
+                "rift://symbol/local/python/main#use"
             ]
             .contains(&edge.from().as_str())
         );
@@ -236,7 +236,7 @@ fn test_python_property_returns_store_calls_and_property_reads() {
             .edges()
             .edges()
             .any(|edge| edge.kind().as_ref() == "reads"
-                && edge.to().as_str() == "rift://symbol/local/python/main/Owner/item")
+                && edge.to().as_str() == "rift://symbol/local/python/main#Owner/item")
     );
     assert!(index.edges().is_complete());
     assert_eq!(index.edges().dropped_edges(), 0);
@@ -274,13 +274,13 @@ fn test_python_wildcard_import_stores_the_module_and_explicit_alias() {
     assert_eq!(imported, expected);
     for (kind, from) in [
         ("imports", "rift://symbol/local/python/bridge"),
-        ("aliases", "rift://symbol/local/python/bridge/value"),
+        ("aliases", "rift://symbol/local/python/bridge#value"),
     ] {
         assert!(
             index.edges().edges().any(|edge| {
                 edge.kind().as_ref() == kind
                     && edge.from().as_str() == from
-                    && edge.to().as_str() == "rift://symbol/local/python/pkg/leaf/value"
+                    && edge.to().as_str() == "rift://symbol/local/python/pkg/leaf#value"
             }),
             "{kind}: {:?}",
             index.edges()
@@ -305,7 +305,7 @@ fn test_python_overloads_do_not_store_replaced_slots() {
             .edges()
             .edges()
             .all(|edge| edge.kind().as_ref() != "calls"
-                || edge.to().as_str() != "rift://symbol/local/python/main/Owner/build")
+                || edge.to().as_str() != "rift://symbol/local/python/main#Owner/build")
     );
 }
 
@@ -337,8 +337,8 @@ fn test_python_package_self_imports_store_submodule_imports_and_calls() {
         ),
         (
             "calls",
-            "pkg/sibling/use",
-            "pkg/leaf/target",
+            "pkg/sibling#use",
+            "pkg/leaf#target",
             "pkg/sibling.py",
             sibling,
             "leaf.target()",
@@ -386,10 +386,10 @@ fn test_python_callable_aliases_store_calls_and_class_bases() {
     let source = "def target(): pass\nclass Base:\n    def leaf(self): pass\nalias = target\nKind = Base\ndef aliased(): return alias()\ndef built(): return Kind()\nclass Child(Kind):\n    def use(self): return self.leaf()\nruntime = unknown.attr\nclass Other(runtime): pass\n";
     let (_directory, index) = build(&[("main.py", source)]);
     for (kind, from, to, spelling) in [
-        ("calls", "main/aliased", "main/target", "alias()"),
-        ("calls", "main/built", "main/Base", "Kind()"),
-        ("extends", "main/Child", "main/Base", "Kind"),
-        ("calls", "main/Child/use", "main/Base/leaf", "self.leaf()"),
+        ("calls", "main#aliased", "main#target", "alias()"),
+        ("calls", "main#built", "main#Base", "Kind()"),
+        ("extends", "main#Child", "main#Base", "Kind"),
+        ("calls", "main#Child/use", "main#Base/leaf", "self.leaf()"),
     ] {
         assert_eq!(
             stored(&index, source, kind, from, to).as_deref(),
@@ -403,7 +403,7 @@ fn test_python_callable_aliases_store_calls_and_class_bases() {
             .edges()
             .edges()
             .all(|edge| edge.kind().as_ref() != "extends"
-                || edge.from().as_str() != "rift://symbol/local/python/main/Other")
+                || edge.from().as_str() != "rift://symbol/local/python/main#Other")
     );
     assert!(index.edges().is_complete());
 }
@@ -412,9 +412,9 @@ fn test_python_callable_aliases_store_calls_and_class_bases() {
 fn test_python_bare_decorators_store_calls() {
     let source = "def decorate(fn=None): return fn\n@decorate\ndef bare(): return 1\n@decorate()\ndef called(): return 2\nclass Owner:\n    @property\n    def value(self): return 1\n";
     let (_directory, index) = build(&[("main.py", source)]);
-    for (from, spelling) in [("main/bare", "decorate"), ("main/called", "decorate()")] {
+    for (from, spelling) in [("main#bare", "decorate"), ("main#called", "decorate()")] {
         assert_eq!(
-            stored(&index, source, "calls", from, "main/decorate").as_deref(),
+            stored(&index, source, "calls", from, "main#decorate").as_deref(),
             Some(spelling),
             "{from}: {:?}",
             index.edges()
@@ -426,7 +426,7 @@ fn test_python_bare_decorators_store_calls() {
             .edges()
             .filter(|edge| edge.kind().as_ref() == "calls"
                 && edge.to().as_str().starts_with("rift://symbol/local/"))
-            .all(|edge| edge.to().as_str() == "rift://symbol/local/python/main/decorate")
+            .all(|edge| edge.to().as_str() == "rift://symbol/local/python/main#decorate")
     );
     // `@property` calls the standard-library builtin, never a local declaration (D23).
     assert!(
@@ -434,7 +434,7 @@ fn test_python_bare_decorators_store_calls() {
             .edges()
             .edges()
             .any(|edge| edge.kind().as_ref() == "calls"
-                && edge.to().as_str() == "rift://symbol/stdlib/cpython/python/builtins/property")
+                && edge.to().as_str() == "rift://symbol/stdlib/cpython/python/builtins#property")
     );
     assert!(index.edges().is_complete());
 }
@@ -444,11 +444,11 @@ fn test_python_rebound_locals_and_property_setters_store_member_facts() {
     let source = "class Response:\n    @property\n    def elapsed(self): return 1\n    @elapsed.setter\n    def elapsed(self, value): pass\n    def close(self): pass\ndef fetch() -> Response: return Response()\ndef send(response: Response):\n    response.elapsed = 2\n    while response:\n        response.close()\n        response = fetch()\n";
     let (_directory, index) = build(&[("main.py", source)]);
     for (kind, to, spelling) in [
-        ("writes", "main/Response/elapsed", "response.elapsed"),
-        ("calls", "main/Response/close", "response.close()"),
+        ("writes", "main#Response/elapsed", "response.elapsed"),
+        ("calls", "main#Response/close", "response.close()"),
     ] {
         assert_eq!(
-            stored(&index, source, kind, "main/send", to).as_deref(),
+            stored(&index, source, kind, "main#send", to).as_deref(),
             Some(spelling),
             "{kind} -> {to}: {:?}",
             index.edges()
@@ -462,11 +462,11 @@ fn test_python_reads_before_a_later_rebinding_store_member_facts() {
     let source = "class Item:\n    value = 0\n    def leaf(self): pass\ndef make() -> Item: return Item()\ndef use(items):\n    item = make()\n    item.value = 1\n    item.leaf()\n    item = items.pop()\n    return item\n";
     let (_directory, index) = build(&[("main.py", source)]);
     for (kind, to, spelling) in [
-        ("writes", "main/Item/value", "item.value"),
-        ("calls", "main/Item/leaf", "item.leaf()"),
+        ("writes", "main#Item/value", "item.value"),
+        ("calls", "main#Item/leaf", "item.leaf()"),
     ] {
         assert_eq!(
-            stored(&index, source, kind, "main/use", to).as_deref(),
+            stored(&index, source, kind, "main#use", to).as_deref(),
             Some(spelling),
             "{kind} -> {to}: {:?}",
             index.edges()
@@ -484,11 +484,11 @@ fn test_python_conditional_receivers_store_calls_before_and_after_a_none_reset()
         .edges()
         .filter(|edge| {
             edge.kind().as_ref() == "calls"
-                && edge.from().as_str() == "rift://symbol/local/python/main/use"
+                && edge.from().as_str() == "rift://symbol/local/python/main#use"
                 && edge
                     .to()
                     .as_str()
-                    .starts_with("rift://symbol/local/python/main/Item/")
+                    .starts_with("rift://symbol/local/python/main#Item/")
         })
         .map(|edge| {
             let occurrence = edge.occurrence();
@@ -501,14 +501,14 @@ fn test_python_conditional_receivers_store_calls_before_and_after_a_none_reset()
     let expected = [
         (
             "first.start()",
-            "rift://symbol/local/python/main/Item/start",
+            "rift://symbol/local/python/main#Item/start",
         ),
         (
             "second.start()",
-            "rift://symbol/local/python/main/Item/start",
+            "rift://symbol/local/python/main#Item/start",
         ),
-        ("first.stop()", "rift://symbol/local/python/main/Item/stop"),
-        ("second.stop()", "rift://symbol/local/python/main/Item/stop"),
+        ("first.stop()", "rift://symbol/local/python/main#Item/stop"),
+        ("second.stop()", "rift://symbol/local/python/main#Item/stop"),
     ]
     .map(|(spelling, target)| {
         let start = source.find(spelling).expect("first written call");
@@ -539,43 +539,43 @@ fn test_python_rebound_classes_optional_receivers_and_conditional_methods_store_
         (
             socks,
             "extends",
-            "pkg/socks/Tunnel",
-            "pkg/connection/Secure",
+            "pkg/socks#Tunnel",
+            "pkg/connection#Secure",
             "Secure",
         ),
         (
             socks,
             "calls",
-            "pkg/socks/Tunnel/connect",
-            "pkg/connection/Secure/connect",
+            "pkg/socks#Tunnel/connect",
+            "pkg/connection#Secure/connect",
             "super().connect()",
         ),
         (
             socks,
             "calls",
-            "pkg/socks/build",
-            "pkg/connection/Secure/connect",
+            "pkg/socks#build",
+            "pkg/connection#Secure/connect",
             "Secure().connect()",
         ),
         (
             patch,
             "writes",
-            "pkg/patch/inject",
-            "pkg/connection/Base",
+            "pkg/patch#inject",
+            "pkg/connection#Base",
             "pkg.connection.Base",
         ),
         (
             optional,
             "calls",
-            "pkg/optional/use",
-            "pkg/optional/Item/read",
+            "pkg/optional#use",
+            "pkg/optional#Item/read",
             "item.read()",
         ),
         (
             conditional,
             "calls",
-            "pkg/conditional/Conn/tunnel",
-            "pkg/conditional/Conn/close",
+            "pkg/conditional#Conn/tunnel",
+            "pkg/conditional#Conn/close",
             "self.close()",
         ),
     ] {
@@ -598,8 +598,8 @@ fn test_python_declared_container_elements_store_calls_alone() {
         (probe, "probe", "value.leaf"),
         (unpacked, "unpacked", "item.leaf"),
     ] {
-        let use_ = format!("{module}/use");
-        let leaf = format!("{module}/Item/leaf");
+        let use_ = format!("{module}#use");
+        let leaf = format!("{module}#Item/leaf");
         assert_eq!(
             stored(&index, source, "calls", &use_, &leaf),
             Some(format!("{spelling}()")),
@@ -609,14 +609,14 @@ fn test_python_declared_container_elements_store_calls_alone() {
         assert_eq!(stored(&index, source, "reads", &use_, &leaf), None);
     }
     assert!(index.edges().edges().all(|edge| {
-        !edge.from().as_str().ends_with("/refused")
+        !edge.from().as_str().ends_with("#refused")
             || !["calls", "reads"].contains(&edge.kind().as_ref())
     }));
     assert!(
         index
             .edges()
             .edges()
-            .all(|edge| !edge.to().as_str().ends_with("Other/leaf")
+            .all(|edge| !edge.to().as_str().ends_with("#Other/leaf")
                 || edge.kind().as_ref() == "contains")
     );
     assert!(index.edges().is_complete());
@@ -653,7 +653,7 @@ fn written_types(source: &str) -> Vec<String> {
             let name = |id: &str| id.rsplit_once("/python/").map(|(_, name)| name.to_owned());
             let from = name(edge.from().as_str())?;
             let to = name(edge.to().as_str())?;
-            let from = from.strip_prefix("use/")?.to_owned();
+            let from = from.strip_prefix("use#")?.to_owned();
             to.starts_with("p/")
                 .then(|| format!("{:?} {from} -> {to}", edge.kind()))
         })
@@ -667,10 +667,10 @@ fn written_types(source: &str) -> Vec<String> {
 fn test_python_dotted_annotations_have_the_type_and_read_the_module() {
     // #1089: only the last name of a dotted annotation or base is a type of the declaration;
     // the interpreter reads each module and class before it.
-    let typed = ["HasType g -> p/a/Base"];
-    let read = ["HasType g -> p/a/Base", "Reads g -> p/a"];
+    let typed = ["HasType g -> p/a#Base"];
+    let read = ["HasType g -> p/a#Base", "Reads g -> p/a"];
     let deep = [
-        "HasType g -> p/sub/deep/Deep",
+        "HasType g -> p/sub/deep#Deep",
         "Reads g -> p/sub",
         "Reads g -> p/sub/deep",
     ];
@@ -706,19 +706,19 @@ fn test_python_dotted_annotations_have_the_type_and_read_the_module() {
         ("from p import a as m\ndef g(v: m.Base): pass\n", &read),
         (
             "import p\ndef g(v: p.exported.Base): pass\n",
-            &["HasType g -> p/a/Base", "Reads g -> p/a"],
+            &["HasType g -> p/a#Base", "Reads g -> p/a"],
         ),
         (
             "from p import a\ndef g(v: a.Base.Inner): pass\n",
             &[
-                "HasType g -> p/a/Base/Inner",
+                "HasType g -> p/a#Base/Inner",
                 "Reads g -> p/a",
-                "Reads g -> p/a/Base",
+                "Reads g -> p/a#Base",
             ],
         ),
         (
             "from p import a\ndef g(v: a.Alias): pass\n",
-            &["HasType g -> p/a/Alias", "Reads g -> p/a"],
+            &["HasType g -> p/a#Alias", "Reads g -> p/a"],
         ),
         // A module or a function is no type, whatever spells it.
         ("from p import a\ndef g(v: a): pass\n", &[]),
@@ -760,7 +760,7 @@ fn test_python_aliased_annotation_reads_its_written_module_qualifier() {
             .edges()
             .filter(|edge| {
                 edge.kind().as_ref() == "reads"
-                    && edge.from().as_str() == "rift://symbol/local/python/use/g"
+                    && edge.from().as_str() == "rift://symbol/local/python/use#g"
                     && edge.to().as_str() == "rift://symbol/local/python/p/a"
             })
             .map(|edge| {

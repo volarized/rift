@@ -526,11 +526,9 @@ fn retain_methods<'source>(
             let Some(name) = source_identifier(written) else {
                 continue;
             };
-            let mut path = owner.qualified_path().to_vec();
-            path.push(name.clone());
-            let Ok(identity) =
-                SymbolIdentity::new(owner.owner().clone(), owner.language().clone(), path)
-                    .and_then(|identity| SymbolId::new(identity.wire_identity()))
+            let Ok(identity) = owner
+                .with_path(owner.path().clone().child(name.clone()))
+                .and_then(|identity| SymbolId::new(identity.wire_identity()))
             else {
                 continue;
             };

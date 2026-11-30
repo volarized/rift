@@ -288,7 +288,10 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
         let expected = SymbolIdentity::new(
             owner.clone(),
             language.clone(),
-            vec![name.to_owned(), "start".to_owned()],
+            rift_protocol::identity::SymbolPath::declaration(
+                vec![name.to_owned()],
+                vec!["start".to_owned()],
+            ),
         )
         .expect("logical namespace")
         .wire_identity();
@@ -347,7 +350,7 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
         let logical =
             SymbolIdentity::parse(assembled.identity().expect("canonical identity").as_str())
                 .expect("shared codec");
-        assert_eq!(logical.owner(), &owner);
+        assert!(logical.matches_owner(&owner));
         for key in assembled.contributions() {
             let contribution = built
                 .semantics
@@ -450,14 +453,14 @@ fn typescript_reexports_retain_alias_declarations_and_edges() {
     assert!(
         aliases
             .iter()
-            .any(|edge| edge.from().as_str().ends_with("index.ts/leaf")
-                && edge.to().as_str().ends_with("jobs.ts/leaf"))
+            .any(|edge| edge.from().as_str().ends_with("index.ts#leaf")
+                && edge.to().as_str().ends_with("jobs.ts#leaf"))
     );
     assert!(
         aliases
             .iter()
-            .any(|edge| edge.from().as_str().ends_with("index.ts/run")
-                && edge.to().as_str().ends_with("job.ts/default"))
+            .any(|edge| edge.from().as_str().ends_with("index.ts#run")
+                && edge.to().as_str().ends_with("job.ts#default"))
     );
     for alias in aliases {
         assert!(

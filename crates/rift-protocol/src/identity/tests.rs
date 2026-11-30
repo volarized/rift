@@ -1,4 +1,6 @@
-use super::{SYMBOL_ID_BYTES_MAX, SymbolIdentity, SymbolOwner, source_unit_is_project};
+use super::{
+    Registry, SYMBOL_ID_BYTES_MAX, SymbolIdentity, SymbolOwner, SymbolPath, source_unit_is_project,
+};
 use crate::read::Language;
 
 const REVISION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -241,7 +243,7 @@ fn test_source_digest_requires_full_lowercase_sha256() {
 #[test]
 fn test_typed_symbol_identity_conversion_preserves_wire_and_rejects_incomplete_owners() {
     let identity =
-        SymbolIdentity::parse("rift://symbol/local/rust/app/parse").expect("logical identity");
+        SymbolIdentity::parse("rift://symbol/local/rust/app#parse").expect("logical identity");
     let wire = crate::read::SymbolId::from_identity(&identity);
     assert_eq!(
         SymbolIdentity::parse(wire.as_str()).expect("validated identity"),
@@ -254,7 +256,10 @@ fn test_typed_symbol_identity_conversion_preserves_wire_and_rejects_incomplete_o
             registry: registry.into(),
             name: name.into(),
         };
-        assert!(SymbolIdentity::new(owner, language(), vec!["demo".into()]).is_err());
+        assert!(
+            SymbolIdentity::new(owner, language(), SymbolPath::module(vec!["demo".into()]))
+                .is_err()
+        );
     }
 }
 
@@ -281,15 +286,17 @@ fn language() -> Language {
 #[test]
 fn test_canonical_owners_round_trip_without_losing_hierarchy() {
     for value in [
-        "rift://symbol/local/rust/app/parser/parse",
-        "rift://symbol/local@service/rust/app/parser/parse",
-        "rift://symbol/cargo/crates.io/tokio/rust/tokio/sync/mpsc/Sender",
-        "rift://symbol/npm/npmjs.org/@types/node/typescript/node/buffer/Buffer",
-        "rift://symbol/pypi/pypi.org/click/python/click/core/Command",
-        "rift://symbol/stdlib/cpython/python/builtins/len",
-        "rift://symbol/npm/artifacts.example%2Fnpm/demo/javascript/demo/export",
-        "rift://symbol/custom/registry.example/demo/rust/demo/export",
-        "rift://symbol/local/typescript:tsx/app/components/Button",
+        "rift://symbol/local/rust/app/parser#parse",
+        "rift://symbol/local@service/rust/app/parser#parse",
+        "rift://symbol/cargo/tokio/rust/tokio/sync/mpsc#Sender",
+        "rift://symbol/npm/@types/node/typescript/node/buffer#Buffer",
+        "rift://symbol/pypi/click/python/click/core#Command",
+        "rift://symbol/stdlib/cpython/python/builtins#len",
+        "rift://symbol/npm/demo/javascript/demo#export",
+        "rift://symbol/custom/demo/rust/demo#export",
+        "rift://symbol/local/typescript:tsx/@file/src/Button.tsx#Button",
+        "rift://symbol/local/java/@file/src/main/java/example/Parser.java#Parser/parse",
+        "rift://symbol/local@service/kotlin/org/example#Parser/parse",
     ] {
         let identity =
             SymbolIdentity::parse(value).unwrap_or_else(|error| panic!("{value}: {error:?}"));
@@ -300,20 +307,58 @@ fn test_canonical_owners_round_trip_without_losing_hierarchy() {
             identity
         );
     }
-    let package = SymbolIdentity::parse(
-        "rift://symbol/npm/npmjs.org/@types/node/typescript/node/buffer/Buffer",
-    )
-    .expect("scoped package");
+}
+
+#[test]
+fn scoped_package_symbol_binds_distinct_registries() {
+    let address = "rift://symbol/npm/@scope/parser/typescript/@scope/parser/sub#default";
+    let symbol = SymbolIdentity::parse(address).expect("scoped package symbol");
+    assert_eq!(symbol.path().namespace(), ["@scope", "parser", "sub"]);
+    assert_eq!(symbol.path().declarations(), ["default"]);
+    assert_eq!(symbol.language().name, "typescript");
+    assert!(symbol.owner().with_registry(None).is_err());
+
+    let registry = Registry::parse("npmjs.org").expect("public registry");
+    let public = symbol
+        .owner()
+        .with_registry(Some(&registry))
+        .expect("public owner");
+    let registry = Registry::parse("registry.example/npm").expect("registry endpoint");
+    let other = symbol
+        .owner()
+        .with_registry(Some(&registry))
+        .expect("other owner");
+    assert_ne!(public, other);
+    for owner in [public, other.clone()] {
+        assert!(symbol.matches_owner(&owner));
+        let constructed =
+            SymbolIdentity::new(owner, symbol.language().clone(), symbol.path().clone())
+                .expect("canonical symbol");
+        assert_eq!(constructed.wire_identity(), address);
+    }
+    let source = super::released_source_identity(&other, "src/sub.ts").expect("source identity");
     assert_eq!(
-        package.owner(),
-        &SymbolOwner::Package {
-            manager: "npm".into(),
-            registry: "npmjs.org".into(),
-            name: "@types/node".into(),
-        }
+        source,
+        "rift://source/npm/registry.example%2Fnpm/@scope/parser/src/sub.ts"
     );
-    assert_eq!(package.qualified_path(), ["node", "buffer", "Buffer"]);
-    assert_eq!(package.language().name, "typescript");
+    assert_eq!(
+        super::parse_released_source_identity(&source)
+            .expect("source owner")
+            .0,
+        other
+    );
+    let release = crate::revision::Revision::release(&other, "1.0.0").expect("release identity");
+    assert_eq!(
+        release.to_string(),
+        "rift://revision/npm/registry.example%2Fnpm/@scope/parser@1.0.0"
+    );
+    assert!(release.answers_for(&other));
+    assert!(
+        SymbolIdentity::parse(
+            "rift://symbol/npm/npmjs.org/@scope/parser/typescript/@scope%2Fparser%2Fsub/default"
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -408,13 +453,18 @@ fn test_full_endpoint_width_obeys_final_encoded_identity_bound() {
         name: "demo".into(),
     };
     owner.validate().expect("owner at endpoint bound");
-    let base =
-        SymbolIdentity::new(owner.clone(), language(), vec!["demo".into()]).expect("short path");
+    let base = SymbolIdentity::new(
+        owner.clone(),
+        language(),
+        SymbolPath::module(vec!["demo".into()]),
+    )
+    .expect("short path");
+    assert_eq!(base.wire_identity(), "rift://symbol/cargo/demo/rust/demo");
     let remaining = super::SYMBOL_ID_BYTES_MAX - base.wire_identity().len();
     let at = SymbolIdentity::new(
         owner.clone(),
         language(),
-        vec![format!("demo{}", "x".repeat(remaining))],
+        SymbolPath::module(vec![format!("demo{}", "x".repeat(remaining))]),
     )
     .expect("final width");
     assert_eq!(at.wire_identity().len(), super::SYMBOL_ID_BYTES_MAX);
@@ -422,7 +472,7 @@ fn test_full_endpoint_width_obeys_final_encoded_identity_bound() {
         SymbolIdentity::new(
             owner,
             language(),
-            vec![format!("demo{}", "x".repeat(remaining + 1))]
+            SymbolPath::module(vec![format!("demo{}", "x".repeat(remaining + 1))]),
         )
         .is_err()
     );
@@ -433,10 +483,10 @@ fn test_component_escaping_preserves_data_and_rejects_alternate_spellings() {
     let identity = SymbolIdentity::new(
         SymbolOwner::Local,
         language(),
-        vec!["app".into(), "café/part%~2".into()],
+        SymbolPath::declaration(vec!["app".into()], vec!["café/part%~2#1".into()]),
     )
     .expect("escaped names");
-    let expected = "rift://symbol/local/rust/app/caf%C3%A9%2Fpart%25%7E2";
+    let expected = "rift://symbol/local/rust/app#caf%C3%A9%2Fpart%25%7E2%231";
     assert_eq!(identity.wire_identity(), expected);
     assert_eq!(
         SymbolIdentity::parse(expected).expect("canonical names"),
@@ -452,7 +502,7 @@ fn test_component_escaping_preserves_data_and_rejects_alternate_spellings() {
         "name?view=latest",
         "name#1234",
     ] {
-        let value = format!("rift://symbol/local/rust/app/{value}");
+        let value = format!("rift://symbol/local/rust/app#{value}");
         assert_eq!(
             SymbolIdentity::parse(&value)
                 .err()
@@ -462,7 +512,7 @@ fn test_component_escaping_preserves_data_and_rejects_alternate_spellings() {
         );
     }
     assert_eq!(
-        SymbolIdentity::parse("rift://symbol/local/rust/app/%FF")
+        SymbolIdentity::parse("rift://symbol/local/rust/app#%FF")
             .err()
             .map(|error| error_violation(&error)),
         Some("Encoding".to_owned())
@@ -471,11 +521,15 @@ fn test_component_escaping_preserves_data_and_rejects_alternate_spellings() {
 
 #[test]
 fn test_occurrence_suffixes_are_refused_as_noncanonical_names() {
-    let literal = SymbolIdentity::new(SymbolOwner::Local, language(), vec!["anonymous~2".into()])
-        .expect("literal tilde");
+    let literal = SymbolIdentity::new(
+        SymbolOwner::Local,
+        language(),
+        SymbolPath::declaration(vec!["app".into()], vec!["anonymous~2".into()]),
+    )
+    .expect("literal tilde");
     assert_eq!(
         literal.wire_identity(),
-        "rift://symbol/local/rust/anonymous%7E2"
+        "rift://symbol/local/rust/app#anonymous%7E2"
     );
     assert_eq!(
         SymbolIdentity::parse(&literal.wire_identity()).expect("encoded tilde"),
@@ -488,7 +542,7 @@ fn test_occurrence_suffixes_are_refused_as_noncanonical_names() {
         "?rev=1234".to_owned(),
         "~2".to_owned(),
     ] {
-        let value = format!("rift://symbol/local/rust/app/anonymous{suffix}");
+        let value = format!("rift://symbol/local/rust/app#anonymous{suffix}");
         assert_eq!(
             SymbolIdentity::parse(&value)
                 .err()
@@ -506,35 +560,31 @@ fn test_occurrence_suffixes_are_refused_as_noncanonical_names() {
 #[test]
 fn test_invalid_structure_names_owners_and_versions_are_refused() {
     for value in [
-        "rift://symbol/rust/src/lib.rs/Name",
+        "rift://symbol/rust/src/lib.rs",
         "rift://symbol/local/rust",
         "rift://symbol/local//Name",
         "rift://source/project/README.md",
-        "rift://symbol/local@/rust/app/Name",
-        "rift://symbol/local@all/rust/app/Name",
-        "rift://symbol/local@Upper/rust/app/Name",
-        "rift://symbol/global/registry.example/demo/rust/Name",
-        "rift://symbol/stdlib/registry.example/demo/rust/Name",
+        "rift://symbol/local@/rust/app#Name",
+        "rift://symbol/local@all/rust/app#Name",
+        "rift://symbol/local@Upper/rust/app#Name",
+        "rift://symbol/global/demo/rust/app#Name",
+        "rift://symbol/stdlib/registry.example/rust/app#Name",
         "rift://symbol/local/rust/",
-        "rift://symbol/local/rust/app//Name",
-        "rift://symbol/local/rust/app/../Name",
-        "rift://symbol/local/rust/app/%2E/Name",
-        "rift://symbol/local/rust/app/%00",
-        "rift://symbol/local/rust/app/%0A",
-        "rift://symbol/local/Rust/app/Name",
-        "rift://symbol/local/typescript::tsx/app/Name",
-        "rift://symbol/cargo/crates.io/demo@1.0.0/rust/Name",
-        "rift://symbol/npm/npmjs.org/@types/node@26.6.4/typescript/node/Buffer",
-        "rift://symbol/pypi/pypi.org/Demo/python/Name",
-        "rift://symbol/pypi/pypi.org/demo_name/python/Name",
-        "rift://symbol/npm/npmjs.org/@scope/demo/Name",
-        "rift://symbol/npm/npmjs.org/@Scope/name/javascript/Name",
-        "rift://symbol/npm/user:secret@registry.example/demo/javascript/Name",
-        "rift://symbol/npm/REGISTRY.EXAMPLE/demo/javascript/Name",
-        "rift://symbol/npm/registry.example%2F..%2Fnpm/demo/javascript/Name",
-        "rift://symbol/npm/registry.example%3Ftoken=secret/demo/javascript/Name",
-        "rift://symbol/npm/registry.example%23data/demo/javascript/Name",
-        "rift://symbol/stdlib/cpython@3.12.9/python/Name",
+        "rift://symbol/local/rust/app//module#Name",
+        "rift://symbol/local/rust/app/..#Name",
+        "rift://symbol/local/rust/app/%2E#Name",
+        "rift://symbol/local/rust/app#%00",
+        "rift://symbol/local/rust/app#%0A",
+        "rift://symbol/local/Rust/app#Name",
+        "rift://symbol/local/typescript::tsx/app#Name",
+        "rift://symbol/cargo/demo@1.0.0/rust/demo#Name",
+        "rift://symbol/npm/@types/node@26.6.4/typescript/node#Buffer",
+        "rift://symbol/pypi/Demo/python/demo#Name",
+        "rift://symbol/pypi/demo_name/python/demo#Name",
+        "rift://symbol/npm/@scope/demo/Name",
+        "rift://symbol/npm/@Scope/name/javascript/name#Name",
+        "rift://symbol/npm/scope%2Fname/javascript/name#Name",
+        "rift://symbol/stdlib/cpython@3.12.9/python/builtins#Name",
     ] {
         assert!(SymbolIdentity::parse(value).is_err(), "{value}");
         assert!(
@@ -559,7 +609,7 @@ fn test_length_bound_applies_before_decode_and_after_encoding() {
         SymbolIdentity::new(
             SymbolOwner::Local,
             language(),
-            vec!["é".repeat(SYMBOL_ID_BYTES_MAX / 3)]
+            SymbolPath::module(vec!["é".repeat(SYMBOL_ID_BYTES_MAX / 3)]),
         )
         .err()
         .map(|error| error_violation(&error)),
@@ -569,7 +619,7 @@ fn test_length_bound_applies_before_decode_and_after_encoding() {
         SymbolIdentity::new(
             SymbolOwner::Local,
             language(),
-            vec![String::new(); SYMBOL_ID_BYTES_MAX + 1]
+            SymbolPath::module(vec!["a".into(); SYMBOL_ID_BYTES_MAX + 1]),
         )
         .err()
         .map(|error| error_violation(&error)),
@@ -612,7 +662,7 @@ fn test_construction_and_registration_use_same_acceptance() {
             name: "service".into(),
         },
         language(),
-        vec!["app".into()],
+        SymbolPath::module(vec!["app".into()]),
     )
     .expect("named identity");
     assert_eq!(
@@ -620,9 +670,13 @@ fn test_construction_and_registration_use_same_acceptance() {
         "rift://symbol/local@service/rust/app"
     );
     assert_eq!(
-        SymbolIdentity::new(SymbolOwner::Local, language(), vec![])
-            .err()
-            .map(|error| error_violation(&error)),
+        SymbolIdentity::new(
+            SymbolOwner::Local,
+            language(),
+            SymbolPath::module(Vec::new())
+        )
+        .err()
+        .map(|error| error_violation(&error)),
         Some("QualifiedPath".to_owned())
     );
     let malformed_language = Language {
@@ -630,9 +684,13 @@ fn test_construction_and_registration_use_same_acceptance() {
         dialect: None,
     };
     assert_eq!(
-        SymbolIdentity::new(SymbolOwner::Local, malformed_language, vec!["Name".into()])
-            .err()
-            .map(|error| error_violation(&error)),
+        SymbolIdentity::new(
+            SymbolOwner::Local,
+            malformed_language,
+            SymbolPath::module(vec!["Name".into()]),
+        )
+        .err()
+        .map(|error| error_violation(&error)),
         Some("Language".to_owned())
     );
 }

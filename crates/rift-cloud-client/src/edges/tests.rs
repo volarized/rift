@@ -2,8 +2,8 @@ use super::{OperationFixture, operation_client};
 use rift_protocol::edge_read::{EdgeSearchRequest, EdgeSearchResult};
 use serde_json::{Value, json};
 
-const SEED: &str = "rift://symbol/cargo/crates.io/demo/rust/entry";
-const TARGET: &str = "rift://symbol/cargo/crates.io/demo/rust/helper";
+const SEED: &str = "rift://symbol/cargo/demo/rust/demo#entry";
+const TARGET: &str = "rift://symbol/cargo/demo/rust/demo#helper";
 
 fn request() -> EdgeSearchRequest {
     serde_json::from_value(json!({"edges":{"seeds":[SEED],"direction":"outgoing","kinds":["calls"]},"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]})).expect("strict request")
@@ -74,7 +74,7 @@ fn full_digest(text: &str) -> String {
 }
 
 fn symbol(id: &str, name: &str) -> Value {
-    json!({"symbol":{"id":id,"name":name,"language":"rust","kind":"function","origin":{"source_kind":"synthetic"}},"declarations":[]})
+    json!({"symbol":{"id":id,"registry":"crates.io","name":name,"language":"rust","kind":"function","origin":{"source_kind":"synthetic"}},"declarations":[]})
 }
 
 fn limits() -> crate::edges::EdgeReadLimits {

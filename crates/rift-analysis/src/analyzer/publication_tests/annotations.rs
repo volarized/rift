@@ -23,8 +23,8 @@ fn package_python_compound_string_annotations_keep_written_type_ranges() {
     let complete = publication(&files, None, &["click"]);
     let compound = |edge: &rift_protocol::index::StoredEdge| {
         edge.kinds == [EdgeKind::HasType]
-            && edge.from.as_str().ends_with("/consumer/get")
-            && edge.to.as_str().ends_with("/model/Item")
+            && edge.from.as_str().ends_with("/consumer#get")
+            && edge.to.as_str().ends_with("/model#Item")
     };
     let actual = complete
         .edges
@@ -52,18 +52,18 @@ fn package_python_compound_string_annotations_keep_written_type_ranges() {
             .iter()
             .filter(|edge| {
                 edge.kinds == [EdgeKind::HasType]
-                    && edge.from.as_str().ends_with("/consumer/plain")
-                    && edge.to.as_str().ends_with("/model/Item")
+                    && edge.from.as_str().ends_with("/consumer#plain")
+                    && edge.to.as_str().ends_with("/model#Item")
             })
             .count(),
         2
     );
     assert!(!complete.edges.iter().any(|edge| {
-        edge.from.as_str().ends_with("/consumer/label") && edge.to.as_str().ends_with("/model/Item")
+        edge.from.as_str().ends_with("/consumer#label") && edge.to.as_str().ends_with("/model#Item")
     }));
     let alias_read = |edge: &rift_protocol::index::StoredEdge| {
         edge.kinds == [EdgeKind::Reads]
-            && edge.from.as_str().ends_with("/consumer/plain")
+            && edge.from.as_str().ends_with("/consumer#plain")
             && edge.to.as_str().ends_with("/model")
     };
     assert_direct_annotation_aliases(&complete, CONSUMER, alias_read);
@@ -116,7 +116,7 @@ fn assert_direct_annotation_aliases(
     assert_eq!(actual, expected);
     assert!(!complete.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Reads]
-            && edge.from.as_str().ends_with("/consumer/label")
+            && edge.from.as_str().ends_with("/consumer#label")
             && edge.to.as_str().ends_with("/model")
     }));
 }
@@ -195,7 +195,7 @@ fn python_checked_legacy_type_aliases_keep_the_written_module() {
     {
         assert!(publication.edges.iter().any(|edge| {
             edge.kinds == [EdgeKind::HasType]
-                && edge.to.as_str().ends_with(&format!("/demo/types/{alias}"))
+                && edge.to.as_str().ends_with(&format!("/demo/types#{alias}"))
                 && edge.occurrence.as_ref().is_some_and(|site| {
                     site.range.start == offset && site.unit.0.ends_with("/demo/consumer.py")
                 })

@@ -461,7 +461,7 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
 
     let uncovered = statement(
         &client,
-        "ASK { <rift://symbol/pypi/pypi.org/otherpkg/python/otherpkg/entry> \
+        "ASK { <rift://symbol/pypi/otherpkg/python/otherpkg#entry> \
          :usages ?u . ?u :kind 'calls' }",
     )
     .await?;
@@ -588,7 +588,7 @@ async fn embedded_edge_provider_filters_inferred_python_calls() -> TestResult {
         outgoing
             .iter()
             .any(|edge| edge.kind() == rift_protocol::read::EdgeKind::Calls
-                && edge.to().as_str().ends_with("/direct")),
+                && edge.to().as_str().ends_with("#direct")),
         "the static fixture captures the direct call: {outgoing:?}"
     );
     assert!(
@@ -853,7 +853,7 @@ async fn disabled_local_symbol_inventory_keeps_an_exact_local_symbol() -> TestRe
     .await?;
     let answer = statement(
         &client,
-        "SELECT ?name { <rift://symbol/local/python/graph/beacon> :name ?name }",
+        "SELECT ?name { <rift://symbol/local/python/graph#beacon> :name ?name }",
     )
     .await?;
     let [row] = query::rows(&answer)? else {

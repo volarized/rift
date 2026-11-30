@@ -20,11 +20,11 @@ use rift_error::{RiftError, errors};
 #[derive(Debug)]
 pub struct DocumentationSymbol {
     wire: SymbolId,
-    scope: Option<(rift_protocol::identity::SymbolOwner, Language)>,
+    scope: Option<(rift_protocol::identity::SymbolAddressOwner, Language)>,
 }
 
 impl DocumentationSymbol {
-    /// Reads the canonical scope once. Legacy spellings retain their original wire value.
+    /// Reads the canonical scope once.
     #[must_use]
     pub fn new(wire: SymbolId) -> Self {
         let scope = rift_protocol::identity::SymbolIdentity::parse(&wire.0)
@@ -41,7 +41,7 @@ impl DocumentationSymbol {
 
     /// Returns the canonical owner and language when established.
     #[must_use]
-    pub fn scope(&self) -> Option<(&rift_protocol::identity::SymbolOwner, &Language)> {
+    pub fn scope(&self) -> Option<(&rift_protocol::identity::SymbolAddressOwner, &Language)> {
         self.scope
             .as_ref()
             .map(|(owner, language)| (owner, language))
@@ -478,8 +478,10 @@ mod tests {
     }
 
     fn identity(language: &str, namespace: &str, qualified_name: &str) -> SymbolId {
-        let mut path = vec![namespace.to_owned()];
-        path.extend(qualified_name.split("::").map(str::to_owned));
+        let path = rift_protocol::identity::SymbolPath::declaration(
+            vec![namespace.to_owned()],
+            qualified_name.split("::").map(str::to_owned).collect(),
+        );
         let identity = rift_protocol::identity::SymbolIdentity::new(
             rift_protocol::identity::SymbolOwner::Local,
             Language {
@@ -568,7 +570,7 @@ mod tests {
                 runtime: "rustc".to_owned(),
             },
         ];
-        let mut identities = std::collections::BTreeSet::new();
+        let mut addresses = std::collections::BTreeSet::new();
         for owner in owners {
             let unit = rift_core::SourceUnitId::for_owner(owner.clone(), "src/lib.rs")
                 .expect("released source unit");
@@ -583,7 +585,10 @@ mod tests {
             let identity = rift_protocol::identity::SymbolIdentity::new(
                 owner.clone(),
                 language(),
-                vec!["fixture".to_owned(), "open".to_owned()],
+                rift_protocol::identity::SymbolPath::declaration(
+                    vec!["fixture".to_owned()],
+                    vec!["open".to_owned()],
+                ),
             )
             .expect("released symbol owner");
             let identity = SymbolId::parse(&identity.wire_identity()).expect("canonical symbol");
@@ -591,7 +596,7 @@ mod tests {
                 rift_protocol::identity::SymbolIdentity::parse(&identity.0)
                     .expect("canonical owner")
                     .owner(),
-                &owner,
+                &owner.address_owner(),
             );
             DocumentationDeclaration::new(
                 &identity,
@@ -602,9 +607,17 @@ mod tests {
                 TextRange { start: 0, end: 20 },
             )
             .expect("declaration retains complete source owner");
-            assert!(identities.insert(identity));
+            assert!(addresses.insert((identity, address)));
         }
-        assert_eq!(identities.len(), 3);
+        assert_eq!(addresses.len(), 3);
+        assert_eq!(
+            addresses
+                .iter()
+                .map(|(id, _)| id)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            2
+        );
     }
 
     #[test]

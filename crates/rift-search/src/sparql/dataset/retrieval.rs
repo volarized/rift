@@ -120,10 +120,12 @@ impl GraphDatasetBuilder {
             }
             match &hit.hit {
                 SearchHitTarget::Symbol { symbol } => {
-                    let symbol_id: NamedOrBlankNode = if let Some(identity) = &symbol.id {
-                        named(identity.as_str())?.into()
-                    } else {
-                        content_blank_node(&[id.as_str(), "symbol"]).into()
+                    let symbol_id: NamedOrBlankNode = match (&symbol.id, &symbol.registry) {
+                        (Some(identity), Some(registry)) => {
+                            content_blank_node(&[identity.as_str(), registry.as_str()]).into()
+                        }
+                        (Some(identity), None) => named(identity.as_str())?.into(),
+                        (None, _) => content_blank_node(&[id.as_str(), "symbol"]).into(),
                     };
                     triples.push(Triple::new(id, vocabulary("symbol"), symbol_id.clone()));
                     triples.push(Triple::new(
@@ -303,6 +305,53 @@ mod tests {
     use serde_json::json;
 
     use crate::sparql::{GraphDataset, GraphLimits, GraphQuery, QueryCancellation};
+
+    #[test]
+    fn retrieval_projects_registries_of_shared_symbol_addresses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limits = GraphLimits::default();
+        let query = GraphQuery::parse(
+            "SELECT ?id ?name ?registry { SERVICE :search { \
+             ?hit :query 'parse'; :scope 'global'; :symbol ?symbol . \
+             ?symbol :id ?id; :name ?name; :registry ?registry } } ORDER BY ?registry",
+            &limits,
+        )?;
+        let [selection] = query.retrieval_requests() else {
+            return Err("one retrieval service".into());
+        };
+        let id = "rift://symbol/npm/@scope/parser/typescript/@scope/parser/sub#default";
+        let hit = |registry: &str, name: &str| {
+            json!({"hit": {"target": "symbol", "symbol": {
+                "id": id, "registry": registry, "name": name, "kind": "function",
+                "language": "typescript"
+            }}})
+        };
+        let result: SearchResult = serde_json::from_value(json!({
+            "results": [hit("npmjs.org", "parse"), hit("registry.example", "other")],
+            "pagination": {"page": 1, "pages": 1, "max_results": 2, "total": 2},
+        }))?;
+        let mut builder = GraphDataset::builder(limits);
+        builder.insert_retrieval(selection, &result)?;
+        let answer: QueryAnswer = builder
+            .build()
+            .evaluate(&query, &QueryCancellation::new())?
+            .into();
+        let QueryAnswer::Bindings { bindings, .. } = answer else {
+            return Err("SELECT answers bindings".into());
+        };
+        let rows = serde_json::to_value(&bindings)?;
+        let rows = rows.as_array().ok_or("binding rows")?;
+        assert_eq!(rows.len(), 2);
+        for (row, (registry, name)) in rows
+            .iter()
+            .zip([("npmjs.org", "parse"), ("registry.example", "other")])
+        {
+            assert_eq!(row["id"]["value"], id);
+            assert_eq!(row["registry"]["value"], registry);
+            assert_eq!(row["name"]["value"], name);
+        }
+        Ok(())
+    }
 
     #[test]
     fn retrieval_index_counts_hits_from_the_first_page() -> Result<(), Box<dyn std::error::Error>> {

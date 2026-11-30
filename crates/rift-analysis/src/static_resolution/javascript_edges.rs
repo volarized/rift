@@ -1205,15 +1205,13 @@ impl<'source> Index<'source> {
                 continue;
             };
             let parsed = SymbolIdentity::parse(identity.as_str()).ok()?;
-            let mut path = parsed.qualified_path().to_vec();
-            path.pop()?;
-            if path.is_empty() {
+            if parsed.path().declarations().is_empty() {
                 // An ambient module declaration is named outside the file's module.
                 continue;
             }
-            let module =
-                SymbolIdentity::new(parsed.owner().clone(), parsed.language().clone(), path)
-                    .ok()?;
+            let module = parsed
+                .with_path(parsed.path().with_declarations(Vec::new()))
+                .ok()?;
             return SymbolId::new(module.wire_identity()).ok();
         }
         if !self.javascript.owner.is_local() {
@@ -1223,7 +1221,7 @@ impl<'source> Index<'source> {
         let module = SymbolIdentity::new(
             self.javascript.owner.clone(),
             file.document.facts.language().clone(),
-            vec![format!("./{}", file.document.path.as_str())],
+            rift_protocol::identity::SymbolPath::file(file.document.path.as_str(), Vec::new()),
         )
         .ok()?;
         SymbolId::new(module.wire_identity()).ok()

@@ -266,6 +266,56 @@ mod tests {
         accept_workspace(Some(raw), &ConfigurationEnvironment::default())
     }
 
+    #[test]
+    fn registry_defaults_follow_environment_and_profile() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let configuration = accept_workspace(
+            Some(
+                r#"
+                [global.registries]
+                cargo = "cargo.example/team"
+                [profiles.docs]
+                root = "docs"
+                [profiles.docs.registries]
+                npm = "npm.example/docs"
+            "#,
+            ),
+            &ConfigurationEnvironment::from_variables([
+                ("RIFT_GLOBAL_REGISTRIES_CARGO", "cargo.example/env"),
+                ("RIFT_GLOBAL_REGISTRIES_NPM", "npm.example/env"),
+            ]),
+        )?;
+        let endpoint = |settings: &WorkspaceConfiguration, manager| {
+            settings
+                .global
+                .registries
+                .for_manager(manager)
+                .map(|registry| registry.to_string())
+        };
+        let docs = configuration.for_profile("docs").ok_or("missing docs")?;
+        assert_eq!(
+            endpoint(&configuration, "npm").as_deref(),
+            Some("npm.example/env")
+        );
+        assert_eq!(endpoint(&docs, "npm").as_deref(), Some("npm.example/docs"));
+        assert_eq!(
+            endpoint(&docs, "cargo").as_deref(),
+            Some("cargo.example/env")
+        );
+        assert_eq!(endpoint(&docs, "pypi").as_deref(), Some("pypi.org"));
+        assert!(
+            accept_workspace(
+                None,
+                &ConfigurationEnvironment::from_variables([(
+                    "RIFT_GLOBAL_REGISTRIES_NPM",
+                    "https://npm.example"
+                ),])
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     /// The repository's own `rift.toml`, exercised so the committed file accepts cleanly
     /// under the exact model this module validates against.
     #[test]

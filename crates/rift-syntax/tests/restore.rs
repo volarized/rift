@@ -1470,7 +1470,10 @@ fn restored_signatures_keep_syntax_shape() {
     let identity = rift_protocol::identity::SymbolIdentity::new(
         rift_protocol::identity::SymbolOwner::Local,
         ShippedLanguage::Rust.language(),
-        vec!["fixture".to_owned(), "run".to_owned()],
+        rift_protocol::identity::SymbolPath::declaration(
+            vec!["fixture".to_owned()],
+            vec!["run".to_owned()],
+        ),
     )
     .expect("canonical fixture identity")
     .wire_identity();

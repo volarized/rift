@@ -698,7 +698,10 @@ pub(crate) mod tests {
         rift_protocol::identity::SymbolIdentity::new(
             rift_protocol::identity::SymbolOwner::Local,
             rift_protocol::read::Language::from_identity_segment("rust").expect("fixture language"),
-            vec!["beacon".to_owned(), name.to_owned()],
+            rift_protocol::identity::SymbolPath::declaration(
+                vec!["beacon".into()],
+                vec![name.to_owned()],
+            ),
         )
         .expect("fixture identity")
         .wire_identity()

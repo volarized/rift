@@ -224,7 +224,7 @@ impl ReadableIdentity {
         Some(Self {
             canonical: canonical.clone(),
             language: language.clone(),
-            owned: identity_owner == owner,
+            owned: *identity_owner == owner.address_owner(),
             symbol: Arc::new(symbol),
         })
     }
@@ -1342,7 +1342,7 @@ mod tests {
         let identity = rift_protocol::identity::SymbolIdentity::new(
             rift_protocol::identity::SymbolOwner::Local,
             language,
-            vec![name.to_owned()],
+            rift_protocol::identity::SymbolPath::module(vec![name.to_owned()]),
         )
         .expect("established local fixture identity");
         rift_protocol::read::SymbolId::parse(&identity.wire_identity()).expect("canonical identity")

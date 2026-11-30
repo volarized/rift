@@ -115,9 +115,9 @@ fn many_lexical_reads_keep_containment_in_the_package() {
     assert!(
         found
             .iter()
-            .any(|edge| edge == "module/Tail -> module/Tail/member")
+            .any(|edge| edge == "module#Tail -> module#Tail/member")
     );
-    assert!(found.iter().any(|edge| edge == "other/run -> other/leaf"));
+    assert!(found.iter().any(|edge| edge == "other#run -> other#leaf"));
 }
 
 /// One line for each link of a chain, from the number of the link and the one before it.
@@ -144,11 +144,11 @@ fn values_that_construct_each_other_end() {
     for depth in [512, 65_536] {
         let found = edges(&module(attributes), depth);
         assert!(
-            found.contains(&"module/A/f -> module/A/a".to_owned()),
+            found.contains(&"module#A/f -> module#A/a".to_owned()),
             "{found:?}"
         );
         let found = edges(&modules, depth);
-        assert!(found.contains(&"module -> other/b".to_owned()), "{found:?}");
+        assert!(found.contains(&"module -> other#b".to_owned()), "{found:?}");
     }
 }
 
@@ -179,7 +179,7 @@ fn a_chain_of_constructed_values_ends() {
     assert_edges(
         &found,
         1005,
-        &["module/C -> module/C/m", "module -> module/C"],
+        &["module#C -> module#C/m", "module -> module#C"],
     );
 }
 
@@ -192,7 +192,7 @@ fn a_chain_of_constructed_attributes_ends() {
     let (receiver_reads, earlier): (Vec<_>, Vec<_>) = stored_edges(&module(source.clone()), 65_536)
         .into_iter()
         .partition(|edge| {
-            edge.kinds == [EdgeKind::Reads] && edge.to.as_str().ends_with("/module/A/f/self")
+            edge.kinds == [EdgeKind::Reads] && edge.to.as_str().ends_with("/module#A/f/self")
         });
     let ranges = receiver_reads
         .iter()
@@ -213,7 +213,7 @@ fn a_chain_of_constructed_attributes_ends() {
     assert_edges(
         &edge_pairs(&earlier),
         3006,
-        &["module/A -> module/A/f", "module/A/f -> module/A/a998"],
+        &["module#A -> module#A/f", "module#A/f -> module#A/a998"],
     );
 }
 
@@ -227,9 +227,9 @@ fn a_chain_of_aliases_ends() {
         &found,
         2007,
         &[
-            "module -> module/C/m",
-            "module/D -> module/C",
-            "module/D -> module/a999",
+            "module -> module#C/m",
+            "module#D -> module#C",
+            "module#D -> module#a999",
         ],
     );
 }
@@ -240,7 +240,7 @@ fn a_chain_of_container_aliases_ends() {
     let found = chained(format!(
         "{CLASS}from typing import List\na0: List[C] = []\n{links}for x in a{LAST}:\n    x.m()\n"
     ));
-    assert_edges(&found, 2005, &["module -> module/a998"]);
+    assert_edges(&found, 2005, &["module -> module#a998"]);
 }
 
 #[test]
@@ -254,9 +254,9 @@ fn a_chain_of_container_elements_ends() {
     let (reads, original): (Vec<_>, Vec<_>) = stored_edges(&module(source.as_str()), 65_536)
         .into_iter()
         .partition(|edge| edge.kinds == [EdgeKind::Reads]);
-    assert_edges(&edge_pairs(&original), 1005, &["module/C -> module/C/m"]);
+    assert_edges(&edge_pairs(&original), 1005, &["module#C -> module#C/m"]);
 
-    let owner = "rift://symbol/pypi/pypi.org/beacon/python/module/f";
+    let owner = "rift://symbol/pypi/beacon/python/module#f";
     let mut actual = reads
         .iter()
         .map(|edge| {
@@ -305,7 +305,7 @@ fn a_chain_of_reexports_ends() {
     assert_edges(
         &edge_pairs(&original),
         1007,
-        &["module/K -> module/C", "module -> module/C/m"],
+        &["module#K -> module#C", "module -> module#C/m"],
     );
     let mut actual = qualifiers
         .iter()
@@ -352,9 +352,9 @@ fn a_chain_of_module_imports_names_its_first_module() {
         format!("from chain.m{last} import a\na().m()\n"),
     ));
     let found = edges(&modules, 512);
-    let called = "chain/use -> chain/m0/C/m".to_owned();
+    let called = "chain/use -> chain/m0#C/m".to_owned();
     assert!(found.contains(&called), "{} edges", found.len());
-    let imported = format!("chain/m{last} -> chain/m0/a");
+    let imported = format!("chain/m{last} -> chain/m0#a");
     assert!(found.contains(&imported), "{} edges", found.len());
 }
 
@@ -377,10 +377,10 @@ fn module_imports_that_end_in_a_cycle_name_nothing() {
         512,
     );
     assert!(
-        found.contains(&"chain/d -> chain/c/C/m".to_owned()),
+        found.contains(&"chain/d -> chain/c#C/m".to_owned()),
         "{found:?}"
     );
-    assert!(!found.iter().any(|edge| edge.ends_with("/x")), "{found:?}");
+    assert!(!found.iter().any(|edge| edge.ends_with("#x")), "{found:?}");
 }
 
 #[test]
@@ -405,10 +405,10 @@ fn a_class_with_many_bases_inherits_from_each() {
         &found,
         16_005,
         &[
-            "module -> module/B0/m0",
-            "module -> module/B3999/m3999",
-            "module/K -> module/B0",
-            "module/K -> module/B3999",
+            "module -> module#B0/m0",
+            "module -> module#B3999/m3999",
+            "module#K -> module#B0",
+            "module#K -> module#B3999",
         ],
     );
 }
@@ -432,14 +432,14 @@ fn many_bases_that_share_a_base_merge_in_the_c3_order() {
     let found = edges(&module(text), 512);
     let called = |name: &str| found.contains(&format!("module -> {name}"));
     assert!(
-        called("module/Last/m"),
+        called("module#Last/m"),
         "`Last` precedes the base all share"
     );
-    assert!(!called("module/Root/m"));
-    assert!(called("module/Root/r"));
+    assert!(!called("module#Root/m"));
+    assert!(called("module#Root/r"));
     let calls = found
         .iter()
-        .filter(|edge| *edge == "module -> module/Root/r")
+        .filter(|edge| *edge == "module -> module#Root/r")
         .count();
     assert_eq!(calls, 1, "the call of `K().r`, none of `Wrong().r`");
 }
@@ -460,9 +460,9 @@ fn a_long_base_class_chain_keeps_the_edges_of_its_file() {
         &found,
         30_006,
         &[
-            "module/sentinel -> module/Zed/m",
-            "module/C9999 -> module/C9998",
-            "module -> module/C0/m",
+            "module#sentinel -> module#Zed/m",
+            "module#C9999 -> module#C9998",
+            "module -> module#C0/m",
         ],
     );
     let links =
@@ -474,8 +474,8 @@ fn a_long_base_class_chain_keeps_the_edges_of_its_file() {
         &found,
         7 * LINKS + 2,
         &[
-            "module/sentinel -> module/Zed/m",
-            "module/C999/m -> module/C998/m",
+            "module#sentinel -> module#Zed/m",
+            "module#C999/m -> module#C998/m",
         ],
     );
 }
@@ -489,7 +489,7 @@ fn a_chain_of_bases_ends() {
     assert_edges(
         &found,
         3001,
-        &["module -> module/C0/m", "module/C999 -> module/C998"],
+        &["module -> module#C0/m", "module#C999 -> module#C998"],
     );
 }
 
@@ -503,7 +503,7 @@ fn a_chain_of_returns_ends() {
         "{CLASS}class C0(C): pass\n{links}def f(x: C{LAST}):\n    x{calls}.m()\n"
     ));
     for link in LAST - 9..=LAST {
-        let edge = format!("module/f -> module/C{link}/n");
+        let edge = format!("module#f -> module#C{link}/n");
         assert!(found.contains(&edge), "{edge} of {}", found.len());
     }
 }
@@ -519,7 +519,7 @@ fn a_chain_of_functions_ends() {
     assert_edges(
         &found,
         5002,
-        &["module -> module/C/m", "module/f999 -> module/f998"],
+        &["module -> module#C/m", "module#f999 -> module#f998"],
     );
 }
 
@@ -534,7 +534,7 @@ fn a_chain_of_arguments_ends() {
     assert_edges(
         &found,
         6001,
-        &["module -> module/C/m", "module -> module/f999"],
+        &["module -> module#C/m", "module -> module#f999"],
     );
 }
 
@@ -546,7 +546,7 @@ fn a_chain_of_receivers_keeps_the_edges_of_its_file() {
         x{calls}.m()\ndef g(x: C):\n    x.n().n().m()\n"
     );
     let found = edges(&module(text), 65_536);
-    let called = "module/g -> module/C/m".to_owned();
+    let called = "module#g -> module#C/m".to_owned();
     assert!(found.contains(&called), "{} edges", found.len());
 }
 
@@ -571,7 +571,7 @@ fn a_chain_of_module_aliases_names_the_last_one() {
         .collect::<Vec<_>>();
     modules.push(("chain/__init__", String::new()));
     let found = edges(&modules, 512);
-    for edge in ["chain/m1 -> chain/m0/C/m", "chain/m249 -> chain/m248/a"] {
+    for edge in ["chain/m1 -> chain/m0#C/m", "chain/m249 -> chain/m248#a"] {
         assert!(
             found.contains(&edge.to_owned()),
             "{edge} of {}",
@@ -589,7 +589,7 @@ fn nested_optional_annotations_name_their_class() {
             "]".repeat(levels)
         )
     };
-    let called = "module/f -> module/C/m".to_owned();
+    let called = "module#f -> module#C/m".to_owned();
     for levels in [1, 64, LINKS, 4 * LINKS] {
         let annotation = nested(levels, "C");
         let text =
@@ -626,7 +626,7 @@ fn one_reexported_name_of_a_statement_is_one_record() {
         let count = found
             .iter()
             .filter(|edge| {
-                ["chain/a -> chain/m/a", "chain/c -> chain/m/c"].contains(&edge.as_str())
+                ["chain#a -> chain/m#a", "chain#c -> chain/m#c"].contains(&edge.as_str())
             })
             .count();
         assert_eq!(count, aliases, "{statement}: {found:?}");
