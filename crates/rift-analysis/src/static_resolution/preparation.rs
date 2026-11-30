@@ -255,7 +255,7 @@ impl<'source> PreparedFile<'source> {
 /// Reserves a fixed floor plus work relative to the size of the captured lookup inputs.
 /// [`File::new`] still checks each charge, including long scoped-binding and condition walks.
 #[cfg(feature = "parallel")]
-fn share(document: &StaticSource<'_>) -> usize {
+pub(super) fn share(document: &StaticSource<'_>) -> usize {
     const FLOOR: usize = 4_096;
     const PER_FACT: usize = 32;
     let mut facts = document.facts.symbols().len();

@@ -161,8 +161,11 @@ struct ParallelScopes;
 
 impl ParallelScopes {
     /// Builds the scope tables of files without a held table across the worker pool.
-    /// The ordered pass charges each one in file order, and builds again in place any
-    /// table that did not complete here.
+    /// Every build first reserves its file's share from one budget, the work left to the
+    /// pass, and returns what it did not use, so the builds here never charge more than
+    /// that budget together. A file whose share does not fit is left to the ordered pass,
+    /// which charges each table in file order and builds again in place any table that
+    /// did not complete here.
     fn prepare(
         files: &[&File<'_>],
         previous: Option<&StaticReplay>,
@@ -171,22 +174,32 @@ impl ParallelScopes {
         #[cfg(feature = "parallel")]
         {
             use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            #[cfg(test)]
+            if SERIAL_SCOPES.get() {
+                return Vec::new();
+            }
             if work.exhausted {
                 return Vec::new();
             }
-            let budget = work.budget.remaining();
+            let left = AtomicUsize::new(work.budget.remaining());
             files
                 .par_iter()
                 .map(|file| {
                     if previous.is_some_and(|previous| previous.holds_scopes_for(file)) {
                         return None;
                     }
-                    let mut local = Work::new(budget);
-                    let scopes = Scopes::new(file, &mut local)?;
-                    (!local.exhausted).then(|| EarlyScopes {
-                        scopes,
-                        used: budget - local.budget.remaining(),
+                    let share = super::preparation::share(file.document);
+                    left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                        left.checked_sub(share)
                     })
+                    .ok()?;
+                    let mut local = Work::new(share);
+                    let scopes = Scopes::new(file, &mut local);
+                    let used = share - local.budget.remaining();
+                    left.fetch_add(share - used, Ordering::Relaxed);
+                    let scopes = scopes?;
+                    (!local.exhausted).then_some(EarlyScopes { scopes, used })
                 })
                 .collect()
         }
@@ -196,6 +209,20 @@ impl ParallelScopes {
             Vec::new()
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SERIAL_SCOPES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `pass` with every scope table built in the ordered pass alone.
+#[cfg(test)]
+pub(super) fn with_serial_scopes<R>(pass: impl FnOnce() -> R) -> R {
+    SERIAL_SCOPES.set(true);
+    let result = pass();
+    SERIAL_SCOPES.set(false);
+    result
 }
 
 impl<'source> PackageModes<'source> {

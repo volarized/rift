@@ -2246,6 +2246,40 @@ fn files_resolved_apart_equal_one_pass_under_every_budget() {
     assert!(complete.contains("role: Call"), "{complete}");
 }
 
+#[test]
+fn scope_tables_built_across_the_pool_equal_the_ordered_pass_under_every_budget() {
+    let printed = |work_max| {
+        let result = resolution_by(
+            "typescript",
+            &APART_SOURCES,
+            &[],
+            work_max,
+            &resolve_unshared,
+        );
+        (result.exhausted, format!("{result:?}"))
+    };
+    let mut budgets = 0_usize;
+    for work_max in 0..WORK_MAX {
+        let (exhausted, ordered) = super::javascript::with_serial_scopes(|| printed(work_max));
+        assert_eq!(
+            printed(work_max),
+            (exhausted, ordered),
+            "work_max={work_max}"
+        );
+        budgets += 1;
+        if !exhausted {
+            break;
+        }
+    }
+    // The sweep covers budgets that end inside the scope tables and after them.
+    assert!(budgets > APART_SOURCES.len(), "budgets={budgets}");
+    // Budgets that hold the shares of some files or of all of them.
+    for work_max in [4_500, 9_000, WORK_MAX, 40_000] {
+        let ordered = super::javascript::with_serial_scopes(|| printed(work_max));
+        assert_eq!(printed(work_max), ordered, "work_max={work_max}");
+    }
+}
+
 fn resolve_replayed(
     sources: &[(&str, &str)],
     parsed: &[ParsedSource],
