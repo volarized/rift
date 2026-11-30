@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+use rayon::prelude::{IntoParallelRefIterator, ParallelIterator, ParallelSlice};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{DirEntry, Match, Walk, WalkBuilder};
@@ -62,7 +62,9 @@ use crate::capture::{
 use crate::change_set::{FileDigest, FileRecord, PathChanges, WorkspaceDigests, tree_revision_of};
 use crate::chunk::text_chunks;
 use crate::content_cache::WorkspaceContentCache;
-use crate::documentation::{AcceptedDeclarations, AttachmentSelection, NotebookFiles};
+use crate::documentation::{
+    AcceptedDeclarations, AttachmentSelection, DeclarationFiles, NotebookFiles,
+};
 use crate::edge::EdgeStore;
 use crate::language::{ClassifiedPath, WorkspaceLanguagePolicy};
 use crate::semantic::{BuiltSemantics, WorkspaceSemantics};
@@ -456,17 +458,25 @@ pub struct TextSourceFile {
     path: ProjectPath,
     content: Arc<String>,
     digest: FileDigest,
+    state_digest: FileDigest,
     executable: bool,
 }
 
 impl TextSourceFile {
     /// One catalog file from its path and UTF-8 content, digested over that content.
     pub(crate) fn from_content(path: ProjectPath, content: String) -> Self {
+        Self::from_file_state(path, content, false)
+    }
+
+    fn from_file_state(path: ProjectPath, content: String, executable: bool) -> Self {
+        let (digest, state_digest) =
+            FileDigest::of_content_and_file_state(content.as_bytes(), executable);
         Self {
             path,
-            digest: FileDigest::of(content.as_bytes()),
             content: Arc::new(content),
-            executable: false,
+            digest,
+            state_digest,
+            executable,
         }
     }
 
@@ -479,6 +489,10 @@ impl TextSourceFile {
     /// Returns complete UTF-8 content.
     #[must_use]
     pub fn content(&self) -> &str {
+        &self.content
+    }
+
+    pub(crate) const fn shared_content(&self) -> &Arc<String> {
         &self.content
     }
 
@@ -837,6 +851,21 @@ impl WorkspaceSourcePolicy {
     ///
     /// Returns [`RiftError`] for reads or a file crossing the configured bound.
     pub fn visible_digest(&self, path: &Path) -> Result<Option<FileDigest>, RiftError> {
+        self.visible_digest_for(path, false)
+    }
+
+    /// Reads the bytes and executable state of one visible path within the file bound.
+    /// # Errors
+    /// Returns the file access or bound failures of [`Self::visible_digest`].
+    pub fn visible_file_state(&self, path: &Path) -> Result<Option<FileDigest>, RiftError> {
+        self.visible_digest_for(path, true)
+    }
+
+    fn visible_digest_for(
+        &self,
+        path: &Path,
+        include_mode: bool,
+    ) -> Result<Option<FileDigest>, RiftError> {
         if !self.visible(path) {
             return Ok(None);
         }
@@ -849,6 +878,18 @@ impl WorkspaceSourcePolicy {
                     .source(error)
                     .fail();
             }
+        };
+        let executable = if include_mode {
+            Some(metadata_is_executable(&handle.metadata().map_err(
+                |error| {
+                    errors::index::workspace_filesystem()
+                        .path(path)
+                        .source(error)
+                        .error()
+                },
+            )?))
+        } else {
+            None
         };
         let ceiling = u64::try_from(self.limits.file_bytes_max)
             .unwrap_or(u64::MAX)
@@ -871,7 +912,10 @@ impl WorkspaceSourcePolicy {
                 .maximum(self.limits.file_bytes_max as u64)
                 .fail();
         }
-        Ok(Some(FileDigest::of(&bytes)))
+        Ok(Some(match executable {
+            Some(executable) => FileDigest::of_file_state(&bytes, executable),
+            None => FileDigest::of(&bytes),
+        }))
     }
 
     /// Captures every visible regular file's content digest. A file the index leaves out
@@ -893,11 +937,29 @@ impl WorkspaceSourcePolicy {
         &self,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<WorkspaceDigests, RiftError> {
+        self.capture_visible_digests(cancelled, false)
+    }
+
+    /// Captures visible file bytes and executable state, checking cancellation between files.
+    /// # Errors
+    /// Returns the same refusals as [`Self::visible_digests_cancellable`].
+    pub fn visible_file_states_cancellable(
+        &self,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<WorkspaceDigests, RiftError> {
+        self.capture_visible_digests(cancelled, true)
+    }
+
+    fn capture_visible_digests(
+        &self,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        include_mode: bool,
+    ) -> Result<WorkspaceDigests, RiftError> {
         let mut digests = Vec::new();
         for path in self.visible_paths_cancellable(cancelled)? {
             check_cancelled(cancelled)?;
             let absolute = self.root.join(path.as_str());
-            match self.visible_digest(&absolute) {
+            match self.visible_digest_for(&absolute, include_mode) {
                 Ok(Some(digest)) => digests.push((path, digest)),
                 Ok(None) => {}
                 Err(error) => match left_out_file(error, path.clone()) {
@@ -1237,6 +1299,13 @@ pub struct IndexedFileSyntax {
 }
 
 impl<File> IndexRead<File> {
+    fn map<Output>(self, include: impl FnOnce(File) -> Output) -> IndexRead<Output> {
+        match self {
+            Self::Included(file) => IndexRead::Included(include(file)),
+            Self::Skipped(warning) => IndexRead::Skipped(warning),
+        }
+    }
+
     /// Leaves one file out. The contents that hold the warning record it in the log.
     const fn left_out(warning: WorkspaceIndexWarning) -> Self {
         Self::Skipped(warning)
@@ -1333,7 +1402,7 @@ impl LeftOutFileState {
     fn of(file: &TextSourceFile) -> Self {
         Self {
             content: file.digest(),
-            state: FileDigest::of_file_state(file.content().as_bytes(), file.executable()),
+            state: file.state_digest,
             bytes: file.content().len(),
         }
     }
@@ -1341,7 +1410,7 @@ impl LeftOutFileState {
     fn of_indexed(file: &IndexedFile) -> Self {
         Self {
             content: file.digest(),
-            state: FileDigest::of_file_state(file.source().as_bytes(), file.executable()),
+            state: file.state_digest(),
             bytes: file.source().len(),
         }
     }
@@ -1357,13 +1426,19 @@ pub(crate) struct IndexContents {
     build_path_requests: BTreeSet<rift_protocol::read::ProjectPath>,
     build_paths:
         BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>>,
-    raw_syntax: BTreeMap<ProjectPath, Arc<rift_syntax::SyntaxFacts>>,
+    raw_syntax: BTreeMap<ProjectPath, FrameworkFileFacts>,
     left_out: BTreeMap<ProjectPath, LeftOutFileState>,
     warnings: Vec<WorkspaceIndexWarning>,
     omitted: OmittedFileRecords,
     /// Whether these contents are a part of the sources a preparation is still reading.
     /// Their publication leaves the static pass to the one that holds every source.
     partial: bool,
+}
+
+#[derive(Clone, Debug)]
+struct FrameworkFileFacts {
+    syntax: Arc<rift_syntax::SyntaxFacts>,
+    warnings: Arc<[WorkspaceIndexWarning]>,
 }
 
 impl IndexContents {
@@ -1469,6 +1544,7 @@ impl IndexContents {
         language: &WorkspaceLanguagePolicy,
         limits: WorkspaceIndexLimits,
         previous: Option<&WorkspaceIndex>,
+        content_cache: &WorkspaceContentCache,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(BuiltContents, rift_analysis::FrameworkContext), RiftError> {
         let context =
@@ -1479,6 +1555,7 @@ impl IndexContents {
             self.sorted(),
             limits,
             previous.map(|index| index.semantics.as_ref()),
+            (content_cache, cancelled),
         )
         .map(|built| (built, context))
     }
@@ -1516,6 +1593,12 @@ impl IndexContents {
         previous: Option<&WorkspaceIndex>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<rift_analysis::FrameworkContext, RiftError> {
+        self.warnings.retain(|warning| {
+            !matches!(
+                warning,
+                WorkspaceIndexWarning::FrameworkContextUnresolved { .. }
+            )
+        });
         let context = self.resolve_frameworks(language, limits, cancelled)?;
         let paths = self
             .files
@@ -1531,21 +1614,33 @@ impl IndexContents {
             let Some(file) = self.files.get(&path).cloned() else {
                 continue;
             };
+            if let Some(previous) = previous
+                && let Some(current) = context.for_path(&path)
+                && previous.frameworks.for_path(&path) == Some(current)
+                && previous
+                    .files
+                    .get(&path)
+                    .is_some_and(|held| Arc::ptr_eq(held, &file))
+                && let Some(raw) = previous.raw_syntax.get(&path)
+            {
+                self.warnings.extend(raw.warnings.iter().cloned());
+                self.raw_syntax.insert(path, raw.clone());
+                continue;
+            }
             let absolute = root.join(path.as_str());
             let Some(ClassifiedPath::Source(provider)) = language.classifies(&absolute)? else {
                 continue;
             };
             let retained = previous
                 .and_then(|index| index.raw_syntax.get(&path))
+                .map(|held| &held.syntax)
                 .filter(|facts| {
                     facts.source_digest() == Some(&file.digest())
                         && facts.syntax_limits() == Some(limits)
                         && facts.language() == provider.language()
                 });
             let raw = retained.map_or_else(|| Arc::clone(file.syntax_facts()), Arc::clone);
-            if context.for_path(&path).is_some() {
-                self.raw_syntax.insert(path.clone(), Arc::clone(&raw));
-            } else {
+            if context.for_path(&path).is_none() {
                 self.raw_syntax.remove(&path);
                 self.files.insert(
                     path.clone(),
@@ -1560,32 +1655,22 @@ impl IndexContents {
                 continue;
             }
 
-            let result = analyze_source(&path, file.source(), &absolute, provider, limits)
-                .and_then(|document| {
-                    context
-                        .apply_for_publication(
-                            SyntaxSource {
-                                path: &path,
-                                text: file.source(),
-                            },
-                            limits,
-                            document,
-                        )
-                        .map_err(|error| {
-                            errors::index::workspace_syntax()
-                                .path(&absolute)
-                                .cause(error)
-                                .error()
-                        })
-                });
-            match result {
-                Ok((document, warnings, _)) => {
-                    self.warnings.extend(framework_warnings(&path, &warnings));
+            match framework_syntax(&context, &path, file.source(), &absolute, provider, limits) {
+                Ok((document, warnings)) => {
+                    let warnings = framework_warnings(&path, &warnings);
+                    self.warnings.extend(warnings.iter().cloned());
+                    self.raw_syntax.insert(
+                        path.clone(),
+                        FrameworkFileFacts {
+                            syntax: raw,
+                            warnings: Arc::from(warnings),
+                        },
+                    );
                     self.files.insert(
                         path.clone(),
                         Arc::new(IndexedFile::new(
                             path,
-                            file.source().to_owned().into(),
+                            Arc::clone(file.source_content()),
                             file.digest(),
                             file.executable(),
                             document,
@@ -1607,6 +1692,60 @@ impl IndexContents {
             .retain(|path, _| self.files.contains_key(path) && context.for_path(path).is_some());
         Ok(context)
     }
+
+    fn retained_frameworks(
+        &mut self,
+        previous: &WorkspaceIndex,
+        changes: &PathChanges,
+    ) -> Option<Arc<rift_analysis::FrameworkContext>> {
+        let paths = changes.paths().collect::<BTreeSet<_>>();
+        for path in &paths {
+            let old = previous
+                .framework_sources
+                .get(*path)
+                .or_else(|| previous.text_files.get(*path))?;
+            let new = self
+                .framework_sources
+                .get(*path)
+                .or_else(|| self.text_files.get(*path))?;
+            if !previous
+                .frameworks
+                .retains_edited_source(path, old.content(), new.content())
+            {
+                return None;
+            }
+        }
+        self.warnings.extend(
+            previous
+                .warnings
+                .iter()
+                .filter(|warning| {
+                    !warning.leaves_declarations_out() && paths.contains(warning.path())
+                })
+                .cloned(),
+        );
+        Some(Arc::clone(&previous.frameworks))
+    }
+}
+
+fn framework_syntax(
+    context: &rift_analysis::FrameworkContext,
+    path: &ProjectPath,
+    text: &str,
+    absolute: &Path,
+    provider: &dyn SyntaxProvider,
+    limits: SyntaxLimits,
+) -> Result<(SyntaxDocument, Vec<rift_protocol::read::ReadWarning>), RiftError> {
+    let document = analyze_source(path, text, absolute, provider, limits)?;
+    context
+        .apply_for_publication(SyntaxSource { path, text }, limits, document)
+        .map(|(document, warnings, _)| (document, warnings))
+        .map_err(|error| {
+            errors::index::workspace_syntax()
+                .path(absolute)
+                .cause(error)
+                .error()
+        })
 }
 
 fn framework_warnings(
@@ -2224,13 +2363,7 @@ impl IndexContents {
             warnings: index
                 .warnings
                 .iter()
-                .filter(|warning| {
-                    !touched.contains(warning.path())
-                        && !matches!(
-                            warning,
-                            WorkspaceIndexWarning::FrameworkContextUnresolved { .. }
-                        )
-                })
+                .filter(|warning| !touched.contains(warning.path()))
                 .cloned()
                 .collect(),
             omitted: OmittedFileRecords::default(),
@@ -2293,6 +2426,7 @@ impl IndexContents {
     /// the provider's bounds. A file the provider refuses under one of its bounds keeps
     /// only its digests, so a capture of the tree still agrees with the index, and
     /// `warnings` names it.
+    #[cfg(test)]
     pub(crate) fn hold_source_file(
         &mut self,
         text_file: TextSourceFile,
@@ -2310,47 +2444,24 @@ impl IndexContents {
         )
     }
 
-    fn hold_source_file_with_cache(
+    pub(crate) fn hold_source_file_with_cache(
         &mut self,
-        mut text_file: TextSourceFile,
+        text_file: TextSourceFile,
         context_path: &Path,
         provider: &dyn SyntaxProvider,
         syntax_limits: SyntaxLimits,
         cache: &WorkspaceContentCache,
         entries_max: usize,
     ) -> Result<(), RiftError> {
-        let digest = text_file.digest();
-        let (cached_source, cached_syntax) = cache.get(digest, syntax_limits, provider);
-        if let Some(source) = cached_source {
-            text_file.content = source;
-        }
-        let parsed = if let Some(syntax) = cached_syntax {
-            IndexRead::Included(Arc::new(IndexedFile::new_with_shared_syntax(
-                text_file.path().clone(),
-                Arc::clone(&text_file.content),
-                digest,
-                text_file.executable(),
-                syntax,
-            )))
-        } else {
-            match shared_read(syntax_read(
-                &text_file,
-                context_path,
-                provider,
-                syntax_limits,
-            )?) {
-                IndexRead::Included(file) => IndexRead::Included(cache_indexed_file(
-                    file,
-                    &mut text_file,
-                    provider,
-                    syntax_limits,
-                    cache,
-                    entries_max,
-                )),
-                IndexRead::Skipped(warning) => IndexRead::Skipped(warning),
-            }
-        };
-        self.hold_parsed_source(text_file, parsed);
+        let parsed = ParsedSource::parse(
+            text_file,
+            context_path,
+            provider,
+            (syntax_limits, entries_max),
+            None,
+            cache,
+        );
+        self.hold_parsed_source(parsed.text_file, parsed.parsed?);
         Ok(())
     }
 
@@ -2721,12 +2832,13 @@ pub struct WorkspaceIndex {
     build_path_requests: BTreeSet<rift_protocol::read::ProjectPath>,
     build_paths:
         BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>>,
-    raw_syntax: BTreeMap<ProjectPath, Arc<rift_syntax::SyntaxFacts>>,
+    raw_syntax: BTreeMap<ProjectPath, FrameworkFileFacts>,
     left_out: BTreeMap<ProjectPath, LeftOutFileState>,
     composition: ProviderComposition,
     limits: WorkspaceIndexLimits,
     language: Arc<WorkspaceLanguagePolicy>,
     frameworks: Arc<rift_analysis::FrameworkContext>,
+    lexical_projection_changes: Vec<ProjectPath>,
     content_cache: WorkspaceContentCache,
     symbol_documents: RwLock<BTreeMap<ProjectPath, CachedSymbolDocuments>>,
     symbol_document_entry_count: Arc<AtomicU64>,
@@ -2735,6 +2847,7 @@ pub struct WorkspaceIndex {
     fingerprint: WorkspaceFingerprint,
     semantics: Arc<WorkspaceSemantics>,
     documentation: Arc<DocumentationCollection>,
+    documentation_declarations: DeclarationFiles,
     /// The documentation layer over `documentation`, built by the first read that projects
     /// onto it; the next publication is a new index and builds its own.
     documentation_layer: OnceLock<Result<DocumentationLayer<'static>, RiftError>>,
@@ -2750,6 +2863,9 @@ pub struct WorkspaceIndex {
 }
 
 pub(crate) const CANONICAL_EXAMPLES_MAX: usize = 2;
+
+/// Most declarations or Contributions examined by a direct read of one file.
+const DIRECT_DECLARATIONS_MAX: usize = 4_096;
 
 #[derive(Debug, Default)]
 struct SymbolDeclarations {
@@ -2785,15 +2901,12 @@ impl SymbolDeclarations {
             .map(|(identity, ordinal)| (identity, *ordinal))
     }
 
-    fn object_positions(records: &[rift_core::SymbolRecord]) -> BTreeMap<SymbolId, usize> {
-        records
-            .iter()
+    fn object_positions<'a>(
+        identities: impl Iterator<Item = Option<&'a SymbolId>>,
+    ) -> BTreeMap<SymbolId, usize> {
+        identities
             .enumerate()
-            .filter_map(|(position, record)| {
-                record
-                    .identity()
-                    .map(|identity| (identity.clone(), position))
-            })
+            .filter_map(|(position, identity)| Some((identity?.clone(), position)))
             .collect()
     }
 }
@@ -3024,41 +3137,21 @@ impl WorkspaceIndex {
                 semantics,
             },
             frameworks,
-        ) = rift_tracing::traced!(component = "index", operation = "index.parse", {
-            let mut workspace_bytes = 0_usize;
-            let mut contents = IndexContents::default();
-            contents.hold_parsed_sources(
-                &root,
-                &classified.source,
-                limits,
-                &mut workspace_bytes,
-                previous,
-                content_cache,
-                cancelled,
-            )?;
-            contents.hold_read_texts(
-                &root,
-                &classified.text,
-                limits,
-                &mut workspace_bytes,
-                cancelled,
-            )?;
-            contents.hold_read_lockfiles(
-                &root,
-                &classified.lockfiles,
-                limits,
-                &mut workspace_bytes,
-                cancelled,
-            )?;
-            check_cancelled(cancelled)?;
-            contents.build_with_frameworks((&root, &owner), &language, limits, previous, cancelled)
-        })?;
-        let (declarations, canonical_examples) = rift_tracing::traced!(
-            component = "documentation",
-            operation = "accepted_declarations",
-            phase = "accepted_declarations",
-            files = files.len(),
-            { accepted_declarations(&files, &semantics, &owner, AttachmentSelection::Scan) }
+        ) = Self::scan_contents(
+            (&root, &owner),
+            &classified,
+            limits,
+            &language,
+            previous,
+            content_cache,
+            cancelled,
+        )?;
+        let (declarations, canonical_examples) = accepted_declarations(
+            &files,
+            &semantics,
+            &owner,
+            AttachmentSelection::Scan,
+            previous.map(|index| &index.documentation_declarations),
         );
         let (documentation, notebooks) = crate::documentation::build(
             &files,
@@ -3071,8 +3164,12 @@ impl WorkspaceIndex {
             )?,
             previous.map(|index| (&*index.documentation, &index.notebooks)),
         )?;
+        let documentation_declarations = declarations.into_filed();
         let (symbol_documents, symbol_document_entry_count, symbol_document_entry_count_reading) =
             observed_symbol_documents(previous, &files, limits.syntax());
+        let lexical_projection_changes = previous.map_or_else(Vec::new, |prior| {
+            prior.projection_changes(&files, &raw_syntax, &frameworks)
+        });
         Ok(Self {
             root,
             owner,
@@ -3087,6 +3184,7 @@ impl WorkspaceIndex {
             limits,
             language,
             frameworks: Arc::new(frameworks),
+            lexical_projection_changes,
             content_cache: content_cache.clone(),
             symbol_documents,
             symbol_document_entry_count,
@@ -3095,6 +3193,7 @@ impl WorkspaceIndex {
             fingerprint,
             semantics: Arc::new(semantics),
             documentation: Arc::new(documentation),
+            documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
@@ -3102,6 +3201,53 @@ impl WorkspaceIndex {
             split_line_files: OnceLock::new(),
             notebooks,
             warnings,
+        })
+    }
+
+    fn scan_contents(
+        (root, owner): (&Path, &SymbolOwner),
+        classified: &DiscoveredPaths,
+        limits: WorkspaceIndexLimits,
+        language: &WorkspaceLanguagePolicy,
+        previous: Option<&Self>,
+        content_cache: &WorkspaceContentCache,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(BuiltContents, rift_analysis::FrameworkContext), RiftError> {
+        rift_tracing::traced!(component = "index", operation = "index.parse", {
+            let mut workspace_bytes = 0_usize;
+            let mut contents = IndexContents::default();
+            contents.hold_parsed_sources(
+                root,
+                &classified.source,
+                limits,
+                &mut workspace_bytes,
+                previous,
+                content_cache,
+                cancelled,
+            )?;
+            contents.hold_read_texts(
+                root,
+                &classified.text,
+                limits,
+                &mut workspace_bytes,
+                cancelled,
+            )?;
+            contents.hold_read_lockfiles(
+                root,
+                &classified.lockfiles,
+                limits,
+                &mut workspace_bytes,
+                cancelled,
+            )?;
+            check_cancelled(cancelled)?;
+            contents.build_with_frameworks(
+                (root, owner),
+                language,
+                limits,
+                previous,
+                content_cache,
+                cancelled,
+            )
         })
     }
 
@@ -3152,21 +3298,32 @@ impl WorkspaceIndex {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         let mut contents = IndexContents::carried_from(self, changes);
-        let mut workspace_bytes =
-            Self::indexed_bytes(&contents.files, &contents.text_files, &contents.left_out);
-        for path in changes.indexed() {
-            check_cancelled(cancelled)?;
-            self.read_indexed_path(path, &mut contents, &mut workspace_bytes)?;
-        }
+        self.read_changed_paths(changes, &mut contents, cancelled)?;
         check_cancelled(cancelled)?;
-        let frameworks = contents.apply_frameworks(
-            &self.root,
-            &self.language,
-            self.limits.syntax(),
-            Some(self),
-            cancelled,
+        let frameworks = rift_tracing::traced!(
+            component = "index",
+            operation = "index.incremental_frameworks",
+            {
+                // A retained framework phase still observes cancellation at its boundary.
+                match contents.retained_frameworks(self, changes) {
+                    Some(frameworks) => check_cancelled(cancelled).map(|()| frameworks),
+                    None => contents
+                        .apply_frameworks(
+                            &self.root,
+                            &self.language,
+                            self.limits.syntax(),
+                            Some(self),
+                            cancelled,
+                        )
+                        .map(Arc::new),
+                }
+            }
         )?;
-        contents.capture_build_paths(&self.root, self.limits, cancelled)?;
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.incremental_build_paths",
+            { contents.capture_build_paths(&self.root, self.limits, cancelled) }
+        )?;
         let BuiltContents {
             files,
             text_files,
@@ -3183,6 +3340,7 @@ impl WorkspaceIndex {
             contents.sorted(),
             self.limits,
             Some(self.semantics.as_ref()),
+            (&self.content_cache, cancelled),
         )?;
         check_cancelled(cancelled)?;
         let (declarations, canonical_examples) = accepted_declarations(
@@ -3190,22 +3348,16 @@ impl WorkspaceIndex {
             &semantics,
             &self.owner,
             AttachmentSelection::DuringAdmission,
+            Some(&self.documentation_declarations),
         );
         check_cancelled(cancelled)?;
-        let (documentation, notebooks) = crate::documentation::build(
-            &files,
-            &text_files,
-            declarations.inputs(),
-            &documentation_selection(&self.text_inclusion)?,
-            checked_chunk_bytes_max(self.text_inclusion.chunk_bytes_max()),
-            &rift_analysis::documentation::DocumentationLimits::from_configuration(
-                self.text_inclusion.documentation(),
-            )?,
-            Some((&self.documentation, &self.notebooks)),
-        )?;
+        let (documentation, notebooks) =
+            self.rebuild_documentation(&files, &text_files, &declarations)?;
+        let documentation_declarations = declarations.into_filed();
         check_cancelled(cancelled)?;
         let (symbol_documents, symbol_document_entry_count, symbol_document_entry_count_reading) =
             observed_symbol_documents(Some(self), &files, self.limits.syntax());
+        let lexical_projection_changes = self.projection_changes(&files, &raw_syntax, &frameworks);
         Ok(Self {
             root: self.root.clone(),
             owner: self.owner.clone(),
@@ -3219,7 +3371,8 @@ impl WorkspaceIndex {
             composition: composition()?,
             limits: self.limits,
             language: Arc::clone(&self.language),
-            frameworks: Arc::new(frameworks),
+            frameworks,
+            lexical_projection_changes,
             content_cache: self.content_cache.clone(),
             symbol_documents,
             symbol_document_entry_count,
@@ -3227,7 +3380,8 @@ impl WorkspaceIndex {
             text_inclusion: self.text_inclusion.clone(),
             fingerprint,
             semantics: Arc::new(semantics),
-            documentation: Arc::new(documentation),
+            documentation,
+            documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
@@ -3238,39 +3392,128 @@ impl WorkspaceIndex {
         })
     }
 
-    /// Reads one changed visible path into syntax facts and baseline content catalog.
-    fn read_indexed_path(
+    fn rebuild_documentation(
         &self,
-        path: &ProjectPath,
-        contents: &mut IndexContents,
-        workspace_bytes: &mut usize,
-    ) -> Result<(), RiftError> {
-        let absolute = self.root.join(path.as_str());
-        if !absolute.is_file() {
-            return Ok(());
-        }
-        let Some(class) = self.language.classifies(&absolute)? else {
-            return Ok(());
+        files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
+        text: &BTreeMap<ProjectPath, Arc<TextSourceFile>>,
+        declarations: &AcceptedDeclarations<'_>,
+    ) -> Result<(Arc<DocumentationCollection>, NotebookFiles), RiftError> {
+        use crate::documentation::WorkspaceDocumentationInputs;
+        let selection = documentation_selection(&self.text_inclusion)?;
+        let previous = WorkspaceDocumentationInputs {
+            files: &self.files,
+            text: &self.text_files,
+            declarations: &self.documentation_declarations,
         };
-        let lockfile = self.language.excludes_lockfile(&absolute);
-        match read_catalog_file(&self.root, &absolute, self.limits, workspace_bytes)? {
-            IndexRead::Included(text_file) if lockfile => contents.hold_lockfile(&text_file),
-            IndexRead::Included(text_file) => match class {
-                ClassifiedPath::Source(provider) => {
-                    contents.hold_source_file_with_cache(
-                        text_file,
-                        &absolute,
-                        provider,
-                        self.limits.syntax(),
-                        &self.content_cache,
-                        self.limits.files_max(),
-                    )?;
+        let current = WorkspaceDocumentationInputs {
+            files,
+            text,
+            declarations: declarations.filed(),
+        };
+        if rift_tracing::traced!(
+            component = "documentation",
+            operation = "documentation.reuse",
+            {
+                crate::documentation::can_reuse_collection(
+                    &self.documentation,
+                    &selection,
+                    previous,
+                    current,
+                    declarations.accepted_count(),
+                )
+            }
+        ) {
+            return Ok((Arc::clone(&self.documentation), self.notebooks.clone()));
+        }
+
+        let (documentation, notebooks) = crate::documentation::build(
+            files,
+            text,
+            declarations.inputs(),
+            &selection,
+            checked_chunk_bytes_max(self.text_inclusion.chunk_bytes_max()),
+            &rift_analysis::documentation::DocumentationLimits::from_configuration(
+                self.text_inclusion.documentation(),
+            )?,
+            Some((&self.documentation, &self.notebooks)),
+        )?;
+        Ok((Arc::new(documentation), notebooks))
+    }
+
+    /// Reads changed files in bounded parallel batches and admits them in path order.
+    fn read_changed_paths(
+        &self,
+        changes: &PathChanges,
+        contents: &mut IndexContents,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), RiftError> {
+        let mut workspace_bytes =
+            Self::indexed_bytes(&contents.files, &contents.text_files, &contents.left_out);
+        let paths: Vec<_> = changes.indexed().collect();
+        for batch in paths.chunks(SOURCE_BATCH_FILES) {
+            let read = batch
+                .par_iter()
+                .map(|path| {
+                    check_cancelled(cancelled)?;
+                    self.read_changed_path(path)
+                })
+                .collect::<Vec<_>>();
+            for (path, read) in batch.iter().zip(read) {
+                match read? {
+                    None => {}
+                    Some(IndexRead::Skipped(warning)) => contents.leave_out(warning),
+                    Some(IndexRead::Included(file)) => {
+                        let absolute = self.root.join(path.as_str());
+                        count_workspace_bytes(
+                            &mut workspace_bytes,
+                            file.content_bytes(),
+                            &absolute,
+                            self.limits,
+                        )?;
+                        match file {
+                            ChangedFile::Source(ParsedSource { text_file, parsed }) => {
+                                contents.hold_parsed_source(text_file, parsed?);
+                            }
+                            ChangedFile::Text(file) => contents.hold_text_file(file),
+                            ChangedFile::Lockfile(file) => contents.hold_lockfile(&file),
+                        }
+                    }
                 }
-                ClassifiedPath::Text => contents.hold_text_file(text_file),
-            },
-            IndexRead::Skipped(warning) => contents.leave_out(warning),
+            }
         }
         Ok(())
+    }
+
+    /// Reads a changed path on the worker pool. The caller admits the results in path order.
+    fn read_changed_path(
+        &self,
+        path: &ProjectPath,
+    ) -> Result<Option<IndexRead<ChangedFile>>, RiftError> {
+        let absolute = self.root.join(path.as_str());
+        if !absolute.is_file() {
+            return Ok(None);
+        }
+        let Some(class) = self.language.classifies(&absolute)? else {
+            return Ok(None);
+        };
+        let file = match (self.language.excludes_lockfile(&absolute), class) {
+            (true, _) => {
+                catalog_file(&self.root, &absolute, self.limits)?.map(ChangedFile::Lockfile)
+            }
+            (false, ClassifiedPath::Text) => {
+                catalog_file(&self.root, &absolute, self.limits)?.map(ChangedFile::Text)
+            }
+            (false, ClassifiedPath::Source(provider)) => ParsedSource::read(
+                &self.root,
+                &absolute,
+                provider,
+                self.limits,
+                None,
+                &self.content_cache,
+            )?
+            .map(ChangedFile::Source),
+        };
+        Ok(Some(file))
     }
 
     /// Bytes the held contents already contribute to the workspace byte bound.
@@ -3332,9 +3575,15 @@ impl WorkspaceIndex {
             contents.sorted(),
             limits,
             previous.map(|index| index.semantics.as_ref()),
+            (&content_cache, &|| false),
         )?;
-        let (declarations, canonical_examples) =
-            accepted_declarations(&files, &semantics, &owner, AttachmentSelection::Scan);
+        let (declarations, canonical_examples) = accepted_declarations(
+            &files,
+            &semantics,
+            &owner,
+            AttachmentSelection::Scan,
+            previous.map(|index| &index.documentation_declarations),
+        );
         let (documentation, notebooks) = crate::documentation::build(
             &files,
             &text_files,
@@ -3346,8 +3595,12 @@ impl WorkspaceIndex {
             )?,
             previous.map(|index| (&*index.documentation, &index.notebooks)),
         )?;
+        let documentation_declarations = declarations.into_filed();
         let (symbol_documents, symbol_document_entry_count, symbol_document_entry_count_reading) =
             observed_symbol_documents(previous, &files, limits.syntax());
+        let lexical_projection_changes = previous.map_or_else(Vec::new, |prior| {
+            prior.projection_changes(&files, &raw_syntax, &frameworks)
+        });
         Ok(Self {
             root,
             owner,
@@ -3362,6 +3615,7 @@ impl WorkspaceIndex {
             limits,
             language,
             frameworks: Arc::new(frameworks),
+            lexical_projection_changes,
             content_cache,
             symbol_documents,
             symbol_document_entry_count,
@@ -3370,6 +3624,7 @@ impl WorkspaceIndex {
             fingerprint,
             semantics: Arc::new(semantics),
             documentation: Arc::new(documentation),
+            documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
@@ -3384,6 +3639,42 @@ impl WorkspaceIndex {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn projection_changes(
+        &self,
+        files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
+        applied: &BTreeMap<ProjectPath, FrameworkFileFacts>,
+        frameworks: &rift_analysis::FrameworkContext,
+    ) -> Vec<ProjectPath> {
+        let mut paths = self
+            .raw_syntax
+            .keys()
+            .chain(applied.keys())
+            .filter(|path| self.frameworks.for_path(path) != frameworks.for_path(path))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if !self.files.keys().eq(files.keys()) {
+            paths.extend(
+                files
+                    .keys()
+                    .filter(|path| !self.files.contains_key(*path))
+                    .cloned(),
+            );
+            paths.extend(
+                self.files
+                    .keys()
+                    .filter(|path| !files.contains_key(*path))
+                    .cloned(),
+            );
+        }
+        paths.into_iter().collect()
+    }
+
+    /// Paths whose derived lexical documents changed with the workspace's syntax or context.
+    #[must_use]
+    pub fn lexical_projection_changes(&self) -> &[ProjectPath] {
+        &self.lexical_projection_changes
     }
 
     /// Paths whose captured entry kinds decide the Python import roots.
@@ -3595,10 +3886,8 @@ impl WorkspaceIndex {
     /// Every file's content digest this build holds, the files it left out included, in
     /// project-path order.
     ///
-    /// [`Self::digests`] hashes each file's bytes again into the file-state digest an
-    /// observation compares; this reads the content digest the build already took, the
-    /// one [`Self::digest`] answers per path. It is what the lexical store records beside
-    /// a file's rows, and what a later build compares itself against before it writes.
+    /// [`Self::digests`] includes the captured executable bit. The lexical store records
+    /// the content digest beside a file's rows and uses it to recognize unchanged bytes.
     #[must_use]
     pub fn content_digests(&self) -> WorkspaceDigests {
         WorkspaceDigests::new(
@@ -3616,6 +3905,378 @@ impl WorkspaceIndex {
                         .map(|(path, file)| (path.clone(), file.digest())),
                 ),
         )
+    }
+
+    /// Publishes this complete source inventory in the Git repository's shared store.
+    /// An existing checkout generation takes precedence over the default commit as the
+    /// parent. Named changes can skip the inventory scan when their starting
+    /// fingerprint matches the stored head.
+    ///
+    /// # Errors
+    /// Returns a storage error when the inventory cannot be read or published. An unversioned
+    /// workspace returns `false` so the caller can update its standalone index.
+    pub fn publish_repository_generation(
+        &self,
+        policy: &str,
+        unit_bytes_max: usize,
+        refresh: bool,
+        changed: Option<(&WorkspaceFingerprint, &BTreeSet<ProjectPath>)>,
+        (visibility, commits_max): (&SourceVisibility, usize),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool, RiftError> {
+        use crate::repository_generation::PublishResult;
+
+        let cache = if self.content_cache.has_repository() {
+            self.content_cache.clone()
+        } else {
+            self.content_cache.for_workspace(&self.root)?
+        };
+        let Some(view) = cache.repository_view(&self.owner, policy)? else {
+            return Ok(false);
+        };
+        let repository = rift_history::Repository::open(&self.root)?;
+        let commit = repository.resolve("HEAD").ok().map(|head| head.commit_id());
+        let head = view.head()?;
+        let revision = data_encoding::HEXLOWER.encode(&self.fingerprint.0);
+        if !refresh
+            && head
+                .as_ref()
+                .is_some_and(|head| head.revision == revision && head.commit == commit)
+        {
+            return Ok(true);
+        }
+        let head_moved = refresh || head.as_ref().is_none_or(|head| head.commit != commit);
+        let default = if head_moved {
+            repository.default_branch_head()?
+        } else {
+            None
+        };
+        let default = if let Some(default) = default {
+            match view.commit(&default.commit_id())? {
+                Some(cached) => Some(cached),
+                None => {
+                    self.seed_repository_generations(visibility, commits_max, &view, cancelled)?
+                }
+            }
+        } else {
+            None
+        };
+        let expected = head.as_ref().map(|head| head.id);
+        let identity = (revision.as_str(), commit.as_deref());
+        if !refresh
+            && head.is_none()
+            && self.inherit_repository_checkout(
+                &view,
+                identity,
+                default.as_ref().and_then(|head| head.commit.as_deref()),
+                unit_bytes_max,
+            )?
+        {
+            return Ok(true);
+        }
+        let parent = head.as_ref().or(default.as_ref()).map(|head| head.id);
+        let mut old;
+        let delta = if let Some((base, paths)) = changed
+            && !head_moved
+            && head
+                .as_ref()
+                .is_some_and(|head| head.revision == data_encoding::HEXLOWER.encode(&base.0))
+        {
+            paths
+                .iter()
+                .map(|path| crate::repository_generation::GenerationChange {
+                    path,
+                    file: self.repository_file(path).map(|(file, _)| file),
+                })
+                .collect()
+        } else {
+            old = parent
+                .map(|parent| view.inventory(parent, self.limits.files_max()))
+                .transpose()?
+                .unwrap_or_default();
+            self.repository_delta(&mut old, refresh)
+        };
+        match self.write_repository_generation(
+            &view,
+            (expected, parent),
+            identity,
+            delta,
+            unit_bytes_max,
+        )? {
+            PublishResult::Published(_) => Ok(true),
+            PublishResult::Conflict => errors::index::database_failed()
+                .database("index")
+                .path(&self.root)
+                .source(std::io::Error::other(
+                    "the checkout generation advanced while it was being published",
+                ))
+                .fail(),
+        }
+    }
+
+    fn inherit_repository_checkout(
+        &self,
+        view: &crate::repository_generation::RepositoryView,
+        (revision, commit): (&str, Option<&str>),
+        default_commit: Option<&str>,
+        unit_bytes_max: usize,
+    ) -> Result<bool, RiftError> {
+        use crate::repository_generation::PublishResult;
+
+        if let Some(peer) = view.matching_checkout(revision)?
+            && matches!(
+                view.publish_with(
+                    None,
+                    Some(peer.id),
+                    revision,
+                    commit,
+                    &[],
+                    crate::repository_lexical::stage
+                )?,
+                PublishResult::Published(_)
+            )
+        {
+            return Ok(true);
+        }
+        let Some(peer) = view.checkout_parent(commit, default_commit)? else {
+            return Ok(false);
+        };
+        let mut known = match view.inventory(peer.id, self.limits.files_max()) {
+            Ok(known) => known,
+            Err(error) if view.has_generation(peer.id)? => return Err(error),
+            Err(_) => return Ok(false),
+        };
+        self.write_repository_generation(
+            view,
+            (None, Some(peer.id)),
+            (revision, commit),
+            self.repository_delta(&mut known, false),
+            unit_bytes_max,
+        )
+        .map(|result| matches!(result, PublishResult::Published(_)))
+    }
+
+    fn write_repository_generation(
+        &self,
+        view: &crate::repository_generation::RepositoryView,
+        (expected, parent): (Option<i64>, Option<i64>),
+        (revision, commit): (&str, Option<&str>),
+        changes: Vec<crate::repository_generation::GenerationChange<'_>>,
+        unit_bytes_max: usize,
+    ) -> Result<crate::repository_generation::PublishResult, RiftError> {
+        let projections = rift_tracing::traced!(
+            component = "index",
+            operation = "index.repository_projections",
+            paths = changes.len(),
+            {
+                self.repository_lexical_rows(
+                    changes
+                        .iter()
+                        .filter(|change| change.file.is_some())
+                        .map(|change| change.path),
+                    unit_bytes_max,
+                )
+            }
+        )?;
+        let semantic = changes
+            .iter()
+            .filter(|change| change.file.is_some())
+            .filter_map(|change| {
+                Some((
+                    change.path,
+                    self.semantics.static_replay_artifact(change.path)?,
+                ))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let changes = changes
+            .into_iter()
+            .map(|change| crate::repository_generation::GenerationChange {
+                path: change.path,
+                file: change
+                    .file
+                    .map(|file| crate::repository_generation::GenerationFile {
+                        lexical: Some(projections.get(change.path).map_or(b"[]", Vec::as_slice)),
+                        semantic: semantic.get(change.path).map(Vec::as_slice),
+                        ..file
+                    }),
+            })
+            .collect::<Vec<_>>();
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.repository_commit",
+            paths = changes.len(),
+            {
+                view.publish_with(
+                    expected,
+                    parent,
+                    revision,
+                    commit,
+                    &changes,
+                    crate::repository_lexical::stage,
+                )
+            }
+        )
+    }
+
+    fn repository_delta<'a>(
+        &'a self,
+        old: &'a mut BTreeMap<ProjectPath, crate::repository_generation::GenerationEntry>,
+        refresh: bool,
+    ) -> Vec<crate::repository_generation::GenerationChange<'a>> {
+        use crate::repository_generation::GenerationChange;
+        let mut changes = Vec::new();
+        for path in self
+            .files
+            .keys()
+            .chain(
+                self.text_files
+                    .keys()
+                    .filter(|path| !self.files.contains_key(*path)),
+            )
+            .chain(self.framework_sources.keys().filter(|path| {
+                !self.files.contains_key(*path) && !self.text_files.contains_key(*path)
+            }))
+        {
+            let Some((file, digest)) = self.repository_file(path) else {
+                continue;
+            };
+            let prior = old.remove(path);
+            if !refresh
+                && self.lexical_projection_changes.binary_search(path).is_err()
+                && prior.is_some_and(|old| {
+                    old.digest == digest
+                        && old.executable == file.executable
+                        && old.lexical.is_some()
+                        && old.lexical_context == file.lexical_context
+                })
+            {
+                continue;
+            }
+            changes.push(GenerationChange {
+                path,
+                file: Some(file),
+            });
+        }
+        changes.extend(old.keys().map(|path| GenerationChange { path, file: None }));
+        changes.sort_unstable_by_key(|change| change.path);
+        changes
+    }
+
+    fn repository_file(
+        &self,
+        path: &ProjectPath,
+    ) -> Option<(crate::repository_generation::GenerationFile<'_>, FileDigest)> {
+        let (source, executable, digest) = if let Some(file) = self.files.get(path) {
+            (file.source(), file.executable(), file.digest())
+        } else {
+            let file = self
+                .text_files
+                .get(path)
+                .or_else(|| self.framework_sources.get(path))?;
+            (file.content(), file.executable(), file.digest())
+        };
+        Some((
+            crate::repository_generation::GenerationFile {
+                source,
+                source_digest: Some(digest),
+                executable,
+                lexical: None,
+                lexical_context: Some(self.lexical_context(path)),
+                semantic: None,
+            },
+            digest,
+        ))
+    }
+
+    fn lexical_context(&self, path: &ProjectPath) -> FileDigest {
+        use rift_protocol::configuration::TailwindVersion;
+        let mut hash = Sha256::new();
+        hash.update([
+            u8::from(self.files.contains_key(path)),
+            u8::from(self.text_files.contains_key(path)),
+            u8::from(self.notebooks.contains_key(path)),
+        ]);
+        if let Some(context) = self.frameworks.for_path(path) {
+            hash.update([
+                1,
+                u8::from(context.angular),
+                match context.tailwind {
+                    None => 0,
+                    Some(TailwindVersion::V3) => 3,
+                    Some(TailwindVersion::V4) => 4,
+                },
+            ]);
+            for range in &context.templates {
+                hash.update(range.start.to_le_bytes());
+                hash.update(range.end.to_le_bytes());
+            }
+        } else {
+            hash.update([0]);
+        }
+        FileDigest::from_bytes(hash.finalize().into())
+    }
+
+    fn repository_lexical_rows<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a ProjectPath>,
+        unit_bytes_max: usize,
+    ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
+        // Temporary document fields can be wider than their encoded projections.
+        // Release them after each bounded group, before assembling the commit.
+        const PATHS_PER_BATCH: usize = 16;
+        let paths = paths.collect::<Vec<_>>();
+        if paths.len() <= PATHS_PER_BATCH {
+            return self.project_repository_paths(paths.into_iter(), unit_bytes_max);
+        }
+        let batches = paths
+            .par_chunks(PATHS_PER_BATCH)
+            .map(|paths| self.project_repository_paths(paths.iter().copied(), unit_bytes_max))
+            .collect::<Vec<_>>();
+        let mut projections = BTreeMap::new();
+        for batch in batches {
+            projections.extend(batch?);
+        }
+        Ok(projections)
+    }
+
+    fn project_repository_paths<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a ProjectPath>,
+        unit_bytes_max: usize,
+    ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
+        let mut documents = self.index_documents_for(paths);
+        documents.retain(|document| {
+            let observed = document.content().len();
+            if observed <= unit_bytes_max {
+                return true;
+            }
+            rift_tracing::warn!(
+                component = "index",
+                operation = "index.build",
+                path = document.project_path().map_or("", ProjectPath::as_str),
+                observed,
+                maximum = unit_bytes_max,
+                "lexical unit left out of the search index: its content exceeds the unit byte bound"
+            );
+            false
+        });
+        crate::lexical::repository_lexical_projections(&documents)
+    }
+
+    /// Selects the stored generation whose full source inventory matches this capture.
+    /// The comparison also covers text-only paths and executable metadata.
+    ///
+    /// # Errors
+    /// Returns a storage error if the current generation cannot be read.
+    pub fn repository_generation(
+        &self,
+        policy: &str,
+    ) -> Result<Option<crate::repository_generation::RepositoryRead>, RiftError> {
+        let Some(view) = self.content_cache.repository_view(&self.owner, policy)? else {
+            return Ok(None);
+        };
+        let revision = data_encoding::HEXLOWER.encode(&self.fingerprint.0);
+        view.pin_revision(&revision)
     }
 
     /// The tree revision this build's syntax-indexed files fold to, at full SHA-256
@@ -3638,6 +4299,21 @@ impl WorkspaceIndex {
             .map(|file| file.digest())
             .or_else(|| self.text_files.get(path).map(|file| file.digest()))
             .or_else(|| self.left_out.get(path).map(|state| state.content))
+    }
+
+    /// Returns the captured bytes and executable state identity of a path.
+    #[must_use]
+    pub fn file_state_digest(&self, path: &ProjectPath) -> Option<FileDigest> {
+        self.files
+            .get(path)
+            .map(|file| file.state_digest())
+            .or_else(|| {
+                self.text_files
+                    .get(path)
+                    .or_else(|| self.framework_sources.get(path))
+                    .map(|file| file.state_digest)
+            })
+            .or_else(|| self.left_out.get(path).map(|state| state.state))
     }
 
     /// The files this index leaves out of search as lockfiles `[search.text]
@@ -3906,6 +4582,12 @@ impl WorkspaceIndex {
         &self.fingerprint
     }
 
+    /// Whether this workspace was discovered inside a Git repository.
+    #[must_use]
+    pub fn has_git_repository(&self) -> bool {
+        self.content_cache.has_repository_location()
+    }
+
     /// Returns normalized Contribution graph captured by this index.
     #[must_use]
     pub fn normalized_graph(&self) -> &NormalizedGraph {
@@ -3995,11 +4677,11 @@ impl WorkspaceIndex {
         let Some(position) = self.semantics.record_position(provider) else {
             return HeldRecordObject::Unknown;
         };
-        let Some(record) = graph.records().get(position) else {
+        let Some((_, identity)) = graph.record_state(position) else {
             return HeldRecordObject::Unknown;
         };
-        let Some(identity) = record.identity() else {
-            return if rift_provider::SymbolAssembler::assembles_facts(graph, record) {
+        let Some(identity) = identity else {
+            return if graph.record_assembles_facts(position) {
                 HeldRecordObject::Unidentified
             } else {
                 HeldRecordObject::Unknown
@@ -4177,7 +4859,7 @@ impl WorkspaceIndex {
         let syntax = file.syntax();
         if !syntax.left_out_symbols().is_empty()
             || syntax.language() != identity.language()
-            || syntax.symbols().len() > 4_096
+            || syntax.symbols().len() > DIRECT_DECLARATIONS_MAX
         {
             return None;
         }
@@ -4190,13 +4872,14 @@ impl WorkspaceIndex {
             .filter_map(|(index, symbol)| {
                 let provider = symbol.provider_address(&language, path.as_str());
                 let position = self.semantics.record_position(&provider)?;
-                let record = graph.records().get(position)?;
-                (record.identity() == Some(key)).then_some((index, provider, record))
+                (graph.record_state(position)?.1 == Some(key))
+                    .then_some((index, provider, position))
             });
-        let (selected, provider, record) = candidates.next()?;
+        let (selected, provider, position) = candidates.next()?;
         if candidates.next().is_some() {
             return None;
         }
+        let record = graph.record_at(position)?;
         let [member] = record.contributions() else {
             return None;
         };
@@ -4221,7 +4904,7 @@ impl WorkspaceIndex {
         {
             return None;
         }
-        let readable = ReadableSymbol::new(self.semantics.assembled_record(record)?)?;
+        let readable = ReadableSymbol::new(self.semantics.assembled_record(&record)?)?;
         if !rift_protocol::read::symbol_name_is_public(readable.facts().name()) {
             return None;
         }
@@ -4230,6 +4913,122 @@ impl WorkspaceIndex {
             .declaration_facts(matched, &provider, &readable, &starts)
             .ok()?;
         Some((readable, declaration))
+    }
+
+    /// Locates the sole admitted Rust declaration for a current facets page.
+    /// The graph states establish cardinality without assembling the workspace object directory.
+    #[must_use]
+    pub fn exact_rust_facet_binding(&self, key: &SymbolId) -> Option<(&IndexedFile, usize)> {
+        if self.symbol_declarations.get().is_some() {
+            return None;
+        }
+        let identity = rift_protocol::identity::SymbolIdentity::parse(key.as_str()).ok()?;
+        if !identity.matches_owner(&self.owner)
+            || !identity.owner().is_local()
+            || identity.language().name != "rust"
+        {
+            return None;
+        }
+        let graph = self.semantics.graph();
+        let mut records = (0..graph.record_count())
+            .filter(|&position| graph.record_state(position).and_then(|(_, id)| id) == Some(key));
+        let position = records.next()?;
+        if records.next().is_some() {
+            return None;
+        }
+        let record = graph.record_at(position)?;
+        let [member] = record.contributions() else {
+            return None;
+        };
+        let contribution = graph.record_contributions(position).next()?;
+        let source = contribution.source()?;
+        let path = ProjectPath::new(source.unit().key().as_str()).ok()?;
+        if contribution.key() != member
+            || contribution.identity_anchor() != Some(key)
+            || source.unit() != &rift_syntax::source_unit_for_path(&path).ok()?
+        {
+            return None;
+        }
+        let file = self.file(&path)?;
+        let syntax = file.syntax();
+        if !syntax.left_out_symbols().is_empty()
+            || syntax.language() != identity.language()
+            || syntax.symbols().len() > DIRECT_DECLARATIONS_MAX
+        {
+            return None;
+        }
+        let range = ByteRange {
+            start: source.range().start(),
+            end: source.range().end(),
+        };
+        let selected = syntax
+            .symbols()
+            .iter()
+            .position(|symbol| symbol.item_range == range)?;
+        if !Self::unique_coordinate(syntax.symbols(), selected, range)
+            || !file
+                .source()
+                .is_char_boundary(usize::try_from(range.start).ok()?)
+            || !file
+                .source()
+                .is_char_boundary(usize::try_from(range.end).ok()?)
+        {
+            return None;
+        }
+        let matched = self.declaration_match(&path, selected)?;
+        let provider = matched
+            .symbol
+            .provider_address(&syntax.language().identity_segment(), path.as_str());
+        if self.semantics.syntax_contribution(&provider)?.key() != member {
+            return None;
+        }
+        let readable = ReadableSymbol::new(self.semantics.assembled_declaration_facts(&record)?)?;
+        if readable.identity() != Some(key) {
+            return None;
+        }
+        let starts = rift_core::line::line_starts(file.source());
+        self.declaration_facts(matched, &provider, &readable, &starts)
+            .ok()?;
+        Some((file, selected))
+    }
+
+    /// Finds which declarations in one admitted file have canonical addresses.
+    /// A file that cannot be decided from its graph records uses the full declaration directory.
+    #[must_use]
+    pub fn file_declarations_established(&self, path: &ProjectPath) -> Option<Vec<bool>> {
+        let file = self.file(path)?;
+        let syntax = file.syntax();
+        if syntax.symbols().len() > DIRECT_DECLARATIONS_MAX {
+            return None;
+        }
+        let language = syntax.language().identity_segment();
+        let graph = self.semantics.graph();
+        let starts = rift_core::line::line_starts(file.source());
+        let mut assembled = BTreeMap::new();
+        let mut remaining = DIRECT_DECLARATIONS_MAX;
+        (0..syntax.symbols().len())
+            .map(|index| {
+                let matched = self.declaration_match(path, index)?;
+                let provider = matched.symbol.provider_address(&language, path.as_str());
+                let position = self.semantics.record_position(&provider)?;
+                let readable = match assembled.entry(position) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let record = graph.record_at(position)?;
+                        remaining = remaining.checked_sub(record.contributions().len())?;
+                        entry.insert(ReadableSymbol::new(
+                            self.semantics.assembled_declaration_facts(&record)?,
+                        )?)
+                    }
+                };
+                if readable.identity().is_some() {
+                    self.declaration_facts(matched, &provider, readable, &starts)
+                        .ok()?;
+                    return Some(true);
+                }
+                Some(false)
+            })
+            .collect()
     }
 
     fn unique_coordinate(symbols: &[SyntaxSymbol], index: usize, range: ByteRange) -> bool {
@@ -4451,10 +5250,11 @@ impl WorkspaceIndex {
         objects
             .iter()
             .map(|(identity, position)| {
-                let record = &self.semantics.graph().records()[*position];
                 let object = self
                     .semantics
-                    .assembled_record_from(&sources, record)
+                    .graph()
+                    .record_at(*position)
+                    .and_then(|record| self.semantics.assembled_record_from(&sources, &record))
                     .and_then(ReadableSymbol::new)
                     .ok_or_else(|| {
                         errors::index::workspace_provider()
@@ -4469,25 +5269,31 @@ impl WorkspaceIndex {
     }
 
     fn build_symbol_declarations(&self) -> Result<SymbolDeclarations, RiftError> {
+        let graph = self.semantics.graph();
         let mut declarations = SymbolDeclarations {
-            objects: SymbolDeclarations::object_positions(self.semantics.graph().records()),
+            objects: SymbolDeclarations::object_positions((0..graph.record_count()).map(
+                |position| {
+                    graph
+                        .record_state(position)
+                        .and_then(|(_, identity)| identity)
+                },
+            )),
             ..SymbolDeclarations::default()
         };
-        for record in self.semantics.graph().records() {
-            if record.identity().is_none() {
-                for key in record.contributions() {
-                    let Some(contribution) = self.semantics.graph().contribution(key) else {
-                        continue;
-                    };
+        for position in 0..graph.record_count() {
+            if graph
+                .record_state(position)
+                .is_some_and(|(_, identity)| identity.is_none())
+            {
+                for (binding, facts) in graph.record_member_facts(position) {
                     // A declaration no namespace reaches has no identity to establish, so
                     // it leaves exact absence decidable.
-                    if contribution
-                        .source()
+                    if binding
                         .is_some_and(|source| self.semantics.outside_namespaces(source.unit()))
                     {
                         continue;
                     }
-                    if let Some(facts) = contribution.facts() {
+                    if let Some(facts) = facts {
                         declarations
                             .incomplete_languages
                             .insert(facts.language().identity_segment());
@@ -5168,7 +5974,7 @@ struct BuiltContents {
     build_path_requests: BTreeSet<rift_protocol::read::ProjectPath>,
     build_paths:
         BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>>,
-    raw_syntax: BTreeMap<ProjectPath, Arc<rift_syntax::SyntaxFacts>>,
+    raw_syntax: BTreeMap<ProjectPath, FrameworkFileFacts>,
     left_out: BTreeMap<ProjectPath, LeftOutFileState>,
     warnings: Vec<WorkspaceIndexWarning>,
     fingerprint: WorkspaceFingerprint,
@@ -5189,6 +5995,7 @@ fn captured_project_semantics(
     limits: WorkspaceIndexLimits,
     fingerprint: &WorkspaceFingerprint,
     previous: Option<&WorkspaceSemantics>,
+    (content_cache, cancelled): (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
 ) -> Result<ProjectSemanticsAdmission, RiftError> {
     let revision = captured_semantic_revision(fingerprint, root, owner)?;
     let revision = captured_build_paths_revision(
@@ -5249,6 +6056,7 @@ fn captured_project_semantics(
         revision,
         previous,
     )?;
+    check_cancelled(cancelled)?;
     if !prepared.admitted_all() {
         return Ok(ProjectSemanticsAdmission::Omitted {
             beyond_declaration_bound: prepared.beyond_declaration_bound().to_vec(),
@@ -5266,6 +6074,14 @@ fn captured_project_semantics(
                     limits.edges_max(),
                     previous.map(WorkspaceSemantics::graph),
                 )
+            } else if previous.is_none_or(|previous| !previous.holds_static_replay()) {
+                prepared.build_with_replay(
+                    limits.edges_max(),
+                    previous.map(WorkspaceSemantics::graph),
+                    &|path| {
+                        content_cache.semantic_candidate(path, contents.files.get(path)?.digest())
+                    },
+                )
             } else {
                 prepared.build(limits.edges_max(), previous.map(WorkspaceSemantics::graph))
             }
@@ -5282,10 +6098,15 @@ fn validate_captured_source_bytes(contents: &IndexContents) -> Result<(), RiftEr
     {
         if path != file.path()
             || contents.files.get(path).is_some_and(|source| {
-                source.source() != file.content() || source.executable() != file.executable()
+                source.executable() != file.executable()
+                    || (!Arc::ptr_eq(source.source_content(), &file.content)
+                        && source.source() != file.content())
             })
             || contents.text_files.get(path).is_some_and(|source| {
-                source.content() != file.content() || source.executable() != file.executable()
+                !Arc::ptr_eq(source, file)
+                    && (source.executable() != file.executable()
+                        || (!Arc::ptr_eq(&source.content, &file.content)
+                            && source.content() != file.content()))
             })
         {
             return errors::analysis::package_input_identity_invalid().fail();
@@ -5391,7 +6212,13 @@ fn built_contents(
     limits: WorkspaceIndexLimits,
     previous: Option<&WorkspaceSemantics>,
 ) -> Result<BuiltContents, RiftError> {
-    built_contents_with_owner((root, &SymbolOwner::Local), contents, limits, previous)
+    built_contents_with_owner(
+        (root, &SymbolOwner::Local),
+        contents,
+        limits,
+        previous,
+        (&WorkspaceContentCache::default(), &|| false),
+    )
 }
 
 fn built_contents_with_owner(
@@ -5399,6 +6226,7 @@ fn built_contents_with_owner(
     mut contents: IndexContents,
     limits: WorkspaceIndexLimits,
     previous: Option<&WorkspaceSemantics>,
+    capture: (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
 ) -> Result<BuiltContents, RiftError> {
     validate_project_owner(owner)?;
     validate_captured_source_bytes(&contents)?;
@@ -5416,12 +6244,14 @@ fn built_contents_with_owner(
                     &contents.framework_sources,
                     &contents.left_out,
                 );
+                check_cancelled(capture.1)?;
                 let built = captured_project_semantics(
                     (root, owner),
                     &contents,
                     limits,
                     &fingerprint,
                     previous,
+                    capture,
                 );
                 match built {
                     Ok(ProjectSemanticsAdmission::Omitted {
@@ -5488,12 +6318,13 @@ fn accepted_declarations<'source>(
     semantics: &WorkspaceSemantics,
     owner: &SymbolOwner,
     attachments: AttachmentSelection,
+    previous: Option<&DeclarationFiles>,
 ) -> (AcceptedDeclarations<'source>, Vec<SymbolId>) {
     rift_tracing::traced!(
         component = "documentation",
         operation = "documentation.declarations",
         files = files.len(),
-        { crate::documentation::declarations(files, semantics, owner, attachments) }
+        { crate::documentation::declarations(files, semantics, owner, attachments, previous) }
     )
 }
 
@@ -6278,7 +7109,7 @@ pub fn capture_visible_digests_with_languages_cancellable(
             visibility,
             text_inclusion,
             languages,
-            last,
+            (last, VisibleDigest::Content),
             cancelled,
         )
         .and_then(|recorded| {
@@ -6316,6 +7147,58 @@ pub fn capture_visible_digests_retaining_with_languages_cancellable(
     last: &mut LastCapture,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(WorkspaceDigests, WorkspaceDigests), RiftError> {
+    capture_visible_retaining(
+        root,
+        limits,
+        visibility,
+        text_inclusion,
+        languages,
+        (last, VisibleDigest::Content),
+        cancelled,
+    )
+}
+
+/// Captures indexed digests and every visible file's bytes and executable state.
+/// Bounded observations survive a refused capture for reuse by the next attempt.
+///
+/// # Errors
+///
+/// Returns the same refusals as [`capture_visible_digests_retaining_with_languages_cancellable`].
+pub fn capture_visible_file_states_retaining_with_languages_cancellable(
+    root: &Path,
+    limits: WorkspaceIndexLimits,
+    visibility: &SourceVisibility,
+    text_inclusion: &TextFileInclusion,
+    languages: &LanguageFileSelections,
+    last: &mut LastCapture,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(WorkspaceDigests, WorkspaceDigests), RiftError> {
+    capture_visible_retaining(
+        root,
+        limits,
+        visibility,
+        text_inclusion,
+        languages,
+        (last, VisibleDigest::FileState),
+        cancelled,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum VisibleDigest {
+    Content,
+    FileState,
+}
+
+fn capture_visible_retaining(
+    root: &Path,
+    limits: WorkspaceIndexLimits,
+    visibility: &SourceVisibility,
+    text_inclusion: &TextFileInclusion,
+    languages: &LanguageFileSelections,
+    (last, digest): (&mut LastCapture, VisibleDigest),
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(WorkspaceDigests, WorkspaceDigests), RiftError> {
     check_cancelled(cancelled)?;
     let mut changed = None;
     for _ in 0..3 {
@@ -6325,7 +7208,7 @@ pub fn capture_visible_digests_retaining_with_languages_cancellable(
             visibility,
             text_inclusion,
             languages,
-            last,
+            (last, digest),
             cancelled,
         )?;
         *last = recorded.last;
@@ -6347,7 +7230,7 @@ fn recorded_capture_visible_attempt(
     visibility: &SourceVisibility,
     text_inclusion: &TextFileInclusion,
     languages: &LanguageFileSelections,
-    last: &LastCapture,
+    (last, digest): (&LastCapture, VisibleDigest),
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RecordedCapture<(WorkspaceDigests, WorkspaceDigests)>, RiftError> {
     check_cancelled(cancelled)?;
@@ -6421,8 +7304,12 @@ fn recorded_capture_visible_attempt(
                         if next.captured(&absolute).is_none() {
                             next.record(&absolute, capture, was_read);
                         }
-                        if let Some((_, digest)) = capture.content() {
-                            visible.push((path.clone(), digest));
+                        let observed = match digest {
+                            VisibleDigest::Content => capture.content().map(|(_, content)| content),
+                            VisibleDigest::FileState => capture.state(),
+                        };
+                        if let Some(observed) = observed {
+                            visible.push((path.clone(), observed));
                         }
                     }
                 }
@@ -6715,22 +7602,13 @@ fn keyed_digests(
     left_out: &BTreeMap<ProjectPath, LeftOutFileState>,
 ) -> WorkspaceDigests {
     WorkspaceDigests::classified(
-        files.iter().map(|(path, file)| {
-            (
-                path.clone(),
-                FileDigest::of_file_state(file.source().as_bytes(), file.executable()),
-                file.digest(),
-            )
-        }),
+        files
+            .iter()
+            .map(|(path, file)| (path.clone(), file.state_digest(), file.digest())),
         text_files
             .iter()
             .chain(framework_sources)
-            .map(|(path, file)| {
-                (
-                    path.clone(),
-                    FileDigest::of_file_state(file.content().as_bytes(), file.executable()),
-                )
-            })
+            .map(|(path, file)| (path.clone(), file.state_digest))
             .chain(
                 left_out
                     .iter()
@@ -7143,6 +8021,22 @@ struct ParsedSource {
     parsed: Result<IndexRead<Arc<IndexedFile>>, RiftError>,
 }
 
+enum ChangedFile {
+    Source(ParsedSource),
+    Text(TextSourceFile),
+    Lockfile(TextSourceFile),
+}
+
+impl ChangedFile {
+    fn content_bytes(&self) -> usize {
+        match self {
+            Self::Source(ParsedSource { text_file, .. })
+            | Self::Text(text_file)
+            | Self::Lockfile(text_file) => text_file.content().len(),
+        }
+    }
+}
+
 impl ParsedSource {
     /// Reads one source file and parses it with the provider that claimed it, or takes the
     /// file `previous` parsed from the same bytes at the same path.
@@ -7154,76 +8048,73 @@ impl ParsedSource {
         previous: Option<&WorkspaceIndex>,
         content_cache: &WorkspaceContentCache,
     ) -> Result<IndexRead<Self>, RiftError> {
-        Ok(match catalog_file(root, path, limits)? {
-            IndexRead::Included(mut text_file) => {
-                let digest = text_file.digest();
-                let syntax_limits = limits.syntax();
-                let (cached_source, cached_syntax) =
-                    content_cache.get(digest, syntax_limits, provider);
-                if let Some(source) = cached_source {
-                    text_file.content = source;
-                }
-                let parsed = match previous.and_then(|index| index.parsed_as(&text_file)) {
-                    Some(shared) => {
-                        let shared = cache_indexed_file(
-                            shared,
-                            &mut text_file,
-                            provider,
-                            syntax_limits,
-                            content_cache,
-                            limits.files_max(),
-                        );
-                        Ok(IndexRead::Included(shared))
-                    }
-                    None => {
-                        if let Some(syntax) = cached_syntax {
-                            let file = Arc::new(IndexedFile::new_with_shared_syntax(
-                                text_file.path().clone(),
-                                Arc::clone(&text_file.content),
-                                digest,
-                                text_file.executable(),
-                                syntax,
-                            ));
-                            Ok(IndexRead::Included(cache_indexed_file(
-                                file,
-                                &mut text_file,
-                                provider,
-                                syntax_limits,
-                                content_cache,
-                                limits.files_max(),
-                            )))
-                        } else {
-                            match syntax_read(&text_file, path, provider, syntax_limits)
-                                .map(shared_read)?
-                            {
-                                IndexRead::Included(file) => {
-                                    Ok(IndexRead::Included(cache_indexed_file(
-                                        file,
-                                        &mut text_file,
-                                        provider,
-                                        syntax_limits,
-                                        content_cache,
-                                        limits.files_max(),
-                                    )))
-                                }
-                                IndexRead::Skipped(warning) => Ok(IndexRead::Skipped(warning)),
-                            }
-                        }
-                    }
-                };
-                IndexRead::Included(Self { text_file, parsed })
-            }
-            IndexRead::Skipped(warning) => IndexRead::Skipped(warning),
-        })
+        Ok(catalog_file(root, path, limits)?.map(|file| {
+            Self::parse(
+                file,
+                path,
+                provider,
+                (limits.syntax(), limits.files_max()),
+                previous,
+                content_cache,
+            )
+        }))
     }
-}
 
-/// One syntax outcome, holding an included file behind the `Arc` a publication shares it
-/// through.
-fn shared_read(read: IndexRead<IndexedFile>) -> IndexRead<Arc<IndexedFile>> {
-    match read {
-        IndexRead::Included(file) => IndexRead::Included(Arc::new(file)),
-        IndexRead::Skipped(warning) => IndexRead::Skipped(warning),
+    fn parse(
+        mut text_file: TextSourceFile,
+        path: &Path,
+        provider: &dyn SyntaxProvider,
+        (limits, entries_max): (SyntaxLimits, usize),
+        previous: Option<&WorkspaceIndex>,
+        cache: &WorkspaceContentCache,
+    ) -> Self {
+        let digest = text_file.digest();
+        let context = (
+            limits,
+            rift_syntax::syntax_cache_path_mode(provider.language(), text_file.path()),
+        );
+        let (cached_source, cached_syntax) = cache.get(digest, context, provider);
+        let from_memory = cached_syntax.is_some() && previous.is_none();
+        if let Some(source) = cached_source {
+            text_file.content = source;
+        }
+        let mut parsed_new = false;
+        let parsed = if let Some(file) = previous.and_then(|index| index.parsed_as(&text_file)) {
+            Ok(IndexRead::Included(file))
+        } else if let Some(syntax) =
+            cached_syntax.or_else(|| cache.restore(digest, text_file.content(), context, provider))
+        {
+            Ok(IndexRead::Included(Arc::new(
+                IndexedFile::new_with_shared_syntax(
+                    text_file.path().clone(),
+                    Arc::clone(&text_file.content),
+                    digest,
+                    text_file.executable(),
+                    syntax,
+                ),
+            )))
+        } else {
+            parsed_new = true;
+            syntax_read(&text_file, path, provider, limits).map(|read| read.map(Arc::new))
+        };
+        let parsed = parsed.map(|read| {
+            read.map(|file| {
+                let file =
+                    cache_indexed_file(file, &mut text_file, provider, context, cache, entries_max);
+                if parsed_new || from_memory {
+                    cache.remember(
+                        digest,
+                        context,
+                        provider,
+                        file.syntax_facts(),
+                        entries_max,
+                        from_memory,
+                    );
+                }
+                file
+            })
+        });
+        Self { text_file, parsed }
     }
 }
 
@@ -7231,13 +8122,13 @@ fn cache_indexed_file(
     file: Arc<IndexedFile>,
     text_file: &mut TextSourceFile,
     provider: &dyn SyntaxProvider,
-    syntax_limits: SyntaxLimits,
+    context: (SyntaxLimits, u8),
     cache: &WorkspaceContentCache,
     entries_max: usize,
 ) -> Arc<IndexedFile> {
     let (source, syntax) = cache.insert(
         file.digest(),
-        syntax_limits,
+        context,
         provider,
         file.source_content(),
         file.syntax_facts(),
@@ -7315,9 +8206,11 @@ fn catalog_file(
         ));
     }
     let content = source_utf8(bytes, path)?;
-    let mut file = TextSourceFile::from_content(project_path, content);
-    file.executable = metadata_is_executable(&metadata);
-    Ok(IndexRead::Included(file))
+    Ok(IndexRead::Included(TextSourceFile::from_file_state(
+        project_path,
+        content,
+        metadata_is_executable(&metadata),
+    )))
 }
 
 #[cfg(unix)]
@@ -7863,6 +8756,52 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected.symbol.documentation.as_ref()
         );
+    }
+
+    #[test]
+    fn admitted_rust_facet_binding_matches_the_full_declaration_directory() {
+        let fixture = tempfile::tempdir().expect("workspace");
+        let root = fixture.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='beacon'\nversion='1.0.0'\n",
+        )
+        .expect("manifest");
+        fs::create_dir(root.join("src")).expect("source directory");
+        fs::write(root.join("src/lib.rs"), "pub mod sibling; pub fn caller() -> u8 { sibling::callee() } pub fn ambiguous() {} pub fn ambiguous() {}").expect("library source");
+        fs::write(root.join("src/sibling.rs"), "pub fn callee() -> u8 { 1 }")
+            .expect("sibling source");
+        let index = indexed(root, &TextFileInclusion::default());
+        let caller = rift_core::SymbolId::new("rift://symbol/local/rust/beacon#caller")
+            .expect("caller identity");
+        let duplicate = rift_core::SymbolId::new("rift://symbol/local/rust/beacon#ambiguous")
+            .expect("duplicate identity");
+        let (file, selected) = index
+            .exact_rust_facet_binding(&caller)
+            .expect("admitted binding");
+        assert!(index.exact_rust_facet_binding(&duplicate).is_none());
+        assert!(!index.edges().outgoing(&caller).is_empty());
+        let held = index
+            .file_declarations_established(file.path())
+            .expect("admitted declarations");
+        let (page, count) = index
+            .symbols_by_identity_page(&caller, 0, 1)
+            .expect("full declaration directory");
+        assert_eq!(count, 1);
+        assert_eq!(page[0].file.path(), file.path());
+        assert!(std::ptr::eq(
+            page[0].symbol,
+            std::ptr::from_ref(&file.syntax().symbols()[selected])
+        ));
+        for (position, established) in held.into_iter().enumerate() {
+            assert_eq!(
+                established,
+                index
+                    .declaration_address(file.path(), position)
+                    .expect("full declaration address")
+                    .is_some()
+            );
+        }
     }
 
     #[test]
@@ -12640,17 +13579,45 @@ mod tests {
         let directory = tempfile::tempdir().expect("workspace");
         let path = directory.path().join("script.txt");
         let project_path = ProjectPath::new("script.txt").expect("path");
+        let raw_path = ProjectPath::new("opaque.unknown").expect("opaque path");
+        let raw = directory.path().join(raw_path.as_str());
         fs::write(&path, "run\n").expect("script");
+        fs::write(&raw, b"opaque\0bytes").expect("raw file");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("permissions");
+        fs::set_permissions(&raw, fs::Permissions::from_mode(0o644)).expect("raw permissions");
         let index = indexed(directory.path(), &TextFileInclusion::default());
 
+        let visible = |last: &mut LastCapture| {
+            capture_visible_file_states_retaining_with_languages_cancellable(
+                directory.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+                &LanguageFileSelections::default(),
+                last,
+                &|| false,
+            )
+            .expect("visible states")
+            .1
+        };
+        let mut last = LastCapture::default();
+        let before = visible(&mut last);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("permissions");
+        fs::set_permissions(&raw, fs::Permissions::from_mode(0o755)).expect("raw permissions");
+        let after = visible(&mut last);
+        assert_eq!(
+            after.get(&raw_path),
+            Some(FileDigest::of_file_state(b"opaque\0bytes", true)),
+        );
+        assert_ne!(before.get(&raw_path), after.get(&raw_path));
+
         let observed = capture_digests(
             directory.path(),
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
         )
         .expect("capture");
+        assert_eq!(observed.get(&project_path), after.get(&project_path));
         assert_ne!(
             index.digests().get(&project_path),
             observed.get(&project_path),
@@ -12725,6 +13692,114 @@ mod tests {
         assert!(
             rebuilt.file(&source).is_some(),
             "the rebuild keeps every claimed path it shares with the previous index"
+        );
+    }
+
+    #[test]
+    fn repository_projection_batches_keep_the_same_encoded_rows_as_one_pass() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let root = directory.path();
+        let paths = (0..21)
+            .map(|number| {
+                let path = format!("module_{number:02}.ts");
+                fs::write(
+                    root.join(&path),
+                    format!("export function marker_{number}() {{ return {number}; }}\n"),
+                )
+                .expect("source");
+                ProjectPath::new(path).expect("project path")
+            })
+            .collect::<Vec<_>>();
+        let index = indexed(root, &TextFileInclusion::default());
+        let one = index
+            .project_repository_paths(paths.iter(), 8_192)
+            .expect("one batch");
+        let parallel = index
+            .repository_lexical_rows(paths.iter(), 8_192)
+            .expect("multiple batches");
+        assert_eq!(one.len(), paths.len());
+        assert_eq!(parallel, one);
+    }
+
+    #[test]
+    fn documentation_reuses_unrelated_edits_and_checks_previously_missing_names() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let root = directory.path();
+        let inclusion = TextFileInclusion::default();
+        fs::write(
+            root.join("README.md"),
+            "# Guide\n\nCall `original` or `soughtCall`. See [original](api.ts#original).\n",
+        )
+        .expect("guide");
+        let src = root.join("api.ts");
+        let before = "export function original() {}\n";
+        let unrelated = "export function original() {}\nexport function other() {}\n";
+        fs::write(&src, before).expect("initial source");
+        let initial = indexed(root, &inclusion);
+        let snapshot = initial.documentation_snapshot();
+        assert!(
+            snapshot
+                .index()
+                .references
+                .iter()
+                .any(|row| row.authored == "original")
+        );
+        assert!(
+            snapshot
+                .index()
+                .unresolved_references
+                .iter()
+                .any(|row| row.authored == "soughtCall")
+        );
+
+        let rebuild = |index: &WorkspaceIndex, text| {
+            fs::write(&src, text).expect("saved source");
+            let changes = resolved(index, root, &["api.ts"]);
+            let next = index.rebuilt(&changes).expect("named rebuild");
+            let fresh = indexed(root, &inclusion);
+            assert_eq!(next.documentation().index(), fresh.documentation().index());
+            next
+        };
+
+        let changed = rebuild(&initial, unrelated);
+        assert!(Arc::ptr_eq(&snapshot, &changed.documentation_snapshot()));
+        let moved = rebuild(
+            &changed,
+            "\nexport function original() {}\nexport function other() {}\n",
+        );
+        assert!(Arc::ptr_eq(&snapshot, &moved.documentation_snapshot()));
+        let resolved = rebuild(&moved, "export function soughtCall() {}\n");
+        let with_target = resolved.documentation_snapshot();
+        assert!(!Arc::ptr_eq(&snapshot, &with_target));
+        assert!(
+            with_target
+                .index()
+                .references
+                .iter()
+                .any(|row| row.authored == "soughtCall")
+        );
+
+        let removed = rebuild(&resolved, before);
+        assert!(!Arc::ptr_eq(
+            &with_target,
+            &removed.documentation_snapshot()
+        ));
+        assert_eq!(removed.documentation().index(), snapshot.index());
+        let attached = rebuild(
+            &removed,
+            "/** Attached guidance. */\nexport function original() {}\n",
+        );
+        assert!(!Arc::ptr_eq(
+            &removed.documentation_snapshot(),
+            &attached.documentation_snapshot()
+        ));
+        assert!(
+            attached
+                .documentation()
+                .index()
+                .blocks
+                .iter()
+                .any(|block| block.symbol.is_some())
         );
     }
 
@@ -13410,12 +14485,10 @@ mod tests {
         // document for it builds its identity from that empty path, which the document
         // shape refuses. A refusal leaves the document out; it does not stop the build,
         // because one such path would otherwise cost the workspace its whole index.
-        let file = TextSourceFile {
-            path: ProjectPath::new("").expect("an empty project path names the workspace root"),
-            digest: FileDigest::of(b"hello"),
-            content: Arc::new("hello".to_owned()),
-            executable: false,
-        };
+        let file = TextSourceFile::from_content(
+            ProjectPath::new("").expect("an empty project path names the workspace root"),
+            "hello".to_owned(),
+        );
         let mut documents = Vec::new();
         push_text_documents(&mut documents, &file, 1_024, &mut LeftOut::default());
         assert!(
@@ -13430,12 +14503,7 @@ mod tests {
         for index in 0..count {
             writeln!(content, "pub fn beacon_{index}() {{}}").expect("a string write succeeds");
         }
-        TextSourceFile {
-            path: ProjectPath::new(name.to_owned()).expect("a project path"),
-            digest: FileDigest::of(content.as_bytes()),
-            content: Arc::new(content),
-            executable: false,
-        }
+        TextSourceFile::from_content(ProjectPath::new(name).expect("a project path"), content)
     }
 
     fn captured_rust_contents(root: &Path, metadata: &str) -> IndexContents {
@@ -14553,6 +15621,7 @@ mod tests {
                 name: "cloud".to_owned(),
             },
             crate::documentation::AttachmentSelection::Scan,
+            None,
         );
         assert!(foreign.is_empty());
     }
@@ -14767,7 +15836,9 @@ mod tests {
             )
             .expect("established record"),
         ];
-        let objects = SymbolDeclarations::object_positions(&records);
+        let objects = SymbolDeclarations::object_positions(
+            records.iter().map(rift_core::SymbolRecord::identity),
+        );
         assert_eq!(objects.len(), 1);
         assert_eq!(objects.get(&identity), Some(&1));
     }
@@ -15056,12 +16127,7 @@ mod tests {
         let mut contents = IndexContents::default();
         let valid_path = ProjectPath::new("src/valid.py").expect("valid path");
         let valid_content = "def beacon():\n    return 1\n".to_owned();
-        let valid = TextSourceFile {
-            path: valid_path,
-            digest: FileDigest::of(valid_content.as_bytes()),
-            content: Arc::new(valid_content),
-            executable: false,
-        };
+        let valid = TextSourceFile::from_content(valid_path, valid_content);
         contents
             .hold_source_file(
                 valid.clone(),
@@ -15075,12 +16141,7 @@ mod tests {
         for path in ["src/wide_a.py", "src/wide_b.py"] {
             let content = format!("def {name}():\n    return 1\n");
             let project_path = ProjectPath::new(path).expect("wide path");
-            let file = TextSourceFile {
-                path: project_path,
-                digest: FileDigest::of(content.as_bytes()),
-                content: Arc::new(content),
-                executable: false,
-            };
+            let file = TextSourceFile::from_content(project_path, content);
             contents
                 .hold_source_file(file, &root.path().join(path), provider, limits)
                 .expect("provider parses exact-bound name");
@@ -15196,12 +16257,10 @@ mod tests {
             "the fixture path must be longer than a short address ceiling: {}",
             path.len()
         );
-        let file = TextSourceFile {
-            path: ProjectPath::new(path).expect("a long project path is legal"),
-            digest: FileDigest::of(b"hello"),
-            content: Arc::new("hello".to_owned()),
-            executable: false,
-        };
+        let file = TextSourceFile::from_content(
+            ProjectPath::new(path).expect("a long project path is legal"),
+            "hello".to_owned(),
+        );
         let mut documents = Vec::new();
         push_text_documents(&mut documents, &file, 1_024, &mut LeftOut::default());
         assert_eq!(
@@ -16556,8 +17615,8 @@ mod tests {
         let changes = resolved(&index, directory.path(), &["a.rs", "b.rs"]);
         assert_eq!(changes.len(), 2, "both named paths need replacement");
         let checks = AtomicUsize::new(0);
-        // `rebuilt_cancellable` checks once before each sorted changed path. First path
-        // therefore completes; cancellation refuses second path before reading it.
+        // The parallel batch checks once before each changed path. Cancellation refuses
+        // whichever path checks second, regardless of worker order.
         let cancelled = || checks.fetch_add(1, Ordering::SeqCst) >= 1;
         let error = index
             .rebuilt_cancellable(&changes, &cancelled)
@@ -16566,13 +17625,18 @@ mod tests {
         assert_eq!(
             checks.load(Ordering::SeqCst),
             2,
-            "second path observes cancellation"
+            "the second check observes cancellation"
         );
     }
 
     #[test]
     fn test_workspace_rebuild_stops_when_cancelled_at_each_phase_boundary() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // One changed path is checked before its read and once after the loop.
+        // Check the later framework, build-path, semantic admission, documentation,
+        // and symbol document boundaries in the order a complete rebuild reaches them.
+        const CHECKS: usize = 9;
 
         let directory = tempfile::tempdir().expect("workspace");
         fs::write(directory.path().join("a.rs"), "pub fn first() {}\n").expect("source");
@@ -16581,10 +17645,7 @@ mod tests {
             .expect("changed source");
         let changes = resolved(&index, directory.path(), &["a.rs"]);
         assert_eq!(changes.len(), 1, "the named path needs replacement");
-        // One changed path is checked before its read and once after the loop. Five
-        // later checks cover framework context, captured build paths, declarations,
-        // documentation collection, and symbol documents.
-        for passed in 2..=6_usize {
+        for passed in 2..CHECKS {
             let checks = AtomicUsize::new(0);
             let cancelled = || checks.fetch_add(1, Ordering::SeqCst) >= passed;
             let error = index
@@ -16608,8 +17669,8 @@ mod tests {
         assert_eq!(rebuilt.file_count(), 1);
         assert_eq!(
             checks.load(Ordering::SeqCst),
-            7,
-            "one changed path meets seven checks"
+            CHECKS,
+            "one changed path checks every rebuild boundary"
         );
     }
 
@@ -16874,6 +17935,67 @@ mod framework_cache_tests {
     use super::*;
 
     #[test]
+    fn ordinary_edits_keep_framework_context_and_component_edits_replace_it() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{"dependencies":{"tailwindcss":"^3.4.0"}}"#,
+        )
+        .expect("manifest");
+        let source = ProjectPath::new("component.ts").expect("source path");
+        let template = ProjectPath::new("view.html").expect("template path");
+        fs::write(root.join(source.as_str()), "export class Beacon {}").expect("source");
+        fs::write(root.join(template.as_str()), "<p>{{title}}</p>").expect("template");
+        let first = WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("index");
+        assert!(
+            first
+                .warnings
+                .iter()
+                .any(|warning| warning.path() == &source)
+        );
+
+        let rebuild = |previous: &WorkspaceIndex, text: &str| {
+            fs::write(root.join(source.as_str()), text).expect("save source");
+            let changes = PathChanges::resolve(
+                [(
+                    source.clone(),
+                    Some(FileRecord::Digest(FileDigest::of_file_state(
+                        text.as_bytes(),
+                        false,
+                    ))),
+                )],
+                |path| previous.record(path),
+            );
+            previous.rebuilt(&changes).expect("named rebuild")
+        };
+        let ordinary = rebuild(&first, "export class Beacon { title = 'hello'; }");
+        assert!(Arc::ptr_eq(&first.frameworks, &ordinary.frameworks));
+        assert_eq!(first.warnings, ordinary.warnings);
+
+        let angular = rebuild(
+            &ordinary,
+            "import {Component} from '@angular/core'; @Component({templateUrl:'./view.html'}) export class Beacon {}",
+        );
+        assert!(!Arc::ptr_eq(&ordinary.frameworks, &angular.frameworks));
+        assert_eq!(
+            angular
+                .file(&template)
+                .expect("template")
+                .syntax()
+                .language()
+                .identity_segment(),
+            "html:angular"
+        );
+    }
+
+    #[test]
     fn framework_facts_keep_raw_cache_alive_across_publications() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
@@ -16901,7 +18023,7 @@ mod framework_cache_tests {
         let provider = registry::provider_for_extension("html").expect("HTML provider");
         let (_, raw) = cache.get(
             first.file(&path).expect("file").digest(),
-            limits.syntax(),
+            (limits.syntax(), 0),
             provider,
         );
         let raw = raw.expect("raw facts remain alive after contextual facts replace file");
@@ -16915,13 +18037,29 @@ mod framework_cache_tests {
                 .iter()
                 .any(|symbol| symbol.kind == "utility")
         );
-        let second = first
+        let notes = ProjectPath::new("NOTES.txt").expect("notes path");
+        let source = "Project notes.";
+        std::fs::write(root.join(notes.as_str()), source).expect("unrelated edit");
+        let changes = PathChanges::resolve(
+            [(
+                notes,
+                Some(FileRecord::Digest(FileDigest::of_file_state(
+                    source.as_bytes(),
+                    false,
+                ))),
+            )],
+            |path| first.record(path),
+        );
+        let warm = first.rebuilt(&changes).expect("incremental build");
+        assert!(Arc::ptr_eq(&first.files[&path], &warm.files[&path]));
+        assert!(!warm.lexical_projection_changes().contains(&path));
+        let second = warm
             .rescanned(&SourceVisibility::default())
             .expect("rescan");
-        drop(first);
+        drop((first, warm));
         let (_, retained) = cache.get(
             second.file(&path).expect("file").digest(),
-            limits.syntax(),
+            (limits.syntax(), 0),
             provider,
         );
         assert!(Arc::ptr_eq(
@@ -16932,6 +18070,7 @@ mod framework_cache_tests {
         let ordinary = second
             .rescanned(&SourceVisibility::default())
             .expect("ordinary rescan");
+        assert!(ordinary.lexical_projection_changes().contains(&path));
         drop(second);
         assert!(Arc::ptr_eq(
             &raw,

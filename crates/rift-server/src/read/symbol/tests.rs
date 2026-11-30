@@ -106,6 +106,63 @@ fn current_singleton_reads_its_revision_without_initializing_the_directory() -> 
 }
 
 #[test]
+fn singleton_facets_match_the_full_declaration_directory() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("index.ts");
+    let source = r#"
+        import { mkdirSync, rmSync } from "node:fs";
+        const root = import.meta.dir + "/suite";
+        rmSync(root, { recursive: true, force: true });
+        mkdirSync(root, { recursive: true });
+        export function known() { return 1; }
+        export function nearby() { return known(); }
+    "#;
+    std::fs::write(&path, source)?;
+    let reads = build(directory.path())?;
+    let id = SymbolId::parse("rift://symbol/local/typescript/@file/index.ts#known")?;
+    let key = rift_core::SymbolId::new(id.as_str())?;
+    let property =
+        rift_core::SymbolId::new("rift://symbol/local/typescript/@file/index.ts#recursive")?;
+    assert!(
+        reads
+            .index
+            .normalized_graph()
+            .records()
+            .iter()
+            .any(|record| {
+                record.identity() == Some(&property) && record.contributions().len() == 2
+            })
+    );
+    assert!(reads.index.exact_relative_singleton(&property).is_none());
+    let mut params = rift_protocol::read::FacetsParams {
+        symbol: id,
+        registry: None,
+        revision: None,
+        page: 1,
+        max_results: 1,
+    };
+    let direct = reads.facets(&params)?;
+    assert!(reads.index.exact_relative_singleton(&key).is_some());
+    params.revision = Some(reads.served_revision()?);
+    assert_eq!(direct, reads.facets(&params)?);
+    assert!(reads.index.exact_relative_singleton(&key).is_none());
+
+    std::fs::write(&path, source.replace("return 1", "return 2"))?;
+    let cold = build(directory.path())?;
+    let changes =
+        rift_index::PathChanges::between(&reads.workspace_digests(), &cold.workspace_digests());
+    let current = reads.rebuilt(&changes)?;
+    params.revision = None;
+    let fresh = current.facets(&params)?;
+    assert_ne!(fresh, direct);
+    assert!(current.index.exact_relative_singleton(&key).is_some());
+    params.revision = Some(cold.served_revision()?);
+    assert_eq!(fresh, cold.facets(&params)?);
+    assert!(cold.index.exact_relative_singleton(&key).is_none());
+    Ok(())
+}
+
+#[test]
 fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identity() -> TestResult {
     let directory = tempfile::tempdir()?;
     std::fs::write(

@@ -10,7 +10,7 @@
 //! each batch it waits a bounded time for the server to run no request, then
 //! parses at the operator's CPU share, pausing after each commit.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -108,7 +108,7 @@ pub(crate) fn store_revision(
     data_encoding::HEXLOWER.encode(&hasher.finalize())
 }
 
-fn owner_store_revision(
+pub(crate) fn owner_store_revision(
     root: &Path,
     owner: &rift_protocol::identity::SymbolOwner,
     analyzer_revision: &str,
@@ -116,13 +116,38 @@ fn owner_store_revision(
 ) -> Result<String, RiftError> {
     let identity = crate::storage::owner::workspace_identity(root, owner)?;
     let revision = store_revision(analyzer_revision, configuration);
-    if matches!(owner, rift_protocol::identity::SymbolOwner::Local) {
-        return Ok(revision);
-    }
     let mut hasher = Sha256::new();
     hasher.update(revision.as_bytes());
     hasher.update([0]);
-    hasher.update(identity.as_bytes());
+    match rift_history::Repository::open(root) {
+        Ok(repository) => {
+            let prefix = repository
+                .root()
+                .strip_prefix(repository.worktree_root())
+                .expect("root is inside its worktree");
+            if prefix.as_os_str().is_empty()
+                && matches!(owner, rift_protocol::identity::SymbolOwner::Local)
+            {
+                return Ok(revision);
+            }
+            hasher.update(prefix.as_os_str().as_encoded_bytes());
+            hasher.update([0]);
+            let owner = rift_protocol::canonical::canonical_json(owner).map_err(|error| {
+                errors::history_store::database()
+                    .operation("encode history owner")
+                    .detail(error)
+                    .error()
+            })?;
+            hasher.update(owner.as_bytes());
+        }
+        Err(error) if error.slug() == errors::history::unversioned::SLUG => {
+            if matches!(owner, rift_protocol::identity::SymbolOwner::Local) {
+                return Ok(revision);
+            }
+            hasher.update(identity.as_bytes());
+        }
+        Err(error) => return Err(error),
+    }
     Ok(data_encoding::HEXLOWER.encode(&hasher.finalize()))
 }
 
@@ -246,7 +271,7 @@ impl OpenedStore {
                 HistoryAnalysis::open(&root, &history, (&policy.0, &policy.1, &policy.2), syntax)
                     .map_err(|error| open_failed("history.open", &error))
                     .ok()?;
-            let location = StoreLocation::new(&analysis.common_directory(), &revision)
+            let location = StoreLocation::repository(&analysis.common_directory(), &revision)
                 .or_worktree(&state_directory);
             let store = HistoryStore::open(&location)
                 .map_err(|error| {
@@ -528,22 +553,29 @@ impl HistoryTask {
                 BatchOutcome::Failed => return Some(filler),
             }
         }
-        let keep: BTreeSet<String> = plan.keep().clone();
-        let (filler, trimmed) = blocking(move || {
-            let trimmed = filler.trim(&keep);
-            (filler, trimmed)
-        })
-        .await?;
-        match trimmed {
-            Err(error) => fill_failed(&error.to_string()),
-            Ok(_) if !plan.pending().is_empty() => rift_tracing::info!(
+        // The filler holds this store's exclusive lock. Its new rows all belong to
+        // the planned window, so a no-op trim needs no repository database writer.
+        if plan.needs_trim() {
+            let keep = plan.keep().clone();
+            let (returned, trimmed) = blocking(move || {
+                let trimmed = filler.trim(&keep);
+                (filler, trimmed)
+            })
+            .await?;
+            filler = returned;
+            if let Err(error) = trimmed {
+                fill_failed(&error.to_string());
+                return Some(filler);
+            }
+        }
+        if !plan.pending().is_empty() {
+            rift_tracing::info!(
                 component = "history",
                 operation = "history.fill",
                 written = plan.pending().len(),
                 outcome = "ok",
                 "history fill finished"
-            ),
-            Ok(_) => {}
+            );
         }
         Some(filler)
     }
@@ -752,6 +784,47 @@ mod collection_tests {
     use crate::validation::ConfigurationState;
     use rift_core::acceptance::{ConfigurationEnvironment, accept_configuration};
     use rift_protocol::configuration::WorkspaceConfiguration;
+
+    #[test]
+    fn git_history_scopes_follow_the_project_prefix_across_worktrees()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_history::fixture::{commit_all, git, init};
+        use rift_protocol::identity::SymbolOwner;
+        let tmp = tempfile::tempdir()?;
+        let main = tmp.path().join("main");
+        let linked = tmp.path().join("linked");
+        std::fs::create_dir(&main)?;
+        init(&main);
+        for folder in ["first", "second"] {
+            std::fs::create_dir(main.join(folder))?;
+            std::fs::write(main.join(folder).join("lib.rs"), "pub fn example() {}")?;
+        }
+        commit_all(&main, "initial");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().ok_or("fixture path")?,
+            ],
+        );
+        let configured = ConfigurationState::accept(&main);
+        for owner in [
+            SymbolOwner::Local,
+            SymbolOwner::NamedLocal {
+                name: "project".to_owned(),
+            },
+        ] {
+            let scope = |path: &std::path::Path| {
+                super::owner_store_revision(path, &owner, "analyzer", &configured)
+            };
+            assert_eq!(scope(&main.join("first"))?, scope(&linked.join("first"))?);
+            assert_ne!(scope(&main.join("first"))?, scope(&main.join("second"))?);
+            assert_ne!(scope(&main)?, scope(&main.join("first"))?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn named_history_revision_keeps_root_and_owner_separate()

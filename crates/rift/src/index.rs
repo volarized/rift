@@ -23,7 +23,7 @@ pub(super) enum IndexCommand {
         /// Rewrite the index and reanalyze the selected revisions.
         #[arg(long)]
         full: bool,
-        /// Most Git revisions selected per worktree or release window.
+        /// Most Git revisions selected from the default branch or release window.
         #[arg(
             long,
             default_value_t = SYNC_REVISIONS_DEFAULT,
@@ -43,10 +43,12 @@ pub(super) enum IndexCommand {
         /// Limit pruning to histories stored in linked worktrees.
         #[arg(long)]
         only_worktrees: bool,
-        /// Keep this many recent revisions per worktree or release window.
+        /// Keep this many recent revisions from the default branch or release window.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX))]
         revisions: u64,
     },
+    /// Compact the workspace and repository indexes.
+    Compact,
     /// Show index sizes, worktree totals, and sync status.
     Info,
 }
@@ -56,6 +58,7 @@ pub(super) enum IndexOutcome {
     Synced(SyncResult),
     Launched(u32),
     Pruned(usize),
+    Compacted,
     Info(IndexInfo),
 }
 
@@ -106,6 +109,9 @@ pub(super) async fn run(command: IndexCommand) -> Result<IndexOutcome, RiftError
             .await
             .map(IndexOutcome::Pruned)
         }
+        IndexCommand::Compact => index_management::compact(root)
+            .await
+            .map(|()| IndexOutcome::Compacted),
         IndexCommand::Info => super::update::run_blocking(move || index_management::info(root))
             .await
             .map(IndexOutcome::Info),
@@ -178,6 +184,7 @@ impl fmt::Display for IndexOutcome {
                 "Removed {removed} indexed Git revision{}.",
                 if *removed == 1 { "" } else { "s" }
             ),
+            Self::Compacted => formatter.write_str("Compacted the workspace index."),
             Self::Info(info) => display_info(info, formatter),
         }
     }
@@ -187,7 +194,7 @@ fn display_info(info: &IndexInfo, formatter: &mut fmt::Formatter<'_>) -> fmt::Re
     let size = info
         .workspaces
         .iter()
-        .fold(info.shared_history_bytes, |total, workspace| {
+        .fold(info.shared_index_bytes, |total, workspace| {
             total.saturating_add(workspace.bytes)
         });
     let recorded = info
@@ -224,8 +231,8 @@ fn display_info(info: &IndexInfo, formatter: &mut fmt::Formatter<'_>) -> fmt::Re
     }
     write!(
         formatter,
-        "Shared history: {}",
-        index_bytes(info.shared_history_bytes)
+        "Shared repository index: {}",
+        index_bytes(info.shared_index_bytes)
     )?;
     for workspace in &info.workspaces {
         writeln!(formatter)?;

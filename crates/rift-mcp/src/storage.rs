@@ -1,17 +1,18 @@
 //! The serving process's handles on the workspace's databases below `.rift`.
 //!
-//! The metrics database at `.rift/metrics` holds the server's own log records; the index
-//! database at `.rift/index` holds the lexical and documentation rows; the vectors
-//! database at `.rift/vectors` holds the vector ranking's rows and opens at the first
-//! vector operation, never at start. Each opens on its own, so one that fails leaves the
-//! others serving, and an open failure never deletes a file.
+//! The metrics database at `.rift/metrics` holds the server's own log records. Git
+//! worktrees share the index in their common Git directory. An unversioned workspace
+//! keeps its index at `.rift/index`. The vectors database at `.rift/vectors` holds the
+//! vector ranking's rows and opens at the first vector operation. Each opens on its own.
 
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use rift_core::constants::{METRICS_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY};
 use rift_error::causes;
-use rift_index::{DatabaseName, DatabasePool, LazyDatabase, WorkspaceDatabase};
+use rift_index::{
+    DatabaseName, DatabasePool, LazyDatabase, WorkspaceContentCache, WorkspaceDatabase,
+};
 use rift_tracing::{LogReader, LogStore};
 
 pub(crate) mod owner;
@@ -189,7 +190,7 @@ impl WorkspaceStorage {
 }
 
 /// The pool the workspace asks for, or the default pool while `rift.toml` is invalid.
-fn configured_pool(root: &Path) -> DatabasePool {
+pub(crate) fn configured_pool(root: &Path) -> DatabasePool {
     let search = crate::validation::ConfigurationState::accept(root).search_configuration();
     DatabasePool::new(
         u32::try_from(search.pool_slots).unwrap_or(u32::MAX),
@@ -248,7 +249,37 @@ async fn open_index_database(
     state_directory: &Path,
     owner: Option<Arc<dyn Send + Sync>>,
 ) -> Option<Arc<WorkspaceDatabase>> {
-    let database_path = DatabaseName::Index.path(state_directory);
+    let local_path = DatabaseName::Index.path(state_directory);
+    let repository_root = root.to_path_buf();
+    let database_path = match tokio::task::spawn_blocking(move || {
+        WorkspaceContentCache::repository_database_path(&repository_root)
+    })
+    .await
+    {
+        Ok(Ok(Some(path))) => path,
+        Ok(Ok(None)) => local_path,
+        error => {
+            rift_tracing::warn!(
+                component = "storage",
+                operation = "database.open",
+                failure = ?error,
+                "the repository index location could not be resolved"
+            );
+            return None;
+        }
+    };
+    if let Some(parent) = database_path.parent()
+        && let Err(error) = tokio::fs::create_dir_all(parent).await
+    {
+        rift_tracing::warn!(
+            component = "storage",
+            operation = "database.open",
+            path = %database_path.display(),
+            %error,
+            "the index database directory could not be created"
+        );
+        return None;
+    }
     match WorkspaceDatabase::open_with_owner(
         &database_path,
         DatabaseName::Index,

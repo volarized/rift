@@ -154,20 +154,27 @@ const RESULT_CODES: [&str; 29] = [
 /// The `db.response.status_code` of `failure`: the primary result code of the `SQLite`
 /// failure in its source chain, or no value when none carries one.
 fn result_code(failure: &toasty_core::Error) -> &'static str {
+    sqlite_failure(failure).map_or("", |code| {
+        usize::try_from(code.extended_code & 0xff)
+            .ok()
+            .and_then(|primary| RESULT_CODES.get(primary))
+            .copied()
+            .unwrap_or(OPERATION_FAILED)
+    })
+}
+
+/// The SQLite error preserved by the driver, including extended codes.
+pub(super) fn sqlite_failure(failure: &toasty_core::Error) -> Option<rusqlite::ffi::Error> {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(failure);
     while let Some(current) = source {
         if let Some(rusqlite::Error::SqliteFailure(code, _)) =
             current.downcast_ref::<rusqlite::Error>()
         {
-            return usize::try_from(code.extended_code & 0xff)
-                .ok()
-                .and_then(|primary| RESULT_CODES.get(primary))
-                .copied()
-                .unwrap_or(OPERATION_FAILED);
+            return Some(*code);
         }
         source = current.source();
     }
-    ""
+    None
 }
 
 pub(crate) struct DatabaseThread {

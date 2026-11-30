@@ -32,8 +32,9 @@ pub(super) fn sync(
         Err(error) if error.slug() == errors::history::unversioned::SLUG => return Ok(0),
         Err(error) => return Err(error),
     };
-    let revision = store_revision(configuration);
-    let location = StoreLocation::new(&analysis.common_directory(), &revision).or_worktree(state);
+    let revision = scoped_revision(root, configuration)?;
+    let location =
+        StoreLocation::repository(&analysis.common_directory(), &revision).or_worktree(state);
     state::ensure_directory(location.folder())?;
     let store = HistoryStore::open(&location)?;
     let mut writer = filler(&store, "sync index history")?;
@@ -61,6 +62,9 @@ pub(super) fn sync(
         writer.write_batch(&[record])?;
         written += 1;
     }
+    if !cancellation.is_cancelled() && (mode == SyncMode::Full || plan.needs_trim()) {
+        writer.trim(plan.keep())?;
+    }
     Ok(written)
 }
 
@@ -75,9 +79,9 @@ pub(super) fn prune(root: &Path, only_worktrees: bool, revisions: u64) -> Result
             return Err((**error).clone());
         }
         let state = state::state_directory(&root)?;
-        let revision = store_revision(&configuration);
-        let local = StoreLocation::in_worktree_state(&state, &revision);
-        let shared = StoreLocation::new(repository.common_directory(), &revision);
+        let revision = scoped_revision(&root, &configuration)?;
+        let local = StoreLocation::repository_worktree(&state, &revision);
+        let shared = StoreLocation::repository(repository.common_directory(), &revision);
         let locations = if only_worktrees {
             vec![local]
         } else {
@@ -86,7 +90,10 @@ pub(super) fn prune(root: &Path, only_worktrees: bool, revisions: u64) -> Result
         for location in locations {
             state::ensure_directory(location.folder())?;
             let database = location.database();
-            if !selected.insert(database.clone()) || !state::regular_file(&database)? {
+            if !selected.insert((database.clone(), revision.clone()))
+                || !state::regular_file(&database)?
+                || !location.has_scope()?
+            {
                 continue;
             }
             // A repository may have more than one derivation for different configurations.
@@ -123,6 +130,16 @@ pub(super) fn workspace_roots(
         .collect())
 }
 
+fn scoped_revision(root: &Path, configuration: &ConfigurationState) -> Result<String, RiftError> {
+    crate::history::owner_store_revision(
+        root,
+        &rift_protocol::identity::SymbolOwner::Local,
+        &rift_analysis::analyzer_digest(),
+        configuration,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn store_revision(configuration: &ConfigurationState) -> String {
     crate::history::store_revision(&rift_analysis::analyzer_digest(), configuration)
 }

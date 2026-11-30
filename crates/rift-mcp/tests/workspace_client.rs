@@ -301,9 +301,9 @@ pub(crate) async fn populated_answer(
     const DELAY: std::time::Duration = std::time::Duration::from_millis(50);
     let mut diagnostics = ReadDiagnostics::capture()?;
     let mut answer = call_retrying_acceptance(client, tool_request(tool, arguments)).await?;
+    let mut warnings = diagnostics.take()?;
     for _attempt in 0..ATTEMPTS {
         assert!(answer.get("warnings").is_none(), "{answer:#}");
-        let warnings = diagnostics.take()?;
         let pending = answer["reason"] == "index_preparing"
             || warnings.iter().any(|warning| {
                 matches!(
@@ -316,11 +316,13 @@ pub(crate) async fn populated_answer(
         }
         tokio::time::sleep(DELAY).await;
         answer = call_retrying_acceptance(client, tool_request(tool, arguments)).await?;
+        warnings = diagnostics.take()?;
     }
-    Err(
-        format!("{tool} population did not settle: request {arguments}; last answer {answer}")
-            .into(),
+    Err(format!(
+        "{tool} population did not settle: request {arguments}; last answer {answer}; \
+         last warnings {warnings:?}"
     )
+    .into())
 }
 
 /// The path from the process working directory to `target`, as one `..`

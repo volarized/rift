@@ -1,19 +1,16 @@
 //! Index sync status and counts reported by the operator command.
 
-use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use rift_core::constants::WRITE_AHEAD_LOG_SUFFIX;
+use rift_core::constants::{RIFT_STATE_DIRECTORY, WRITE_AHEAD_LOG_SUFFIX};
 use rift_error::{RiftError, errors};
 use rift_history::Repository;
-use rift_history_store::StoreLocation;
 use rift_index::DatabaseName;
 use rift_protocol::identity::SymbolOwner;
 
 use super::{IndexCounts, history, unavailable};
-use crate::validation::ConfigurationState;
 
 const SYNC_LOCK: &str = "index-sync.lock";
 const SYNC_LOG: &str = "index-sync.log";
@@ -25,8 +22,8 @@ const COUNTS_BYTES_MAX: u64 = 512;
 pub struct IndexInfo {
     /// Index receipts, database sizes and sync status for each worktree.
     pub workspaces: Vec<WorkspaceIndexInfo>,
-    /// Bytes in the repository's shared history databases, counted once each.
-    pub shared_history_bytes: u64,
+    /// Bytes in the shared repository index, counted once for all worktrees.
+    pub shared_index_bytes: u64,
 }
 
 /// The persisted index and status of one worktree.
@@ -57,35 +54,37 @@ pub fn info(root: &Path) -> Result<IndexInfo, RiftError> {
         || Ok(vec![root]),
         |repo| history::workspace_roots(repo, true),
     )?;
-    let mut shared = BTreeSet::new();
+    let shared = repository.as_ref().map(|repository| {
+        DatabaseName::Index.path(&repository.common_directory().join(RIFT_STATE_DIRECTORY))
+    });
+    let shared_ready = shared
+        .as_deref()
+        .map(regular_file)
+        .transpose()?
+        .unwrap_or(false);
     let mut output = IndexInfo {
         workspaces: Vec::with_capacity(roots.len()),
-        shared_history_bytes: 0,
+        shared_index_bytes: shared
+            .as_deref()
+            .map(database_bytes)
+            .transpose()?
+            .unwrap_or_default(),
     };
     for root in roots {
         let directory = state_directory(&root)?;
-        let configuration = ConfigurationState::accept(&root);
-        let revision = history::store_revision(&configuration);
-        if let Some(repository) = &repository {
-            let location = StoreLocation::new(repository.common_directory(), &revision);
-            ensure_directory(location.folder())?;
-            let database = location.database();
-            if shared.insert(database.clone()) {
-                output.shared_history_bytes = output
-                    .shared_history_bytes
-                    .saturating_add(database_bytes(&database)?);
-            }
-        }
         let index = DatabaseName::Index.path(&directory);
         let vectors = DatabaseName::Vectors.path(&directory);
-        let history = StoreLocation::in_worktree_state(&directory, &revision);
-        let bytes = database_bytes(&index)?
-            .saturating_add(database_bytes(&vectors)?)
-            .saturating_add(database_bytes(&history.database())?);
+        let local_ready = !shared_ready && regular_file(&index)?;
+        let local_bytes = if local_ready {
+            database_bytes(&index)?
+        } else {
+            0
+        };
+        let bytes = local_bytes.saturating_add(database_bytes(&vectors)?);
         output.workspaces.push(WorkspaceIndexInfo {
             root,
             bytes,
-            counts: if regular_file(&index)? {
+            counts: if shared_ready || local_ready {
                 read_counts(&directory)?
             } else {
                 None

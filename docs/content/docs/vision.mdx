@@ -227,7 +227,7 @@ store. There is one store per repository, and every worktree of that repository 
 [`[providers.history]`](/docs/developer/configuration#providers) strategy decides which revisions
 the store holds:
 
-- `everything` - the newest first-parent commits of every worktree, 100 by default
+- `everything` - the newest first-parent commits of the default branch, 100 by default, and worktree changes
 - `selective` - the releases you name by tag, such as `v1.*`, in version order
 
 The store fills at a bounded share of one core, and no request waits for it: while it fills, a

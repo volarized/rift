@@ -198,8 +198,18 @@ impl PatternCandidates {
         self.unindexed.as_ref()
     }
 
+    pub(crate) fn indexed(
+        rows: impl IntoIterator<Item = (ProjectPath, Option<Range<u64>>)>,
+    ) -> Self {
+        Self {
+            candidates: grouped(rows),
+            truncated_at: None,
+            unindexed: None,
+        }
+    }
+
     /// A selection cut at `rows_max`, which carries no candidate.
-    const fn cut(rows_max: u32) -> Self {
+    pub(crate) const fn cut(rows_max: u32) -> Self {
         Self {
             candidates: Vec::new(),
             truncated_at: Some(rows_max),

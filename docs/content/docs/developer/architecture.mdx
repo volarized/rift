@@ -131,11 +131,11 @@ configuration allows you to describe:
 A change to the file takes effect for later requests once the server accepts it again. An
 invalid file keeps the workspace unusable until you fix it.
 
-A rebuild that fails - the tree crossed a configured bound, a file could not be read - leaves the
-last published snapshot served. A read answers from that snapshot and the server logs
-`stale_index` with the failure. The next filesystem event or background validation retries the
-rebuild. The server clears that state after a successful rebuild or when the tree returns to
-the publication's exact bytes.
+A failed rebuild leaves the last snapshot intact. A current-tree read in a Git workspace
+reports the failure until a matching snapshot is available. An unversioned workspace
+can serve the previous snapshot with a `stale_index` warning. The next filesystem event or
+background validation retries the rebuild. The server clears the failure after a successful
+rebuild or when the tree returns to the publication's exact bytes.
 
 The server stops itself once no request remains active and the
 [`idle_timeout`](/docs/developer/configuration#server) span passes after the last response completes.
@@ -384,14 +384,25 @@ the commit's author, time, and message, the paths it changed, the files it renam
 changed byte, and the declarations whose shape changed. Git stays the source of truth, and a
 stored commit id names the git object it came from.
 
-One store serves every worktree of a repository. It lives in the `.rift/` folder of the common git
-directory, `.git/.rift/` in a plain checkout, so worktrees analyze the commits they share once. When
-that directory refuses writes, the store sits in the worktree's own `.rift/` folder instead.
+The history tables live in the repository index at `<common_git_directory>/.rift/index`, so
+worktrees analyze the commits they share once. When that directory refuses writes, history can
+use the worktree's own `.rift/` folder instead.
 
 A history task fills the store. The server spawns it at start, and it analyzes newest first, so
 recent history answers soon, writing bounded batches at the share of one core `cpu_share` sets.
-When `HEAD` moves, the task analyzes only the commits the store lacks and deletes the ones
-outside every worktree's newest `max_revisions` commits.
+When a worktree or the default branch moves, the task analyzes the commits the store lacks.
+It keeps the default branch's newest `max_revisions` first-parent commits and worktree changes.
+
+The repository index keeps source and lexical facts in generations. The oldest retained
+first-parent commit on the default branch supplies the base. Later commits and worktree
+generations hold replacements and deletions. Lexical reads select the worktree's generation
+and rank the paths and postings that generation holds. Word and trigram postings can be shared
+by several generations. A read retains one SQLite snapshot while it uses them.
+
+A registered syntax provider's facts are saved by source digest, analyzer revision, language,
+syntax bounds, and whether the provider treats the path as a declaration file. Worktrees
+validate the source bytes before restoring those facts. Persisted static resolution results also
+check observed paths and targets before reuse, including lookups that previously found nothing.
 
 No request waits for the task. A symbol history and a
 [commit search](/docs/mcp#search-commits) answer from what the store holds: a history whose
@@ -486,8 +497,9 @@ so an answer never combines state from two index revisions. The
 [implementation](/docs/developer/implementation#rift-server) page describes the
 watcher, the rebuild lane, and the swap that keep this true.
 
-When the published index lags the tree a read captured, the server logs `stale_index` with the
-digests of the indexed tree and the captured tree.
+For a Git workspace, a read that cannot resolve a current snapshot
+reports the failure. An unversioned workspace that serves an older snapshot logs
+`stale_index` with the digests of the indexed and captured trees.
 
 <VersionBadge
   version="v0.0.9"

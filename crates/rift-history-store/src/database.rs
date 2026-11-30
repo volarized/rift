@@ -19,17 +19,17 @@ use rusqlite::{
 };
 
 use crate::edges::DeclarationKey;
+use crate::namespace::Namespace;
 use crate::record::CommitRecord;
 
 /// How long one connection waits for another's write lock before `SQLite`
 /// reports the database busy.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(1_000);
 
-/// The store's tables. A schema change ships in a new binary, whose
-/// derivation revision names a new store file, so no migration ever runs.
+/// The history tables of one derivation. Each repository scope prefixes their SQL identifiers.
 fn schema() -> String {
     format!(
-        "CREATE TABLE IF NOT EXISTS commits(
+        "CREATE TABLE IF NOT EXISTS @commits(
              row INTEGER PRIMARY KEY,
              id TEXT NOT NULL UNIQUE,
              base TEXT,
@@ -40,40 +40,40 @@ fn schema() -> String {
              time INTEGER NOT NULL,
              message TEXT NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS changed_paths(
+         CREATE TABLE IF NOT EXISTS @changed_paths(
              commit_row INTEGER NOT NULL,
              path TEXT NOT NULL,
              old_blob TEXT,
              new_blob TEXT
          );
-         CREATE INDEX IF NOT EXISTS changed_paths_commit ON changed_paths(commit_row);
-         CREATE INDEX IF NOT EXISTS changed_paths_path ON changed_paths(path);
-         CREATE TABLE IF NOT EXISTS renamed_paths(
+         CREATE INDEX IF NOT EXISTS @changed_paths_commit ON @changed_paths(commit_row);
+         CREATE INDEX IF NOT EXISTS @changed_paths_path ON @changed_paths(path);
+         CREATE TABLE IF NOT EXISTS @renamed_paths(
              commit_row INTEGER NOT NULL,
              old_path TEXT NOT NULL,
              new_path TEXT NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS renamed_paths_commit ON renamed_paths(commit_row, new_path);
-         CREATE TABLE IF NOT EXISTS moved_declarations(
+         CREATE INDEX IF NOT EXISTS @renamed_paths_commit ON @renamed_paths(commit_row, new_path);
+         CREATE TABLE IF NOT EXISTS @moved_declarations(
              commit_row INTEGER NOT NULL,
              new_path TEXT NOT NULL,
              qualified_name TEXT NOT NULL,
              old_path TEXT NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS moved_declarations_commit
-             ON moved_declarations(commit_row, new_path, qualified_name);
-         CREATE TABLE IF NOT EXISTS changed_declarations(
+         CREATE INDEX IF NOT EXISTS @moved_declarations_commit
+             ON @moved_declarations(commit_row, new_path, qualified_name);
+         CREATE TABLE IF NOT EXISTS @changed_declarations(
              commit_row INTEGER NOT NULL,
              path TEXT NOT NULL,
              qualified_name TEXT NOT NULL,
              change TEXT NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS changed_declarations_commit
-             ON changed_declarations(commit_row, path, qualified_name);
-         CREATE INDEX IF NOT EXISTS changed_declarations_name
-             ON changed_declarations(qualified_name);
-         CREATE VIRTUAL TABLE IF NOT EXISTS commit_text USING fts5(
-             message, content='commits', content_rowid='row', tokenize='{tokenizer}'
+         CREATE INDEX IF NOT EXISTS @changed_declarations_commit
+             ON @changed_declarations(commit_row, path, qualified_name);
+         CREATE INDEX IF NOT EXISTS @changed_declarations_name
+             ON @changed_declarations(qualified_name);
+         CREATE VIRTUAL TABLE IF NOT EXISTS @commit_text USING fts5(
+             message, content='@commits', content_rowid='row', tokenize='{tokenizer}'
          );",
         tokenizer = rift_ranking::CORPUS_TOKENIZER,
     )
@@ -101,20 +101,18 @@ fn open_connection(database: &Path) -> Result<Connection, RiftError> {
             .detail(source)
             .error()
     })?;
+    enter_wal(&connection, BUSY_TIMEOUT).map_err(|source| {
+        errors::history_store::database()
+            .operation("enter WAL mode")
+            .detail(source)
+            .error()
+    })?;
     connection.busy_timeout(BUSY_TIMEOUT).map_err(|source| {
         errors::history_store::database()
             .operation("set busy timeout")
             .detail(source)
             .error()
     })?;
-    connection
-        .pragma_update(None, "journal_mode", "WAL")
-        .map_err(|source| {
-            errors::history_store::database()
-                .operation("enter WAL mode")
-                .detail(source)
-                .error()
-        })?;
     connection
         .pragma_update(None, "synchronous", "NORMAL")
         .map_err(|source| {
@@ -126,13 +124,76 @@ fn open_connection(database: &Path) -> Result<Connection, RiftError> {
     Ok(connection)
 }
 
+// A fresh rollback-journal file may refuse the WAL upgrade immediately when concurrent
+// openers both hold a read lock. Release the statement and retry only this transition.
+fn enter_wal(connection: &Connection, wait: Duration) -> rusqlite::Result<()> {
+    let started = std::time::Instant::now();
+    connection.busy_timeout(Duration::ZERO)?;
+    let enter = || {
+        let mode: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if mode == "wal" {
+            return Ok(());
+        }
+        let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        if mode == "wal" {
+            Ok(())
+        } else {
+            Err(rusqlite::Error::InvalidQuery)
+        }
+    };
+    loop {
+        match enter() {
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) && started.elapsed() < wait =>
+            {
+                std::thread::sleep(
+                    Duration::from_millis(5).min(wait.saturating_sub(started.elapsed())),
+                );
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Creates the store's tables when the file lacks them.
-pub(crate) fn create_schema(database: &Path) -> Result<(), RiftError> {
-    connect(database)?
-        .execute_batch(&schema())
+pub(crate) fn create_schema(
+    database: &Path,
+    revision: Option<&str>,
+) -> Result<Namespace, RiftError> {
+    let mut db = connect(database)?;
+    Namespace::create(&mut db, revision, &schema()).map_err(|source| {
+        errors::history_store::database()
+            .operation("create store tables")
+            .detail(source)
+            .error()
+    })
+}
+
+pub(crate) fn drop_scope(database: &Path, revision: &str) -> Result<(), RiftError> {
+    Namespace::drop_released(&mut connect(database)?, revision).map_err(|source| {
+        errors::history_store::database()
+            .operation("sweep history scope")
+            .detail(source)
+            .error()
+    })
+}
+
+pub(crate) fn has_scope(database: &Path, revision: &str) -> Result<bool, RiftError> {
+    let db = Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|source| {
             errors::history_store::database()
-                .operation("create store tables")
+                .operation("read history scopes")
+                .detail(source)
+                .error()
+        })?;
+    Namespace::find(&db, revision)
+        .map(|value| value.is_some())
+        .map_err(|source| {
+            errors::history_store::database()
+                .operation("read history scopes")
                 .detail(source)
                 .error()
         })
@@ -151,6 +212,8 @@ pub struct HeldCommit {
 /// The one writer of a store: the fill lock and a write connection.
 #[derive(Debug)]
 pub struct StoreFiller {
+    scope: Namespace,
+    _live: Arc<Held<File>>,
     connection: Connection,
     _fill: Held<File>,
     /// Keeps the store's file sizes reported while the filler lives; absent where the
@@ -162,12 +225,19 @@ impl StoreFiller {
     /// Opens the write connection while `fill` holds the fill lock, and reports the sizes
     /// of the store's database file and write-ahead log in `sqlite.file.size` until the
     /// filler drops.
-    pub(crate) fn open(database: &Path, fill: Held<File>) -> Result<Self, RiftError> {
+    pub(crate) fn open(
+        database: &Path,
+        fill: Held<File>,
+        scope: Namespace,
+        live: Arc<Held<File>>,
+    ) -> Result<Self, RiftError> {
         let connection = connect(database)?;
         let sizes = database.to_path_buf();
         Ok(Self {
             connection,
             _fill: fill,
+            _live: live,
+            scope,
             _sizes: FILE_SIZE.observe(move |observation| observe_file_sizes(&sizes, observation)),
         })
     }
@@ -184,7 +254,7 @@ impl StoreFiller {
     ///
     /// Returns [`RiftError`] when `SQLite` refuses the read.
     pub fn held(&self) -> Result<HashMap<String, HeldCommit>, RiftError> {
-        held_commits(&self.connection)
+        held_commits(&self.connection, self.scope)
     }
 
     /// Writes one batch in one `BEGIN IMMEDIATE` transaction. A commit the
@@ -197,12 +267,13 @@ impl StoreFiller {
     pub fn write_batch(&mut self, batch: &[CommitRecord]) -> Result<(), RiftError> {
         in_write_transaction(
             &mut self.connection,
+            self.scope,
             INSERT_OPERATION,
             ["begin batch", "commit batch"],
             |transaction| {
                 for commit in batch {
                     let held: Option<i64> = transaction
-                        .prepare("SELECT row FROM commits WHERE id = ?1")
+                        .prepare("SELECT row FROM @commits WHERE id = ?1")
                         .and_then(|mut statement| {
                             statement
                                 .query_row([&commit.id], |row| row.get(0))
@@ -234,11 +305,12 @@ impl StoreFiller {
     pub fn trim(&mut self, keep: &BTreeSet<String>) -> Result<usize, RiftError> {
         in_write_transaction(
             &mut self.connection,
+            self.scope,
             TRIM_OPERATION,
             ["begin trim", "commit trim"],
             |transaction| {
                 let held: Vec<(i64, String)> = transaction
-                    .prepare("SELECT row, id FROM commits")
+                    .prepare("SELECT row, id FROM @commits")
                     .and_then(|mut statement| {
                         statement
                             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -269,7 +341,9 @@ impl StoreFiller {
     pub fn check_message_index(&self) -> Result<(), RiftError> {
         self.connection
             .execute(
-                "INSERT INTO commit_text(commit_text, rank) VALUES('integrity-check', 1)",
+                &self.scope.sql(
+                    "INSERT INTO @commit_text(@commit_text, rank) VALUES('integrity-check', 1)",
+                ),
                 [],
             )
             .map(|_| ())
@@ -399,6 +473,7 @@ fn observe_file_sizes(path: &Path, observation: &Observation<'_, 2>) {
 /// One write transaction and the statements it started, counted as each is prepared:
 /// every write prepares the one statement it runs.
 struct CountedTransaction<'connection> {
+    scope: Namespace,
     transaction: Transaction<'connection>,
     statements: Cell<u64>,
 }
@@ -407,7 +482,7 @@ impl CountedTransaction<'_> {
     /// Prepares `sql` through the connection's statement cache and counts it.
     fn prepare(&self, sql: &str) -> rusqlite::Result<CachedStatement<'_>> {
         self.statements.set(self.statements.get().saturating_add(1));
-        self.transaction.prepare_cached(sql)
+        self.scope.prepare(&self.transaction, sql)
     }
 }
 
@@ -420,6 +495,7 @@ impl CountedTransaction<'_> {
 /// from its begin to its commit or rollback, all under `db.namespace` = `history`.
 fn in_write_transaction<Answer>(
     connection: &mut Connection,
+    scope: Namespace,
     operation: &'static str,
     operations: [&'static str; 2],
     body: impl FnOnce(&CountedTransaction<'_>) -> Result<Answer, RiftError>,
@@ -448,7 +524,7 @@ fn in_write_transaction<Answer>(
     })?;
     let ended;
     let lasted = rift_tracing::measure_elapsed!("sqlite.transaction", {
-        ended = finish_transaction(transaction, operation, body, commit_operation);
+        ended = finish_transaction(transaction, scope, operation, body, commit_operation);
     })
     .ok()
     .map(|((), lasted)| lasted);
@@ -466,12 +542,14 @@ fn in_write_transaction<Answer>(
 /// `sqlite.transaction.result` it ended with. `commit` names the commit in a refusal.
 fn finish_transaction<Answer>(
     transaction: Transaction<'_>,
+    scope: Namespace,
     operation: &'static str,
     body: impl FnOnce(&CountedTransaction<'_>) -> Result<Answer, RiftError>,
     commit: &'static str,
 ) -> (Result<Answer, RiftError>, &'static str) {
     let counted = CountedTransaction {
         transaction,
+        scope,
         statements: Cell::new(0),
     };
     let answered = timed(operation, || body(&counted));
@@ -509,10 +587,13 @@ fn finish_transaction<Answer>(
 
 /// Every commit the store `connection` reads holds, keyed by commit id. The read is one
 /// `db.client.operation.duration` point.
-fn held_commits(connection: &Connection) -> Result<HashMap<String, HeldCommit>, RiftError> {
+fn held_commits(
+    connection: &Connection,
+    scope: Namespace,
+) -> Result<HashMap<String, HeldCommit>, RiftError> {
     timed(QUERY_OPERATION, || {
-        connection
-            .prepare_cached("SELECT id, base, boundary FROM commits")
+        scope
+            .prepare(connection, "SELECT id, base, boundary FROM @commits")
             .and_then(|mut statement| {
                 statement
                     .query_map([], |row| {
@@ -542,7 +623,7 @@ fn write_commit(
 ) -> Result<(), RiftError> {
     transaction
         .prepare(
-            "INSERT INTO commits(id, base, boundary, author_name, author_email, committed_at, \
+            "INSERT INTO @commits(id, base, boundary, author_name, author_email, committed_at, \
              time, message) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .and_then(|mut statement| {
@@ -565,7 +646,7 @@ fn write_commit(
         })?;
     let row = transaction.transaction.last_insert_rowid();
     transaction
-        .prepare("INSERT INTO commit_text(rowid, message) VALUES (?1, ?2)")
+        .prepare("INSERT INTO @commit_text(rowid, message) VALUES (?1, ?2)")
         .and_then(|mut statement| statement.execute(params![row, commit.message]))
         .map_err(|source| {
             errors::history_store::database()
@@ -585,7 +666,7 @@ fn write_commit_paths_and_declarations(
 ) -> Result<(), RiftError> {
     for changed in &commit.paths {
         transaction
-            .prepare("INSERT INTO changed_paths VALUES (?1, ?2, ?3, ?4)")
+            .prepare("INSERT INTO @changed_paths VALUES (?1, ?2, ?3, ?4)")
             .and_then(|mut statement| {
                 statement.execute(params![
                     row,
@@ -603,7 +684,7 @@ fn write_commit_paths_and_declarations(
     }
     for renamed in &commit.renames {
         transaction
-            .prepare("INSERT INTO renamed_paths VALUES (?1, ?2, ?3)")
+            .prepare("INSERT INTO @renamed_paths VALUES (?1, ?2, ?3)")
             .and_then(|mut statement| {
                 statement.execute(params![row, renamed.old_path, renamed.new_path])
             })
@@ -616,7 +697,7 @@ fn write_commit_paths_and_declarations(
     }
     for moved in &commit.moves {
         transaction
-            .prepare("INSERT INTO moved_declarations VALUES (?1, ?2, ?3, ?4)")
+            .prepare("INSERT INTO @moved_declarations VALUES (?1, ?2, ?3, ?4)")
             .and_then(|mut statement| {
                 statement.execute(params![
                     row,
@@ -635,7 +716,7 @@ fn write_commit_paths_and_declarations(
     for declaration in &commit.declarations {
         let change = change_code(declaration.change);
         transaction
-            .prepare("INSERT INTO changed_declarations VALUES (?1, ?2, ?3, ?4)")
+            .prepare("INSERT INTO @changed_declarations VALUES (?1, ?2, ?3, ?4)")
             .and_then(|mut statement| {
                 statement.execute(params![
                     row,
@@ -660,8 +741,8 @@ fn write_commit_paths_and_declarations(
 fn delete_commit(transaction: &CountedTransaction<'_>, row: i64) -> Result<(), RiftError> {
     transaction
         .prepare(
-            "INSERT INTO commit_text(commit_text, rowid, message) \
-             SELECT 'delete', row, message FROM commits WHERE row = ?1",
+            "INSERT INTO @commit_text(@commit_text, rowid, message) \
+             SELECT 'delete', row, message FROM @commits WHERE row = ?1",
         )
         .and_then(|mut statement| statement.execute([row]))
         .map_err(|source| {
@@ -672,7 +753,7 @@ fn delete_commit(transaction: &CountedTransaction<'_>, row: i64) -> Result<(), R
         })?;
     for table in COMMIT_CHILD_TABLES {
         transaction
-            .prepare(&format!("DELETE FROM {table} WHERE commit_row = ?1"))
+            .prepare(&format!("DELETE FROM @{table} WHERE commit_row = ?1"))
             .and_then(|mut statement| statement.execute([row]))
             .map_err(|source| {
                 errors::history_store::database()
@@ -682,7 +763,7 @@ fn delete_commit(transaction: &CountedTransaction<'_>, row: i64) -> Result<(), R
             })?;
     }
     transaction
-        .prepare("DELETE FROM commits WHERE row = ?1")
+        .prepare("DELETE FROM @commits WHERE row = ?1")
         .and_then(|mut statement| statement.execute([row]))
         .map_err(|source| {
             errors::history_store::database()
@@ -710,13 +791,17 @@ fn stored_change(code: String) -> Option<SymbolVersionKind> {
 /// Opens read connections to one store file.
 #[derive(Clone, Debug)]
 pub struct StoreReader {
+    scope: Namespace,
+    live: Arc<Held<File>>,
     database: Arc<Path>,
 }
 
 impl StoreReader {
-    pub(crate) fn new(database: PathBuf) -> Self {
+    pub(crate) fn new(database: PathBuf, scope: Namespace, live: Arc<Held<File>>) -> Self {
         Self {
             database: Arc::from(database),
+            scope,
+            live,
         }
     }
 
@@ -736,7 +821,11 @@ impl StoreReader {
                     .detail(source)
                     .error()
             })?;
-        Ok(StoreReads { connection })
+        Ok(StoreReads {
+            connection,
+            scope: self.scope,
+            _live: Arc::clone(&self.live),
+        })
     }
 }
 
@@ -774,6 +863,8 @@ impl StoredCommit {
 /// One read connection's queries.
 #[derive(Debug)]
 pub struct StoreReads {
+    scope: Namespace,
+    _live: Arc<Held<File>>,
     connection: Connection,
 }
 
@@ -792,7 +883,7 @@ impl StoreReads {
     ///
     /// Returns [`RiftError`] when `SQLite` refuses the read.
     pub fn held(&self) -> Result<HashMap<String, HeldCommit>, RiftError> {
-        held_commits(&self.connection)
+        held_commits(&self.connection, self.scope)
     }
 
     /// The commit `id` names, when the store holds it.
@@ -802,10 +893,11 @@ impl StoreReads {
     /// Returns [`RiftError`] when `SQLite` refuses the read.
     pub fn commit(&self, id: &str) -> Result<Option<StoredCommit>, RiftError> {
         timed(QUERY_OPERATION, || {
-            self.connection
-                .prepare_cached(
+            self.scope
+                .prepare(
+                    &self.connection,
                     "SELECT row, id, base, boundary, author_name, author_email, committed_at, \
-                     message FROM commits WHERE id = ?1",
+                     message FROM @commits WHERE id = ?1",
                 )
                 .and_then(|mut statement| {
                     statement
@@ -847,9 +939,10 @@ impl StoreReads {
         qualified_name: &str,
     ) -> Result<Option<SymbolVersionKind>, RiftError> {
         let code: Option<String> = timed(QUERY_OPERATION, || {
-            self.connection
-                .prepare_cached(
-                    "SELECT change FROM changed_declarations \
+            self.scope
+                .prepare(
+                    &self.connection,
+                    "SELECT change FROM @changed_declarations \
                  WHERE commit_row = ?1 AND path = ?2 AND qualified_name = ?3",
                 )
                 .and_then(|mut statement| {
@@ -879,9 +972,10 @@ impl StoreReads {
         new_path: &str,
     ) -> Result<Option<String>, RiftError> {
         timed(QUERY_OPERATION, || {
-            self.connection
-                .prepare_cached(
-                    "SELECT old_path FROM renamed_paths WHERE commit_row = ?1 AND new_path = ?2",
+            self.scope
+                .prepare(
+                    &self.connection,
+                    "SELECT old_path FROM @renamed_paths WHERE commit_row = ?1 AND new_path = ?2",
                 )
                 .and_then(|mut statement| {
                     statement
@@ -910,9 +1004,10 @@ impl StoreReads {
         qualified_name: &str,
     ) -> Result<Option<String>, RiftError> {
         timed(QUERY_OPERATION, || {
-            self.connection
-                .prepare_cached(
-                    "SELECT old_path FROM moved_declarations \
+            self.scope
+                .prepare(
+                    &self.connection,
+                    "SELECT old_path FROM @moved_declarations \
                  WHERE commit_row = ?1 AND new_path = ?2 AND qualified_name = ?3",
                 )
                 .and_then(|mut statement| {
@@ -944,9 +1039,10 @@ impl StoreReads {
     ) -> Result<Vec<DeclarationKey>, RiftError> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         timed(QUERY_OPERATION, || {
-            self.connection
-                .prepare_cached(
-                    "SELECT path, qualified_name FROM changed_declarations WHERE commit_row = ?1 \
+            self.scope
+                .prepare(
+                    &self.connection,
+                    "SELECT path, qualified_name FROM @changed_declarations WHERE commit_row = ?1 \
                      ORDER BY path, qualified_name LIMIT ?2",
                 )
                 .and_then(|mut statement| {
@@ -981,9 +1077,10 @@ impl StoreReads {
     ) -> Result<Vec<String>, RiftError> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         timed(QUERY_OPERATION, || {
-            self.connection
-                .prepare_cached(
-                    "SELECT path FROM changed_paths WHERE commit_row = ?1 ORDER BY path LIMIT ?2",
+            self.scope
+                .prepare(
+                    &self.connection,
+                    "SELECT path FROM @changed_paths WHERE commit_row = ?1 ORDER BY path LIMIT ?2",
                 )
                 .and_then(|mut statement| {
                     statement
@@ -1007,10 +1104,11 @@ impl StoreReads {
     /// Returns [`RiftError`] when `SQLite` refuses the read.
     pub fn chain_head(&self) -> Result<Option<String>, RiftError> {
         timed(QUERY_OPERATION, || {
-            self.connection
-                .prepare_cached(
-                    "SELECT id FROM commits WHERE id NOT IN \
-                 (SELECT base FROM commits WHERE base IS NOT NULL) \
+            self.scope
+                .prepare(
+                    &self.connection,
+                    "SELECT id FROM @commits WHERE id NOT IN \
+                 (SELECT base FROM @commits WHERE base IS NOT NULL) \
                  ORDER BY time DESC, id LIMIT 1",
                 )
                 .and_then(|mut statement| statement.query_row([], |row| row.get(0)).optional())
@@ -1033,11 +1131,12 @@ impl StoreReads {
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<String>, RiftError> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         timed(QUERY_OPERATION, || {
-            self.connection
-                .prepare_cached(
-                    "SELECT commits.id FROM commit_text \
-                 JOIN commits ON commits.row = commit_text.rowid \
-                 WHERE commit_text MATCH ?1 ORDER BY commits.time DESC, commits.id LIMIT ?2",
+            self.scope
+                .prepare(
+                    &self.connection,
+                    "SELECT @commits.id FROM @commit_text \
+                 JOIN @commits ON @commits.row = @commit_text.rowid \
+                 WHERE @commit_text MATCH ?1 ORDER BY @commits.time DESC, @commits.id LIMIT ?2",
                 )
                 .and_then(|mut statement| {
                     statement

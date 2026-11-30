@@ -199,7 +199,7 @@ pub struct LexicalRanking {
 impl LexicalRanking {
     /// Keeps `bound` rows of a probe that read one row past it: a row past the bound
     /// proves the store held a match the bound cut.
-    fn from_probe(mut matches: Vec<LexicalMatch>, bound: u32) -> Self {
+    pub(crate) fn from_probe(mut matches: Vec<LexicalMatch>, bound: u32) -> Self {
         let kept = bound_as_usize(bound);
         let truncated_at = (matches.len() > kept).then_some(bound);
         matches.truncate(kept);
@@ -548,22 +548,22 @@ fn project_location(document: &IndexDocument) -> Result<&ProjectPath, RiftError>
     }
 }
 
-#[derive(Debug, toasty::Model)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, toasty::Model)]
 #[table = "lexical_documents"]
 pub(crate) struct LexicalDocumentRecord {
     #[key]
-    identity: String,
-    path: String,
-    kind: String,
-    digest: String,
-    byte_length: i64,
-    byte_offset: Option<i64>,
-    name: Option<String>,
-    qualified_name: Option<String>,
-    identifier_terms: Option<String>,
-    signature: Option<String>,
-    documentation: Option<String>,
-    file_content: Option<String>,
+    pub(crate) identity: String,
+    pub(crate) path: String,
+    pub(crate) kind: String,
+    pub(crate) digest: String,
+    pub(crate) byte_length: i64,
+    pub(crate) byte_offset: Option<i64>,
+    pub(crate) name: Option<String>,
+    pub(crate) qualified_name: Option<String>,
+    pub(crate) identifier_terms: Option<String>,
+    pub(crate) signature: Option<String>,
+    pub(crate) documentation: Option<String>,
+    pub(crate) file_content: Option<String>,
 }
 
 #[derive(Debug, toasty::Model)]
@@ -919,10 +919,28 @@ fn insert_document(
     document: &IndexDocument,
     path: &ProjectPath,
 ) -> impl IntoInsert<Model = LexicalDocumentRecord> {
+    let record = projected_record(document, path);
+    toasty::create!(LexicalDocumentRecord {
+        identity: record.identity,
+        path: record.path,
+        kind: record.kind,
+        digest: record.digest,
+        byte_length: record.byte_length,
+        byte_offset: record.byte_offset,
+        name: record.name,
+        qualified_name: record.qualified_name,
+        identifier_terms: record.identifier_terms,
+        signature: record.signature,
+        documentation: record.documentation,
+        file_content: record.file_content,
+    })
+}
+
+fn projected_record(document: &IndexDocument, path: &ProjectPath) -> LexicalDocumentRecord {
     let fields = document.fields();
     let field = |searchable: SearchableField| fields.get(searchable).map(str::to_owned);
     let content = document.content();
-    toasty::create!(LexicalDocumentRecord {
+    LexicalDocumentRecord {
         identity: document.identity().as_str().to_owned(),
         path: path.as_str().to_owned(),
         kind: document.kind().stored_value().to_owned(),
@@ -935,7 +953,29 @@ fn insert_document(
         signature: field(SearchableField::Signature),
         documentation: field(SearchableField::Documentation),
         file_content: field(SearchableField::FileContent),
-    })
+    }
+}
+
+/// The same bounded rows the lexical store writes, grouped at path granularity.
+pub(crate) fn repository_lexical_projections(
+    documents: &[IndexDocument],
+) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
+    let mut files: BTreeMap<ProjectPath, Vec<LexicalDocumentRecord>> = BTreeMap::new();
+    for document in documents {
+        let path = project_location(document)?;
+        files
+            .entry(path.clone())
+            .or_default()
+            .push(projected_record(document, path));
+    }
+    files
+        .into_iter()
+        .map(|(path, records)| {
+            serde_json::to_vec(&records)
+                .map(|bytes| (path, bytes))
+                .map_err(|source| errors::index::lexical_storage().source(source).error())
+        })
+        .collect()
 }
 
 /// Records the digest each named file's rows were derived from, in the same bounded
@@ -1091,6 +1131,40 @@ pub(crate) fn stored_file_range(offset: i64, length: i64) -> Result<Range<u64>, 
     Ok(start..start.saturating_add(length))
 }
 
+pub(crate) fn repository_lexical_match(
+    record: &LexicalDocumentRecord,
+    rank: f64,
+    fields: FieldSet,
+) -> Result<LexicalMatch, RiftError> {
+    let path = ProjectPath::new(record.path.clone()).map_err(|source| {
+        errors::index::lexical_stored_path_invalid()
+            .source(source)
+            .error()
+    })?;
+    let kind = DocumentKind::from_stored(&record.kind).ok_or_else(|| {
+        errors::index::lexical_stored_kind_invalid()
+            .with(ErrorContext::new("kind", record.kind.clone()))
+            .error()
+    })?;
+    let identity = DocumentIdentity::new(record.identity.clone()).map_err(|source| {
+        errors::index::lexical_stored_kind_invalid()
+            .source(source)
+            .error()
+    })?;
+    let file_range = record
+        .byte_offset
+        .map(|offset| stored_file_range(offset, record.byte_length))
+        .transpose()?;
+    Ok(LexicalMatch {
+        identity,
+        path,
+        kind,
+        rank,
+        fields,
+        file_range,
+    })
+}
+
 /// The columns that carried a query member.
 ///
 /// Each value is `bm25` run with every weight zeroed but one. A column that
@@ -1111,7 +1185,7 @@ fn matched_fields(isolated: &[Value]) -> FieldSet {
 /// so the ranking this store runs and the ranking every other reader runs are
 /// the same numbers. FTS5 takes them as literal arguments, never as bind
 /// parameters, which is why they are rendered into the statement.
-fn rank_weights() -> String {
+pub(crate) fn rank_weights() -> String {
     SearchableField::ALL
         .map(SearchableField::rank_weight)
         .map(|weight| weight.to_string())
@@ -1120,7 +1194,7 @@ fn rank_weights() -> String {
 
 /// The `bm25` weight arguments that isolate one column: every weight zero
 /// except this field's, set to one.
-fn isolated_weights(field: SearchableField) -> String {
+pub(crate) fn isolated_weights(field: SearchableField) -> String {
     SearchableField::ALL
         .map(|declared| f64::from(u8::from(declared == field)))
         .map(|weight| weight.to_string())

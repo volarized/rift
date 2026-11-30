@@ -22,6 +22,7 @@ pub(crate) async fn sync_workspace(
     storage: WorkspaceStorage,
     checkout: BuildCheckout,
     mode: SyncMode,
+    max_revisions: u64,
     progress: &(impl Fn(IndexProgress) + Sync),
 ) -> Result<IndexCounts, RiftError> {
     let mut assembled = RiftMcp::assemble_with_executor(
@@ -53,6 +54,34 @@ pub(crate) async fn sync_workspace(
         ));
     }
     progress(IndexProgress::SourcePrepared);
+    let content_cache = assembled.context.blocking.content_cache();
+    let commits_max = usize::try_from(max_revisions).unwrap_or(usize::MAX);
+    let visibility = published.configuration.source_visibility();
+    let derivation = crate::validation::derivation_revision(
+        &rift_analysis::analyzer_digest(),
+        &published.configuration,
+    );
+    let cancellation = assembled.context.validation.cancellation.clone();
+    let seed_cache = content_cache.clone();
+    let seed_reads = Arc::clone(&published.reads);
+    let seed_visibility = visibility.clone();
+    assembled
+        .context
+        .blocking
+        .run_with_cancellation(
+            "seed repository generations",
+            cancellation.clone(),
+            move |token| {
+                seed_reads.seed_repository_generations(
+                    &seed_visibility,
+                    commits_max,
+                    &derivation,
+                    &seed_cache,
+                    &|| token.is_cancelled(),
+                )
+            },
+        )
+        .await?;
     let write = match mode {
         SyncMode::Initial => LexicalWrite::Whole,
         SyncMode::Full => LexicalWrite::Refresh,
@@ -66,6 +95,21 @@ pub(crate) async fn sync_workspace(
         .search_index_handle()
         .ok_or_else(|| unavailable("sync index", "the source index did not open"))?;
     finish_trigrams(&index).await?;
+    let reads = Arc::clone(&published.reads);
+    assembled
+        .context
+        .blocking
+        .run_with_cancellation(
+            "write repository syntax facts",
+            cancellation,
+            move |token| {
+                content_cache.flush_repository()?;
+                reads.seed_repository_syntax(&visibility, commits_max, &content_cache, &|| {
+                    token.is_cancelled()
+                })
+            },
+        )
+        .await?;
     progress(IndexProgress::SourceIndexed);
     Ok(IndexCounts::capture(&published.reads))
 }

@@ -146,7 +146,7 @@ fn a_plan_owes_nothing_for_a_commit_held_under_the_same_base() -> TestResult {
 }
 
 #[test]
-fn a_plan_keeps_the_union_of_every_live_worktree_window() -> TestResult {
+fn the_default_branch_window_is_bounded_and_shared_with_linked_worktrees() -> TestResult {
     let directory = three_commits()?;
     let root = directory.path();
     let others = tempfile::tempdir()?;
@@ -165,28 +165,25 @@ fn a_plan_keeps_the_union_of_every_live_worktree_window() -> TestResult {
     );
     write(&linked, "src/side.rs", "pub fn side() {}\n")?;
     commit_all(&linked, "work on the side");
+    let default = rev(root, "HEAD")?;
     let side = rev(&linked, "HEAD")?;
-
-    let plan = analysis(root, &everything(1))?.plan(&HashMap::new())?;
-    let shared = analysis(root, &everything(2))?.plan(&HashMap::new())?;
-
-    let pending: Vec<String> = plan
-        .pending()
-        .iter()
-        .map(|pending| pending.revision().commit_id())
-        .collect();
-    assert_eq!(pending, [rev(root, "HEAD")?, side.clone()]);
-    assert!(plan.keep().contains(&side));
-    let pending: Vec<String> = shared
-        .pending()
-        .iter()
-        .map(|pending| pending.revision().commit_id())
-        .collect();
-    assert_eq!(
-        pending,
-        [rev(root, "HEAD")?, rev(root, "HEAD~1")?, side],
-        "the commit both windows hold is pending once"
+    for checkout in [root, linked.as_path()] {
+        let plan = analysis(checkout, &everything(1))?.plan(&HashMap::new())?;
+        let pending: Vec<_> = plan
+            .pending()
+            .iter()
+            .map(|change| change.revision().commit_id())
+            .collect();
+        assert_eq!(pending, [default.clone(), side.clone()]);
+        assert_eq!(plan.keep().len(), 2);
+    }
+    git(
+        root,
+        &["worktree", "remove", linked.to_str().expect("linked path")],
     );
+    let plan = analysis(root, &everything(1))?.plan(&HashMap::new())?;
+    assert_eq!(plan.keep().len(), 1);
+    assert!(plan.keep().contains(&default));
     Ok(())
 }
 

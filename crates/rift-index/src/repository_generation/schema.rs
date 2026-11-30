@@ -1,0 +1,146 @@
+use rusqlite::{Connection, TransactionBehavior};
+
+pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("
+    CREATE TABLE IF NOT EXISTS repo_generations(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope BLOB NOT NULL,
+        parent INTEGER REFERENCES repo_generations,
+        revision TEXT NOT NULL,
+        git_commit TEXT,
+        request BLOB NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS repo_generation_parent ON repo_generations(parent);
+    CREATE TABLE IF NOT EXISTS repo_views(
+        scope BLOB NOT NULL, registration BLOB NOT NULL,
+        generation INTEGER NOT NULL REFERENCES repo_generations,
+        PRIMARY KEY(scope,registration)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS repo_commits(
+        scope BLOB NOT NULL, oid TEXT NOT NULL, generation INTEGER NOT NULL REFERENCES repo_generations,
+        PRIMARY KEY(scope,oid)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS repo_payloads(
+        digest BLOB PRIMARY KEY, bytes BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS repo_paths(
+        generation INTEGER NOT NULL REFERENCES repo_generations ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        source BLOB REFERENCES repo_payloads, executable INTEGER NOT NULL,
+        lexical BLOB REFERENCES repo_payloads, semantic BLOB REFERENCES repo_payloads,
+        PRIMARY KEY(generation,path),
+        CHECK (source IS NOT NULL OR (executable=0 AND lexical IS NULL AND semantic IS NULL))
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS repo_lexical_contexts(
+        generation INTEGER NOT NULL, path TEXT NOT NULL,
+        context BLOB NOT NULL CHECK(length(context)=32),
+        PRIMARY KEY(generation,path),
+        FOREIGN KEY(generation,path) REFERENCES repo_paths(generation,path)
+            ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS repo_paths_semantic_source ON repo_paths(path,source,generation DESC)
+        WHERE semantic IS NOT NULL;")?;
+    crate::repository_lexical::initialize(db)
+}
+
+pub(crate) fn compact(
+    db: &mut Connection,
+    common_directory: &std::path::Path,
+) -> rusqlite::Result<()> {
+    initialize(db)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    release_removed_checkouts(&tx, common_directory)?;
+    // Keep all checkout and retained commit parents visible while removing abandoned generations.
+    tx.execute_batch("WITH RECURSIVE live(id) AS (
+        SELECT generation FROM repo_views UNION SELECT generation FROM repo_commits
+        UNION SELECT g.parent FROM repo_generations g JOIN live ON g.id=live.id WHERE g.parent IS NOT NULL
+    ) DELETE FROM repo_generations WHERE id NOT IN (SELECT id FROM live);")?;
+    // Fold an unpinned parent into its only child. Preserve shared ancestry across branches.
+    let candidates = {
+        let mut query = tx.prepare(
+            "SELECT p.id,c.id FROM repo_generations p
+            JOIN repo_generations c ON c.parent=p.id
+            WHERE NOT EXISTS(SELECT 1 FROM repo_views WHERE generation=p.id)
+            AND NOT EXISTS(SELECT 1 FROM repo_commits WHERE generation=p.id)
+            AND NOT EXISTS(SELECT 1 FROM repo_generations s WHERE s.parent=p.id AND s.id!=c.id)
+            ORDER BY p.id DESC",
+        )?;
+        query
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    // Later parents fold first, so a long chain does not copy a full baseline at every step.
+    let mut folded = std::collections::HashMap::new();
+    for (parent, child) in candidates {
+        let child = folded.get(&child).copied().unwrap_or(child);
+        tx.execute(
+            "INSERT INTO repo_lexical_contexts SELECT ?1,prior.path,prior.context
+             FROM repo_lexical_contexts prior WHERE prior.generation=?2
+             AND NOT EXISTS(SELECT 1 FROM repo_paths chosen WHERE chosen.generation=?1 AND chosen.path=prior.path)",
+            [child, parent],
+        )?;
+        tx.execute("INSERT OR IGNORE INTO repo_paths SELECT ?1,path,source,executable,lexical,semantic FROM repo_paths WHERE generation=?2",[child,parent])?;
+        tx.execute("UPDATE repo_generations SET parent=(SELECT parent FROM repo_generations WHERE id=?2) WHERE id=?1",[child,parent])?;
+        tx.execute("DELETE FROM repo_generations WHERE id=?1", [parent])?;
+        folded.insert(parent, child);
+    }
+    tx.execute_batch("DELETE FROM repo_paths WHERE source IS NULL AND generation IN (SELECT id FROM repo_generations WHERE parent IS NULL);
+        DELETE FROM repo_payloads WHERE digest NOT IN (
+            SELECT source FROM repo_paths WHERE source IS NOT NULL
+            UNION SELECT lexical FROM repo_paths WHERE lexical IS NOT NULL
+            UNION SELECT semantic FROM repo_paths WHERE semantic IS NOT NULL
+        );")?;
+    crate::repository_lexical::compact(&tx)?;
+    tx.commit()
+}
+
+// The Git administrative directory survives a checkout move and a locked/offline worktree.
+// Hold the SQLite write transaction while comparing markers so a new published head cannot
+// appear between enumeration and removal.
+fn release_removed_checkouts(
+    tx: &rusqlite::Transaction<'_>,
+    common: &std::path::Path,
+) -> rusqlite::Result<()> {
+    let markers =
+        registrations(common).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let stale = tx
+        .prepare("SELECT DISTINCT registration FROM repo_views")?
+        .query_map([], |row| row.get::<_, [u8; 16]>(0))?
+        .filter(|entry| entry.as_ref().map_or(true, |id| !markers.contains(id)))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut remove = tx.prepare("DELETE FROM repo_views WHERE registration=?1")?;
+    for id in stale {
+        remove.execute([id])?;
+    }
+    Ok(())
+}
+
+/// Reads checkout identities from Git administrative directories, including locked worktrees.
+pub(super) fn registrations(
+    common: &std::path::Path,
+) -> std::io::Result<std::collections::BTreeSet<[u8; 16]>> {
+    let mut directories = vec![common.to_owned()];
+    match std::fs::read_dir(common.join("worktrees")) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    directories.push(entry.path());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut markers = std::collections::BTreeSet::new();
+    for dir in directories {
+        match super::read_registration(&dir.join("rift-worktree-id")) {
+            Ok(id) => {
+                markers.insert(id);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(markers)
+}

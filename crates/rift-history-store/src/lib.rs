@@ -1,20 +1,14 @@
 //! The history store: the commits the history task analyzed, kept once per
 //! repository so every worktree of it reads them without analyzing them again.
 //!
-//! The store is a set of `SQLite` tables filled from the revisions the
-//! `[providers.history]` strategy selects: one row per analyzed commit, the
-//! paths it changed against the commit it was compared with, the pure renames
-//! among them, and the declarations whose shape changed. It lives in the
-//! `.rift/` folder of the common git directory, one database file per
-//! derivation revision, so two builds sharing a repository each fill and read
-//! their own file. When the common git directory refuses that folder, the
-//! store sits in the worktree's own state directory instead, and
-//! [`HistoryStore::worktree_fallback`] names the refusal.
+//! The `[providers.history]` strategy selects commits. Each analyzed commit records
+//! its comparison base, changed paths, renames and declaration changes. In a Git
+//! repository each derivation has its own tables in the common `.rift/index` file.
+//! `history_scopes` maps a derivation to its table prefix. A folder permission refusal
+//! selects the worktree's fallback index and appears in [`HistoryStore::worktree_fallback`].
 //!
-//! One filler writes a store at a time: the history task holds the store's
-//! fill lock exclusively. Every live server holds the store's live lock
-//! shared, and a server deletes another revision's files only while it holds
-//! that revision's live lock exclusively. Both locks are the std `flock`.
+//! Each scope has one exclusive filler. Open stores, readers and fillers hold a shared
+//! live lock. A sweep takes that lock exclusively before dropping an inactive scope.
 //!
 //! The full-text table over commit messages is external content over the
 //! commit rows, so every delete removes a row's index entries with the
@@ -24,6 +18,7 @@
 mod database;
 pub mod edges;
 mod lock;
+mod namespace;
 mod record;
 mod store;
 

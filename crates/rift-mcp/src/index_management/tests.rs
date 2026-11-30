@@ -53,8 +53,10 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
             IndexProgress::SourceIndexed,
         ]
     );
-    let workspace = info(root)?.workspaces.remove(0);
-    assert!(workspace.bytes > 0);
+    let mut indexed = info(root)?;
+    assert!(indexed.shared_index_bytes > 0);
+    let workspace = indexed.workspaces.remove(0);
+    assert_eq!(workspace.bytes, 0);
     assert_eq!(workspace.counts, Some(first.counts));
     assert!(!workspace.syncing);
     let reused = sync(
@@ -68,6 +70,26 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
     assert_eq!(reused.revisions_written, 0);
     let refreshed = sync(root, BuildCheckout::Unversioned, SyncMode::Full, 2, &|_| {}).await?;
     assert_eq!(refreshed.revisions_written, 2);
+    let revision = history::store_revision(&ConfigurationState::accept(root));
+    let store = StoreLocation::repository(&root.join(".git"), &revision);
+    assert_eq!(held(&store)?.len(), 2);
+    let _ = sync(
+        root,
+        BuildCheckout::Unversioned,
+        SyncMode::Initial,
+        1,
+        &|_| {},
+    )
+    .await?;
+    let retained = held(&store)?;
+    assert_eq!(retained.len(), 1);
+    assert!(
+        retained.contains_key(
+            &rift_history::Repository::open(root)?
+                .resolve("HEAD")?
+                .commit_id()
+        )
+    );
     Ok(())
 }
 
@@ -88,6 +110,14 @@ fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestR
             worktree.to_str().expect("fixture path"),
         ],
     );
+    fs::write(worktree.join("linked.rs"), "pub fn linked() {}\n")?;
+    commit_all(&worktree, "linked change");
+    let default = rift_history::Repository::open(&root)?
+        .resolve("HEAD")?
+        .commit_id();
+    let side = rift_history::Repository::open(&worktree)?
+        .resolve("HEAD")?
+        .commit_id();
     let root_config = ConfigurationState::accept(&root);
     let worktree_config = ConfigurationState::accept(&worktree);
     let root_state = state::state_directory(&root)?;
@@ -101,13 +131,13 @@ fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestR
             3,
             &tokio_util::sync::CancellationToken::new(),
         )?,
-        3
+        4
     );
 
     let revision = history::store_revision(&worktree_config);
-    let shared = StoreLocation::new(&root.join(".git"), &revision);
-    let local = StoreLocation::in_worktree_state(&worktree_state, &revision);
-    let main = StoreLocation::in_worktree_state(&root_state, &revision);
+    let shared = StoreLocation::repository(&root.join(".git"), &revision);
+    let local = StoreLocation::repository_worktree(&worktree_state, &revision);
+    let main = StoreLocation::repository_worktree(&root_state, &revision);
     fs::create_dir_all(&worktree_state)?;
     fs::create_dir_all(&root_state)?;
     fs::copy(shared.database(), main.database())?;
@@ -115,13 +145,16 @@ fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestR
     fs::write(worktree_state.join("operator-file"), b"keep")?;
 
     assert_eq!(prune(&root, true, 1)?, 2);
-    assert_eq!(held(&local)?.len(), 1);
-    assert_eq!(held(&shared)?.len(), 3);
-    assert_eq!(held(&main)?.len(), 3);
+    let retained = held(&local)?;
+    assert_eq!(retained.len(), 2);
+    assert!(retained.contains_key(&default));
+    assert!(retained.contains_key(&side));
+    assert_eq!(held(&shared)?.len(), 4);
+    assert_eq!(held(&main)?.len(), 4);
     assert_eq!(fs::read(worktree_state.join("operator-file"))?, b"keep");
     assert_eq!(info(&root)?.workspaces.len(), 2);
     assert_eq!(prune(&root, false, 1)?, 4);
-    assert_eq!(held(&shared)?.len(), 1);
+    assert_eq!(held(&shared)?, retained);
     Ok(())
 }
 
@@ -147,5 +180,55 @@ fn fixture(root: &Path) -> TestResult {
         )?;
         commit_all(root, &format!("revision {step}"));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_source_history_and_workspace_open_the_same_fresh_wal_database() -> TestResult {
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    use rift_index::{DatabaseName, DatabasePool, WorkspaceContentCache, WorkspaceDatabase};
+
+    let root = tempfile::tempdir()?;
+    init(root.path());
+    let db = WorkspaceContentCache::repository_database_path(root.path())?.ok_or("Git database")?;
+    std::fs::create_dir_all(db.parent().ok_or("Git state directory")?)?;
+    assert!(!db.exists());
+    let history = StoreLocation::repository(&root.path().join(".git"), "policy");
+    let gate = Arc::new(Barrier::new(3));
+    let source_gate = Arc::clone(&gate);
+    let root_path = root.path().to_owned();
+    let source = tokio::task::spawn_blocking(move || {
+        source_gate.wait();
+        WorkspaceContentCache::default().for_workspace(&root_path)
+    });
+    let history_gate = Arc::clone(&gate);
+    let history_database = history.database().clone();
+    let stored = tokio::task::spawn_blocking(move || {
+        history_gate.wait();
+        HistoryStore::open(&history)
+    });
+    gate.wait();
+    let pooled =
+        WorkspaceDatabase::open(&db, DatabaseName::Index, DatabasePool::new(2, 1_000)).await?;
+    let _source = source.await??;
+    let _history = stored.await??;
+    assert_eq!(db.canonicalize()?, history_database.canonicalize()?);
+    let connection = rusqlite::Connection::open(db)?;
+    assert_eq!(
+        connection.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?,
+        "wal"
+    );
+    let tables: u32 = connection.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE name IN (
+            'source_syntax', 'repo_generations', 'history_scopes', 'documentation_sources')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(tables, 4);
+    pooled
+        .shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await?;
     Ok(())
 }

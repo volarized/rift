@@ -122,7 +122,14 @@ pub async fn sync(
         )
     });
     let (counts, revisions_written) = tokio::join!(
-        crate::server::maintenance::sync_workspace(root, storage.clone(), checkout, mode, progress),
+        crate::server::maintenance::sync_workspace(
+            root,
+            storage.clone(),
+            checkout,
+            mode,
+            max_revisions,
+            progress
+        ),
         history
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -169,6 +176,48 @@ pub fn spawn_sync(root: &Path, mode: SyncMode, max_revisions: u64) -> Result<u32
 pub fn prune(root: &Path, only_worktrees: bool, revisions: u64) -> Result<usize, RiftError> {
     accept_revisions(revisions)?;
     history::prune(root, only_worktrees, revisions)
+}
+
+/// Merges the workspace's full-text index segments and checkpoints its write-ahead log.
+///
+/// # Errors
+/// Reports a missing index, a held workspace election, or a database failure.
+pub async fn compact(root: &Path) -> Result<(), RiftError> {
+    let root = root.to_path_buf();
+    let (path, guard, pool) = tokio::task::spawn_blocking(move || {
+        let directory = state::state_directory(&root)?;
+        let guard = Arc::new(crate::claim(&root)?);
+        let shared = rift_index::WorkspaceContentCache::compact_repository(&root)?;
+        let path = if shared {
+            None
+        } else {
+            let path = rift_index::DatabaseName::Index.path(&directory);
+            state::regular_file(&path)?.then_some(path)
+        };
+        if path.is_none() && !shared {
+            return Err(unavailable(
+                "compact index",
+                "the workspace has no saved index",
+            ));
+        }
+        Ok::<_, RiftError>((path, guard, crate::storage::configured_pool(&root)))
+    })
+    .await
+    .map_err(|error| unavailable("compact index", error))??;
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let database = rift_index::WorkspaceDatabase::open_with_owner(
+        &path,
+        rift_index::DatabaseName::Index,
+        pool,
+        Some(guard),
+    )
+    .await?;
+    let compacted = database.compact_index().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let closed = database.shutdown(deadline).await;
+    compacted.and(closed)
 }
 
 fn accept_revisions(revisions: u64) -> Result<(), RiftError> {

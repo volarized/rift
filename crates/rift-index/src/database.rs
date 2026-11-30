@@ -497,7 +497,13 @@ impl WorkspaceDatabase {
             .connection()
             .await
             .map_err(|source| name.failed(database_path, source))?;
-        configure_journal(&mut connection, name, database_path).await?;
+        configure_journal(
+            &mut connection,
+            name,
+            database_path,
+            Duration::from_millis(u64::from(pool.busy_timeout_ms())),
+        )
+        .await?;
         configure_connection(
             &mut connection,
             name,
@@ -575,6 +581,43 @@ impl WorkspaceDatabase {
     #[must_use]
     pub fn readings(&self) -> Arc<DatabaseReadings> {
         Arc::clone(&self.readings)
+    }
+
+    /// Merges the full-text and trigram index segments and checkpoints the write-ahead log.
+    ///
+    /// # Errors
+    /// Returns an error if the database is busy, either merge fails, or a reader prevents
+    /// the checkpoint from truncating the log.
+    pub async fn compact_index(&self) -> Result<(), RiftError> {
+        self.name.assert_is(DatabaseName::Index);
+        let mut access = self.writing().await?;
+        let mut transaction = access.transaction().await?;
+        for table in ["lexical_documents_fts", "lexical_documents_trigram"] {
+            toasty::sql::statement(format!("INSERT INTO {table}({table}) VALUES('optimize')"))
+                .exec(&mut transaction)
+                .await
+                .map_err(|source| self.failed(source))?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|source| self.failed(source))?;
+        let checkpoint = toasty::sql::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .column_types([Type::I64, Type::I64, Type::I64])
+            .exec(&mut access.connection)
+            .await
+            .map_err(|source| self.failed(source))?;
+        let checkpoint =
+            WalCheckpoint::from_row(&checkpoint).map_err(|source| self.failed(source))?;
+        if checkpoint.busy {
+            return self
+                .failed(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "another connection prevented the index checkpoint",
+                ))
+                .fail();
+        }
+        Ok(())
     }
 
     /// A failure of this database's checkout, write turn, checkpoint, or worker stop,
@@ -1150,14 +1193,40 @@ async fn configure_journal(
     connection: &mut Connection,
     name: DatabaseName,
     path: &Path,
+    wait: Duration,
 ) -> Result<(), RiftError> {
-    let journal_mode = toasty::sql::query("PRAGMA journal_mode = WAL")
-        .column_types([Type::String])
-        .exec(connection)
+    // The driver starts with a five-second busy handler. Use the supplied open budget
+    // for this upgrade; configure_connection restores the pool's normal statement wait.
+    toasty::sql::query("PRAGMA busy_timeout = 0")
+        .exec(&mut *connection)
         .await
         .map_err(|source| name.failed(path, source))?;
-    require_pragma_row(&journal_mode, &[Value::String("wal".to_owned())])
-        .map_err(|source| name.failed(path, source))
+    let started = tokio::time::Instant::now();
+    loop {
+        let result = toasty::sql::query("PRAGMA journal_mode = WAL")
+            .column_types([Type::String])
+            .exec(&mut *connection)
+            .await;
+        match result {
+            Ok(rows) => {
+                return require_pragma_row(&rows, &[Value::String("wal".to_owned())])
+                    .map_err(|source| name.failed(path, source));
+            }
+            Err(source)
+                if matches!(
+                    crate::database_thread::sqlite_failure(&source).map(|error| error.code),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) && started.elapsed() < wait =>
+            {
+                // The read-to-write journal upgrade can refuse without invoking a busy handler.
+                tokio::time::sleep(
+                    Duration::from_millis(5).min(wait.saturating_sub(started.elapsed())),
+                )
+                .await;
+            }
+            Err(source) => return Err(name.failed(path, source)),
+        }
+    }
 }
 
 /// The `PRAGMA journal_size_limit` value of `pool`: its limit in bytes, or `-1`, `SQLite`'s
@@ -1417,6 +1486,29 @@ mod tests {
             tree_revision,
             trigram_pending,
         })
+    }
+
+    #[tokio::test]
+    async fn compaction_preserves_the_publication_and_pending_trigrams() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = DatabaseName::Index.path(directory.path());
+        let database = WorkspaceDatabase::open(&path, DatabaseName::Index, pool()).await?;
+        let index =
+            LexicalSearchIndex::attached(Arc::clone(&database), LexicalIndexLimits::default());
+        index.replace_all(&crash_documents(true)?, "before").await?;
+        catch_up_crash_trigrams(&index).await?;
+        index.replace_all(&crash_documents(false)?, "after").await?;
+        let before = lexical_snapshot(&path)?;
+        assert!(before.trigram_pending > 0);
+
+        database.compact_index().await?;
+
+        let wal = DatabaseName::Index.write_ahead_log_path(directory.path());
+        assert_eq!(std::fs::metadata(wal)?.len(), 0);
+        assert_eq!(lexical_snapshot(&path)?, before);
+        catch_up_crash_trigrams(&index).await?;
+        assert_sqlite_and_fts_integrity(&path)?;
+        Ok(())
     }
 
     async fn kill_child_at_lexical_commit(database_path: &Path, marker_path: &Path) -> TestResult {
@@ -2162,8 +2254,32 @@ mod tests {
         Ok(())
     }
 
-    /// An open whose WAL switch meets another connection's write lock on a new file, with
-    /// no migration lock to wait on, is refused at once and names the database it opened.
+    /// A repository adapter can hold the new file without the Toasty migration lock.
+    /// Its rollback releases the journal switch for the pending workspace opener.
+    #[tokio::test]
+    async fn a_first_open_retries_the_journal_switch_while_a_repository_writer_finishes()
+    -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = DatabaseName::Index.path(directory.path());
+        let (_writer, mut writing) = hold_write_lock(&path).await?;
+        let opening = WorkspaceDatabase::open(&path, DatabaseName::Index, pool());
+        tokio::pin!(opening);
+        tokio::select! {
+            result = &mut opening => panic!("journal switch completed under an active writer: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        toasty::sql::statement("ROLLBACK")
+            .exec(&mut writing)
+            .await?;
+        let database = opening.await?;
+        database
+            .shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await?;
+        Ok(())
+    }
+
+    /// An open whose WAL switch meets a writer throughout the configured busy budget
+    /// names the database that could not enter WAL mode.
     #[tokio::test]
     async fn a_refused_wal_switch_names_its_database() -> TestResult {
         let directory = tempfile::tempdir()?;

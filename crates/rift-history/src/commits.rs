@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use gix::bstr::ByteSlice as _;
+use gix::bstr::{BStr, BString, ByteSlice as _, ByteVec as _};
 use rift_error::{RiftError, errors};
 
 use crate::repository::{
@@ -169,6 +169,71 @@ impl Repository {
         &self.common_directory
     }
 
+    /// The default branch commit used by every worktree of this repository.
+    ///
+    /// The default fetch remote's locally recorded default branch names the local branch
+    /// to read. If the branch exists only on the remote, its remote-tracking ref supplies
+    /// the commit. Without either branch, the first existing local branch among
+    /// `init.defaultBranch`, `main`, and `master` supplies it. The main worktree's
+    /// `HEAD` supplies the last fallback, including a detached commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unreadable reference or commit. An unborn repository
+    /// has no default branch commit and returns `None`.
+    pub fn default_branch_head(&self) -> Result<Option<ResolvedRevision>, RiftError> {
+        let result = || -> gix::Result<_> {
+            let main = self.inner.main_repo()?;
+            if let Some(name) = main.remote_default_name(gix::remote::Direction::Fetch) {
+                let remote = main.find_remote(name.as_bstr())?;
+                if let Some(branch) = remote.default_branch()? {
+                    if let Some(commit) = reference_commit(&main, branch.as_bstr())? {
+                        return Ok(Some(commit));
+                    }
+                    let mut head = BString::from("refs/remotes/");
+                    head.push_str(&name);
+                    head.push_str("/HEAD");
+                    if let Some(reference) = main.try_find_reference(head.as_bstr())?
+                        && let Some(target) = reference.target().try_name()
+                        && let Some(commit) = reference_commit(&main, target.as_bstr())?
+                    {
+                        return Ok(Some(commit));
+                    }
+                }
+            }
+
+            let configured = main.config_snapshot().string("init.defaultBranch");
+            for branch in [
+                configured.as_ref().map(|name| name.as_bstr()),
+                Some(b"main".as_bstr()),
+                Some(b"master".as_bstr()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let mut name = BString::from("refs/heads/");
+                name.push_str(branch);
+                if let Some(commit) = reference_commit(&main, name.as_bstr())? {
+                    return Ok(Some(commit));
+                }
+            }
+            let mut head = main.head()?;
+            if head.is_unborn() {
+                Ok(None)
+            } else {
+                Ok(Some(ResolvedRevision {
+                    commit: head.peel_to_commit()?.id,
+                }))
+            }
+        };
+        result().map_err(|error| {
+            errors::history::storage()
+                .operation("resolve repository default branch")
+                .detail(&error)
+                .error()
+        })
+    }
+
     /// The `HEAD` commit of every live worktree, this workspace's own first,
     /// each once: the main worktree, and each linked worktree whose folder
     /// still exists or which is locked - the set `git worktree list` gives
@@ -280,6 +345,73 @@ impl Repository {
             });
             next = parent;
         }
+        Ok(window)
+    }
+
+    /// The newest first-parent commits of a worktree that the default branch cannot reach.
+    /// Each commit carries its first parent even when the default branch holds that parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Git cannot read the commits or the shallow boundary.
+    pub fn worktree_changes(
+        &self,
+        head: &ResolvedRevision,
+        default: &ResolvedRevision,
+        commits_max: usize,
+    ) -> Result<Vec<WindowCommit>, RiftError> {
+        if head == default || commits_max == 0 {
+            return Ok(Vec::new());
+        }
+        let mut window = self.first_parent_window(head, commits_max)?;
+        if let Some(position) = window
+            .iter()
+            .position(|commit| commit.parent() == Some(default))
+        {
+            // A descendant of the default tip cannot already be its ancestor.
+            window.truncate(position + 1);
+            return Ok(window);
+        }
+        let error = |error: gix::Error| {
+            errors::history::storage()
+                .operation("read worktree changes against the default branch")
+                .detail(&error)
+                .error()
+        };
+        let shallow = self.inner.shallow_commits().map_err(error)?;
+        let positions: std::collections::HashMap<_, _> = window
+            .iter()
+            .enumerate()
+            .map(|(index, commit)| (commit.revision.commit, index))
+            .collect();
+        let mut keep = window.len();
+        let mut visited = std::collections::HashSet::new();
+        // Parents of the oldest candidate cannot be in its first-parent window.
+        if let Some(parent) = window.last().and_then(WindowCommit::parent) {
+            visited.insert(parent.commit);
+        }
+        let mut pending = vec![default.commit];
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            if let Some(&index) = positions.get(&id) {
+                keep = keep.min(index);
+                if keep == 0 {
+                    break;
+                }
+                // Every ancestor of this candidate is older than every candidate still kept.
+                continue;
+            }
+            if shallow.as_ref().is_some_and(|roots| roots.contains(&id)) {
+                continue;
+            }
+            // Shallow roots cut only their own incoming edges. A sibling of a shallow
+            // root can still reach the same parent. Commit dates do not establish ancestry.
+            let commit = self.inner.find_commit(id).map_err(error)?;
+            pending.extend(commit.parent_ids().map(gix::Id::detach));
+        }
+        window.truncate(keep);
         Ok(window)
     }
 
@@ -423,11 +555,13 @@ impl Repository {
             .into_changes()
             .into_iter()
             .map(|change| ChangedBlob {
-                old: change.old.map(|blob| TreeFile {
+                old: change.old.map(|(blob, executable)| TreeFile {
+                    executable,
                     path: change.path.clone(),
                     blob,
                 }),
-                new: change.new.map(|blob| TreeFile {
+                new: change.new.map(|(blob, executable)| TreeFile {
+                    executable,
                     path: change.path.clone(),
                     blob,
                 }),
@@ -436,6 +570,21 @@ impl Repository {
             .collect();
         Ok(ChangedBlobs { blobs, truncated })
     }
+}
+
+/// Resolves one fully qualified ref. An absent ref allows the next branch to be tried.
+fn reference_commit(
+    repository: &gix::Repository,
+    name: &BStr,
+) -> gix::Result<Option<ResolvedRevision>> {
+    repository
+        .try_find_reference(name)?
+        .map(|mut reference| {
+            Ok(ResolvedRevision {
+                commit: reference.peel_to_commit()?.id,
+            })
+        })
+        .transpose()
 }
 
 /// The commit `repository`'s `HEAD` names; `None` for an unborn branch or a

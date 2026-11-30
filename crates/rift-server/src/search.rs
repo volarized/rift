@@ -641,7 +641,15 @@ impl ReadService {
     /// process can compare its own build with what the store derived its rows from.
     #[must_use]
     pub fn lexical_change(&self, changes: &PathChanges) -> LexicalChange {
-        self.lexical_change_for(changes.paths())
+        let contextual = self.index().lexical_projection_changes();
+        if changes.is_empty() || contextual.is_empty() {
+            return self.lexical_change_for(changes.paths());
+        }
+        let paths = changes
+            .paths()
+            .chain(contextual)
+            .collect::<std::collections::BTreeSet<_>>();
+        self.lexical_change_for(paths)
     }
 
     /// Derives the lexical write for `paths`, whatever moved them: the stored units under

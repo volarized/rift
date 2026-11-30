@@ -1,0 +1,406 @@
+//! Immutable file generations shared by the checkouts of a Git repository.
+
+mod pinned;
+mod read;
+mod schema;
+mod write;
+
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError};
+
+use rift_core::{FileDigest, ProjectPath};
+use rift_error::RiftError;
+use rift_protocol::identity::SymbolOwner;
+use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use sha2::{Digest as _, Sha256};
+
+use crate::repository_content::{RepositoryContent, storage_error};
+pub use pinned::RepositoryRead;
+pub(crate) use schema::{compact, initialize};
+
+/// An immutable inventory with its public revision and captured Git commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationHead {
+    /// Repository-local generation identifier.
+    pub id: i64,
+    /// Source tree revision supplied at publication.
+    pub revision: String,
+    /// Git commit captured beneath this inventory, when the checkout has one.
+    pub commit: Option<String>,
+}
+
+/// Content identities of one admitted path. Inventory reads load these columns alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationEntry {
+    /// Digest of the exact UTF-8 source bytes.
+    pub digest: FileDigest,
+    /// Length of the original source, in bytes.
+    pub bytes: usize,
+    /// Executable state of the admitted path.
+    pub executable: bool,
+    /// Digest of the derived lexical payload.
+    pub lexical: Option<FileDigest>,
+    /// File classification and framework inputs used to derive the lexical payload.
+    pub lexical_context: Option<FileDigest>,
+    /// Digest of the derived semantic payload.
+    pub semantic: Option<FileDigest>,
+}
+
+/// Captured source and derived projections for one added or replaced path.
+#[derive(Debug, Clone, Copy)]
+pub struct GenerationFile<'a> {
+    /// Original UTF-8 text.
+    pub source: &'a str,
+    /// Content digest of `source` when the caller already holds it.
+    pub source_digest: Option<FileDigest>,
+    /// Executable state at capture.
+    pub executable: bool,
+    /// Encoded lexical facts under this view's policy.
+    pub lexical: Option<&'a [u8]>,
+    /// File classification and framework inputs for these lexical facts.
+    pub lexical_context: Option<FileDigest>,
+    /// Encoded semantic facts under this view's policy.
+    pub semantic: Option<&'a [u8]>,
+}
+
+impl<'a> GenerationFile<'a> {
+    /// Source text and executable state with no derived facts.
+    #[must_use]
+    pub const fn source(source: &'a str, executable: bool) -> Self {
+        Self {
+            source,
+            source_digest: None,
+            executable,
+            lexical: None,
+            lexical_context: None,
+            semantic: None,
+        }
+    }
+}
+
+/// Bytes restored for one path in one generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFile {
+    /// Source text.
+    pub source: String,
+    /// Executable state.
+    pub executable: bool,
+    /// Derived lexical facts.
+    pub lexical: Option<Vec<u8>>,
+    /// Derived semantic facts.
+    pub semantic: Option<Vec<u8>>,
+}
+
+/// One path's full replacement or removal relative to a parent generation.
+#[derive(Debug, Clone, Copy)]
+pub struct GenerationChange<'a> {
+    /// Path within the served project.
+    pub path: &'a ProjectPath,
+    /// A missing file removes the path from this generation.
+    pub file: Option<GenerationFile<'a>>,
+}
+
+/// Result of publishing a checkout against an expected head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishResult {
+    /// The write committed or the same write was already current.
+    Published(GenerationHead),
+    /// Another publication advanced this checkout first.
+    Conflict,
+}
+
+#[derive(Debug)]
+pub(crate) struct Location {
+    common: Arc<Path>,
+    directory: PathBuf,
+    relative: PathBuf,
+}
+
+impl Location {
+    pub(crate) fn new(repo: &rift_history::Repository) -> Self {
+        Self {
+            common: Arc::from(repo.common_directory()),
+            directory: repo.administrative_directory().to_owned(),
+            relative: repo
+                .root()
+                .strip_prefix(repo.worktree_root())
+                .expect("repository discovery established the worktree root")
+                .to_owned(),
+        }
+    }
+}
+
+/// A checkout and local owner under one index policy. Commits are shared across
+/// checkout registrations for the same owner, project prefix and policy.
+#[derive(Debug, Clone)]
+pub struct RepositoryView {
+    store: Arc<RepositoryContent>,
+    common: Arc<Path>,
+    scope: [u8; 32],
+    registration: [u8; 16],
+}
+
+impl RepositoryView {
+    pub(crate) fn open(
+        store: Arc<RepositoryContent>,
+        location: &Location,
+        owner: &SymbolOwner,
+        policy: &str,
+    ) -> Result<Self, RiftError> {
+        if !owner.is_local() || policy.is_empty() {
+            return Err(storage_error(
+                &store.path,
+                "open generation",
+                "expected a local owner and nonempty policy",
+            ));
+        }
+        owner
+            .validate()
+            .map_err(|error| storage_error(&store.path, "open generation", format!("{error:?}")))?;
+        let owner = serde_json::to_vec(owner)
+            .map_err(|error| storage_error(&store.path, "open generation", error))?;
+        let mut scope = Sha256::new();
+        field(&mut scope, b"rift-index-generation-1");
+        field(&mut scope, rift_analysis::analyzer_digest().as_bytes());
+        field(&mut scope, location.relative.as_os_str().as_encoded_bytes());
+        field(&mut scope, &owner);
+        field(&mut scope, policy.as_bytes());
+        let registration = registration(&location.directory, &store)?;
+        Ok(Self {
+            store,
+            common: Arc::clone(&location.common),
+            scope: scope.finalize().into(),
+            registration,
+        })
+    }
+
+    /// Serializes default-branch window selection and retention across this scope's worktrees.
+    /// The file is retained after unlocking so every process contends for the same inode.
+    pub(crate) fn claim_commit_seed(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<std::fs::File, RiftError> {
+        use std::fs::{File, TryLockError};
+        use std::time::{Duration, Instant};
+
+        const LOCK_WAIT_MAX: Duration = Duration::from_secs(60);
+        const POLL: Duration = Duration::from_millis(20);
+        let scope = data_encoding::HEXLOWER.encode(&self.scope);
+        let path = self
+            .store
+            .path
+            .with_file_name(format!("commit-seed-{scope}.lock"));
+        let fail = |cause| storage_error(&path, "lock repository commit seed", cause);
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(fail)?;
+        let start = Instant::now();
+        loop {
+            if cancelled() {
+                return rift_error::errors::index::workspace_cancelled().fail();
+            }
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::Error(error)) => return Err(fail(error)),
+                Err(TryLockError::WouldBlock) => {
+                    let remaining = LOCK_WAIT_MAX.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        return Err(fail(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "another worktree still holds the commit seed",
+                        )));
+                    }
+                    std::thread::sleep(POLL.min(remaining));
+                }
+            }
+        }
+    }
+
+    /// Returns the current generation of this checkout.
+    ///
+    /// # Errors
+    /// Returns a database error if the head cannot be read.
+    pub fn head(&self) -> Result<Option<GenerationHead>, RiftError> {
+        self.read("read checkout generation", |connection| {
+            self.current(connection)
+        })
+    }
+
+    pub(crate) fn has_generation(&self, id: i64) -> Result<bool, RiftError> {
+        self.read("check generation ancestry", |connection| {
+            self.base_exists(connection, id)
+        })
+    }
+
+    /// Finds a staged checkout at this exact source inventory within the same project and policy.
+    /// Removed Git worktrees and this checkout's own head are excluded.
+    ///
+    /// # Errors
+    /// Returns an error if checkout registrations or the repository index cannot be read.
+    pub fn matching_checkout(&self, revision: &str) -> Result<Option<GenerationHead>, RiftError> {
+        self.staged_checkout(Some(revision), None, None)
+    }
+
+    /// Finds a staged base for a new checkout. The current Git commit takes precedence,
+    /// followed by the current default-branch commit and then the latest live generation.
+    /// The caller compares the selected base's complete inventory with the new checkout.
+    ///
+    /// # Errors
+    /// Returns an error if checkout registrations or the repository index cannot be read.
+    pub fn checkout_parent(
+        &self,
+        commit: Option<&str>,
+        default_commit: Option<&str>,
+    ) -> Result<Option<GenerationHead>, RiftError> {
+        self.staged_checkout(None, commit, default_commit)
+    }
+
+    fn staged_checkout(
+        &self,
+        revision: Option<&str>,
+        commit: Option<&str>,
+        default_commit: Option<&str>,
+    ) -> Result<Option<GenerationHead>, RiftError> {
+        self.read("find staged checkout generation", |db| {
+            let mut query = db.prepare(
+                "SELECT g.id,g.revision,g.git_commit,v.registration FROM repo_views v
+                 JOIN repo_generations g ON g.id=v.generation
+                 JOIN repo_lexical_ready ready ON ready.generation=g.id
+                 WHERE v.scope=?1 AND v.registration!=?2 AND (?3 IS NULL OR g.revision=?3)
+                 ORDER BY (g.git_commit=?4) DESC,(g.git_commit=?5) DESC,g.id DESC",
+            )?;
+            let mut rows = query.query(params![
+                self.scope,
+                self.registration,
+                revision,
+                commit,
+                default_commit
+            ])?;
+            let Some(mut row) = rows.next()? else {
+                return Ok(None);
+            };
+            let live = schema::registrations(&self.common)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            loop {
+                if live.contains(&row.get::<_, [u8; 16]>(3)?) {
+                    return head(row).map(Some);
+                }
+                let Some(next) = rows.next()? else {
+                    return Ok(None);
+                };
+                row = next;
+            }
+        })
+    }
+
+    /// Returns the generation of a retained Git commit.
+    ///
+    /// # Errors
+    /// Returns a database error if the commit cannot be read.
+    pub fn commit(&self, oid: &str) -> Result<Option<GenerationHead>, RiftError> {
+        self.read("read commit generation", |connection| {
+            self.committed(connection, oid)
+        })
+    }
+
+    fn current(&self, db: &Connection) -> rusqlite::Result<Option<GenerationHead>> {
+        db.query_row(
+            "SELECT g.id,g.revision,g.git_commit FROM repo_views v
+            JOIN repo_generations g ON g.id=v.generation WHERE v.scope=?1 AND v.registration=?2",
+            params![self.scope, self.registration],
+            head,
+        )
+        .optional()
+    }
+
+    fn committed(&self, db: &Connection, oid: &str) -> rusqlite::Result<Option<GenerationHead>> {
+        db.query_row(
+            "SELECT g.id,g.revision,g.git_commit FROM repo_commits c
+            JOIN repo_generations g ON g.id=c.generation WHERE c.scope=?1 AND c.oid=?2",
+            params![self.scope, oid],
+            head,
+        )
+        .optional()
+    }
+
+    pub(crate) fn read<T>(
+        &self,
+        operation: &'static str,
+        read: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, RiftError> {
+        read(
+            &mut self
+                .store
+                .reader
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+        .map_err(|error| storage_error(&self.store.path, operation, error))
+    }
+}
+
+fn head(row: &Row<'_>) -> rusqlite::Result<GenerationHead> {
+    Ok(GenerationHead {
+        id: row.get(0)?,
+        revision: row.get(1)?,
+        commit: row.get(2)?,
+    })
+}
+
+fn field(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update(
+        u64::try_from(bytes.len())
+            .expect("byte length fits u64")
+            .to_le_bytes(),
+    );
+    hash.update(bytes);
+}
+
+fn read_registration(path: &Path) -> io::Result<[u8; 16]> {
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = [0; 16];
+    file.read_exact(&mut bytes)?;
+    if file.read(&mut [0])? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid worktree identifier",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn registration(directory: &Path, store: &RepositoryContent) -> Result<[u8; 16], RiftError> {
+    let path = directory.join("rift-worktree-id");
+    match read_registration(&path) {
+        Ok(id) => return Ok(id),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(storage_error(&path, "read worktree registration", error)),
+    }
+    let id: [u8; 16] = store
+        .reader
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .query_row("SELECT randomblob(16)", [], |row| row.get(0))
+        .map_err(|error| storage_error(&path, "create worktree identifier", error))?;
+    let install = || -> io::Result<[u8; 16]> {
+        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+        temp.write_all(&id)?;
+        temp.as_file().sync_all()?;
+        match temp.persist_noclobber(&path) {
+            Ok(_) => Ok(id),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                read_registration(&path)
+            }
+            Err(error) => Err(error.error),
+        }
+    };
+    install().map_err(|error| storage_error(&path, "register worktree", error))
+}
+
+#[cfg(test)]
+mod tests;

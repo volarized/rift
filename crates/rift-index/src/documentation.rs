@@ -1,16 +1,16 @@
 //! Builds one workspace documentation collection from held file bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rift_analysis::DocumentationSelection;
 use rift_analysis::documentation::notebook::{
     NotebookCellContent, NotebookContent, decode_notebook_with_limits,
 };
 use rift_analysis::documentation::{
-    DocumentationCollection, DocumentationDeclaration, DocumentationInput, DocumentationLimits,
-    DocumentationSourceSet, DocumentationSymbol, collect_documentation_incremental,
-    content_chunk_identity, content_digest,
+    DocumentationCollection, DocumentationDeclaration, DocumentationDeclarationDependencies,
+    DocumentationInput, DocumentationLimits, DocumentationSourceSet, DocumentationSymbol,
+    collect_documentation_incremental, content_chunk_identity, content_digest,
 };
 use rift_core::ProjectPath as CoreProjectPath;
 use rift_error::{RiftError, errors};
@@ -70,22 +70,103 @@ type PhysicalDeclaration<'name> = (&'name str, u64, u64);
 
 /// The accepted documentation facts and optional exact ordered attachment sources.
 pub(crate) struct AcceptedDeclarations<'source> {
-    facts: Vec<DeclarationFacts<'source>>,
+    files: &'source BTreeMap<CoreProjectPath, Arc<IndexedFile>>,
+    facts: OnceLock<Vec<DeclarationFacts<'source>>>,
+    count: usize,
     attachment_sources: Option<Vec<AttachmentSource<'source>>>,
+    filed: DeclarationFiles,
+}
+
+/// Readable declaration identities retained with the source publication that proved them.
+#[derive(Debug, Default)]
+pub(crate) struct DeclarationFiles(BTreeMap<CoreProjectPath, Arc<FileDeclarations>>);
+
+#[derive(Debug)]
+struct FileDeclarations {
+    source: Arc<DocumentationContentIdentity>,
+    rows: Vec<Option<Arc<ReadableIdentity>>>,
+    count: usize,
+    examples: Vec<rift_core::SymbolId>,
+    attaches: bool,
+    attachment_candidate_rows: usize,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct DeclarationInputs<'facts, 'source> {
-    facts: &'facts [DeclarationFacts<'source>],
-    attachment_sources: Option<&'facts [AttachmentSource<'source>]>,
+pub(crate) enum DeclarationInputs<'facts, 'source> {
+    Accepted {
+        declarations: DeclarationRows<'facts>,
+        attachment_sources: &'facts [AttachmentSource<'source>],
+    },
+    Scanned(&'facts [DeclarationFacts<'source>]),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DeclarationRows<'files> {
+    files: &'files BTreeMap<CoreProjectPath, Arc<IndexedFile>>,
+    filed: &'files DeclarationFiles,
+    count: usize,
+}
+
+impl<'files> DeclarationRows<'files> {
+    fn validated(self) -> Result<Vec<DocumentationDeclaration<'files>>, RiftError> {
+        let mut declarations = Vec::with_capacity(self.count);
+        for (path, file) in self.files {
+            let saved = &self.filed.0[path];
+            for (symbol, readable) in file.syntax().symbols().iter().zip(&saved.rows) {
+                let Some(readable) = readable else {
+                    continue;
+                };
+                declarations.push(checked_declaration(path, symbol, readable, &saved.source)?);
+            }
+        }
+        Ok(declarations)
+    }
 }
 
 impl<'source> AcceptedDeclarations<'source> {
     pub(crate) fn inputs(&self) -> DeclarationInputs<'_, 'source> {
-        DeclarationInputs {
-            facts: &self.facts,
-            attachment_sources: self.attachment_sources.as_deref(),
+        if let Some(sources) = &self.attachment_sources {
+            return DeclarationInputs::Accepted {
+                declarations: DeclarationRows {
+                    files: self.files,
+                    filed: &self.filed,
+                    count: self.count,
+                },
+                attachment_sources: sources,
+            };
         }
+        let facts = self.facts.get_or_init(|| {
+            let mut facts = Vec::with_capacity(self.count);
+            for (path, file) in self.files {
+                let saved = &self.filed.0[path];
+                facts.extend(file.syntax().symbols().iter().zip(&saved.rows).filter_map(
+                    |(symbol, readable)| {
+                        let readable = readable.as_ref()?;
+                        Some(DeclarationFacts::from_source(
+                            path,
+                            symbol,
+                            Arc::clone(&readable.symbol),
+                            Arc::clone(&saved.source),
+                            Arc::clone(&readable.language),
+                        ))
+                    },
+                ));
+            }
+            facts
+        });
+        DeclarationInputs::Scanned(facts)
+    }
+
+    pub(crate) fn into_filed(self) -> DeclarationFiles {
+        self.filed
+    }
+
+    pub(crate) fn filed(&self) -> &DeclarationFiles {
+        &self.filed
+    }
+
+    pub(crate) const fn accepted_count(&self) -> usize {
+        self.count
     }
 }
 
@@ -95,62 +176,70 @@ pub(crate) fn declarations<'source>(
     semantics: &WorkspaceSemantics,
     owner: &rift_protocol::identity::SymbolOwner,
     selection: AttachmentSelection,
+    previous: Option<&DeclarationFiles>,
 ) -> (AcceptedDeclarations<'source>, Vec<rift_core::SymbolId>) {
-    let mut declarations = Vec::new();
+    let mut count = 0usize;
     let mut examples = Vec::new();
     // Declarations sharing one identity share one record. Assembling the record once per
     // declaration cost the record's Contribution count each time, plus a scan of every
     // reference and edge in the graph: quadratic in the number of colliding declarations.
     // Each record's readable identity is answered once and reused.
-    let mut records = BTreeMap::<usize, Option<ReadableIdentity>>::new();
+    let mut records = Vec::new();
+    records.resize_with(semantics.graph().record_count(), || None);
     let collect_attachments = matches!(selection, AttachmentSelection::DuringAdmission);
     let mut attachment_sources = collect_attachments.then(Vec::new);
     let mut attachment_candidate_rows = 0_usize;
+    let mut by_path = BTreeMap::new();
+    let mut carried_files = 0_usize;
     for (path, file) in files {
-        let language = file.syntax().language();
-        let source = Arc::new(project_owner(file.path(), None));
-        let initial = declarations.len();
-        let mut attachment = AttachmentAdmission::default();
-        for symbol in file.syntax().symbols() {
-            let identity =
-                symbol.provider_address(&language.identity_segment(), file.path().as_str());
-            let readable = match semantics.record_position(&identity) {
-                Some(position) => records
-                    .entry(position)
-                    .or_insert_with(|| ReadableIdentity::at(semantics, position, owner))
-                    .as_ref(),
-                None => None,
-            };
-            if collect_attachments && !symbol.documentation_ranges.is_empty() {
-                attachment.consider(symbol, readable.is_some());
+        let symbols = file.syntax().symbols();
+        let retained = previous
+            .filter(|_| semantics.carries_declaration_identities(path))
+            .and_then(|previous| previous.0.get(path))
+            .filter(|prior| prior.rows.len() == symbols.len());
+        let cached = if let Some(prior) = retained {
+            carried_files += 1;
+            Arc::clone(prior)
+        } else {
+            let language = file.syntax().language().identity_segment();
+            let rows = symbols
+                .iter()
+                .map(|symbol| {
+                    let identity = symbol.provider_address(&language, path.as_str());
+                    let position = semantics.record_position(&identity)?;
+                    records
+                        .get_mut(position)?
+                        .get_or_insert_with(|| {
+                            ReadableIdentity::at(semantics, position, owner).map(Arc::new)
+                        })
+                        .clone()
+                })
+                .collect();
+            Arc::new(FileDeclarations::new(path, symbols, rows))
+        };
+        count = count.saturating_add(cached.count);
+        for example in &cached.examples {
+            if examples.len() == crate::workspace::CANONICAL_EXAMPLES_MAX {
+                break;
             }
-            let Some(readable) = readable else {
-                continue;
-            };
-            if readable.owned
-                && examples.len() < crate::workspace::CANONICAL_EXAMPLES_MAX
-                && !examples.contains(&readable.canonical)
-            {
-                examples.push(readable.canonical.clone());
+            if !examples.contains(example) {
+                examples.push(example.clone());
             }
-            declarations.push(DeclarationFacts::from_source(
-                symbol,
-                Arc::clone(&readable.symbol),
-                Arc::clone(&source),
-                &readable.language,
-            ));
         }
-        if let Some(sources) = &mut attachment_sources
-            && attachment.applies(&declarations[initial..], &mut attachment_candidate_rows)
-        {
-            sources.push((path, file.as_ref()));
+        if let Some(sources) = &mut attachment_sources {
+            attachment_candidate_rows += cached.attachment_candidate_rows;
+            if cached.attaches {
+                sources.push((path, file.as_ref()));
+            }
         }
+        by_path.insert(path.clone(), cached);
     }
     if let Some(sources) = &attachment_sources {
         rift_tracing::debug!(
             component = "documentation",
             operation = "documentation.attachment_admission",
-            declaration_rows = declarations.len(),
+            declaration_rows = count,
+            carried_files,
             attachment_sources = sources.len(),
             attachment_candidate_rows,
         );
@@ -158,11 +247,55 @@ pub(crate) fn declarations<'source>(
     examples.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     (
         AcceptedDeclarations {
-            facts: declarations,
+            files,
+            facts: OnceLock::new(),
+            count,
             attachment_sources,
+            filed: DeclarationFiles(by_path),
         },
         examples,
     )
+}
+
+impl FileDeclarations {
+    fn new(
+        path: &CoreProjectPath,
+        symbols: &[rift_syntax::SyntaxSymbol],
+        rows: Vec<Option<Arc<ReadableIdentity>>>,
+    ) -> Self {
+        let mut attachment = AttachmentAdmission::default();
+        let mut examples = Vec::new();
+        let mut count = 0usize;
+        for (symbol, readable) in symbols.iter().zip(&rows) {
+            if !symbol.documentation_ranges.is_empty() {
+                attachment.consider(symbol, readable.is_some());
+            }
+            if let Some(readable) = readable {
+                count += 1;
+                if readable.owned
+                    && examples.len() < crate::workspace::CANONICAL_EXAMPLES_MAX
+                    && !examples.contains(&readable.canonical)
+                {
+                    examples.push(readable.canonical.clone());
+                }
+            }
+        }
+        let accepted = symbols
+            .iter()
+            .zip(&rows)
+            .filter(|(_, readable)| readable.is_some())
+            .map(|(symbol, _)| physical_symbol(symbol));
+        let mut attachment_candidate_rows = 0;
+        let attaches = attachment.applies(accepted, &mut attachment_candidate_rows);
+        Self {
+            source: Arc::new(project_owner(path, None)),
+            rows,
+            count,
+            examples,
+            attaches,
+            attachment_candidate_rows,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -183,14 +316,18 @@ impl<'file> AttachmentAdmission<'file> {
         }
     }
 
-    fn applies(&self, accepted: &[DeclarationFacts<'_>], examined: &mut usize) -> bool {
+    fn applies(
+        &self,
+        mut accepted: impl Iterator<Item = PhysicalDeclaration<'file>>,
+        examined: &mut usize,
+    ) -> bool {
         // Provider ordinals differ even when two syntax rows share a name and range.
         // The ordinary collector admits the physical tuple if either row was accepted.
         self.confirmed
             || (!self.unresolved.is_empty()
-                && accepted.iter().any(|declaration| {
+                && accepted.any(|declaration| {
                     *examined += 1;
-                    self.unresolved.contains(&declaration.physical_key())
+                    self.unresolved.contains(&declaration)
                 }))
     }
 }
@@ -204,10 +341,11 @@ fn physical_symbol(symbol: &rift_syntax::SyntaxSymbol) -> PhysicalDeclaration<'_
 }
 
 /// One record's established identity, parsed once for every declaration the record holds.
+#[derive(Debug)]
 struct ReadableIdentity {
     canonical: rift_core::SymbolId,
     symbol: Arc<DocumentationSymbol>,
-    language: Language,
+    language: Arc<Language>,
     /// Whether the identity's owner is the workspace owner.
     owned: bool,
 }
@@ -223,11 +361,151 @@ impl ReadableIdentity {
         let (identity_owner, language) = symbol.scope()?;
         Some(Self {
             canonical: canonical.clone(),
-            language: language.clone(),
+            language: Arc::new(language.clone()),
             owned: *identity_owner == owner.address_owner(),
             symbol: Arc::new(symbol),
         })
     }
+}
+
+/// The selected source inputs and admitted declaration rows of one publication.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkspaceDocumentationInputs<'snapshot> {
+    pub(crate) files: &'snapshot BTreeMap<CoreProjectPath, Arc<IndexedFile>>,
+    pub(crate) text: &'snapshot BTreeMap<CoreProjectPath, Arc<TextSourceFile>>,
+    pub(crate) declarations: &'snapshot DeclarationFiles,
+}
+
+/// Whether the existing collection answers a named source rebuild exactly.
+pub(crate) fn can_reuse_collection(
+    collection: &DocumentationCollection,
+    selection: &DocumentationSelection,
+    previous: WorkspaceDocumentationInputs<'_>,
+    current: WorkspaceDocumentationInputs<'_>,
+    declarations: usize,
+) -> bool {
+    if declarations > rift_protocol::index::PACKAGE_SYMBOLS_CEILING as usize {
+        return refuse_collection_reuse("declaration_limit");
+    }
+    if previous.text.iter().any(|(path, old)| {
+        current
+            .text
+            .get(path)
+            .is_none_or(|new| !Arc::ptr_eq(old, new))
+            && selection.format(path.as_str()).is_some()
+    }) || current
+        .text
+        .keys()
+        .any(|path| !previous.text.contains_key(path) && selection.format(path.as_str()).is_some())
+    {
+        return refuse_collection_reuse("text_selection");
+    }
+    let Some(queries) = collection.declaration_dependencies() else {
+        return refuse_collection_reuse("dependency_cache");
+    };
+    // A kept file table proves every one of its accepted rows. For replaced tables, look
+    // at both generations so a removed match and a new match each invalidate resolution.
+    for (before, after) in [(&previous, &current), (&current, &previous)] {
+        for (path, declarations) in &before.declarations.0 {
+            if after
+                .declarations
+                .0
+                .get(path)
+                .is_some_and(|after| Arc::ptr_eq(declarations, after))
+                && (!declarations.attaches
+                    || before
+                        .files
+                        .get(path)
+                        .zip(after.files.get(path))
+                        .is_some_and(|(old, new)| {
+                            Arc::ptr_eq(old.source_content(), new.source_content())
+                        }))
+            {
+                continue;
+            }
+            if selection.format(path.as_str()).is_some()
+                || collection.source(&declarations.source).is_some()
+            {
+                return refuse_collection_reuse("documentation_source");
+            }
+            let counterpart = after
+                .files
+                .get(path)
+                .zip(after.declarations.0.get(path))
+                .map(|(file, declarations)| (file.as_ref(), declarations.as_ref()));
+            if before.files.get(path).is_none_or(|file| {
+                has_documentation_dependency(path, file, declarations, counterpart, &queries)
+            }) {
+                return refuse_collection_reuse("declaration_dependency");
+            }
+        }
+    }
+    true
+}
+
+fn refuse_collection_reuse(reason: &'static str) -> bool {
+    rift_tracing::info!(
+        component = "documentation",
+        operation = "documentation.reuse_refused",
+        reason,
+        "Rebuilt documentation for a changed collection input"
+    );
+    false
+}
+
+fn has_documentation_dependency(
+    path: &CoreProjectPath,
+    file: &IndexedFile,
+    declarations: &FileDeclarations,
+    counterpart: Option<(&IndexedFile, &FileDeclarations)>,
+    queries: &DocumentationDeclarationDependencies<'_>,
+) -> bool {
+    file.syntax()
+        .symbols()
+        .iter()
+        .zip(&declarations.rows)
+        .enumerate()
+        .any(|(position, (symbol, readable))| {
+            if !symbol.documentation_ranges.is_empty() {
+                return true;
+            }
+            readable.as_ref().is_some_and(|readable| {
+                // On a path with no collected or attached documentation, the link and
+                // inline-name indexes observe spelling and identity. A move changes the
+                // declaration's range without changing their answers.
+                let unchanged = counterpart.is_some_and(|(file, declarations)| {
+                    file.syntax()
+                        .symbols()
+                        .get(position)
+                        .zip(declarations.rows.get(position).and_then(Option::as_deref))
+                        .is_some_and(|(other, identity)| {
+                            symbol.name == other.name
+                                && symbol.qualified_name == other.qualified_name
+                                && symbol.range.start <= symbol.range.end
+                                && other.range.start <= other.range.end
+                                && readable.canonical == identity.canonical
+                                && readable.language == identity.language
+                        })
+                });
+                if unchanged {
+                    return false;
+                }
+                readable
+                    .symbol
+                    .declaration_in_project(
+                        &readable.language,
+                        &symbol.name,
+                        &symbol.qualified_name,
+                        &declarations.source,
+                        path,
+                        TextRange {
+                            start: symbol.range.start,
+                            end: symbol.range.end,
+                        },
+                    )
+                    .map_or(true, |declaration| queries.contains(&declaration))
+            })
+        })
 }
 
 /// Builds a validated documentation collection and decoded notebook cells from the text
@@ -260,6 +538,9 @@ pub(crate) fn build<'source>(
                 input_bytes: 0,
                 inputs: Vec::new(),
                 omissions,
+                previous: previous.map(|(documentation, _)| documentation),
+                chunk_bytes_max,
+                reused_inputs: 0,
             };
             for (path, file) in text_files {
                 let Some(source_format) = selection.format(path.as_str()) else {
@@ -284,16 +565,21 @@ pub(crate) fn build<'source>(
                     file,
                     files.get(path).map(Arc::as_ref),
                     source_format,
-                    chunk_bytes_max,
                     &mut collected,
                 )?;
             }
 
-            append_attached_inputs(files, &declarations, chunk_bytes_max, &mut collected)?;
+            append_attached_inputs(files, &declarations, &mut collected)?;
 
+            rift_tracing::debug!(
+                component = "documentation",
+                operation = "documentation.prepared_inputs",
+                reused = collected.reused_inputs,
+                selected = collected.inputs.len(),
+            );
             let collection = finish_collection(
                 collected.inputs,
-                declarations.facts,
+                declarations,
                 collected.omissions,
                 previous.map(|(documentation, _)| documentation),
                 limits,
@@ -304,11 +590,42 @@ pub(crate) fn build<'source>(
 }
 
 #[derive(Default)]
-struct CollectedInputs<'source> {
+struct CollectedInputs<'source, 'previous> {
     limits: DocumentationLimits,
     input_bytes: u64,
     inputs: Vec<DocumentationInput<'source>>,
     omissions: Vec<(DocumentationContentIdentity, DocumentationWarningKind)>,
+    previous: Option<&'previous DocumentationCollection>,
+    chunk_bytes_max: usize,
+    reused_inputs: usize,
+}
+
+impl<'source> CollectedInputs<'source, '_> {
+    fn reuse_input(
+        &mut self,
+        identity: &DocumentationContentIdentity,
+        text: &'source Arc<String>,
+        syntax: Option<&Arc<rift_syntax::SyntaxFacts>>,
+        format: DocumentationSourceFormat,
+        source_bytes: u64,
+    ) -> bool {
+        let Some(input) = self.previous.and_then(|previous| {
+            previous.reuse_source_input(
+                identity,
+                text,
+                syntax,
+                format,
+                self.chunk_bytes_max,
+                self.limits,
+            )
+        }) else {
+            return false;
+        };
+        self.input_bytes = self.input_bytes.saturating_add(source_bytes);
+        self.inputs.push(input);
+        self.reused_inputs += 1;
+        true
+    }
 }
 
 fn append_notebook_inputs<'source>(
@@ -317,7 +634,7 @@ fn append_notebook_inputs<'source>(
     notebook: &'source NotebookContent,
     source_format: DocumentationSourceFormat,
     chunk_bytes_max: usize,
-    collected: &mut CollectedInputs<'source>,
+    collected: &mut CollectedInputs<'source, '_>,
 ) -> Result<(), RiftError> {
     for cell in notebook.cells() {
         let identity = project_owner(path, Some(cell.cell().clone()));
@@ -357,8 +674,7 @@ fn append_regular_input<'source>(
     file: &'source TextSourceFile,
     indexed: Option<&'source IndexedFile>,
     source_format: DocumentationSourceFormat,
-    chunk_bytes_max: usize,
-    collected: &mut CollectedInputs<'source>,
+    collected: &mut CollectedInputs<'source, '_>,
 ) -> Result<(), RiftError> {
     let identity = project_owner(path, None);
     let text = file.content();
@@ -377,8 +693,23 @@ fn append_regular_input<'source>(
             .push((identity, DocumentationWarningKind::SourceUnavailable));
         return Ok(());
     }
+    let indexed = indexed.filter(|_| {
+        matches!(
+            source_format,
+            DocumentationSourceFormat::Markdown | DocumentationSourceFormat::Mdx
+        )
+    });
+    if collected.reuse_input(
+        &identity,
+        file.shared_content(),
+        indexed.map(IndexedFile::syntax_facts),
+        source_format,
+        source_bytes,
+    ) {
+        return Ok(());
+    }
     let source = source_text(&identity, text, source_format);
-    let chunks = regular_chunks(path, text, chunk_bytes_max);
+    let chunks = regular_chunks(path, text, collected.chunk_bytes_max);
     let mut input = match DocumentationInput::with_limits(source, text, &collected.limits)
         .and_then(|input| input.with_chunks(chunks))
     {
@@ -388,11 +719,7 @@ fn append_regular_input<'source>(
             return Ok(());
         }
     };
-    if matches!(
-        source_format,
-        DocumentationSourceFormat::Markdown | DocumentationSourceFormat::Mdx
-    ) && let Some(indexed) = indexed
-    {
+    if let Some(indexed) = indexed {
         match input.with_indexed_syntax(indexed.path(), indexed.syntax_facts()) {
             Ok(validated) => input = validated,
             Err(error) => {
@@ -402,31 +729,44 @@ fn append_regular_input<'source>(
         }
     }
     collected.input_bytes = collected.input_bytes.saturating_add(source_bytes);
-    collected.inputs.push(input);
+    collected
+        .inputs
+        .push(input.with_shared_text(file.shared_content(), collected.chunk_bytes_max));
     Ok(())
 }
 
 fn finish_collection(
     inputs: Vec<DocumentationInput<'_>>,
-    declarations: &[DeclarationFacts<'_>],
+    declarations: DeclarationInputs<'_, '_>,
     omissions: Vec<(DocumentationContentIdentity, DocumentationWarningKind)>,
     previous: Option<&DocumentationCollection>,
     limits: &DocumentationLimits,
 ) -> Result<DocumentationCollection, RiftError> {
     let sources = DocumentationSourceSet::with_limits(inputs, limits)?;
-    let declarations = declarations
-        .iter()
-        .map(DeclarationFacts::validated)
-        .collect::<Result<Vec<_>, _>>()?;
-    rift_tracing::traced!(
+    let declarations = rift_tracing::traced!(
+        component = "documentation",
+        operation = "documentation.checked_declarations",
+        {
+            match declarations {
+                DeclarationInputs::Accepted { declarations, .. } => declarations.validated(),
+                DeclarationInputs::Scanned(facts) => {
+                    facts.iter().map(DeclarationFacts::validated).collect()
+                }
+            }
+        }
+    )?;
+    let collection = rift_tracing::traced!(
         component = "documentation",
         operation = "collect_documentation_incremental",
         phase = "collect_documentation_incremental",
         sources = sources.sources().len(),
         declarations = declarations.len(),
         { collect_documentation_incremental(previous, &sources, &declarations)? }
-    )
-    .with_source_omissions(omissions)
+    );
+    if omissions.is_empty() {
+        return Ok(collection);
+    }
+    collection.with_source_omissions(omissions)
 }
 
 fn decode_notebooks(
@@ -485,26 +825,24 @@ fn decode_notebooks(
 fn append_attached_inputs<'source>(
     files: &'source BTreeMap<CoreProjectPath, Arc<IndexedFile>>,
     declarations: &DeclarationInputs<'_, 'source>,
-    chunk_bytes_max: usize,
-    collected: &mut CollectedInputs<'source>,
+    collected: &mut CollectedInputs<'source, '_>,
 ) -> Result<(), RiftError> {
-    if let Some(sources) = declarations.attachment_sources {
-        for &(path, file) in sources {
-            append_attached_input(
-                path,
-                file,
-                project_owner(path, None),
-                chunk_bytes_max,
-                collected,
-            )?;
+    let facts = match declarations {
+        DeclarationInputs::Accepted {
+            attachment_sources, ..
+        } => {
+            for &(path, file) in *attachment_sources {
+                append_attached_input(path, file, project_owner(path, None), collected)?;
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
-    let attached_symbols = attached_symbols(declarations.facts);
+        DeclarationInputs::Scanned(facts) => facts,
+    };
+    let attached_symbols = attached_symbols(facts);
     for (path, file) in files {
         let identity = project_owner(path, None);
         if has_attached_declaration(file, path, &identity, &attached_symbols) {
-            append_attached_input(path, file, identity, chunk_bytes_max, collected)?;
+            append_attached_input(path, file, identity, collected)?;
         }
     }
     Ok(())
@@ -514,8 +852,7 @@ fn append_attached_input<'source>(
     path: &CoreProjectPath,
     file: &'source IndexedFile,
     identity: DocumentationContentIdentity,
-    chunk_bytes_max: usize,
-    collected: &mut CollectedInputs<'source>,
+    collected: &mut CollectedInputs<'source, '_>,
 ) -> Result<(), RiftError> {
     check_next_source_count(
         path,
@@ -533,16 +870,28 @@ fn append_attached_input<'source>(
             .push((identity, DocumentationWarningKind::SourceUnavailable));
         return Ok(());
     }
-    let mut source = source_text(&identity, text, DocumentationSourceFormat::AttachedComment);
+    let format = DocumentationSourceFormat::AttachedComment;
+    if collected.reuse_input(
+        &identity,
+        file.source_content(),
+        Some(file.syntax_facts()),
+        format,
+        source_bytes,
+    ) {
+        return Ok(());
+    }
+    let mut source = source_text(&identity, text, format);
     source.language = Some(file.syntax().language().clone());
-    let chunks = regular_chunks(path, text, chunk_bytes_max);
+    let chunks = regular_chunks(path, text, collected.chunk_bytes_max);
     let input = DocumentationInput::with_limits(source, text, &collected.limits)
         .and_then(|input| input.with_chunks(chunks))
         .and_then(|input| input.with_indexed_syntax(file.path(), file.syntax_facts()));
     match input {
         Ok(input) => {
             collected.input_bytes = collected.input_bytes.saturating_add(source_bytes);
-            collected.inputs.push(input);
+            collected
+                .inputs
+                .push(input.with_shared_text(file.source_content(), collected.chunk_bytes_max));
         }
         Err(error) => collected.omissions.push((identity, warning_kind(&error))),
     }
@@ -628,7 +977,7 @@ pub(crate) fn cell_documents(
     chunk_bytes_max: usize,
     left_out: &mut LeftOut,
 ) -> Vec<IndexDocument> {
-    cell_documents_where(notebooks, chunk_bytes_max, None, left_out)
+    cell_documents_from(notebooks.iter(), chunk_bytes_max, left_out)
 }
 
 /// Derives notebook cell documents for a bounded set of changed paths.
@@ -638,20 +987,22 @@ pub(crate) fn cell_documents_for(
     paths: &std::collections::BTreeSet<CoreProjectPath>,
     left_out: &mut LeftOut,
 ) -> Vec<IndexDocument> {
-    cell_documents_where(notebooks, chunk_bytes_max, Some(paths), left_out)
+    cell_documents_from(
+        paths
+            .iter()
+            .filter_map(|path| notebooks.get_key_value(path)),
+        chunk_bytes_max,
+        left_out,
+    )
 }
 
-fn cell_documents_where(
-    notebooks: &NotebookFiles,
+fn cell_documents_from<'notebooks>(
+    notebooks: impl Iterator<Item = (&'notebooks CoreProjectPath, &'notebooks HeldNotebook)>,
     chunk_bytes_max: usize,
-    paths: Option<&std::collections::BTreeSet<CoreProjectPath>>,
     left_out: &mut LeftOut,
 ) -> Vec<IndexDocument> {
     let mut documents = Vec::new();
     for (path, notebook) in notebooks {
-        if paths.is_some_and(|paths| !paths.contains(path)) {
-            continue;
-        }
         let name = file_name(path);
         let Some(content) = notebook.content() else {
             continue;
@@ -707,8 +1058,9 @@ pub(crate) fn content<'a>(
 
 /// Exact syntax declarations accepted by workspace semantic publication.
 pub(crate) struct DeclarationFacts<'source> {
+    path: &'source CoreProjectPath,
     symbol: Arc<DocumentationSymbol>,
-    language: Language,
+    language: Arc<Language>,
     name: &'source str,
     qualified_name: &'source str,
     source: Arc<DocumentationContentIdentity>,
@@ -718,27 +1070,30 @@ pub(crate) struct DeclarationFacts<'source> {
 impl<'source> DeclarationFacts<'source> {
     #[cfg(test)]
     fn new(
-        file: &IndexedFile,
+        file: &'source IndexedFile,
         symbol: &'source rift_syntax::SyntaxSymbol,
         identity: SymbolId,
     ) -> Self {
         Self::from_source(
+            file.path(),
             symbol,
             Arc::new(DocumentationSymbol::new(identity)),
             Arc::new(project_owner(file.path(), None)),
-            file.syntax().language(),
+            Arc::new(file.syntax().language().clone()),
         )
     }
 
     fn from_source(
+        path: &'source CoreProjectPath,
         symbol: &'source rift_syntax::SyntaxSymbol,
         identity: Arc<DocumentationSymbol>,
         source: Arc<DocumentationContentIdentity>,
-        language: &Language,
+        language: Arc<Language>,
     ) -> Self {
         Self {
+            path,
             symbol: identity,
-            language: language.clone(),
+            language,
             name: &symbol.name,
             qualified_name: &symbol.qualified_name,
             source,
@@ -754,14 +1109,34 @@ impl<'source> DeclarationFacts<'source> {
     }
 
     fn validated(&self) -> Result<DocumentationDeclaration<'_>, RiftError> {
-        self.symbol.declaration(
+        self.symbol.declaration_in_project(
             &self.language,
             self.name,
             self.qualified_name,
             &self.source,
+            self.path,
             self.range.clone(),
         )
     }
+}
+
+fn checked_declaration<'a>(
+    path: &CoreProjectPath,
+    symbol: &'a rift_syntax::SyntaxSymbol,
+    readable: &'a ReadableIdentity,
+    source: &'a DocumentationContentIdentity,
+) -> Result<DocumentationDeclaration<'a>, RiftError> {
+    readable.symbol.declaration_in_project(
+        &readable.language,
+        &symbol.name,
+        &symbol.qualified_name,
+        source,
+        path,
+        TextRange {
+            start: symbol.range.start,
+            end: symbol.range.end,
+        },
+    )
 }
 
 fn source_text(
@@ -990,10 +1365,7 @@ mod tests {
     fn scanned_declarations<'facts, 'source>(
         facts: &'facts [super::DeclarationFacts<'source>],
     ) -> super::DeclarationInputs<'facts, 'source> {
-        super::DeclarationInputs {
-            facts,
-            attachment_sources: None,
-        }
+        super::DeclarationInputs::Scanned(facts)
     }
 
     fn default_selection() -> rift_analysis::DocumentationSelection {
@@ -1385,7 +1757,8 @@ mod tests {
             super::DeclarationFacts::new(file, accepted, canonical("accepted"));
         unrelated_language.language =
             rift_protocol::read::Language::from_identity_segment("javascript")
-                .expect("semantic language");
+                .expect("semantic language")
+                .into();
         assert!(unrelated_language.validated().is_err());
         serde_json::to_string(accepted_facts.symbol.wire()).expect("canonical public identity");
         let files = BTreeMap::from([(path.clone(), Arc::new(file.clone()))]);
@@ -1405,9 +1778,8 @@ mod tests {
             .first()
             .expect("retained attached comment");
         assert_eq!(block.symbol.as_ref(), Some(accepted_facts.symbol.wire()));
-        let source = "/// Accepted comment.\npub fn accepted() {}\nfn plain() {}\n";
         assert_eq!(
-            source.get(
+            file.source().get(
                 usize::try_from(block.range.start).expect("bounded comment start")
                     ..usize::try_from(block.range.end).expect("bounded comment end"),
             ),
@@ -1453,28 +1825,26 @@ mod tests {
             &owner,
             &no_comment
         ));
-        assert_attachment_admission_for_duplicate(file, accepted, plain, &canonical);
+        assert_attachment_admission_for_duplicate(accepted, plain);
     }
 
     fn assert_attachment_admission_for_duplicate(
-        file: &crate::IndexedFile,
         documented: &rift_syntax::SyntaxSymbol,
         other: &rift_syntax::SyntaxSymbol,
-        canonical: &impl Fn(&str) -> rift_protocol::read::SymbolId,
     ) {
         // The documented row had no accepted identity. Another physical row can
         // supply its tuple despite having a distinct provider declaration ordinal.
         let mut accepted = documented.clone();
         accepted.declaration_ordinal += 1;
         accepted.documentation_ranges.clear();
-        let matching = super::DeclarationFacts::new(file, &accepted, canonical("accepted"));
-        let different = super::DeclarationFacts::new(file, other, canonical("plain"));
+        let matching = super::physical_symbol(&accepted);
+        let different = super::physical_symbol(other);
         let mut admission = super::AttachmentAdmission::default();
         admission.consider(documented, false);
         let mut examined = 0;
-        assert!(!admission.applies(&[], &mut examined));
-        assert!(!admission.applies(std::slice::from_ref(&different), &mut examined));
-        assert!(admission.applies(&[different, matching], &mut examined));
+        assert!(!admission.applies(std::iter::empty(), &mut examined));
+        assert!(!admission.applies(std::iter::once(different), &mut examined));
+        assert!(admission.applies([different, matching].into_iter(), &mut examined));
         assert_eq!(examined, 3);
     }
 
@@ -1533,6 +1903,30 @@ mod tests {
         changes
     }
 
+    fn assert_reuses_attached_input(
+        held: &rift_analysis::documentation::DocumentationCollection,
+        index: &WorkspaceIndex,
+        name: &str,
+        inclusion: &TextFileInclusion,
+    ) {
+        use rift_protocol::documentation::DocumentationSourceFormat;
+        let path = rift_core::ProjectPath::new(name).expect("source path");
+        let file = index.file(&path).expect("retained source");
+        let limits = super::DocumentationLimits::from_configuration(inclusion.documentation())
+            .expect("current documentation bounds");
+        let reopened = held
+            .reuse_source_input(
+                &super::project_owner(&path, None),
+                file.source_content(),
+                Some(file.syntax_facts()),
+                DocumentationSourceFormat::AttachedComment,
+                usize::try_from(inclusion.chunk_bytes_max()).expect("chunk bound"),
+                limits,
+            )
+            .expect("shared input despite independent source edit");
+        assert_eq!(reopened.text(), file.source());
+    }
+
     #[test]
     fn named_attachments_preserve_full_documentation_and_wake_missing_names() {
         let directory = tempfile::tempdir().expect("workspace");
@@ -1563,6 +1957,7 @@ mod tests {
 
         let input = save_for_attachment_rebuild(&initial, root, "src/a.rs", changed);
         let current = initial.rebuilt(&input).expect("named documentation edit");
+        assert_reuses_attached_input(&held, &current, "src/z.rs", &inclusion);
         let cold = attachment_workspace(root, &inclusion);
         assert_eq!(
             current.documentation().index(),
