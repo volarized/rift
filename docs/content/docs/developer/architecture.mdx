@@ -464,7 +464,7 @@ Each provider has a stable [`ProviderId`](/docs/developer/protocol/reference#Pro
 derives an immutable Contribution collection from one tree revision and publishes it atomically.
 
 While a provider catches up after a change, requests may serve its previous revision. The server
-logs `stale_index` with the two tree revision digests. A provider with no usable revision
+logs `stale_index` with the two tree revisions. A provider with no usable revision
 contributes no facts.
 
 A read captures one tree revision, one index revision where it searches, and the provider
@@ -507,7 +507,7 @@ watcher, the rebuild lane, and the swap that keep this true.
 
 For a Git workspace, a read that cannot resolve a current snapshot
 reports the failure. An unversioned workspace that serves an older snapshot logs
-`stale_index` with the digests of the indexed and captured trees.
+`stale_index` with the revisions of the indexed and captured trees.
 
 <VersionBadge
   version="v0.0.9"

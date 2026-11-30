@@ -498,9 +498,8 @@ An `unavailable` answer whose `reason` is `index_preparing` opens with
 `pattern_index_preparing` log records for counts.
 
 The server also logs `stale_index` when the last rebuild failed, with a `detail`
-naming the failure. The next filesystem event retries the rebuild. When its two digests are equal,
-the tree moved in recorded files outside the syntax-indexed ones or in the configuration file, and
-`detail` says which.
+naming the failure. The next filesystem event retries the rebuild. When its two revisions are
+equal, only the configuration file moved, and `detail` says so.
 
 The server logs diagnostics for ranking and result bounds:
 
@@ -660,8 +659,9 @@ that names one point on the history axis:
   `rift://revision/cargo/crates.io/serde@1.0.228`
 - `rift://revision/stdlib/<runtime>@<version>` - a runtime release, such as
   `rift://revision/stdlib/cpython@3.12.9`
-- `rift://revision/tree/<digest>` - the working tree the index serves, by its complete SHA-256
-  digest
+- `rift://revision/tree/<origin>.<serial>` - the working tree the index serves: `origin` names
+  the index store in 16 lowercase hex characters, and `serial` moves on each publication that
+  changes a file
 
 A successful `get_symbol` or `facets` read carries the `revision` it read. The answer names a commit, a
 release, or a tree. A caller **MAY** send that revision to pin a later exact read to the same point.
