@@ -269,7 +269,9 @@ pub(crate) fn compact(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             SELECT id FROM repo_lexical_postings p WHERE NOT EXISTS
                 (SELECT 1 FROM repo_lexical_documents d WHERE d.id=p.id));
         DELETE FROM repo_lexical_postings WHERE NOT EXISTS
-            (SELECT 1 FROM repo_lexical_documents d WHERE d.id=repo_lexical_postings.id);",
+            (SELECT 1 FROM repo_lexical_documents d WHERE d.id=repo_lexical_postings.id);
+        INSERT INTO repo_lexical_fts(repo_lexical_fts) VALUES('optimize');
+        INSERT INTO repo_lexical_trigram(repo_lexical_trigram) VALUES('optimize');",
     )
 }
 

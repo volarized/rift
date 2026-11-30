@@ -331,6 +331,76 @@ fn compaction_folds_old_deltas_and_preserves_shared_commit_and_view_rows() -> Te
 }
 
 #[test]
+fn compaction_returns_freed_pages_to_the_file_system() -> TestResult {
+    // `PRAGMA auto_vacuum` answers from the header a connection last read, so every
+    // observation opens its own connection.
+    fn pages(path: &Path) -> Result<(i64, i64, i64), rusqlite::Error> {
+        let db = Connection::open(path)?;
+        Ok((
+            db.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?,
+            db.pragma_query_value(None, "page_count", |row| row.get(0))?,
+            db.pragma_query_value(None, "freelist_count", |row| row.get(0))?,
+        ))
+    }
+    // Each edit replaces the file's payload, so only the last edit stays referenced.
+    fn churn(
+        view: &RepositoryView,
+        path: &ProjectPath,
+        round: usize,
+        mut head: Option<i64>,
+    ) -> Result<Option<i64>, Box<dyn std::error::Error>> {
+        let base = view.publish_commit(&format!("base-{round}"), None, &[put(path, "seed")])?;
+        let mut parent = Some(base.id);
+        for edit in 0..24 {
+            let text = format!("{round}-{edit}-").repeat(4_096);
+            let next = published(view.publish(
+                head,
+                parent,
+                &format!("edit-{round}-{edit}"),
+                None,
+                &[put(path, &text)],
+            )?);
+            head = Some(next.id);
+            parent = head;
+        }
+        view.retain_commits(&BTreeSet::new())?;
+        Ok(head)
+    }
+
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = view(tmp.path(), "p")?;
+    let path = ProjectPath::new("large")?;
+    let store = view.store.path.clone();
+    assert_eq!(
+        pages(&store)?.0,
+        2,
+        "a new store records incremental vacuum"
+    );
+
+    // A store written before that mode is rebuilt once and keeps the mode afterwards.
+    let db = Connection::open(&store)?;
+    db.pragma_update(None, "auto_vacuum", "NONE")?;
+    db.execute_batch("VACUUM")?;
+    drop(db);
+    assert_eq!(pages(&store)?.0, 0);
+    let head = churn(&view, &path, 0, None)?;
+    let grown = pages(&store)?.1;
+    assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
+    let (mode, rebuilt, free) = pages(&store)?;
+    assert_eq!((mode, free), (2, 0));
+    assert!(rebuilt < grown, "{rebuilt} pages after {grown}");
+
+    churn(&view, &path, 1, head)?;
+    let grown = pages(&store)?.1;
+    assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
+    let (mode, truncated, free) = pages(&store)?;
+    assert_eq!((mode, free), (2, 0));
+    assert!(truncated < grown, "{truncated} pages after {grown}");
+    Ok(())
+}
+
+#[test]
 fn semantic_lookup_shares_committed_candidates_only_within_the_same_project_and_policy()
 -> TestResult {
     use rift_core::FileDigest;

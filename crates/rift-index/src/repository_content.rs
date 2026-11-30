@@ -245,6 +245,8 @@ impl RepositoryContent {
             .map_err(|source| storage_error(path, "compact", source))?;
         crate::repository_generation::compact(&mut connection, common_directory)
             .map_err(|source| storage_error(path, "compact generations", source))?;
+        reclaim_free_pages(&connection)
+            .map_err(|source| storage_error(path, "reclaim free pages", source))?;
         let (busy, frames, checkpointed): (bool, i64, i64) = connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -260,6 +262,27 @@ impl RepositoryContent {
             );
         }
         Ok(())
+    }
+}
+
+/// `PRAGMA auto_vacuum` value of a file that records the page back-pointers incremental
+/// vacuum needs.
+const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
+// Compaction deletes rows, which leaves their pages on the freelist inside the file. An
+// incremental-vacuum file truncates them in place. A file created before that mode is
+// rebuilt once by `VACUUM`, which also records the mode, so later compactions only truncate.
+fn reclaim_free_pages(connection: &Connection) -> rusqlite::Result<()> {
+    let mode: i64 = connection.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+    if mode == AUTO_VACUUM_INCREMENTAL {
+        // The pragma frees one page per step, so the statement runs until it is done.
+        let mut statement = connection.prepare("PRAGMA incremental_vacuum")?;
+        let mut steps = statement.query([])?;
+        while steps.next()?.is_some() {}
+        Ok(())
+    } else {
+        connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        connection.execute_batch("VACUUM")
     }
 }
 
@@ -304,6 +327,9 @@ pub(crate) fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Con
     }
     let connection = Connection::open_with_flags(path, flags)?;
     if create {
+        // The mode takes effect only while the file has no tables; an existing file keeps
+        // its mode until compaction rebuilds it.
+        connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         enter_wal(&connection, WRITE_WAIT)?;
     }
     connection.busy_timeout(WRITE_WAIT)?;
