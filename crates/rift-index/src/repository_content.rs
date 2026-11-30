@@ -326,6 +326,12 @@ pub(crate) fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Con
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
     let connection = Connection::open_with_flags(path, flags)?;
+    // The workspace database shares this file and leaves the write-ahead log for the next
+    // open; a closing connection here must not checkpoint and sync it either.
+    connection.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
     if create {
         // The mode takes effect only while the file has no tables; an existing file keeps
         // its mode until compaction rebuilds it.

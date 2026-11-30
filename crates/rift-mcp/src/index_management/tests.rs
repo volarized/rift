@@ -140,8 +140,20 @@ fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestR
     let main = StoreLocation::repository_worktree(&root_state, &revision);
     fs::create_dir_all(&worktree_state)?;
     fs::create_dir_all(&root_state)?;
-    fs::copy(shared.database(), main.database())?;
-    fs::copy(shared.database(), local.database())?;
+    // Closing connections leave committed rows in the write-ahead log, so a copy carries it.
+    let copy = |to: &std::path::Path| -> std::io::Result<()> {
+        fs::copy(shared.database(), to)?;
+        let mut wal = shared.database().into_os_string();
+        wal.push("-wal");
+        let mut copied = to.as_os_str().to_owned();
+        copied.push("-wal");
+        if std::path::Path::new(&wal).is_file() {
+            fs::copy(&wal, &copied)?;
+        }
+        Ok(())
+    };
+    copy(&main.database())?;
+    copy(&local.database())?;
     fs::write(worktree_state.join("operator-file"), b"keep")?;
 
     assert_eq!(prune(&root, true, 1)?, 2);

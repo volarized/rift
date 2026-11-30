@@ -101,6 +101,19 @@ fn open_connection(database: &Path) -> Result<Connection, RiftError> {
             .detail(source)
             .error()
     })?;
+    // A repository store shares the index file, whose write-ahead log stays for the next
+    // open; closing this connection must not checkpoint and sync it.
+    connection
+        .set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .map_err(|source| {
+            errors::history_store::database()
+                .operation("keep the write-ahead log on close")
+                .detail(source)
+                .error()
+        })?;
     enter_wal(&connection, BUSY_TIMEOUT).map_err(|source| {
         errors::history_store::database()
             .operation("enter WAL mode")
