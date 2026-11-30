@@ -58,7 +58,10 @@ pub(super) enum IndexOutcome {
     Synced(SyncResult),
     Launched(u32),
     Pruned(usize),
-    Compacted,
+    /// Compaction finished; `repository` names the shared index of a Git repository.
+    Compacted {
+        repository: bool,
+    },
     Info(IndexInfo),
 }
 
@@ -111,7 +114,7 @@ pub(super) async fn run(command: IndexCommand) -> Result<IndexOutcome, RiftError
         }
         IndexCommand::Compact => index_management::compact(root)
             .await
-            .map(|()| IndexOutcome::Compacted),
+            .map(|repository| IndexOutcome::Compacted { repository }),
         IndexCommand::Info => super::update::run_blocking(move || index_management::info(root))
             .await
             .map(IndexOutcome::Info),
@@ -184,7 +187,12 @@ impl fmt::Display for IndexOutcome {
                 "Removed {removed} indexed Git revision{}.",
                 if *removed == 1 { "" } else { "s" }
             ),
-            Self::Compacted => formatter.write_str("Compacted the workspace index."),
+            Self::Compacted { repository: true } => {
+                formatter.write_str("Compacted the repository index.")
+            }
+            Self::Compacted { repository: false } => {
+                formatter.write_str("Compacted the workspace index.")
+            }
             Self::Info(info) => display_info(info, formatter),
         }
     }
@@ -275,9 +283,28 @@ fn index_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::IndexCommand;
+    use super::{IndexCommand, IndexOutcome};
     use crate::{Cli, CliCommand};
     use clap::Parser;
+
+    #[test]
+    fn compaction_names_the_index_it_compacted() {
+        assert_eq!(
+            IndexOutcome::Compacted { repository: true }.to_string(),
+            "Compacted the repository index."
+        );
+        assert_eq!(
+            IndexOutcome::Compacted { repository: false }.to_string(),
+            "Compacted the workspace index."
+        );
+        let parsed = Cli::try_parse_from(["rift", "index", "compact"]).expect("compact");
+        assert!(matches!(
+            parsed.command,
+            Some(CliCommand::Index {
+                command: IndexCommand::Compact
+            })
+        ));
+    }
 
     #[test]
     fn sync_requires_one_mode_and_defaults_to_three_revisions() {

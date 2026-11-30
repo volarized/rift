@@ -178,11 +178,13 @@ pub fn prune(root: &Path, only_worktrees: bool, revisions: u64) -> Result<usize,
     history::prune(root, only_worktrees, revisions)
 }
 
-/// Merges the workspace's full-text index segments and checkpoints its write-ahead log.
+/// Compacts the repository index of a Git workspace, or merges an unversioned workspace's
+/// full-text index segments, and checkpoints the write-ahead log. Answers whether it
+/// compacted the repository index.
 ///
 /// # Errors
 /// Reports a missing index, a held workspace election, or a database failure.
-pub async fn compact(root: &Path) -> Result<(), RiftError> {
+pub async fn compact(root: &Path) -> Result<bool, RiftError> {
     let root = root.to_path_buf();
     let (path, guard, pool) = tokio::task::spawn_blocking(move || {
         let directory = state::state_directory(&root)?;
@@ -205,7 +207,7 @@ pub async fn compact(root: &Path) -> Result<(), RiftError> {
     .await
     .map_err(|error| unavailable("compact index", error))??;
     let Some(path) = path else {
-        return Ok(());
+        return Ok(true);
     };
     let database = rift_index::WorkspaceDatabase::open_with_owner(
         &path,
@@ -217,7 +219,7 @@ pub async fn compact(root: &Path) -> Result<(), RiftError> {
     let compacted = database.compact_index().await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let closed = database.shutdown(deadline).await;
-    compacted.and(closed)
+    compacted.and(closed).map(|()| false)
 }
 
 fn accept_revisions(revisions: u64) -> Result<(), RiftError> {
