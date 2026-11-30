@@ -9455,7 +9455,7 @@ done
             .0;
 
         let (_index, _captured, detail) = stale_index_of(&answer.warnings)?;
-        assert!(moving_tree_detail(&detail), "{detail}");
+        assert!(moving_tree_detail(detail), "{detail}");
         Ok(())
     }
 
@@ -9471,7 +9471,7 @@ done
             .map_err(|_| "a search whose tree keeps moving must answer within the bound")??;
 
         let (_index, _captured, detail) = stale_index_of(&answer.warnings)?;
-        assert!(moving_tree_detail(&detail), "{detail}");
+        assert!(moving_tree_detail(detail), "{detail}");
         Ok(())
     }
 
