@@ -137,94 +137,6 @@ impl ModuleContext {
     }
 }
 
-/// One file's scope table, built ahead of the ordered pass under the whole remaining
-/// budget.
-struct EarlyScopes {
-    scopes: Scopes,
-    used: usize,
-}
-
-impl EarlyScopes {
-    /// A complete construction that used no more than what is left completes the same way
-    /// at this place in the ordered pass.
-    fn fits(&self, work: &Work) -> bool {
-        !work.exhausted && self.used <= work.budget.remaining()
-    }
-
-    fn charge(self, work: &mut Work) -> Arc<Scopes> {
-        work.budget = rift_core::LoopBudget::new(work.budget.remaining() - self.used);
-        Arc::new(self.scopes)
-    }
-}
-
-struct ParallelScopes;
-
-impl ParallelScopes {
-    /// Builds the scope tables of files without a held table across the worker pool.
-    /// Every build first reserves its file's share from one budget, the work left to the
-    /// pass, and returns what it did not use, so the builds here never charge more than
-    /// that budget together. A file whose share does not fit is left to the ordered pass,
-    /// which charges each table in file order and builds again in place any table that
-    /// did not complete here.
-    fn prepare(
-        files: &[&File<'_>],
-        previous: Option<&StaticReplay>,
-        work: &Work,
-    ) -> Vec<Option<EarlyScopes>> {
-        #[cfg(feature = "parallel")]
-        {
-            use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            #[cfg(test)]
-            if SERIAL_SCOPES.get() {
-                return Vec::new();
-            }
-            if work.exhausted {
-                return Vec::new();
-            }
-            let left = AtomicUsize::new(work.budget.remaining());
-            files
-                .par_iter()
-                .map(|file| {
-                    if previous.is_some_and(|previous| previous.holds_scopes_for(file)) {
-                        return None;
-                    }
-                    let share = super::preparation::share(file.document);
-                    left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                        left.checked_sub(share)
-                    })
-                    .ok()?;
-                    let mut local = Work::new(share);
-                    let scopes = Scopes::new(file, &mut local);
-                    let used = share - local.budget.remaining();
-                    left.fetch_add(share - used, Ordering::Relaxed);
-                    let scopes = scopes?;
-                    (!local.exhausted).then_some(EarlyScopes { scopes, used })
-                })
-                .collect()
-        }
-        #[cfg(not(feature = "parallel"))]
-        {
-            let _ = (files, previous, work);
-            Vec::new()
-        }
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static SERIAL_SCOPES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `pass` with every scope table built in the ordered pass alone.
-#[cfg(test)]
-pub(super) fn with_serial_scopes<R>(pass: impl FnOnce() -> R) -> R {
-    SERIAL_SCOPES.set(true);
-    let result = pass();
-    SERIAL_SCOPES.set(false);
-    result
-}
-
 impl<'source> PackageModes<'source> {
     pub(super) fn new(
         namespace: &NamespaceInput<'_>,
@@ -283,27 +195,20 @@ impl<'source> PackageModes<'source> {
         let mut scopes = BTreeMap::new();
         let mut reused_scopes = 0;
         let mut module_syntax = std::collections::BTreeSet::new();
-        let ecmascript = files
-            .values()
-            .filter(|file| {
-                matches!(
-                    file.document.facts.language().name.as_str(),
-                    "javascript" | "typescript"
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut prepared = ParallelScopes::prepare(&ecmascript, previous, work).into_iter();
-        for file in ecmascript {
-            let early = prepared.next().flatten();
+        for file in files.values().filter(|file| {
+            matches!(
+                file.document.facts.language().name.as_str(),
+                "javascript" | "typescript"
+            )
+        }) {
             if file.facts.has_javascript_module_syntax() {
                 module_syntax.insert(file.document.path.as_str());
             }
             let prior = previous.and_then(|previous| previous.scopes_for(file, work));
             reused_scopes += usize::from(prior.is_some());
-            let scope = match (prior, early) {
-                (Some(scope), _) => Arc::clone(scope),
-                (None, Some(early)) if early.fits(work) => early.charge(work),
-                (None, _) => Arc::new(Scopes::new(file, work)?),
+            let scope = match prior {
+                Some(scope) => Arc::clone(scope),
+                None => Arc::new(Scopes::new(file, work)?),
             };
             scopes.insert(file.document.path.as_str(), scope);
         }
