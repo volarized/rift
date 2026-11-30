@@ -227,7 +227,7 @@ fn entry(name: &str, registry: Option<&str>, version: Option<&str>) -> PackageCo
 
 #[test]
 fn the_served_tree_uses_each_pinned_release_once_in_release_order() -> Result<(), RiftError> {
-    let workspace = Revision::tree(&"4e".repeat(32))?;
+    let workspace = Revision::tree("4e4e4e4e4e4e4e4e.1")?;
     let packages = [
         entry("serde", Some("crates.io"), Some("1.0.228")),
         entry("anyhow", Some("crates.io"), Some("1.0.99")),
@@ -251,7 +251,7 @@ fn the_served_tree_uses_each_pinned_release_once_in_release_order() -> Result<()
 
 #[test]
 fn an_owner_whose_release_does_not_spell_back_answers_no_edge() -> Result<(), RiftError> {
-    let workspace = Revision::tree(&"4e".repeat(32))?;
+    let workspace = Revision::tree("4e4e4e4e4e4e4e4e.1")?;
     let packages = [entry("bad/name", Some("crates.io"), Some("1.0.0"))];
     assert!(revision_uses(&workspace, &packages).is_empty());
     Ok(())

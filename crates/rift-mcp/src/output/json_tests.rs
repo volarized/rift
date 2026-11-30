@@ -240,7 +240,7 @@ fn a_definite_symbol_miss_has_text_and_a_typed_body() {
     let message = format!("Symbol {id} not found.");
     let structured = serde_json::json!({
         "symbol_not_found": {"id": id, "message": message, "alternatives": []},
-        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11",
+        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
     });
     let answer: rift_protocol::mcp_symbol::GetSymbolResult =
         serde_json::from_value(structured.clone()).expect("a typed miss");

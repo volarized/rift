@@ -693,7 +693,7 @@ mod tests {
                 "syntax":[]
             }],
             "pagination":{"page":1,"pages":1,"max_results":10,"total":1},
-            "revision":"rift://revision/tree/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1"
         }))?;
         let outside = (
             (TraversalDirection::Incoming, "calls", SYMBOL),

@@ -10,6 +10,15 @@ use rift_protocol::dependencies::{DependenciesConfiguration, DependencyResolutio
 use rift_protocol::read::{FacetsParams, FacetsResult, SymbolId};
 
 use super::{PageBounds, symbol_page};
+
+/// An answer without the revision it names, which two services over one tree name apart.
+fn unrevised<T: serde::Serialize>(answer: &T) -> serde_json::Value {
+    let mut value = serde_json::to_value(answer).expect("answer serializes");
+    if let Some(object) = value.as_object_mut() {
+        object.remove("revision");
+    }
+    value
+}
 use crate::read::{ReadService, RiftError, symbol_id};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -138,10 +147,10 @@ fn current_rust_facets_reuse_the_admitted_file_and_keep_pinned_parity() -> TestR
     assert!(current.index().exact_rust_facet_binding(&key).is_some());
     assert_ne!(first, next);
     let pinned = FacetsParams {
-        revision: Some(next.revision.clone()),
+        revision: Some(cold.served_revision()?),
         ..request
     };
-    assert_eq!(next, cold.facets(&pinned)?);
+    assert_eq!(unrevised(&next), unrevised(&cold.facets(&pinned)?));
     Ok(())
 }
 

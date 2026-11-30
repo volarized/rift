@@ -10,11 +10,9 @@ use std::time::Duration;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use rift_core::SourceVisibility;
 use rift_error::{RiftError, errors};
-#[cfg(test)]
-use rift_index::capture_digests_with_languages;
 use rift_index::{
-    ChangeSet, LastCapture, LexicalIndexLimits, PathChange, PathChanges, WorkspaceDigests,
-    WorkspaceFingerprint, WorkspaceIndexLimits, is_connection_unavailable,
+    ChangeSet, LastCapture, LexicalIndexLimits, PathChange, PathChanges, TreeCapture,
+    WorkspaceIndexLimits, is_connection_unavailable,
 };
 use rift_protocol::configuration::{
     Duration as WireDuration, EmbeddingConfiguration, LspConfiguration, SEARCH_BUSY_TIMEOUT_MS_MAX,
@@ -26,8 +24,8 @@ use rift_protocol::lock::ProductIdentity;
 use rift_protocol::map::LspState;
 use rift_protocol::mcp_facets::FacetsResult;
 use rift_protocol::read::{
-    Digest, FacetsParams, GetSymbolResult, ReadWarning, SearchParams, SearchResult, SearchScope,
-    TraversalDirection,
+    FacetsParams, GetSymbolResult, ReadWarning, SearchParams, SearchResult, SearchScope,
+    TraversalDirection, TreeRevision,
 };
 use rift_protocol::revision::Revision;
 use rift_ranking::{
@@ -40,7 +38,7 @@ use rift_search::{
 };
 use rift_server::{
     CalleeRoots, EnginePool, EngineReferences, LspProcessKey, PatternBounds, ReadService,
-    StoreAnswer, resolve_engine_references, uses_engine_references, wire_digest,
+    StoreAnswer, resolve_engine_references, uses_engine_references,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::{IntoCallToolResult, ToolCallContext};
@@ -896,7 +894,7 @@ impl ResolvedWorkspace {
     /// Returns a configuration refusal.
     fn stale(
         published: Arc<PublishedWorkspace>,
-        captured: &WorkspaceDigests,
+        captured: &TreeCapture,
         moved: Option<CaptureMovement>,
         reason: &StaleIndexReason<'_>,
         phase: wire::ErrorPhase,
@@ -1011,10 +1009,10 @@ enum ReadWait {
 
 /// One read's previous request-time capture, and the rebuild it asked for.
 ///
-/// A later capture that folds to the same tree and configuration found nothing that
+/// A later capture that found the same tree and configuration found nothing that
 /// capture did not already ask for, so it asks for nothing again and proves no movement.
 struct PreviousCapture {
-    tree: WorkspaceFingerprint,
+    tree: TreeCapture,
     configuration: ConfigurationFingerprint,
     /// The observation epoch the capture's rebuild request moved the counter to.
     requested_epoch: u64,
@@ -1022,18 +1020,17 @@ struct PreviousCapture {
     superseded_seen: u64,
 }
 
-/// One request-time tree capture, folded for its reconciliation attempt.
+/// One request-time tree capture for its reconciliation attempt.
 struct ReconciliationCapture {
-    digests: WorkspaceDigests,
+    tree: TreeCapture,
     configuration: ConfigurationFingerprint,
-    tree: WorkspaceFingerprint,
     capture_elapsed: Duration,
 }
 
 /// The last capture retained when bounded reconciliation cannot get a publication.
 struct SpentCapture {
     current: Arc<PublishedWorkspace>,
-    digests: WorkspaceDigests,
+    tree: TreeCapture,
     changes: PathChanges,
     moved: Option<CaptureMovement>,
     capture_elapsed: Duration,
@@ -1056,12 +1053,8 @@ impl SpentCapture {
 }
 
 impl PreviousCapture {
-    /// Whether a later capture folds to the tree and configuration this one did.
-    fn matches(
-        &self,
-        tree: &WorkspaceFingerprint,
-        configuration: ConfigurationFingerprint,
-    ) -> bool {
+    /// Whether a later capture found the tree and configuration this one did.
+    fn matches(&self, tree: &TreeCapture, configuration: ConfigurationFingerprint) -> bool {
         self.tree == *tree && self.configuration == configuration
     }
 
@@ -1072,7 +1065,7 @@ impl PreviousCapture {
     fn awaits_publication(
         &self,
         current: &PublishedWorkspace,
-        tree: &WorkspaceFingerprint,
+        tree: &TreeCapture,
         configuration: ConfigurationFingerprint,
     ) -> bool {
         self.matches(tree, configuration) && current.epoch < self.requested_epoch
@@ -1105,8 +1098,8 @@ impl StaleIndexReason<'_> {
     /// `WARNING_DETAIL_BYTES_MAX`.
     fn detail(
         &self,
-        index_tree_revision: &Digest,
-        captured_tree_revision: &Digest,
+        index_tree_revision: &TreeRevision,
+        captured_tree_revision: &TreeRevision,
         moved: CaptureMovement,
     ) -> String {
         let served = served_from(index_tree_revision, captured_tree_revision, moved);
@@ -1154,7 +1147,7 @@ fn finish_reconciliation(
         };
         return ResolvedWorkspace::stale(
             spent.current,
-            &spent.digests,
+            &spent.tree,
             spent.moved,
             &reason,
             phase,
@@ -1170,19 +1163,23 @@ fn finish_reconciliation(
 }
 
 /// The `stale_index` warning an answer served from `published` carries, naming the tree
-/// revision `captured` folds to and, when that is the published one, what `moved`
-/// instead. `reason` says why the publication answered.
+/// revision the captured tree publishes as and, when that is the published one, what
+/// `moved` instead. `reason` says why the publication answered.
+///
+/// A capture that found a file moved names the serial after the published one; a capture
+/// that found only the configuration file moved names the published revision itself.
 fn stale_index_warning(
     published: &PublishedWorkspace,
-    captured: &WorkspaceDigests,
+    captured: &TreeCapture,
     moved: CaptureMovement,
     reason: &StaleIndexReason<'_>,
 ) -> ReadWarning {
-    let captured_tree_revision = captured
-        .tree_revision()
-        .unwrap_or_else(|| unreachable!("a classified capture folds its tree revision"));
-    let index_tree_revision = Digest(published.reads.tree_revision().to_owned());
-    let captured_tree_revision = wire_digest(captured_tree_revision);
+    let index_tree_revision = TreeRevision(published.reads.tree_revision().to_owned());
+    let captured_tree_revision = if captured.is_current() {
+        index_tree_revision.clone()
+    } else {
+        TreeRevision(published.reads.workspace_revision().successor().to_string())
+    };
     let detail = reason.detail(&index_tree_revision, &captured_tree_revision, moved);
     ReadWarning::StaleIndex {
         index_tree_revision,
@@ -1191,18 +1188,18 @@ fn stale_index_warning(
     }
 }
 
-/// What the answer was served from: the published snapshot when the syntax-indexed files
-/// still fold to its tree revision, and that snapshot rather than the captured tree
-/// revision when they do not.
+/// What the answer was served from: the published snapshot when every file still holds
+/// what its tree revision names, and that snapshot rather than the captured tree revision
+/// when one does not.
 fn served_from(
-    index_tree_revision: &Digest,
-    captured_tree_revision: &Digest,
+    index_tree_revision: &TreeRevision,
+    captured_tree_revision: &TreeRevision,
     moved: CaptureMovement,
 ) -> String {
     if index_tree_revision == captured_tree_revision {
         format!(
-            "; the syntax-indexed files still fold to tree revision {index}, and {moved}, \
-             so the answer was served from the published snapshot",
+            "; every file still holds what tree revision {index} names, and {moved}, so \
+             the answer was served from the published snapshot",
             index = index_tree_revision.0,
             moved = moved.clause(),
         )
@@ -1238,7 +1235,7 @@ pub(crate) fn moved_paths(changes: &PathChanges) -> Option<String> {
 
 /// The request-time capture a test forces in place of reading the tree.
 #[cfg(test)]
-type ForcedTreeCapture = dyn Fn(&PublishedWorkspace) -> Result<(WorkspaceDigests, ConfigurationFingerprint), RiftError>
+type ForcedTreeCapture = dyn Fn(&PublishedWorkspace) -> Result<(TreeCapture, ConfigurationFingerprint), RiftError>
     + Send
     + Sync;
 
@@ -1355,7 +1352,7 @@ impl RiftMcp {
         &self,
         capture: impl Fn(
             &PublishedWorkspace,
-        ) -> Result<(WorkspaceDigests, ConfigurationFingerprint), RiftError>
+        ) -> Result<(TreeCapture, ConfigurationFingerprint), RiftError>
         + Send
         + Sync
         + 'static,
@@ -1370,7 +1367,7 @@ impl RiftMcp {
         delay: Duration,
         capture: impl Fn(
             &PublishedWorkspace,
-        ) -> Result<(WorkspaceDigests, ConfigurationFingerprint), RiftError>
+        ) -> Result<(TreeCapture, ConfigurationFingerprint), RiftError>
         + Send
         + Sync
         + 'static,
@@ -1386,9 +1383,9 @@ impl RiftMcp {
 /// What a request-time capture found moved against the publication a read is served
 /// from, when the two do not match: the recorded files, the configuration file, or both.
 ///
-/// The `stale_index` detail names it when the syntax-indexed files still fold to the
-/// published tree revision, since the two digests the warning carries are then equal
-/// and say nothing about what moved.
+/// The `stale_index` detail names it when every file still holds what the published tree
+/// revision names, since the two revisions the warning carries are then equal and say
+/// nothing about what moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureMovement {
     /// Recorded files moved; the configuration file did not.
@@ -1412,14 +1409,13 @@ impl CaptureMovement {
         }
     }
 
-    /// The clause naming what moved, for a detail whose two tree revisions are equal:
-    /// every recorded file that moved then lies outside the syntax-indexed ones.
+    /// The clause naming what moved, for a detail whose two tree revisions are equal.
     const fn clause(self) -> &'static str {
         match self {
-            Self::RecordedFiles => "recorded files outside them moved",
+            Self::RecordedFiles => "recorded files moved",
             Self::Configuration => "the configuration file moved",
             Self::RecordedFilesAndConfiguration => {
-                "recorded files outside them and the configuration file moved"
+                "recorded files and the configuration file moved"
             }
         }
     }
@@ -3195,12 +3191,11 @@ impl RiftMcp {
         &self,
         published: &Arc<PublishedWorkspace>,
     ) -> Result<bool, ToolFailure> {
-        let (digests, configuration) = self
+        let (tree, configuration) = self
             .capture_tree(published)
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
-        Ok(digests.fingerprint() == published.fingerprint
-            && configuration == published.configuration.fingerprint)
+        Ok(tree.is_current() && configuration == published.configuration.fingerprint)
     }
 
     /// Runs the search index for one request against `published` - the exact snapshot the
@@ -3891,7 +3886,7 @@ impl RiftMcp {
     /// [`watch_path_impact`] classifies from the path and the event kind without reading a
     /// byte, so a write that lands the bytes a file already held moves the epoch while
     /// every digest stays equal. The capture is the content comparison: a read accepts the
-    /// publication whenever the capture folds to its fingerprint under its configuration,
+    /// publication whenever the capture finds no file moved under its configuration,
     /// whatever the epoch counter reads.
     ///
     /// The second is the attempt budget. Each attempt that finds the tree ahead asks for a
@@ -3928,7 +3923,7 @@ impl RiftMcp {
                 .reconciliation_capture(&current, phase, attempts, superseded_seen)
                 .await?;
             let configuration_matches = current.configuration.fingerprint == capture.configuration;
-            if capture.tree == current.fingerprint
+            if capture.tree.is_current()
                 && configuration_matches
                 && !self.project_environment_moved(&current, phase).await?
             {
@@ -3938,14 +3933,13 @@ impl RiftMcp {
                 }
                 return Ok(ResolvedWorkspace::current(current, capture.capture_elapsed));
             }
-            let changes =
-                PathChanges::between(&current.reads.workspace_digests(), &capture.digests);
+            let changes = capture.tree.changes().clone();
             let moved = CaptureMovement::from_changes(&changes, !configuration_matches);
             if let Some(failure) = rebuild_failure {
                 let reason = StaleIndexReason::RebuildFailed(&failure);
                 return ResolvedWorkspace::stale(
                     current,
-                    &capture.digests,
+                    &capture.tree,
                     moved,
                     &reason,
                     phase,
@@ -3984,7 +3978,7 @@ impl RiftMcp {
                 };
                 return ResolvedWorkspace::stale(
                     current,
-                    &capture.digests,
+                    &capture.tree,
                     moved,
                     &reason,
                     phase,
@@ -3996,16 +3990,16 @@ impl RiftMcp {
             } else {
                 ReadWait::Configuration
             };
+            let capture_elapsed = capture.capture_elapsed;
             previous = Some(PreviousCapture {
-                tree: capture.tree,
+                tree: capture.tree.clone(),
                 configuration: capture.configuration,
                 requested_epoch,
                 superseded_seen,
             });
-            let (digests, capture_elapsed) = (capture.digests, capture.capture_elapsed);
             if let Some(old) = spent.replace(SpentCapture {
                 current,
-                digests,
+                tree: capture.tree,
                 changes,
                 moved,
                 capture_elapsed,
@@ -4052,7 +4046,7 @@ impl RiftMcp {
         &self,
         current: &Arc<PublishedWorkspace>,
         phase: wire::ErrorPhase,
-    ) -> Result<(WorkspaceDigests, ConfigurationFingerprint), ToolFailure> {
+    ) -> Result<(TreeCapture, ConfigurationFingerprint), ToolFailure> {
         self.capture_tree(current).await.map_err(|error| {
             if error.slug() != errors::server::read_cancelled::SLUG {
                 let _ = self.validation.observe_whole_workspace();
@@ -4061,8 +4055,8 @@ impl RiftMcp {
         })
     }
 
-    /// Captures the tree one reconciliation attempt compares with `current`, folding its
-    /// digest and recording the capture's elapsed time.
+    /// Captures the tree one reconciliation attempt compares with `current`, recording the
+    /// capture's elapsed time.
     async fn reconciliation_capture(
         &self,
         current: &Arc<PublishedWorkspace>,
@@ -4071,11 +4065,8 @@ impl RiftMcp {
         superseded_seen: u64,
     ) -> Result<ReconciliationCapture, ToolFailure> {
         let capture_started = tokio::time::Instant::now();
-        let (digests, configuration) = self.capture_read(current, phase).await?;
+        let (tree, configuration) = self.capture_read(current, phase).await?;
         let capture_elapsed = capture_started.elapsed();
-        let tree = rift_tracing::traced!(component = "index", operation = "fingerprint.fold", {
-            digests.fingerprint()
-        });
         rift_tracing::debug!(
             component = "index",
             operation = "index.reconcile",
@@ -4083,14 +4074,13 @@ impl RiftMcp {
             published_epoch = current.epoch,
             observed_epoch = self.validation.observed_epoch(),
             superseded_epoch = superseded_seen,
-            tree_matches = tree == current.fingerprint,
+            tree_matches = tree.is_current(),
             configuration_matches = current.configuration.fingerprint == configuration,
             "request capture compared with publication"
         );
         Ok(ReconciliationCapture {
-            digests,
-            configuration,
             tree,
+            configuration,
             capture_elapsed,
         })
     }
@@ -4169,14 +4159,14 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(phase))
     }
 
-    /// Captures every visible file's digest and the configuration file's state, under
-    /// `current`'s accepted policy, on the worker pool. A file whose stat did not move since
-    /// the last capture keeps that capture's digest without a read; [`LastCapture`] names
-    /// the one rewrite that reuse misses.
+    /// Compares every selected file with `current` and captures the configuration file's
+    /// state, under `current`'s accepted policy, on the worker pool. A file whose proven
+    /// stat did not move since `current` read it, or since the last capture compared it,
+    /// is not read; [`LastCapture`] names the one rewrite that reuse misses.
     async fn capture_tree(
         &self,
         current: &Arc<PublishedWorkspace>,
-    ) -> Result<(WorkspaceDigests, ConfigurationFingerprint), RiftError> {
+    ) -> Result<(TreeCapture, ConfigurationFingerprint), RiftError> {
         #[cfg(test)]
         if let Some((forced, delay)) = self.forced_capture.installed() {
             if !delay.is_zero() {
@@ -4216,20 +4206,20 @@ impl RiftMcp {
                     && !validation.watch_failed.load(Ordering::Acquire);
                 drop(recorded);
                 let cancelled = || cancellation.is_cancelled();
+                let published = reads.workspace_index();
                 let recaptured = if reuse_selection {
-                    last.recapture_selected_cancellable(&root, limits, &cancelled)?
+                    last.recapture_selected_cancellable(&root, limits, published, &cancelled)?
                 } else {
                     None
                 };
-                let (digests, next) = match recaptured {
+                let (tree, next) = match recaptured {
                     Some(captured) => captured,
-                    None => rift_index::capture_digests_with_languages_cancellable(
+                    None => rift_index::capture_changes_with_languages_cancellable(
                         &root,
                         limits,
                         &visibility,
-                        &text_inclusion,
-                        &languages,
-                        &last,
+                        (&text_inclusion, &languages),
+                        (published, &last),
                         &cancelled,
                     )?,
                 };
@@ -4252,7 +4242,7 @@ impl RiftMcp {
                     operation = "fingerprint.configuration",
                     { configuration_fingerprint(&root) }
                 );
-                Ok((digests, configuration))
+                Ok((tree, configuration))
             },
         ))
         .await
@@ -4263,7 +4253,7 @@ impl RiftMcp {
     async fn capture_prepared_tree(
         &self,
         current: &Arc<PublishedWorkspace>,
-    ) -> Result<(WorkspaceDigests, ConfigurationFingerprint), RiftError> {
+    ) -> Result<(TreeCapture, ConfigurationFingerprint), RiftError> {
         let published = Arc::clone(current);
         let root = self.root.clone();
         let last_capture = Arc::clone(&self.last_capture);
@@ -4278,7 +4268,7 @@ impl RiftMcp {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .files,
                     );
-                    let (digests, next) =
+                    let (tree, next) =
                         capture_prepared_workspace(&root, &published, &last, &|| {
                             cancellation.is_cancelled()
                         })?;
@@ -4288,7 +4278,7 @@ impl RiftMcp {
                         files: Arc::new(next),
                         selection: None,
                     };
-                    Ok((digests, configuration_fingerprint(&root)))
+                    Ok((tree, configuration_fingerprint(&root)))
                 },
             )
             .await
@@ -5125,7 +5115,7 @@ done
         let carried = rift_index::PathChanges::resolve(
             [(
                 rift_core::ProjectPath::new("carried.rs")?,
-                Some(rift_index::FileRecord::Digest(rift_core::FileDigest::of(
+                Some(rift_index::FileRecord::Identity(rift_core::FileDigest::of(
                     b"carried",
                 ))),
             )],
@@ -5654,8 +5644,7 @@ done
         map.warnings
             .push(progress.warning().ok_or("one source remains unprepared")?);
         let publication = Arc::get_mut(&mut partial).ok_or("fixture owns partial publication")?;
-        publication.fingerprint = reads.workspace_fingerprint().clone();
-        publication.visible_digests = Arc::new(reads.workspace_digests());
+        publication.revision = *reads.workspace_revision();
         publication.reads = Arc::new(reads);
         publication.source_policy = current.source_policy.as_ref().map(Arc::clone);
         publication.preparation = Some(progress);
@@ -8524,7 +8513,7 @@ done
         let resolved = server
             .published_workspace(rift_protocol::error::ErrorPhase::Read, deadline)
             .await?;
-        let before = resolved.published.fingerprint.clone();
+        let before = resolved.published.revision;
         let seed = captured_traversal_seed(&resolved.published.reads, "serve")?;
         let params = serde_json::from_value(json!({"target": "symbol", "traversal": {
             "seed": seed,
@@ -8552,7 +8541,7 @@ done
         .await
         .map_err(|_| "reference recapture exceeded the request deadline")??;
         assert_ne!(
-            current.published.fingerprint, before,
+            current.published.revision, before,
             "the loop captures the changed publication"
         );
         let answer = current.published.reads.search_with_references(
@@ -9071,12 +9060,11 @@ done
 
         assert!(!answer.results.is_empty(), "the published snapshot answers");
         let (index, captured, detail) = stale_index_of(&answer.warnings)?;
-        assert_eq!(captured, index, "a text file folds into no tree revision");
+        assert_ne!(captured, index, "a text file moves the tree revision");
         assert!(
             detail.contains(&format!(
-                "the tree is at epoch 1; the syntax-indexed files still fold to tree revision \
-                 {index}, and recorded files outside them moved, so the answer was served \
-                 from the published snapshot: "
+                "the tree is at epoch 1, so the answer was served from the snapshot at tree \
+                 revision {index} rather than the captured tree revision {captured}: "
             )),
             "{detail}"
         );
@@ -9116,7 +9104,7 @@ done
         );
         assert!(
             detail.contains(&format!(
-                "the syntax-indexed files still fold to tree revision {index}, and the \
+                "every file still holds what tree revision {index} names, and the \
                  configuration file moved, so the answer was served from the published \
                  snapshot: "
             )),
@@ -9173,9 +9161,8 @@ done
         let (directory, assembled) = unsupervised_fixture().await?;
         let server = &assembled.server;
         let current = Arc::clone(&server.published.read().await.current);
-        let published = current.reads.workspace_digests();
         let (matching, configuration) = server.capture_tree(&current).await?;
-        let changes = rift_index::PathChanges::between(&published, &matching);
+        let changes = matching.changes().clone();
         assert_eq!(
             CaptureMovement::from_changes(
                 &changes,
@@ -9195,7 +9182,7 @@ done
 
         fs::write(directory.path().join("notes.txt"), "beacon notes\n")?;
         let (with_text, configuration) = server.capture_tree(&current).await?;
-        let changes = rift_index::PathChanges::between(&published, &with_text);
+        let changes = with_text.changes().clone();
         assert_eq!(
             CaptureMovement::from_changes(
                 &changes,
@@ -9213,7 +9200,7 @@ done
         );
         assert_eq!(
             CaptureMovement::RecordedFilesAndConfiguration.clause(),
-            "recorded files outside them and the configuration file moved"
+            "recorded files and the configuration file moved"
         );
         Ok(())
     }
@@ -9364,7 +9351,7 @@ done
             .clone();
         fs::write(directory.path().join("lib.rs"), "pub fn lantern() {}\n")?;
         let (edited, _) = server.capture_tree(&current).await?;
-        assert_ne!(edited.fingerprint(), current.fingerprint);
+        assert!(!edited.is_current(), "{edited:?}");
         server
             .validation
             .observe_paths([CoreProjectPath::new("lib.rs")?])?;
@@ -9409,27 +9396,27 @@ done
     /// Most one test waits for a request the bounded loop answers on its own.
     const RECONCILED_READ_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
-    /// The capture a served request runs: every visible file's digest under `current`'s
-    /// accepted policy, and the configuration file's state.
+    /// The capture a served request runs: every selected file compared with `current`
+    /// under its accepted policy, and the configuration file's state.
     fn captured_tree(
         root: &std::path::Path,
         current: &super::PublishedWorkspace,
-    ) -> Result<(super::WorkspaceDigests, super::ConfigurationFingerprint), super::RiftError> {
+    ) -> Result<(super::TreeCapture, super::ConfigurationFingerprint), super::RiftError> {
         let limits = current
             .configuration
             .index_limits(WorkspaceIndexLimits::default())?;
         let visibility = current.configuration.source_visibility();
         let text_inclusion = current.configuration.text_inclusion();
         let languages = current.configuration.language_file_selections();
-        let (digests, _) = super::capture_digests_with_languages(
+        let (captured, _) = rift_index::capture_changes_with_languages(
             root,
             limits,
             &visibility,
-            &text_inclusion,
-            &languages,
+            (&text_inclusion, &languages),
+            current.reads.workspace_index(),
             &super::LastCapture::default(),
         )?;
-        Ok((digests, super::configuration_fingerprint(root)))
+        Ok((captured, super::configuration_fingerprint(root)))
     }
 
     /// Forces every request's capture to rewrite `lib.rs` before it reads the tree, so no
@@ -9520,7 +9507,7 @@ done
     }
 
     /// An epoch that moves while every digest stays equal is an observation that changed
-    /// no byte: the capture folds to the publication's fingerprint, so the read answers
+    /// no byte: the capture finds no file moved, so the read answers
     /// from it with nothing to warn about.
     #[tokio::test]
     async fn a_read_whose_epoch_moves_with_every_digest_equal_answers() -> TestResult {
@@ -9531,7 +9518,7 @@ done
             // What a write that lands the bytes a file already held leaves behind.
             validation.observe_paths([unit.clone()])?;
             Ok((
-                current.reads.workspace_digests(),
+                rift_index::TreeCapture::default(),
                 current.configuration.fingerprint,
             ))
         });

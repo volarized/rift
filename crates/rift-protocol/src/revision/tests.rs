@@ -4,7 +4,7 @@ use super::{REVISION_BYTES_MAX, Revision, RevisionPoint, RevisionViolation};
 use crate::identity::SymbolOwner;
 
 const COMMIT: &str = "1f2080e49da12fee4431e6872630509355cd62d1";
-const TREE: &str = "4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11";
+const TREE: &str = "4e1b6c1ab5d6ddbd.1764460800000123";
 
 fn violation(value: &str) -> String {
     let error = Revision::parse(value).expect_err("the spelling breaks the revision form");

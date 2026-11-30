@@ -600,7 +600,7 @@ mod tests {
             json!({
                 "symbol": "rift://symbol/local/rust/app#beacon",
                 "declarations": [],
-                "revision": "rift://revision/tree/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1"
             }),
         );
         assert_eq!(text_states(FACETS_TOOL, &syntax_elements), Ok(()));

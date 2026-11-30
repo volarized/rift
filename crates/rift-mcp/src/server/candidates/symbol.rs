@@ -290,14 +290,14 @@ mod tests {
         assert_eq!(accepted, server.read_mcp_symbol(params.clone()).await?.0);
 
         let publication = Arc::clone(&current.published);
-        let digests = publication.reads.workspace_digests();
+        let captured = rift_index::TreeCapture::default();
         let changes = PathChanges::default();
         let reason = StaleIndexReason::RebuildSuperseded {
             epoch: publication.epoch + 1,
             changes: &changes,
         };
         let stale =
-            ResolvedWorkspace::stale(publication, &digests, None, &reason, phase, Duration::ZERO)?;
+            ResolvedWorkspace::stale(publication, &captured, None, &reason, phase, Duration::ZERO)?;
         assert!(!stale.verified_current);
         assert!(stale.stale.is_none());
         std::fs::write(

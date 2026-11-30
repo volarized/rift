@@ -73,7 +73,12 @@ async fn the_map_resource_answers_revision_languages_modules_and_entry_points() 
 
     let body = resource_body(&client, "rift://map").await?;
 
-    assert_eq!(body["revision"].as_str().map(str::len), Some(8), "{body:#}");
+    assert!(
+        body["revision"]
+            .as_str()
+            .is_some_and(rift_protocol::revision::is_tree_revision),
+        "{body:#}"
+    );
 
     let languages = body["languages"]
         .as_array()
@@ -317,7 +322,11 @@ async fn map_answers_both_formats_with_totals_and_effective_settings() -> TestRe
         body["configuration_revision"].as_str().map(str::len),
         Some(8)
     );
-    assert_eq!(body["revision"].as_str().map(str::len), Some(8));
+    assert!(
+        body["revision"]
+            .as_str()
+            .is_some_and(rift_protocol::revision::is_tree_revision)
+    );
     let languages = body["languages"]
         .as_array()
         .ok_or("map reports indexed and unused languages")?;

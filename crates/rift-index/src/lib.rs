@@ -61,12 +61,10 @@ pub use trigram_store::{PatternCandidate, PatternCandidates, TrigramBatch, Unind
 pub use vector::{StoredVector, VectorStore};
 pub use workspace::{
     IndexRead, IndexedFile, IndexedFileSyntax, ReadableSymbol, SymbolMatch, TextSourceFile,
-    WorkspaceFingerprint, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexPreparation,
-    WorkspaceIndexWarning, WorkspaceMapPaths, WorkspaceSourcePolicy, capture_digests,
-    capture_digests_with_languages, capture_digests_with_languages_cancellable,
-    capture_selected_paths_cancellable,
-    capture_visible_digests_retaining_with_languages_cancellable,
-    capture_visible_digests_with_languages_cancellable,
+    TreeCapture, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexPreparation,
+    WorkspaceIndexWarning, WorkspaceMapPaths, WorkspaceRevision, WorkspaceSourcePolicy,
+    capture_changes, capture_changes_with_languages, capture_changes_with_languages_cancellable,
+    capture_selected_paths_cancellable, capture_visible_digests_with_languages_cancellable,
     capture_visible_file_states_retaining_with_languages_cancellable, declaration_identity,
     relative_path, source_line_matches, symbol_matches, text_line_matches, validate_project_owner,
 };

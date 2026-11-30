@@ -17,7 +17,7 @@ use rift_protocol::map::{
     MAP_MODULE_EDGES_MAX, MAP_MODULES_MAX, MAP_PACKAGES_MAX, MapHub, MapLanguage, MapModule,
     MapModuleEdge, WorkspaceMap,
 };
-use rift_protocol::read::{Digest, Language, ProjectPath, SymbolId, SymbolKind};
+use rift_protocol::read::{Language, ProjectPath, SymbolId, SymbolKind, TreeRevision};
 use rift_provider::{NormalizedGraph, NormalizedTarget, SymbolAssembler};
 use rift_syntax::ShippedLanguage;
 
@@ -40,7 +40,7 @@ struct FileSymbolCounts {
 pub(crate) fn build_workspace_map(
     index: &WorkspaceIndex,
     context: &DependencyContext,
-    revision: Digest,
+    revision: TreeRevision,
 ) -> WorkspaceMap {
     let graph = index.normalized_graph();
     let unit_paths = source_unit_paths(index);
@@ -118,7 +118,7 @@ pub(crate) fn build_workspace_map(
 pub(crate) fn build_preparation_map(
     source: &[(CoreProjectPath, Language)],
     text: &[CoreProjectPath],
-    revision: Digest,
+    revision: TreeRevision,
 ) -> WorkspaceMap {
     let mut language_counts: BTreeMap<String, (Language, u64)> = BTreeMap::new();
     let mut directory_counts: BTreeMap<ProjectPath, FileSymbolCounts> = BTreeMap::new();
@@ -447,7 +447,7 @@ mod tests {
     use rift_index::WorkspaceIndexLimits;
     use rift_protocol::configuration::HistoryConfiguration;
     use rift_protocol::map::{MAP_HUBS_MAX, MapModuleEdge, WorkspaceMap};
-    use rift_protocol::read::{Digest, ProjectPath};
+    use rift_protocol::read::ProjectPath;
     use rift_provider::{
         NormalizedGraph, NormalizedReference, NormalizedTarget, Normalizer, ProviderPublication,
         PublicationLimits, PublicationSet,
@@ -528,7 +528,11 @@ mod tests {
             },
         )];
         let text = vec![CoreProjectPath::new("docs/guide.md")?];
-        let map = super::build_preparation_map(&source, &text, Digest("partial".to_owned()));
+        let map = super::build_preparation_map(
+            &source,
+            &text,
+            rift_protocol::read::TreeRevision("0000000000000000.1".to_owned()),
+        );
 
         assert_eq!(map.languages[0].language.name, "rust");
         assert_eq!(map.languages[0].files, 1);
@@ -1099,6 +1103,12 @@ mod tests {
         )?
         .workspace_map();
 
+        let mut second = second;
+        assert_ne!(
+            first.revision, second.revision,
+            "each build names its own revision"
+        );
+        second.revision = first.revision.clone();
         assert_eq!(
             serde_json::to_string(&first)?,
             serde_json::to_string(&second)?

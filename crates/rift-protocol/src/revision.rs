@@ -20,7 +20,7 @@ pub const REVISION_BYTES_MAX: usize = SYMBOL_ID_BYTES_MAX;
 /// spelling.
 pub const REVISION_PATTERN: &str = concat!(
     r"^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*",
-    r"|tree/[0-9a-f]{64}",
+    r"|tree/[0-9a-f]{16}\.[0-9]{1,20}",
     r"|stdlib/[a-z][a-z0-9_-]*@[^/?#]+",
     r"|[a-z][a-z0-9_-]*/[^/?#]+/(?:@[a-z0-9._-]+/)?[a-z0-9._-]+@[^/?#]+)$"
 );
@@ -34,8 +34,14 @@ const TREE_FORM: &str = "tree";
 /// Hex width of a SHA-1 commit id.
 const SHA1_HEX_BYTES: usize = 40;
 
-/// Hex width of a SHA-256 commit id and of a working tree digest.
+/// Hex width of a SHA-256 commit id.
 const SHA256_HEX_BYTES: usize = 64;
+
+/// Hex width of a tree revision's origin.
+const TREE_ORIGIN_HEX_BYTES: usize = 16;
+
+/// Most decimal digits of a tree revision's serial: a `u64` in decimal.
+const TREE_SERIAL_DIGITS_MAX: usize = 20;
 
 /// The field name a request carries a revision under, named by every refusal of one.
 pub const REVISION_FIELD: &str = "revision";
@@ -65,7 +71,7 @@ pub enum RevisionPoint<'a> {
     Reference(&'a str),
     /// One package or runtime release: the versionless owner and the release's version.
     Release(&'a SymbolOwner, &'a str),
-    /// The complete lowercase SHA-256 digest of one served working tree.
+    /// The `<origin>.<serial>` revision of one served working tree.
     Tree(&'a str),
 }
 
@@ -79,7 +85,8 @@ pub enum RevisionViolation {
     Structure,
     /// A git revision names neither a complete commit id nor a reference spelling.
     Reference,
-    /// A tree revision carries no complete lowercase SHA-256 digest.
+    /// A tree revision is not a 16-character lowercase hex origin and a decimal serial
+    /// joined by a dot.
     Digest,
     /// A release revision carries invalid or noncanonical release coordinates.
     Release,
@@ -119,16 +126,16 @@ impl Revision {
         Ok(Self(Point::Commit(id.to_owned())))
     }
 
-    /// The revision of one served working tree, by its complete digest.
+    /// The revision of one served working tree, `<origin>.<serial>`.
     ///
     /// # Errors
-    /// Returns `read_invalid` naming `revision` when `digest` is not a complete lowercase
-    /// SHA-256 digest.
-    pub fn tree(digest: &str) -> Result<Self, RiftError> {
-        if !is_hex(digest, SHA256_HEX_BYTES) {
+    /// Returns `read_invalid` naming `revision` when `revision` is not a 16-character
+    /// lowercase hex origin and a decimal serial joined by a dot.
+    pub fn tree(revision: &str) -> Result<Self, RiftError> {
+        if !is_tree_revision(revision) {
             return Err(RevisionViolation::Digest.error());
         }
-        Ok(Self(Point::Tree(digest.to_owned())))
+        Ok(Self(Point::Tree(revision.to_owned())))
     }
 
     /// The revision of one release of a package or runtime owner, as
@@ -162,7 +169,7 @@ impl Revision {
         let (form, body) = rest.split_once('/').ok_or(RevisionViolation::Structure)?;
         match form {
             GIT_FORM => git_point(body),
-            TREE_FORM if is_hex(body, SHA256_HEX_BYTES) => Ok(Point::Tree(body.to_owned())),
+            TREE_FORM if is_tree_revision(body) => Ok(Point::Tree(body.to_owned())),
             TREE_FORM => Err(RevisionViolation::Digest),
             _ => parse_release_owner(rest)
                 .map(|(owner, version)| Point::Release(owner, version))
@@ -250,6 +257,17 @@ pub fn is_commit_id(value: &str) -> bool {
     is_hex(value, SHA1_HEX_BYTES) || is_hex(value, SHA256_HEX_BYTES)
 }
 
+/// Whether `value` spells one working tree revision: a 16-character lowercase hex origin
+/// and a decimal serial of at most 20 digits, joined by a dot.
+#[must_use]
+pub fn is_tree_revision(value: &str) -> bool {
+    value.split_once('.').is_some_and(|(origin, serial)| {
+        is_hex(origin, TREE_ORIGIN_HEX_BYTES)
+            && (1..=TREE_SERIAL_DIGITS_MAX).contains(&serial.len())
+            && serial.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
 fn is_hex(value: &str, width: usize) -> bool {
     value.len() == width
         && value
@@ -296,14 +314,14 @@ impl schemars::JsonSchema for Revision {
             "minLength": 1,
             "maxLength": REVISION_BYTES_MAX,
             "pattern": REVISION_PATTERN,
-            "description": "One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<digest>` one served working tree. An answer names a commit, a release, or a tree, never a reference.",
+            "description": "One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.",
             "examples": [
                 "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1",
                 "rift://revision/git/main",
                 "rift://revision/cargo/crates.io/serde@1.0.228",
                 "rift://revision/npm/npmjs.org/@types/node@26.6.4",
                 "rift://revision/stdlib/cpython@3.12.9",
-                "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11"
+                "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123"
             ]
         })
     }

@@ -11,7 +11,7 @@ use rift_core::{SourceVisibility, SymbolId, TextFileInclusion};
 use rift_index::DatabaseName;
 use rift_index::{
     DatabasePool, LexicalIndexLimits, LexicalSearchIndex, LexicalStamp, PathChanges,
-    WorkspaceDatabase, WorkspaceIndex, WorkspaceIndexLimits, capture_digests,
+    WorkspaceDatabase, WorkspaceIndex, WorkspaceIndexLimits, capture_changes,
 };
 use rift_protocol::{
     configuration::HistoryConfiguration,
@@ -68,12 +68,13 @@ fn build(root: &Path) -> TestResult<ReadService> {
 }
 
 fn updated(previous: &ReadService, root: &Path) -> TestResult<ReadService> {
-    let observed = capture_digests(
+    let observed = capture_changes(
         root,
         WorkspaceIndexLimits::default(),
         &SourceVisibility::default(),
+        previous.workspace_index(),
     )?;
-    let changes = PathChanges::between(&previous.workspace_digests(), &observed);
+    let changes = observed.into_changes();
     if changes.is_empty() {
         return Err("fixture change must replace at least one path".into());
     }
@@ -335,14 +336,15 @@ fn assert_matches_cold(
     let cold = build(root)?;
     let (current_ids, current_names) = symbol_facts(root)?;
     assert_eq!(
-        incremental.workspace_digests(),
-        cold.workspace_digests(),
-        "incremental file digests must equal a cold build"
+        incremental.workspace_index().held_bytes(),
+        cold.workspace_index().held_bytes(),
+        "incremental file bytes must equal a cold build"
     );
-    let incremental_map: WorkspaceMap = incremental.workspace_map();
+    let mut incremental_map: WorkspaceMap = incremental.workspace_map();
+    let cold_map = cold.workspace_map();
+    incremental_map.revision = cold_map.revision.clone();
     assert_eq!(
-        incremental_map,
-        cold.workspace_map(),
+        incremental_map, cold_map,
         "incremental map must equal a cold build"
     );
     assert_eq!(
@@ -469,11 +471,11 @@ fn case_distinct_read_service_matches_cold_workspace_facts() -> TestResult {
 const STORED_FACT_QUERIES: &[&str] = &[
     "SELECT identity, path, kind, digest, byte_length, byte_offset, name, qualified_name, \
      identifier_terms, signature, documentation, file_content FROM lexical_documents ORDER BY identity",
-    "SELECT path, digest FROM lexical_files ORDER BY path",
+    "SELECT path FROM lexical_files ORDER BY path",
     "SELECT identity, digest, payload FROM documentation_sources ORDER BY identity",
     "SELECT identity, source, target, block FROM documentation_references ORDER BY identity",
     "SELECT id, payload FROM documentation_manifest ORDER BY id",
-    "SELECT tree_revision, corpus_revision, derivation_revision FROM lexical_index_state ORDER BY id",
+    "SELECT corpus_revision, derivation_revision FROM lexical_index_state ORDER BY id",
     "SELECT term, col, doc, cnt FROM lexical_documents_vocabulary ORDER BY term, col",
 ];
 

@@ -375,7 +375,11 @@ impl WorkspaceIndex {
             limits,
             language,
             text_inclusion.clone(),
-            cache,
+            (
+                cache,
+                crate::workspace::IndexLineage::detached(),
+                crate::workspace::ReadProof::default(),
+            ),
             None,
         )
     }
@@ -500,12 +504,20 @@ fn hold_revision_file(
             .cause(error)
             .error()
     })?;
+    let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let text_file = super::workspace::included_text_file(
         project_path,
         bytes,
         &context_path,
         limits,
         catalog_bytes,
+        (
+            rift_core::FileIdentity::Blob {
+                id: tree_file.blob(),
+                length,
+            },
+            tree_file.executable(),
+        ),
     )?;
     match class {
         ClassifiedPath::Source(provider) => {
@@ -560,10 +572,20 @@ mod tests {
         let provider =
             rift_syntax::registry::provider_for_extension("rs").ok_or("Rust provider")?;
         for (source, saved) in [(oldest, false), (previous, true), (latest, true)] {
+            fs::write(root.join("probe.rs"), source)?;
+            let id = rift_history::fixture::hash_object(root, "probe.rs");
+            let mut bytes = [0_u8; 20];
+            for (position, byte) in bytes.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&id[position * 2..position * 2 + 2], 16)?;
+            }
+            let identity = rift_core::FileIdentity::Blob {
+                id: rift_core::GitBlobId::from_bytes(bytes),
+                length: source.len() as u64,
+            };
             assert_eq!(
                 cache
                     .restore(
-                        rift_core::FileDigest::of(source.as_bytes()),
+                        identity.digest(None),
                         source,
                         (limits.syntax(), 0),
                         provider

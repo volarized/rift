@@ -617,7 +617,15 @@ pub(super) fn combined_revision<'a>(
         digest.update(revision.as_bytes());
         digest.update(b"\n");
     }
-    Revision::tree(&data_encoding::HEXLOWER.encode(&digest.finalize())).map(Some)
+    let digest = digest.finalize();
+    let mut serial = [0_u8; 8];
+    serial.copy_from_slice(&digest[8..16]);
+    Revision::tree(&format!(
+        "{}.{}",
+        data_encoding::HEXLOWER.encode(&digest[..8]),
+        u64::from_be_bytes(serial)
+    ))
+    .map(Some)
 }
 
 /// Names one combined answer by its normalized statement, language, retrieval selections,
