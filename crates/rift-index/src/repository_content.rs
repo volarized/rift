@@ -334,7 +334,9 @@ pub(crate) fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Con
     )?;
     if create {
         // The mode takes effect only while the file has no tables; an existing file keeps
-        // its mode until compaction rebuilds it.
+        // its mode until compaction rebuilds it. Reading the header waits out a concurrent
+        // opener that is creating the same file.
+        connection.busy_timeout(WRITE_WAIT)?;
         connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         enter_wal(&connection, WRITE_WAIT)?;
     }
