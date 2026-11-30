@@ -137,6 +137,67 @@ impl ModuleContext {
     }
 }
 
+/// One file's scope table, built ahead of the ordered pass under the whole remaining
+/// budget.
+struct EarlyScopes {
+    scopes: Scopes,
+    used: usize,
+}
+
+impl EarlyScopes {
+    /// A complete construction that used no more than what is left completes the same way
+    /// at this place in the ordered pass.
+    fn fits(&self, work: &Work) -> bool {
+        !work.exhausted && self.used <= work.budget.remaining()
+    }
+
+    fn charge(self, work: &mut Work) -> Arc<Scopes> {
+        work.budget = rift_core::LoopBudget::new(work.budget.remaining() - self.used);
+        Arc::new(self.scopes)
+    }
+}
+
+struct ParallelScopes;
+
+impl ParallelScopes {
+    /// Builds the scope tables of files without a held table across the worker pool.
+    /// The ordered pass charges each one in file order, and builds again in place any
+    /// table that did not complete here.
+    fn prepare(
+        files: &[&File<'_>],
+        previous: Option<&StaticReplay>,
+        work: &Work,
+    ) -> Vec<Option<EarlyScopes>> {
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+            if work.exhausted {
+                return Vec::new();
+            }
+            let budget = work.budget.remaining();
+            files
+                .par_iter()
+                .map(|file| {
+                    if previous.is_some_and(|previous| previous.holds_scopes_for(file)) {
+                        return None;
+                    }
+                    let mut local = Work::new(budget);
+                    let scopes = Scopes::new(file, &mut local)?;
+                    (!local.exhausted).then(|| EarlyScopes {
+                        scopes,
+                        used: budget - local.budget.remaining(),
+                    })
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            let _ = (files, previous, work);
+            Vec::new()
+        }
+    }
+}
+
 impl<'source> PackageModes<'source> {
     pub(super) fn new(
         namespace: &NamespaceInput<'_>,
@@ -195,20 +256,27 @@ impl<'source> PackageModes<'source> {
         let mut scopes = BTreeMap::new();
         let mut reused_scopes = 0;
         let mut module_syntax = std::collections::BTreeSet::new();
-        for file in files.values().filter(|file| {
-            matches!(
-                file.document.facts.language().name.as_str(),
-                "javascript" | "typescript"
-            )
-        }) {
+        let ecmascript = files
+            .values()
+            .filter(|file| {
+                matches!(
+                    file.document.facts.language().name.as_str(),
+                    "javascript" | "typescript"
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut prepared = ParallelScopes::prepare(&ecmascript, previous, work).into_iter();
+        for file in ecmascript {
+            let early = prepared.next().flatten();
             if file.facts.has_javascript_module_syntax() {
                 module_syntax.insert(file.document.path.as_str());
             }
             let prior = previous.and_then(|previous| previous.scopes_for(file, work));
             reused_scopes += usize::from(prior.is_some());
-            let scope = match prior {
-                Some(scope) => Arc::clone(scope),
-                None => Arc::new(Scopes::new(file, work)?),
+            let scope = match (prior, early) {
+                (Some(scope), _) => Arc::clone(scope),
+                (None, Some(early)) if early.fits(work) => early.charge(work),
+                (None, _) => Arc::new(Scopes::new(file, work)?),
             };
             scopes.insert(file.document.path.as_str(), scope);
         }

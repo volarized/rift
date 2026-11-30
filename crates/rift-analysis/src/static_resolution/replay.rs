@@ -1892,6 +1892,18 @@ impl StaticReplay {
         (scopes, bytes)
     }
 
+    /// Whether a held scope table matches the file, before its work is checked.
+    pub(super) fn holds_scopes_for(&self, file: &File<'_>) -> bool {
+        let path = file.document.path;
+        self.scopes.contains_key(path)
+            && Scopes::reusable(file)
+            && self
+                .sources
+                .get(path)
+                .and_then(Option::as_ref)
+                .is_some_and(|source| source.same_syntax_and_content(file.document))
+    }
+
     pub(super) fn scopes_for(&self, file: &File<'_>, work: &mut Work) -> Option<&Arc<Scopes>> {
         let path = file.document.path;
         let scopes = self.scopes.get(path)?;
