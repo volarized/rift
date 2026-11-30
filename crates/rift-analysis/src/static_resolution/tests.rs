@@ -855,7 +855,11 @@ const WORK_MAX: usize = 10_000;
 /// sweep visits each order of magnitude about twenty times instead of every value.
 fn swept_budgets() -> impl Iterator<Item = usize> {
     std::iter::successors(Some(0_usize), |&budget| {
-        Some(if budget < 64 { budget + 1 } else { budget + budget / 8 })
+        Some(if budget < 64 {
+            budget + 1
+        } else {
+            budget + budget / 8
+        })
     })
     .take_while(|&budget| budget < WORK_MAX)
 }
