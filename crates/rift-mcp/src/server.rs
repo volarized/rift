@@ -888,10 +888,12 @@ impl ResolvedWorkspace {
     /// The answer carries the `stale_index` warning `reason` renders for `captured`
     /// whenever `moved` names something the warning can report.
     ///
+    /// In a Git workspace a recorded rebuild failure becomes the refusal a current-tree
+    /// read raises; a read of committed revisions alone still answers.
+    ///
     /// # Errors
     ///
-    /// Returns a configuration refusal or reports that the current Git generation
-    /// is unavailable.
+    /// Returns a configuration refusal.
     fn stale(
         published: Arc<PublishedWorkspace>,
         captured: &WorkspaceDigests,
@@ -901,16 +903,12 @@ impl ResolvedWorkspace {
         capture_elapsed: Duration,
     ) -> Result<Self, ToolFailure> {
         published.configuration.accepted_for_tool(phase)?;
-        if published.reads.has_git_repository() {
-            let refusal = match reason {
-                StaleIndexReason::RebuildFailed(failure) => Arc::clone(&failure.error),
-                _ => Arc::new(
-                    errors::server::read_unavailable()
-                        .operation("current workspace read")
-                        .detail("the requested Git workspace generation has not been published")
-                        .error(),
-                ),
-            };
+        // A Git workspace never serves a snapshot a recorded rebuild failure left behind as
+        // its current tree. A tree that keeps moving still answers from the last publication.
+        if published.reads.has_git_repository()
+            && let StaleIndexReason::RebuildFailed(failure) = reason
+        {
+            let refusal = Arc::clone(&failure.error);
             return Ok(Self {
                 published,
                 verified_current: false,
@@ -3772,7 +3770,8 @@ impl RiftMcp {
         phase: wire::ErrorPhase,
         deadline: RequestDeadline,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
-        let resolved = self.published_for_revisions(phase, deadline).await?;
+        // The reconciliation future is large; boxing it keeps every caller's future small.
+        let resolved = Box::pin(self.published_for_revisions(phase, deadline)).await?;
         if let Some(refusal) = &resolved.current_tree_refusal {
             return refusal.as_ref().mcp().tool_failure(phase).fail();
         }
@@ -7671,7 +7670,7 @@ done
         tool: &'static str,
     ) -> TestResult<CallToolResult> {
         let (_directory, server) = Box::pin(fixture()).await?;
-        search_after_population(&server, "beacon").await?;
+        Box::pin(search_after_population(&server, "beacon")).await?;
         let (server_transport, client_transport) = tokio::io::duplex(16 * 1024);
         let server_task = tokio::spawn(async move {
             let service = server
@@ -8647,12 +8646,12 @@ done
 
     #[tokio::test]
     async fn a_shared_git_workspace_refuses_a_read_behind_the_observed_epoch() -> TestResult {
-        git_workspace_refuses_outdated_read(false).await
+        Box::pin(git_workspace_refuses_outdated_read(false)).await
     }
 
     #[tokio::test]
     async fn a_git_workspace_served_from_memory_still_refuses_an_outdated_read() -> TestResult {
-        git_workspace_refuses_outdated_read(true).await
+        Box::pin(git_workspace_refuses_outdated_read(true)).await
     }
 
     async fn git_workspace_refuses_outdated_read(block_shared_store: bool) -> TestResult {
