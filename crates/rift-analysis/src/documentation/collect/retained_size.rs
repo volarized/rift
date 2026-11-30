@@ -75,8 +75,14 @@ impl GetSize for CachedSource {
         bytes = bytes.saturating_add(field);
         let (field, tracker) = self.facts.get_heap_size_with_tracker(tracker);
         bytes = bytes.saturating_add(field);
+        let (field, tracker) = match &self.prepared {
+            Some(prepared) => prepared.retained_material(tracker),
+            None => (0, tracker),
+        };
         (
-            bytes.saturating_add(2 * std::mem::size_of::<usize>()),
+            bytes
+                .saturating_add(field)
+                .saturating_add(2 * std::mem::size_of::<usize>()),
             tracker,
         )
     }

@@ -149,6 +149,99 @@ async fn static_javascript_finds_a_path_around_the_ranked_middle_step() -> TestR
     Ok(())
 }
 
+#[tokio::test]
+async fn static_rust_finds_a_flow_across_a_renamed_path_dependency() -> TestResult {
+    let app_path = "app/src/lib.rs";
+    let stage_path = "stage/src/lib.rs";
+    let files = [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"app\", \"stage\"]\nresolver = \"3\"\n\
+             [workspace.package]\nedition = \"2024\"\n\
+             [workspace.dependencies]\nworker = { path = \"stage\", package = \"flow-stage\" }\n",
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"flow-app\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
+             [dependencies]\nworker.workspace = true\n",
+        ),
+        (
+            "stage/Cargo.toml",
+            "[package]\nname = \"flow-stage\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n[[package]]\nname = \"flow-app\"\nversion = \"0.1.0\"\n\
+             dependencies = [\"flow-stage\"]\n[[package]]\nname = \"flow-stage\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            app_path,
+            "use worker::middle;\npub fn entry() { middle(); }",
+        ),
+        (
+            stage_path,
+            "pub fn middle() { finish(\"zebraquartz\"); }\nfn finish(_value: &str) {}",
+        ),
+    ];
+    let (_fixture, client, task) = served_workspace(&files, None).await?;
+    let entry = captured_seed(&client, "entry", app_path).await?;
+    let middle = captured_seed(&client, "middle", stage_path).await?;
+    let finish = captured_seed(&client, "finish", stage_path).await?;
+    let answer = query_after_population(&client, &flows("")).await?;
+    assert_steps(
+        &answer,
+        &[
+            (0, entry.as_str()),
+            (1, middle.as_str()),
+            (2, finish.as_str()),
+        ],
+    )?;
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn static_javascript_finds_a_flow_across_a_workspace_dependency() -> TestResult {
+    let caller_path = "flow.mjs";
+    let callee_path = "packages/stage/index.mjs";
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"top","private":true,"workspaces":["packages/*"],
+                "dependencies":{"@fixture/stage":"workspace:*"}}"#,
+        ),
+        (
+            "packages/stage/package.json",
+            r#"{"name":"@fixture/stage","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+        ),
+        (
+            caller_path,
+            "import { middle } from '@fixture/stage'; export function entry() { middle(); }",
+        ),
+        (
+            callee_path,
+            "export function middle() { finish(\"zebraquartz\"); }\nfunction finish(value) { return value; }",
+        ),
+    ];
+    let (_fixture, client, task) = served_workspace(&files, None).await?;
+    let entry = captured_seed(&client, "entry", caller_path).await?;
+    let middle = captured_seed(&client, "middle", callee_path).await?;
+    let finish = captured_seed(&client, "finish", callee_path).await?;
+    let answer = query_after_population(&client, &flows("")).await?;
+    assert_steps(
+        &answer,
+        &[
+            (0, entry.as_str()),
+            (1, middle.as_str()),
+            (2, finish.as_str()),
+        ],
+    )?;
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
 async fn assert_javascript_evidence(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
 ) -> TestResult {

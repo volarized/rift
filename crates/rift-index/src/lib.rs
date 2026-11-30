@@ -13,6 +13,9 @@ mod lazy_database;
 mod lexical;
 mod located_syntax_element;
 mod producer;
+mod repository_content;
+pub mod repository_generation;
+pub(crate) mod repository_lexical;
 mod semantic;
 mod trigram_store;
 
@@ -63,8 +66,9 @@ pub use workspace::{
     capture_digests_with_languages, capture_digests_with_languages_cancellable,
     capture_selected_paths_cancellable,
     capture_visible_digests_retaining_with_languages_cancellable,
-    capture_visible_digests_with_languages_cancellable, declaration_identity, relative_path,
-    source_line_matches, symbol_matches, text_line_matches, validate_project_owner,
+    capture_visible_digests_with_languages_cancellable,
+    capture_visible_file_states_retaining_with_languages_cancellable, declaration_identity,
+    relative_path, source_line_matches, symbol_matches, text_line_matches, validate_project_owner,
 };
 
 /// Compile-time marker for index-layer ownership.

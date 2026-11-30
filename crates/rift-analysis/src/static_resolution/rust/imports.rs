@@ -1,0 +1,322 @@
+//! Rust import and placed alias tables resolved against a complete captured namespace.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+
+use get_size2::{GetSize, GetSizeTracker};
+use rift_core::{LoopBudget, ProjectPath};
+use rift_protocol::read::SymbolKind;
+use rift_protocol::{retained_arc_material, retained_map_material};
+use rift_syntax::{ByteRange, StaticBindingKind};
+
+use super::{Binding, File, Namespaces, Target, Work, insert, is_type_binding};
+
+#[derive(Debug, Default)]
+pub(in crate::static_resolution) struct Imports {
+    pub(super) named: BTreeMap<Vec<String>, Option<Export>>,
+    pub(super) globs: BTreeMap<ProjectPath, Vec<Glob>>,
+    aliases: Box<[Alias]>,
+    used: usize,
+    complete: bool,
+    bytes: OnceLock<usize>,
+}
+
+#[derive(Debug)]
+pub(super) struct Export {
+    pub(super) module: Vec<String>,
+    pub(super) target: Vec<String>,
+    pub(super) visibility: Option<String>,
+    pub(super) file: ProjectPath,
+    pub(super) written: ByteRange,
+}
+
+#[derive(Debug)]
+pub(super) struct Glob {
+    pub(super) range: ByteRange,
+    pub(super) scope: ByteRange,
+}
+
+#[derive(Debug)]
+struct Alias {
+    path: Vec<String>,
+    file: ProjectPath,
+    ordinal: usize,
+}
+
+impl Imports {
+    pub(super) fn prepare<'source>(
+        namespaces: &mut Namespaces<'source>,
+        files: &BTreeMap<&'source str, File<'source>>,
+        work: &mut Work,
+        previous: Option<&Arc<Self>>,
+    ) -> Option<(Arc<Self>, bool)> {
+        let before = work.budget.remaining();
+        if let Some(previous) = previous
+            .filter(|previous| previous.complete && !work.exhausted && previous.used <= before)
+            && let Some(aliases) = previous.bind_aliases(files)
+        {
+            work.budget = LoopBudget::new(before.saturating_sub(previous.used));
+            Self::apply_aliases(namespaces, aliases);
+            return Some((Arc::clone(previous), true));
+        }
+        let mut imports = Self::default();
+        imports.index_exports(namespaces, files, work)?;
+        imports.aliases = Self::index_aliases(namespaces, files, work)?;
+        Self::apply_aliases(namespaces, imports.bind_aliases(files)?);
+        imports.complete = !work.exhausted;
+        imports.used = before.saturating_sub(work.budget.remaining());
+        Some((Arc::new(imports), false))
+    }
+
+    fn bind_aliases<'source>(
+        &self,
+        files: &BTreeMap<&'source str, File<'source>>,
+    ) -> Option<Vec<(&[String], Target<'source>)>> {
+        self.aliases
+            .iter()
+            .map(|alias| {
+                let file = files.get(alias.file.as_str())?.document;
+                let symbol = file.facts.symbols().get(alias.ordinal)?;
+                Some((alias.path.as_slice(), Target { file, symbol }))
+            })
+            .collect()
+    }
+
+    fn apply_aliases<'source>(
+        namespaces: &mut Namespaces<'source>,
+        aliases: Vec<(&[String], Target<'source>)>,
+    ) {
+        for (path, target) in aliases {
+            if target.symbol.kinds.contains(&SymbolKind::Type) || target.symbol.kind == "module" {
+                insert(&mut namespaces.types, path.to_vec(), target);
+            } else {
+                insert(&mut namespaces.values, path.to_vec(), target);
+            }
+        }
+    }
+
+    pub(in crate::static_resolution) fn retained_size<T: GetSizeTracker>(
+        &self,
+        tracker: T,
+    ) -> (usize, T) {
+        let (named, tracker) =
+            retained_map_material(&self.named, tracker, |entry, tracker| match entry {
+                Some(entry) => entry.retained_size(tracker),
+                None => (0, tracker),
+            });
+        let (globs, tracker) = retained_map_material(&self.globs, tracker, |entries, tracker| {
+            (
+                entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Glob>()),
+                tracker,
+            )
+        });
+        self.aliases.iter().fold(
+            (
+                named
+                    .saturating_add(globs)
+                    .saturating_add(std::mem::size_of_val(self.aliases.as_ref())),
+                tracker,
+            ),
+            |(bytes, tracker), alias| {
+                let (path, tracker) = alias.path.get_heap_size_with_tracker(tracker);
+                let (file, tracker) = alias.file.get_heap_size_with_tracker(tracker);
+                (bytes.saturating_add(path).saturating_add(file), tracker)
+            },
+        )
+    }
+
+    pub(in crate::static_resolution) fn measured_size(self: &Arc<Self>) -> Option<usize> {
+        (self.complete && self.used > 0).then(|| {
+            *self.bytes.get_or_init(|| {
+                retained_arc_material(self, get_size2::StandardTracker::new(), Self::retained_size)
+                    .0
+            })
+        })
+    }
+
+    fn index_exports<'source>(
+        &mut self,
+        namespaces: &Namespaces<'source>,
+        files: &BTreeMap<&'source str, File<'source>>,
+        work: &mut Work,
+    ) -> Option<()> {
+        for file in files
+            .values()
+            .filter(|file| file.document.facts.language().name == "rust")
+        {
+            for imported in file.facts.rust_uses() {
+                if !work.charge() {
+                    return None;
+                }
+                if file.conditional(imported.range, work) {
+                    continue;
+                }
+                if imported.glob {
+                    self.globs
+                        .entry(file.document.path.clone())
+                        .or_default()
+                        .push(Glob {
+                            range: imported.range,
+                            scope: imported.scope,
+                        });
+                    continue;
+                }
+                let Some(module) = namespaces
+                    .module(file, imported.range.start, work)
+                    .map(<[String]>::to_vec)
+                else {
+                    continue;
+                };
+                let namespace = namespaces.files.get(file.document.path.as_str())?;
+                let scope = namespace
+                    .inline
+                    .iter()
+                    .find(|(_, path)| path.as_slice() == module.as_slice())
+                    .and_then(|(symbol, _)| symbol.body_range)
+                    .unwrap_or(crate::analyzer::namespace::rust_file_scope(
+                        file.document.source,
+                    )?);
+                if imported.scope != scope {
+                    continue;
+                }
+                let Some(binding) = file.facts.bindings().iter().find(|binding| work.charge() && matches!(binding.kind, StaticBindingKind::RustUse { path } if path == imported.range)) else { continue; };
+                let mut path = module.clone();
+                path.push(file.text(binding.name)?.to_owned());
+                let Some(parts) = file.use_parts(imported.range, work) else {
+                    if work.exhausted {
+                        return None;
+                    }
+                    // A use path outside the resolver stays unresolved for this site.
+                    continue;
+                };
+                let parts = parts.iter().map(String::as_str).collect::<Vec<_>>();
+                // A first segment naming no item of the module starts at a dependency
+                // crate, as `std`, `core` and `alloc` do (the extern prelude).
+                let external = parts.first().is_some_and(|head| {
+                    matches!(*head, "std" | "core" | "alloc")
+                        || (!matches!(*head, "crate" | "self" | "super") && parts.len() > 1 && {
+                            let mut local = module.clone();
+                            local.push((*head).to_owned());
+                            !namespaces.types.contains_key(&local)
+                                && !namespaces.values.contains_key(&local)
+                                && matches!(
+                                    file.binding(head, imported.range.start, is_type_binding, work),
+                                    Binding::Missing
+                                )
+                        })
+                });
+                let target = if external {
+                    parts.iter().map(|part| (*part).to_owned()).collect()
+                } else {
+                    let Some(target) =
+                        namespaces.absolute_path(file, imported.range.start, &parts, work)
+                    else {
+                        continue;
+                    };
+                    target
+                };
+                let visibility = imported
+                    .visibility
+                    .and_then(|range| file.text(range))
+                    .map(str::to_owned);
+                insert(
+                    &mut self.named,
+                    path,
+                    Export {
+                        module,
+                        target,
+                        visibility,
+                        file: file.document.path.clone(),
+                        written: imported.range,
+                    },
+                );
+            }
+        }
+        Some(())
+    }
+
+    fn index_aliases<'source>(
+        namespaces: &Namespaces<'source>,
+        files: &BTreeMap<&'source str, File<'source>>,
+        work: &mut Work,
+    ) -> Option<Box<[Alias]>> {
+        let mut aliases = Vec::new();
+        let mut declarations = BTreeMap::new();
+        for file in files
+            .values()
+            .filter(|file| file.document.facts.language().name == "rust")
+        {
+            for (ordinal, symbol) in file.document.facts.symbols().iter().enumerate() {
+                if !work.charge() {
+                    return None;
+                }
+                let target = Target {
+                    file: file.document,
+                    symbol,
+                };
+                // A declaration in a module only an inactive or unknown configuration
+                // admits is never an alias endpoint.
+                if symbol.kind == "impl_item"
+                    || file.conditional(symbol.item_range, work)
+                    || namespaces
+                        .module_at(file.document.path.as_str(), symbol.item_range.start, work)
+                        .is_none()
+                {
+                    continue;
+                }
+                let identity = rift_core::symbol_identity(
+                    "rust",
+                    file.document.placement.identity_path(),
+                    &symbol.qualified_name,
+                );
+                declarations
+                    .entry(identity)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some((target, ordinal)));
+            }
+        }
+        for file in files
+            .values()
+            .filter(|file| file.document.facts.language().name == "rust")
+        {
+            for alias in file.document.placement.aliases() {
+                if !work.charge() {
+                    return None;
+                }
+                let Some((target, ordinal)) =
+                    declarations.get(&alias.target_identity).copied().flatten()
+                else {
+                    continue;
+                };
+                let path = rift_protocol::identity::SymbolIdentity::parse(alias.identity.as_str())
+                    .ok()?
+                    .qualified_path()
+                    .to_vec();
+                aliases.push(Alias {
+                    path,
+                    file: target.file.path.clone(),
+                    ordinal,
+                });
+            }
+        }
+        Some(aliases.into_boxed_slice())
+    }
+}
+
+impl Export {
+    fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (module, tracker) = self.module.get_heap_size_with_tracker(tracker);
+        let (target, tracker) = self.target.get_heap_size_with_tracker(tracker);
+        let (visibility, tracker) = self.visibility.get_heap_size_with_tracker(tracker);
+        let (file, tracker) = self.file.get_heap_size_with_tracker(tracker);
+        (
+            module
+                .saturating_add(target)
+                .saturating_add(visibility)
+                .saturating_add(file),
+            tracker,
+        )
+    }
+}

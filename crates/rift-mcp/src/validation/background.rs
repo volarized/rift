@@ -9,7 +9,7 @@ use rift_error::errors;
 use rift_index::capture_visible_digests_with_languages_cancellable;
 use rift_index::{
     LastCapture, PathChange, PathChanges,
-    capture_visible_digests_retaining_with_languages_cancellable,
+    capture_visible_file_states_retaining_with_languages_cancellable,
 };
 use rift_protocol::configuration::ServerConfiguration;
 use rift_server::RiftError;
@@ -165,7 +165,7 @@ impl BackgroundValidation {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let (digests, visible) =
-                        capture_visible_digests_retaining_with_languages_cancellable(
+                        capture_visible_file_states_retaining_with_languages_cancellable(
                             &root,
                             current.configuration.index_limits(limits)?,
                             &current.configuration.source_visibility(),
@@ -947,7 +947,7 @@ mod tests {
             limits,
             super::super::ConfigurationState::accept(directory.path()),
             0,
-            rift_index::WorkspaceContentCache::default(),
+            &rift_index::WorkspaceContentCache::default(),
         )?;
         let preparation = Arc::get_mut(&mut current)
             .expect("fixture owns the empty publication")
@@ -1321,7 +1321,10 @@ mod tests {
         let current = context.published.read().await.snapshot().0;
         let policy = current.source_policy.as_ref().ok_or("source policy")?;
         assert_eq!(current.visible_digests.iter().count(), RAW_FILES + 2);
-        assert_eq!(current.visible_digests.as_ref(), &policy.visible_digests()?);
+        assert_eq!(
+            current.visible_digests.as_ref(),
+            &policy.visible_file_states_cancellable(&|| false)?
+        );
         let mut background = BackgroundValidation::new(&ServerConfiguration::default());
         for _ in 0..2 {
             background.deadline = Instant::now();
@@ -1342,7 +1345,10 @@ mod tests {
                 &current
             ));
         }
-        assert_eq!(current.visible_digests.as_ref(), &policy.visible_digests()?);
+        assert_eq!(
+            current.visible_digests.as_ref(),
+            &policy.visible_file_states_cancellable(&|| false)?
+        );
         Ok(())
     }
 
@@ -1395,7 +1401,7 @@ mod tests {
                         _ => unreachable!("three fixture operations"),
                     }
                 }
-                let expected = policy.visible_digests()?;
+                let expected = policy.visible_file_states_cancellable(&|| false)?;
                 let current = tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
                         let changed = validation.changed.notified();

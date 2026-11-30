@@ -3,13 +3,15 @@
 use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use rift_core::constants::RIFT_STATE_DIRECTORY;
+use rift_core::constants::{INDEX_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY};
 use rift_error::{RiftError, errors};
 use rift_tracing::Held;
 
-use crate::database::{StoreFiller, StoreReader, create_schema};
+use crate::database::{StoreFiller, StoreReader, create_schema, drop_scope, has_scope};
 use crate::lock::{FILL_LOCK_NAME, LIVE_LOCK_NAME, lock_live, open_lock};
+use crate::namespace::Namespace;
 
 /// The folder inside the common git directory that holds every store file:
 /// `.rift`, the spelling of every Rift state directory.
@@ -34,6 +36,7 @@ pub struct StoreLocation {
     folder: PathBuf,
     fallback: Option<PathBuf>,
     revision: String,
+    shared: bool,
 }
 
 impl StoreLocation {
@@ -44,6 +47,7 @@ impl StoreLocation {
             folder: common_git_directory.join(STORE_FOLDER_NAME),
             fallback: None,
             revision: revision.to_owned(),
+            shared: false,
         }
     }
 
@@ -54,6 +58,47 @@ impl StoreLocation {
             folder: state.to_owned(),
             fallback: None,
             revision: revision.to_owned(),
+            shared: false,
+        }
+    }
+
+    /// The history scope in the common Git directory's repository index.
+    #[must_use]
+    pub fn repository(common_git_directory: &Path, revision: &str) -> Self {
+        Self {
+            shared: true,
+            ..Self::new(common_git_directory, revision)
+        }
+    }
+
+    /// The history scope in a worktree fallback index.
+    #[must_use]
+    pub fn repository_worktree(state: &Path, revision: &str) -> Self {
+        Self {
+            shared: true,
+            ..Self::in_worktree_state(state, revision)
+        }
+    }
+
+    /// Whether an existing database already contains this history scope.
+    ///
+    /// # Errors
+    /// Returns a database error when an existing repository index cannot be read.
+    pub fn has_scope(&self) -> Result<bool, RiftError> {
+        let path = self.database();
+        if !path.try_exists().map_err(|e| {
+            errors::history_store::folder()
+                .operation("locate history database")
+                .path(&path)
+                .detail(e)
+                .error()
+        })? {
+            return Ok(false);
+        }
+        if self.shared {
+            has_scope(&path, &self.revision)
+        } else {
+            Ok(true)
         }
     }
 
@@ -90,19 +135,34 @@ impl StoreLocation {
                 )
             });
         let fallback = self.fallback.as_ref().filter(|_| denied)?;
-        Some(Self::in_worktree_state(fallback, &self.revision))
+        Some(Self {
+            shared: self.shared,
+            ..Self::in_worktree_state(fallback, &self.revision)
+        })
     }
 
     /// The path of `revision`'s file carrying `suffix`.
     fn file(&self, revision: &str, suffix: &str) -> PathBuf {
         self.folder
-            .join(format!("{STORE_FILE_PREFIX}{revision}{suffix}"))
+            .join(format!("{}{revision}{suffix}", self.prefix()))
     }
 
-    /// The database file this location's revision fills.
+    const fn prefix(&self) -> &'static str {
+        if self.shared {
+            "history-"
+        } else {
+            STORE_FILE_PREFIX
+        }
+    }
+
+    /// The physical database holding this location's history scope.
     #[must_use]
     pub fn database(&self) -> PathBuf {
-        self.file(&self.revision, DATABASE_SUFFIX)
+        if self.shared {
+            self.folder.join(INDEX_DATABASE_FILE_NAME)
+        } else {
+            self.file(&self.revision, DATABASE_SUFFIX)
+        }
     }
 }
 
@@ -157,7 +217,8 @@ impl SweptRevisions {
 pub struct HistoryStore {
     location: StoreLocation,
     fallback: Option<WorktreeFallback>,
-    _live: Held<File>,
+    scope: Namespace,
+    live: Arc<Held<File>>,
 }
 
 impl HistoryStore {
@@ -197,11 +258,15 @@ impl HistoryStore {
                 .error()
         })?;
         let live = lock_live(&location.file(&location.revision, LIVE_LOCK_SUFFIX))?;
-        create_schema(&location.database())?;
+        let scope = create_schema(
+            &location.database(),
+            location.shared.then_some(location.revision.as_str()),
+        )?;
         Ok(Self {
             location: location.clone(),
             fallback: None,
-            _live: live,
+            scope,
+            live: Arc::new(live),
         })
     }
 
@@ -222,7 +287,7 @@ impl HistoryStore {
     /// Opens read connections to this store.
     #[must_use]
     pub fn reader(&self) -> StoreReader {
-        StoreReader::new(self.location.database())
+        StoreReader::new(self.location.database(), self.scope, Arc::clone(&self.live))
     }
 
     /// Takes the fill lock and a write connection, or `None` while another
@@ -251,7 +316,13 @@ impl HistoryStore {
             .lifelong()
             .try_acquire(|| lock.try_lock().map(|()| lock))
         {
-            Ok(fill) => StoreFiller::open(&self.location.database(), fill).map(Some),
+            Ok(fill) => StoreFiller::open(
+                &self.location.database(),
+                fill,
+                self.scope,
+                Arc::clone(&self.live),
+            )
+            .map(Some),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(source)) => errors::history_store::folder()
                 .operation("lock fill")
@@ -261,11 +332,9 @@ impl HistoryStore {
         }
     }
 
-    /// Deletes the files of every other derivation revision whose live lock no
-    /// server holds: a server of that build holds it shared for as long as it
-    /// runs. A revision's files go only while this sweep holds its live lock
-    /// exclusively, and the live lock file goes last, so a server opening that
-    /// revision meanwhile finds its path moved and locks the new file.
+    /// Drops each other released derivation in this layout while holding its live lock
+    /// exclusively. In the repository index this removes only the scope's own tables.
+    /// A standalone location sweeps the files belonging to its released revisions.
     ///
     /// # Errors
     ///
@@ -293,7 +362,7 @@ impl HistoryStore {
             })?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(revision) = name
-                .strip_prefix(STORE_FILE_PREFIX)
+                .strip_prefix(self.location.prefix())
                 .and_then(|rest| rest.strip_suffix(LIVE_LOCK_SUFFIX))
             else {
                 continue;
@@ -319,11 +388,20 @@ impl HistoryStore {
                 return;
             }
         };
-        let mut files: Vec<PathBuf> = std::iter::once(DATABASE_SUFFIX)
-            .chain(DATABASE_COMPANION_SUFFIXES)
-            .chain([FILL_LOCK_SUFFIX])
-            .map(|suffix| self.location.file(revision, suffix))
-            .collect();
+        let mut files = Vec::new();
+        if self.location.shared {
+            if let Err(error) = drop_scope(&self.location.database(), revision) {
+                swept.failures.push(error);
+                return;
+            }
+        } else {
+            files.extend(
+                std::iter::once(DATABASE_SUFFIX)
+                    .chain(DATABASE_COMPANION_SUFFIXES)
+                    .map(|suffix| self.location.file(revision, suffix)),
+            );
+        }
+        files.push(self.location.file(revision, FILL_LOCK_SUFFIX));
         files.push(live.to_owned());
         for file in files {
             if let Err(failure) = remove_released(&file) {

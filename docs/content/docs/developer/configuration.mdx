@@ -1088,7 +1088,7 @@ The history provider fills the [history store](/docs/developer/architecture#hist
 background, and the configuration allows you to describe:
 
 - `strategy` - which revisions the store holds: `everything`, the newest first-parent commits of
-  every live worktree, or `selective`, the releases `releases` names
+  the default branch and changes in live worktrees, or `selective`, the releases `releases` names
 - `releases` - tag names or tag patterns such as `v1.*`, at most 64, which `selective` requires and
   no other strategy accepts. A pattern that does not compile as a glob, such as the unclosed class
   `v[1`, is refused

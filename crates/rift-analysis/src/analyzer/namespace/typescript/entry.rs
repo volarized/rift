@@ -38,33 +38,50 @@ enum Presence {
 /// The state of each package path: the captured files, and the path observations whose
 /// absent keys stay unknown. A selection without an observation never proves absence.
 pub(crate) struct PackageFiles<'input> {
-    captured: BTreeSet<&'input str>,
+    captured: BTreeSet<(&'input str, Option<usize>)>,
     observed: Option<&'input BTreeMap<ObservationPath, Option<ArchiveMemberKind>>>,
 }
 
 impl<'input> PackageFiles<'input> {
     pub(crate) fn captured(input: &NamespaceInput<'input>) -> Self {
+        Self::from_sources(input.files(), input.context_sources(), input.build_paths())
+    }
+
+    fn from_sources(
+        sources: &[PackageSource<'input>],
+        context: &[PackageSource<'input>],
+        observed: Option<&'input BTreeMap<ObservationPath, Option<ArchiveMemberKind>>>,
+    ) -> Self {
         Self {
-            captured: input
-                .files()
+            captured: sources
                 .iter()
-                .chain(input.context_sources())
-                .map(|source| source.path().as_str())
+                .map(|source| (source.path().as_str(), Some(source.text().len())))
+                .chain(context.iter().map(|source| (source.path().as_str(), None)))
                 .collect(),
-            observed: input.build_paths(),
+            observed,
         }
     }
 
+    /// Context-only files establish presence, but cannot supply a selected source's bytes.
+    pub(super) fn contains_source(&self, path: &ProjectPath, bytes: usize) -> bool {
+        self.captured.contains(&(path.as_str(), Some(bytes)))
+    }
+
     fn presence(&self, path: &str) -> Presence {
-        if self.captured.contains(path) {
+        if self
+            .captured
+            .range((path, None)..)
+            .next()
+            .is_some_and(|(candidate, _)| *candidate == path)
+        {
             return Presence::File;
         }
         let folder = format!("{path}/");
         if self
             .captured
-            .range(folder.as_str()..)
+            .range((folder.as_str(), None)..)
             .next()
-            .is_some_and(|captured| captured.starts_with(&folder))
+            .is_some_and(|(captured, _)| captured.starts_with(&folder))
         {
             return Presence::NoFile;
         }
@@ -473,4 +490,43 @@ fn requested_paths(paths: impl Iterator<Item = String>) -> Vec<ObservationPath> 
         .into_iter()
         .map(ObservationPath)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PackageFiles, PackageSource, Presence, ProjectPath};
+
+    #[test]
+    fn indexed_sources_match_path_and_byte_length_for_every_capture() {
+        let path = ProjectPath::new("lib/file.ts").expect("source path");
+        let metadata = ProjectPath::new("lib/package.json").expect("metadata path");
+        let missing = ProjectPath::new("lib/other.ts").expect("missing path");
+        let sources = [
+            PackageSource::new(&path, "one"),
+            PackageSource::new(&path, "fives"),
+            PackageSource::new(&path, "one"),
+        ];
+        let context = [
+            PackageSource::new(&metadata, "{}"),
+            PackageSource::new(&path, "duplicate context"),
+        ];
+        let files = PackageFiles::from_sources(&sources, &context, None);
+        for path in [&path, &metadata, &missing] {
+            for length in 0..=17 {
+                assert_eq!(
+                    files.contains_source(path, length),
+                    sources
+                        .iter()
+                        .any(|source| source.path() == path && source.text().len() == length),
+                    "{path} of length {length}"
+                );
+            }
+        }
+        assert!(matches!(files.presence(metadata.as_str()), Presence::File));
+        assert!(matches!(files.presence("lib"), Presence::NoFile));
+        assert!(matches!(
+            files.presence(missing.as_str()),
+            Presence::Unknown
+        ));
+    }
 }

@@ -192,7 +192,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<(Target<'source>, MemberMode)> {
         let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
-        let symbol = *scopes.classes.resolve(position, position.checked_add(1)?)?;
+        let symbol = scopes.class(file, position, position.checked_add(1)?)?;
         let class = Target {
             file: file.document,
             symbol,
@@ -204,7 +204,7 @@ impl<'source> Index<'source> {
         {
             return None;
         }
-        let mut mode = file.javascript_member_mode(class, position, &scopes.definitions, work)?;
+        let mut mode = file.javascript_member_mode(class, position, scopes, work)?;
 
         if scopes
             .blocks
@@ -311,7 +311,7 @@ impl<'source> Index<'source> {
             start: object.end,
             end: object.end,
         };
-        for symbol in file.by_range.range(names).filter_map(|(_, symbol)| *symbol) {
+        for symbol in file.symbols_in_range(names) {
             if !work.charge() {
                 return None;
             }
@@ -746,7 +746,7 @@ impl<'source> File<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let mut found = None;
-        for &symbol in self.by_qualified_name.get(name)? {
+        for symbol in self.named(name) {
             if !work.charge() {
                 return None;
             }
@@ -775,7 +775,7 @@ impl<'source> File<'source> {
         // A member assigned through `this` is another facet of a declared member (D38); it
         // stands for the member only when nothing declares it.
         let mut assigned: Option<Target<'source>> = None;
-        for &symbol in self.by_qualified_name.get(name)? {
+        for symbol in self.named(name) {
             if !work.charge() {
                 return None;
             }
@@ -823,10 +823,10 @@ impl<'source> File<'source> {
         &self,
         class: Target<'source>,
         position: u64,
-        definitions: &crate::EnclosingDefinitions<&'source rift_syntax::SyntaxSymbol>,
+        scopes: &super::javascript_scopes::Scopes,
         work: &mut Work,
     ) -> Option<MemberMode> {
-        let mut symbol = *definitions.resolve(position, position.checked_add(1)?)?;
+        let mut symbol = scopes.definition(self, position, position.checked_add(1)?)?;
         while let Some(container) = symbol.container.as_deref() {
             if !work.charge()
                 || symbol.kind == "function"

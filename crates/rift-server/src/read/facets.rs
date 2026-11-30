@@ -183,6 +183,64 @@ impl PlacedDocument {
     }
 }
 
+fn relative_singleton_binding<'index>(
+    index: &'index WorkspaceIndex,
+    key: &rift_core::SymbolId,
+) -> Option<(&'index IndexedFile, usize)> {
+    let (_, binding) = index.exact_relative_singleton(key)?;
+    let path = CoreProjectPath::new(binding.path?.0).ok()?;
+    let file = index.file(&path)?;
+    let position = file.syntax().symbols().iter().position(|symbol| {
+        symbol.item_range.start == binding.range.start && symbol.item_range.end == binding.range.end
+    })?;
+    Some((file, position))
+}
+
+/// First page of a symbol whose full physical declaration is established in one file.
+pub(crate) fn direct_singleton_page(
+    index: &WorkspaceIndex,
+    (id, key): (&SymbolId, &rift_core::SymbolId),
+    bounds: PageBounds,
+) -> Result<Option<FacetsPage>, RiftError> {
+    let Some((file, position)) =
+        relative_singleton_binding(index, key).or_else(|| index.exact_rust_facet_binding(key))
+    else {
+        return Ok(None);
+    };
+    let path = file.path();
+    let Some(established) = index.file_declarations_established(path) else {
+        return Ok(None);
+    };
+    let Some(document) = index.syntax(path)? else {
+        return Ok(None);
+    };
+    if document.symbols().len() != established.len() {
+        return Ok(None);
+    }
+    let addresses = document
+        .syntax_element_places(|position, _| established.get(position).copied().unwrap_or(false));
+    let placed = PlacedDocument {
+        document,
+        places: addresses,
+    };
+    let source_bytes = placed.source_bytes(position);
+    if source_bytes > bounds.source_bytes_max || source_bytes > FACETS_SOURCE_BYTES_MAX {
+        return Ok(None);
+    }
+    let declarations = placed.declaration(file, 0, position).into_iter().collect();
+    rift_tracing::debug!(
+        component = "index",
+        operation = "read.facets.current_direct",
+        language = file.syntax().language().name.as_str(),
+        "read current facets from the admitted file"
+    );
+    Ok(Some(FacetsPage {
+        symbol: id.clone(),
+        declarations,
+        total: 1,
+    }))
+}
+
 /// One page of declarations. Each parsed file is reused within this page.
 /// A declaration's syntax tree stays with its source when the page reaches its bound.
 pub(crate) fn symbol_page(

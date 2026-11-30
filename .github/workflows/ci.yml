@@ -523,6 +523,7 @@ jobs:
           # ARM wheel, so `rift-dev` runs on x64 Python under the runner's
           # x64 emulation; what it starts, sccache, is the native binary.
           - os: windows-11-arm
+            profile: ci-windows-arm
             target: aarch64-pc-windows-msvc
             python: cpython-3.12-windows-x86_64-none
             rustflags: -C link-arg=/Brepro

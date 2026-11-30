@@ -1,11 +1,15 @@
 //! Shared content and syntax facts for workspace files.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use rift_core::FileDigest;
+use rift_error::{RiftError, errors};
 use rift_syntax::{SyntaxFacts, SyntaxLimits, SyntaxProvider, registry};
+
+use crate::repository_content::RepositoryContent;
 
 /// `cache.entry.count`: entries held by each bounded content cache.
 pub(crate) static ENTRY_COUNT: rift_tracing::ObservableUpDownCounter<1> =
@@ -20,6 +24,7 @@ pub(crate) static ENTRY_COUNT: rift_tracing::ObservableUpDownCounter<1> =
 struct ContentKey {
     digest: FileDigest,
     language_identity: usize,
+    path_mode: u8,
     source_bytes_max: usize,
     syntax_elements_max: usize,
     syntax_depth_max: usize,
@@ -48,6 +53,10 @@ pub struct WorkspaceContentCache {
     state: Arc<RwLock<ContentCacheState>>,
     entry_count: Arc<AtomicU64>,
     _entry_count_reading: Option<Arc<rift_tracing::ObservationGuard>>,
+    repositories: Arc<Mutex<HashMap<PathBuf, Weak<RepositoryContent>>>>,
+    repository: Option<Arc<RepositoryContent>>,
+    generation_location: Option<Arc<crate::repository_generation::Location>>,
+    replay: Option<crate::repository_generation::RepositoryView>,
 }
 
 impl Default for WorkspaceContentCache {
@@ -68,21 +77,219 @@ impl Default for WorkspaceContentCache {
             state: Arc::new(RwLock::new(ContentCacheState::default())),
             entry_count,
             _entry_count_reading: entry_count_reading,
+            repositories: Arc::default(),
+            repository: None,
+            generation_location: None,
+            replay: None,
         }
     }
 }
 
 impl WorkspaceContentCache {
+    pub(crate) fn has_repository(&self) -> bool {
+        self.repository.is_some()
+    }
+
+    /// Attaches the Git repository that contains `root`. Linked worktrees share one path.
+    ///
+    /// # Errors
+    /// Returns repository discovery or database errors. An unversioned root uses memory only.
+    pub fn for_workspace(&self, root: &Path) -> Result<Self, RiftError> {
+        let (cache, failure) = self.for_workspace_with_memory_fallback(root)?;
+        failure.map_or(Ok(cache), Err)
+    }
+
+    /// Attaches the workspace's Git location, retaining an in-memory cache if storage fails.
+    /// The second value reports the storage failure so each caller can decide whether to serve.
+    ///
+    /// # Errors
+    /// Returns repository discovery errors. An unversioned root uses memory only.
+    pub fn for_workspace_with_memory_fallback(
+        &self,
+        root: &Path,
+    ) -> Result<(Self, Option<RiftError>), RiftError> {
+        let repository = match rift_history::Repository::open(root) {
+            Ok(repository) => repository,
+            Err(error) if error.slug() == errors::history::unversioned::SLUG => {
+                return Ok((
+                    Self {
+                        repository: None,
+                        generation_location: None,
+                        replay: None,
+                        ..self.clone()
+                    },
+                    None,
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let mut cache = Self {
+            repository: None,
+            replay: None,
+            generation_location: Some(Arc::new(crate::repository_generation::Location::new(
+                &repository,
+            ))),
+            ..self.clone()
+        };
+        let path = RepositoryContent::path(repository.common_directory());
+        let mut repositories = self
+            .repositories
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cached = if let Some(cached) = repositories.get(&path).and_then(Weak::upgrade) {
+            cached
+        } else {
+            let cached = match RepositoryContent::open(path.clone()) {
+                Ok(content) => Arc::new(content),
+                Err(error) => return Ok((cache, Some(error))),
+            };
+            repositories.retain(|_, repository| repository.strong_count() > 0);
+            repositories.insert(path, Arc::downgrade(&cached));
+            cached
+        };
+        cache.repository = Some(cached);
+        Ok((cache, None))
+    }
+
+    pub(crate) fn has_repository_location(&self) -> bool {
+        self.generation_location.is_some()
+    }
+
+    /// Opens this checkout's generation view for a local owner and index policy.
+    ///
+    /// # Errors
+    /// Returns an error if a Git registration or its on-disk index cannot be read.
+    pub fn repository_view(
+        &self,
+        owner: &rift_protocol::identity::SymbolOwner,
+        policy: &str,
+    ) -> Result<Option<crate::repository_generation::RepositoryView>, RiftError> {
+        self.repository
+            .as_ref()
+            .zip(self.generation_location.as_ref())
+            .map(|(store, location)| {
+                crate::repository_generation::RepositoryView::open(
+                    Arc::clone(store),
+                    location,
+                    owner,
+                    policy,
+                )
+            })
+            .transpose()
+    }
+
+    /// Selects semantic replay candidates for a local owner and index policy.
+    ///
+    /// # Errors
+    /// Returns a storage error if the checkout registration cannot be opened.
+    pub fn with_repository_replay(
+        mut self,
+        owner: &rift_protocol::identity::SymbolOwner,
+        policy: &str,
+    ) -> Result<Self, RiftError> {
+        self.replay = self.repository_view(owner, policy)?;
+        Ok(self)
+    }
+
+    pub(crate) fn semantic_candidate(
+        &self,
+        path: &rift_core::ProjectPath,
+        source: FileDigest,
+    ) -> Option<Arc<[u8]>> {
+        self.replay
+            .as_ref()?
+            .semantic_candidate(path, source)
+            .ok()
+            .flatten()
+    }
+
+    /// Flushes accepted provider facts to the repository's index.
+    ///
+    /// # Errors
+    /// Returns a database error when the pending records cannot be written.
+    pub fn flush_repository(&self) -> Result<(), RiftError> {
+        self.repository
+            .as_ref()
+            .map_or(Ok(()), |repository| repository.flush())
+    }
+
+    /// Schedules a repository write after an in-memory publication.
+    pub fn schedule_repository_flush(&self) {
+        if let Some(repository) = &self.repository {
+            repository.schedule_flush();
+        }
+    }
+
+    /// Returns the shared index path of the Git repository containing `root`.
+    ///
+    /// # Errors
+    /// Returns a history error if repository discovery fails.
+    pub fn repository_database_path(root: &Path) -> Result<Option<PathBuf>, RiftError> {
+        match rift_history::Repository::open(root) {
+            Ok(repository) => Ok(Some(RepositoryContent::path(repository.common_directory()))),
+            Err(error) if error.slug() == errors::history::unversioned::SLUG => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Compacts the saved provider facts and generations of the repository containing `root`.
+    ///
+    /// # Errors
+    /// Returns a repository discovery or database error if compaction cannot finish.
+    pub fn compact_repository(root: &Path) -> Result<bool, RiftError> {
+        let repository = match rift_history::Repository::open(root) {
+            Ok(repository) => repository,
+            Err(error) if error.slug() == errors::history::unversioned::SLUG => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let common = repository.common_directory();
+        let path = RepositoryContent::path(common);
+        if !path.exists() {
+            return Ok(false);
+        }
+        RepositoryContent::compact(&path, common)?;
+        Ok(true)
+    }
+
+    pub(crate) fn restore(
+        &self,
+        digest: FileDigest,
+        source: &str,
+        context: (SyntaxLimits, u8),
+        provider: &dyn SyntaxProvider,
+    ) -> Option<Arc<SyntaxFacts>> {
+        self.repository
+            .as_ref()
+            .filter(|_| is_registered_provider(provider))?
+            .restore(digest, source, context, provider)
+    }
+
+    pub(crate) fn remember(
+        &self,
+        digest: FileDigest,
+        context: (SyntaxLimits, u8),
+        provider: &dyn SyntaxProvider,
+        facts: &Arc<SyntaxFacts>,
+        entries_max: usize,
+        reused: bool,
+    ) {
+        if let Some(repository) = &self.repository
+            && is_registered_provider(provider)
+        {
+            repository.remember(digest, context, provider, facts, entries_max, reused);
+        }
+    }
+
     pub(crate) fn get(
         &self,
         digest: FileDigest,
-        limits: SyntaxLimits,
+        context: (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
     ) -> (Option<Arc<String>>, Option<Arc<SyntaxFacts>>) {
         if !is_registered_provider(provider) {
             return (None, None);
         }
-        let key = content_key(digest, limits, provider);
+        let key = content_key(digest, context, provider);
         let state = self
             .state
             .read()
@@ -95,7 +302,7 @@ impl WorkspaceContentCache {
     pub(crate) fn insert(
         &self,
         digest: FileDigest,
-        limits: SyntaxLimits,
+        context: (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
         source: &Arc<String>,
         syntax: &Arc<SyntaxFacts>,
@@ -104,7 +311,7 @@ impl WorkspaceContentCache {
         if entries_max == 0 || !is_registered_provider(provider) {
             return (Arc::clone(source), Arc::clone(syntax));
         }
-        let key = content_key(digest, limits, provider);
+        let key = content_key(digest, context, provider);
         let mut state = self
             .state
             .write()
@@ -177,12 +384,13 @@ impl WorkspaceContentCache {
 
 fn content_key(
     digest: FileDigest,
-    limits: SyntaxLimits,
+    (limits, path_mode): (SyntaxLimits, u8),
     provider: &dyn SyntaxProvider,
 ) -> ContentKey {
     ContentKey {
         digest,
         language_identity: std::ptr::from_ref(provider.language()).cast::<()>() as usize,
+        path_mode,
         source_bytes_max: limits.source_bytes_max(),
         syntax_elements_max: limits.syntax_elements_max(),
         syntax_depth_max: limits.syntax_depth_max(),
@@ -200,6 +408,67 @@ mod tests {
     use super::*;
     use rift_core::ProjectPath;
     use rift_syntax::{RustSyntaxProvider, SyntaxSource};
+
+    #[test]
+    fn linked_worktree_restores_facts_after_the_first_cache_is_dropped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().join("main");
+        let linked = directory.path().join("linked");
+        std::fs::create_dir(&main)?;
+        rift_history::fixture::init(&main);
+        let source = "pub fn beacon() {}\n";
+        std::fs::write(main.join("lib.rs"), source)?;
+        rift_history::fixture::commit_all(&main, "baseline");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().ok_or("fixture path")?,
+            ],
+        );
+        let provider = registry::provider_for_extension("rs").ok_or("Rust provider")?;
+        let path = ProjectPath::new("lib.rs")?;
+        let limits = SyntaxLimits::default();
+        let digest = FileDigest::of(source.as_bytes());
+        let facts = provider
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: source,
+                },
+                limits,
+            )?
+            .into_facts();
+        let cache = WorkspaceContentCache::default().for_workspace(&main)?;
+        cache.remember(digest, (limits, 0), provider, &facts, 2, false);
+        cache.flush_repository()?;
+        drop(cache);
+
+        let cache = WorkspaceContentCache::default().for_workspace(&linked)?;
+        let restored = cache
+            .restore(digest, source, (limits, 0), provider)
+            .ok_or("saved syntax")?;
+        assert_eq!(restored.as_ref(), facts.as_ref());
+        assert!(!Arc::ptr_eq(&restored, &facts));
+        assert!(
+            cache
+                .restore(digest, source, (limits, 1), provider)
+                .is_none()
+        );
+        assert!(
+            cache
+                .restore(digest, "pub fn another() {}\n", (limits, 0), provider)
+                .is_none()
+        );
+        let main_repo = rift_history::Repository::open(&main)?;
+        let linked_repo = rift_history::Repository::open(&linked)?;
+        assert_eq!(main_repo.common_directory(), linked_repo.common_directory());
+        assert!(RepositoryContent::path(main_repo.common_directory()).is_file());
+        Ok(())
+    }
 
     #[test]
     fn custom_provider_with_shipped_language_does_not_reuse_registered_facts() {
@@ -224,18 +493,19 @@ mod tests {
         let cache = WorkspaceContentCache::default();
         cache.insert(
             digest,
-            SyntaxLimits::default(),
+            (SyntaxLimits::default(), 0),
             registered,
             &source,
             &syntax,
             4,
         );
 
-        let (custom_source, custom_syntax) = cache.get(digest, SyntaxLimits::default(), &custom);
+        let (custom_source, custom_syntax) =
+            cache.get(digest, (SyntaxLimits::default(), 0), &custom);
         assert!(custom_source.is_none());
         assert!(custom_syntax.is_none());
         let (registered_source, registered_syntax) =
-            cache.get(digest, SyntaxLimits::default(), registered);
+            cache.get(digest, (SyntaxLimits::default(), 0), registered);
         assert!(registered_source.is_some());
         assert!(registered_syntax.is_some());
         assert_eq!(cache.entry_count(), 1);
@@ -262,21 +532,21 @@ mod tests {
                 .expect("source parses")
                 .into_facts();
             let digest = FileDigest::of(source.as_bytes());
-            cache.insert(digest, limits, provider, &source, &syntax, 128);
+            cache.insert(digest, (limits, 0), provider, &source, &syntax, 128);
             live.push((digest, source, syntax));
         }
         assert_eq!(cache.entry_count(), 128);
 
         let (digest, source, syntax) = live.last().expect("last live source");
         let (shared_source, shared_syntax) =
-            cache.insert(*digest, limits, provider, source, syntax, 8);
+            cache.insert(*digest, (limits, 0), provider, source, syntax, 8);
 
         assert_eq!(cache.entry_count(), 8);
         assert!(Arc::ptr_eq(source, &shared_source));
         assert!(Arc::ptr_eq(syntax, &shared_syntax));
         assert_eq!(shared_source.as_str(), "pub fn beacon_127() {}\n");
         assert_eq!(shared_syntax.symbols()[0].name, "beacon_127");
-        let (reused_source, reused_syntax) = cache.get(*digest, limits, provider);
+        let (reused_source, reused_syntax) = cache.get(*digest, (limits, 0), provider);
         assert!(Arc::ptr_eq(
             &reused_source.expect("cached source remains live"),
             source
@@ -312,7 +582,7 @@ mod tests {
                 .into_facts();
             cache.insert(
                 FileDigest::of(source.as_bytes()),
-                limits,
+                (limits, 0),
                 provider,
                 &source,
                 &syntax,

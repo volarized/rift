@@ -363,7 +363,7 @@ impl<'source> Namespaces<'source> {
             } else {
                 self.absolute_path(file, position, &parts, work)?
             };
-            path.clone_from(&self.exports.get(&local)?.as_ref()?.target);
+            path.clone_from(&self.imports.named.get(&local)?.as_ref()?.target);
         }
         None
     }

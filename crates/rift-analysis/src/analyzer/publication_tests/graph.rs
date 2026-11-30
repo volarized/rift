@@ -1066,7 +1066,7 @@ fn assert_paired_python_module_edges(
             ),
         };
         let target = format!("/{module_id}#{name}");
-        let mut observed = semantics.static_occurrences().iter().filter(|row| {
+        let mut observed = semantics.static_occurrences().filter(|row| {
             row.role == role
                 && row.binding.unit().key().as_str() == "pkg/consumer.py"
                 && source_span(&importer, row.binding.range()) == written
@@ -1973,7 +1973,6 @@ fn package_rust_constructors_and_fields_use_their_block_owner() {
         ] {
             let found = semantics
                 .static_occurrences()
-                .iter()
                 .filter(|edge| edge.role == role && written(&edge.binding) == text)
                 .collect::<Vec<_>>();
             let [edge] = found.as_slice() else {
@@ -2025,7 +2024,6 @@ fn package_rust_same_name_block_constructors_keep_distinct_physical_targets() {
     ] {
         let found = semantics
             .static_occurrences()
-            .iter()
             .filter(|edge| edge.role == ReferenceRole::Call && written(&edge.binding) == label)
             .collect::<Vec<_>>();
         let [edge] = found.as_slice() else {
@@ -2116,7 +2114,6 @@ pub fn run() -> u16 {
         ] {
             let found = semantics
                 .static_occurrences()
-                .iter()
                 .filter(|edge| edge.role == role && written(&edge.binding) == occurrence)
                 .collect::<Vec<_>>();
             let [edge] = found.as_slice() else {
@@ -2193,7 +2190,6 @@ pub fn outside(value: u8) -> u8 {
     ] {
         let edges = semantics
             .static_occurrences()
-            .iter()
             .filter(|edge| {
                 edge.role == ReferenceRole::Call && offset_in(edge.binding.range().start()) == start
             })
@@ -2267,7 +2263,7 @@ fn package_rust_initializer_local_types_do_not_name_the_module_type() {
             "missing explicit constructor in {label}: {edges:?}"
         );
         let (_, _, semantics, _) = analysis.into_parts();
-        let leaked = semantics.static_occurrences().iter().find(|edge| {
+        let leaked = semantics.static_occurrences().find(|edge| {
             edge.binding.range().start() >= initializer
                 && matches!(edge.role, ReferenceRole::Call | ReferenceRole::Read)
                 && matches!(&edge.target, NormalizedTarget::Symbol(id) if module_target(id.as_str()))

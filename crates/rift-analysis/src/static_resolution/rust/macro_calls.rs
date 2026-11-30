@@ -185,13 +185,13 @@ impl<'source> Namespaces<'source> {
         let source = self.module(file, written.start, work)?;
         let mut path = source.get(..1)?.to_vec();
         path.extend(parts.into_iter().skip(1));
-        let reexport = self.exports.get(&path)?.as_ref()?;
-        if !namespace_visible(source, &reexport.module, reexport.visibility)
+        let reexport = self.imports.named.get(&path)?.as_ref()?;
+        if !namespace_visible(source, &reexport.module, reexport.visibility.as_deref())
             || !self.module_path_visible(source, &reexport.module, work)
         {
             return None;
         }
-        let exporting_file = self.source_files.get(reexport.file)?;
+        let exporting_file = self.source_files.get(reexport.file.as_str())?;
         let original = exporting_file.use_parts(reexport.written, work)?;
         let [original] = original.as_slice() else {
             return None;

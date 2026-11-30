@@ -29,6 +29,7 @@ impl ResolvedRevision {
 pub struct TreeFile {
     pub(crate) path: String,
     pub(crate) blob: gix::ObjectId,
+    pub(crate) executable: bool,
 }
 
 impl TreeFile {
@@ -36,6 +37,12 @@ impl TreeFile {
     #[must_use]
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Whether the tree entry has Git's executable file mode.
+    #[must_use]
+    pub const fn executable(&self) -> bool {
+        self.executable
     }
 
     /// The blob's full lowercase hex object id - the durable spelling for
@@ -251,6 +258,12 @@ impl Repository {
         self.git_directory.join("index.lock")
     }
 
+    /// The Git administrative directory private to this checkout.
+    #[must_use]
+    pub fn administrative_directory(&self) -> &Path {
+        &self.git_directory
+    }
+
     /// The repository-local exclusion file shared by every linked worktree.
     #[must_use]
     pub fn exclude_path(&self) -> PathBuf {
@@ -364,6 +377,7 @@ impl Repository {
             files.push(TreeFile {
                 path,
                 blob: record.oid,
+                executable: record.mode.is_executable(),
             });
         }
         files.sort_by(|left, right| left.path.cmp(&right.path));
@@ -599,7 +613,7 @@ pub(crate) fn strip_workspace_prefix<'a>(filepath: &'a [u8], prefix: &[u8]) -> O
 fn blob_entry(
     commit: &gix::Commit<'_>,
     repository_path: &str,
-) -> Result<Option<gix::ObjectId>, RiftError> {
+) -> Result<Option<BlobState>, RiftError> {
     let tree = commit.tree().map_err(|error| {
         errors::history::storage()
             .operation("read commit tree")
@@ -616,7 +630,7 @@ fn blob_entry(
         })?;
     Ok(entry
         .filter(|entry| entry.mode().is_blob())
-        .map(|entry| entry.object_id()))
+        .map(|entry| (entry.object_id(), entry.mode().is_executable())))
 }
 
 /// Whether `commit` sits on the clone's shallow boundary: listed in the
@@ -631,7 +645,7 @@ fn at_shallow_boundary(shallow: Option<&gix::shallow::Commits>, commit: &gix::Co
 fn path_revision(
     commit: &gix::Commit<'_>,
     path: &str,
-    blob: Option<gix::ObjectId>,
+    blob: Option<BlobState>,
 ) -> Result<PathRevision, RiftError> {
     let time = commit.time().map_err(|error| {
         errors::history::storage()
@@ -664,7 +678,8 @@ fn path_revision(
         summary: (!summary.is_empty()).then_some(summary),
         author_name,
         author_email,
-        blob: blob.map(|blob| TreeFile {
+        blob: blob.map(|(blob, executable)| TreeFile {
+            executable,
             path: path.to_owned(),
             blob,
         }),
@@ -703,13 +718,15 @@ pub(crate) fn tree_entries<'tree>(tree: &'tree gix::Tree<'_>) -> gix::objs::Tree
     gix::objs::TreeRefIter::from_bytes(&tree.data, tree.id.kind())
 }
 
+type BlobState = (gix::ObjectId, bool);
+
 /// One blob path two trees hold differently, with the blob id each side
 /// holds there.
 #[derive(Debug)]
 pub(crate) struct RecordedChange {
     pub(crate) path: String,
-    pub(crate) old: Option<gix::ObjectId>,
-    pub(crate) new: Option<gix::ObjectId>,
+    pub(crate) old: Option<BlobState>,
+    pub(crate) new: Option<BlobState>,
 }
 
 impl RecordedChange {
@@ -723,10 +740,11 @@ impl RecordedChange {
     /// `Change::entry_mode` answers the new side's mode alone.
     fn blob_sides(
         change: &gix::diff::tree::visit::Change,
-    ) -> (Option<gix::ObjectId>, Option<gix::ObjectId>) {
+    ) -> (Option<BlobState>, Option<BlobState>) {
         use gix::diff::tree::visit::Change;
-        let blob =
-            |mode: gix::objs::tree::EntryMode, id: gix::ObjectId| mode.is_blob().then_some(id);
+        let blob = |mode: gix::objs::tree::EntryMode, id: gix::ObjectId| {
+            mode.is_blob().then_some((id, mode.is_executable()))
+        };
         match change {
             Change::Addition {
                 entry_mode, oid, ..

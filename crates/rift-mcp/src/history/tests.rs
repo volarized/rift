@@ -50,7 +50,7 @@ fn head_of(root: &Path) -> TestResult<String> {
 fn lane_store(root: &Path, analyzer_revision: &str) -> TestResult<HistoryStore> {
     let configuration = ConfigurationState::accept(root);
     let revision = store_revision(analyzer_revision, &configuration);
-    Ok(HistoryStore::open(&StoreLocation::new(
+    Ok(HistoryStore::open(&StoreLocation::repository(
         &root.join(".git"),
         &revision,
     ))?)
@@ -105,13 +105,22 @@ fn held(task: &HistoryTask) -> TestResult<usize> {
 fn store_file(task: &HistoryTask, suffix: &str) -> PathBuf {
     let location = task.store.location();
     let revision = location.revision();
-    location.folder().join(format!("store-{revision}{suffix}"))
+    location
+        .folder()
+        .join(format!("history-{revision}{suffix}"))
 }
 
 /// Runs `statements` on the store `task` opened, through a connection of its own.
 fn execute_on_store(task: &HistoryTask, statements: &str) -> TestResult {
-    let connection = rusqlite::Connection::open(store_file(task, ".db"))?;
-    connection.execute_batch(statements)?;
+    let location = task.store.location();
+    let connection = rusqlite::Connection::open(location.database())?;
+    let scope: i64 = connection.query_row(
+        "SELECT id FROM history_scopes WHERE revision=?1",
+        [location.revision()],
+        |row| row.get(0),
+    )?;
+    connection
+        .execute_batch(&statements.replace("@commits", &format!("history_{scope}_commits")))?;
     Ok(())
 }
 
@@ -196,7 +205,7 @@ fn the_pause_after_a_parse_holds_the_cpu_share() {
 }
 
 #[test]
-fn two_analyzers_and_two_strategies_key_distinct_store_files() -> TestResult {
+fn two_analyzers_and_two_strategies_key_distinct_history_scopes() -> TestResult {
     let everything = committed_workspace("")?;
     let selective = committed_workspace(
         "[providers.history]\nstrategy = \"selective\"\nreleases = [\"v*\"]\n",
@@ -213,7 +222,7 @@ fn two_analyzers_and_two_strategies_key_distinct_store_files() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_lane_fills_the_store_in_the_background_and_each_analyzer_its_own_file() -> TestResult {
+async fn a_lane_fills_each_analyzer_scope_in_one_repository_database() -> TestResult {
     let directory = committed_workspace("")?;
     let root = directory.path();
     let head = head_of(root)?;
@@ -239,28 +248,17 @@ async fn a_lane_fills_the_store_in_the_background_and_each_analyzer_its_own_file
     let files: Vec<String> = fs::read_dir(root.join(".git/.rift"))?
         .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_, _>>()?;
-    let databases = files
-        .iter()
-        .filter(|name| {
-            Path::new(name)
-                .extension()
-                .is_some_and(|extension| extension == "db")
-        })
-        .count();
-    assert_eq!(
-        databases, 2,
-        "each analyzer fills its own store file: {files:?}"
-    );
-    let in_worktree = fs::read_dir(root.join(".rift")).is_ok_and(|mut entries| {
-        entries
-            .by_ref()
-            .flatten()
-            .any(|entry| entry.file_name().to_string_lossy().starts_with("store-"))
-    });
-    assert!(
-        !in_worktree,
-        "a writable common git directory keeps the store there"
-    );
+    let index = rift_core::constants::INDEX_DATABASE_FILE_NAME;
+    assert!(files.iter().any(|name| name == index));
+    assert!(!files.iter().any(|name| {
+        std::path::Path::new(name)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("db"))
+    }));
+    let db = rusqlite::Connection::open(root.join(".git/.rift").join(index))?;
+    let scopes: i64 = db.query_row("SELECT count(*) FROM history_scopes", [], |row| row.get(0))?;
+    assert_eq!(scopes, 2);
+    assert!(!root.join(".rift").join(index).is_file());
     cancellation.cancel();
     Ok(())
 }
@@ -547,12 +545,12 @@ async fn a_release_pattern_that_does_not_compile_refuses_the_configuration() -> 
 }
 
 #[test]
-fn a_released_store_file_the_sweep_cannot_delete_is_logged_and_the_lane_opens() -> TestResult {
+fn a_released_fill_lock_the_sweep_cannot_delete_is_logged_and_the_lane_opens() -> TestResult {
     let directory = committed_workspace("")?;
     let root = directory.path();
     let folder = root.join(".git").join(STORE_FOLDER_NAME);
-    fs::create_dir_all(folder.join("store-released.db"))?;
-    fs::write(folder.join("store-released.live.lock"), b"")?;
+    fs::create_dir_all(folder.join("history-released.fill.lock"))?;
+    fs::write(folder.join("history-released.live.lock"), b"")?;
 
     let (opened, mut drain) = opened_under_capture(root)?;
 
@@ -563,7 +561,7 @@ fn a_released_store_file_the_sweep_cannot_delete_is_logged_and_the_lane_opens() 
         records[0].0,
         "a released history store revision could not be swept"
     );
-    assert!(folder.join("store-released.live.lock").exists());
+    assert!(folder.join("history-released.live.lock").exists());
     Ok(())
 }
 
@@ -719,13 +717,33 @@ async fn a_stop_during_the_wait_for_an_idle_server_writes_nothing() -> TestResul
 }
 
 #[tokio::test]
+async fn an_already_filled_history_window_does_not_wait_for_the_repository_writer() -> TestResult {
+    let directory = committed_workspace("")?;
+    let mut task = history_task(directory.path(), None)?;
+    let cancellation = CancellationToken::new();
+    let filled = task.fill(None, &cancellation).await;
+    assert!(filled.is_some());
+    assert_eq!(held(&task)?, 2);
+
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let repository = rusqlite::Connection::open(task.store.location().database())?;
+    repository.execute_batch("BEGIN IMMEDIATE")?;
+    let filled = task.fill(filled, &cancellation).await;
+    repository.execute_batch("ROLLBACK")?;
+    assert!(filled.is_some());
+    assert_eq!(held(&task)?, 2);
+    assert!(records_at(&mut drain, "history.fill").is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_batch_the_store_refuses_is_logged_and_writes_nothing() -> TestResult {
     let directory = committed_workspace("")?;
     let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let mut task = history_task(directory.path(), None)?;
     execute_on_store(
         &task,
-        "CREATE TRIGGER refuse_commits BEFORE INSERT ON commits \
+        "CREATE TRIGGER refuse_commits BEFORE INSERT ON @commits \
          BEGIN SELECT RAISE(ABORT, 'the store refuses the batch'); END;",
     )?;
 
@@ -772,7 +790,7 @@ async fn a_trim_the_store_refuses_is_logged_and_keeps_the_commit() -> TestResult
     drop(filler);
     execute_on_store(
         &task,
-        "CREATE TRIGGER keep_commits BEFORE DELETE ON commits \
+        "CREATE TRIGGER keep_commits BEFORE DELETE ON @commits \
          BEGIN SELECT RAISE(ABORT, 'the store refuses the trim'); END;",
     )?;
 

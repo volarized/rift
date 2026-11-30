@@ -302,6 +302,16 @@ pub(crate) fn parse_package_manifest(bytes: &[u8]) -> Result<PackageManifest, St
     })
 }
 
+/// Reads the captured manifest's workspace globs under the npm matching rules.
+/// Returns no matcher for absent or invalid declarations.
+#[must_use]
+pub fn node_workspace_globs(directory: &Path, bytes: &[u8]) -> Option<Override> {
+    parse_package_manifest(bytes)
+        .ok()?
+        .workspace_globs(directory)
+        .ok()?
+}
+
 /// Reads declared Node dependency names and version text through the same manifest
 /// model used by npm and Bun context resolution.
 ///

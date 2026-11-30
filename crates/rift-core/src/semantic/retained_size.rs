@@ -1,6 +1,7 @@
 use super::{
-    Contribution, ContributionEdge, ContributionKey, ContributionOrigin, ContributionReference,
-    DeclarationBinding, EquivalenceEvidence, PortableSymbolFacts, SemanticReference, SymbolRecord,
+    Contribution, ContributionEdge, ContributionKey, ContributionLocation, ContributionOrigin,
+    ContributionReference, DeclarationBinding, EquivalenceEvidence, PortableSymbolFacts,
+    RecordMembers, SemanticReference, SymbolRecord,
 };
 use get_size2::{GetSize, GetSizeTracker};
 
@@ -36,6 +37,24 @@ heap_fields!(ContributionOrigin; location);
 heap_fields!(SemanticReference; source, targets);
 heap_fields!(ContributionEdge; target, occurrence);
 heap_fields!(SymbolRecord; identity, contributions);
+
+impl GetSize for ContributionLocation {
+    fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        match self {
+            Self::Missing | Self::Project => (0, tracker),
+            Self::Other(location) => location.get_heap_size_with_tracker(tracker),
+        }
+    }
+}
+
+impl GetSize for RecordMembers {
+    fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        match self {
+            Self::One(key) => key.get_heap_size_with_tracker(tracker),
+            Self::Many(keys) => keys.get_heap_size_with_tracker(tracker),
+        }
+    }
+}
 impl GetSize for Contribution {
     fn get_size(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(get_size2::GetSize::get_heap_size(self))
@@ -46,33 +65,34 @@ impl GetSize for Contribution {
         (std::mem::size_of::<Self>().saturating_add(heap), tracker)
     }
 
-    fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
-        let mut bytes = self.namespaced_material_bytes;
-        let (field, next) = self.key.get_heap_size_with_tracker(tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) = self.facts.get_heap_size_with_tracker(tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) = self.origin.get_heap_size_with_tracker(tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) = self.source.get_heap_size_with_tracker(tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) = self.identity_anchor.get_heap_size_with_tracker(tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) = self.equivalence.get_heap_size_with_tracker(tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) = self.references.get_heap_size_with_tracker(tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) = self.edges.get_heap_size_with_tracker(tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        (bytes, tracker)
+    fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (key_bytes, tracker) = self.key.get_heap_size_with_tracker(tracker);
+        let (material_bytes, tracker) =
+            rift_protocol::retained_arc_material(&self.material, tracker, |material, tracker| {
+                let (facts, tracker) = material.facts.get_heap_size_with_tracker(tracker);
+                let (origin, tracker) = material.origin.get_heap_size_with_tracker(tracker);
+                let (source, tracker) = material.source.get_heap_size_with_tracker(tracker);
+                let (identity, tracker) =
+                    material.identity_anchor.get_heap_size_with_tracker(tracker);
+                let (equivalence, tracker) =
+                    material.equivalence.get_heap_size_with_tracker(tracker);
+                let (references, tracker) = material.references.get_heap_size_with_tracker(tracker);
+                let (edges, tracker) = material.edges.get_heap_size_with_tracker(tracker);
+                let total = [
+                    facts,
+                    origin,
+                    source,
+                    identity,
+                    equivalence,
+                    references,
+                    edges,
+                    material.namespaced_material_bytes,
+                ]
+                .into_iter()
+                .fold(0usize, usize::saturating_add);
+                (total, tracker)
+            });
+        (key_bytes.saturating_add(material_bytes), tracker)
     }
 }
 

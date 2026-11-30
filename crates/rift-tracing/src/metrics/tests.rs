@@ -810,6 +810,7 @@ fn a_scope_past_the_bound_is_refused_and_recorded_once() -> Result<(), Box<dyn s
         "test-scope-6",
         "test-scope-7",
         "test-scope-8",
+        "test-scope-9",
     ];
     let (recorder, mut drain) = ScopedRecorder::builder().install()?;
     assert_eq!(

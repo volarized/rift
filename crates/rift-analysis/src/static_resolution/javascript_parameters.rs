@@ -13,7 +13,7 @@ use super::{
     Target, Work,
 };
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct ParameterReads {
     pub(super) functions: Vec<ByteRange>,
     pub(super) methods: Vec<ByteRange>,
@@ -226,15 +226,10 @@ impl<'source> Index<'source> {
         let symbol = *parameters.get(&binding.name)?;
         let container = symbol.container.as_deref()?;
         let owner = if symbol.is_typescript_declared_signature_type_parameter() {
-            let mut matches = file
-                .by_qualified_name
-                .get(container)?
-                .iter()
-                .copied()
-                .filter(|owner| {
-                    owner.item_range == binding.scope
-                        && owner.syntax_element_kind == Some("function_signature")
-                });
+            let mut matches = file.named(container).filter(|owner| {
+                owner.item_range == binding.scope
+                    && owner.syntax_element_kind == Some("function_signature")
+            });
             let owner = matches.next()?;
             if matches.next().is_some() {
                 return None;
@@ -434,14 +429,13 @@ impl<'source> Index<'source> {
             || owner.symbol.item_range != site.function
             || parameter.symbol.container.as_deref() != Some(owner.symbol.qualified_name.as_str())
             || !owner.symbol.body_range?.encloses(range)
-            || scopes.callables.resolve(range.start, range.end)?.item_range != site.function
+            || scopes.callable(file, range.start, range.end)?.item_range != site.function
             || scopes
                 .function_values
                 .resolve(range.start, range.end)
                 .is_some_and(|nested| site.function.encloses(*nested))
             || scopes
-                .classes
-                .resolve(range.start, range.end)
+                .class(file, range.start, range.end)
                 .is_some_and(|nested| site.function.encloses(nested.item_range))
         {
             return None;

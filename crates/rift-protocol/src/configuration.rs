@@ -1343,9 +1343,9 @@ impl SyntaxConfiguration {
 pub struct HistoryConfiguration {
     /// Whether the history provider runs at all.
     pub enabled: bool,
-    /// Revisions the history store holds, newest first, 1 to 100000: the first-parent
-    /// commits from each worktree's `HEAD` under `everything`, the releases under
-    /// `selective`.
+    /// Revisions to keep, newest first, from 1 to 100000. Under `everything` the bound
+    /// applies to the default branch and to the commits each live worktree adds. Under
+    /// `selective` it applies to releases.
     #[schemars(range(min = 1, max = 100_000))]
     pub max_revisions: u64,
     /// Tree entries one revision read visits and changed paths one history commit collects,
@@ -1403,8 +1403,8 @@ impl Default for HistoryConfiguration {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryStrategy {
-    /// The newest `max_revisions` first-parent commits from each live worktree's `HEAD`,
-    /// each compared with its first parent.
+    /// The newest first-parent commits on the default branch and the newest first-parent
+    /// commits each live worktree adds outside its history, up to `max_revisions` apiece.
     #[default]
     Everything,
     /// The newest `max_revisions` of the releases `releases` names, in version order, each

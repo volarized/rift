@@ -1,0 +1,368 @@
+//! Provider syntax facts shared by every checkout of one Git repository.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use rift_core::FileDigest;
+use rift_error::RiftError;
+use rift_syntax::{SYNTAX_FACTS_BYTES_MAX, SyntaxFacts, SyntaxLimits, SyntaxProvider};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
+use sha2::{Digest as _, Sha256};
+
+use crate::DatabaseName;
+
+const BATCH_FILES: usize = 8;
+const STORE_BYTES_MAX: i64 = 8 * 1024 * 1024 * 1024;
+const WAL_BYTES_TARGET: i64 = 64 * 1024 * 1024;
+pub(crate) const WRITE_WAIT: Duration = Duration::from_millis(50);
+
+type Key = [u8; 32];
+
+#[derive(Debug)]
+pub(crate) struct RepositoryContent {
+    pub(crate) path: PathBuf,
+    analyzer: String,
+    pub(crate) reader: Mutex<Connection>,
+    pending: Mutex<BTreeMap<Key, Weak<SyntaxFacts>>>,
+    pub(crate) writer: Mutex<()>,
+    syntax_flush: Mutex<()>,
+    scheduled: AtomicBool,
+}
+
+impl RepositoryContent {
+    pub(crate) fn path(common_directory: &Path) -> PathBuf {
+        DatabaseName::Index.path(&common_directory.join(rift_core::constants::RIFT_STATE_DIRECTORY))
+    }
+
+    pub(crate) fn open(path: PathBuf) -> Result<Self, RiftError> {
+        let opened = || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let connection = open_connection(&path, true)?;
+            connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS source_syntax (
+                    key BLOB PRIMARY KEY,
+                    analyzer TEXT NOT NULL,
+                    facts BLOB NOT NULL
+                ) WITHOUT ROWID;",
+            )?;
+            crate::repository_generation::initialize(&connection)?;
+            connection.pragma_update(None, "query_only", true)?;
+            Ok(connection)
+        };
+        let reader = opened().map_err(|source| storage_error(&path, "open", source))?;
+        Ok(Self {
+            path,
+            analyzer: rift_analysis::analyzer_digest(),
+            reader: Mutex::new(reader),
+            pending: Mutex::default(),
+            writer: Mutex::default(),
+            syntax_flush: Mutex::default(),
+            scheduled: AtomicBool::default(),
+        })
+    }
+
+    fn key(
+        &self,
+        digest: FileDigest,
+        (limits, path_mode): (SyntaxLimits, u8),
+        provider: &dyn SyntaxProvider,
+    ) -> Key {
+        let mut hasher = Sha256::new();
+        hasher.update(&self.analyzer);
+        hasher.update(rift_syntax::SYNTAX_FACTS_FORMAT_REVISION.to_le_bytes());
+        hasher.update(digest.as_bytes());
+        hasher.update([path_mode]);
+        for bound in [
+            limits.source_bytes_max(),
+            limits.syntax_elements_max(),
+            limits.syntax_depth_max(),
+        ] {
+            hasher.update(u64::try_from(bound).unwrap_or(u64::MAX).to_le_bytes());
+        }
+        hasher.update(provider.language().identity_segment().as_bytes());
+        hasher.finalize().into()
+    }
+
+    pub(crate) fn restore(
+        &self,
+        digest: FileDigest,
+        source: &str,
+        context: (SyntaxLimits, u8),
+        provider: &dyn SyntaxProvider,
+    ) -> Option<Arc<SyntaxFacts>> {
+        let key = self.key(digest, context, provider);
+        let bytes_max = i64::try_from(SYNTAX_FACTS_BYTES_MAX).ok()?;
+        let bytes: Option<Vec<u8>> = self
+            .reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .prepare_cached(
+                "SELECT facts FROM source_syntax WHERE key = ?1 AND length(facts) <= ?2",
+            )
+            .and_then(|mut read| {
+                read.query_row(params![key, bytes_max], |row| row.get(0))
+                    .optional()
+            })
+            .ok()?;
+        let facts = SyntaxFacts::decode(source, context.0, &bytes?).ok()?;
+        (facts.language() == provider.language()
+            && facts.origin() == rift_syntax::SyntaxOrigin::Provider)
+            .then(|| Arc::new(facts))
+    }
+
+    pub(crate) fn schedule_flush(self: &Arc<Self>) {
+        if self.scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            loop {
+                let result = store.flush();
+                store.scheduled.store(false, Ordering::Release);
+                if let Err(error) = result {
+                    rift_tracing::warn!(
+                        component = "storage",
+                        operation = "index.repository.flush",
+                        error = %error,
+                        "the repository index could not save syntax facts"
+                    );
+                    break;
+                }
+                if store
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_empty()
+                    || store.scheduled.swap(true, Ordering::AcqRel)
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn remember(
+        &self,
+        digest: FileDigest,
+        context: (SyntaxLimits, u8),
+        provider: &dyn SyntaxProvider,
+        facts: &Arc<SyntaxFacts>,
+        entries_max: usize,
+        reused: bool,
+    ) {
+        let key = self.key(digest, context, provider);
+        if reused
+            && self
+                .reader
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .prepare_cached("SELECT 1 FROM source_syntax WHERE key = ?1")
+                .and_then(|mut read| read.exists([key]))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending.len() < entries_max || pending.contains_key(&key) {
+            pending.insert(key, Arc::downgrade(facts));
+        }
+    }
+
+    pub(crate) fn flush(&self) -> Result<(), RiftError> {
+        let _flush = self
+            .syntax_flush
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let pending_count = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        if pending_count == 0 {
+            return Ok(());
+        }
+        let write = || -> rusqlite::Result<()> {
+            let mut connection = open_connection(&self.path, false)?;
+            for _ in 0..pending_count.div_ceil(BATCH_FILES) {
+                let batch = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .take(BATCH_FILES)
+                    .map(|(key, facts)| (*key, Weak::clone(facts)))
+                    .collect::<Vec<_>>();
+                let encoded = batch
+                    .iter()
+                    .filter_map(|(key, facts)| {
+                        facts.upgrade()?.encode().ok().map(|bytes| (key, bytes))
+                    })
+                    .collect::<Vec<_>>();
+                if !encoded.is_empty() {
+                    // Only the database write competes with generation publication.
+                    let _turn = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                    let transaction = connection.transaction()?;
+                    {
+                        let mut insert = transaction.prepare_cached(
+                            "INSERT INTO source_syntax(key, analyzer, facts) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(key) DO UPDATE SET facts = excluded.facts
+                             WHERE source_syntax.facts != excluded.facts",
+                        )?;
+                        for (key, bytes) in encoded {
+                            insert.execute(params![key, self.analyzer, bytes])?;
+                        }
+                    }
+                    transaction.commit()?;
+                }
+                let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                for (key, facts) in batch {
+                    if pending
+                        .get(&key)
+                        .is_some_and(|queued| Weak::ptr_eq(queued, &facts))
+                    {
+                        pending.remove(&key);
+                    }
+                }
+            }
+            Ok(())
+        };
+        write().map_err(|source| storage_error(&self.path, "write syntax facts", source))
+    }
+
+    pub(crate) fn compact(path: &Path, common_directory: &Path) -> Result<(), RiftError> {
+        let mut connection = open_connection(path, false)
+            .map_err(|source| storage_error(path, "compact", source))?;
+        connection
+            .execute(
+                "DELETE FROM source_syntax WHERE analyzer != ?1",
+                [rift_analysis::analyzer_digest()],
+            )
+            .map_err(|source| storage_error(path, "compact", source))?;
+        crate::repository_generation::compact(&mut connection, common_directory)
+            .map_err(|source| storage_error(path, "compact generations", source))?;
+        reclaim_free_pages(&connection)
+            .map_err(|source| storage_error(path, "reclaim free pages", source))?;
+        let (busy, frames, checkpointed): (bool, i64, i64) = connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|source| storage_error(path, "compact", source))?;
+        if busy {
+            rift_tracing::debug!(
+                component = "index",
+                operation = "repository.compact.checkpoint",
+                frames,
+                checkpointed,
+                "generation compaction committed; WAL truncation deferred"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// `PRAGMA auto_vacuum` value of a file that records the page back-pointers incremental
+/// vacuum needs.
+const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
+// Compaction deletes rows, which leaves their pages on the freelist inside the file. An
+// incremental-vacuum file truncates them in place. A file created before that mode is
+// rebuilt once by `VACUUM`, which also records the mode, so later compactions only truncate.
+fn reclaim_free_pages(connection: &Connection) -> rusqlite::Result<()> {
+    let mode: i64 = connection.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+    if mode == AUTO_VACUUM_INCREMENTAL {
+        // The pragma frees one page per step, so the statement runs until it is done.
+        let mut statement = connection.prepare("PRAGMA incremental_vacuum")?;
+        let mut steps = statement.query([])?;
+        while steps.next()?.is_some() {}
+        Ok(())
+    } else {
+        connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        connection.execute_batch("VACUUM")
+    }
+}
+
+// A fresh rollback-journal file may refuse the WAL upgrade immediately when concurrent
+// openers both hold a read lock. Release the statement and retry only this transition.
+fn enter_wal(connection: &Connection, wait: Duration) -> rusqlite::Result<()> {
+    let started = std::time::Instant::now();
+    connection.busy_timeout(Duration::ZERO)?;
+    let enter = || {
+        let mode: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if mode == "wal" {
+            return Ok(());
+        }
+        let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        if mode == "wal" {
+            Ok(())
+        } else {
+            Err(rusqlite::Error::InvalidQuery)
+        }
+    };
+    loop {
+        match enter() {
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) && started.elapsed() < wait =>
+            {
+                std::thread::sleep(
+                    Duration::from_millis(5).min(wait.saturating_sub(started.elapsed())),
+                );
+            }
+            result => return result,
+        }
+    }
+}
+
+pub(crate) fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Connection> {
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    if create {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let connection = Connection::open_with_flags(path, flags)?;
+    // The workspace database shares this file and leaves the write-ahead log for the next
+    // open; a closing connection here must not checkpoint and sync it either.
+    connection.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
+    if create {
+        // The mode takes effect only while the file has no tables; an existing file keeps
+        // its mode until compaction rebuilds it. Reading the header waits out a concurrent
+        // opener that is creating the same file.
+        connection.busy_timeout(WRITE_WAIT)?;
+        connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        enter_wal(&connection, WRITE_WAIT)?;
+    }
+    connection.busy_timeout(WRITE_WAIT)?;
+    let page_size: i64 = connection.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    connection.pragma_update(None, "max_page_count", STORE_BYTES_MAX / page_size)?;
+    connection.pragma_update(None, "foreign_keys", true)?;
+    connection.pragma_update(None, "synchronous", "NORMAL")?;
+    // Keep typical edit transactions below the automatic checkpoint threshold.
+    connection.pragma_update(
+        None,
+        "wal_autocheckpoint",
+        (WAL_BYTES_TARGET / page_size).max(1),
+    )?;
+    connection.pragma_update(None, "journal_size_limit", WAL_BYTES_TARGET)?;
+    Ok(connection)
+}
+
+pub(crate) fn storage_error(
+    path: &Path,
+    operation: &'static str,
+    source: impl std::fmt::Display,
+) -> RiftError {
+    rift_error::errors::index::database_failed()
+        .database("index")
+        .path(path)
+        .source(std::io::Error::other(format!("{operation}: {source}")))
+        .error()
+}

@@ -340,14 +340,7 @@ impl FrameworkContext {
         limits: SyntaxLimits,
         context: &mut ResolvedFramework,
     ) -> Result<(), RiftError> {
-        if ![
-            rift_syntax::ShippedLanguage::TypeScript,
-            rift_syntax::ShippedLanguage::TypeScriptTsx,
-        ]
-        .iter()
-        .any(|language| language.definition().matches_extension(extension(path)))
-            || !text.contains("@angular/core")
-        {
+        if !component_source(path, text) {
             return Ok(());
         }
         let Some(provider) = rift_syntax::registry::provider_for_extension(extension(path)) else {
@@ -396,6 +389,19 @@ impl FrameworkContext {
     #[must_use]
     pub fn for_path(&self, path: &ProjectPath) -> Option<&ResolvedFramework> {
         self.files.get(path)
+    }
+
+    /// Whether an existing captured input can change bytes while retaining this context.
+    /// Both captures must hold the same path. Its membership and package ownership are then
+    /// unchanged, and only manifests, stylesheets, components and interpreted source digests
+    /// may change the result.
+    #[must_use]
+    pub fn retains_edited_source(&self, path: &ProjectPath, before: &str, after: &str) -> bool {
+        self.for_path(path).is_none()
+            && !matches!(file_name(path), "package.json" | "package-lock.json")
+            && !extension(path).eq_ignore_ascii_case("css")
+            && !component_source(path, before)
+            && !component_source(path, after)
     }
 
     /// Context admitted for these exact captured source bytes.
@@ -631,6 +637,16 @@ fn framework_source(path: &ProjectPath) -> bool {
     ]
     .iter()
     .any(|language| language.definition().matches_extension(extension(path)))
+}
+
+fn component_source(path: &ProjectPath, text: &str) -> bool {
+    [
+        rift_syntax::ShippedLanguage::TypeScript,
+        rift_syntax::ShippedLanguage::TypeScriptTsx,
+    ]
+    .iter()
+    .any(|language| language.definition().matches_extension(extension(path)))
+        && text.contains("@angular/core")
 }
 
 fn nearest<'owners, 'source, T>(

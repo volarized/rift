@@ -45,12 +45,16 @@ const NPM_ALIAS_PREFIX: &str = "npm:";
 const NODE_SCHEME: &str = "node:";
 
 /// One source occurrence whose target is owned by a dependency or a standard library.
-#[derive(Debug)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ExternalOccurrence {
+    #[serde(with = "super::replay::codec::binding")]
     pub(crate) binding: rift_core::DeclarationBinding,
+    #[serde(with = "super::replay::codec::symbol")]
     pub(crate) target: rift_core::SymbolId,
     pub(crate) callee_range: ByteRange,
     pub(crate) role: ReferenceRole,
+    #[serde(with = "super::replay::codec::optional_symbol")]
     pub(crate) edge_from: Option<rift_core::SymbolId>,
     pub(crate) edge_kind: Option<EdgeKind>,
     /// Whether an admitted dependency publication declares the target.
@@ -70,6 +74,10 @@ pub(super) struct Owners<'source> {
 }
 
 impl<'source> Owners<'source> {
+    pub(super) fn javascript_dependencies(&self) -> &[(String, BTreeMap<String, String>)] {
+        &self.npm
+    }
+
     pub(super) fn new(namespace: &NamespaceInput<'source>, work: &mut Work) -> Option<Self> {
         let mut owners = Self {
             owner: namespace.owner().clone(),

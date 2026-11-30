@@ -189,12 +189,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Vec<Target<'source>>> {
         let file = self.files.get(owner.file.path.as_str())?;
-        if file
-            .by_qualified_name
-            .get(owner.symbol.qualified_name.as_str())?
-            .len()
-            != 1
-        {
+        if file.named(owner.symbol.qualified_name.as_str()).len() != 1 {
             return None;
         }
         let document = file.document;

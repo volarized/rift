@@ -58,7 +58,7 @@ pub(super) fn prepare(
             && matches!(language.dialect.as_deref(), None | Some("tsx"));
         if !supported
             || entries.contains(&(language.name.as_str(), file.path.clone()))
-            || !selected_source_is_valid(input, file)
+            || !selected_source_is_valid(files, file)
             || (is_foreign(file.path.as_str(), &foreign) && !private.contains(file.path))
         {
             continue;
@@ -69,7 +69,7 @@ pub(super) fn prepare(
         if prepared
             .anchors
             .get(path)
-            .is_some_and(|anchors| *anchors != ambient)
+            .is_some_and(|anchors| **anchors != ambient)
         {
             continue;
         }
@@ -96,11 +96,8 @@ pub(super) fn prepare(
         let physical = module_scoped_anchors(input, file, &mut anchors, &ambient, &class_members);
         if prepare_anchors(input, file, &module, anchors, class_members, prepared) {
             if !physical.is_empty() {
-                prepared
-                    .scoped_anchors
-                    .entry(path.to_owned())
-                    .or_default()
-                    .extend(physical);
+                let anchors = prepared.scoped_anchors.entry(path.to_owned()).or_default();
+                std::sync::Arc::make_mut(anchors).extend(physical);
             }
             modules.insert((language.name.clone(), module), Some(path.to_owned()));
             if metadata.exports.is_some() || script || private.contains(file.path) {
@@ -220,7 +217,7 @@ fn relative_type_modules(
         .filter(|file| {
             file.syntax.language().name == "typescript"
                 && is_declaration_file(file.path.as_str())
-                && selected_source_is_valid(input, file)
+                && selected_source_is_valid(files, file)
                 && !is_foreign(file.path.as_str(), foreign)
                 && !is_script(file)
         })
@@ -235,7 +232,7 @@ fn relative_type_modules(
                     .anchors
                     .get(file.path.as_str())
                     .is_some_and(|anchors| {
-                        anchors.is_empty() || *anchors != declaration_anchors(input, file, None)
+                        anchors.is_empty() || **anchors != declaration_anchors(input, file, None)
                     })
         })
         .collect::<Vec<_>>();

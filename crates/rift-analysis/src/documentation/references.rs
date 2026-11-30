@@ -59,6 +59,43 @@ impl DocumentationSymbol {
         source: &'a DocumentationContentIdentity,
         range: TextRange,
     ) -> Result<DocumentationDeclaration<'a>, RiftError> {
+        validate_identity(source)?;
+        self.declaration_with_checked_source(language, name, qualified_name, source, range)
+    }
+
+    /// Validates a declaration at a checked project path. The source must name that path.
+    ///
+    /// # Errors
+    /// Returns an error for source, name, identity, or range mismatches.
+    pub fn declaration_in_project<'a>(
+        &'a self,
+        language: &'a Language,
+        name: &'a str,
+        qualified_name: &'a str,
+        source: &'a DocumentationContentIdentity,
+        path: &rift_core::ProjectPath,
+        range: TextRange,
+    ) -> Result<DocumentationDeclaration<'a>, RiftError> {
+        if source.cell.is_some()
+            || !matches!(&source.source,
+                DocumentationSourceIdentity::Project { path: source_path } if source_path.0 == path.as_str()
+            )
+        {
+            return errors::analysis::documentation_identity_invalid()
+                .field("source")
+                .fail();
+        }
+        self.declaration_with_checked_source(language, name, qualified_name, source, range)
+    }
+
+    fn declaration_with_checked_source<'a>(
+        &'a self,
+        language: &'a Language,
+        name: &'a str,
+        qualified_name: &'a str,
+        source: &'a DocumentationContentIdentity,
+        range: TextRange,
+    ) -> Result<DocumentationDeclaration<'a>, RiftError> {
         validate_declaration(
             &self.wire,
             language,
@@ -104,6 +141,7 @@ impl<'declaration> DocumentationDeclaration<'declaration> {
         source: &DocumentationContentIdentity,
         range: TextRange,
     ) -> Result<Self, RiftError> {
+        validate_identity(source)?;
         validate_declaration(symbol, language, name, qualified_name, source, &range, None)?;
         Ok(Self {
             symbol,
@@ -119,6 +157,11 @@ impl<'declaration> DocumentationDeclaration<'declaration> {
     #[must_use]
     pub const fn symbol(&self) -> &SymbolId {
         self.symbol
+    }
+
+    #[cfg(feature = "collector")]
+    pub(super) const fn name(&self) -> &str {
+        self.name
     }
 
     #[cfg(feature = "collector")]
@@ -151,7 +194,6 @@ fn validate_declaration(
     range: &TextRange,
     canonical_language: Option<&Language>,
 ) -> Result<(), RiftError> {
-    validate_identity(source)?;
     let accepted_name = |text: &str| {
         !text.is_empty()
             && text.len() <= DOCUMENTATION_TEXT_BYTES_CEILING as usize

@@ -17,7 +17,9 @@ pub use syntax_element_places::{SyntaxHolder, SyntaxPlace};
 pub(crate) mod rust_macros;
 
 /// Half-open UTF-8 byte range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct ByteRange {
     /// First included byte.
     pub start: u64,
@@ -62,7 +64,7 @@ pub struct SyntaxElement {
 }
 
 /// Python overload state established from the original import and decorator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PythonOverload {
     /// Ordinary function declaration without an overload decorator.
     Ordinary,
@@ -90,7 +92,7 @@ pub enum PythonOverload {
 /// `Eq` is not derived: `signatures` and `documentation` carry
 /// [`rift_protocol::read::Extensions`], whose `serde_json::Value` payload
 /// implements only `PartialEq`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct SyntaxSymbol {
     /// Declared short name.
     pub name: String,
@@ -407,7 +409,7 @@ impl SyntaxSymbol {
 }
 
 /// Form of one captured export binding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SyntaxExportKind {
     /// Named local export or named reexport.
     Named,
@@ -420,7 +422,7 @@ pub enum SyntaxExportKind {
 }
 
 /// Exact source ranges retained for one export binding.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SyntaxExportBinding {
     /// Authored export form.
     pub kind: SyntaxExportKind,
@@ -439,13 +441,14 @@ pub struct SyntaxExportBinding {
 }
 
 /// Path attributes captured for one Rust module during the original syntax walk.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RustModulePath {
     /// The semantic attribute run contains no module path or conditional path attribute.
     Absent,
     /// An accepted literal path and its exact unescaped source content.
     Literal {
         /// Validated path below the source root.
+        #[serde(with = "crate::codec::project_path")]
         path: rift_core::ProjectPath,
         /// Original literal content, before the module item.
         range: ByteRange,
@@ -460,7 +463,7 @@ pub enum RustModulePath {
 }
 
 /// Origin of syntax facts before or after framework context applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SyntaxOrigin {
     /// Facts returned by a shipped syntax provider, including its embedded languages.
     Provider,
@@ -483,10 +486,11 @@ pub type Scope = (ByteRange, Option<Vec<ByteRange>>);
 /// Equality leaves the syntax element table out: the source digest and syntax bounds the facts carry
 /// decide it, so released or restored facts equal the parse they came from. `Eq` is not
 /// derived: [`SyntaxSymbol`] is not `Eq`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SyntaxFacts {
     origin: SyntaxOrigin,
     language: Language,
+    #[serde(skip)]
     syntax_elements: Option<Arc<[SyntaxElement]>>,
     symbols: Vec<SyntaxSymbol>,
     left_out_symbols: Vec<SyntaxSymbol>,
@@ -498,8 +502,11 @@ pub struct SyntaxFacts {
     variance_errors_only: bool,
     left_out_declarations: usize,
     markdown_facts: Option<MarkdownFacts>,
+    #[serde(skip)]
     source_digest: Option<FileDigest>,
+    #[serde(skip)]
     syntax_limits: Option<crate::SyntaxLimits>,
+    #[serde(skip)]
     invalid_declarations: InvalidDeclarations,
 }
 
@@ -797,8 +804,8 @@ impl SyntaxDocument {
 
     /// Places these facts at another project path.
     ///
-    /// The caller must establish that source bytes, language, dialect, and syntax bounds
-    /// match the facts this document holds.
+    /// The caller must establish that source bytes, language, dialect, syntax bounds
+    /// and [path mode](crate::syntax_cache_path_mode) match the facts this document holds.
     #[must_use]
     pub fn at_path(&self, path: ProjectPath) -> Self {
         Self {

@@ -1,6 +1,7 @@
 //! Resolves explicit JavaScript module paths and lexical bindings.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rift_core::ReferenceRole;
 use rift_protocol::read::EdgeKind;
@@ -9,14 +10,16 @@ use rift_syntax::{
     ByteRange, HeritageEdge, StaticBinding, StaticBindingKind, StaticCall, StaticCallee,
 };
 
-use super::{Binding, File, Index, StaticOccurrence, StaticResolution, Target, Work};
+use super::javascript_scopes::Scopes;
+use super::javascript_workspaces::WorkspacePackages;
+use super::{Binding, File, Index, StaticOccurrence, StaticReplay, StaticResolution, Target, Work};
 use crate::NamespaceInput;
 use crate::analyzer::namespace::typescript::{
     PackageFiles, PackageImports, nested_runtime_candidates,
 };
 
 /// A member site awaiting proof of its receiver's call-result assignment.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) enum AssignedMemberSite {
     /// A written member invocation.
     Call(StaticCall),
@@ -24,7 +27,7 @@ pub(crate) enum AssignedMemberSite {
     Read(ByteRange),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(super) enum ModuleMode {
     Esm,
     CommonJs,
@@ -39,12 +42,14 @@ pub(super) struct PackageModes<'source> {
     folders: BTreeMap<String, Folder>,
     module_syntax: std::collections::BTreeSet<&'source str>,
     imports: Option<PackageImports>,
+    workspace: WorkspacePackages,
     pub(super) owner: rift_protocol::identity::SymbolOwner,
-    pub(super) scopes: BTreeMap<&'source str, Scopes<'source>>,
+    pub(super) scopes: BTreeMap<&'source str, Arc<Scopes>>,
+    pub(super) reused_scopes: usize,
 }
 
 /// What the `package.json` of a folder names for a specifier of the folder.
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Folder {
     /// Whether the manifest could be read.
     pub(super) known: bool,
@@ -60,16 +65,76 @@ pub(super) struct Folder {
     pub(super) types: Option<String>,
 }
 
-pub(super) struct Scopes<'source> {
-    pub(super) values: BTreeMap<rift_syntax::ByteRange, Option<&'source rift_syntax::SyntaxSymbol>>,
-    pub(super) classes: crate::EnclosingDefinitions<&'source rift_syntax::SyntaxSymbol>,
-    pub(super) definitions: crate::EnclosingDefinitions<&'source rift_syntax::SyntaxSymbol>,
-    pub(super) callables: crate::EnclosingDefinitions<&'source rift_syntax::SyntaxSymbol>,
-    /// Every arrow function and function expression, named or not.
-    pub(super) function_values: crate::EnclosingDefinitions<rift_syntax::ByteRange>,
-    pub(super) functions: crate::EnclosingDefinitions<rift_syntax::ByteRange>,
-    pub(super) blocks: crate::EnclosingDefinitions<rift_syntax::ByteRange>,
-    pub(super) deferred: crate::EnclosingDefinitions<rift_syntax::ByteRange>,
+/// Captured manifest decisions used by the static resolver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ModuleContext {
+    modes: BTreeMap<String, ModuleMode>,
+    folders: BTreeMap<String, Folder>,
+    imports: Option<PackageImports>,
+    workspace: WorkspacePackages,
+    owner: String,
+}
+
+impl ModuleContext {
+    pub(super) fn witness(&self) -> impl serde::Serialize + '_ {
+        let folders = self
+            .folders
+            .iter()
+            .map(|(path, folder)| {
+                (
+                    path,
+                    folder.known,
+                    &folder.main,
+                    folder
+                        .observed_entry
+                        .as_ref()
+                        .map(rift_core::ProjectPath::as_str),
+                    folder.observes_explicit_main,
+                    folder.earlier_file,
+                    &folder.types,
+                )
+            })
+            .collect::<Vec<_>>();
+        (
+            &self.modes,
+            folders,
+            &self.imports,
+            self.workspace.witness(),
+            &self.owner,
+        )
+    }
+
+    pub(super) fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        use get_size2::GetSize as _;
+        use rift_protocol::{btree_material_bytes, retained_map_material};
+        let (modes, tracker) =
+            self.modes
+                .keys()
+                .fold((0usize, tracker), |(total, tracker), key| {
+                    let (bytes, tracker) = key.get_heap_size_with_tracker(tracker);
+                    (total.saturating_add(bytes), tracker)
+                });
+        let modes =
+            modes.saturating_add(btree_material_bytes::<String, ModuleMode>(self.modes.len()));
+        let (folders, tracker) =
+            retained_map_material(&self.folders, tracker, |folder, tracker| {
+                let (main, tracker) = folder.main.get_heap_size_with_tracker(tracker);
+                let (types, tracker) = folder.types.get_heap_size_with_tracker(tracker);
+                let (entry, tracker) = folder.observed_entry.get_heap_size_with_tracker(tracker);
+                (main.saturating_add(types).saturating_add(entry), tracker)
+            });
+        let (imports, tracker) = match &self.imports {
+            Some(imports) => imports.retained_size(tracker),
+            None => (0, tracker),
+        };
+        let (workspace, tracker) = self.workspace.retained_size(tracker);
+        let bytes = modes
+            .saturating_add(folders)
+            .saturating_add(imports)
+            .saturating_add(workspace)
+            .saturating_add(self.owner.capacity());
+        (bytes, tracker)
+    }
 }
 
 impl<'source> PackageModes<'source> {
@@ -77,10 +142,13 @@ impl<'source> PackageModes<'source> {
         namespace: &NamespaceInput<'_>,
         files: &BTreeMap<&'source str, File<'source>>,
         work: &mut Work,
+        previous: Option<&StaticReplay>,
     ) -> Option<Self> {
         let mut modes = BTreeMap::new();
         let mut folders = BTreeMap::new();
         let mut observed_files = None;
+        let workspace_matcher = WorkspacePackages::matcher(namespace);
+        let mut workspace = WorkspacePackages::default();
         for source in namespace.files().iter().chain(namespace.context_sources()) {
             if !work.charge() {
                 return None;
@@ -91,6 +159,12 @@ impl<'source> PackageModes<'source> {
             let manifest = (source.text().len() <= namespace.syntax().source_bytes_max())
                 .then(|| serde_json::from_str(source.text()).ok())
                 .flatten();
+            if let Some(manifest) = &manifest
+                && let Some(matcher) = &workspace_matcher
+                && (directory.is_empty() || matcher.matched(directory, true).is_whitelist())
+            {
+                workspace.record(directory, source.text(), manifest, work)?;
+            }
             modes
                 .entry(directory.to_owned())
                 .or_insert_with(|| package_mode(manifest.as_ref()));
@@ -119,6 +193,7 @@ impl<'source> PackageModes<'source> {
             });
         }
         let mut scopes = BTreeMap::new();
+        let mut reused_scopes = 0;
         let mut module_syntax = std::collections::BTreeSet::new();
         for file in files.values().filter(|file| {
             matches!(
@@ -129,21 +204,61 @@ impl<'source> PackageModes<'source> {
             if file.facts.has_javascript_module_syntax() {
                 module_syntax.insert(file.document.path.as_str());
             }
-            scopes.insert(file.document.path.as_str(), Scopes::new(file, work)?);
+            let prior = previous.and_then(|previous| previous.scopes_for(file, work));
+            reused_scopes += usize::from(prior.is_some());
+            let scope = match prior {
+                Some(scope) => Arc::clone(scope),
+                None => Arc::new(Scopes::new(file, work)?),
+            };
+            scopes.insert(file.document.path.as_str(), scope);
         }
         Some(Self {
             modes,
             folders,
             module_syntax,
             imports: PackageImports::captured(namespace),
+            workspace,
             owner: namespace.owner().clone(),
             scopes,
+            reused_scopes,
         })
+    }
+
+    pub(super) fn context(&self) -> ModuleContext {
+        ModuleContext {
+            modes: self.modes.clone(),
+            folders: self.folders.clone(),
+            imports: self.imports.clone(),
+            workspace: self.workspace.clone(),
+            owner: self.owner.local_scope().unwrap_or_default(),
+        }
     }
 
     /// What the manifest of a folder names, or `None` for a folder without one.
     pub(super) fn folder(&self, directory: &str) -> Option<&Folder> {
         self.folders.get(directory)
+    }
+
+    pub(super) fn workspace_entry(
+        &self,
+        from: &str,
+        package: &str,
+        work: &mut Work,
+    ) -> Option<&rift_core::ProjectPath> {
+        let entry = self.workspace.entry(package)?;
+        for (end, _) in from.rmatch_indices('/') {
+            if !work.charge() {
+                return None;
+            }
+            let directory = &from[..end];
+            if self.folders.contains_key(directory) {
+                return self
+                    .workspace
+                    .depends_on(directory, package)
+                    .then_some(entry);
+            }
+        }
+        self.workspace.depends_on("", package).then_some(entry)
     }
 
     /// The root imports map applies only to sources within the root manifest's own scope.
@@ -200,6 +315,7 @@ impl<'source> PackageModes<'source> {
             }
             if let Some(&mode) = self.modes.get(directory) {
                 if mode == ModuleMode::NodeDefault {
+                    super::replay::record_file(path);
                     return if self.module_syntax.contains(path) {
                         ModuleMode::Esm
                     } else {
@@ -980,7 +1096,7 @@ impl<'source> Index<'source> {
             }
             StaticBindingKind::Local => file.target_at(binding.name).or_else(|| {
                 let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
-                let symbol = scopes.values.get(&binding.scope).copied().flatten()?;
+                let symbol = scopes.value_owner(file, binding.scope)?;
                 Some(Target {
                     file: file.document,
                     symbol,

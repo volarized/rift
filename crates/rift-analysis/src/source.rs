@@ -16,6 +16,7 @@ pub struct IndexedFile {
     path: ProjectPath,
     source: Arc<String>,
     digest: FileDigest,
+    state_digest: FileDigest,
     executable: bool,
     syntax: Arc<SyntaxFacts>,
     /// Each declaration's complete span, keyed by its position in `syntax`'s symbols.
@@ -52,10 +53,12 @@ impl IndexedFile {
                 .filter(|(_, symbol)| !symbol.is_package_binding())
                 .map(|(position, symbol)| (symbol.range.start, symbol.range.end, position)),
         );
+        let state_digest = digest.file_state(executable);
         Self {
             path,
             source,
             digest,
+            state_digest,
             executable,
             syntax,
             declarations,
@@ -86,6 +89,12 @@ impl IndexedFile {
         self.digest
     }
 
+    /// Returns the digest of the captured source bytes and executable bit.
+    #[must_use]
+    pub const fn state_digest(&self) -> FileDigest {
+        self.state_digest
+    }
+
     /// Whether this file was executable when the index captured it.
     #[must_use]
     pub const fn executable(&self) -> bool {
@@ -94,7 +103,10 @@ impl IndexedFile {
 
     /// Records the executable bit captured from the source file's metadata.
     pub fn set_executable(&mut self, executable: bool) {
-        self.executable = executable;
+        if self.executable != executable {
+            self.executable = executable;
+            self.state_digest = self.digest.file_state(executable);
+        }
     }
 
     /// Returns syntax facts without the complete syntax element table.

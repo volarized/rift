@@ -213,6 +213,60 @@ mod tests {
     }
 
     #[test]
+    fn declaration_file_path_modes_match_provider_facts() {
+        let provider = TypeScriptDialect::TypeScript.provider();
+        let alias = "type Public = import('./contract.js').Shape & { readonly width: number };";
+        let text = format!(
+            "export {alias}\nexport declare function read(value: Public): Public;\nexport type Broken = ;\n"
+        );
+        for (file, mode) in [
+            ("src/types.ts", 0),
+            ("src/types.d.ts", 1),
+            ("src/types.d.mts", 2),
+            ("src/types.d.cts", 2),
+        ] {
+            let path = ProjectPath::new(file).expect("valid fixture path");
+            assert_eq!(
+                crate::syntax_cache_path_mode(provider.language(), &path),
+                mode
+            );
+            assert_eq!(
+                crate::syntax_cache_path_mode(
+                    crate::JavaScriptSyntaxProvider::default().language(),
+                    &path
+                ),
+                0
+            );
+            let document = provider
+                .analyze(
+                    SyntaxSource {
+                        path: &path,
+                        text: &text,
+                    },
+                    SyntaxLimits::DEFAULT,
+                )
+                .expect("TypeScript document");
+            assert!(document.has_errors());
+            let symbols = document.symbols();
+            let declaration = symbols
+                .iter()
+                .find(|symbol| symbol.name == "Public")
+                .expect("alias");
+            let range = declaration.item_range;
+            let spelling = &text[usize::try_from(range.start).expect("alias start")
+                ..usize::try_from(range.end).expect("alias end")];
+            assert_eq!(spelling, alias, "{file}");
+            assert_eq!(
+                symbols
+                    .iter()
+                    .any(|symbol| symbol.qualified_name == "read.value"),
+                mode == 1,
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
     fn test_providers_declare_language_and_dialect() {
         let typescript = TypeScriptDialect::TypeScript.provider();
         assert_eq!(typescript.language().name, "typescript");

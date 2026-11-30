@@ -56,10 +56,7 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         let owner = if let Some(literal) = site.literal {
-            let call = self
-                .initializers
-                .get(&(file.document.path.as_str(), literal))?;
-            let call = (*call)?;
+            let call = self.initializer(file, literal).unique()?;
             if call.callee != StaticCallee::Qualified || call.callee_range != site.owner {
                 return None;
             }

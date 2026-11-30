@@ -69,13 +69,24 @@ rift index sync --initial
 rift index info
 ```
 
-`--initial` keeps unchanged rows. `--full` rewrites the rows and reanalyzes the selected
-Git revisions. Both select three revisions per worktree or release window by default.
+`--initial` keeps unchanged rows. `--full` derives the rows again and reanalyzes the selected
+Git revisions. In a Git repository, worktrees share the index in the common Git directory. Both
+sync modes keep generations for the three newest first-parent commits on the default branch by
+default. A worktree generation inherits source and search facts and records replacements and
+deletions. Git history retains up to three additional first-parent commits from each live worktree
+outside the default branch's history, or selects releases when configured to do so.
 Set `--max-revisions` to change that limit. Pass `--background` to detach the sync.
 `rift index info` shows whether a sync is running, the index size for each worktree,
 and symbol and edge counts from the last recorded index publication. Counts are unknown
 until the server or a sync publishes them. Sync needs the workspace's write lock.
 A detached sync writes errors to `.rift/index-sync.log`.
+
+Run `rift index compact` while the workspace server is stopped. In Git repositories it folds
+unpinned generations into their children, removes unreferenced source and search rows, merges
+the search index segments, and returns the freed pages to the file system. Compaction is one-way:
+a folded generation can no longer be read. The command then checkpoints the write-ahead log, and
+an active reader can defer truncation of that log. In unversioned workspaces the command merges
+the standalone full-text index segments and checkpoints the log.
 
 ```sh
 rift index prune --all --revisions=3

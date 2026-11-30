@@ -709,12 +709,7 @@ impl<'source> Index<'source> {
         let Some(file) = self.files.get(target.file.path.as_str()) else {
             return false;
         };
-        let facets = file
-            .by_qualified_name
-            .get(target.symbol.qualified_name.as_str())
-            .into_iter()
-            .flatten()
-            .copied();
+        let facets = file.named(target.symbol.qualified_name.as_str());
         let value_of = |symbol: &SyntaxSymbol| {
             symbol
                 .name_range

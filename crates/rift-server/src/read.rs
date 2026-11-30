@@ -9,6 +9,7 @@ use rift_dependency::{DependencyContext, StandardLibrary};
 pub(crate) use rift_error::RiftError;
 use rift_error::errors;
 use rift_history::Repository;
+use rift_index::repository_generation::RepositoryRead;
 use rift_index::{
     EdgeStore, FileDigest, FileRecord, IndexedFile, PathChange, PathChanges, ReadableSymbol,
     SymbolMatch, WorkspaceContentCache, WorkspaceDigests, WorkspaceFingerprint, WorkspaceIndex,
@@ -306,7 +307,7 @@ impl ReadService {
     /// Number of normalized symbol records captured across the workspace.
     #[must_use]
     pub fn symbol_count(&self) -> usize {
-        self.index.normalized_graph().records().len()
+        self.index.normalized_graph().record_count()
     }
 
     /// Workspace orientation snapshot: language totals, the directory tree indexed files sit
@@ -398,11 +399,13 @@ impl ReadService {
 
     /// Captured objects whose identities are unestablished, which edge inventories omit.
     fn edge_identity_omissions(&self) -> usize {
-        self.index
-            .normalized_graph()
-            .records()
-            .iter()
-            .filter(|object| object.identity().is_none())
+        let graph = self.index.normalized_graph();
+        (0..graph.record_count())
+            .filter(|&position| {
+                graph
+                    .record_state(position)
+                    .is_some_and(|(_, identity)| identity.is_none())
+            })
             .count()
     }
 
@@ -479,11 +482,16 @@ impl ReadService {
     /// The digest of the bytes this snapshot indexed at `path`, or nothing when it indexes
     /// no file there.
     ///
-    /// This is what resolves an observation into a change set: a caller hashes the path's
-    /// current bytes and compares them with what this snapshot holds.
+    /// Lexical projections use this identity to recognize unchanged contents.
     #[must_use]
     pub fn file_digest(&self, path: &CoreProjectPath) -> Option<FileDigest> {
         self.index.digest(path)
+    }
+
+    /// Returns the observation digest for the source bytes and executable state.
+    #[must_use]
+    pub fn file_state_digest(&self, path: &CoreProjectPath) -> Option<FileDigest> {
+        self.index.file_state_digest(path)
     }
 
     /// What this snapshot records at `path`, as a change set compares it: the digest of
@@ -813,6 +821,30 @@ impl ReadService {
         languages: &LanguageFileSelections,
         history: HistoryConfiguration,
     ) -> Result<Self, RiftError> {
+        Self::at_revision_with_owner_and_cache(
+            (root, owner),
+            rev,
+            limits,
+            visibility,
+            (text_inclusion, languages),
+            history,
+            WorkspaceContentCache::default(),
+        )
+    }
+
+    /// Builds a revision snapshot, restoring saved provider facts when available.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid owner, revision, or configuration.
+    pub fn at_revision_with_owner_and_cache(
+        (root, owner): (&Path, rift_protocol::identity::SymbolOwner),
+        rev: &RevisionId,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
+        history: HistoryConfiguration,
+        cache: WorkspaceContentCache,
+    ) -> Result<Self, RiftError> {
         rift_index::validate_project_owner(&owner)?;
         if let Some(violation) = rev.violation() {
             return errors::server::read_invalid()
@@ -825,7 +857,7 @@ impl ReadService {
         let limits = limits.with_revision_tree_entries(
             usize::try_from(history.tree_entries).unwrap_or(usize::MAX),
         )?;
-        let index = WorkspaceIndex::at_revision_with_owner(
+        let index = WorkspaceIndex::at_revision_with_owner_and_cache(
             (&repository, owner),
             &resolved,
             limits,
@@ -833,6 +865,7 @@ impl ReadService {
             (text_inclusion, languages),
             &|_| true,
             &mut |file, bytes_max| repository.blob_bytes(file, bytes_max).map(Some),
+            cache,
         )?;
         let revisions = captured_revisions(&index);
         Ok(Self {
@@ -858,6 +891,98 @@ impl ReadService {
     /// The publication that completes preparation calls this before it is published.
     pub fn prepare_reads(&self) {
         self.index.prepare_reads();
+    }
+
+    /// Saves source facts for the default branch's latest commits.
+    ///
+    /// # Errors
+    /// Returns a repository, syntax, or database error if the seed cannot finish.
+    pub fn seed_repository_syntax(
+        &self,
+        visibility: &SourceVisibility,
+        commits_max: usize,
+        cache: &WorkspaceContentCache,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), RiftError> {
+        self.index
+            .seed_repository_syntax(visibility, commits_max, cache, cancelled)
+    }
+
+    /// Publishes the complete captured source inventory in the shared repository index.
+    ///
+    /// # Errors
+    /// Returns an error when the generation cannot be committed.
+    pub fn publish_repository_generation(
+        &self,
+        policy: &str,
+        bounds: rift_index::repository_generation::RepositoryLexicalBounds,
+        refresh: bool,
+        changed: Option<(&WorkspaceFingerprint, &BTreeSet<CoreProjectPath>)>,
+        base: (&SourceVisibility, usize),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool, RiftError> {
+        self.publish_repository_generation_on(
+            policy,
+            (bounds, None),
+            refresh,
+            changed,
+            base,
+            cancelled,
+        )
+    }
+
+    /// Publishes on the caller's blocking thread and uses the supplied pool for parallel
+    /// lexical projection. With no pool it uses the caller's existing Rayon context.
+    ///
+    /// # Errors
+    /// Returns the same Git, index and storage errors as [`Self::publish_repository_generation`].
+    pub fn publish_repository_generation_on(
+        &self,
+        policy: &str,
+        projections: (
+            rift_index::repository_generation::RepositoryLexicalBounds,
+            Option<&rayon::ThreadPool>,
+        ),
+        refresh: bool,
+        changed: Option<(&WorkspaceFingerprint, &BTreeSet<CoreProjectPath>)>,
+        base: (&SourceVisibility, usize),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool, RiftError> {
+        self.index.publish_repository_generation_on(
+            policy,
+            projections,
+            refresh,
+            changed,
+            base,
+            cancelled,
+        )
+    }
+
+    /// Reads the repository generation matching this captured source inventory.
+    ///
+    /// # Errors
+    /// Returns an error when the shared index cannot be read.
+    pub fn repository_generation(&self, policy: &str) -> Result<Option<RepositoryRead>, RiftError> {
+        self.index.repository_generation(policy)
+    }
+
+    /// Imports the retained default-branch window into the shared repository index.
+    ///
+    /// # Errors
+    /// Returns an error when Git or SQLite cannot complete the import.
+    pub fn seed_repository_generations(
+        &self,
+        visibility: &SourceVisibility,
+        commits_max: usize,
+        policy: &str,
+        cache: &WorkspaceContentCache,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), RiftError> {
+        if let Some(view) = cache.repository_view(self.index.owner(), policy)? {
+            self.index
+                .seed_repository_generations(visibility, commits_max, &view, cancelled)?;
+        }
+        Ok(())
     }
 
     /// Whether the declaration inventory, the symbol view, and the documentation layer of
@@ -1070,6 +1195,12 @@ impl ReadService {
         self.index.fingerprint()
     }
 
+    /// Whether this workspace was discovered inside a Git repository.
+    #[must_use]
+    pub fn has_git_repository(&self) -> bool {
+        self.index.has_git_repository()
+    }
+
     /// Returns the tree revision this service captured, in its
     /// eight-hex-character wire form. A lexical population stamps this exact
     /// string, and a search request compares its query-time lexical
@@ -1126,14 +1257,18 @@ impl ReadService {
         let limit =
             accepted_max_results(params.max_results, rift_protocol::read::FACETS_MAX_RESULTS)?;
         let pagination = Pagination::new(params.page, params.max_results, 0);
-        let Some(page) = facets::symbol_page(
-            &self.index,
-            (id, &key),
-            pagination.offset(),
-            facets::PageBounds {
-                facets_max: limit,
-                source_bytes_max: rift_protocol::read::FACETS_SOURCE_BYTES_MAX,
-            },
+        let bounds = facets::PageBounds {
+            facets_max: limit,
+            source_bytes_max: rift_protocol::read::FACETS_SOURCE_BYTES_MAX,
+        };
+        let direct = if pagination.offset() == 0 && params.revision.is_none() {
+            facets::direct_singleton_page(&self.index, (id, &key), bounds)?
+        } else {
+            None
+        };
+        let Some(page) = direct.map_or_else(
+            || facets::symbol_page(&self.index, (id, &key), pagination.offset(), bounds),
+            |page| Ok(Some(page)),
         )?
         else {
             return errors::server::read_symbol_not_found()

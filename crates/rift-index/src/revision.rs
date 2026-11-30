@@ -31,7 +31,92 @@ pub(crate) struct RevisionFiles;
 type CommittedBytes<'read> =
     dyn FnMut(&TreeFile, usize) -> Result<Option<Vec<u8>>, RiftError> + 'read;
 
+const SEED_BATCH_FILES: usize = 32;
+
+mod generations;
+
 impl WorkspaceIndex {
+    /// Saves provider facts at the default branch tip and for blobs changed in its
+    /// recent first-parent history. Git objects are read without a checkout.
+    ///
+    /// # Errors
+    /// Returns an error for unreadable Git objects, refused bounds, or a failed index write.
+    pub fn seed_repository_syntax(
+        &self,
+        visibility: &SourceVisibility,
+        commits_max: usize,
+        cache: &crate::WorkspaceContentCache,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), RiftError> {
+        if !cache.has_repository() {
+            return Ok(());
+        }
+        let repository = Repository::open(self.root())?;
+        let Some(head) = repository.default_branch_head()? else {
+            return Ok(());
+        };
+        let bounds = self.limits();
+        let language = self.language_policy();
+        let paths = RevisionPaths::build(self.root(), visibility)?;
+        let includes = |path: &str| paths.includes(path);
+        let selection_max = bounds.revision_tree_entries_max();
+        let baseline = repository.tree_files(&head, &includes, selection_max)?;
+        let seed = |files: &[TreeFile]| -> Result<(), RiftError> {
+            let mut workspace_bytes = 0;
+            let mut previous_files = 0;
+            for files in files.chunks(SEED_BATCH_FILES) {
+                let mut batch = IndexContents::default();
+                for file in files {
+                    if cancelled() {
+                        return errors::index::workspace_cancelled().fail();
+                    }
+                    let path = Path::new(file.path());
+                    if language.excludes_lockfile(path)
+                        || !matches!(language.classifies(path)?, Some(ClassifiedPath::Source(_)))
+                    {
+                        continue;
+                    }
+                    hold_revision_file(
+                        &mut batch,
+                        (&mut workspace_bytes, previous_files),
+                        file,
+                        language,
+                        bounds,
+                        cache,
+                        &mut |file, limit| repository.blob_bytes(file, limit).map(Some),
+                    )?;
+                }
+                cache.flush_repository()?;
+                previous_files += batch.held_count();
+            }
+            Ok(())
+        };
+        seed(&baseline)?;
+        let window = repository.first_parent_window(&head, commits_max)?;
+        for pair in window.windows(2) {
+            let delta = repository.changed_blobs(
+                Some(pair[1].revision()),
+                pair[0].revision(),
+                &includes,
+                selection_max,
+            )?;
+            if delta.is_truncated() {
+                return errors::history::storage()
+                    .operation("compare default branch revisions")
+                    .detail("the changed path count exceeds the revision tree bound")
+                    .fail();
+            }
+            let older = delta
+                .blobs()
+                .iter()
+                .filter_map(|change| change.old_blob())
+                .cloned()
+                .collect::<Vec<_>>();
+            seed(&older)?;
+        }
+        Ok(())
+    }
+
     /// Builds read index over one committed tree.
     ///
     /// Hard floor and source policy apply to every path. Registered providers add
@@ -169,6 +254,39 @@ impl WorkspaceIndex {
         selection: &dyn Fn(&str) -> bool,
         read: &mut CommittedBytes<'_>,
     ) -> Result<Self, RiftError> {
+        Self::at_revision_with_owner_and_cache(
+            (repository, owner),
+            revision,
+            limits,
+            visibility,
+            (text_inclusion, languages),
+            selection,
+            read,
+            crate::WorkspaceContentCache::default(),
+        )
+    }
+
+    /// Builds a committed tree using an existing content cache.
+    ///
+    /// # Errors
+    /// Returns an error for invalid owner, paths, configuration, bounds, or Git objects.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One revision selection and its admission policy"
+    )]
+    pub fn at_revision_with_owner_and_cache(
+        (repository, owner): (&Repository, rift_protocol::identity::SymbolOwner),
+        revision: &ResolvedRevision,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        (text_inclusion, languages): (
+            &rift_core::TextFileInclusion,
+            &rift_core::LanguageFileSelections,
+        ),
+        selection: &dyn Fn(&str) -> bool,
+        read: &mut CommittedBytes<'_>,
+        cache: crate::WorkspaceContentCache,
+    ) -> Result<Self, RiftError> {
         super::workspace::validate_project_owner(&owner)?;
         let root = repository.root().to_path_buf();
         let composition = revision_composition()?;
@@ -221,10 +339,11 @@ impl WorkspaceIndex {
                 }
                 hold_revision_file(
                     &mut contents,
-                    &mut catalog_bytes,
+                    (&mut catalog_bytes, 0),
                     tree_file,
                     &language,
                     limits,
+                    &cache,
                     &mut |file, bytes_max| {
                         if selected_names.contains(file.path()) {
                             read(file, bytes_max)
@@ -256,7 +375,7 @@ impl WorkspaceIndex {
             limits,
             language,
             text_inclusion.clone(),
-            super::WorkspaceContentCache::default(),
+            cache,
             None,
         )
     }
@@ -330,10 +449,11 @@ fn revision_composition() -> Result<ProviderComposition, RiftError> {
 
 fn hold_revision_file(
     contents: &mut IndexContents,
-    catalog_bytes: &mut usize,
+    (catalog_bytes, previous_files): (&mut usize, usize),
     tree_file: &TreeFile,
     language: &crate::WorkspaceLanguagePolicy,
     limits: WorkspaceIndexLimits,
+    cache: &crate::WorkspaceContentCache,
     read: &mut CommittedBytes<'_>,
 ) -> Result<(), RiftError> {
     let context_path = PathBuf::from(tree_file.path());
@@ -365,11 +485,12 @@ fn hold_revision_file(
     if language.excludes_lockfile(&context_path) {
         return Ok(());
     }
-    if contents.held_count() >= limits.files_max() {
+    let held_count = previous_files.saturating_add(contents.held_count());
+    if held_count >= limits.files_max() {
         return errors::index::workspace_too_many_files()
             .path(&context_path)
             .field(SOURCE_FILES_FIELD)
-            .observed(contents.held_count().saturating_add(1))
+            .observed(held_count.saturating_add(1))
             .maximum(limits.files_max())
             .fail();
     }
@@ -388,7 +509,14 @@ fn hold_revision_file(
     )?;
     match class {
         ClassifiedPath::Source(provider) => {
-            contents.hold_source_file(text_file, &context_path, provider, limits.syntax())?;
+            contents.hold_source_file_with_cache(
+                text_file,
+                &context_path,
+                provider,
+                limits.syntax(),
+                cache,
+                limits.files_max(),
+            )?;
         }
         ClassifiedPath::Text => contents.hold_text_file(text_file),
     }
@@ -401,6 +529,52 @@ mod tests {
     use rift_history::fixture::{commit_all, init};
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn default_branch_seed_restores_only_the_selected_commits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        let file = root.join("lib.rs");
+        let oldest = "pub fn amber() {}\n";
+        let previous = "pub fn beacon() {}\n";
+        let latest = "pub fn cobalt() {}\n";
+        for (source, message) in [(oldest, "one"), (previous, "two"), (latest, "three")] {
+            fs::write(&file, source)?;
+            commit_all(root, message);
+        }
+        rift_history::fixture::git(root, &["switch", "-c", "feature"]);
+        fs::write(&file, "pub fn drift() {}\n")?;
+        commit_all(root, "worktree head");
+        let limits = WorkspaceIndexLimits::default();
+        let visibility = SourceVisibility::default();
+        let index = WorkspaceIndex::build(
+            root,
+            limits,
+            &visibility,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let cache = crate::WorkspaceContentCache::default().for_workspace(root)?;
+        index.seed_repository_syntax(&visibility, 2, &cache, &|| false)?;
+        let provider =
+            rift_syntax::registry::provider_for_extension("rs").ok_or("Rust provider")?;
+        for (source, saved) in [(oldest, false), (previous, true), (latest, true)] {
+            assert_eq!(
+                cache
+                    .restore(
+                        rift_core::FileDigest::of(source.as_bytes()),
+                        source,
+                        (limits.syntax(), 0),
+                        provider
+                    )
+                    .is_some(),
+                saved,
+                "{source}",
+            );
+        }
+        Ok(())
+    }
 
     fn committed_workspace() -> tempfile::TempDir {
         let directory = tempfile::tempdir().expect("temp dir");

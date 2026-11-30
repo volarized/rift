@@ -133,6 +133,26 @@ enum ReferenceState {
     Ambiguous,
 }
 
+/// The declaration identities and names that can change a complete documentation snapshot.
+pub struct DocumentationDeclarationDependencies<'a> {
+    direct: HashSet<&'a str>,
+    qualified: BTreeSet<(&'a DocumentationContentIdentity, &'a str)>,
+    references: HashSet<&'a str>,
+}
+
+impl DocumentationDeclarationDependencies<'_> {
+    /// Whether adding, removing or moving this declaration can change a held answer.
+    #[must_use]
+    pub fn contains(&self, declaration: &DocumentationDeclaration<'_>) -> bool {
+        self.direct.contains(declaration.symbol().0.as_str())
+            || self
+                .qualified
+                .contains(&(declaration.source(), declaration.qualified_name()))
+            || self.references.contains(declaration.name())
+            || self.references.contains(declaration.qualified_name())
+    }
+}
+
 #[derive(Default)]
 struct BlockFacts<'a> {
     resolvable_links: Vec<&'a DocumentationLink>,
@@ -141,6 +161,34 @@ struct BlockFacts<'a> {
 }
 
 impl ResolutionCache {
+    pub(super) fn declaration_dependencies(
+        &self,
+    ) -> Option<DocumentationDeclarationDependencies<'_>> {
+        if !self.complete || self.revision.as_ref()? != &super::documentation_revision() {
+            return None;
+        }
+        let mut dependencies = DocumentationDeclarationDependencies {
+            direct: HashSet::new(),
+            qualified: BTreeSet::new(),
+            references: HashSet::new(),
+        };
+        for key in self.reverse.keys() {
+            match key {
+                DependencyKey::DirectSymbol(symbol) => {
+                    dependencies.direct.insert(symbol.as_str());
+                }
+                DependencyKey::Qualified { source, name } => {
+                    dependencies.qualified.insert((source, name.as_str()));
+                }
+                DependencyKey::Reference { authored, .. } => {
+                    dependencies.references.insert(authored.as_str());
+                }
+                DependencyKey::Target { .. } => {}
+            }
+        }
+        Some(dependencies)
+    }
+
     /// Reuses results for blocks whose raw facts and resolver dependencies are unchanged.
     ///
     /// The cache retains identities, ranges, authored spellings, and resolved metadata. Source

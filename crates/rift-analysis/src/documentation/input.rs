@@ -1,8 +1,9 @@
 //! Validates explicit source sets without source acquisition or filesystem access.
 
 use std::collections::BTreeSet;
-#[cfg(feature = "collector")]
 use std::sync::Arc;
+#[cfg(feature = "collector")]
+use std::sync::Weak;
 
 use rift_core::{ProjectPath, SourceUnitId};
 use rift_protocol::documentation::{
@@ -48,8 +49,10 @@ pub struct DocumentationInput<'source> {
     text: &'source str,
     #[cfg(feature = "collector")]
     syntax: Option<Arc<rift_syntax::SyntaxFacts>>,
-    chunks: Vec<rift_protocol::documentation::DocumentationChunk>,
+    chunks: Arc<[rift_protocol::documentation::DocumentationChunk]>,
     limits: DocumentationLimits,
+    #[cfg(feature = "collector")]
+    receipt: Option<SourceReceipt>,
 }
 
 impl<'source> DocumentationInput<'source> {
@@ -86,8 +89,10 @@ impl<'source> DocumentationInput<'source> {
             text,
             #[cfg(feature = "collector")]
             syntax: None,
-            chunks: Vec::new(),
+            chunks: Arc::from([]),
             limits: *limits,
+            #[cfg(feature = "collector")]
+            receipt: None,
         })
     }
 
@@ -185,7 +190,7 @@ impl<'source> DocumentationInput<'source> {
                 .field("chunks")
                 .fail();
         }
-        self.chunks = chunks;
+        self.chunks = chunks.into();
         Ok(self)
     }
 
@@ -202,6 +207,107 @@ impl<'source> DocumentationInput<'source> {
     #[cfg(feature = "collector")]
     pub(super) fn chunks(&self) -> &[rift_protocol::documentation::DocumentationChunk] {
         &self.chunks
+    }
+
+    /// Captures the shared bytes and partition policy that established the input metadata.
+    /// The collection can reuse this input while the caller still owns these exact bytes.
+    #[cfg(feature = "collector")]
+    #[must_use]
+    pub fn with_shared_text(mut self, text: &Arc<String>, chunk_bytes: usize) -> Self {
+        if std::ptr::eq(self.text, text.as_str()) {
+            self.receipt = Some(SourceReceipt {
+                text: Arc::downgrade(text),
+                chunk_bytes,
+            });
+        }
+        self
+    }
+
+    #[cfg(feature = "collector")]
+    pub(super) fn prepared(&self, remaining: usize) -> Option<(PreparedInput, usize)> {
+        let receipt = self.receipt.clone()?;
+        let mut bytes = std::mem::size_of_val(self.chunks.as_ref())
+            .saturating_add(2 * std::mem::size_of::<usize>());
+        for chunk in self.chunks.iter() {
+            bytes = bytes.saturating_add(chunk.identity.capacity());
+            if bytes > remaining {
+                return None;
+            }
+        }
+        if bytes > remaining {
+            return None;
+        }
+        Some((
+            PreparedInput {
+                chunks: Arc::clone(&self.chunks),
+                syntax: self.syntax.as_ref().map(Arc::downgrade),
+                receipt,
+                limits: self.limits,
+            },
+            bytes,
+        ))
+    }
+}
+
+#[cfg(feature = "collector")]
+#[derive(Clone, Debug)]
+struct SourceReceipt {
+    text: Weak<String>,
+    chunk_bytes: usize,
+}
+
+#[cfg(feature = "collector")]
+#[derive(Debug)]
+pub(super) struct PreparedInput {
+    chunks: Arc<[rift_protocol::documentation::DocumentationChunk]>,
+    syntax: Option<Weak<rift_syntax::SyntaxFacts>>,
+    receipt: SourceReceipt,
+    limits: DocumentationLimits,
+}
+
+#[cfg(feature = "collector")]
+impl PreparedInput {
+    pub(super) fn reuse<'source>(
+        &self,
+        source: &DocumentationSource,
+        text: &'source Arc<String>,
+        syntax: Option<&Arc<rift_syntax::SyntaxFacts>>,
+        format: DocumentationSourceFormat,
+        chunk_bytes: usize,
+        limits: DocumentationLimits,
+    ) -> Option<DocumentationInput<'source>> {
+        if source.format != format
+            || self.receipt.chunk_bytes != chunk_bytes
+            || self.limits != limits
+            || !std::ptr::eq(self.receipt.text.as_ptr(), Arc::as_ptr(text))
+        {
+            return None;
+        }
+        match (&self.syntax, syntax) {
+            (None, None) => {}
+            (Some(old), Some(new)) if std::ptr::eq(old.as_ptr(), Arc::as_ptr(new)) => {}
+            _ => return None,
+        }
+        Some(DocumentationInput {
+            source: source.clone(),
+            chunks: Arc::clone(&self.chunks),
+            text: text.as_str(),
+            syntax: syntax.cloned(),
+            limits,
+            receipt: Some(self.receipt.clone()),
+        })
+    }
+
+    pub(super) fn retained_material<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        use get_size2::GetSize;
+        rift_protocol::retained_arc_material(&self.chunks, tracker, |chunks, tracker| {
+            chunks
+                .iter()
+                .fold((0_usize, tracker), |(size, tracker), chunk| {
+                    let (heap, tracker) = chunk.get_heap_size_with_tracker(tracker);
+                    (size.saturating_add(heap), tracker)
+                })
+        })
     }
 }
 
@@ -305,7 +411,8 @@ impl<'source> DocumentationSourceSet<'source> {
             }
             previous = Some(&source.source.identity);
         }
-        let selection_digest = source_selection_digest(sources.iter().map(|input| &input.source))?;
+        let selection_digest =
+            source_selection_digest(sources.iter().map(DocumentationInput::source))?;
         Ok(Self {
             sources,
             selection_digest,

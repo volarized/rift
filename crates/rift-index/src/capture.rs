@@ -420,20 +420,31 @@ fn capture_path_with(
 #[derive(Clone, Copy)]
 pub(crate) struct CapturedPath {
     stat: FileStat,
-    file: Option<CapturedFile>,
-    content: Option<(usize, FileDigest)>,
+    bytes: Option<CapturedFile>,
+    indexed: bool,
     boundary: Option<CaptureBoundary>,
 }
 
 impl CapturedPath {
     /// Verified raw bytes within the per-file bound, including files syntax refuses.
     pub(crate) const fn content(&self) -> Option<(usize, FileDigest)> {
-        self.content
+        match self.bytes {
+            Some(bytes) => Some((bytes.length, bytes.content)),
+            None => None,
+        }
+    }
+
+    /// Verified raw bytes and executable state within the per-file bound.
+    pub(crate) const fn state(&self) -> Option<FileDigest> {
+        match self.bytes {
+            Some(bytes) => Some(bytes.state),
+            None => None,
+        }
     }
 
     /// The captured digests, `None` for a file the index leaves out.
     pub(crate) const fn file(&self) -> Option<CapturedFile> {
-        self.file
+        if self.indexed { self.bytes } else { None }
     }
 }
 
@@ -548,16 +559,8 @@ impl CapturedFile {
         if bytes.len() > limits.file_bytes_max() {
             return Ok(CapturedPath {
                 stat,
-                file: None,
-                content: None,
-                boundary: boundary.filter(|boundary| boundary.proves_old_file(stat)),
-            });
-        }
-        if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
-            return Ok(CapturedPath {
-                stat,
-                file: None,
-                content: Some((bytes.len(), FileDigest::of(&bytes))),
+                bytes: None,
+                indexed: false,
                 boundary: boundary.filter(|boundary| boundary.proves_old_file(stat)),
             });
         }
@@ -565,12 +568,12 @@ impl CapturedFile {
             FileDigest::of_content_and_file_state(&bytes, metadata_is_executable(&metadata));
         Ok(CapturedPath {
             stat,
-            file: Some(Self {
+            bytes: Some(Self {
                 length: bytes.len(),
                 state,
                 content,
             }),
-            content: Some((bytes.len(), content)),
+            indexed: !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok(),
             boundary: boundary.filter(|boundary| boundary.proves_old_file(stat)),
         })
     }

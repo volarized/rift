@@ -1382,8 +1382,10 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = committed_workspace(directory.path())?;
-        let state_directory = root.join(".rift");
-        std::fs::create_dir_all(rift_index::DatabaseName::Index.path(&state_directory))?;
+        // A Git workspace opens the repository index in the common Git directory.
+        let index = rift_index::WorkspaceContentCache::repository_database_path(&root)?
+            .ok_or("repository index path")?;
+        std::fs::create_dir_all(index)?;
         let registry = unserved_registry(&root)?;
         let workspace = registry
             .build_workspace(root.clone())

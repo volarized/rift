@@ -442,6 +442,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.provider.publication_provider_limit",
                 "rift.provider.publication_provider_mismatch",
                 "rift.provider.publication_revision_mismatch",
+                "rift.provider.publication_source_mismatch",
                 "rift.provider.publication_zero_limit",
                 "rift.ranking.pattern_size",
                 "rift.ranking.pattern_syntax",

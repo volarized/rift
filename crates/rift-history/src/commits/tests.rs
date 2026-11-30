@@ -50,6 +50,203 @@ fn sides(changed: &super::ChangedBlobs) -> Vec<(&str, bool, bool)> {
 }
 
 #[test]
+fn the_remote_default_prefers_its_local_branch_then_its_tracking_commit() {
+    let directory = three_commits();
+    let root = directory.path();
+    git(root, &["remote", "add", "upstream", "."]);
+    git(root, &["branch", "trunk", "HEAD~1"]);
+    git(
+        root,
+        &["update-ref", "refs/remotes/upstream/trunk", "HEAD~2"],
+    );
+    git(root, &["remote", "set-head", "upstream", "trunk"]);
+
+    let repository = Repository::open(root).expect("repository");
+    assert_eq!(
+        repository.default_branch_head().expect("default branch"),
+        Some(repository.resolve("HEAD~1").expect("local trunk"))
+    );
+    git(root, &["branch", "-D", "trunk"]);
+    assert_eq!(
+        repository.default_branch_head().expect("default branch"),
+        Some(repository.resolve("HEAD~2").expect("upstream trunk"))
+    );
+}
+
+#[test]
+fn a_missing_or_dangling_remote_head_uses_the_local_default_branch() {
+    let directory = three_commits();
+    let root = directory.path();
+    git(root, &["remote", "add", "origin", "."]);
+    git(root, &["checkout", "--detach", "HEAD~2"]);
+    let repository = Repository::open(root).expect("repository");
+    let main = repository.resolve("main").expect("main");
+    assert_ne!(main, head_of(&repository));
+    assert_eq!(
+        repository.default_branch_head().expect("no remote HEAD"),
+        Some(main.clone())
+    );
+    git(
+        root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/deleted",
+        ],
+    );
+    assert_eq!(
+        repository
+            .default_branch_head()
+            .expect("dangling remote HEAD"),
+        Some(main)
+    );
+
+    fs::write(
+        root.join(".git/refs/remotes/origin/deleted"),
+        "1111111111111111111111111111111111111111\n",
+    )
+    .expect("reference to an absent commit object");
+    let error = repository
+        .default_branch_head()
+        .expect_err("present ref names an unreadable object");
+    assert_eq!(error.slug(), rift_error::errors::history::storage::SLUG);
+}
+
+#[test]
+fn detached_checkouts_use_the_main_worktrees_default_branch_or_head() {
+    let directory = three_commits();
+    let root = directory.path();
+    let linked = tempfile::tempdir().expect("linked parent");
+    let path = linked.path().join("detached");
+    git(root, &["branch", "-m", "trunk"]);
+    git(root, &["config", "init.defaultBranch", "trunk"]);
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            path.to_str().expect("path"),
+            "HEAD~2",
+        ],
+    );
+    git(root, &["checkout", "--detach", "HEAD~1"]);
+    let repository = Repository::open(&path).expect("linked worktree");
+    let trunk = repository.resolve("trunk").expect("trunk");
+    assert_eq!(
+        repository.default_branch_head().expect("branch"),
+        Some(trunk)
+    );
+    git(root, &["branch", "-D", "trunk"]);
+    let main = Repository::open(root).expect("main worktree");
+    assert_eq!(
+        repository.default_branch_head().expect("detached default"),
+        Some(head_of(&main))
+    );
+}
+
+#[test]
+fn an_unborn_repository_has_no_default_branch_commit() {
+    let directory = tempfile::tempdir().expect("directory");
+    init(directory.path());
+    let repository = Repository::open(directory.path()).expect("repository");
+    assert_eq!(repository.default_branch_head().expect("unborn"), None);
+}
+
+#[test]
+fn worktree_changes_stop_at_default_ancestry_outside_the_retained_window() {
+    let directory = three_commits();
+    let root = directory.path();
+    write(root, "main.rs", "pub fn main_branch() {}\n");
+    commit_all(root, "advance main");
+    git(root, &["checkout", "-b", "side", "HEAD~2"]);
+    write(root, "side.rs", "pub fn work() {}\n");
+    commit_all(root, "side change");
+    let repo = Repository::open(root).expect("repository");
+    let side = head_of(&repo);
+    let default = repo.resolve("main").expect("default");
+    for shallow in [false, true] {
+        if shallow {
+            let fork = repo.resolve("main~2").expect("fork");
+            let absent = repo
+                .resolve("main~3")
+                .expect("parent of shallow fork")
+                .commit_id();
+            fs::write(root.join(".git/shallow"), format!("{}\n", fork.commit_id()))
+                .expect("shallow file");
+            fs::remove_file(
+                root.join(".git/objects")
+                    .join(&absent[..2])
+                    .join(&absent[2..]),
+            )
+            .expect("omit parent of shallow fork");
+        }
+        let repo = Repository::open(root).expect("repository");
+        let changes = repo
+            .worktree_changes(&side, &default, 2)
+            .expect("worktree changes");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].revision(), &side);
+        let old = repo.resolve("main~1").expect("older checkout");
+        assert!(
+            repo.worktree_changes(&old, &default, 2)
+                .expect("ancestor")
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn a_shallow_merge_parent_keeps_ancestors_reachable_through_its_sibling() {
+    let directory = three_commits();
+    let root = directory.path();
+    git(root, &["checkout", "-b", "side"]);
+    write(root, "side.rs", "pub fn side() {}\n");
+    commit_all(root, "side change");
+    git(root, &["checkout", "main"]);
+    write(root, "main.rs", "pub fn main() {}\n");
+    commit_all(root, "main change");
+    git(root, &["merge", "--no-ff", "side", "-m", "merge branches"]);
+    let repository = Repository::open(root).expect("repository");
+    let merge = head_of(&repository);
+    let base = repository.resolve("HEAD~2").expect("branch point");
+    for parent in ["HEAD^1", "HEAD^2"] {
+        let shallow = repository.resolve(parent).expect("merge parent");
+        fs::write(
+            root.join(".git/shallow"),
+            format!("{}\n", shallow.commit_id()),
+        )
+        .expect("shallow file");
+        let repository = Repository::open(root).expect("shallow repository");
+        assert!(
+            repository
+                .worktree_changes(&base, &merge, 2)
+                .expect("worktree window")
+                .is_empty(),
+            "{parent}"
+        );
+    }
+}
+
+#[test]
+fn merged_worktree_commits_are_already_reachable_from_the_default_branch() {
+    let directory = three_commits();
+    let root = directory.path();
+    git(root, &["checkout", "-b", "side", "HEAD~1"]);
+    write(root, "side.rs", "pub fn side() {}\n");
+    commit_all(root, "side change");
+    git(root, &["checkout", "main"]);
+    git(root, &["merge", "--no-ff", "side", "-m", "merge side"]);
+    let repo = Repository::open(root).expect("repository");
+    let side = repo.resolve("side").expect("side");
+    assert!(
+        repo.worktree_changes(&side, &head_of(&repo), 2)
+            .expect("merged")
+            .is_empty()
+    );
+}
+
+#[test]
 fn a_first_parent_window_lists_the_newest_commits_with_their_parents() {
     let directory = three_commits();
     let repository = Repository::open(directory.path()).expect("repository");

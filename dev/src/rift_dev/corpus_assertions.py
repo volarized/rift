@@ -370,7 +370,8 @@ def lexical_breach(records: list[Line], maximum: int) -> int:
     matched = re.search(
         rf"lexical index received more units than its accepted limit of {maximum}: "
         r"field units_max, observed ([0-9]+); "
-        r"resend the same request after a short delay",
+        # The workspace lane wraps the refusal in its retry; the repository lane reports it.
+        rf"(?:resend the same request after a short delay|reduce indexed units below {maximum} and retry)",
         detail,
     )
     if matched is None:
@@ -516,25 +517,97 @@ class LexicalContent:
     digest: str
 
 
-def lexical_content(root: Path) -> LexicalContent:
-    """Hash every ranking column of the ordered document rows.
+REPOSITORY_LIVE = """WITH RECURSIVE ancestors(id, depth) AS (
+    VALUES(?1, 0) UNION ALL SELECT g.parent, a.depth + 1 FROM ancestors a
+    JOIN repo_generations g ON g.id = a.id WHERE g.parent IS NOT NULL
+), ranked AS (
+    SELECT p.path, p.lexical,
+        row_number() OVER (PARTITION BY p.path ORDER BY a.depth) AS ordinal
+    FROM ancestors a JOIN repo_paths p ON p.generation = a.id
+), live AS MATERIALIZED (
+    SELECT path, lexical FROM ranked WHERE ordinal = 1 AND lexical IS NOT NULL
+)"""
+"""The paths a repository generation serves, each with the projection its nearest
+generation published. The query mirrors `rift-index/src/repository_lexical/search.rs`."""
 
-    The schema is owned by rift-index/src/lexical.rs, whose index database migration
-    creates `lexical_documents` in `.rift/index`. Diagnostics and the revision row change on
-    each publication; unrelated document rows must not.
+
+def git_directories(root: Path) -> tuple[Path, Path] | None:
+    """The administrative and common Git directories of the checkout at `root`."""
+    git = root / ".git"
+    if git.is_file():
+        line = git.read_text(encoding="utf-8").strip()
+        require(line.startswith("gitdir: "), f"invalid worktree pointer: {git}")
+        git = (root / line.removeprefix("gitdir: ")).resolve(strict=True)
+    elif not git.is_dir():
+        return None
+    pointer = git / "commondir"
+    common = (
+        (git / pointer.read_text(encoding="utf-8").strip()).resolve(strict=True)
+        if pointer.exists()
+        else git
+    )
+    return git, common
+
+
+def index_database(root: Path) -> Path:
+    """The index database a server for `root` writes.
+
+    Git worktrees share the repository index in the common Git directory; an
+    unversioned workspace keeps its own below `.rift`.
+    """
+    directories = git_directories(root)
+    if directories is None:
+        return root / ".rift" / "index"
+    return directories[1] / ".rift" / "index"
+
+
+def checkout_generation(connection: sqlite3.Connection, root: Path) -> int:
+    """The generation the checkout at `root` serves from the repository index."""
+    directories = git_directories(root)
+    require(directories is not None, f"{root} is not a Git checkout")
+    registration = (directories[0] / "rift-worktree-id").read_bytes()
+    heads = connection.execute(
+        "SELECT generation FROM repo_views WHERE registration = ?", (registration,)
+    ).fetchall()
+    require(len(heads) == 1, f"expected one published checkout head, found {heads}")
+    return int(heads[0][0])
+
+
+def _read_only(database: Path) -> sqlite3.Connection:
+    return sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=5.0)
+
+
+def lexical_content(root: Path) -> LexicalContent:
+    """Hash the ordered lexical rows of every path other than the probe.
+
+    An unversioned workspace keeps `lexical_documents` in `.rift/index`, owned by
+    rift-index/src/lexical.rs; every ranking column is hashed. A Git checkout serves
+    projections from the repository index, owned by rift-index/src/repository_lexical.rs;
+    an unrelated path keeps its projection row id, document identities, ranges and token
+    counts. Diagnostics and the revision row change on each publication; unrelated
+    document rows must not.
     """
     digest = hashlib.sha256()
     count = size = 0
-    database = root / ".rift" / "index"
-    with closing(
-        sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=5.0)
-    ) as connection:
-        cursor = connection.execute(
-            "SELECT identity,path,kind,digest,byte_length,byte_offset,name,qualified_name,"
-            "identifier_terms,signature,documentation,file_content "
-            "FROM lexical_documents WHERE path != ? ORDER BY identity",
-            (PROBE_PATH,),
-        )
+    database = index_database(root)
+    with closing(_read_only(database)) as connection:
+        if git_directories(root) is None:
+            cursor = connection.execute(
+                "SELECT identity,path,kind,digest,byte_length,byte_offset,name,qualified_name,"
+                "identifier_terms,signature,documentation,file_content "
+                "FROM lexical_documents WHERE path != ? ORDER BY identity",
+                (PROBE_PATH,),
+            )
+        else:
+            connection.execute("BEGIN")
+            generation = checkout_generation(connection, root)
+            cursor = connection.execute(
+                f"{REPOSITORY_LIVE} SELECT live.path,live.lexical,d.identity,d.kind,"
+                "d.byte_offset,d.byte_length,d.tokens FROM live "
+                "JOIN repo_lexical_documents d ON d.projection = live.lexical "
+                "WHERE live.path != ?2 ORDER BY live.path,d.identity",
+                (generation, PROBE_PATH),
+            )
         for row in cursor:
             count += 1
             encoded = json.dumps(
@@ -560,7 +633,14 @@ DATABASE_FILES = tuple(
     for database in ("index", "metrics", "vectors")
     for suffix in ("", "-wal", "-shm")
 )
-"""Each workspace database below `.rift` and the sidecar files SQLite keeps beside it."""
+"""Each workspace database and the sidecar files SQLite keeps beside it."""
+
+
+def database_path(root: Path, name: str) -> Path:
+    """Where `name`, a `DATABASE_FILES` entry, lives for the workspace at `root`."""
+    if name.startswith("index"):
+        return index_database(root).with_name(name)
+    return root / ".rift" / name
 
 
 def database_bytes(root: Path) -> JsonObject:
@@ -568,7 +648,7 @@ def database_bytes(root: Path) -> JsonObject:
     return {
         name: path.stat().st_size
         for name in DATABASE_FILES
-        if (path := root / ".rift" / name).is_file()
+        if (path := database_path(root, name)).is_file()
     }
 
 
@@ -583,23 +663,33 @@ ABSENT = "absent"
 
 
 def stop_sizes(root: Path) -> JsonObject:
-    """Size each `STOP_SIZE_FILES` entry below `.rift`; a missing file reads `"absent"`."""
+    """Size each `STOP_SIZE_FILES` entry; a missing file reads `"absent"`."""
     return {
         name: path.stat().st_size if path.is_file() else ABSENT
         for name in STOP_SIZE_FILES
-        for path in (root / ".rift" / name,)
+        for path in (database_path(root, name),)
     }
 
 
 def probe_units(root: Path) -> int:
     """Count only the probe's persisted units after the lexical lane commits."""
-    database = root / ".rift" / "index"
-    with closing(
-        sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=5.0)
-    ) as connection:
-        row = connection.execute(
-            "SELECT COUNT(*) FROM lexical_documents WHERE path = ?", (PROBE_PATH,)
-        ).fetchone()
+    with closing(_read_only(index_database(root))) as connection:
+        if git_directories(root) is None:
+            row = connection.execute(
+                "SELECT COUNT(*) FROM lexical_documents WHERE path = ?", (PROBE_PATH,)
+            ).fetchone()
+        else:
+            connection.execute("BEGIN")
+            try:
+                generation = checkout_generation(connection, root)
+            except AssertionError:
+                return 0
+            row = connection.execute(
+                f"{REPOSITORY_LIVE} SELECT COUNT(*) FROM live "
+                "JOIN repo_lexical_documents d ON d.projection = live.lexical "
+                "WHERE live.path = ?2",
+                (generation, PROBE_PATH),
+            ).fetchone()
     require(row is not None, "lexical probe count returned no row")
     return number(row[0], "lexical probe units")
 

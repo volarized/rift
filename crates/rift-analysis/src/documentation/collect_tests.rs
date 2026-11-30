@@ -344,6 +344,163 @@ fn incremental_attached_comments_invalidate_when_syntax_facts_appear_or_disappea
     assert!(disappeared.index().blocks.is_empty());
 }
 
+#[test]
+fn incremental_attached_comments_reuse_facts_when_an_unattached_identity_changes() {
+    let text = "/// Compass documentation.\npub struct Compass;\npub struct Needle;\n";
+    let path = rift_core::ProjectPath::new("lib.rs").expect("source path");
+    let syntax = RustSyntaxProvider::default()
+        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .expect("Rust syntax");
+    let source = input("lib.rs", text)
+        .with_syntax(&syntax)
+        .expect("matching syntax");
+    let sources = DocumentationSourceSet::new(vec![source]).expect("source with syntax");
+    let owner = &sources.sources()[0].source().identity;
+    let documented = canonical_symbol("rust", "lib.rs", "Compass");
+    let original = canonical_symbol("rust", "lib.rs", "Needle");
+    let renamed = canonical_symbol("rust", "example/lib.rs", "Needle");
+    let declaration = |symbol, name| {
+        let syntax_symbol = syntax
+            .symbols()
+            .iter()
+            .find(|symbol| symbol.name == name)
+            .expect("syntax declaration");
+        DocumentationDeclaration::new(
+            symbol,
+            syntax.language(),
+            &syntax_symbol.name,
+            &syntax_symbol.qualified_name,
+            owner,
+            TextRange {
+                start: syntax_symbol.range.start,
+                end: syntax_symbol.range.end,
+            },
+        )
+        .expect("declaration")
+    };
+    let previous = collect_documentation(
+        &sources,
+        &[
+            declaration(&documented, "Compass"),
+            declaration(&original, "Needle"),
+        ],
+    )
+    .expect("previous collection");
+    let next_declarations = [
+        declaration(&documented, "Compass"),
+        declaration(&renamed, "Needle"),
+    ];
+    let next = collect_documentation_incremental(Some(&previous), &sources, &next_declarations)
+        .expect("incremental collection");
+    let full = collect_documentation(&sources, &next_declarations).expect("cold collection");
+    assert_eq!(next.index(), full.index());
+    assert_eq!(next.index().blocks.len(), 1);
+    let before = &previous
+        .extraction_cache()
+        .expect("previous extraction")
+        .sources[owner]
+        .facts;
+    let after = &next.extraction_cache().expect("next extraction").sources[owner].facts;
+    assert!(std::sync::Arc::ptr_eq(before, after));
+}
+
+#[test]
+fn reopening_source_inputs_keeps_exact_bytes_syntax_limits_and_partition() {
+    use std::sync::Arc;
+
+    let text = Arc::new("/// Compass documentation.\npub struct Compass;\n".to_owned());
+    let path = rift_core::ProjectPath::new("lib.rs").expect("path");
+    let parse = || {
+        RustSyntaxProvider::default()
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: &text,
+                },
+                SyntaxLimits::default(),
+            )
+            .expect("Rust syntax")
+    };
+    let syntax = parse();
+    let facts = syntax.shared_facts();
+    let sources = DocumentationSourceSet::new(vec![
+        input("lib.rs", &text)
+            .with_syntax(&syntax)
+            .expect("matching syntax")
+            .with_shared_text(&text, 16),
+    ])
+    .expect("exact source");
+    let identity = &sources.sources()[0].source().identity;
+    let previous = collect_documentation(&sources, &[]).expect("input collected");
+    let format = DocumentationSourceFormat::AttachedComment;
+    let limits = DocumentationLimits::default();
+    let reopened = previous
+        .reuse_source_input(identity, &text, Some(&facts), format, 16, limits)
+        .expect("prior input metadata");
+    assert_eq!(reopened.source(), sources.sources()[0].source());
+    assert!(std::ptr::eq(
+        reopened.chunks(),
+        sources.sources()[0].chunks()
+    ));
+    let changed_limits = DocumentationLimits::from_configuration(&DocumentationConfiguration {
+        max_file: rift_protocol::configuration::ByteSize::from_bytes(128),
+        ..Default::default()
+    })
+    .expect("smaller source limit");
+    let different_text = Arc::new((*text).clone());
+    let different_facts = parse().shared_facts();
+    let refused = [
+        (&different_text, Some(&facts), format, 16, limits),
+        (&text, Some(&different_facts), format, 16, limits),
+        (&text, None, format, 16, limits),
+        (&text, Some(&facts), format, 32, limits),
+        (
+            &text,
+            Some(&facts),
+            DocumentationSourceFormat::Markdown,
+            16,
+            limits,
+        ),
+        (&text, Some(&facts), format, 16, changed_limits),
+    ];
+    for (text, syntax, format, chunk_bytes, limits) in refused {
+        assert!(
+            previous
+                .reuse_source_input(identity, text, syntax, format, chunk_bytes, limits)
+                .is_none()
+        );
+    }
+
+    let documented = syntax
+        .symbols()
+        .iter()
+        .find(|symbol| symbol.name == "Compass")
+        .expect("documented declaration");
+    let id = canonical_symbol("rust", "fixture", "Compass");
+    let declaration = DocumentationDeclaration::new(
+        &id,
+        syntax.language(),
+        &documented.name,
+        &documented.qualified_name,
+        identity,
+        TextRange {
+            start: documented.range.start,
+            end: documented.range.end,
+        },
+    )
+    .expect("accepted documentation target");
+    let reopened = DocumentationSourceSet::new(vec![reopened]).expect("reopened selection");
+    let warm = collect_documentation_incremental(
+        Some(&previous),
+        &reopened,
+        std::slice::from_ref(&declaration),
+    )
+    .expect("current attachments");
+    let cold = collect_documentation(&sources, &[declaration]).expect("fresh attachments");
+    assert_eq!(warm.index(), cold.index());
+    assert_eq!(warm.index().blocks[0].symbol.as_ref(), Some(&id));
+}
+
 fn package_input(
     text: &str,
     selection: DocumentationSelectionReason,

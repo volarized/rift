@@ -15,7 +15,7 @@ type Route = (String, ByteRange);
 type Inventory<'a> = BTreeMap<&'a str, &'a SelectedFile<'a>>;
 
 /// One logical module projection of a single checked physical source.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SharedRustModule {
     module: SymbolId,
     provider_suffix: String,

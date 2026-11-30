@@ -1,0 +1,633 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use rift_core::{ProjectPath, SourceVisibility, TextFileInclusion};
+use rift_history::fixture::{commit_all, git, init};
+use rift_protocol::identity::SymbolOwner;
+use rusqlite::{Connection, params};
+
+use super::{GenerationChange, GenerationFile, GenerationHead, PublishResult, RepositoryView};
+use crate::WorkspaceContentCache;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+fn view(root: &Path, policy: &str) -> Result<RepositoryView, Box<dyn std::error::Error>> {
+    WorkspaceContentCache::default()
+        .for_workspace(root)?
+        .repository_view(&SymbolOwner::Local, policy)?
+        .ok_or_else(|| "missing repository".into())
+}
+fn put<'a>(path: &'a ProjectPath, text: &'a str) -> GenerationChange<'a> {
+    GenerationChange {
+        path,
+        file: Some(GenerationFile {
+            source: text,
+            source_digest: None,
+            executable: false,
+            lexical: Some(b"[]"),
+            lexical_context: Some(rift_core::FileDigest::of(text.as_bytes())),
+            semantic: Some(b"shared semantic facts"),
+        }),
+    }
+}
+fn published(result: PublishResult) -> GenerationHead {
+    let PublishResult::Published(head) = result else {
+        panic!("write conflicted")
+    };
+    head
+}
+
+fn add_detached_worktree(root: &Path, linked: &Path) -> TestResult {
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().ok_or("fixture path")?,
+        ],
+    );
+    Ok(())
+}
+
+fn remove_worktree(root: &Path, linked: &Path) -> TestResult {
+    git(
+        root,
+        &["worktree", "remove", linked.to_str().ok_or("fixture path")?],
+    );
+    Ok(())
+}
+
+#[test]
+fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_changed() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"dependencies":{"tailwindcss":"3.4.0"}}"#,
+    )?;
+    std::fs::write(root.join("tailwind.config.js"), "export default {};")?;
+    std::fs::write(root.join("view.html"), "<div class=\"flex\"></div>")?;
+    commit_all(root, "base");
+    let visibility = SourceVisibility::default();
+    let build = || {
+        crate::WorkspaceIndex::build(
+            root,
+            crate::WorkspaceIndexLimits::default(),
+            &visibility,
+            &TextFileInclusion::default(),
+        )
+    };
+    let store = view(root, "context")?;
+    let path = ProjectPath::new("view.html")?;
+    build()?.publish_repository_generation(
+        "context",
+        super::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+            units_max: u32::MAX,
+        },
+        false,
+        None,
+        (&visibility, 1),
+        &|| false,
+    )?;
+    let before = store.head()?.expect("first checkout");
+    let original = store.inventory(before.id, 32)?;
+    assert!(original[&path].lexical_context.is_some());
+
+    std::fs::write(root.join("package.json"), "{}")?;
+    build()?.publish_repository_generation(
+        "context",
+        super::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+            units_max: u32::MAX,
+        },
+        false,
+        None,
+        (&visibility, 1),
+        &|| false,
+    )?;
+    let after = store.head()?.expect("cold checkout after manifest change");
+    let current = store.inventory(after.id, 32)?;
+    assert_eq!(original[&path].digest, current[&path].digest);
+    assert_ne!(
+        original[&path].lexical_context,
+        current[&path].lexical_context
+    );
+    // The changed context republishes the path's projection in the new generation.
+    let republished = store.read("count republished paths", |db| {
+        db.query_row(
+            "SELECT count(*) FROM repo_paths WHERE generation=?1 AND path=?2 AND lexical IS NOT NULL",
+            params![after.id, path.as_str()],
+            |r| r.get::<_, u32>(0),
+        )
+    })?;
+    assert_eq!(republished, 1);
+    assert_eq!(current, {
+        WorkspaceContentCache::compact_repository(root)?;
+        store.inventory(after.id, 32)?
+    });
+    Ok(())
+}
+
+#[test]
+fn worktrees_read_the_same_commit_and_keep_separate_policy_scoped_changes() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("repo");
+    std::fs::create_dir(&root)?;
+    init(&root);
+    std::fs::write(root.join("seed"), "first")?;
+    commit_all(&root, "initial commit");
+    let linked = tmp.path().join("linked");
+    add_detached_worktree(&root, &linked)?;
+    let a = ProjectPath::new("a.ts")?;
+    let b = ProjectPath::new("b.ts")?;
+    let main = view(&root, "p")?;
+    let side = view(&linked, "p")?;
+    let oid = rift_history::Repository::open(&root)?
+        .resolve("HEAD")?
+        .commit_id();
+    let base = main.publish_commit(&oid, None, &[put(&a, "a"), put(&b, "b")])?;
+    assert_eq!(side.commit(&oid)?, Some(base.clone()));
+    let same = published(main.publish(None, Some(base.id), "main", Some(&oid), &[])?);
+    let changes = [
+        put(&a, "edited"),
+        GenerationChange {
+            path: &b,
+            file: None,
+        },
+    ];
+    let edit = published(side.publish(None, Some(base.id), "side", Some(&oid), &changes)?);
+    assert_eq!(
+        side.publish(None, Some(base.id), "side", Some(&oid), &changes)?,
+        PublishResult::Published(edit.clone())
+    );
+    assert_eq!(main.file(same.id, &a)?.expect("file").source, "a");
+    let edited = side.file(edit.id, &a)?.expect("file");
+    assert_eq!(edited.source, "edited");
+    assert!(edited.lexical);
+    assert!(side.file(edit.id, &b)?.is_none());
+    let entries = side.inventory(edit.id, 1)?;
+    assert_eq!(entries.len(), 1);
+    assert!(entries[&a].semantic);
+    assert!(main.inventory(same.id, 1).is_err());
+    let other = view(&root, "other-policy")?;
+    assert!(other.head()?.is_none());
+    assert!(other.commit(&oid)?.is_none());
+    assert!(other.file(base.id, &a).is_err());
+    assert!(
+        other
+            .publish(None, Some(base.id), "refused", None, &[])
+            .is_err()
+    );
+
+    let moved = tmp.path().join("moved");
+    git(
+        &root,
+        &[
+            "worktree",
+            "move",
+            linked.to_str().ok_or("path")?,
+            moved.to_str().ok_or("path")?,
+        ],
+    );
+    assert_eq!(view(&moved, "p")?.head()?, Some(edit));
+    remove_worktree(&root, &moved)?;
+    add_detached_worktree(&root, &linked)?;
+    assert!(view(&linked, "p")?.head()?.is_none());
+    assert_eq!(
+        Connection::open(&main.store.path)?.query_row(
+            "SELECT count(*) FROM repo_payloads",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        3
+    );
+    WorkspaceContentCache::compact_repository(&root)?;
+    assert!(side.head()?.is_none());
+    assert_eq!(main.head()?, Some(same));
+    assert_eq!(main.commit(&oid)?, Some(base));
+    assert_eq!(
+        Connection::open(&main.store.path)?.query_row(
+            "SELECT count(*) FROM repo_payloads",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn publication_rolls_back_derived_rows_and_uses_compare_and_swap_across_connections() -> TestResult
+{
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let a = ProjectPath::new("test.rs")?;
+    let one = view(tmp.path(), "p")?;
+    let two = view(tmp.path(), "p")?;
+    let first = published(one.publish(None, None, "first", None, &[put(&a, "first")])?);
+    let callback = |tx: &rusqlite::Transaction<'_>, generation: i64| {
+        tx.execute_batch("CREATE TABLE staged_test(id INTEGER PRIMARY KEY)")?;
+        tx.execute("INSERT INTO staged_test VALUES(?1)", [generation])?;
+        Err(rusqlite::Error::InvalidQuery)
+    };
+    assert!(
+        one.publish_with(
+            Some(first.id),
+            Some(first.id),
+            "failed",
+            None,
+            &[put(&a, "failed")],
+            callback
+        )
+        .is_err()
+    );
+    assert_eq!(two.head()?, Some(first.clone()));
+    let db = Connection::open(&one.store.path)?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name='staged_test'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    let barrier = std::sync::Barrier::new(2);
+    let (left, right) = std::thread::scope(|scope| {
+        let run = |view: &RepositoryView, text: &str| {
+            barrier.wait();
+            view.publish(Some(first.id), Some(first.id), text, None, &[put(&a, text)])
+        };
+        let writer = scope.spawn(move || run(&one, "one"));
+        (run(&two, "two"), writer.join().expect("writer joined"))
+    });
+    assert!(matches!(
+        (left?, right?),
+        (PublishResult::Published(_), PublishResult::Conflict)
+            | (PublishResult::Conflict, PublishResult::Published(_))
+    ));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM repo_generations", [], |r| r
+            .get::<_, i64>(0))?,
+        2
+    );
+    assert!(
+        two.publish(None, None, "duplicate", None, &[put(&a, "x"), put(&a, "y")])
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn compaction_folds_old_deltas_and_preserves_shared_commit_and_view_rows() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = view(tmp.path(), "p")?;
+    let a = ProjectPath::new("a")?;
+    let b = ProjectPath::new("b")?;
+    let base = view.publish_commit("original", None, &[put(&a, "a0"), put(&b, "b0")])?;
+    let first = published(view.publish(None, Some(base.id), "one", None, &[put(&a, "a1")])?);
+    let second = published(view.publish(
+        Some(first.id),
+        Some(first.id),
+        "two",
+        None,
+        &[put(&a, "a2")],
+    )?);
+    let third = published(view.publish(
+        Some(second.id),
+        Some(second.id),
+        "three",
+        None,
+        &[GenerationChange {
+            path: &b,
+            file: None,
+        }],
+    )?);
+    let before = view.inventory(third.id, 5)?;
+    assert_eq!(
+        before[&a].lexical_context,
+        Some(rift_core::FileDigest::of(b"a2")),
+    );
+    assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
+    assert_eq!(view.inventory(third.id, 5)?, before);
+    assert_eq!(view.file(base.id, &b)?.expect("base").source, "b0");
+    assert!(view.inventory(first.id, 5).is_err());
+    let db = Connection::open(&view.store.path)?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM repo_generations", [], |r| r
+            .get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(view.retain_commits(&BTreeSet::new())?, 1);
+    assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
+    assert!(view.commit("original")?.is_none());
+    assert_eq!(view.inventory(third.id, 5)?, before);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM repo_paths", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM repo_payloads WHERE bytes=?1",
+            params![b"a1"],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn compaction_returns_freed_pages_to_the_file_system() -> TestResult {
+    // `PRAGMA auto_vacuum` answers from the header a connection last read, so every
+    // observation opens its own connection.
+    fn pages(path: &Path) -> Result<(i64, i64, i64), rusqlite::Error> {
+        let db = Connection::open(path)?;
+        Ok((
+            db.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?,
+            db.pragma_query_value(None, "page_count", |row| row.get(0))?,
+            db.pragma_query_value(None, "freelist_count", |row| row.get(0))?,
+        ))
+    }
+    // Each edit replaces the file's payload, so only the last edit stays referenced.
+    fn churn(
+        view: &RepositoryView,
+        path: &ProjectPath,
+        round: usize,
+        mut head: Option<i64>,
+    ) -> Result<Option<i64>, Box<dyn std::error::Error>> {
+        let base = view.publish_commit(&format!("base-{round}"), None, &[put(path, "seed")])?;
+        let mut parent = Some(base.id);
+        for edit in 0..24 {
+            let text = format!("{round}-{edit}-").repeat(4_096);
+            let next = published(view.publish(
+                head,
+                parent,
+                &format!("edit-{round}-{edit}"),
+                None,
+                &[put(path, &text)],
+            )?);
+            head = Some(next.id);
+            parent = head;
+        }
+        view.retain_commits(&BTreeSet::new())?;
+        Ok(head)
+    }
+
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = view(tmp.path(), "p")?;
+    let path = ProjectPath::new("large")?;
+    let store = view.store.path.clone();
+    assert_eq!(
+        pages(&store)?.0,
+        2,
+        "a new store records incremental vacuum"
+    );
+
+    // A store written before that mode is rebuilt once and keeps the mode afterwards.
+    let db = Connection::open(&store)?;
+    db.pragma_update(None, "auto_vacuum", "NONE")?;
+    db.execute_batch("VACUUM")?;
+    drop(db);
+    assert_eq!(pages(&store)?.0, 0);
+    let head = churn(&view, &path, 0, None)?;
+    let grown = pages(&store)?.1;
+    assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
+    let (mode, rebuilt, free) = pages(&store)?;
+    assert_eq!((mode, free), (2, 0));
+    assert!(rebuilt < grown, "{rebuilt} pages after {grown}");
+
+    churn(&view, &path, 1, head)?;
+    let grown = pages(&store)?.1;
+    assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
+    let (mode, truncated, free) = pages(&store)?;
+    assert_eq!((mode, free), (2, 0));
+    assert!(truncated < grown, "{truncated} pages after {grown}");
+    Ok(())
+}
+
+#[test]
+fn semantic_lookup_shares_committed_candidates_only_within_the_same_project_and_policy()
+-> TestResult {
+    use rift_core::FileDigest;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("main");
+    std::fs::create_dir(&root)?;
+    init(&root);
+    std::fs::write(root.join("main.ts"), "export {}")?;
+    commit_all(&root, "initial");
+    let linked = tmp.path().join("linked");
+    add_detached_worktree(&root, &linked)?;
+    let main = view(&root, "configured")?;
+    let side = view(&linked, "configured")?;
+    let other = view(&linked, "other")?;
+    let file = ProjectPath::new("main.ts")?;
+    let elsewhere = ProjectPath::new("other.ts")?;
+    let digest = FileDigest::of(b"source");
+    let replace = |bytes: &'static [u8]| GenerationChange {
+        path: &file,
+        file: Some(GenerationFile {
+            source: "source",
+            source_digest: None,
+            executable: false,
+            lexical: None,
+            lexical_context: None,
+            semantic: Some(bytes),
+        }),
+    };
+    let base = main.publish_commit("base", None, &[replace(b"base")])?;
+    let checked = WorkspaceContentCache::default()
+        .for_workspace(&linked)?
+        .with_repository_replay(&SymbolOwner::Local, "configured")?;
+    assert_eq!(
+        checked.semantic_candidate(&file, digest).as_deref(),
+        Some(b"base".as_slice())
+    );
+    assert!(
+        checked
+            .for_workspace(&root)?
+            .semantic_candidate(&file, digest)
+            .is_none()
+    );
+    assert!(
+        checked
+            .for_workspace(tmp.path())?
+            .semantic_candidate(&file, digest)
+            .is_none()
+    );
+    assert!(
+        checked
+            .with_repository_replay(&SymbolOwner::Local, "other")?
+            .semantic_candidate(&file, digest)
+            .is_none()
+    );
+    assert_eq!(
+        side.semantic_candidate(&file, digest)?.as_deref(),
+        Some(b"base".as_slice())
+    );
+    assert!(side.semantic_candidate(&elsewhere, digest)?.is_none());
+    assert!(
+        side.semantic_candidate(&file, FileDigest::of(b"other"))?
+            .is_none()
+    );
+    assert!(other.semantic_candidate(&file, digest)?.is_none());
+    std::fs::create_dir(root.join("nested"))?;
+    assert!(
+        view(&root.join("nested"), "configured")?
+            .semantic_candidate(&file, digest)?
+            .is_none()
+    );
+    let _ = other.publish(None, None, "foreign", None, &[replace(b"foreign")])?;
+    let head = published(side.publish(None, Some(base.id), "new", None, &[replace(b"new")])?);
+    assert_eq!(
+        main.semantic_candidate(&file, digest)?.as_deref(),
+        Some(b"new".as_slice())
+    );
+    let failed = side.publish_with(
+        Some(head.id),
+        Some(head.id),
+        "failed seed",
+        None,
+        &[replace(b"failed")],
+        |_, _| Err(rusqlite::Error::InvalidQuery),
+    );
+    assert!(failed.is_err());
+    assert_eq!(
+        main.semantic_candidate(&file, digest)?.as_deref(),
+        Some(b"new".as_slice())
+    );
+    remove_worktree(&root, &linked)?;
+    WorkspaceContentCache::compact_repository(&root)?;
+    assert_eq!(
+        main.semantic_candidate(&file, digest)?.as_deref(),
+        Some(b"base".as_slice())
+    );
+    main.retain_commits(&BTreeSet::new())?;
+    WorkspaceContentCache::compact_repository(&root)?;
+    assert!(main.semantic_candidate(&file, digest)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn invalid_repository_payload_is_a_replay_cache_miss() -> TestResult {
+    use rift_core::FileDigest;
+    let root = tempfile::tempdir()?;
+    init(root.path());
+    let cache = WorkspaceContentCache::default()
+        .for_workspace(root.path())?
+        .with_repository_replay(&SymbolOwner::Local, "policy")?;
+    let view = cache
+        .repository_view(&SymbolOwner::Local, "policy")?
+        .expect("Git view");
+    let path = ProjectPath::new("lib.rs")?;
+    view.publish_commit("base", None, &[put(&path, "source")])?;
+    let digest = FileDigest::of(b"source");
+    assert!(cache.semantic_candidate(&path, digest).is_some());
+    let db = Connection::open(&view.store.path)?;
+    db.execute("UPDATE repo_semantic SET bytes='invalid type'", [])?;
+    assert!(view.semantic_candidate(&path, digest).is_err());
+    assert!(cache.semantic_candidate(&path, digest).is_none());
+    Ok(())
+}
+
+#[test]
+fn matching_checkout_inherits_staged_rows_and_tombstones_and_reports_a_compacted_base() -> TestResult
+{
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root)?;
+    init(&root);
+    std::fs::write(root.join("seed"), "first")?;
+    commit_all(&root, "initial");
+    let linked = tmp.path().join("linked");
+    add_detached_worktree(&root, &linked)?;
+    let main = view(&root, "p")?;
+    let side = view(&linked, "p")?;
+    let remove = ProjectPath::new("remove")?;
+    let keep = ProjectPath::new("keep")?;
+    let entry = |path| GenerationChange {
+        path,
+        file: Some(GenerationFile {
+            source: "text",
+            source_digest: None,
+            executable: true,
+            lexical: Some(b"[]"),
+            lexical_context: None,
+            semantic: None,
+        }),
+    };
+    let unstaged = published(main.publish(None, None, "initial", None, &[entry(&remove)])?);
+    assert_eq!(side.matching_checkout("initial")?, None);
+    assert_eq!(side.checkout_parent(None, None)?, None);
+    let staged = published(main.publish_with(
+        Some(unstaged.id),
+        Some(unstaged.id),
+        "edited",
+        None,
+        &[
+            GenerationChange {
+                path: &remove,
+                file: None,
+            },
+            entry(&keep),
+        ],
+        crate::repository_lexical::mark_ready,
+    )?);
+    assert_eq!(main.matching_checkout("edited")?, None);
+    assert_eq!(side.matching_checkout("other")?, None);
+    assert_eq!(view(&linked, "other")?.matching_checkout("edited")?, None);
+    assert_eq!(side.matching_checkout("edited")?, Some(staged.clone()));
+    assert_eq!(
+        side.checkout_parent(Some("side-commit"), None)?,
+        Some(staged.clone())
+    );
+    assert_eq!(view(&linked, "other")?.checkout_parent(None, None)?, None);
+    let child = published(side.publish_with(
+        None,
+        Some(staged.id),
+        "edited",
+        None,
+        &[],
+        crate::repository_lexical::mark_ready,
+    )?);
+    assert_eq!(side.inventory(child.id, 2)?, main.inventory(staged.id, 2)?);
+    assert!(side.file(child.id, &remove)?.is_none());
+    let count = side.read("count delta paths", |db| {
+        db.query_row(
+            "SELECT count(*) FROM repo_paths WHERE generation=?1",
+            [child.id],
+            |r| r.get::<_, u32>(0),
+        )
+    })?;
+    assert_eq!(count, 0);
+    let chosen = main.matching_checkout("edited")?.expect("linked head");
+    let new = published(side.publish_with(
+        Some(child.id),
+        Some(child.id),
+        "advanced",
+        None,
+        &[],
+        crate::repository_lexical::mark_ready,
+    )?);
+    assert!(WorkspaceContentCache::compact_repository(&root)?);
+    assert_eq!(
+        main.publish_with(
+            Some(staged.id),
+            Some(chosen.id),
+            "edited",
+            None,
+            &[],
+            |_, _| panic!("compacted parent ran callback")
+        )?,
+        PublishResult::Conflict
+    );
+    assert_eq!(main.matching_checkout("advanced")?, Some(new));
+    remove_worktree(&root, &linked)?;
+    assert_eq!(main.matching_checkout("advanced")?, None);
+    assert_eq!(main.checkout_parent(None, None)?, None);
+    Ok(())
+}

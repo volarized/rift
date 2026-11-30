@@ -110,7 +110,11 @@ fn keyof_member_expansion_spends_work_after_earlier_declaration_selectors() {
             .iter()
             .map(edge)
             .collect::<Vec<_>>(),
-        full.occurrences[..3].iter().map(edge).collect::<Vec<_>>(),
+        full.occurrences
+            .range(0..3)
+            .iter()
+            .map(edge)
+            .collect::<Vec<_>>(),
     );
 }
 
@@ -130,7 +134,7 @@ fn keyof_member_expansion_uses_only_remaining_edge_capacity() {
                     .take()
                     .expect("late members");
                 resolution.typescript_conditional_keyof_member_start.take();
-                resolution.occurrences.truncate(start);
+                resolution.occurrences.truncate_tail_at(start);
                 resolution
             };
             let incumbent = crate::edge::EdgeStore::build_resolving(
@@ -163,7 +167,7 @@ fn keyof_member_expansion_uses_only_remaining_edge_capacity() {
                     .typescript_conditional_keyof_member_start
                     .take()
                     .expect("conditional members");
-                resolution.occurrences.truncate(start);
+                resolution.occurrences.truncate_tail_at(start);
                 resolution
             };
             let parameters = crate::edge::EdgeStore::build_resolving(
@@ -1681,14 +1685,31 @@ fn resolution_by(
     work_max: usize,
     pass: Pass<'_>,
 ) -> StaticResolution {
-    let language = Language::from_identity_segment(language).expect("fixture language");
-    let parsed = sources
+    let parsed = parse_sources(sources);
+    resolution_from_parsed(language, sources, metadata, work_max, &parsed, pass)
+}
+
+type ParsedSource = (ProjectPath, std::sync::Arc<rift_syntax::SyntaxFacts>);
+
+fn parse_sources(sources: &[(&str, &str)]) -> Vec<ParsedSource> {
+    sources
         .iter()
         .map(|(path, text)| {
             let document = syntax(path, text);
             (document.path().clone(), document.into_facts())
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn resolution_from_parsed(
+    language: &str,
+    sources: &[(&str, &str)],
+    metadata: &[(&str, &str)],
+    work_max: usize,
+    parsed: &[ParsedSource],
+    pass: Pass<'_>,
+) -> StaticResolution {
+    let language = Language::from_identity_segment(language).expect("fixture language");
     let metadata_paths = metadata
         .iter()
         .map(|(path, _)| ProjectPath::new(*path).expect("fixture metadata path"))
@@ -1728,12 +1749,7 @@ fn resolution_by(
             path: source.path,
             placement: DocumentPlacement::project_path(source.path)
                 .expect("fixture placement")
-                .with_identity_anchors(
-                    namespaces
-                        .anchors
-                        .remove(source.path.as_str())
-                        .unwrap_or_default(),
-                )
+                .with_shared_identity_anchors(namespaces.anchors.remove(source.path.as_str()), None)
                 .with_module(namespaces.rust_modules.remove(source.path.as_str()))
                 .with_logical_declarations(
                     namespaces
@@ -1754,6 +1770,7 @@ fn resolution_by(
             &selected,
             &placements,
             1024,
+            None,
             || panic!("invalid fixture export"),
         )
         .expect("fixture aliases");
@@ -1770,10 +1787,15 @@ fn resolution_by(
     let documents = placed
         .iter()
         .zip(&selected)
-        .map(|(placed, source)| StaticSource {
+        .zip(parsed)
+        .map(|((placed, source), (_, facts))| StaticSource {
             path: source.path,
             source: source.source,
             facts: source.syntax,
+            captured: None,
+            replay_facts: Some(facts),
+            replay_content: None,
+            replay_placement: None,
             placement: &placed.placement,
         })
         .collect::<Vec<_>>();
@@ -2222,6 +2244,1126 @@ fn files_resolved_apart_equal_one_pass_under_every_budget() {
     assert!(!exhausted);
     assert_eq!(printed(WORK_MAX, &resolve_unshared).1, complete);
     assert!(complete.contains("role: Call"), "{complete}");
+}
+
+fn resolve_replayed(
+    sources: &[(&str, &str)],
+    parsed: &[ParsedSource],
+    work_max: usize,
+    previous: Option<&super::StaticReplay>,
+) -> StaticResolution {
+    resolution_from_parsed(
+        "typescript",
+        sources,
+        &[],
+        work_max,
+        parsed,
+        &|graph, documents, namespace, work_max| {
+            super::resolve_reusing(graph, documents, &[], namespace, work_max, previous)
+        },
+    )
+}
+
+/// Compare every output and coverage field without comparing the retained inputs.
+fn compare_replayed(
+    sources: &[(&str, &str)],
+    parsed: &[ParsedSource],
+    work_max: usize,
+    previous: Option<&super::StaticReplay>,
+) -> (
+    StaticResolution,
+    Option<std::sync::Arc<super::StaticReplay>>,
+) {
+    let cold = resolution_from_parsed(
+        "typescript",
+        sources,
+        &[],
+        work_max,
+        parsed,
+        &resolve_unshared,
+    );
+    let mut warm = resolve_replayed(sources, parsed, work_max, previous);
+    let replay = warm.replay.take();
+    assert_eq!(
+        format!("{warm:?}"),
+        format!("{cold:?}"),
+        "work_max={work_max}"
+    );
+    (warm, replay)
+}
+
+#[test]
+fn captured_static_replay_matches_the_bounded_pass() {
+    let parsed = parse_sources(&APART_SOURCES);
+    let complete = resolve_replayed(&APART_SOURCES, &parsed, WORK_MAX, None);
+    let replay = complete.replay.as_deref().expect("retained primary passes");
+    let mut reused = 0;
+    for work_max in 0..WORK_MAX {
+        let (result, first) = compare_replayed(&APART_SOURCES, &parsed, work_max, Some(replay));
+        let (_, second) = compare_replayed(&APART_SOURCES, &parsed, work_max, first.as_deref());
+        reused += second.as_deref().map_or(0, |replay| replay.reused);
+        if !result.exhausted {
+            break;
+        }
+    }
+    assert!(reused > 0, "warm comparison must exercise replay");
+}
+
+#[test]
+fn saturated_replay_resolves_an_unchanged_unretained_file_without_readmitting_it() {
+    let parsed = parse_sources(&APART_SOURCES);
+    let mut complete = resolve_replayed(&APART_SOURCES, &parsed, WORK_MAX, None);
+    let held = complete.replay.as_mut().expect("retained primary passes");
+    std::sync::Arc::get_mut(held)
+        .expect("unpublished cache")
+        .saturate_without("b.ts");
+
+    let (_, next) = compare_replayed(&APART_SOURCES, &parsed, WORK_MAX, Some(held.as_ref()));
+    assert!(!next.expect("warm pass keeps replay").holds_primary("b.ts"));
+}
+
+#[test]
+fn shared_probe_admission_evicts_a_file_without_losing_the_remaining_proof() {
+    const SOURCES: [(&str, &str); 4] = [
+        ("a.ts", "import { leaf } from './leaf.js'; leaf();"),
+        ("b.ts", "import { leaf } from './leaf.js'; leaf();"),
+        ("c.ts", "import { leaf } from './leaf.js'; leaf();"),
+        ("leaf.ts", "export function leaf() {}"),
+    ];
+    let parsed = parse_sources(&SOURCES);
+    let full = resolve_replayed(&SOURCES, &parsed, WORK_MAX, None);
+    let full_cache = full.replay.as_deref().expect("all fixture files fit");
+    assert!(full_cache.shares_probe("b.ts", "c.ts"));
+    let maximum = full_cache.limit_for_primary(&["b.ts", "c.ts"]);
+    let run = |previous| {
+        resolution_from_parsed(
+            "typescript",
+            &SOURCES,
+            &[],
+            WORK_MAX,
+            &parsed,
+            &|graph, documents, namespace, budget| {
+                super::resolve_by(
+                    graph,
+                    (documents, &[]),
+                    namespace,
+                    budget,
+                    |index, work, resolution| {
+                        let mut replay =
+                            super::replay::Replay::new(index, namespace, true, previous, None);
+                        replay.set_retained_bytes_max(maximum);
+                        index.resolve_files_using(
+                            super::FileWork::CAPTURED,
+                            work,
+                            resolution,
+                            Some(replay),
+                        );
+                    },
+                )
+            },
+        )
+    };
+    let cold = resolution_from_parsed(
+        "typescript",
+        &SOURCES,
+        &[],
+        WORK_MAX,
+        &parsed,
+        &resolve_unshared,
+    );
+    let mut bounded = run(None);
+    let prior = bounded.replay.take().expect("bounded cache");
+    assert_eq!(format!("{bounded:?}"), format!("{cold:?}"));
+    assert!(!prior.holds_primary("a.ts"));
+    assert!(prior.holds_primary("b.ts"));
+    assert!(prior.holds_primary("c.ts"));
+    assert!(prior.shares_probe("b.ts", "c.ts"));
+    assert_eq!(prior.reserved_ecmascript_files, 2);
+
+    let mut warm = run(Some(&prior));
+    let next = warm.replay.take().expect("next cache");
+    assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+    assert!(next.reused >= 2);
+    assert!(next.shares_probe("b.ts", "c.ts"));
+    assert!(prior.has_live_primary_rows("b.ts"));
+    assert!(
+        bounded
+            .occurrences
+            .shares_primary_at(&warm.occurrences, "b.ts")
+    );
+    drop(bounded);
+    assert!(prior.has_live_primary_rows("b.ts"));
+    drop(warm);
+    assert!(!prior.has_live_primary_rows("b.ts"));
+    let mut recreated = run(Some(&prior));
+    let replay = recreated.replay.take().expect("fallback replay");
+    assert_eq!(replay.reused, 0);
+    assert!(replay.has_live_primary_rows("b.ts"));
+    assert_eq!(format!("{recreated:?}"), format!("{cold:?}"));
+}
+
+#[test]
+fn declined_file_memoizes_occurrence_targets_without_retaining_a_result() {
+    const SOURCE: [(&str, &str); 1] = [(
+        "main.ts",
+        "function leaf() {} export function run() { leaf(); leaf(); leaf(); }",
+    )];
+    let parsed = parse_sources(&SOURCE);
+    let mut initial = resolve_replayed(&SOURCE, &parsed, WORK_MAX, None);
+    let held = initial.replay.as_mut().expect("retained file");
+    std::sync::Arc::get_mut(held)
+        .expect("unpublished cache")
+        .saturate_without("main.ts");
+
+    let (answer, replay) = compare_replayed(&SOURCE, &parsed, WORK_MAX, Some(held.as_ref()));
+    assert_eq!(calls(&answer, SOURCE[0].0).count(), 3);
+    let replay = replay.expect("current file resolution");
+    assert!(!replay.holds_primary("main.ts"));
+    assert!(replay.unrecorded_typescript_location_hits >= 2);
+}
+
+#[test]
+fn captured_static_replay_invalidates_missing_and_ambiguous_module_files() {
+    type Revision = (&'static [(&'static str, &'static str)], Option<u64>);
+    const CALLER: (&str, &str) = (
+        "main.ts",
+        "import { leaf } from './leaf.js'; export function root() { leaf(); }",
+    );
+    const UNRELATED: (&str, &str) = (
+        "other.ts",
+        "function local() {} export function unrelated() { local(); }",
+    );
+    const LEAF: (&str, &str) = ("leaf.ts", "export function leaf() {}");
+    const ALTERNATIVE: (&str, &str) = ("leaf.tsx", "export function leaf() {}");
+    const MOVED: (&str, &str) = (
+        "leaf.ts",
+        "
+
+export function leaf() {}",
+    );
+    let fixed = parse_sources(&[CALLER, UNRELATED]);
+    let revisions: &[Revision] = &[
+        (&[CALLER, UNRELATED], None),
+        (&[CALLER, UNRELATED, LEAF], Some(7)),
+        (&[CALLER, UNRELATED, LEAF, ALTERNATIVE], None),
+        (&[CALLER, UNRELATED, MOVED], Some(9)),
+        (&[CALLER, UNRELATED], None),
+    ];
+    let mut prior: Option<StaticResolution> = None;
+    let leaf = parse_sources(&[LEAF]);
+    for &(sources, expected) in revisions {
+        let mut parsed = fixed.clone();
+        for source in &sources[fixed.len()..] {
+            if *source == LEAF {
+                parsed.extend(leaf.iter().cloned());
+            } else {
+                parsed.extend(parse_sources(std::slice::from_ref(source)));
+            }
+        }
+        let previous = prior.as_ref().and_then(|view| view.replay.as_deref());
+        let (mut answer, next) = compare_replayed(sources, &parsed, WORK_MAX, previous);
+        let local = calls(&answer, CALLER.0).collect::<Vec<_>>();
+        let offset = local.first().map(|call| {
+            let binding = call.target_binding.as_ref().expect("bound target");
+            assert_eq!(binding.unit().key().as_str(), LEAF.0);
+            binding.range().start()
+        });
+        assert_eq!(local.len(), usize::from(expected.is_some()));
+        assert_eq!(offset, expected);
+        if prior.is_some() {
+            assert!(next.as_deref().expect("next primary passes").reused > 0);
+        }
+        answer.replay = next;
+        prior = Some(answer);
+    }
+}
+
+#[test]
+fn captured_static_replay_rechecks_targets_in_the_new_provider_revision() {
+    const SOURCES: [(&str, &str); 3] = [
+        (
+            "main.ts",
+            "import { leaf } from './leaf.js'; export function run() { leaf(); }",
+        ),
+        ("leaf.ts", "export function leaf() {}"),
+        ("other.ts", "export function other() {}"),
+    ];
+    let parsed = parse_sources(&SOURCES);
+    let initial = resolve_replayed(&SOURCES, &parsed, WORK_MAX, None);
+    let previous = initial.replay.as_deref().expect("retained primary passes");
+    let initial = calls(&initial, SOURCES[0].0).next().expect("initial call");
+    let original = target(initial).to_owned();
+    let replacement =
+        rift_core::SymbolId::new("rift://symbol/local/typescript/@file/leaf.ts#replacement")
+            .expect("replacement identity");
+    resolution_from_parsed(
+        "typescript",
+        &SOURCES,
+        &[],
+        WORK_MAX,
+        &parsed,
+        &|_, documents, namespace, work_max| {
+            // Normalize with a different target identity while the resolver sees the same
+            // file facts and placement. This exercises the graph dependency independently.
+            let placed = documents
+                .iter()
+                .map(|document| {
+                    let mut placement = document.placement.clone();
+                    if document.path.as_str() == SOURCES[1].0 {
+                        placement =
+                            placement.with_identity_anchors(std::collections::BTreeMap::from([(
+                                "leaf".to_owned(),
+                                replacement.clone(),
+                            )]));
+                    }
+                    PlacedFacts {
+                        facts: document.facts,
+                        path: document.path,
+                        placement,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let graph = WorkspaceSemantics::build_facts_placed(&placed, 1024, 8, None)
+                .expect("new provider")
+                .semantics;
+            let mut warm = super::resolve_reusing(
+                graph.graph(),
+                documents,
+                &[],
+                namespace,
+                work_max,
+                Some(previous),
+            );
+            let cold = resolve_unshared(graph.graph(), documents, namespace, work_max);
+            let replay = warm.replay.take().expect("new primary passes");
+            assert!(replay.reused > 0);
+            assert_eq!(replay.carried_graph_reads, 0);
+
+            assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+            let current = calls(&warm, SOURCES[0].0).next().expect("current call");
+            assert_ne!(target(current), original);
+            assert_eq!(target(current), replacement.as_str());
+            warm
+        },
+    );
+}
+
+#[test]
+fn captured_replay_uses_only_exact_carried_graph_witnesses() {
+    const SOURCES: [(&str, &str); 3] = [
+        (
+            "main.ts",
+            "import { leaf } from './leaf.js'; export function run() { leaf(); }",
+        ),
+        ("leaf.ts", "export function leaf() {}"),
+        (
+            "other.ts",
+            "function own() {} export function other() { own(); }",
+        ),
+    ];
+    let parsed = parse_sources(&SOURCES);
+    resolution_from_parsed(
+        "typescript",
+        &SOURCES,
+        &[],
+        WORK_MAX,
+        &parsed,
+        &|first_graph, documents, namespace, budget| {
+            let first =
+                super::resolve_reusing(first_graph, documents, &[], namespace, budget, None);
+            let first_replay = first.replay.as_deref().expect("first replay");
+            assert_eq!(calls(&first, SOURCES[0].0).count(), 1);
+            let placed = |without_leaf: bool| {
+                documents
+                    .iter()
+                    .filter(|document| !without_leaf || document.path.as_str() != SOURCES[1].0)
+                    .map(|document| PlacedFacts {
+                        facts: document.facts,
+                        path: document.path,
+                        placement: document.placement.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let graph = |revision, prior, without_leaf| {
+                WorkspaceSemantics::build_facts_placed(&placed(without_leaf), 1024, revision, prior)
+                    .expect("normalized graph")
+                    .semantics
+            };
+            let check = |next: &rift_provider::NormalizedGraph,
+                         previous: &super::StaticReplay,
+                         uses_proof,
+                         calls_expected| {
+                let mut warm =
+                    super::resolve_reusing(next, documents, &[], namespace, budget, Some(previous));
+                let cold = resolve_unshared(next, documents, namespace, budget);
+                let replay = warm.replay.take().expect("next replay");
+                assert_eq!(replay.carried_graph_reads != 0, uses_proof);
+                assert_eq!(calls(&warm, SOURCES[0].0).count(), calls_expected);
+                assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+                replay
+            };
+            let carried = graph(8, Some(first_graph), false);
+            assert_eq!(carried.graph().group_work().0, "carried");
+            let next = check(carried.graph(), first_replay, true, 1);
+            assert!(next.shares_graph_reads(first_replay));
+
+            // Equivalent rows in another allocation cannot prove the origin of a replay.
+            let other = graph(7, None, false);
+            let other_carried = graph(8, Some(other.graph()), false);
+            assert_eq!(other_carried.graph().group_work().0, "carried");
+            check(other_carried.graph(), first_replay, false, 1);
+
+            // Change only normalized admission so source stamps alone would miss the change.
+            let removed = graph(8, Some(first_graph), true);
+            assert_eq!(removed.graph().group_work().0, "carried");
+            let removed_replay = check(removed.graph(), first_replay, true, 0);
+            assert!(!removed_replay.shares_graph_reads(first_replay));
+            let added = graph(9, Some(removed.graph()), false);
+            assert_eq!(added.graph().group_work().0, "carried");
+            check(added.graph(), &removed_replay, true, 1);
+            first
+        },
+    );
+}
+
+#[test]
+fn small_graph_changes_keep_primary_admission_without_reusing_stale_files() {
+    const SOURCES: [(&str, &str); 3] = [
+        (
+            "a.ts",
+            "import { leaf } from './leaf.js'; export function runA() { leaf(); }",
+        ),
+        (
+            "b.ts",
+            "import { leaf } from './leaf.js'; export function runB() { leaf(); }",
+        ),
+        ("leaf.ts", "export function leaf() {}"),
+    ];
+    let parsed = parse_sources(&SOURCES);
+    resolution_from_parsed(
+        "typescript",
+        &SOURCES,
+        &[],
+        WORK_MAX,
+        &parsed,
+        &|_, documents, namespace, budget| {
+            let placed = |include_leaf| {
+                documents
+                    .iter()
+                    .filter(|document| include_leaf || document.path.as_str() != SOURCES[2].0)
+                    .map(|document| PlacedFacts {
+                        facts: document.facts,
+                        path: document.path,
+                        placement: document.placement.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut last = StaticResolution::default();
+            for had_leaf in [true, false] {
+                let prior_graph =
+                    WorkspaceSemantics::build_facts_placed(&placed(had_leaf), 1024, 7, None)
+                        .expect("previous graph")
+                        .semantics;
+                let mut prior = super::resolve_reusing(
+                    prior_graph.graph(),
+                    documents,
+                    &[],
+                    namespace,
+                    budget,
+                    None,
+                )
+                .replay
+                .expect("previous primary passes");
+                let held = std::sync::Arc::get_mut(&mut prior).expect("unpublished replay");
+                assert!(held.holds_primary("a.ts"));
+                held.saturate_without("b.ts");
+
+                let next = WorkspaceSemantics::build_facts_placed(
+                    &placed(!had_leaf),
+                    1024,
+                    8,
+                    Some(prior_graph.graph()),
+                )
+                .expect("updated graph")
+                .semantics;
+                let mut warm = super::resolve_reusing(
+                    next.graph(),
+                    documents,
+                    &[],
+                    namespace,
+                    budget,
+                    Some(&prior),
+                );
+                let cold = resolve_unshared(next.graph(), documents, namespace, budget);
+                let replay = warm.replay.take().expect("updated primary passes");
+                assert!(replay.holds_primary("a.ts"));
+                assert!(!replay.holds_primary("b.ts"));
+                assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+                for (path, _) in &SOURCES[..2] {
+                    assert_eq!(calls(&warm, path).count(), usize::from(!had_leaf));
+                }
+                last = warm;
+            }
+            last
+        },
+    );
+}
+
+#[test]
+fn captured_rust_replay_keeps_the_namespace_and_configuration_current() {
+    const BASE: [(&str, &str); 2] = [
+        ("src/lib.rs", "mod leaf; pub fn root() { leaf::run(); }"),
+        (
+            "src/leaf.rs",
+            r#"#[cfg(feature = "enabled")] pub fn run() {}"#,
+        ),
+    ];
+    const BEFORE: (&str, &str) = ("other.ts", "export function before() {}");
+    const AFTER: (&str, &str) = ("other.ts", "export function after() {}");
+    const OFF: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = 'replay'\nversion = '0.1.0'\n[features]\nenabled = []\n",
+    );
+    const ON: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = 'replay'\nversion = '0.1.0'\n[features]\ndefault = ['enabled']\nenabled = []\n",
+    );
+    let rust = parse_sources(&BASE);
+    let mut previous: Option<StaticResolution> = None;
+    for (other, manifest, reuse, declared) in [
+        (BEFORE, OFF, 0, false),
+        (AFTER, OFF, 2, false),
+        (AFTER, ON, 0, true),
+    ] {
+        let sources = [BASE[0], BASE[1], other];
+        let mut parsed = rust.clone();
+        parsed.extend(parse_sources(&[other]));
+        let mut warm = resolution_from_parsed(
+            "rust",
+            &sources,
+            &[manifest],
+            WORK_MAX,
+            &parsed,
+            &|graph, documents, namespace, work_max| {
+                super::resolve_reusing(
+                    graph,
+                    documents,
+                    &[],
+                    namespace,
+                    work_max,
+                    previous.as_ref().and_then(|view| view.replay.as_deref()),
+                )
+            },
+        );
+        let cold = resolution_from_parsed(
+            "rust",
+            &sources,
+            &[manifest],
+            WORK_MAX,
+            &parsed,
+            &resolve_unshared,
+        );
+        let retained = warm.replay.take().expect("retained Rust passes");
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+        assert_eq!(retained.reused_rust, reuse);
+        let found = calls(&warm, BASE[0].0).any(|occurrence| {
+            occurrence
+                .target_binding
+                .as_ref()
+                .is_some_and(|binding| binding.unit().key().as_str() == BASE[1].0)
+        });
+        assert_eq!(found, declared);
+        assert_eq!(retained.reused_rust_paths != 0, reuse != 0);
+        assert_eq!(retained.reused_rust_imports, reuse != 0);
+        warm.replay = Some(retained);
+        previous = Some(warm);
+    }
+
+    let main = &rust[0].0;
+    let cached: std::sync::Arc<[u8]> = previous
+        .as_ref()
+        .and_then(|view| view.replay.as_deref())
+        .expect("retained Rust context")
+        .encode_path(main, None)
+        .expect("portable Rust row")
+        .into();
+    check_rust_replay_artifacts(&[BASE[0], BASE[1], AFTER], ON, OFF, main, &cached);
+}
+
+fn check_rust_replay_artifacts(
+    sources: &[(&str, &str)],
+    enabled: (&str, &str),
+    disabled: (&str, &str),
+    main: &ProjectPath,
+    cached: &std::sync::Arc<[u8]>,
+) {
+    let parsed = parse_sources(sources);
+    for (manifest, expected) in [(enabled, 1), (disabled, 0)] {
+        let mut restored = resolution_from_parsed(
+            "rust",
+            sources,
+            &[manifest],
+            WORK_MAX,
+            &parsed,
+            &|graph, documents, namespace, budget| {
+                super::resolve_reusing_with_artifacts(
+                    graph,
+                    documents,
+                    &[],
+                    namespace,
+                    budget,
+                    None,
+                    &|path| (path == main).then(|| std::sync::Arc::clone(cached)),
+                )
+            },
+        );
+        let cold = resolution_from_parsed(
+            "rust",
+            sources,
+            &[manifest],
+            WORK_MAX,
+            &parsed,
+            &resolve_unshared,
+        );
+        assert_eq!(
+            restored
+                .replay
+                .take()
+                .expect("portable Rust results")
+                .restored,
+            expected
+        );
+        assert_eq!(format!("{restored:?}"), format!("{cold:?}"));
+    }
+}
+
+#[test]
+fn captured_rust_import_tables_keep_order_and_refuse_a_changed_source_set() {
+    const LIB: (&str, &str) = (
+        "src/lib.rs",
+        "mod jobs; pub use crate::jobs::{self as tasks, *}; fn root() { leaf(); tasks::leaf(); }",
+    );
+    const JOBS: (&str, &str) = ("src/jobs.rs", "pub fn leaf() {}");
+    const MANIFEST: [(&str, &str); 1] =
+        [("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")];
+    let before = [LIB, JOBS, ("other.ts", "export function before() {}")];
+    let parsed = parse_sources(&before);
+    let run = |sources: &[(&str, &str)], parsed: &[ParsedSource], budget, previous| {
+        resolution_from_parsed(
+            "rust",
+            sources,
+            &MANIFEST,
+            budget,
+            parsed,
+            &|graph, documents, namespace, budget| {
+                super::resolve_reusing(graph, documents, &[], namespace, budget, previous)
+            },
+        )
+    };
+    let initial = run(&before, &parsed, WORK_MAX, None);
+    let previous = initial
+        .replay
+        .as_deref()
+        .expect("initial Rust import tables");
+    let after = [LIB, JOBS, ("other.ts", "export function after() {}")];
+    let mut updated = parsed[..2].to_vec();
+    updated.extend(parse_sources(&after[2..]));
+    let check = |sources, parsed, budget| {
+        let mut warm = run(sources, parsed, budget, Some(previous));
+        let cold = resolution_from_parsed(
+            "rust",
+            sources,
+            &MANIFEST,
+            budget,
+            parsed,
+            &resolve_unshared,
+        );
+        let reused = warm
+            .replay
+            .take()
+            .is_some_and(|replay| replay.reused_rust_imports);
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "budget={budget}");
+        (warm, reused)
+    };
+    let mut reused = false;
+    for budget in 0..WORK_MAX {
+        let (answer, carried) = check(&after, &updated, budget);
+        reused |= carried;
+        if !answer.exhausted {
+            break;
+        }
+    }
+    assert!(reused);
+    let (answer, reused) = check(&after, &updated, WORK_MAX);
+    assert!(reused);
+    let calls_from_lib = |answer: &StaticResolution| {
+        calls(answer, LIB.0)
+            .map(|edge| source_of(edge, LIB.1))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(calls_from_lib(&answer), ["leaf()", "tasks::leaf()"]);
+
+    let (answer, reused) = check(&after[..1], &updated[..1], WORK_MAX);
+    assert!(!reused);
+    assert!(calls_from_lib(&answer).is_empty());
+}
+
+#[test]
+fn captured_rust_member_preparation_matches_fresh_targets_under_each_budget() {
+    const LIB: (&str, &str) = (
+        "src/lib.rs",
+        "mod stable; mod payload; use crate::payload::Handler as Alias; struct Runner { target: Alias }          impl Alias { fn fire(&self) {} } impl Runner { fn run(&self) { self.target.fire(); } }",
+    );
+    const PAYLOAD: (&str, &str) = ("src/payload.rs", "pub struct Handler;");
+    const STABLE: (&str, &str) = ("src/stable.rs", "pub fn stable() {}");
+    const MANIFEST: [(&str, &str); 1] =
+        [("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")];
+    let original = [
+        LIB,
+        PAYLOAD,
+        STABLE,
+        ("other.ts", "export function before() {}"),
+    ];
+    let parsed = parse_sources(&original);
+    let run = |sources: &[(&str, &str)], parsed: &[ParsedSource], budget, previous| {
+        resolution_from_parsed(
+            "rust",
+            sources,
+            &MANIFEST,
+            budget,
+            parsed,
+            &|graph, documents, namespace, budget| {
+                super::resolve_reusing(graph, documents, &[], namespace, budget, previous)
+            },
+        )
+    };
+    let initial = run(&original, &parsed, WORK_MAX, None);
+    let previous = initial
+        .replay
+        .as_deref()
+        .expect("retained Rust preparation");
+    let after = [
+        LIB,
+        PAYLOAD,
+        STABLE,
+        ("other.ts", "export function after() {}"),
+    ];
+    let mut updated = parsed[..3].to_vec();
+    updated.extend(parse_sources(&after[3..]));
+    let compare = |sources, parsed, budget| {
+        let mut warm = run(sources, parsed, budget, Some(previous));
+        let cold = resolution_from_parsed(
+            "rust",
+            sources,
+            &MANIFEST,
+            budget,
+            parsed,
+            &resolve_unshared,
+        );
+        let reused = warm.replay.take().map_or((false, 0), |replay| {
+            (
+                replay.reused_rust_member_types,
+                replay.reused_rust_module_files,
+            )
+        });
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "budget={budget}");
+        (warm, reused)
+    };
+    let mut reused = false;
+    for budget in 0..WORK_MAX {
+        let (resolution, carried) = compare(&after, &updated, budget);
+        reused |= carried.0;
+        if !resolution.exhausted {
+            break;
+        }
+    }
+    assert!(reused);
+    let (warm, carried) = compare(&after, &updated, WORK_MAX);
+    assert_eq!(carried, (true, 3));
+    assert!(calls(&warm, LIB.0).any(|call| source_of(call, LIB.1) == "self.target.fire()"));
+
+    let changed = [
+        LIB,
+        ("src/payload.rs", "pub struct Other;"),
+        STABLE,
+        after[3],
+    ];
+    let mut changed_facts = updated.clone();
+    changed_facts[1] = parse_sources(&changed[1..2]).pop().expect("new Rust facts");
+    let (warm, carried) = compare(&changed, &changed_facts, WORK_MAX);
+    assert_eq!(carried, (false, 1));
+    assert!(calls(&warm, LIB.0).next().is_none());
+}
+
+#[test]
+fn rust_module_emissions_recheck_placement_with_the_same_physical_syntax() {
+    const FILES: [(&str, &str); 2] = [
+        ("src/lib.rs", "mod child; fn root() { child::call(); }"),
+        ("src/child.rs", "pub fn call() {}"),
+    ];
+    const MANIFEST: [(&str, &str); 1] =
+        [("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")];
+    let parsed = parse_sources(&FILES);
+    let previous = resolution_from_parsed(
+        "rust",
+        &FILES,
+        &MANIFEST,
+        WORK_MAX,
+        &parsed,
+        &|graph, docs, namespace, budget| {
+            super::resolve_reusing(graph, docs, &[], namespace, budget, None)
+        },
+    );
+    resolution_from_parsed(
+        "rust",
+        &FILES,
+        &MANIFEST,
+        WORK_MAX,
+        &parsed,
+        &|graph, docs, namespace, budget| {
+            let child = docs[1].placement.clone().with_module(Some(
+                rift_core::SymbolId::new("rift://symbol/local/rust/fixture/relocated")
+                    .expect("new module"),
+            ));
+            let sources = [
+                StaticSource { ..docs[0] },
+                StaticSource {
+                    placement: &child,
+                    ..docs[1]
+                },
+            ];
+            let mut current = super::resolve_reusing(
+                graph,
+                &sources,
+                &[],
+                namespace,
+                budget,
+                previous.replay.as_deref(),
+            );
+            let cold = resolve_unshared(graph, &sources, namespace, budget);
+            let replay = current.replay.take().expect("per-file receipts");
+            assert_eq!(replay.reused_rust_module_files, 1);
+            assert_eq!(format!("{current:?}"), format!("{cold:?}"));
+            current
+        },
+    );
+}
+
+#[test]
+fn rust_module_emissions_recheck_manifest_conditions() {
+    const FILES: [(&str, &str); 1] = [(
+        "src/lib.rs",
+        "#[cfg(feature = \"extra\")] fn conditional() {} fn run() { conditional(); }",
+    )];
+    const BEFORE: &str =
+        "[package]\nname='fixture'\nversion='0.1.0'\n[features]\ndefault=['extra']\nextra=[]";
+    const AFTER: &str = "[package]\nname='fixture'\nversion='0.1.0'\n[features]\nextra=[]";
+    let parsed = parse_sources(&FILES);
+    let run = |text, previous| {
+        resolution_from_parsed(
+            "rust",
+            &FILES,
+            &[("Cargo.toml", text)],
+            WORK_MAX,
+            &parsed,
+            &|graph, docs, namespace, budget| {
+                super::resolve_reusing(graph, docs, &[], namespace, budget, previous)
+            },
+        )
+    };
+    let initial = run(BEFORE, None);
+    let mut current = run(AFTER, initial.replay.as_deref());
+    let cold = resolution_from_parsed(
+        "rust",
+        &FILES,
+        &[("Cargo.toml", AFTER)],
+        WORK_MAX,
+        &parsed,
+        &resolve_unshared,
+    );
+    assert_eq!(
+        current
+            .replay
+            .take()
+            .expect("current replay")
+            .reused_rust_module_files,
+        0
+    );
+    assert_eq!(format!("{current:?}"), format!("{cold:?}"));
+    assert_eq!(calls(&initial, FILES[0].0).count(), 1);
+    assert_eq!(calls(&current, FILES[0].0).count(), 0);
+}
+
+#[test]
+fn captured_rust_returns_rebind_current_factory_owner_and_preserve_work() {
+    const LIB: (&str, &str) = (
+        "src/lib.rs",
+        "mod items; use crate::items::make; fn root() { let item = make(); item.read(); }",
+    );
+    const ITEMS: &str = "src/items.rs";
+    const BEFORE: &str =
+        "pub struct Item; impl Item { pub fn read(&self) {} } pub fn make() -> Item { Item }";
+    const AFTER: &str =
+        "pub struct Other; impl Other { pub fn read(&self) {} } pub fn make() -> Other { Other }";
+    const MANIFEST: [(&str, &str); 1] =
+        [("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")];
+    let original = [
+        LIB,
+        (ITEMS, BEFORE),
+        ("other.ts", "export function before() {}"),
+    ];
+    let parsed = parse_sources(&original);
+    let run = |sources: &[(&str, &str)], parsed: &[ParsedSource], budget, previous| {
+        resolution_from_parsed(
+            "rust",
+            sources,
+            &MANIFEST,
+            budget,
+            parsed,
+            &|graph, documents, namespace, budget| {
+                super::resolve_reusing(graph, documents, &[], namespace, budget, previous)
+            },
+        )
+    };
+    let initial = run(&original, &parsed, WORK_MAX, None);
+    let previous = initial
+        .replay
+        .as_deref()
+        .expect("retained Rust return table");
+    let edited = [
+        LIB,
+        (ITEMS, BEFORE),
+        ("other.ts", "export function after() {}"),
+    ];
+    let mut updated = parsed[..2].to_vec();
+    updated.extend(parse_sources(&edited[2..]));
+    let compare = |sources, parsed, budget| {
+        let mut warm = run(sources, parsed, budget, Some(previous));
+        let cold = resolution_from_parsed(
+            "rust",
+            sources,
+            &MANIFEST,
+            budget,
+            parsed,
+            &resolve_unshared,
+        );
+        let reused = warm
+            .replay
+            .take()
+            .is_some_and(|replay| replay.reused_rust_returns);
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "budget={budget}");
+        (warm, reused)
+    };
+    for budget in 0..WORK_MAX {
+        let (answer, _) = compare(&edited, &updated, budget);
+        if !answer.exhausted {
+            break;
+        }
+    }
+    let (warm, reused) = compare(&edited, &updated, WORK_MAX);
+    assert!(reused);
+    let receiver = |answer: &StaticResolution| {
+        calls(answer, LIB.0)
+            .find(|call| source_of(call, LIB.1) == "item.read()")
+            .and_then(|call| match target(call) {
+                "rift://symbol/local/rust/fixture/items#Item/read" => Some("Item"),
+                "rift://symbol/local/rust/fixture/items#Other/read" => Some("Other"),
+                _ => None,
+            })
+    };
+    assert_eq!(receiver(&warm), Some("Item"));
+    let changed = [LIB, (ITEMS, AFTER), edited[2]];
+    let mut changed_facts = updated.clone();
+    changed_facts[1] = parse_sources(&changed[1..2])
+        .pop()
+        .expect("updated factory");
+    let (warm, reused) = compare(&changed, &changed_facts, WORK_MAX);
+    assert!(!reused);
+    assert_eq!(receiver(&warm), Some("Other"));
+}
+
+#[test]
+fn captured_static_replay_compares_source_contents_as_well_as_syntax() {
+    const BEFORE: [(&str, &str); 1] = [(
+        "main.ts",
+        "function leaf() {} export function run() { leaf(); }",
+    )];
+    const AFTER: [(&str, &str); 1] = [(
+        "main.ts",
+        "function leaf() {} export function run() { noop(); }",
+    )];
+    let parsed = parse_sources(&BEFORE);
+    let initial = resolve_replayed(&BEFORE, &parsed, WORK_MAX, None);
+    assert_eq!(calls(&initial, "main.ts").count(), 1);
+    let (updated, replay) = compare_replayed(&AFTER, &parsed, WORK_MAX, initial.replay.as_deref());
+    assert_eq!(calls(&updated, "main.ts").count(), 0);
+    assert_eq!(replay.expect("updated source witness").reused, 0);
+}
+
+#[test]
+fn captured_declaration_and_scope_tables_follow_their_syntax_and_budget() {
+    use std::fmt::Write as _;
+
+    let mut leaf = String::new();
+    for suffix in 0..40 {
+        writeln!(
+            &mut leaf,
+            "export function leaf{suffix}(value: number) {{ return value; }}"
+        )
+        .expect("fixture source");
+    }
+    let caller = "import { leaf39 } from './leaf.js'; export function run() { leaf39(1); }";
+    let sources = [("run.ts", caller), ("leaf.ts", leaf.as_str())];
+    let parsed = parse_sources(&sources);
+    let initial = resolve_replayed(&sources, &parsed, WORK_MAX, None);
+    let previous = initial
+        .replay
+        .as_deref()
+        .expect("retained source lookup tables");
+
+    for budget in [0, 2, 120, 750, WORK_MAX] {
+        let (_, replay) = compare_replayed(&sources, &parsed, budget, Some(previous));
+        if budget == WORK_MAX {
+            let replay = replay.expect("retained lookup tables");
+            assert_eq!(replay.reused_declarations, 1);
+            assert_eq!(replay.reused_scopes, 1);
+        }
+    }
+
+    let moved = format!("// the declaration ranges moved\n{leaf}");
+    let sources = [("run.ts", caller), ("leaf.ts", moved.as_str())];
+    let mut updated = parsed[..1].to_vec();
+    updated.extend(parse_sources(&sources[1..]));
+    let (answer, replay) = compare_replayed(&sources, &updated, WORK_MAX, Some(previous));
+    let replay = replay.expect("new lookup tables");
+    assert_eq!(replay.reused_declarations, 0);
+    assert_eq!(replay.reused_scopes, 0);
+    assert_eq!(calls(&answer, "run.ts").count(), 1);
+}
+
+#[test]
+fn captured_static_replay_restores_checked_rows_after_restart() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const BASE: [(&str, &str); 2] = [
+        (
+            "main.ts",
+            "import { leaf } from './leaf.js'; export function root() { leaf(); }",
+        ),
+        (
+            "other.ts",
+            "function own() {} export function other() { own(); }",
+        ),
+    ];
+    const LEAF: (&str, &str) = ("leaf.ts", "export function leaf() {}");
+    let parsed = parse_sources(&BASE);
+    let initial = resolve_replayed(&BASE, &parsed, WORK_MAX, None);
+    let replay = initial.replay.expect("initial replay");
+    assert!(replay.references_probe_target("other.ts"));
+    let mut artifacts = BTreeMap::<_, Arc<[u8]>>::new();
+    for (path, _) in &parsed {
+        artifacts.insert(
+            path.clone(),
+            replay.encode_path(path, None).expect("checked row").into(),
+        );
+    }
+    let lookups = AtomicUsize::new(0);
+    let resolve = |sources: &[(&str, &str)],
+                   parsed: &[ParsedSource],
+                   previous: Option<&super::StaticReplay>,
+                   artifacts: &BTreeMap<_, Arc<[u8]>>| {
+        let mut restored = resolution_from_parsed(
+            "typescript",
+            sources,
+            &[],
+            WORK_MAX,
+            parsed,
+            &|graph, documents, namespace, budget| {
+                let answer = super::resolve_reusing_with_artifacts(
+                    graph,
+                    documents,
+                    &[],
+                    namespace,
+                    budget,
+                    previous,
+                    &|path| {
+                        lookups.fetch_add(1, Ordering::Relaxed);
+                        artifacts.get(path).cloned()
+                    },
+                );
+                if previous.is_none() {
+                    assert_call_shares_current_identity(&answer, graph, "other.ts");
+                }
+                answer
+            },
+        );
+        let cold = resolution_from_parsed(
+            "typescript",
+            sources,
+            &[],
+            WORK_MAX,
+            parsed,
+            &resolve_unshared,
+        );
+        let replay = restored.replay.take().expect("new replay");
+        assert_eq!(format!("{restored:?}"), format!("{cold:?}"));
+        (restored, replay)
+    };
+
+    let (_, warmed) = resolve(&BASE, &parsed, Some(replay.as_ref()), &artifacts);
+    assert_eq!(warmed.reused, BASE.len());
+    assert!(warmed.references_probe_target("other.ts"));
+    assert_eq!(lookups.load(Ordering::Relaxed), 0);
+
+    drop(replay);
+    drop(parsed);
+    let parsed = parse_sources(&BASE);
+    let (restored_view, cold_start) = resolve(&BASE, &parsed, None, &artifacts);
+    assert_eq!(cold_start.restored, BASE.len());
+    assert!(cold_start.references_probe_target("other.ts"));
+    drop(restored_view);
+    assert!(cold_start.encode_path(&parsed[1].0, None).is_none());
+
+    let with_leaf = [BASE[0], BASE[1], LEAF];
+    let (current, replay) = resolve(&with_leaf, &parse_sources(&with_leaf), None, &artifacts);
+    assert_eq!(replay.restored, 1, "the negative module lookup changed");
+    assert_eq!(calls(&current, BASE[0].0).count(), 1);
+
+    let main = &parsed[0].0;
+    let mut corrupted = artifacts[main].to_vec();
+    let last = corrupted.last_mut().expect("corrupt one byte");
+    *last ^= 1;
+    artifacts.insert(main.clone(), corrupted.into());
+    let (_, replay) = resolve(&BASE, &parsed, None, &artifacts);
+    assert_eq!(replay.restored, 1, "checksum refuses the changed row");
+
+    let wrong_file = Arc::clone(&artifacts[&parsed[1].0]);
+    artifacts.insert(main.clone(), wrong_file);
+    let (_, replay) = resolve(&BASE, &parsed, None, &artifacts);
+    assert_eq!(
+        replay.restored, 1,
+        "a valid row cannot move to a different file"
+    );
+}
+
+fn assert_call_shares_current_identity(
+    answer: &super::StaticResolution,
+    graph: &rift_provider::NormalizedGraph,
+    path: &str,
+) {
+    let occurrence = calls(answer, path).next().expect("established call");
+    let rift_provider::NormalizedTarget::Symbol(target) = &occurrence.target else {
+        panic!("call keeps its established declaration");
+    };
+    let current = graph
+        .records()
+        .iter()
+        .filter_map(|record| record.identity())
+        .find(|identity| *identity == target)
+        .expect("target is present in the current graph");
+    assert!(std::ptr::eq(current.as_str(), target.as_str()));
 }
 
 #[test]
@@ -2803,7 +3945,9 @@ macro_rules! local { () => { 5u8 }; }
         ]
     );
     let (supplemental, _) = result.supplemental_start.expect("deferred macro site");
-    let row = result.occurrences[supplemental..]
+    let row = result
+        .occurrences
+        .range(supplemental..result.occurrences.len())
         .iter()
         .find(|edge| edge.role == ReferenceRole::Call)
         .expect("supplemental macro call");
@@ -4587,4 +5731,224 @@ fn export_member_writes_charge_the_budget_in_proportion_to_their_file() {
     let (_, tight) = pass(400, large * 8);
     assert_eq!(calls(&tight, "main.cjs").count(), 1);
     assert!(!tight.edge_calls.is_empty());
+}
+
+#[test]
+fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
+    use super::{CapturedRows, ProjectSymbolOrdinals};
+    use rift_core::SymbolId;
+    use std::collections::BTreeMap;
+
+    let mut text = concat!(
+        "export declare function run(arg: string): string;\n",
+        "export declare function run(arg: number): number;\n",
+        "export declare function next(): void;\n"
+    )
+    .to_owned();
+    for ordinal in 0..72 {
+        writeln!(
+            text,
+            "export declare function typed{ordinal}(arg: string): void;"
+        )
+        .expect("source");
+    }
+    let path = ProjectPath::new("main.d.ts").expect("test path");
+    let facts = syntax(path.as_str(), &text).into_facts();
+    let first = facts
+        .symbols()
+        .iter()
+        .find(|row| row.name == "run")
+        .expect("first overload");
+    let run =
+        SymbolId::new("rift://symbol/local/typescript/@file/main.d.ts#run").expect("run identity");
+    let forward = SymbolId::new("rift://symbol/local/typescript/@file/main.d.ts#forward")
+        .expect("alias identity");
+    let base = DocumentPlacement::project_path(&path).expect("test placement");
+    let target_identity =
+        first.provider_address(&facts.language().identity_segment(), base.identity_path());
+    let placement = base
+        .with_identity_anchors(BTreeMap::from([("run".to_owned(), run)]))
+        .with_aliases(vec![rift_syntax::PlacedAlias {
+            name: "run".to_owned(),
+            qualified_name: "run".to_owned(),
+            identity: forward,
+            target_identity,
+            range: first.item_range,
+            visibility: None,
+        }]);
+    let graph = || {
+        WorkspaceSemantics::build_facts_placed(
+            &[PlacedFacts {
+                path: &path,
+                facts: &facts,
+                placement: placement.clone(),
+            }],
+            1024,
+            7,
+            None,
+        )
+        .expect("test graph")
+        .semantics
+    };
+    let accepted = graph();
+    let fork = graph();
+    let count = facts.primary_symbols_len();
+    assert!(
+        count < facts.symbols().len(),
+        "overload parameter slots remain omitted"
+    );
+    let primary = ProjectSymbolOrdinals::project(&facts, count).expect("project symbols");
+    assert!(facts.symbols().len() > 64);
+    let rows = 0..count + 1;
+    let exact = CapturedRows::bind(
+        accepted.graph().publications(),
+        &facts,
+        &placement,
+        &primary,
+        rows.clone(),
+    )
+    .expect("whole block");
+    assert!(
+        CapturedRows::bind(
+            accepted.graph().publications(),
+            &facts,
+            &placement,
+            &primary,
+            0..count
+        )
+        .is_none()
+    );
+    let source = StaticSource {
+        path: &path,
+        source: &text,
+        facts: &facts,
+        captured: Some(exact),
+        placement: &placement,
+        replay_facts: Some(&facts),
+        replay_content: None,
+        replay_placement: None,
+    };
+    assert_captured_ordinals(&source, &accepted, &fork, count);
+    assert_captured_probes(&source, &accepted, &fork);
+}
+
+fn assert_captured_ordinals(
+    source: &StaticSource<'_>,
+    accepted: &WorkspaceSemantics,
+    fork: &WorkspaceSemantics,
+    count: usize,
+) {
+    let syntax = accepted
+        .graph()
+        .publications()
+        .publications()
+        .next()
+        .expect("provider");
+    let bindings = syntax
+        .source_bindings(0..count + 1, source.placement.unit())
+        .expect("bindings");
+    let (_, alias, _) = bindings.at(count).expect("appended alias");
+    let mut overloads = Vec::new();
+    let mut saw_negative = false;
+    for symbol in source.facts.symbols() {
+        let target = super::Target {
+            file: source,
+            symbol,
+        };
+        let (key, bound) = super::syntax_lookup(
+            accepted.graph(),
+            syntax.provider(),
+            syntax.revision(),
+            target,
+        )
+        .expect("lookup");
+        assert_eq!(
+            bound,
+            accepted
+                .graph()
+                .bound_record_position(&key, syntax.revision())
+        );
+        let (other, found) =
+            super::syntax_lookup(fork.graph(), syntax.provider(), syntax.revision(), target)
+                .expect("fork lookup");
+        assert!(matches!(other, std::borrow::Cow::Owned(_)));
+        assert_eq!(found, bound);
+        assert_eq!(key, other);
+        assert_ne!(&*key, alias);
+        if symbol.is_package_binding() {
+            assert!(bound.is_none());
+            saw_negative = true;
+        } else {
+            assert!(matches!(key, std::borrow::Cow::Borrowed(_)));
+            assert!(bound.is_some());
+            if symbol.name == "run" {
+                overloads.push(key.into_owned());
+            }
+        }
+    }
+    assert!(saw_negative);
+    assert_eq!(overloads.len(), 2);
+    assert_ne!(overloads[0], overloads[1]);
+    let foreign = source.facts.symbols()[0].clone();
+    let target = super::Target {
+        file: source,
+        symbol: &foreign,
+    };
+    assert!(
+        source
+            .captured
+            .expect("captured block")
+            .lookup(
+                accepted.graph(),
+                syntax.provider(),
+                syntax.revision(),
+                target
+            )
+            .is_none()
+    );
+    let other_revision = rift_core::ProviderRevision::new(19).expect("different revision");
+    let wrong = super::syntax_lookup(
+        accepted.graph(),
+        syntax.provider(),
+        other_revision,
+        super::Target {
+            file: source,
+            symbol: &source.facts.symbols()[0],
+        },
+    )
+    .expect("key fallback");
+    assert!(matches!(wrong.0, std::borrow::Cow::Owned(_)) && wrong.1.is_none());
+}
+
+fn assert_captured_probes(
+    source: &StaticSource<'_>,
+    accepted: &WorkspaceSemantics,
+    fork: &WorkspaceSemantics,
+) {
+    let files = [PackageSource::new(source.path, source.source)];
+    let language = source.facts.language().clone();
+    let namespace = NamespaceInput::project(
+        &SymbolOwner::Local,
+        &language,
+        &files,
+        &[],
+        &[],
+        ExactPackageLimits::new(16, 32_768),
+    )
+    .expect("fixture namespace");
+    let read = |graph: &rift_provider::NormalizedGraph| {
+        let sources = std::slice::from_ref(source);
+        let index = super::Index::new(
+            graph,
+            (sources, &[]),
+            &namespace,
+            &mut super::Work::new(WORK_MAX),
+        )
+        .expect("static index");
+        super::replay::recorded_source_targets(&index, source)
+    };
+    let direct = read(accepted.graph());
+    assert!(direct.values().any(Option::is_some));
+    assert!(direct.values().any(Option::is_none));
+    assert_eq!(direct, read(fork.graph()));
 }

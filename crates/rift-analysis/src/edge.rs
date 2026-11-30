@@ -22,7 +22,9 @@
 //! resolution ends on its work budgets. [`EdgeStore::is_complete`] reports both.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::sync::Arc;
 
 use rift_core::{DeclarationBinding, LoopBudget, ReferenceRole, SourceUnitId, SymbolId};
 use rift_protocol::identity::{SymbolIdentity, SymbolPath};
@@ -30,7 +32,9 @@ use rift_protocol::read::EdgeKind;
 use rift_provider::{NormalizedGraph, NormalizedReference, NormalizedTarget};
 
 use crate::EnclosingDefinitions;
-use crate::static_resolution::{ExternalOccurrence, StaticOccurrence, StaticResolution};
+#[cfg(test)]
+use crate::static_resolution::StaticOccurrence;
+use crate::static_resolution::{ExternalOccurrence, OccurrenceRange, StaticResolution};
 
 /// Most edges one [`EdgeStore`] holds across both directions combined.
 ///
@@ -39,6 +43,9 @@ use crate::static_resolution::{ExternalOccurrence, StaticOccurrence, StaticResol
 /// accepted publication can carry. It bounds the store's own construction work and memory
 /// against a graph built outside those limits.
 pub const EDGES_MAX: usize = 10_000_000;
+
+mod incremental;
+type Adjacency = Arc<BTreeMap<SymbolId, Arc<Vec<Edge>>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileModuleReference {
@@ -191,12 +198,23 @@ impl Edge {
 /// that binding, so this is exactly the set of definitions with a placeable range.
 /// Complexity is proportional to the graph's own record and contribution count, both
 /// already bounded by [`PublicationLimits`](rift_provider::PublicationLimits).
-struct UnitDefinitions {
+#[derive(Debug)]
+pub(crate) struct UnitDefinitions {
+    publication: std::sync::Weak<rift_provider::PublicationSet>,
     spans: DefinitionSpans,
     edge_modules: BTreeMap<SourceUnitId, SymbolId>,
+    adjacency: Option<Arc<incremental::Snapshot>>,
 }
 
-struct DefinitionSpans(BTreeMap<SourceUnitId, EnclosingDefinitions<SymbolId>>);
+#[derive(Debug)]
+struct DefinitionSpans(BTreeMap<SourceUnitId, Arc<EnclosingDefinitions<SymbolId>>>);
+
+/// Admitted syntax rows for each physical unit and the previous checked definition spans.
+#[derive(Debug, Default)]
+pub(crate) struct DefinitionReuse {
+    pub(crate) previous: Option<Arc<UnitDefinitions>>,
+    pub(crate) current: BTreeMap<SourceUnitId, (Range<usize>, bool)>,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -207,33 +225,38 @@ impl UnitDefinitions {
     fn build(graph: &NormalizedGraph) -> Self {
         #[cfg(test)]
         DEFINITION_BUILDS.set(DEFINITION_BUILDS.get() + 1);
+        Self::collect(graph, 0..graph.record_count(), None)
+    }
+
+    fn collect(
+        graph: &NormalizedGraph,
+        positions: impl IntoIterator<Item = usize>,
+        units: Option<&BTreeSet<SourceUnitId>>,
+    ) -> Self {
         let mut by_unit: BTreeMap<SourceUnitId, Vec<(u64, u64, SymbolId)>> = BTreeMap::new();
         let mut namespaces = BTreeMap::<SourceUnitId, (SymbolIdentity, usize)>::new();
         let mut declared_edge_modules = BTreeMap::<SourceUnitId, SymbolId>::new();
-        for record in graph.records() {
-            let Some(identity) = record.identity() else {
+        for position in positions {
+            let Some((_, Some(identity))) = graph.record_state(position) else {
                 continue;
             };
-            // The module facts and parsed identity belong to the record. Reuse them
-            // across its declaring bindings.
-            let contributions = record
-                .contributions()
-                .iter()
-                .filter_map(|key| graph.contribution(key))
-                .collect::<Vec<_>>();
+            // The module classification and parent identity belong to the entire record.
+            let contributions = graph.record_member_facts(position);
             let mut declared = None;
             for binding in contributions
-                .iter()
-                .filter_map(|contribution| contribution.source())
+                .clone()
+                .filter_map(|(binding, _)| binding)
+                .filter(|binding| units.is_none_or(|units| units.contains(binding.unit())))
             {
                 let range = binding.range();
                 let (is_module, address) = declared.get_or_insert_with(|| {
-                    let is_module = contributions
-                        .iter()
-                        .filter_map(|contribution| contribution.facts())
-                        .any(|facts| {
-                            facts.language().name == "python" && facts.kind().0 == "module"
-                        });
+                    let is_module =
+                        contributions
+                            .clone()
+                            .filter_map(|(_, facts)| facts)
+                            .any(|facts| {
+                                facts.language().name == "python" && facts.kind().0 == "module"
+                            });
                     (is_module, SymbolIdentity::parse(identity.as_str()).ok())
                 });
                 if *is_module {
@@ -259,7 +282,7 @@ impl UnitDefinitions {
         }
         let by_unit = by_unit
             .into_iter()
-            .map(|(unit, spans)| (unit, EnclosingDefinitions::new(spans)))
+            .map(|(unit, spans)| (unit, Arc::new(EnclosingDefinitions::new(spans))))
             .collect();
         let mut edge_modules = namespaces
             .into_iter()
@@ -279,9 +302,107 @@ impl UnitDefinitions {
             .collect::<BTreeMap<_, _>>();
         edge_modules.extend(declared_edge_modules);
         Self {
+            publication: Arc::downgrade(graph.publications()),
+            adjacency: None,
             spans: DefinitionSpans(by_unit),
             edge_modules,
         }
+    }
+
+    fn reuse(graph: &NormalizedGraph, input: &DefinitionReuse) -> Option<Self> {
+        let previous = input.previous.as_ref()?;
+        let mut dirty = graph.carried_units_from(&previous.publication)?.clone();
+        for (unit, (rows, carried)) in &input.current {
+            if *carried {
+                continue;
+            }
+            dirty.insert(unit.clone());
+            for ordinal in rows.clone() {
+                let record = graph.syntax_record_position(ordinal)?;
+                // A changed contribution can alter the module classification of the
+                // whole record, including its other physical declarations.
+                for (source, _) in graph.record_member_facts(record) {
+                    dirty.insert(source?.unit().clone());
+                }
+            }
+        }
+        if dirty.len() > 128 && dirty.len() > input.current.len() / 4 {
+            return None;
+        }
+        let mut positions = BTreeSet::new();
+        for unit in &dirty {
+            // A removed unit has no spans in this publication.
+            let Some((rows, _)) = input.current.get(unit) else {
+                continue;
+            };
+            for ordinal in rows.clone() {
+                positions.insert(graph.syntax_record_position(ordinal)?);
+            }
+        }
+        let mut current = Self::collect(graph, positions, Some(&dirty));
+        let carries =
+            |unit: &SourceUnitId| input.current.contains_key(unit) && !dirty.contains(unit);
+        current.spans.0.extend(
+            previous
+                .spans
+                .0
+                .iter()
+                .filter(|(unit, _)| carries(unit))
+                .map(|(unit, spans)| (unit.clone(), Arc::clone(spans))),
+        );
+        current.edge_modules.extend(
+            previous
+                .edge_modules
+                .iter()
+                .filter(|(unit, _)| carries(unit))
+                .map(|(unit, module)| (unit.clone(), module.clone())),
+        );
+        rift_tracing::info!(
+            component = "analysis",
+            operation = "analysis.edge_definitions",
+            dirty_units = dirty.len(),
+            units = input.current.len(),
+            "Reused captured definition ranges"
+        );
+        Some(current)
+    }
+
+    pub(crate) fn retained_heap<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        use get_size2::GetSize as _;
+        let mut tracker = tracker;
+        let publication = if self.publication.strong_count() == 0
+            && tracker.track(self.publication.as_ptr().cast::<()>())
+        {
+            std::mem::size_of::<rift_provider::PublicationSet>() + 2 * std::mem::size_of::<usize>()
+        } else {
+            0
+        };
+        let (spans, tracker) = self.spans.0.get_heap_size_with_tracker(tracker);
+        let (modules, tracker) = self.edge_modules.get_heap_size_with_tracker(tracker);
+        let (adjacency, tracker) = match &self.adjacency {
+            Some(adjacency) => rift_protocol::retained_arc_material(
+                adjacency,
+                tracker,
+                incremental::Snapshot::retained,
+            ),
+            None => (0, tracker),
+        };
+        (
+            publication
+                .saturating_add(spans)
+                .saturating_add(modules)
+                .saturating_add(adjacency),
+            tracker,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_spans(&self, other: &Self, unit: &SourceUnitId) -> bool {
+        self.spans
+            .0
+            .get(unit)
+            .zip(other.spans.0.get(unit))
+            .is_some_and(|(left, right)| Arc::ptr_eq(left, right))
     }
 }
 
@@ -297,6 +418,33 @@ impl DefinitionSpans {
             .get(occurrence.unit())
             .and_then(|definitions| definitions.resolve(range.start(), range.end()))
             .or_else(|| edge_modules.get(occurrence.unit()))
+    }
+}
+
+#[derive(Default)]
+struct DefinitionCursor<'a> {
+    unit: Option<&'a SourceUnitId>,
+    definitions: Option<&'a EnclosingDefinitions<SymbolId>>,
+    module: Option<&'a SymbolId>,
+}
+
+impl<'a> DefinitionCursor<'a> {
+    fn resolve(
+        &mut self,
+        spans: &'a DefinitionSpans,
+        modules: &'a BTreeMap<SourceUnitId, SymbolId>,
+        occurrence: &'a DeclarationBinding,
+    ) -> Option<&'a SymbolId> {
+        let unit = occurrence.unit();
+        if self.unit != Some(unit) {
+            self.unit = Some(unit);
+            self.definitions = spans.0.get(unit).map(Arc::as_ref);
+            self.module = modules.get(unit);
+        }
+        let range = occurrence.range();
+        self.definitions
+            .and_then(|definitions| definitions.resolve(range.start(), range.end()))
+            .or(self.module)
     }
 }
 
@@ -392,8 +540,8 @@ fn edge_order(left: &Edge, right: &Edge) -> Ordering {
 /// derived.
 #[derive(Debug, PartialEq, Eq)]
 pub struct EdgeStore {
-    outgoing: BTreeMap<SymbolId, Vec<Edge>>,
-    incoming: BTreeMap<SymbolId, Vec<Edge>>,
+    outgoing: Adjacency,
+    incoming: Adjacency,
     dropped_edges: u64,
     /// Whether static resolution ended on a work budget before it read every site.
     resolution_ended: bool,
@@ -440,16 +588,8 @@ impl get_size2::GetSize for EdgeStore {
     }
 
     fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let (outgoing, tracker) = rift_protocol::retained_map_material(
-            &self.outgoing,
-            tracker,
-            rift_protocol::retained_vector_material,
-        );
-        let (incoming, tracker) = rift_protocol::retained_map_material(
-            &self.incoming,
-            tracker,
-            rift_protocol::retained_vector_material,
-        );
+        let (outgoing, tracker) = incremental::retained_adjacency(&self.outgoing, tracker);
+        let (incoming, tracker) = incremental::retained_adjacency(&self.incoming, tracker);
         let (modules, tracker) =
             get_size2::GetSize::get_heap_size_with_tracker(&self.edge_modules, tracker);
         (
@@ -466,75 +606,76 @@ fn admit_external<'a>(
     edge_modules: &'a BTreeMap<SourceUnitId, SymbolId>,
     admitted: &mut BTreeMap<&'a SymbolId, Vec<Edge>>,
 ) {
+    let mut definitions = DefinitionCursor::default();
     for occurrence in external {
-        let Some(from) = occurrence
-            .edge_from
-            .as_ref()
-            .or_else(|| spans.resolve(edge_modules, &occurrence.binding))
-        else {
-            continue;
-        };
-        let edge = Edge {
-            from: from.clone(),
-            to: occurrence.target.clone(),
-            kind: occurrence
-                .edge_kind
-                .unwrap_or_else(|| role_kind(occurrence.role)),
-            occurrence: occurrence.binding.clone(),
-            static_callee: (occurrence.role == ReferenceRole::Call)
-                .then_some(occurrence.callee_range),
-            from_graph: false,
-            file_module_reference: FileModuleReference::None,
-            derivation: if occurrence.declared {
-                rift_protocol::read::EdgeDerivation::Resolution
-            } else {
-                rift_protocol::read::EdgeDerivation::Syntax
-            },
-        };
-        admitted.entry(from).or_default().push(edge);
+        if let Some(row) =
+            incremental::View::external(occurrence, &mut definitions, spans, edge_modules)
+        {
+            admitted.entry(row.from).or_default().push(row.owned());
+        }
     }
 }
 
 fn admit_occurrences<'a>(
-    occurrences: &'a [StaticOccurrence],
+    occurrences: OccurrenceRange<'a>,
     spans: &'a DefinitionSpans,
     edge_modules: &'a BTreeMap<SourceUnitId, SymbolId>,
     admitted: &mut BTreeMap<&'a SymbolId, Vec<Edge>>,
     file_module_reference: FileModuleReference,
 ) {
-    for occurrence in occurrences {
-        if occurrence.edge_kind.is_some() && occurrence.edge_from.is_none() {
-            continue;
-        }
-        let NormalizedTarget::Symbol(to) = &occurrence.target else {
-            continue;
-        };
-        let Some(from) = occurrence
-            .edge_from
-            .as_ref()
-            .or_else(|| spans.resolve(edge_modules, &occurrence.binding))
-        else {
-            continue;
-        };
-        let edge = Edge {
-            from: from.clone(),
-            to: to.clone(),
-            kind: occurrence
-                .edge_kind
-                .unwrap_or_else(|| role_kind(occurrence.role)),
-            occurrence: occurrence.binding.clone(),
-            static_callee: (occurrence.role == ReferenceRole::Call)
-                .then_some(occurrence.callee_range),
-            from_graph: false,
+    let mut definitions = DefinitionCursor::default();
+    for occurrence in occurrences.iter() {
+        if let Some(row) = incremental::View::occurrence(
+            occurrence,
+            &mut definitions,
+            spans,
+            edge_modules,
             file_module_reference,
-            derivation: if occurrence.edge_kind.is_some() {
-                rift_protocol::read::EdgeDerivation::Syntax
-            } else {
-                rift_protocol::read::EdgeDerivation::Resolution
-            },
-        };
-        admitted.entry(from).or_default().push(edge);
+        ) {
+            admitted.entry(row.from).or_default().push(row.owned());
+        }
     }
+}
+
+fn collect_occurrence_edges<'a>(
+    occurrences: OccurrenceRange<'a>,
+    spans: &'a DefinitionSpans,
+    edge_modules: &'a BTreeMap<SourceUnitId, SymbolId>,
+    file_module_reference: FileModuleReference,
+) -> BTreeMap<&'a SymbolId, Vec<Edge>> {
+    let collect = |rows: OccurrenceRange<'a>| {
+        let mut edges = BTreeMap::new();
+        admit_occurrences(rows, spans, edge_modules, &mut edges, file_module_reference);
+        edges
+    };
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::{IntoParallelIterator, ParallelIterator};
+        const CHUNK_ROWS: usize = 24_576;
+        let count = occurrences.len();
+        if count > CHUNK_ROWS {
+            let mut chunks = (0..count.div_ceil(CHUNK_ROWS))
+                .into_par_iter()
+                .map(|chunk| {
+                    let first = chunk * CHUNK_ROWS;
+                    collect(occurrences.subrange(first..(first + CHUNK_ROWS).min(count)))
+                })
+                .collect::<Vec<_>>();
+            let first = std::mem::take(&mut chunks[0]);
+            // Edges equal under edge_order retain their original order inside an
+            // admission batch, including when they have different derivations.
+            return chunks
+                .into_iter()
+                .skip(1)
+                .fold(first, |mut combined, current| {
+                    for (source, mut rows) in current {
+                        combined.entry(source).or_default().append(&mut rows);
+                    }
+                    combined
+                });
+        }
+    }
+    collect(occurrences)
 }
 
 fn static_tail_starts(
@@ -615,11 +756,14 @@ fn static_tail_starts(
     ]
 }
 
-fn static_admission_batches<'a>(
-    spans: &'a DefinitionSpans,
-    edge_modules: &'a BTreeMap<SourceUnitId, SymbolId>,
-    resolution: &'a mut StaticResolution,
-) -> [BTreeMap<&'a SymbolId, Vec<Edge>>; 69] {
+#[derive(Clone, Copy)]
+struct StaticBatch<'a> {
+    internal: OccurrenceRange<'a>,
+    external: &'a [ExternalOccurrence],
+    mode: FileModuleReference,
+}
+
+fn static_batches(resolution: &mut StaticResolution) -> [StaticBatch<'_>; 69] {
     let supplemental_start = resolution.supplemental_start.take();
     let (value_qualifier, value_qualifier_external) = resolution
         .python_value_qualifier_start
@@ -648,14 +792,13 @@ fn static_admission_batches<'a>(
     let (incumbent_external, alias_external_rows) = ordinary_external.split_at(alias_external);
     let (primary_external, supplemental_external) = incumbent_external.split_at(external);
     let mut batches = std::array::from_fn(|index| {
-        let rows = &resolution.occurrences[boundaries[index]..boundaries[index + 1]];
-        let mut edges = BTreeMap::new();
-        admit_occurrences(
-            rows,
-            spans,
-            edge_modules,
-            &mut edges,
-            match index {
+        let rows = resolution
+            .occurrences
+            .range(boundaries[index]..boundaries[index + 1]);
+        StaticBatch {
+            internal: rows,
+            external: &[],
+            mode: match index {
                 10 => FileModuleReference::Specifier,
                 11 | 42 => FileModuleReference::Binding,
                 52 => FileModuleReference::CommonJsExportImport,
@@ -666,18 +809,12 @@ fn static_admission_batches<'a>(
                 57 => FileModuleReference::InlineImportModule,
                 _ => FileModuleReference::None,
             },
-        );
-        edges
+        }
     });
-    admit_external(primary_external, spans, edge_modules, &mut batches[0]);
-    admit_external(supplemental_external, spans, edge_modules, &mut batches[1]);
-    admit_external(alias_external_rows, spans, edge_modules, &mut batches[26]);
-    admit_external(
-        qualifier_external_rows,
-        spans,
-        edge_modules,
-        &mut batches[43],
-    );
+    batches[0].external = primary_external;
+    batches[1].external = supplemental_external;
+    batches[26].external = alias_external_rows;
+    batches[43].external = qualifier_external_rows;
     // New ECMAScript references use the capacity left by the earlier stages.
     batches[15..36].rotate_left(11);
     // Preserve the established Rust and ECMAScript order ahead of newer Rust sites.
@@ -686,20 +823,30 @@ fn static_admission_batches<'a>(
 }
 
 impl EdgeStore {
-    fn add_static(
+    fn add_batches(
         &mut self,
         spans: &DefinitionSpans,
-        resolution: &mut StaticResolution,
+        batches: &[StaticBatch<'_>; 69],
         edges_max: usize,
-    ) {
-        if resolution.occurrences.is_empty() && resolution.external.is_empty() {
-            return;
+    ) -> bool {
+        if batches
+            .iter()
+            .all(|batch| batch.internal.is_empty() && batch.external.is_empty())
+        {
+            return false;
         }
-        let existing = self.outgoing.values().map(Vec::len).sum::<usize>();
+        let existing = self.outgoing.values().map(|rows| rows.len()).sum::<usize>();
         let mut remaining = edges_max.saturating_sub(existing);
         let mut changed = false;
-        let mut batches = static_admission_batches(spans, &self.edge_modules, resolution);
+        let mut batches = batches.map(|batch| {
+            let mut collected =
+                collect_occurrence_edges(batch.internal, spans, &self.edge_modules, batch.mode);
+            admit_external(batch.external, spans, &self.edge_modules, &mut collected);
+            collected
+        });
         self.deduplicate_static_batches(&mut batches);
+        let outgoing = Arc::make_mut(&mut self.outgoing);
+        let incoming = Arc::make_mut(&mut self.incoming);
         for (from, mut edges) in batches.into_iter().flatten() {
             let fits = edges.len().min(remaining);
             self.dropped_edges = self
@@ -727,45 +874,38 @@ impl EdgeStore {
             }
             // The admitted list becomes the outgoing list's tail: one copy per direction.
             for edge in &edges {
-                self.incoming
-                    .entry(edge.to.clone())
-                    .or_default()
-                    .push(edge.clone());
+                Arc::make_mut(incoming.entry(edge.to.clone()).or_default()).push(edge.clone());
             }
-            self.outgoing
-                .entry(from.clone())
-                .or_default()
-                .append(&mut edges);
+            Arc::make_mut(outgoing.entry(from.clone()).or_default()).append(&mut edges);
         }
-        if changed {
-            for edges in self.outgoing.values_mut().chain(self.incoming.values_mut()) {
-                edges.sort_by(edge_order);
-                edges.dedup();
-            }
-        }
+        changed
     }
 
     fn deduplicate_static_batches(&self, batches: &mut [BTreeMap<&SymbolId, Vec<Edge>>]) {
         for position in 0..batches.len() {
             let (prior, next) = batches.split_at_mut(position);
+            let mut earlier = Vec::with_capacity(prior.len().saturating_add(1));
             for (from, edges) in &mut next[0] {
                 edges.sort_by(edge_order);
                 edges.dedup();
-                let existing = self.outgoing(from);
-                // A shared row counts in the first batch even when the cap drops it.
-                edges.retain(|edge| {
-                    std::iter::once(existing)
+                earlier.extend(
+                    std::iter::once(self.outgoing(from))
                         .chain(
                             prior
                                 .iter()
                                 .filter_map(|batch| batch.get(from).map(Vec::as_slice)),
                         )
-                        .all(|earlier| {
-                            earlier
-                                .binary_search_by(|other| edge_order(other, edge))
-                                .is_err()
-                        })
+                        .filter(|edges| !edges.is_empty()),
+                );
+                // A shared row counts in the first batch even when the cap drops it.
+                edges.retain(|edge| {
+                    earlier.iter().all(|earlier| {
+                        earlier
+                            .binary_search_by(|other| edge_order(other, edge))
+                            .is_err()
+                    })
                 });
+                earlier.clear();
             }
         }
     }
@@ -791,32 +931,100 @@ impl EdgeStore {
         modules: BTreeMap<SourceUnitId, SymbolId>,
         edges_max: usize,
     ) -> Self {
-        Self::build_with_spans(graph, modules, edges_max).0
+        let (mut store, _) = Self::build_with_spans(graph, modules, edges_max, None);
+        store.sort_adjacency(false, false);
+        store
     }
 
     /// Builds graph adjacency and adds static edges with the same definition spans.
+    #[cfg(test)]
     pub(crate) fn build_resolving(
         graph: &NormalizedGraph,
         modules: BTreeMap<SourceUnitId, SymbolId>,
         edges_max: usize,
-        resolve: impl FnOnce() -> StaticResolution,
+        resolve: impl FnOnce() -> StaticResolution + Send,
     ) -> (Self, StaticResolution) {
-        let (mut store, spans) = Self::build_with_spans(graph, modules, edges_max);
-        let mut resolution = resolve();
+        let (edges, resolution, _) =
+            Self::build_resolving_definitions(graph, modules, edges_max, None, resolve);
+        (edges, resolution)
+    }
+
+    pub(crate) fn build_resolving_definitions(
+        graph: &NormalizedGraph,
+        modules: BTreeMap<SourceUnitId, SymbolId>,
+        edges_max: usize,
+        reuse: Option<&DefinitionReuse>,
+        resolve: impl FnOnce() -> StaticResolution + Send,
+    ) -> (Self, StaticResolution, UnitDefinitions) {
+        let graph_edges = || {
+            let (mut store, spans) = Self::build_with_spans(graph, modules, edges_max, reuse);
+            sort_edges(&mut store.outgoing, false);
+            (store, spans)
+        };
+        #[cfg(feature = "parallel")]
+        let ((mut store, mut spans), mut resolution) = rayon::join(graph_edges, resolve);
+        #[cfg(not(feature = "parallel"))]
+        let ((mut store, mut spans), mut resolution) = (graph_edges(), resolve());
         store.resolution_ended = resolution.ended;
-        store.add_static(&spans, &mut resolution, edges_max);
-        (store, resolution)
+        let batches = static_batches(&mut resolution);
+        rift_tracing::traced!(
+            component = "analysis",
+            operation = "analysis.static_adjacency",
+            {
+                spans.adjacency = reuse.and_then(|input| {
+                    incremental::build(
+                        &mut store,
+                        &spans.spans,
+                        &batches,
+                        edges_max,
+                        input
+                            .previous
+                            .as_ref()
+                            .and_then(|prior| prior.adjacency.as_deref()),
+                    )
+                });
+                if spans.adjacency.is_none() {
+                    let changed = store.add_batches(&spans.spans, &batches, edges_max);
+                    store.sort_adjacency(changed, !changed);
+                }
+            }
+        );
+        (store, resolution, spans)
+    }
+
+    fn sort_adjacency(&mut self, deduplicate: bool, outgoing_sorted: bool) {
+        if outgoing_sorted {
+            sort_edges(&mut self.incoming, deduplicate);
+            return;
+        }
+        #[cfg(feature = "parallel")]
+        rayon::join(
+            || sort_edges(&mut self.outgoing, deduplicate),
+            || sort_edges(&mut self.incoming, deduplicate),
+        );
+        #[cfg(not(feature = "parallel"))]
+        {
+            sort_edges(&mut self.outgoing, deduplicate);
+            sort_edges(&mut self.incoming, deduplicate);
+        }
     }
 
     fn build_with_spans(
         graph: &NormalizedGraph,
         modules: BTreeMap<SourceUnitId, SymbolId>,
         edges_max: usize,
-    ) -> (Self, DefinitionSpans) {
-        let UnitDefinitions {
-            spans,
-            mut edge_modules,
-        } = UnitDefinitions::build(graph);
+        reuse: Option<&DefinitionReuse>,
+    ) -> (Self, UnitDefinitions) {
+        let definitions = rift_tracing::traced!(
+            component = "analysis",
+            operation = "analysis.edge_definitions",
+            {
+                reuse
+                    .and_then(|input| UnitDefinitions::reuse(graph, input))
+                    .unwrap_or_else(|| UnitDefinitions::build(graph))
+            }
+        );
+        let mut edge_modules = definitions.edge_modules.clone();
         // A declaration can belong to a type of another module, so the module placement
         // established decides before the common parent of the declarations.
         edge_modules.extend(modules);
@@ -825,7 +1033,10 @@ impl EdgeStore {
         let mut budget = LoopBudget::new(edges_max);
         let mut dropped_edges: u64 = 0;
         for reference in graph.references() {
-            let Some(from) = spans.resolve(&edge_modules, reference.binding()) else {
+            let Some(from) = definitions
+                .spans
+                .resolve(&edge_modules, reference.binding())
+            else {
                 continue;
             };
             let kind = role_kind(reference.role());
@@ -876,21 +1087,25 @@ impl EdgeStore {
                 Err(_) => dropped_edges += 1,
             }
         }
-        for edges in outgoing.values_mut() {
-            edges.sort_by(edge_order);
-        }
-        for edges in incoming.values_mut() {
-            edges.sort_by(edge_order);
-        }
         (
             Self {
-                outgoing,
-                incoming,
+                outgoing: Arc::new(
+                    outgoing
+                        .into_iter()
+                        .map(|(key, rows)| (key, Arc::new(rows)))
+                        .collect(),
+                ),
+                incoming: Arc::new(
+                    incoming
+                        .into_iter()
+                        .map(|(key, rows)| (key, Arc::new(rows)))
+                        .collect(),
+                ),
                 dropped_edges,
                 resolution_ended: false,
                 edge_modules,
             },
-            spans,
+            definitions,
         )
     }
 
@@ -908,13 +1123,13 @@ impl EdgeStore {
     /// Edges starting at `from`, in deterministic order. Empty when `from` has none.
     #[must_use]
     pub fn outgoing(&self, from: &SymbolId) -> &[Edge] {
-        self.outgoing.get(from).map_or(&[], Vec::as_slice)
+        self.outgoing.get(from).map_or(&[], |rows| rows.as_slice())
     }
 
     /// Edges pointing at `to`, in deterministic order. Empty when `to` has none.
     #[must_use]
     pub fn incoming(&self, to: &SymbolId) -> &[Edge] {
-        self.incoming.get(to).map_or(&[], Vec::as_slice)
+        self.incoming.get(to).map_or(&[], |rows| rows.as_slice())
     }
 
     /// Whether every eligible reference became an edge. `false` once building stopped at
@@ -938,8 +1153,19 @@ impl EdgeStore {
     }
 }
 
+fn sort_edges(edges: &mut Adjacency, deduplicate: bool) {
+    for edges in Arc::make_mut(edges).values_mut() {
+        let edges = Arc::make_mut(edges);
+        edges.sort_by(edge_order);
+        if deduplicate {
+            edges.dedup();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use rift_core::{
@@ -1081,6 +1307,108 @@ mod tests {
             None,
         )
         .expect("fixture normalized graph")
+    }
+
+    #[test]
+    fn regrouped_definitions_rebuild_other_units_that_share_an_anchor() {
+        use super::{DefinitionReuse, UnitDefinitions};
+        let scope = |revision| {
+            (
+                ProviderRevision::new(revision).expect("provider revision"),
+                SourceRevision::new(revision).expect("source revision"),
+                TreeRevision::new(revision).expect("tree revision"),
+            )
+        };
+        let publication = |revision, joined| {
+            let current = scope(revision);
+            let capture = |path, rows: Vec<Contribution>| {
+                rift_provider::SourceBlock::new(
+                    &provider("syntax"),
+                    &source_unit(path),
+                    current,
+                    rows.into_iter()
+                        .map(|row| {
+                            row.at_exact_revision((scope(1).1, scope(1).2), current)
+                                .expect("exact scope")
+                        })
+                        .collect(),
+                )
+                .expect("source block")
+            };
+            let (left, right, other) = (
+                fixture_symbol("Left"),
+                fixture_symbol("Right"),
+                fixture_symbol("Other"),
+            );
+            let blocks = vec![
+                capture(
+                    "changed.rs",
+                    vec![
+                        definition("a", left.as_str(), "changed.rs", (1, 2)),
+                        definition(
+                            "b",
+                            right.as_str(),
+                            "changed.rs",
+                            if joined { (1, 2) } else { (3, 4) },
+                        ),
+                    ],
+                ),
+                capture(
+                    "shared.rs",
+                    vec![definition("c", left.as_str(), "shared.rs", (1, 2))],
+                ),
+                capture(
+                    "stable.rs",
+                    vec![definition("d", other.as_str(), "stable.rs", (1, 2))],
+                ),
+            ];
+            let limits = PublicationLimits::default();
+            let provider = ProviderPublication::from_source_blocks(
+                provider("syntax"),
+                current,
+                blocks,
+                limits,
+                None,
+            )
+            .expect("provider");
+            Arc::new(
+                PublicationSet::empty(limits)
+                    .replaced(provider)
+                    .expect("publication"),
+            )
+        };
+        let graph = |revision, set: &Arc<PublicationSet>, previous: Option<&NormalizedGraph>| {
+            Normalizer::normalize(
+                IndexRevision::new(revision).expect("revision"),
+                scope(revision).1,
+                scope(revision).2,
+                set,
+                previous,
+            )
+            .expect("graph")
+        };
+        let previous = graph(1, &publication(1, false), None);
+        let held = Arc::new(UnitDefinitions::build(&previous));
+        let now = graph(2, &publication(2, true), Some(&previous));
+        assert_eq!(now.group_work(), ("regrouped_binding_merge", 1));
+        let result = UnitDefinitions::reuse(
+            &now,
+            &DefinitionReuse {
+                previous: Some(Arc::clone(&held)),
+                current: BTreeMap::from([
+                    (source_unit("changed.rs"), (0..2, false)),
+                    (source_unit("shared.rs"), (2..3, true)),
+                    (source_unit("stable.rs"), (3..4, true)),
+                ]),
+            },
+        )
+        .expect("unaffected ranges carry");
+        assert!(held.shares_spans(&result, &source_unit("stable.rs")));
+        assert!(!held.shares_spans(&result, &source_unit("shared.rs")));
+        assert_eq!(
+            result.edge_modules,
+            UnitDefinitions::build(&now).edge_modules
+        );
     }
 
     fn symbol(text: &str) -> SymbolId {
@@ -1350,6 +1678,19 @@ mod tests {
         assert_eq!(EdgeStore::build(&normalized), EdgeStore::build(&normalized));
     }
 
+    fn static_rows(
+        mut rows: Vec<super::StaticOccurrence>,
+        segmented: bool,
+    ) -> crate::static_resolution::OccurrenceRows {
+        let tail = segmented.then(|| rows.split_off(1));
+        let mut rows = crate::static_resolution::OccurrenceRows::from(rows);
+        if let Some(tail) = tail {
+            let _ = rows.seal();
+            rows.extend(tail);
+        }
+        rows
+    }
+
     #[test]
     fn supplemental_static_edges_use_only_the_capacity_left_by_primary_calls() {
         use super::{StaticOccurrence, StaticResolution};
@@ -1377,7 +1718,7 @@ mod tests {
             edge_from: Some(from.clone()),
             edge_kind: None,
         };
-        let resolution = |batch_count| {
+        let resolution = |batch_count, segmented| {
             let mut occurrences = vec![
                 occurrence(&alpha, 5, ReferenceRole::Call),
                 occurrence(&zeta, 25, ReferenceRole::Call),
@@ -1407,7 +1748,7 @@ mod tests {
                 occurrences.push(occurrence(&alpha, 9, ReferenceRole::Read));
             }
             StaticResolution {
-                occurrences,
+                occurrences: static_rows(occurrences, segmented),
                 supplemental_start: (batch_count >= 2).then_some((2, 0)),
                 late_supplemental_start: late_start,
                 python_reassignment_start,
@@ -1417,10 +1758,15 @@ mod tests {
             }
         };
         let build = |cap, batch_count| {
-            EdgeStore::build_resolving(&graph, super::BTreeMap::new(), cap, || {
-                resolution(batch_count)
-            })
-            .0
+            let run = |segmented| {
+                EdgeStore::build_resolving(&graph, super::BTreeMap::new(), cap, || {
+                    resolution(batch_count, segmented)
+                })
+                .0
+            };
+            let segmented = run(true);
+            assert_eq!(segmented, run(false));
+            segmented
         };
         let baseline = build(2, 1);
         assert!(baseline.is_complete());
@@ -1453,7 +1799,264 @@ mod tests {
     }
 
     #[test]
+    fn captured_adjacency_replaces_old_and_new_endpoints_and_keeps_untouched_buckets() {
+        use super::{DefinitionReuse, StaticOccurrence, StaticResolution, UnitDefinitions};
+        use rift_provider::NormalizedTarget;
+
+        let from = fixture_symbol("from");
+        let original = fixture_symbol("old");
+        let replacement = fixture_symbol("new");
+        let stable = fixture_symbol("stable");
+        let graph = graph(vec![definition("from", from.as_str(), "entry.ts", (1, 60))]);
+        let occurrence =
+            |file: &str, endpoint: &rift_core::SymbolId, offset: u64| StaticOccurrence {
+                binding: binding(file, offset, offset + 1),
+                target: NormalizedTarget::Symbol(endpoint.clone()),
+                target_binding: None,
+                source_digest: rift_core::FileDigest::of(b"row"),
+                callee_range: rift_syntax::ByteRange {
+                    start: offset,
+                    end: offset + 1,
+                },
+                role: ReferenceRole::Call,
+                edge_from: Some(from.clone()),
+                edge_kind: None,
+            };
+        let build = |previous: Option<Arc<UnitDefinitions>>, cap, contents: &[(u8, u64)]| {
+            let resolve = || {
+                let mut occurrences = contents
+                    .iter()
+                    .map(|(kind, start)| match kind {
+                        0 => occurrence("left.ts", &original, *start),
+                        1 => occurrence("left.ts", &replacement, *start),
+                        _ => occurrence("right.ts", &stable, *start),
+                    })
+                    .collect::<Vec<_>>();
+                let n = occurrences.len();
+                occurrences.extend_from_within(..);
+                StaticResolution {
+                    occurrences: occurrences.into(),
+                    supplemental_start: Some((n, 0)),
+                    ..Default::default()
+                }
+            };
+            let (baseline, _) = EdgeStore::build_resolving(&graph, BTreeMap::new(), cap, resolve);
+            let (actual, _, spans) = EdgeStore::build_resolving_definitions(
+                &graph,
+                BTreeMap::new(),
+                cap,
+                Some(&DefinitionReuse {
+                    previous,
+                    ..Default::default()
+                }),
+                resolve,
+            );
+            assert_eq!(actual, baseline);
+            (actual, Arc::new(spans))
+        };
+        let (first, prior) = build(None, 20, &[(0, 10), (2, 20)]);
+        let (same, prior) = build(Some(prior), 20, &[(0, 10), (2, 20)]);
+        assert!(Arc::ptr_eq(&first.incoming, &same.incoming));
+        let (changed, next) = build(Some(prior), 20, &[(1, 12), (2, 20)]);
+        assert!(Arc::ptr_eq(
+            &first.incoming[&stable],
+            &changed.incoming[&stable]
+        ));
+        assert!(changed.incoming(&original).is_empty());
+        assert_eq!(changed.incoming(&replacement).len(), 1);
+        assert_eq!(first.incoming(&original).len(), 1);
+        let (removed, last) = build(Some(next), 20, &[(2, 20)]);
+        assert!(removed.incoming(&replacement).is_empty());
+        assert!(Arc::ptr_eq(
+            &changed.incoming[&stable],
+            &removed.incoming[&stable]
+        ));
+        let (_, limited) = build(Some(Arc::clone(&last)), 1, &[(1, 12), (2, 20)]);
+        assert!(limited.adjacency.is_none());
+        let (_, no_static) = build(Some(last), 20, &[]);
+        assert!(no_static.adjacency.is_none());
+    }
+
+    fn shared_call_rows(
+        unit: &DeclarationBinding,
+        target: &SymbolId,
+    ) -> Arc<Vec<super::StaticOccurrence>> {
+        use super::StaticOccurrence;
+        use rift_provider::NormalizedTarget;
+        Arc::new(vec![
+            StaticOccurrence {
+                binding: unit.clone(),
+                target: NormalizedTarget::Symbol(target.clone()),
+                target_binding: None,
+                source_digest: rift_core::FileDigest::of(b"input"),
+                callee_range: rift_syntax::ByteRange { start: 4, end: 5 },
+                role: ReferenceRole::Call,
+                edge_from: None,
+                edge_kind: None,
+            };
+            2
+        ])
+    }
+
+    #[test]
+    fn shared_primary_adjacency_requires_the_same_owner_and_rebuilds_external_tail() {
+        use super::{DefinitionReuse, StaticResolution, UnitDefinitions};
+        use crate::static_resolution::{ExternalOccurrence, OccurrenceRows};
+
+        let unit = binding("module.ts", 4, 5);
+        let module = fixture_symbol("module");
+        let changed_module = fixture_symbol("moved");
+        let target = fixture_symbol("target");
+        let late_target = fixture_symbol("late");
+        let empty = graph(vec![]);
+        let raw = shared_call_rows(&unit, &target);
+        let _witness = Arc::downgrade(&raw);
+        let build = |prior: Option<Arc<UnitDefinitions>>,
+                     owner: &SymbolId,
+                     external: &SymbolId,
+                     cap,
+                     split: bool,
+                     defined: bool| {
+            let augmented = defined.then(|| {
+                graph(vec![definition(
+                    "method",
+                    changed_module.as_str(),
+                    "module.ts",
+                    (0, 8),
+                )])
+            });
+            let graph = augmented.as_ref().unwrap_or(&empty);
+            let resolve = || {
+                let mut occurrences = OccurrenceRows::default();
+                occurrences.append_chunk(Arc::clone(&raw));
+                StaticResolution {
+                    occurrences,
+                    supplemental_start: Some((if split { 1 } else { 2 }, 0)),
+                    external: vec![ExternalOccurrence {
+                        binding: unit.clone(),
+                        target: external.clone(),
+                        callee_range: rift_syntax::ByteRange { start: 4, end: 5 },
+                        role: ReferenceRole::Read,
+                        edge_from: None,
+                        edge_kind: None,
+                        declared: true,
+                    }],
+                    ..Default::default()
+                }
+            };
+            let modules = BTreeMap::from([(unit.unit().clone(), owner.clone())]);
+            let (stock, _) = EdgeStore::build_resolving(graph, modules.clone(), cap, resolve);
+            let (actual, _, defs) = EdgeStore::build_resolving_definitions(
+                graph,
+                modules,
+                cap,
+                Some(&DefinitionReuse {
+                    previous: prior,
+                    ..Default::default()
+                }),
+                resolve,
+            );
+            assert_eq!(stock, actual);
+            let hits = defs
+                .adjacency
+                .as_ref()
+                .map_or(0, |s| s.carried_static_rows());
+            (Arc::new(defs), hits, actual)
+        };
+        let (initial, _, held) = build(None, &module, &target, 10, false, false);
+        let (warm, hits, next) = build(
+            Some(Arc::clone(&initial)),
+            &module,
+            &late_target,
+            10,
+            false,
+            false,
+        );
+        assert_eq!(hits, 2);
+        assert!(held.incoming(&late_target).is_empty());
+        assert_eq!(next.incoming(&late_target).len(), 1);
+        for (owner, split, defined) in [
+            (&changed_module, false, false),
+            (&module, true, false),
+            (&module, false, true),
+        ] {
+            assert_eq!(
+                build(Some(Arc::clone(&warm)), owner, &target, 10, split, defined).1,
+                0
+            );
+        }
+        assert!(
+            build(Some(warm), &module, &target, 1, false, false)
+                .0
+                .adjacency
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn captured_adjacency_keeps_ordered_ties_and_priority_from_each_batch() {
+        use super::{DefinitionReuse, StaticOccurrence, StaticResolution};
+        use rift_provider::NormalizedTarget;
+
+        let from = fixture_symbol("caller");
+        let to = fixture_symbol("target");
+        let graph = graph(vec![definition("caller", from.as_str(), "a.ts", (1, 100))]);
+        let resolve = |reverse: bool, ended| {
+            let row = |syntax: bool| StaticOccurrence {
+                binding: binding("a.ts", 10, 11),
+                target: NormalizedTarget::Symbol(to.clone()),
+                target_binding: None,
+                source_digest: rift_core::FileDigest::of(b"declaration"),
+                callee_range: rift_syntax::ByteRange { start: 10, end: 11 },
+                role: ReferenceRole::Call,
+                edge_from: Some(from.clone()),
+                edge_kind: syntax.then_some(EdgeKind::Calls),
+            };
+            StaticResolution {
+                occurrences: vec![row(reverse), row(!reverse), row(reverse), row(!reverse)].into(),
+                supplemental_start: Some((3, 0)),
+                ended,
+                ..Default::default()
+            }
+        };
+        let mut prior = None;
+        for (reverse, ended) in [(false, false), (true, true), (true, false)] {
+            let (stock, _) =
+                EdgeStore::build_resolving(&graph, BTreeMap::new(), 10, || resolve(reverse, ended));
+            let (current, _, definitions) = EdgeStore::build_resolving_definitions(
+                &graph,
+                BTreeMap::new(),
+                10,
+                Some(&DefinitionReuse {
+                    previous: prior,
+                    ..Default::default()
+                }),
+                || resolve(reverse, ended),
+            );
+            assert_eq!(current, stock);
+            assert_eq!(current.is_complete(), !ended);
+            let rows = current.outgoing(&from);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0], rows[2]);
+            assert_ne!(rows[0], rows[1]);
+            assert_eq!(current.incoming(&to), rows);
+            prior = Some(Arc::new(definitions));
+        }
+    }
+
+    #[test]
     fn shared_definitions_preserve_capped_graph_and_static_edge_admission() {
+        #[cfg(feature = "parallel")]
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("test worker")
+            .install(assert_shared_definitions);
+        #[cfg(not(feature = "parallel"))]
+        assert_shared_definitions();
+    }
+
+    fn assert_shared_definitions() {
         use super::{
             DEFINITION_BUILDS, ExternalOccurrence, StaticOccurrence, StaticResolution,
             UnitDefinitions,
@@ -1493,7 +2096,7 @@ mod tests {
                 edge_kind: None,
             };
             StaticResolution {
-                occurrences: vec![occurrence(20, 25), occurrence(27, 32), occurrence(2, 6)],
+                occurrences: vec![occurrence(20, 25), occurrence(27, 32), occurrence(2, 6)].into(),
                 external: vec![ExternalOccurrence {
                     binding: binding(path, 31, 37),
                     target: fixture_symbol("external"),
@@ -1515,7 +2118,9 @@ mod tests {
 
             let mut separate = EdgeStore::build_capped(&graph, cap);
             let fresh = UnitDefinitions::build(&graph);
-            separate.add_static(&fresh.spans, &mut resolution(), cap);
+            let changed =
+                separate.add_batches(&fresh.spans, &super::static_batches(&mut resolution()), cap);
+            separate.sort_adjacency(changed, !changed);
             assert_eq!(DEFINITION_BUILDS.get() - before, 3, "cap {cap}");
             assert_eq!(
                 shared, separate,

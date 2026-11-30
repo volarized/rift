@@ -127,7 +127,8 @@ async fn complete_history(
     }
 }
 
-/// The store files one folder holds.
+/// The SQLite databases one state folder holds. The history tables live in the
+/// repository index, so a repository's common Git directory holds one `index` file.
 fn store_files(folder: &Path) -> Vec<String> {
     fs::read_dir(folder)
         .map(|entries| {
@@ -138,7 +139,7 @@ fn store_files(folder: &Path) -> Vec<String> {
                     let database = Path::new(name)
                         .extension()
                         .is_some_and(|extension| extension == "db");
-                    name.starts_with("store-") && database
+                    name == "index" || (name.starts_with("store-") && database)
                 })
                 .collect()
         })

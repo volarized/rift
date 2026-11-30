@@ -61,7 +61,7 @@ pub fn collect_documentation_incremental(
         .map(|input| input.source().clone())
         .collect::<Vec<_>>();
     let resolution_cache = resolve_collected(previous, declarations, &records, &mut output)?;
-    let collection = build_collection(sources, output, cache, resolution_cache)?;
+    let collection = build_collection(sources, records, output, cache, resolution_cache)?;
     record_fields_omitted(previous, &collection);
     Ok(collection)
 }
@@ -87,15 +87,14 @@ fn record_fields_omitted(
     );
 }
 
+// Limit the heap used by validated partitions independently of collected facts.
+const PREPARED_PARTITIONS_BYTES_MAX: usize = 8 * 1024 * 1024;
+
 /// One source's extraction key and facts: reused from `previous` when the key matches,
 /// extracted otherwise.
 type ExtractedSource = Result<(DocumentationDigest, Arc<Collected>), RiftError>;
-type AttachedDeclaration = (
-    rift_protocol::read::SymbolId,
-    rift_protocol::read::TextRange,
-);
-type AttachedDeclarations =
-    BTreeMap<rift_protocol::documentation::DocumentationContentIdentity, Vec<AttachedDeclaration>>;
+type AttachedDeclarations<'source> =
+    BTreeMap<&'source rift_protocol::documentation::DocumentationContentIdentity, AttachedSymbols>;
 type AttachedSymbols = BTreeMap<(u64, u64), BTreeSet<rift_protocol::read::SymbolId>>;
 
 /// Extracts every source's facts, in source order.
@@ -106,21 +105,18 @@ type AttachedSymbols = BTreeMap<(u64, u64), BTreeSet<rift_protocol::read::Symbol
 fn extract_sources(
     previous: Option<&DocumentationCollection>,
     sources: &[DocumentationInput<'_>],
-    attached: &AttachedDeclarations,
+    attached: &AttachedDeclarations<'_>,
 ) -> Vec<ExtractedSource> {
     let extract = |input: &DocumentationInput<'_>| -> ExtractedSource {
-        let attached = attached
-            .get(&input.source().identity)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let symbols = attached_symbols(attached);
-        let key = extraction_key(input, attached, &symbols)?;
+        let empty = AttachedSymbols::new();
+        let symbols = attached.get(&input.source().identity).unwrap_or(&empty);
+        let key = extraction_key(input, symbols)?;
         let facts = previous
             .and_then(DocumentationCollection::extraction_cache)
             .and_then(|previous| previous.sources.get(&input.source().identity))
             .filter(|cached| cached.key == key)
             .map_or_else(
-                || extract_source_facts(input, &symbols),
+                || extract_source_facts(input, symbols),
                 |cached| Ok(Arc::clone(&cached.facts)),
             )?;
         Ok((key, facts))
@@ -137,7 +133,7 @@ fn extract_sources(
 fn collect_source_facts(
     previous: Option<&DocumentationCollection>,
     sources: &DocumentationSourceSet<'_>,
-    attached: &AttachedDeclarations,
+    attached: &AttachedDeclarations<'_>,
 ) -> Result<(Collected<DocumentationBlock>, ExtractionCache), RiftError> {
     let mut output = Collected::<DocumentationBlock> {
         limits: sources.limits(),
@@ -154,9 +150,20 @@ fn collect_source_facts(
                 .is_some_and(|count| count <= sources.limits().warnings_max as usize)
         {
             cache.warning_count += facts.warnings.len();
-            cache
-                .sources
-                .insert(input.source().identity.clone(), CachedSource { key, facts });
+            let prepared = input
+                .prepared(PREPARED_PARTITIONS_BYTES_MAX.saturating_sub(cache.prepared_bytes))
+                .map(|(prepared, bytes)| {
+                    cache.prepared_bytes += bytes;
+                    prepared
+                });
+            cache.sources.insert(
+                input.source().identity.clone(),
+                CachedSource {
+                    key,
+                    facts,
+                    prepared,
+                },
+            );
         }
     }
     Ok((output, cache))
@@ -205,6 +212,7 @@ fn resolve_collected(
 
 fn build_collection(
     sources: &DocumentationSourceSet<'_>,
+    records: Vec<rift_protocol::documentation::DocumentationSource>,
     output: Collected<DocumentationBlock>,
     cache: ExtractionCache,
     resolution_cache: Option<super::resolution::ResolutionCache>,
@@ -214,11 +222,6 @@ fn build_collection(
             .field("sources")
             .error()
     })?;
-    let records = sources
-        .sources()
-        .iter()
-        .map(|input| input.source().clone())
-        .collect::<Vec<_>>();
     DocumentationCollection::new_with_limits(
         DocumentationIndex {
             documentation_revision: super::documentation_revision(),
@@ -318,6 +321,7 @@ pub(super) struct ExtractionCache {
     pub(super) sources:
         BTreeMap<rift_protocol::documentation::DocumentationContentIdentity, CachedSource>,
     warning_count: usize,
+    prepared_bytes: usize,
 }
 
 mod admission;
@@ -327,6 +331,7 @@ mod retained_size;
 pub(super) struct CachedSource {
     pub(super) key: DocumentationDigest,
     pub(super) facts: Arc<Collected>,
+    pub(super) prepared: Option<super::input::PreparedInput>,
 }
 
 type AttachedSyntaxFacts = Option<(
@@ -336,7 +341,6 @@ type AttachedSyntaxFacts = Option<(
 
 fn extraction_key(
     input: &DocumentationInput<'_>,
-    attached: &[AttachedDeclaration],
     symbols: &AttachedSymbols,
 ) -> Result<DocumentationDigest, RiftError> {
     let syntax_facts = attached_syntax_facts(input, symbols);
@@ -345,7 +349,6 @@ fn extraction_key(
         input.chunks(),
         input.limits(),
         super::documentation_revision(),
-        attached,
         syntax_facts,
     ))
 }
@@ -355,21 +358,26 @@ fn attached_syntax_facts(
     symbols: &AttachedSymbols,
 ) -> AttachedSyntaxFacts {
     let syntax = input.syntax()?;
-    let facts = syntax
-        .symbols()
-        .iter()
-        .filter_map(|symbol| {
-            let identity = attached_identity(symbols, symbol)?;
-            Some((
-                identity,
-                symbol
-                    .documentation_ranges
-                    .iter()
-                    .map(|range| (range.start, range.end))
-                    .collect(),
-            ))
-        })
-        .collect();
+    let mut facts = Vec::new();
+    if input.source().format == DocumentationSourceFormat::AttachedComment {
+        facts.extend(
+            syntax
+                .symbols()
+                .iter()
+                .filter(|symbol| !symbol.documentation_ranges.is_empty())
+                .filter_map(|symbol| {
+                    let identity = attached_identity(symbols, symbol)?;
+                    Some((
+                        identity,
+                        symbol
+                            .documentation_ranges
+                            .iter()
+                            .map(|range| (range.start, range.end))
+                            .collect(),
+                    ))
+                }),
+        );
+    }
     Some((syntax.language().identity_segment(), facts))
 }
 
@@ -377,16 +385,15 @@ fn attached_identity(
     symbols: &AttachedSymbols,
     symbol: &rift_syntax::SyntaxSymbol,
 ) -> Option<rift_protocol::read::SymbolId> {
-    let identities = symbols
+    let mut identities = symbols
         .get(&(symbol.range.start, symbol.range.end))
         .into_iter()
         .chain(symbols.get(&(symbol.item_range.start, symbol.item_range.end)))
-        .flatten()
-        .collect::<BTreeSet<_>>();
+        .flatten();
+    let identity = identities.next()?;
     identities
-        .first()
-        .filter(|_| identities.len() == 1)
-        .map(|identity| (**identity).clone())
+        .all(|other| other == identity)
+        .then(|| identity.clone())
 }
 
 #[cfg(test)]
@@ -394,45 +401,84 @@ mod attachment_tests {
     use super::{AttachedSymbols, attached_identity};
 
     #[test]
-    fn attachment_groups_match_selected_owners_and_keep_repeated_declarations() {
+    fn attachment_directory_matches_both_ranges_and_keeps_distinct_identities() {
         use crate::documentation::collect_tests::{canonical_symbol, input};
         use crate::documentation::{DocumentationDeclaration, DocumentationSourceSet};
-        use rift_protocol::documentation::{NotebookCell, NotebookCellIdentity, NotebookCellKind};
         use rift_protocol::read::TextRange;
+        use rift_syntax::{RustSyntaxProvider, SyntaxLimits, SyntaxProvider, SyntaxSource};
 
-        let sources =
-            DocumentationSourceSet::new(vec![input("guide.md", "Guide")]).expect("selected source");
-        let selected = &sources.sources()[0].source().identity;
-        let mut cell = selected.clone();
-        cell.cell = Some(NotebookCell {
-            identity: NotebookCellIdentity::Indexed { index: 0 },
-            kind: NotebookCellKind::Markdown,
-        });
-        let language = rift_syntax::ShippedLanguage::Rust.language();
+        let path = rift_core::ProjectPath::new("lib.rs").expect("source path");
+        let text = "/// Compass documentation.\npub struct Compass;\npub struct Needle;\n";
+        let syntax = RustSyntaxProvider::default()
+            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .expect("Rust syntax");
+        let sources = DocumentationSourceSet::new(vec![
+            input("lib.rs", text)
+                .with_syntax(&syntax)
+                .expect("source with syntax"),
+            input("guide.md", "Guide"),
+        ])
+        .expect("selected sources");
+        let owner = |path| {
+            &sources
+                .sources()
+                .iter()
+                .find(|input| {
+                    super::source_file_path(input.source())
+                        .is_ok_and(|owner| owner.as_str() == path)
+                })
+                .expect("source")
+                .source()
+                .identity
+        };
+        let selected = owner("lib.rs");
+        let prose = owner("guide.md");
+        let compass = syntax
+            .symbols()
+            .iter()
+            .find(|symbol| symbol.name == "Compass")
+            .expect("compass");
+        let needle = syntax
+            .symbols()
+            .iter()
+            .find(|symbol| symbol.name == "Needle")
+            .expect("needle");
         let first = canonical_symbol("rust", "example", "First");
         let second = canonical_symbol("rust", "example", "Second");
-        let range = TextRange { start: 0, end: 4 };
-        let declaration = |symbol, owner| {
-            DocumentationDeclaration::new(symbol, &language, "item", "item", owner, range.clone())
-                .expect("declaration")
+        let declaration = |symbol, owner, range: rift_syntax::ByteRange| {
+            DocumentationDeclaration::new(
+                symbol,
+                syntax.language(),
+                "item",
+                "item",
+                owner,
+                TextRange {
+                    start: range.start,
+                    end: range.end,
+                },
+            )
+            .expect("declaration")
         };
         let declarations = [
-            declaration(&second, selected),
-            declaration(&first, &cell),
-            declaration(&first, selected),
-            declaration(&first, selected),
+            declaration(&first, selected, compass.item_range),
+            declaration(&first, prose, compass.range),
+            declaration(&second, selected, compass.range),
+            declaration(&first, selected, compass.item_range),
+            declaration(&second, selected, needle.range),
         ];
-
         let attached = super::attached_declaration_facts(&sources, &declarations);
         assert_eq!(attached.len(), 1);
+        let ranges = &attached[selected];
         assert_eq!(
-            attached[selected],
-            [
-                (first.clone(), range.clone()),
-                (first, range.clone()),
-                (second, range)
-            ]
+            ranges[&(compass.range.start, compass.range.end)],
+            [second].into()
         );
+        assert_eq!(
+            ranges[&(compass.item_range.start, compass.item_range.end)],
+            [first].into()
+        );
+        assert!(!ranges.contains_key(&(needle.range.start, needle.range.end)));
+        assert!(attached_identity(ranges, compass).is_none());
     }
 
     #[test]
@@ -486,45 +532,45 @@ mod attachment_tests {
     }
 }
 
-fn attached_declaration_facts(
-    sources: &DocumentationSourceSet<'_>,
+fn attached_declaration_facts<'source>(
+    sources: &'source DocumentationSourceSet<'_>,
     declarations: &[DocumentationDeclaration<'_>],
-) -> AttachedDeclarations {
-    let mut attached = BTreeMap::new();
-    // Source extraction reads only selected owners. Reference resolution uses every declaration.
-    for group in declarations.chunk_by(|left, right| left.source() == right.source()) {
-        let owner = group[0].source();
-        if sources
-            .sources()
-            .binary_search_by(|input| input.source().identity.cmp(owner))
-            .is_err()
-        {
+) -> AttachedDeclarations<'source> {
+    let mut attached: AttachedDeclarations<'source> = BTreeMap::new();
+    for input in sources.sources() {
+        if input.source().format != DocumentationSourceFormat::AttachedComment {
             continue;
         }
-        let facts = attached.entry(owner.clone()).or_insert_with(Vec::new);
-        facts.extend(
-            group
-                .iter()
-                .map(|declaration| (declaration.symbol().clone(), declaration.range().clone())),
-        );
+        let Some(syntax) = input.syntax() else {
+            continue;
+        };
+        let ranges = attached.entry(&input.source().identity).or_default();
+        for symbol in syntax
+            .symbols()
+            .iter()
+            .filter(|symbol| !symbol.documentation_ranges.is_empty())
+        {
+            for range in [symbol.range, symbol.item_range] {
+                ranges.entry((range.start, range.end)).or_default();
+            }
+        }
     }
-    for facts in attached.values_mut() {
-        facts.sort_by(|left, right| {
-            (&left.0, left.1.start, left.1.end).cmp(&(&right.0, right.1.start, right.1.end))
-        });
+    // Attached comments only read the name and item ranges of documented syntax rows.
+    // Use every admitted row at those ranges, including conflicting identities.
+    if !attached.is_empty() {
+        for group in declarations.chunk_by(|left, right| left.source() == right.source()) {
+            let Some(ranges) = attached.get_mut(group[0].source()) else {
+                continue;
+            };
+            for declaration in group {
+                let range = declaration.range();
+                if let Some(identities) = ranges.get_mut(&(range.start, range.end)) {
+                    identities.insert(declaration.symbol().clone());
+                }
+            }
+        }
     }
     attached
-}
-
-fn attached_symbols(attached: &[AttachedDeclaration]) -> AttachedSymbols {
-    let mut symbols = AttachedSymbols::new();
-    for (symbol, range) in attached {
-        symbols
-            .entry((range.start, range.end))
-            .or_default()
-            .insert(symbol.clone());
-    }
-    symbols
 }
 
 fn extract_source_facts(
@@ -658,7 +704,11 @@ fn extract_attached_comments(
     };
     let starts = line_starts(input.text());
     let mut ordinals = BTreeMap::new();
-    for symbol in syntax.symbols() {
+    for symbol in syntax
+        .symbols()
+        .iter()
+        .filter(|symbol| !symbol.documentation_ranges.is_empty())
+    {
         let Some(symbol_identity) = attached_identity(symbols, symbol) else {
             continue;
         };

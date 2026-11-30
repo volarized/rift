@@ -57,6 +57,8 @@ use crate::server::{BlockingExecutor, EngineHold};
 pub(crate) const INDEX_INVALIDATIONS_MAX: usize = 1;
 /// Delay collecting one bounded filesystem-event batch.
 pub(crate) const INDEX_DEBOUNCE: Duration = Duration::from_millis(50);
+/// The quiet period can restart during a burst. A continuous stream still gets a capture.
+const INDEX_DEBOUNCE_WINDOWS_MAX: usize = 3;
 /// Complete capture retries while the tree keeps moving.
 pub(crate) const INDEX_CAPTURE_ATTEMPTS_MAX: usize = 3;
 /// Most observed paths one running capture reads again to decide whether a later
@@ -74,6 +76,7 @@ pub(crate) const RUNNING_CAPTURE_READS_MAX: usize = 64;
 pub(crate) struct PendingWork {
     paths: BTreeSet<ProjectPath>,
     whole_workspace: bool,
+    requested_by_read: bool,
 }
 
 impl PendingWork {
@@ -83,6 +86,7 @@ impl PendingWork {
         Self {
             paths: BTreeSet::new(),
             whole_workspace: true,
+            requested_by_read: false,
         }
     }
 
@@ -92,6 +96,7 @@ impl PendingWork {
         Self {
             paths: paths.into_iter().collect(),
             whole_workspace: false,
+            requested_by_read: false,
         }
     }
 
@@ -103,6 +108,10 @@ impl PendingWork {
     /// Whether no named path can identify the whole-workspace observation.
     fn is_unscoped(&self) -> bool {
         self.whole_workspace && self.paths.is_empty()
+    }
+
+    fn has_read_capture(&self) -> bool {
+        self.requested_by_read && !self.whole_workspace && !self.paths.is_empty()
     }
 
     /// Retains the event paths whose complete subtree or ignore policy requires capture.
@@ -159,6 +168,7 @@ impl PendingWork {
         let whole_workspace = other.whole_workspace;
         self.retain(other.paths, paths_max);
         self.whole_workspace |= whole_workspace;
+        self.requested_by_read |= other.requested_by_read;
     }
 }
 
@@ -268,9 +278,9 @@ fn observed_records(
     Some(observed)
 }
 
-/// One observed path's record under `policy`: the digest of its bytes, the warning of a
-/// file past the per-file byte bound, or none for a path the policy excludes, one gone from
-/// the disk, or a directory, because none of them holds a file.
+/// One observed path's record under `policy`: the digest of its bytes and executable bit,
+/// the warning of a file past the per-file byte bound, or none for a path the policy
+/// excludes, one gone from the disk, or a directory.
 ///
 /// A file past the bound is still on disk, and its warning is what a publication that left
 /// it out records too, so the two compare equal while a deleted one compares as removed.
@@ -288,7 +298,7 @@ fn observed_record(
     path: &ProjectPath,
 ) -> Result<Option<FileRecord>, RiftError> {
     let absolute = root.join(path.as_str());
-    match policy.visible_digest(&absolute) {
+    match policy.visible_file_state(&absolute) {
         Ok(digest) => Ok(digest.map(FileRecord::Digest)),
         Err(_) if absolute.is_dir() => Ok(None),
         Err(error) if error.slug() == errors::index::workspace_file_too_large::SLUG => Ok(Some(
@@ -316,18 +326,24 @@ pub(crate) struct PublishedWorkspace {
     pub(crate) fingerprint: WorkspaceFingerprint,
     pub(crate) source_policy: Option<Arc<WorkspaceSourcePolicy>>,
     pub(crate) preparation: Option<LocalIndexPreparation>,
-    /// Digests captured for file observation. Prepared publications carry the indexed
-    /// batch; complete publications carry every visible file.
+    /// File-state digests, bytes and executable state, captured for file observation.
+    /// Prepared publications carry the indexed batch; complete publications carry every
+    /// visible file.
     pub(crate) visible_digests: Arc<WorkspaceDigests>,
     /// Visible files left out by the per-file bound, keyed for observation comparisons.
     visible_refused: Arc<BTreeMap<ProjectPath, rift_index::WorkspaceIndexWarning>>,
-    /// Workspace orientation snapshot served by `rift://map`, computed once for this
-    /// publication and reused until the next one - a read never rebuilds the map.
-    pub(crate) map: Arc<WorkspaceMap>,
+    /// Workspace orientation computed on the first `rift://map` read of this publication.
+    pub(crate) map: Arc<OnceLock<WorkspaceMap>>,
     pub(crate) epoch: u64,
 }
 
 impl PublishedWorkspace {
+    pub(crate) fn workspace_map(&self) -> &WorkspaceMap {
+        self.map.get_or_init(|| {
+            publication_map(&self.reads, self.preparation.as_ref(), &self.configuration)
+        })
+    }
+
     /// The record this publication uses to compare a path capture, including visible paths
     /// the read index does not classify.
     fn file_record(&self, path: &ProjectPath) -> Option<FileRecord> {
@@ -351,15 +367,17 @@ impl PublishedWorkspace {
     fn under(&self, configuration: ConfigurationState, epoch: u64) -> Self {
         let map = if self.configuration.fingerprint == configuration.fingerprint {
             Arc::clone(&self.map)
-        } else {
-            let mut map = (*self.map).clone();
+        } else if let Some(map) = self.map.get() {
+            let mut map = map.clone();
             update_map_configuration(
                 &mut map,
                 &self.reads,
                 self.preparation.as_ref(),
                 &configuration,
             );
-            Arc::new(map)
+            Arc::new(OnceLock::from(map))
+        } else {
+            Arc::default()
         };
         Self {
             engine_inventory: if self.configuration.fingerprint == configuration.fingerprint {
@@ -389,7 +407,7 @@ impl PublishedWorkspace {
     ) -> Result<VisibleWorkspaceFiles, RiftError> {
         if self.preparation.is_some() {
             return Ok(VisibleWorkspaceFiles {
-                digests: Arc::new(reads.content_digests()),
+                digests: Arc::new(reads.workspace_digests()),
                 refused: Arc::new(BTreeMap::new()),
             });
         }
@@ -409,7 +427,7 @@ impl PublishedWorkspace {
             .collect();
         let mut refused = self.visible_refused.as_ref().clone();
         for path in paths {
-            let record = match reads.file_digest(path) {
+            let record = match reads.file_state_digest(path) {
                 Some(digest) => Ok(Some(FileRecord::Digest(digest))),
                 None => observed_record(policy, root, path),
             };
@@ -547,7 +565,7 @@ fn publication_map(
     reads: &ReadService,
     preparation: Option<&LocalIndexPreparation>,
     configuration: &ConfigurationState,
-) -> Arc<WorkspaceMap> {
+) -> WorkspaceMap {
     let mut map = rift_tracing::traced!(component = "index", operation = "index.map", {
         preparation.map_or_else(
             || reads.workspace_map(),
@@ -563,7 +581,7 @@ fn publication_map(
         map.warnings.push(warning);
     }
     update_map_configuration(&mut map, reads, preparation, configuration);
-    Arc::new(map)
+    map
 }
 
 /// Adds accepted language settings and advisory observations to the cached index map.
@@ -792,6 +810,7 @@ pub(crate) struct IndexValidation {
     pub(crate) watch_failed: Arc<AtomicBool>,
     pub(crate) invalidations: mpsc::Sender<()>,
     pub(crate) changed: Arc<Notify>,
+    read_capture: Notify,
     /// Latest capture superseded while it ran or at publication. A publication at or
     /// beyond this epoch makes the recorded movement obsolete.
     superseded_epoch: AtomicU64,
@@ -800,6 +819,7 @@ pub(crate) struct IndexValidation {
     /// capture and its publication cannot be lost.
     pub(crate) publication_lane: SyncMutex<PendingWork>,
     paths_max: usize,
+    warm_reads: bool,
     initial_preparation: SyncMutex<Option<WorkspaceIndexPreparation>>,
 
     /// The current publication as event classification sees it: the inclusion policy
@@ -1137,6 +1157,17 @@ pub(crate) fn configuration_fingerprint(root: &Path) -> ConfigurationFingerprint
 impl IndexValidation {
     /// Creates one bounded invalidation stream and its receiver.
     pub(crate) fn new(paths_max: usize) -> (Arc<Self>, mpsc::Receiver<()>) {
+        Self::with_read_preparation(paths_max, true)
+    }
+
+    pub(crate) fn new_for_sync(paths_max: usize) -> (Arc<Self>, mpsc::Receiver<()>) {
+        Self::with_read_preparation(paths_max, false)
+    }
+
+    fn with_read_preparation(
+        paths_max: usize,
+        warm_reads: bool,
+    ) -> (Arc<Self>, mpsc::Receiver<()>) {
         let (invalidations, receiver) = mpsc::channel(INDEX_INVALIDATIONS_MAX);
         (
             Arc::new(Self {
@@ -1146,9 +1177,11 @@ impl IndexValidation {
                 supervisor_running: Arc::new(AtomicBool::new(true)),
                 invalidations,
                 changed: Arc::new(Notify::new()),
+                read_capture: Notify::new(),
                 superseded_epoch: AtomicU64::new(0),
                 publication_lane: SyncMutex::new(PendingWork::default()),
                 paths_max,
+                warm_reads,
                 initial_preparation: SyncMutex::new(None),
                 published: SyncRwLock::new(None),
                 cancellation: CancellationToken::new(),
@@ -1222,12 +1255,30 @@ impl IndexValidation {
         &self,
         paths: impl IntoIterator<Item = ProjectPath>,
     ) -> Result<u64, RiftError> {
+        self.observe_named_paths(paths, false)
+    }
+
+    /// Queues a named rebuild after a read has captured changed source bytes.
+    pub(crate) fn observe_read_paths(
+        &self,
+        paths: impl IntoIterator<Item = ProjectPath>,
+    ) -> Result<u64, RiftError> {
+        self.observe_named_paths(paths, true)
+    }
+
+    fn observe_named_paths(
+        &self,
+        paths: impl IntoIterator<Item = ProjectPath>,
+        requested_by_read: bool,
+    ) -> Result<u64, RiftError> {
         let mut publication = self.locked_pending();
+        let mut named_by_read = false;
         let current = self.current_publication();
         let mut discovery_required = false;
         publication.retain(
             paths.into_iter().inspect(|path| {
                 discovery_required |= Self::path_requires_discovery(current.as_deref(), path);
+                named_by_read |= requested_by_read;
             }),
             self.paths_max,
         );
@@ -1235,8 +1286,13 @@ impl IndexValidation {
         if discovery_required {
             self.invalidate_discovery_locked();
         }
+        publication.requested_by_read |= named_by_read;
         let result = self.observe_locked(&mut publication, WATCH_ROUTE_PATHS);
+        let wake = result.is_ok() && named_by_read && publication.has_read_capture();
         drop(publication);
+        if wake {
+            self.read_capture.notify_waiters();
+        }
         result
     }
 
@@ -2294,7 +2350,7 @@ pub(crate) fn empty_workspace_preparation(
     limits: WorkspaceIndexLimits,
     configuration: ConfigurationState,
     epoch: u64,
-    content_cache: rift_index::WorkspaceContentCache,
+    content_cache: &rift_index::WorkspaceContentCache,
 ) -> Result<(Arc<PublishedWorkspace>, WorkspaceIndexPreparation), RiftError> {
     empty_workspace_preparation_with_owner(
         (root, &rift_protocol::identity::SymbolOwner::Local),
@@ -2311,10 +2367,11 @@ pub(crate) fn empty_workspace_preparation_with_owner(
     limits: WorkspaceIndexLimits,
     configuration: ConfigurationState,
     epoch: u64,
-    content_cache: rift_index::WorkspaceContentCache,
+    content_cache: &rift_index::WorkspaceContentCache,
 ) -> Result<(Arc<PublishedWorkspace>, WorkspaceIndexPreparation), RiftError> {
     rift_index::validate_project_owner(owner)?;
     let limits = configuration.index_limits(limits)?;
+    let content_cache = scoped_repository_replay(content_cache, owner, &configuration);
     let preparation = WorkspaceIndexPreparation::new_with_owner(
         root,
         owner.clone(),
@@ -2339,7 +2396,6 @@ pub(crate) fn empty_workspace_preparation_with_owner(
         map_source_paths: Arc::new(Vec::new()),
         map_text_paths: Arc::new(Vec::new()),
     };
-    let map = publication_map(&reads, Some(&preparation_state), &configuration);
     let published = Arc::new(PublishedWorkspace {
         engine_inventory: Arc::default(),
         fingerprint: reads.workspace_fingerprint().clone(),
@@ -2349,10 +2405,30 @@ pub(crate) fn empty_workspace_preparation_with_owner(
         preparation: Some(preparation_state),
         visible_digests: Arc::new(WorkspaceDigests::default()),
         visible_refused: Arc::new(BTreeMap::new()),
-        map,
+        map: Arc::default(),
         epoch,
     });
     Ok((published, preparation))
+}
+
+fn scoped_repository_replay(
+    cache: &rift_index::WorkspaceContentCache,
+    owner: &rift_protocol::identity::SymbolOwner,
+    configuration: &ConfigurationState,
+) -> rift_index::WorkspaceContentCache {
+    let policy = derivation_revision(&rift_analysis::analyzer_digest(), configuration);
+    cache
+        .clone()
+        .with_repository_replay(owner, &policy)
+        .unwrap_or_else(|error| {
+            rift_tracing::warn!(
+                component = "index",
+                operation = "index.repository.replay",
+                %error,
+                "the repository replay scope could not open"
+            );
+            cache.clone()
+        })
 }
 
 /// Compares captured entry kinds without reading or hashing file contents.
@@ -2477,8 +2553,8 @@ pub(crate) enum WorkspaceCandidate {
 ///
 /// The comparison runs once for each observed epoch the capture meets. It reads one
 /// digest for each pending path, outside the publication lane, and at most
-/// [`RUNNING_CAPTURE_READS_MAX`] paths over one capture. A larger observation leaves the
-/// decision to publication.
+/// [`RUNNING_CAPTURE_READS_MAX`] paths over one capture. A larger observation can prove
+/// supersession from the paths that fit. Publication checks any paths still in doubt.
 ///
 /// The answer is a prediction about bytes that can move again before publication. A
 /// capture stopped here publishes nothing and returns its work, so a wrong prediction
@@ -2552,9 +2628,10 @@ impl<'request> RunningCapture<'request> {
         let incremental = self.records.as_ref().zip(self.request.previous.as_ref());
         let pending = validation.locked_pending();
         let whole_workspace = pending.is_unscoped();
-        let named =
-            (incremental.is_some() && !whole_workspace && self.takes_reads(pending.paths.len()))
-                .then(|| pending.paths.clone());
+        let named = (incremental.is_some() && !whole_workspace).then(|| {
+            let bound = self.take_reads(pending.paths.len());
+            pending.paths.iter().take(bound).cloned().collect()
+        });
         drop(pending);
         if whole_workspace {
             return true;
@@ -2566,13 +2643,13 @@ impl<'request> RunningCapture<'request> {
             })
     }
 
-    /// Spends `paths` reads of this capture's bound, or none when fewer are left.
-    fn takes_reads(&self, paths: usize) -> bool {
+    /// Spends up to `paths` reads of this capture's bound and returns the amount spent.
+    fn take_reads(&self, paths: usize) -> usize {
         self.reads_left
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(paths)
+                Some(left.saturating_sub(paths))
             })
-            .is_ok()
+            .map_or(0, |left| left.min(paths))
     }
 }
 
@@ -2690,7 +2767,7 @@ pub(crate) fn lexical_write(
     }
 }
 
-/// Retains every visible file digest, reusing index-held content digests and reading only
+/// Retains every visible file-state digest, reusing index-held digests and reading only
 /// paths the index did not classify or could not digest.
 fn complete_visible_digests(
     root: &Path,
@@ -2700,9 +2777,9 @@ fn complete_visible_digests(
     let mut digests = Vec::new();
     let mut refused = BTreeMap::new();
     for path in policy.visible_paths()? {
-        let digest = match reads.file_digest(&path) {
+        let digest = match reads.file_state_digest(&path) {
             Some(digest) => Some(digest),
-            None => match policy.visible_digest(&root.join(path.as_str())) {
+            None => match policy.visible_file_state(&root.join(path.as_str())) {
                 Ok(digest) => digest,
                 Err(error) if error.slug() == errors::index::workspace_file_too_large::SLUG => {
                     refused.insert(
@@ -2755,6 +2832,11 @@ fn whole_workspace_candidate(
     {
         return Ok(previous.under(configuration, epoch));
     }
+    let content_cache = scoped_repository_replay(
+        content_cache,
+        &rift_protocol::identity::SymbolOwner::Local,
+        &configuration,
+    );
     let reads = match sharing {
         Some(previous) => previous.reads.rescanned_cancellable(
             root,
@@ -2771,7 +2853,7 @@ fn whole_workspace_candidate(
             languages: &languages,
             history: configuration.history_configuration(),
             dependencies: dependencies_configuration,
-            content_cache: Some(content_cache),
+            content_cache: Some(&content_cache),
             cancelled,
         })?,
     };
@@ -2788,7 +2870,6 @@ fn whole_workspace_candidate(
                 }),
             )
         })?;
-    let map = publication_map(&reads, None, &configuration);
     Ok(PublishedWorkspace {
         engine_inventory: Arc::default(),
         fingerprint: reads.workspace_fingerprint().clone(),
@@ -2798,7 +2879,7 @@ fn whole_workspace_candidate(
         preparation: None,
         visible_digests: visible_files.digests,
         visible_refused: visible_files.refused,
-        map,
+        map: Arc::default(),
         epoch,
     })
 }
@@ -2828,7 +2909,7 @@ fn unchanged_whole_workspace(
     if !policy.same_inclusion_rules(previous_policy) {
         return Ok(false);
     }
-    let visible = policy.visible_digests_cancellable(cancelled)?;
+    let visible = policy.visible_file_states_cancellable(cancelled)?;
     let complete = policy.visible_paths_cancellable(cancelled)?.len() == visible.len();
     Ok(complete && visible == *previous.visible_digests)
 }
@@ -2888,7 +2969,6 @@ fn shared_workspace_candidate(
         paths = observed_paths.len(),
         { previous.update_visible_digests(root, &reads, observed_paths) }
     )?;
-    let map = publication_map(&reads, previous.preparation.as_ref(), &configuration);
     Ok(PublishedWorkspace {
         engine_inventory: Arc::default(),
         fingerprint: reads.workspace_fingerprint().clone(),
@@ -2898,7 +2978,7 @@ fn shared_workspace_candidate(
         preparation: previous.preparation.clone(),
         visible_digests: visible_files.digests,
         visible_refused: visible_files.refused,
-        map,
+        map: Arc::default(),
         epoch,
     })
 }
@@ -3030,6 +3110,7 @@ pub(crate) fn derivation_revision(
     configuration: &ConfigurationState,
 ) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(b"lexical-projection-context-v1\0");
     hasher.update(analyzer_revision.as_bytes());
     hasher.update([0]);
     hasher.update(rift_ranking::CorpusRevision::current().as_str().as_bytes());
@@ -3154,6 +3235,10 @@ fn record_units_left_out(left_out: &[IndexDocument], unit_bytes_max: usize) {
 
 /// The store one lexical lane writes: the workspace search index, or a test's stand-in.
 pub(crate) trait LexicalStore: Send + Sync + 'static {
+    fn accepts_repository_generations(&self) -> bool {
+        false
+    }
+
     /// The content digest each stored file's rows were derived from under
     /// `derivation_revision`, or `None` when no stored row can be kept.
     fn recorded(
@@ -3183,6 +3268,10 @@ pub(crate) trait LexicalStore: Send + Sync + 'static {
 }
 
 impl LexicalStore for SearchIndex {
+    fn accepts_repository_generations(&self) -> bool {
+        true
+    }
+
     fn recorded(
         &self,
         derivation_revision: &str,
@@ -3227,6 +3316,8 @@ pub(crate) struct LexicalLaneBounds {
     pub(crate) transaction_units_max: usize,
     /// Content bytes one transaction writes, at most, whole files kept together.
     pub(crate) transaction_bytes_max: usize,
+    /// Units the index holds, at most, `[search.lexical] units_max`.
+    pub(crate) units_max: u32,
 }
 
 impl LexicalLaneBounds {
@@ -3236,6 +3327,7 @@ impl LexicalLaneBounds {
             unit_bytes_max: usize::try_from(limits.unit_bytes_max()).unwrap_or(usize::MAX),
             transaction_units_max: limits.transaction_units_max(),
             transaction_bytes_max: limits.transaction_bytes_max(),
+            units_max: limits.units_max(),
         }
     }
 }
@@ -3750,10 +3842,11 @@ impl<Store: LexicalStore> LexicalTask<Store> {
     /// before the next batch, so a batch delays a write by one bounded transaction at most.
     async fn run(self) {
         let mut trigrams_owed = true;
+        let mut repository_base = None;
         while let Some(turn) = self.next_turn(trigrams_owed).await {
             match turn {
                 LaneTurn::Write(commit, whole_owed) => {
-                    self.write(commit, whole_owed).await;
+                    repository_base = self.write(commit, whole_owed, repository_base).await;
                     trigrams_owed = true;
                 }
                 LaneTurn::Trigrams => trigrams_owed = self.index_trigrams().await,
@@ -3764,8 +3857,14 @@ impl<Store: LexicalStore> LexicalTask<Store> {
 
     /// Runs one held write, then wakes the waiters on [`LexicalLane::landed`] once the
     /// backlog records its end, success or failure.
-    async fn write(&self, commit: LexicalCommit, whole_owed: bool) {
+    async fn write(
+        &self,
+        commit: LexicalCommit,
+        whole_owed: bool,
+        repository_base: Option<WorkspaceFingerprint>,
+    ) -> Option<WorkspaceFingerprint> {
         let tree_revision = commit.published.reads.tree_revision().to_owned();
+        let fingerprint = commit.published.reads.workspace_fingerprint().clone();
         rift_tracing::info!(
             component = "search",
             operation = "search.commit",
@@ -3779,7 +3878,8 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                 crate::index_management::IndexCounts::capture(&commit.published.reads),
             )
         });
-        let outcome = self.transaction(commit, whole_owed).await;
+        let outcome = self.transaction(commit, whole_owed, repository_base).await;
+        let next_base = outcome.is_ok().then_some(fingerprint);
         // A refused commit already recorded its cause, which the store is now owed.
         if outcome.is_ok() {
             if let Some((target, counts)) = counts {
@@ -3800,6 +3900,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
         }
         drop(backlog);
         self.queue.landed.notify_waiters();
+        next_base
     }
 
     /// Waits for the next held write, or for the token; a trigram batch when no write is
@@ -3881,7 +3982,12 @@ impl<Store: LexicalStore> LexicalTask<Store> {
     /// rows and stamped no publication, so the next start's comparison
     /// (`RebuildRequest::initial` publishes a whole write) writes only the paths the
     /// interrupted write did not reach.
-    async fn transaction(&self, commit: LexicalCommit, whole_owed: bool) -> Result<(), RiftError> {
+    async fn transaction(
+        &self,
+        commit: LexicalCommit,
+        whole_owed: bool,
+        repository_base: Option<WorkspaceFingerprint>,
+    ) -> Result<(), RiftError> {
         let LexicalCommit {
             write, published, ..
         } = commit;
@@ -3894,6 +4000,55 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             write
         };
         let form = write.form();
+        if self.store.accepts_repository_generations() {
+            let reads = Arc::clone(&published.reads);
+            let policy = derivation.clone();
+            let bounds = rift_index::repository_generation::RepositoryLexicalBounds {
+                unit_bytes_max: self.bounds.unit_bytes_max,
+                units_max: self.bounds.units_max,
+            };
+            let refresh = matches!(write, LexicalWrite::Refresh);
+            let changed = repository_base.and_then(|base| {
+                let paths = match &write {
+                    LexicalWrite::Change(change) => change.replaced().iter().cloned().collect(),
+                    LexicalWrite::Paths(paths) => paths.clone(),
+                    LexicalWrite::Hold | LexicalWrite::Whole | LexicalWrite::Refresh => {
+                        return None;
+                    }
+                };
+                Some((base, paths))
+            });
+            let visibility = published.configuration.source_visibility();
+            let revisions_max = usize::try_from(
+                published
+                    .configuration
+                    .history_configuration()
+                    .max_revisions,
+            )
+            .unwrap_or(usize::MAX);
+            let shared = self
+                .blocking
+                .run_on_blocking_thread(
+                    "repository index publication",
+                    self.cancellation.clone(),
+                    move |token, workers| {
+                        reads.publish_repository_generation_on(
+                            &policy,
+                            (bounds, Some(workers)),
+                            refresh,
+                            changed.as_ref().map(|(base, paths)| (base, paths)),
+                            (&visibility, revisions_max),
+                            &|| token.is_cancelled(),
+                        )
+                    },
+                )
+                .await
+                .inspect_err(|error| record_commit_failure(&tree_revision, form, error))?;
+            if shared {
+                drop(tokio::task::spawn_blocking(move || drop(published)));
+                return Ok(());
+            }
+        }
         let change = self
             .derived(write, published, &derivation)
             .await
@@ -4547,6 +4702,9 @@ async fn prepare_initial_workspace_steps(
         if outcome == RebuildOutcome::Cancelled {
             return Ok(());
         }
+        if outcome == RebuildOutcome::Published && validation.warm_reads {
+            context.blocking.content_cache().schedule_repository_flush();
+        }
         rift_tracing::info!(
             component = "index",
             operation = "index.build",
@@ -4679,7 +4837,7 @@ fn prepare_initial_batch(
         epoch,
         &cancelled,
     )?;
-    if batch.complete {
+    if batch.complete && batch.validation.warm_reads {
         // The complete publication is read as soon as it is published. What its first
         // read builds is built here, on this worker, and not under that read's deadline.
         if cancelled() {
@@ -4781,7 +4939,7 @@ fn preparation_publication(
     );
     let visible_files = if preparation.is_some() {
         VisibleWorkspaceFiles {
-            digests: Arc::new(reads.content_digests()),
+            digests: Arc::new(reads.workspace_digests()),
             refused: Arc::new(BTreeMap::new()),
         }
     } else {
@@ -4790,7 +4948,6 @@ fn preparation_publication(
         }
         complete_visible_digests(root, &reads, &source_policy)?
     };
-    let map = publication_map(&reads, preparation.as_ref(), configuration);
     Ok(Arc::new(PublishedWorkspace {
         engine_inventory: Arc::default(),
         fingerprint: reads.workspace_fingerprint().clone(),
@@ -4800,7 +4957,7 @@ fn preparation_publication(
         preparation,
         visible_digests: visible_files.digests,
         visible_refused: visible_files.refused,
-        map,
+        map: Arc::default(),
         epoch,
     }))
 }
@@ -4926,9 +5083,8 @@ async fn run_index_supervisor_loop(
         else {
             return;
         };
-        tokio::select! {
-            () = validation.cancellation.cancelled() => return,
-            () = tokio::time::sleep(INDEX_DEBOUNCE) => {}
+        if !wait_for_index_quiet(&validation).await {
+            return;
         }
         validation.report_watch_failures();
         match version_control.wait(&context).await {
@@ -4997,6 +5153,34 @@ async fn run_index_supervisor_loop(
             Err(error) => publish_rebuild_failure(&context, epoch, error).await,
         }
     }
+}
+
+/// Waits for a quiet observation window before taking the work announced by a burst.
+async fn wait_for_index_quiet(validation: &IndexValidation) -> bool {
+    for _ in 0..INDEX_DEBOUNCE_WINDOWS_MAX {
+        let read_capture = validation.read_capture.notified();
+        tokio::pin!(read_capture);
+        read_capture.as_mut().enable();
+        if validation.locked_pending().has_read_capture() {
+            return !validation.cancellation.is_cancelled();
+        }
+        let before = validation.observed_epoch();
+        tokio::select! {
+            biased;
+            () = validation.cancellation.cancelled() => return false,
+            () = &mut read_capture => {
+                if validation.locked_pending().has_read_capture() {
+                    return true;
+                }
+                continue;
+            }
+            () = tokio::time::sleep(INDEX_DEBOUNCE) => {}
+        }
+        if validation.observed_epoch() == before {
+            break;
+        }
+    }
+    true
 }
 
 /// Records one failed rebuild under the publication lane and wakes the requests waiting
@@ -5132,6 +5316,7 @@ async fn rebuild_captured(
                 .map(|lane| LexicalHandoff::new(lane, write));
             let outcome = publish_captured(context, published, change_set, work, lexical).await?;
             if outcome == RebuildOutcome::Published {
+                context.blocking.content_cache().schedule_repository_flush();
                 trace_publication(epoch, trigger);
             }
             Ok(outcome)
@@ -5642,6 +5827,7 @@ pub(crate) mod lexical_double {
         unit_bytes_max: usize::MAX,
         transaction_units_max: usize::MAX,
         transaction_bytes_max: usize::MAX,
+        units_max: u32::MAX,
     };
     /// The product version a test lane derives its rows under.
     pub(crate) const PRODUCT_VERSION: &str = "0.0.45";
@@ -6195,7 +6381,7 @@ pub(crate) mod tests {
             limits,
             ConfigurationState::accept(root),
             0,
-            rift_index::WorkspaceContentCache::default(),
+            &rift_index::WorkspaceContentCache::default(),
         )?;
         validation.prepare_initial(preparation);
         let published = Arc::new(RwLock::new(IndexState {
@@ -6264,6 +6450,52 @@ pub(crate) mod tests {
             "failure for the queued startup epoch cannot replace later watcher state"
         );
         assert!(context.published.read().await.failure.is_none());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn named_read_capture_wakes_a_debouncing_watcher() -> TestResult {
+        let (validation, _invalidations) = IndexValidation::new(8);
+        let watched = ProjectPath::new("watched.rs")?;
+        let read = ProjectPath::new("read.rs")?;
+        validation.observe_paths([watched.clone()])?;
+        let waiter = super::wait_for_index_quiet(&validation);
+        tokio::pin!(waiter);
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(waiter.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        let start = tokio::time::Instant::now();
+        let epoch = validation.observe_read_paths([read.clone()])?;
+        assert!(waiter.await);
+        assert_eq!(tokio::time::Instant::now(), start);
+        let request = validation.take_pending();
+        assert_eq!(request.epoch, epoch);
+        assert_eq!(request.work.paths, [read, watched.clone()].into());
+
+        validation.observe_paths([watched])?;
+        assert!(super::wait_for_index_quiet(&validation).await);
+        assert!(start.elapsed() >= super::INDEX_DEBOUNCE);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whole_workspace_capture_keeps_debounce_and_obeys_cancellation() -> TestResult {
+        let (validation, _invalidations) = IndexValidation::new(8);
+        let read = ProjectPath::new("read.rs")?;
+        validation.observe_read_paths([read.clone()])?;
+        validation.observe_whole_workspace()?;
+
+        let start = tokio::time::Instant::now();
+        assert!(super::wait_for_index_quiet(&validation).await);
+        assert!(start.elapsed() >= super::INDEX_DEBOUNCE);
+        assert!(validation.take_pending().work.covers_whole_workspace());
+
+        validation.observe_read_paths([read])?;
+        validation.cancellation.cancel();
+        assert!(!super::wait_for_index_quiet(&validation).await);
         Ok(())
     }
 
@@ -8003,7 +8235,7 @@ pub(crate) mod tests {
         );
         assert_eq!(published.visible_digests, cold.visible_digests);
         assert_eq!(published.visible_refused, cold.visible_refused);
-        assert_eq!(published.map, cold.map);
+        assert_eq!(published.workspace_map(), cold.workspace_map());
         assert_eq!(
             published.visible_digests.get(&ProjectPath::new("docs")?),
             None,
@@ -8087,7 +8319,7 @@ pub(crate) mod tests {
         let (added, added_changes) = rebuilt_naming(directory.path(), &previous, &path)?;
         assert_eq!(
             added.visible_digests.get(&path),
-            Some(rift_index::FileDigest::of(first)),
+            Some(rift_index::FileDigest::of_file_state(first, false)),
             "publication records unclassified file bytes"
         );
         assert!(matches!(added_changes, ChangeSet::Incremental(changes) if changes.len() == 1));
@@ -8097,7 +8329,7 @@ pub(crate) mod tests {
         let (modified, change_set) = rebuilt_naming(directory.path(), &added, &path)?;
         assert_eq!(
             modified.visible_digests.get(&path),
-            Some(rift_index::FileDigest::of(second)),
+            Some(rift_index::FileDigest::of_file_state(second, false)),
             "publication replaces unclassified digest"
         );
         assert!(matches!(change_set, ChangeSet::Incremental(changes) if changes.len() == 1));
@@ -8106,6 +8338,34 @@ pub(crate) mod tests {
         let (removed, change_set) = rebuilt_naming(directory.path(), &modified, &path)?;
         assert_eq!(removed.visible_digests.get(&path), None);
         assert!(matches!(change_set, ChangeSet::Incremental(changes) if changes.len() == 1));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_only_observation_advances_workspace_state() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let path = ProjectPath::new("lib.rs")?;
+        let absolute = root.join(path.as_str());
+        let bytes = b"pub fn beacon() {}\n";
+        fs::write(&absolute, bytes)?;
+        fs::set_permissions(&absolute, fs::Permissions::from_mode(0o644))?;
+        let before = stable_candidate(root, 0)?;
+
+        fs::set_permissions(&absolute, fs::Permissions::from_mode(0o755))?;
+        let (after, changes) = rebuilt_naming(root, &before, &path)?;
+        assert_eq!(changed_paths(&changes), Some(vec!["lib.rs".to_owned()]));
+        assert_ne!(before.fingerprint, after.fingerprint);
+        assert_eq!(
+            before.reads.file_digest(&path),
+            after.reads.file_digest(&path)
+        );
+        assert_eq!(
+            after.visible_digests.get(&path),
+            Some(rift_index::FileDigest::of_file_state(bytes, true)),
+        );
         Ok(())
     }
 
@@ -8133,7 +8393,7 @@ pub(crate) mod tests {
             .ok_or("complete source policy")?;
         assert_eq!(
             previous.visible_digests.as_ref(),
-            &policy.visible_digests()?
+            &policy.visible_file_states_cancellable(&|| false)?
         );
         for (name, bytes) in entries {
             let path = ProjectPath::new(name)?;
@@ -8144,7 +8404,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 previous.visible_digests.get(&path),
-                Some(rift_index::FileDigest::of(bytes))
+                Some(rift_index::FileDigest::of_file_state(bytes, false))
             );
             fs::write(root.join(name), b"changed raw bytes\0")?;
             let (next, _) = rebuilt_naming(root, &previous, &path)?;
@@ -8152,10 +8412,13 @@ pub(crate) mod tests {
                 .source_policy
                 .as_deref()
                 .ok_or("complete source policy")?;
-            assert_eq!(next.visible_digests.as_ref(), &policy.visible_digests()?);
+            assert_eq!(
+                next.visible_digests.as_ref(),
+                &policy.visible_file_states_cancellable(&|| false)?
+            );
             assert_eq!(
                 previous.visible_digests.get(&path),
-                Some(rift_index::FileDigest::of(bytes))
+                Some(rift_index::FileDigest::of_file_state(bytes, false))
             );
             previous = next;
         }
@@ -8185,7 +8448,7 @@ pub(crate) mod tests {
             .ok_or("complete source policy")?;
         assert_eq!(
             excluded.visible_digests.as_ref(),
-            &policy.visible_digests()?
+            &policy.visible_file_states_cancellable(&|| false)?
         );
         assert!(
             original.visible_digests.get(&notes).is_some(),
@@ -8370,12 +8633,13 @@ pub(crate) mod tests {
         drop(recorder);
         assert!(matches!(outcome, super::CapturedRebuild::Candidate { .. }));
         let records = drain.queued_records();
+        // No documentation input changed, so the rebuild reuses the published collection.
+        // The map builds on its first read, outside the rebuild.
         for stage in [
             "index.semantics",
             "documentation.declarations",
-            "documentation.collect",
+            "documentation.reuse",
             "index.visible_digests",
-            "index.map",
             "index.lexical_write",
         ] {
             let closed = records
@@ -8384,6 +8648,12 @@ pub(crate) mod tests {
                 .filter(|record| record.fields().contains("\"span\":\"closed\""))
                 .count();
             assert_eq!(closed, 1, "one closed span for the {stage} stage");
+        }
+        for skipped in ["documentation.collect", "index.map"] {
+            assert!(
+                !records.iter().any(|record| record.message() == skipped),
+                "a one-path rebuild records no {skipped} stage"
+            );
         }
         Ok(())
     }
@@ -9181,7 +9451,7 @@ pub(crate) mod tests {
         validation.observe_paths(named(super::RUNNING_CAPTURE_READS_MAX + 1)?)?;
         assert!(
             !running.is_superseded(),
-            "an observation past the bound leaves the decision to publication"
+            "the bounded prefix does not include the changed path"
         );
 
         let (directory, validation, request, records, _invalidations) = running_capture_fixture()?;
@@ -9191,6 +9461,17 @@ pub(crate) mod tests {
         assert!(
             running.is_superseded(),
             "an observation at the bound is compared"
+        );
+
+        let (directory, validation, request, records, _invalidations) = running_capture_fixture()?;
+        let running = super::RunningCapture::new(directory.path(), &request, records);
+        let mut paths = named(super::RUNNING_CAPTURE_READS_MAX + 1)?;
+        fs::write(directory.path().join("a-new.rs"), "pub fn new() {}\n")?;
+        paths.push(rift_core::ProjectPath::new("a-new.rs")?);
+        validation.observe_paths(paths)?;
+        assert!(
+            running.is_superseded(),
+            "a mismatch inside the bounded prefix suffices"
         );
         Ok(())
     }
@@ -11657,6 +11938,7 @@ pub(crate) mod tests {
         unit_bytes_max: usize::MAX,
         transaction_units_max: 1,
         transaction_bytes_max: usize::MAX,
+        units_max: u32::MAX,
     };
 
     /// A tree of three declaring files and the publication of it.

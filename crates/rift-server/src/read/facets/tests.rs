@@ -109,6 +109,43 @@ fn each_facet_carries_declaration_source_and_syntax_structure() -> TestResult {
 }
 
 #[test]
+fn current_rust_facets_reuse_the_admitted_file_and_keep_pinned_parity() -> TestResult {
+    let (directory, _) = rust_service()?;
+    let path = directory.path().join("src/lib.rs");
+    let source = format!("{RUST_SOURCE}\npub fn call_light() -> u8 {{ lamp::light() }}\n");
+    fs::write(&path, &source)?;
+    let before = service(directory.path())?;
+    let id = identity(&before, "call_light")?;
+    let key = rift_core::SymbolId::new(id.as_str())?;
+    let request = FacetsParams::of(id);
+    assert!(!before.index().edges().outgoing(&key).is_empty());
+    assert!(before.index().exact_rust_facet_binding(&key).is_some());
+    let first = before.facets(&request)?;
+    assert!(before.index().exact_rust_facet_binding(&key).is_some());
+    let pinned = FacetsParams {
+        revision: Some(first.revision.clone()),
+        ..request.clone()
+    };
+    assert_eq!(first, before.facets(&pinned)?);
+    assert!(before.index().exact_rust_facet_binding(&key).is_none());
+
+    fs::write(&path, source.replace("lamp::light()", "lamp::light() + 1"))?;
+    let cold = service(directory.path())?;
+    let changes =
+        rift_index::PathChanges::between(&before.workspace_digests(), &cold.workspace_digests());
+    let current = before.rebuilt(&changes)?;
+    let next = current.facets(&request)?;
+    assert!(current.index().exact_rust_facet_binding(&key).is_some());
+    assert_ne!(first, next);
+    let pinned = FacetsParams {
+        revision: Some(next.revision.clone()),
+        ..request
+    };
+    assert_eq!(next, cold.facets(&pinned)?);
+    Ok(())
+}
+
+#[test]
 fn nested_declarations_keep_their_own_syntax_structure() -> TestResult {
     let (_directory, service) = rust_service()?;
     let module = symbol_kinds(&service, &identity(&service, "lamp")?)?;
@@ -187,6 +224,8 @@ fn declaration_pages_keep_every_syntax_tree() -> TestResult {
     let limits = WorkspaceIndexLimits::default().with_read_bounds(32, 4)?;
     let service = service_with_limits(directory.path(), limits)?;
     let id = identity(&service, "tick")?;
+    let key = rift_core::SymbolId::new(id.as_str())?;
+    assert!(service.index().exact_rust_facet_binding(&key).is_none());
     let first = service.facets(&FacetsParams {
         max_results: 4,
         ..FacetsParams::of(id.clone())

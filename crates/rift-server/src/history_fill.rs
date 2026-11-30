@@ -87,6 +87,7 @@ pub struct UnversionedTag {
 pub struct FillPlan {
     keep: BTreeSet<String>,
     pending: Vec<PendingCommit>,
+    needs_trim: bool,
     unversioned: Vec<UnversionedTag>,
     releases_past_bound: usize,
 }
@@ -104,6 +105,12 @@ impl FillPlan {
     #[must_use]
     pub fn pending(&self) -> &[PendingCommit] {
         &self.pending
+    }
+
+    /// Whether the store holds a commit outside the selected window.
+    #[must_use]
+    pub const fn needs_trim(&self) -> bool {
+        self.needs_trim
     }
 
     /// The tags a release pattern matched whose names hold no version.
@@ -358,9 +365,9 @@ impl HistoryAnalysis {
 
     /// What the store owes the strategy, given what it `held`.
     ///
-    /// Under `everything` the store keeps the union of every live worktree's
-    /// newest `max_revisions` first-parent commits, this workspace's window
-    /// first. Under `selective` it keeps the newest `max_revisions` releases
+    /// Under `everything` the store keeps the default branch's newest `max_revisions`
+    /// first-parent commits and each live worktree's newest commits outside the default
+    /// branch, up to the same bound. Under `selective` it keeps the newest `max_revisions` releases
     /// in version order, each compared with the release before it.
     ///
     /// # Errors
@@ -369,31 +376,40 @@ impl HistoryAnalysis {
     pub fn plan(&self, held: &HashMap<String, HeldCommit>) -> Result<FillPlan, RiftError> {
         let selected = match (&self.strategy, &self.releases) {
             (HistoryStrategy::Selective, Some(releases)) => self.selected_releases(releases)?,
-            _ => self.selected_windows()?,
+            _ => self.default_branch_window()?,
         };
         let mut plan = selected;
+        plan.needs_trim = held.keys().any(|id| !plan.keep.contains(id));
         plan.pending
             .retain(|pending| held.get(&pending.revision.commit_id()) != Some(&pending.held()));
         Ok(plan)
     }
 
-    /// Every live worktree's window, each commit once, newest first.
-    fn selected_windows(&self) -> Result<FillPlan, RiftError> {
+    /// The default branch window first, followed by each live worktree's changes.
+    fn default_branch_window(&self) -> Result<FillPlan, RiftError> {
         let repository = self.repository()?;
-        let heads = repository.live_heads()?;
+        let default = repository.default_branch_head()?;
         let mut plan = FillPlan::default();
-        for head in &heads {
-            let window = repository.first_parent_window(head, self.revisions_max)?;
+        let mut include = |window: Vec<rift_history::WindowCommit>| {
             for commit in window {
-                if !plan.keep.insert(commit.revision().commit_id()) {
-                    continue;
+                if plan.keep.insert(commit.revision().commit_id()) {
+                    plan.pending.push(PendingCommit {
+                        revision: commit.revision().clone(),
+                        base: commit.parent().cloned(),
+                        boundary: commit.is_boundary(),
+                    });
                 }
-                plan.pending.push(PendingCommit {
-                    revision: commit.revision().clone(),
-                    base: commit.parent().cloned(),
-                    boundary: commit.is_boundary(),
-                });
             }
+        };
+        if let Some(default) = &default {
+            include(repository.first_parent_window(default, self.revisions_max)?);
+        }
+        for head in repository.live_heads()? {
+            let window = match &default {
+                Some(default) => repository.worktree_changes(&head, default, self.revisions_max)?,
+                None => repository.first_parent_window(&head, self.revisions_max)?,
+            };
+            include(window);
         }
         Ok(plan)
     }

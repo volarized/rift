@@ -893,8 +893,10 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if let Some(call) = self.member_calls.get(&(file.document.path.as_str(), range)) {
-            let rift_syntax::StaticCallee::Member { receiver, member } = (*call)?.callee else {
+        let member = self.member_call(file, range);
+        if !matches!(member, rift_syntax::StaticCallMatch::Missing) {
+            let rift_syntax::StaticCallee::Member { receiver, member } = member.unique()?.callee
+            else {
                 return None;
             };
             return self.receiver_method(file, receiver, file.text(member)?, work);
@@ -1014,10 +1016,10 @@ impl<'source> Namespaces<'source> {
         if depth == 0 || !work.charge() {
             return None;
         }
-        if self
-            .initializers
-            .contains_key(&(file.document.path.as_str(), range))
-        {
+        if !matches!(
+            self.initializer(file, range),
+            rift_syntax::StaticCallMatch::Missing
+        ) {
             return self.value_owner(file, range, work, depth - 1);
         }
         if let Some((receiver, member)) = file.text(range)?.rsplit_once('.') {
@@ -1077,11 +1079,9 @@ impl<'source> Namespaces<'source> {
         if depth == 0 {
             return None;
         }
-        if let Some(call) = self
-            .initializers
-            .get(&(file.document.path.as_str(), initializer))
-        {
-            let call = (*call)?;
+        let call = self.initializer(file, initializer);
+        if !matches!(call, rift_syntax::StaticCallMatch::Missing) {
+            let call = call.unique()?;
             if let Some(owner) = self.cloned_owner(file, call, work, depth - 1) {
                 return Some(ReceiverOwner::Target(owner));
             }
@@ -1127,11 +1127,7 @@ impl<'source> Namespaces<'source> {
         let index = arguments.iter().position(|argument| *argument == closure)?;
         let offset = usize::try_from(binding.name.start.checked_sub(closure.start)?).ok()?;
         let (parameter, element) = closure_parameter_position(file.text(closure)?, offset)?;
-        let call = self
-            .initializers
-            .get(&(file.document.path.as_str(), *call_range))
-            .copied()
-            .flatten()?;
+        let call = self.initializer(file, *call_range).unique()?;
         let member = matches!(call.callee, rift_syntax::StaticCallee::Member { .. });
         let callee = self.call_at_depth(file, call, work, depth)?;
         if !callee.symbol.kinds.contains(&SymbolKind::Callable) {

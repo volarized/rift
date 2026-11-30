@@ -1,15 +1,33 @@
 //! Indexes ECMAScript function values from captured syntax ranges.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{ByteRange, StaticFacts, SyntaxSymbol};
 
-use super::javascript::Scopes;
 use super::{File, Work};
+use crate::EnclosingDefinitions;
 
-impl<'source> Scopes<'source> {
-    pub(super) fn new(file: &File<'source>, work: &mut Work) -> Option<Self> {
+/// ECMAScript scope tables refer to the file's syntax by declaration ordinal.
+#[derive(Debug)]
+pub(super) struct Scopes {
+    values: BTreeMap<ByteRange, Option<usize>>,
+    classes: EnclosingDefinitions<usize>,
+    definitions: EnclosingDefinitions<usize>,
+    callables: EnclosingDefinitions<usize>,
+    /// Every arrow function and function expression, named or not.
+    pub(super) function_values: EnclosingDefinitions<ByteRange>,
+    pub(super) functions: EnclosingDefinitions<ByteRange>,
+    pub(super) blocks: EnclosingDefinitions<ByteRange>,
+    pub(super) deferred: EnclosingDefinitions<ByteRange>,
+    pub(super) used: usize,
+    bytes: OnceLock<usize>,
+}
+
+impl Scopes {
+    pub(super) fn new(file: &File<'_>, work: &mut Work) -> Option<Self> {
+        let before = work.budget.remaining();
         let captured = FunctionScopes::capture(file.facts, work)?;
         let value_ranges = crate::EnclosingDefinitions::new(
             captured
@@ -31,30 +49,30 @@ impl<'source> Scopes<'source> {
         let mut definitions = Vec::new();
         let mut callables = Vec::new();
         let mut fields = BTreeSet::new();
-        let mut values: BTreeMap<ByteRange, Option<&SyntaxSymbol>> = BTreeMap::new();
-        for symbol in file.document.facts.symbols() {
+        let mut values: BTreeMap<ByteRange, Option<usize>> = BTreeMap::new();
+        for (ordinal, symbol) in file.document.facts.symbols().iter().enumerate() {
             if symbol.is_ecmascript_package_binding() {
                 continue;
             }
             if !work.charge() {
                 return None;
             }
-            let entry = (symbol.range.start, symbol.range.end, symbol);
+            let entry = (symbol.range.start, symbol.range.end, ordinal);
             let class_body = if symbol.kind == "class" {
                 symbol.body_range
             } else {
                 file.javascript_class_value_body(symbol)
             };
             if let Some(body) = class_body {
-                classes.push((body.start, body.end, symbol));
+                classes.push((body.start, body.end, ordinal));
             }
             if let Some(range) = captured.callable(symbol, &value_ranges) {
-                callables.push((range.start, range.end, symbol));
+                callables.push((range.start, range.end, ordinal));
                 if captured.values.contains_key(&range) {
                     values
                         .entry(range)
                         .and_modify(|owner| *owner = None)
-                        .or_insert(Some(symbol));
+                        .or_insert(Some(ordinal));
                 }
                 if symbol.kind == "field" {
                     fields.insert(range);
@@ -83,6 +101,94 @@ impl<'source> Scopes<'source> {
                     .map(|range| (range.start, range.end, range))
                     .collect::<Vec<_>>(),
             ),
+            used: before.saturating_sub(work.budget.remaining()),
+            bytes: OnceLock::new(),
+        })
+    }
+
+    pub(super) fn reusable(file: &File<'_>) -> bool {
+        // Scope construction reads class-value assignments selected by conditional admission.
+        // ECMAScript normally has no such conditions, but require that proof before reuse.
+        file.facts.conditional_items().is_empty()
+            && (file.document.facts.symbols().len() >= 16 || file.facts.calls().len() >= 16)
+    }
+
+    pub(super) fn value_owner<'source>(
+        &self,
+        file: &File<'source>,
+        scope: ByteRange,
+    ) -> Option<&'source SyntaxSymbol> {
+        let ordinal = self.values.get(&scope).copied().flatten()?;
+        file.document.facts.symbols().get(ordinal)
+    }
+
+    pub(super) fn class<'source>(
+        &self,
+        file: &File<'source>,
+        start: u64,
+        end: u64,
+    ) -> Option<&'source SyntaxSymbol> {
+        Self::symbol_at(&self.classes, file, start, end)
+    }
+
+    pub(super) fn definition<'source>(
+        &self,
+        file: &File<'source>,
+        start: u64,
+        end: u64,
+    ) -> Option<&'source SyntaxSymbol> {
+        Self::symbol_at(&self.definitions, file, start, end)
+    }
+
+    pub(super) fn callable<'source>(
+        &self,
+        file: &File<'source>,
+        start: u64,
+        end: u64,
+    ) -> Option<&'source SyntaxSymbol> {
+        Self::symbol_at(&self.callables, file, start, end)
+    }
+
+    fn symbol_at<'source>(
+        definitions: &EnclosingDefinitions<usize>,
+        file: &File<'source>,
+        start: u64,
+        end: u64,
+    ) -> Option<&'source SyntaxSymbol> {
+        let ordinal = *definitions.resolve(start, end)?;
+        file.document.facts.symbols().get(ordinal)
+    }
+
+    pub(super) fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        use get_size2::GetSize as _;
+        let (classes, tracker) = self.classes.get_heap_size_with_tracker(tracker);
+        let (definitions, tracker) = self.definitions.get_heap_size_with_tracker(tracker);
+        let (callables, tracker) = self.callables.get_heap_size_with_tracker(tracker);
+        let (function_values, tracker) = self.function_values.get_heap_size_with_tracker(tracker);
+        let (functions, tracker) = self.functions.get_heap_size_with_tracker(tracker);
+        let (blocks, tracker) = self.blocks.get_heap_size_with_tracker(tracker);
+        let (deferred, tracker) = self.deferred.get_heap_size_with_tracker(tracker);
+        let bytes = classes
+            .saturating_add(definitions)
+            .saturating_add(callables)
+            .saturating_add(function_values)
+            .saturating_add(functions)
+            .saturating_add(blocks)
+            .saturating_add(deferred)
+            .saturating_add(rift_protocol::btree_material_bytes::<
+                ByteRange,
+                Option<usize>,
+            >(self.values.len()));
+        (bytes, tracker)
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        *self.bytes.get_or_init(|| {
+            let (bytes, _) = self.retained_size(get_size2::StandardTracker::new());
+            bytes
+                .saturating_add(std::mem::size_of::<Self>())
+                .saturating_add(2 * std::mem::size_of::<usize>())
+                .saturating_add(128)
         })
     }
 }

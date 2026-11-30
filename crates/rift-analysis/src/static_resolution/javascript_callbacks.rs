@@ -550,9 +550,7 @@ impl<'source> Index<'source> {
         let text = file.text(receiver)?.trim();
         if text == "this" {
             let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
-            let symbol = *scopes
-                .classes
-                .resolve(receiver.start, receiver.start.checked_add(1)?)?;
+            let symbol = scopes.class(file, receiver.start, receiver.start.checked_add(1)?)?;
             return Some(Target {
                 file: file.document,
                 symbol,

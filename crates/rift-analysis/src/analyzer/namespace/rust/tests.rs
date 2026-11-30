@@ -35,6 +35,7 @@ fn anchors_with_qualified_name(
 ) -> BTreeMap<String, rift_core::SymbolId> {
     selected_anchors(metadata, &[(path, source)], qualified_name, false)
         .remove(path)
+        .map(std::sync::Arc::unwrap_or_clone)
         .unwrap_or_default()
 }
 
@@ -3688,13 +3689,15 @@ fn placed(files: &[(&str, &str)]) -> BTreeMap<(String, String), String> {
     selected_anchors(&[("Cargo.toml", MANIFEST)], files, None, false)
         .into_iter()
         .flat_map(|(path, anchors)| {
-            anchors.into_iter().map(move |(name, identity)| {
-                let identity = SymbolIdentity::parse(identity.as_str()).expect("identity");
-                (
-                    (path.clone(), name),
-                    identity.qualified_path()[1..].join("/"),
-                )
-            })
+            std::sync::Arc::unwrap_or_clone(anchors)
+                .into_iter()
+                .map(move |(name, identity)| {
+                    let identity = SymbolIdentity::parse(identity.as_str()).expect("identity");
+                    (
+                        (path.clone(), name),
+                        identity.qualified_path()[1..].join("/"),
+                    )
+                })
         })
         .collect()
 }

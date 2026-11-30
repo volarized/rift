@@ -33,7 +33,7 @@ pub(super) fn prepare(
         let Some(file) = inventory.get(&path).copied().filter(|file| {
             file.syntax.language().name == "javascript"
                 && !is_mjs(file.path)
-                && selected_source_is_valid(input, file)
+                && selected_source_is_valid(files, file)
         }) else {
             prepared.unresolved_exports = true;
             continue;
@@ -113,7 +113,7 @@ pub(crate) fn admit_file(
     {
         return false;
     }
-    prepared.anchors.insert(path.to_owned(), anchors);
+    prepared.anchors.insert(path.to_owned(), anchors.into());
     prepared
         .public_names
         .entry(path.to_owned())

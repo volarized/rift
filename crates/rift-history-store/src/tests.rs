@@ -653,7 +653,7 @@ fn a_read_only_common_git_directory_keeps_the_store_in_the_worktree() -> TestRes
     std::fs::create_dir_all(&git)?;
     std::fs::create_dir_all(&worktree_state)?;
     std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o555))?;
-    let location = StoreLocation::new(&git, "aa").or_worktree(&worktree_state);
+    let location = StoreLocation::repository(&git, "aa").or_worktree(&worktree_state);
     let opened = HistoryStore::open(&location);
     let second = HistoryStore::open(&location);
     std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755))?;
@@ -668,7 +668,12 @@ fn a_read_only_common_git_directory_keeps_the_store_in_the_worktree() -> TestRes
         .ok_or("the refusal is the folder's")?;
     assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
     assert_eq!(store.location().folder(), worktree_state);
-    assert!(worktree_state.join("store-aa.db").exists());
+    assert!(
+        worktree_state
+            .join(rift_core::constants::INDEX_DATABASE_FILE_NAME)
+            .is_file()
+    );
+    assert!(!worktree_state.join("store-aa.db").exists());
     assert!(!git.join(STORE_FOLDER_NAME).exists());
 
     let mut filler = store.filler()?.ok_or("the filler takes the lock")?;
@@ -1076,5 +1081,92 @@ fn a_batch_refused_the_write_lock_records_the_busy_code() -> TestResult {
             .all(|series| series.name() != "sqlite.transaction.duration"),
         "no transaction began"
     );
+    Ok(())
+}
+
+#[test]
+fn repository_scopes_share_the_database_and_isolate_history_search_trim_and_sweep() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let one = StoreLocation::repository(root.path(), "one");
+    let two = StoreLocation::repository(root.path(), "two");
+    let legacy = StoreLocation::new(root.path(), "old");
+    let old = filled(root.path(), "old")?;
+    drop(old);
+    assert!(!one.has_scope()?);
+    let first = HistoryStore::open(&one)?;
+    assert!(!two.has_scope()?);
+    let second = HistoryStore::open(&two)?;
+    assert_eq!(one.database(), two.database());
+    assert!(one.has_scope()? && two.has_scope()?);
+    let connection = rusqlite::Connection::open(one.database())?;
+    connection
+        .execute_batch("CREATE TABLE unrelated(value); INSERT INTO unrelated VALUES('keep')")?;
+    let mut writer = first.filler()?.ok_or("first writer")?;
+    let mut other_writer = second.filler()?.ok_or("other writer")?;
+    let mut foreign = commit("same", None, 50, "foreign needle");
+    foreign.paths = vec![changed("foreign.rs", None, Some("blob"))];
+    other_writer.write_batch(&[foreign])?;
+    writer.write_batch(&[
+        commit("same", None, 10, "needle first"),
+        commit("next", Some("same"), 20, "needle next"),
+    ])?;
+    writer.check_message_index()?;
+    other_writer.check_message_index()?;
+    let read = first.reader().connect()?;
+    assert_eq!(read.search_messages("needle", 1)?, ["next"]);
+    assert!(read.search_messages("foreign", 10)?.is_empty());
+    assert_eq!(read.chain_head()?.as_deref(), Some("next"));
+    let other = second.reader();
+    let other_read = other.connect()?;
+    assert_eq!(other_read.search_messages("needle", 1)?, ["same"]);
+    assert_eq!(other_read.chain_head()?.as_deref(), Some("same"));
+    let commit = other_read.commit("same")?.ok_or("foreign commit")?;
+    assert_eq!(other_read.changed_paths(&commit, 10)?, ["foreign.rs"]);
+    assert_eq!(writer.trim(&BTreeSet::from(["same".into()]))?, 1);
+    assert_eq!(other_read.held()?.len(), 1);
+    drop(second);
+    drop(other);
+    drop(other_writer);
+    assert!(
+        first.sweep()?.deleted().is_empty(),
+        "the reader holds its scope live"
+    );
+    drop(other_read);
+    assert_eq!(first.sweep()?.deleted(), ["two"]);
+    assert!(!two.has_scope()?);
+    assert!(one.has_scope()?);
+    assert!(legacy.database().is_file());
+    assert_eq!(
+        connection.query_row("SELECT value FROM unrelated", [], |row| row
+            .get::<_, String>(0))?,
+        "keep"
+    );
+    assert_eq!(read.search_messages("needle", 10)?, ["same"]);
+    Ok(())
+}
+
+#[test]
+fn concurrent_repository_openers_initialize_wal_and_their_history_scopes() -> TestResult {
+    let repo = tempfile::tempdir()?;
+    let barrier = std::sync::Barrier::new(6);
+    let scopes = std::thread::scope(|threads| {
+        (0..6)
+            .map(|index| {
+                let location = StoreLocation::repository(repo.path(), &format!("scope-{index}"));
+                let barrier = &barrier;
+                threads.spawn(move || {
+                    barrier.wait();
+                    HistoryStore::open(&location)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().expect("scope opener"))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    for active in &scopes {
+        assert!(active.location().has_scope()?);
+        assert!(active.sweep()?.deleted().is_empty());
+    }
     Ok(())
 }

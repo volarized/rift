@@ -1,7 +1,11 @@
 mod admitted;
+mod records;
+mod syntax_unit;
+use self::records::Records;
+pub use syntax_unit::{NormalizedSyntaxUnit, SyntaxUnitReceipt, VerifiedSyntaxUnit};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rift_core::{
     Contribution, ContributionKey, ContributionReference, DeclarationBinding, EdgeKind,
@@ -205,13 +209,20 @@ pub struct NormalizedGraph {
     source_revision: SourceRevision,
     tree_revision: TreeRevision,
     publications: Arc<PublicationSet>,
-    records: Vec<SymbolRecord>,
+    records: Records,
     records_by_contribution: BTreeMap<ContributionReference, usize>,
     ordinals: Option<admitted::RecordOrdinals>,
     group_work: (&'static str, usize),
+    carried_membership: Option<CarriedMembership>,
     candidates: Vec<AssociationCandidate>,
     references: Vec<NormalizedReference>,
     edges: Vec<NormalizedEdge>,
+}
+
+#[derive(Debug)]
+struct CarriedMembership {
+    publication: Weak<PublicationSet>,
+    moved_units: BTreeSet<SourceUnitId>,
 }
 
 impl NormalizedGraph {
@@ -219,6 +230,21 @@ impl NormalizedGraph {
     #[must_use]
     pub const fn group_work(&self) -> (&'static str, usize) {
         self.group_work
+    }
+
+    /// Identifies the physical units where carried syntax bindings moved or membership
+    /// changed. Every positive, bound provider record outside these units kept the
+    /// same binding and normalized target from the exact prior publication.
+    #[must_use]
+    pub fn carried_units_from(
+        &self,
+        from: &Weak<PublicationSet>,
+    ) -> Option<&BTreeSet<SourceUnitId>> {
+        let carried = self.carried_membership.as_ref()?;
+        carried
+            .publication
+            .ptr_eq(from)
+            .then_some(&carried.moved_units)
     }
 
     /// Returns captured index revision.
@@ -248,7 +274,98 @@ impl NormalizedGraph {
     /// Returns normalized records in stable Contribution order.
     #[must_use]
     pub fn records(&self) -> &[SymbolRecord] {
-        &self.records
+        self.records.as_slice()
+    }
+
+    /// Number of current normalized records.
+    #[must_use]
+    pub fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    /// The resolution and established identity at one current record position.
+    #[must_use]
+    pub fn record_state(&self, position: usize) -> Option<(SymbolResolution, Option<&SymbolId>)> {
+        let row = self.records.template(position)?;
+        Some((row.resolution(), row.identity()))
+    }
+
+    /// One current revision's record, rebinding only this record's provider keys as needed.
+    #[must_use]
+    pub fn record_at(&self, position: usize) -> Option<std::borrow::Cow<'_, SymbolRecord>> {
+        self.records.at(position)
+    }
+
+    /// Returns the captured provider rows of a record in contribution order.
+    /// An exact syntax-only singleton already has a direct provider ordinal.
+    pub fn record_contributions(
+        &self,
+        position: usize,
+    ) -> impl Iterator<Item = &Contribution> + Clone {
+        self.members_with(position, crate::ProviderPublication::at)
+    }
+
+    /// The physical binding and portable facts for each current record member.
+    pub fn record_member_facts(
+        &self,
+        position: usize,
+    ) -> impl Iterator<
+        Item = (
+            Option<&DeclarationBinding>,
+            Option<&rift_core::PortableSymbolFacts>,
+        ),
+    > + Clone {
+        self.members_with(position, crate::ProviderPublication::template)
+            .map(|member| (member.source(), member.facts()))
+    }
+
+    fn members_with<'a>(
+        &'a self,
+        position: usize,
+        get: fn(&'a crate::ProviderPublication, usize) -> Option<&'a Contribution>,
+    ) -> impl Iterator<Item = &'a Contribution> + Clone {
+        let record = self.records.template(position);
+        let direct = (|| {
+            let [_] = record?.contributions() else {
+                return None;
+            };
+            let root = *self.ordinals.as_ref()?.roots.get(position)?;
+            get(self.publications.publications().next()?, root)
+        })();
+        let keys = record
+            .filter(|_| direct.is_none())
+            .map_or(&[][..], SymbolRecord::contributions);
+        direct.into_iter().chain(keys.iter().filter_map(move |key| {
+            let reference = key.reference();
+            let provider = self.publications.provider(reference.provider())?;
+            if !matches!(&self.records, Records::Carried(_))
+                && provider.revision() != key.publication()
+            {
+                return None;
+            }
+            get(provider, provider.ordinal(reference.symbol())?)
+        }))
+    }
+
+    /// Whether all current members exist and at least one contributes portable facts.
+    #[must_use]
+    pub fn record_assembles_facts(&self, position: usize) -> bool {
+        let Some(record) = self.records.template(position) else {
+            return false;
+        };
+        let mut found = 0;
+        let mut facts = false;
+        for (_, portable) in self.record_member_facts(position) {
+            found += 1;
+            facts |= portable.is_some();
+        }
+        facts && found == record.contributions().len()
+    }
+
+    /// Maps an ordinal of the sole syntax provider to its captured record position.
+    #[must_use]
+    pub fn syntax_record_position(&self, ordinal: usize) -> Option<usize> {
+        self.ordinals.as_ref()?.records.get(ordinal).copied()
     }
 
     /// Returns retained candidate, unavailable, and conflicting associations.
@@ -261,7 +378,7 @@ impl NormalizedGraph {
     #[must_use]
     pub fn record_for(&self, reference: &ContributionReference) -> Option<&SymbolRecord> {
         self.record_position_for(reference)
-            .and_then(|index| self.records.get(index))
+            .and_then(|index| self.records().get(index))
     }
 
     /// Returns the position in [`Self::records`] of the record associated with a
@@ -280,13 +397,56 @@ impl NormalizedGraph {
     /// Returns established identity associated with provider-local reference.
     #[must_use]
     pub fn identity_for(&self, reference: &ContributionReference) -> Option<&SymbolId> {
-        self.record_for(reference).and_then(SymbolRecord::identity)
+        self.records
+            .template(self.record_position_for(reference)?)?
+            .identity()
     }
 
     /// Returns the Contribution at the position its provider publication admitted.
     #[must_use]
     pub fn contribution(&self, key: &ContributionKey) -> Option<&Contribution> {
         self.publications.contribution(key)
+    }
+
+    /// The binding admitted by this provider revision for one provider-local declaration.
+    #[must_use]
+    pub fn contribution_binding(
+        &self,
+        reference: &ContributionReference,
+        revision: rift_core::ProviderRevision,
+    ) -> Option<&DeclarationBinding> {
+        self.binding_row(reference, revision)
+            .map(|(_, binding)| binding)
+    }
+
+    /// Returns the record position and exact binding admitted for one declaration.
+    ///
+    /// A syntax-only graph answers both from one provider ordinal lookup.
+    #[must_use]
+    pub fn bound_record_position(
+        &self,
+        reference: &ContributionReference,
+        revision: rift_core::ProviderRevision,
+    ) -> Option<(usize, &DeclarationBinding)> {
+        let (ordinal, binding) = self.binding_row(reference, revision)?;
+        let position = match &self.ordinals {
+            Some(ordinals) => ordinals.records.get(ordinal),
+            None => self.records_by_contribution.get(reference),
+        };
+        Some((*position?, binding))
+    }
+
+    fn binding_row(
+        &self,
+        reference: &ContributionReference,
+        revision: rift_core::ProviderRevision,
+    ) -> Option<(usize, &DeclarationBinding)> {
+        let provider = self.publications.provider(reference.provider())?;
+        if provider.revision() != revision {
+            return None;
+        }
+        let ordinal = provider.ordinal(reference.symbol())?;
+        Some((ordinal, provider.template(ordinal)?.source()?))
     }
 
     /// Ranks the declarations of one symbol, lowest first, by how they define it.
@@ -311,10 +471,9 @@ impl NormalizedGraph {
             .iter()
             .flatten()
             .next()
-            .and_then(|block| self.record_for(block.key().reference()))
+            .and_then(|block| self.record_position_for(block.key().reference()))
             .into_iter()
-            .flat_map(SymbolRecord::contributions)
-            .filter_map(|key| self.contribution(key))
+            .flat_map(|position| self.record_contributions(position))
             .filter(|contribution| {
                 !is_implementation(contribution)
                     && contribution
@@ -370,7 +529,7 @@ impl NormalizedGraph {
         let mut contributions = self
             .publications
             .publications()
-            .flat_map(crate::ProviderPublication::contributions)
+            .flat_map(crate::ProviderPublication::rows)
             .filter(|contribution| {
                 if !contribution
                     .applicability()
@@ -464,20 +623,12 @@ impl Normalizer {
     ) -> Result<NormalizedGraph, RiftError> {
         let graph_publications = Arc::clone(publications);
         let contributions = applicable_contributions(publications, source_revision, tree_revision);
-        let references = reference_index(&contributions);
-        let mut groups = UnionFind::new(contributions.len());
-        let mut anchors = initial_anchors(&contributions, &mut groups);
-        let mut candidates = Vec::new();
-        let edges = association_edges(&contributions, &references, &mut candidates);
-        union_compatible_edges(&mut groups, &edges, &anchors);
-        anchors = component_anchors(&mut groups, &anchors);
-        let conflicting = attach_unanchored_components(
-            &mut groups,
-            &edges,
-            &anchors,
-            &contributions,
-            &mut candidates,
-        );
+        let Associations {
+            anchors,
+            groups,
+            conflicting,
+            candidates,
+        } = group_contributions(&contributions);
 
         build_graph(GraphBuild {
             index_revision,
@@ -491,6 +642,37 @@ impl Normalizer {
             candidates,
             external,
         })
+    }
+}
+
+struct Associations {
+    anchors: Vec<BTreeSet<SymbolId>>,
+    groups: UnionFind,
+    conflicting: BTreeSet<usize>,
+    candidates: Vec<AssociationCandidate>,
+}
+
+fn group_contributions(contributions: &[&Contribution]) -> Associations {
+    let references = reference_index(contributions);
+    let mut groups = UnionFind::new(contributions.len());
+    let mut anchors = initial_anchors(contributions, &mut groups);
+    let mut candidates = Vec::new();
+    let edges = association_edges(contributions, &references, &mut candidates);
+    union_compatible_edges(&mut groups, &edges, &anchors);
+    anchors = component_anchors(&mut groups, &anchors);
+    let conflicting = attach_unanchored_components(
+        &mut groups,
+        &edges,
+        &anchors,
+        contributions,
+        &mut candidates,
+    );
+
+    Associations {
+        anchors,
+        groups,
+        conflicting,
+        candidates,
     }
 }
 
@@ -530,7 +712,7 @@ fn applicable_contributions(
 ) -> Vec<&Contribution> {
     publications
         .publications()
-        .flat_map(crate::ProviderPublication::contributions)
+        .flat_map(crate::ProviderPublication::rows)
         .filter(|contribution| {
             contribution
                 .applicability()
@@ -750,38 +932,53 @@ fn build_records(
     mut ordinals: Option<&mut admitted::RecordOrdinals>,
 ) -> Result<(Vec<SymbolRecord>, BTreeMap<ContributionReference, usize>), RiftError> {
     let mut members = BTreeMap::<usize, Vec<usize>>::new();
+    let mut count = 0;
     for index in 0..contributions.len() {
-        members.entry(groups.find(index)).or_default().push(index);
-    }
-
-    let mut records = Vec::with_capacity(members.len());
-    let mut records_by_contribution = BTreeMap::new();
-    for (root, indexes) in members {
-        let mut identities = BTreeSet::new();
-        let mut keys = Vec::with_capacity(indexes.len());
-        for &index in &indexes {
-            let contribution = contributions[index];
-            identities.extend(anchors[index].iter().cloned());
-            keys.push(contribution.key().clone());
+        let root = groups.find(index);
+        count += usize::from(index == root);
+        // A root's rank increases on its first union. A zero-rank root stands alone.
+        if groups.rank[root] != 0 {
+            members.entry(root).or_default().push(index);
         }
-        keys.sort();
-        let is_conflicting = conflicting.contains(&root) || identities.len() > 1;
-        let (identity, resolution) = if is_conflicting {
-            (None, SymbolResolution::Conflicting)
-        } else if let Some(identity) = identities.into_iter().next() {
-            (Some(identity), SymbolResolution::Established)
+    }
+    let mut records = Vec::with_capacity(count);
+    let mut records_by_contribution = BTreeMap::new();
+    for (root, &parent) in groups.parent.iter().enumerate() {
+        if root != parent {
+            continue;
+        }
+        let group = members.remove(&root);
+        let indexes = group
+            .as_deref()
+            .unwrap_or_else(|| std::slice::from_ref(&root));
+        let record = if let &[index] = indexes {
+            let (identity, resolution) =
+                record_identity(&anchors[index], conflicting.contains(&root));
+            SymbolRecord::singleton(
+                index_revision,
+                identity,
+                resolution,
+                contributions[index].key().clone(),
+            )?
         } else {
-            (None, SymbolResolution::Unresolved)
+            let mut identities = BTreeSet::new();
+            let mut keys = Vec::with_capacity(indexes.len());
+            for &index in indexes {
+                identities.extend(anchors[index].iter().cloned());
+                keys.push(contributions[index].key().clone());
+            }
+            keys.sort();
+            let (identity, resolution) = record_identity(&identities, conflicting.contains(&root));
+            SymbolRecord::new(index_revision, identity, resolution, keys)?
         };
-        let record = SymbolRecord::new(index_revision, identity, resolution, keys)?;
         let record_index = records.len();
         if let Some(ordinals) = ordinals.as_deref_mut() {
             ordinals.roots.push(root);
-            for index in indexes {
+            for &index in indexes {
                 ordinals.records[index] = record_index;
             }
         } else {
-            for index in indexes {
+            for &index in indexes {
                 records_by_contribution
                     .insert(contributions[index].key().reference().clone(), record_index);
             }
@@ -791,16 +988,30 @@ fn build_records(
     Ok((records, records_by_contribution))
 }
 
-fn normalize_edges(
+fn record_identity(
+    anchors: &BTreeSet<SymbolId>,
+    conflicting: bool,
+) -> (Option<SymbolId>, SymbolResolution) {
+    if conflicting || anchors.len() > 1 {
+        (None, SymbolResolution::Conflicting)
+    } else if let Some(identity) = anchors.first() {
+        (Some(identity.clone()), SymbolResolution::Established)
+    } else {
+        (None, SymbolResolution::Unresolved)
+    }
+}
+
+fn normalize_edges<'a, 'r>(
     index_revision: IndexRevision,
-    contributions: &[&Contribution],
-    records: &[SymbolRecord],
+    contributions: impl IntoIterator<Item = &'a Contribution>,
+    current_key: impl Fn(&Contribution) -> ContributionKey,
+    identity_at: impl Fn(usize) -> Option<&'r SymbolId>,
     record_position: impl Fn(&ContributionReference) -> Option<usize>,
     external: &dyn Fn(&ContributionReference) -> Option<SymbolId>,
 ) -> (Vec<NormalizedReference>, Vec<NormalizedEdge>) {
     let normalize_target = |target: &ContributionReference| {
         let identity = if let Some(index) = record_position(target) {
-            records.get(index).and_then(SymbolRecord::identity).cloned()
+            identity_at(index).cloned()
         } else {
             external(target)
         };
@@ -818,7 +1029,7 @@ fn normalize_edges(
                 .iter()
                 .map(|reference| NormalizedReference {
                     index_revision,
-                    source: contribution.key().clone(),
+                    source: current_key(contribution),
                     binding: reference.source().clone(),
                     role: reference.role(),
                     targets: reference.targets().iter().map(&normalize_target).collect(),
@@ -826,7 +1037,7 @@ fn normalize_edges(
         );
         edges.extend(contribution.edges().iter().map(|edge| NormalizedEdge {
             index_revision,
-            source: contribution.key().clone(),
+            source: current_key(contribution),
             kind: edge.kind(),
             target: normalize_target(edge.target()),
             derivation: edge.derivation(),
@@ -834,6 +1045,23 @@ fn normalize_edges(
         }));
     }
     (references, edges)
+}
+
+fn sort_candidates(candidates: &mut [AssociationCandidate]) {
+    candidates.sort_by(|left, right| {
+        (
+            left.source.provider(),
+            left.source.symbol(),
+            left.target.provider(),
+            left.target.symbol(),
+        )
+            .cmp(&(
+                right.source.provider(),
+                right.source.symbol(),
+                right.target.provider(),
+                right.target.symbol(),
+            ))
+    });
 }
 
 fn build_graph(input: GraphBuild<'_>) -> Result<NormalizedGraph, RiftError> {
@@ -859,24 +1087,12 @@ fn build_graph(input: GraphBuild<'_>) -> Result<NormalizedGraph, RiftError> {
         conflicting,
         ordinals.as_mut(),
     )?;
-    candidates.sort_by(|left, right| {
-        (
-            left.source.provider(),
-            left.source.symbol(),
-            left.target.provider(),
-            left.target.symbol(),
-        )
-            .cmp(&(
-                right.source.provider(),
-                right.source.symbol(),
-                right.target.provider(),
-                right.target.symbol(),
-            ))
-    });
+    sort_candidates(&mut candidates);
     let (references, edges) = normalize_edges(
         index_revision,
-        contributions,
-        &records,
+        contributions.iter().copied(),
+        |row| row.key().clone(),
+        |i| records.get(i).and_then(SymbolRecord::identity),
         |reference| match &ordinals {
             Some(ordinals) => ordinals.position(&publications, reference),
             None => records_by_contribution.get(reference).copied(),
@@ -889,10 +1105,11 @@ fn build_graph(input: GraphBuild<'_>) -> Result<NormalizedGraph, RiftError> {
         source_revision,
         tree_revision,
         publications,
-        records,
+        records: Records::dense(records),
         records_by_contribution,
         ordinals,
         group_work: ("full", 0),
+        carried_membership: None,
         candidates,
         references,
         edges,
@@ -1060,6 +1277,18 @@ impl get_size2::GetSize for NormalizedGraph {
         if let Some(ordinals) = &self.ordinals {
             bytes = bytes.saturating_add(ordinals.retained_bytes());
         }
+        if let Some(membership) = &self.carried_membership {
+            let (used, next) =
+                get_size2::GetSize::get_heap_size_with_tracker(&membership.moved_units, tracker);
+            bytes = bytes.saturating_add(used);
+            tracker = next;
+            let publication = &membership.publication;
+            if publication.strong_count() == 0 && tracker.track(publication.as_ptr().cast::<()>()) {
+                bytes = bytes.saturating_add(
+                    std::mem::size_of::<PublicationSet>() + 2 * std::mem::size_of::<usize>(),
+                );
+            }
+        }
         let (field, next) = rift_protocol::retained_arc_material(
             &self.publications,
             tracker,
@@ -1067,7 +1296,7 @@ impl get_size2::GetSize for NormalizedGraph {
         );
         bytes = bytes.saturating_add(field);
         tracker = next;
-        let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.records, tracker);
+        let (field, next) = self.records.retained(tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
         let (field, next) =
@@ -1351,6 +1580,80 @@ mod tests {
             Some("rift://symbol/local/rust/app#Retained"),
         ));
         publications(vec![publication("syntax", revision, rows)])
+    }
+
+    #[test]
+    fn carried_record_point_reads_keep_current_keys_without_materializing_the_slice() {
+        let root = normalize(&moving_publication(1, None, false), 1, None);
+        let changed = |revision| {
+            moving_publication(
+                revision,
+                Some(("rift://symbol/local/rust/app#Marker", 150)),
+                false,
+            )
+        };
+        let first = normalize(&changed(2), 2, Some(&root));
+        assert!(first.records.borrowed_layout());
+        let next = normalize(&changed(3), 3, Some(&first));
+        let fresh = normalize(&changed(3), 3, None);
+        assert!(next.records.borrowed_layout());
+        assert!(get_size2::GetSize::get_heap_size(&next) > 0);
+        assert!(next.records.borrowed_layout());
+        assert_eq!(next.record_count(), fresh.record_count());
+        for (i, expected) in fresh.records().iter().enumerate() {
+            let current = next.record_at(i).expect("present current record");
+            assert_eq!(current.as_ref(), expected);
+            assert_eq!(
+                next.record_assembles_facts(i),
+                crate::SymbolAssembler::assembles_facts(&fresh, expected)
+            );
+            assert_eq!(
+                next.record_state(i),
+                Some((expected.resolution(), expected.identity()))
+            );
+            assert!(
+                current
+                    .contributions()
+                    .iter()
+                    .all(|key| key.publication() == provider_revision(3))
+            );
+            assert!(
+                next.record_contributions(i)
+                    .eq(fresh.record_contributions(i))
+            );
+        }
+        assert!(!next.record_assembles_facts(next.record_count()));
+        assert!(next.record_at(next.record_count()).is_none());
+        assert!(next.record_state(next.record_count()).is_none());
+        assert!(next.records.borrowed_layout());
+        assert!(first.records.borrowed_layout());
+        let marker = reference("syntax", "marker");
+        assert!(next.identity_for(&marker).is_some());
+        assert!(next.records.borrowed_layout());
+        std::thread::scope(|scope| {
+            let left = scope.spawn(|| next.records());
+            let right = scope.spawn(|| next.records());
+            assert!(std::ptr::eq(
+                left.join().expect("first read"),
+                right.join().expect("second read")
+            ));
+        });
+        assert_eq!(next.records(), fresh.records());
+        let position = next.record_position_for(&marker).expect("marker position");
+        assert!(std::ptr::eq(
+            next.records()
+                .get(position)
+                .expect("current record position"),
+            next.record_for(&marker).expect("marker record")
+        ));
+        assert!(first.records.borrowed_layout());
+        let restored = normalize(&moving_publication(4, None, false), 4, Some(&next));
+        assert!(restored.records.borrowed_layout());
+        assert!(restored.record_position_for(&marker).is_none());
+        assert_eq!(
+            restored.records(),
+            normalize(&moving_publication(4, None, false), 4, None).records()
+        );
     }
 
     #[test]

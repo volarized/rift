@@ -67,14 +67,11 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<(StaticOccurrence, Option<StaticOccurrence>)> {
         let owner = file.target_at(import.owner_name)?;
-        let [checked_owner] = file
-            .by_qualified_name
-            .get(owner.symbol.qualified_name.as_str())?
-            .as_slice()
-        else {
+        let mut owners = file.named(owner.symbol.qualified_name.as_str());
+        let (Some(checked_owner), None) = (owners.next(), owners.next()) else {
             return None;
         };
-        if !std::ptr::eq(*checked_owner, owner.symbol)
+        if !std::ptr::eq(checked_owner, owner.symbol)
             || owner.symbol.syntax_element_kind != Some(import.owner_kind)
         {
             return None;

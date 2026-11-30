@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rift_core::ProjectPath;
 use rift_index::{DatabaseName, DatabasePool, DatabaseReadings, LazyDatabase, WorkspaceDatabase};
 use rift_index::{
-    LexicalChange, LexicalIndexLimits, LexicalSearchIndex, PatternCandidates, RevisionScoped,
-    StoredVector, TrigramBatch, VectorStore,
+    LexicalChange, LexicalIndexLimits, LexicalRanking, LexicalSearchIndex, PatternCandidates,
+    RevisionScoped, StoredVector, TrigramBatch, VectorStore,
 };
 use rift_ranking::{
     BodyTerms, DocumentIdentity, DocumentLocation, FieldSet, FileRowFrequencies, IndexDocument,
@@ -878,7 +878,6 @@ impl SearchIndex {
         limit: u32,
         path: Option<&ProjectPath>,
     ) -> Result<RevisionScoped<StoreRanking>, RiftError> {
-        let scan = self.vector_scan(tree_revision);
         let lexical = match self
             .lexical
             .search_with_path(tree_revision, query, phase, limit, path)
@@ -890,12 +889,25 @@ impl SearchIndex {
             }
             RevisionScoped::NoRevision => return Ok(RevisionScoped::NoRevision),
         };
+        self.rank_with_lexical(tree_revision, query, phase, lexical)
+            .await
+            .map(RevisionScoped::Matched)
+    }
+
+    /// Completes a ranking using the lexical result of the same captured tree.
+    ///
+    /// # Errors
+    /// Returns an error when the vector tier cannot embed the query.
+    pub async fn rank_with_lexical(
+        &self,
+        tree_revision: &str,
+        query: &ParsedQuery,
+        phase: QueryPhase,
+        lexical: LexicalRanking,
+    ) -> Result<StoreRanking, RiftError> {
+        let scan = self.vector_scan(tree_revision);
         if query.is_empty() {
-            return Ok(RevisionScoped::Matched(StoreRanking::new(
-                Vec::new(),
-                None,
-                scan.readiness,
-            )));
+            return Ok(StoreRanking::new(Vec::new(), None, scan.readiness));
         }
         let lexical_truncated_at = lexical.truncated_at();
         let mut inputs = vec![lexical.into_input()];
@@ -905,11 +917,11 @@ impl SearchIndex {
                 None => RankingInput::unanswered(RankingInputKind::Vector),
             });
         }
-        Ok(RevisionScoped::Matched(StoreRanking {
+        Ok(StoreRanking {
             inputs,
             lexical_truncated_at,
             readiness: scan.readiness,
-        }))
+        })
     }
 
     /// How far the last embedding pass got.
