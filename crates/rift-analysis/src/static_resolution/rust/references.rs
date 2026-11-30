@@ -92,7 +92,7 @@ impl<'source> Index<'source> {
             }
             let range = reference.target;
             if reference.role == ReferenceRole::Type
-                && let Some(target) = self.rust.edge_type_target(file, range, work)
+                && let Some(target) = self.rust().edge_type_target(file, range, work)
                 && let Some(mut occurrence) =
                     self.occurrence(file, range, range, ReferenceRole::Type, target)
                 && self.rust_shared_owner(file, range, &mut occurrence)
@@ -413,7 +413,7 @@ impl<'source> Index<'source> {
                     || file.conditional(range, work)
                     || file.blocked(range.start, work)
                     || self
-                        .rust
+                        .rust()
                         .module(file, range.start, work)
                         .and_then(|module| module.first())
                         != Some(crate_name)
@@ -465,14 +465,16 @@ impl<'source> Index<'source> {
                 {
                     continue;
                 }
-                let Some(path) = self.rust.absolute_path(file, range.start, &["super"], work)
+                let Some(path) = self
+                    .rust()
+                    .absolute_path(file, range.start, &["super"], work)
                 else {
                     continue;
                 };
                 let target = root
                     .filter(|target| target.file.placement.module_path() == path)
                     .or_else(|| {
-                        self.rust
+                        self.rust()
                             .lookup(file, range.start, &path, Namespace::Type, work)
                             .filter(|target| {
                                 target.symbol.kind == "module"
@@ -539,11 +541,11 @@ impl<'source> Index<'source> {
             if !prefix.iter().all(|_| work.charge()) {
                 return;
             }
-            let Some(path) = self.rust.absolute_path(file, position, prefix, work) else {
+            let Some(path) = self.rust().absolute_path(file, position, prefix, work) else {
                 continue;
             };
             let Some(target) = self
-                .rust
+                .rust()
                 .lookup(file, position, &path, Namespace::Type, work)
                 .filter(|target| qualifier_kind(*target))
                 .or_else(|| {
@@ -627,10 +629,10 @@ impl<'source> Index<'source> {
                 return None;
             }
             let Some(target) = self
-                .rust
+                .rust()
                 .resolved_path(file, position, prefix, work)
                 .and_then(|path| {
-                    self.rust
+                    self.rust()
                         .lookup(file, position, &path, Namespace::Type, work)
                 })
                 .filter(|target| qualifier_kind(*target))
@@ -676,9 +678,9 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<StaticOccurrence> {
         let target = if reference.role == ReferenceRole::Type {
-            self.rust.edge_type_target(file, reference.target, work)
+            self.rust().edge_type_target(file, reference.target, work)
         } else {
-            self.rust
+            self.rust()
                 .access(file, reference.target, work)
                 .filter(|target| {
                     reference.role != ReferenceRole::Write
@@ -729,7 +731,7 @@ impl<'source> Index<'source> {
                     .is_ok())
                 || file.conditional(reference.target, work)
                 || self
-                    .rust
+                    .rust()
                     .module(file, reference.target.start, work)
                     .is_none()
             {
@@ -764,7 +766,7 @@ impl<'source> Index<'source> {
             }
             if file.conditional(symbol.item_range, work)
                 || self
-                    .rust
+                    .rust()
                     .module(file, symbol.item_range.start, work)
                     .is_none()
             {
@@ -775,11 +777,11 @@ impl<'source> Index<'source> {
                 symbol,
             };
             let range = symbol.name_range.unwrap_or(symbol.item_range);
-            if let Some(parent) = self.rust.container(file, symbol, work) {
+            if let Some(parent) = self.rust().container(file, symbol, work) {
                 result.record(self.rust_edge(file, range, EdgeKind::Contains, parent, target));
             }
             if symbol.kinds.contains(&SymbolKind::Callable)
-                && let Some(base) = self.rust.trait_member(file, symbol, work)
+                && let Some(base) = self.rust().trait_member(file, symbol, work)
             {
                 result.record(self.rust_edge(file, range, EdgeKind::Overrides, target, base));
             }
@@ -789,9 +791,9 @@ impl<'source> Index<'source> {
                 return;
             }
             let target = if imported.glob {
-                self.rust.import(file, imported.range, work)
+                self.rust().import(file, imported.range, work)
             } else {
-                self.rust.written_import(file, imported.range, work)
+                self.rust().written_import(file, imported.range, work)
             };
             let occurrence = target
                 .and_then(|target| self.rust_import_occurrence(file, imported.range, target, work));
@@ -828,7 +830,7 @@ impl<'source> Index<'source> {
         if imported.scope == scope {
             return file.document.placement.module().cloned();
         }
-        let source = self.rust.import_source(file, range, work)?;
+        let source = self.rust().import_source(file, range, work)?;
         let source = self.occurrence(file, range, range, ReferenceRole::Import, source)?;
         match source.target {
             rift_provider::NormalizedTarget::Symbol(from) => Some(from),

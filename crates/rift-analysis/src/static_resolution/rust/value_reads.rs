@@ -120,12 +120,12 @@ impl<'source> Index<'source> {
                 Some(Binding::Found(binding)) if binding.kind == StaticBindingKind::Local => {
                     // Declarations inside initializers sometimes have the same stored name
                     // as module items, but their lexical bounds still stop at the block.
-                    if self.rust.module_scope(file, position, work) != Some(binding.scope) {
+                    if self.rust().module_scope(file, position, work) != Some(binding.scope) {
                         continue;
                     }
                     let Some(value) = file.target_at(binding.name).filter(|target| {
                         file.is_module_item(target.symbol)
-                            && self.rust.available(*target)
+                            && self.rust().available(*target)
                             && !file.conditional(target.symbol.item_range, work)
                     }) else {
                         continue;
@@ -145,7 +145,9 @@ impl<'source> Index<'source> {
                 {
                     continue;
                 }
-                _ => self.rust.value_read_target(file, read, &parts, bare, work),
+                _ => self
+                    .rust()
+                    .value_read_target(file, read, &parts, bare, work),
             };
             let occurrence = target.and_then(|target| {
                 let terminal = text.as_bytes().subslice_range(parts.last()?.as_bytes())?;

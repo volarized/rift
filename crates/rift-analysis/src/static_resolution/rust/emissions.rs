@@ -134,6 +134,10 @@ impl Emissions {
         self.files.is_empty()
     }
 
+    pub(in crate::static_resolution) fn len(&self) -> usize {
+        self.files.len()
+    }
+
     pub(in crate::static_resolution) fn bytes(&self) -> usize {
         (size_of::<Self>() + 2 * size_of::<usize>())
             .saturating_add(self.rows_bytes)
