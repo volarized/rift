@@ -115,6 +115,13 @@ path = "junit.xml"
 inherits = "ci"
 global-timeout = "900s"
 
+# The windows-11-arm runner summed 1918.5 s of test time for 6985 of 6996 tests
+# (CI run 46468306529) over 4 test threads: 480 s, the whole `ci` bound, before the
+# last tests started. Its bound is that 480 s and a third more for the suite to grow.
+[profile.ci-windows-arm]
+inherits = "ci"
+global-timeout = "640s"
+
 [profile.corpus]
 test-threads = 1
 global-timeout = "19m"
