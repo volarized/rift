@@ -39,12 +39,21 @@ pub struct GenerationEntry {
     pub bytes: usize,
     /// Executable state of the admitted path.
     pub executable: bool,
-    /// Digest of the derived lexical payload.
-    pub lexical: Option<FileDigest>,
+    /// Whether the path carries a lexical projection.
+    pub lexical: bool,
     /// File classification and framework inputs used to derive the lexical payload.
     pub lexical_context: Option<FileDigest>,
-    /// Digest of the derived semantic payload.
-    pub semantic: Option<FileDigest>,
+    /// Whether the path carries semantic replay facts.
+    pub semantic: bool,
+}
+
+/// Bounds a repository generation's lexical projections are derived and published under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepositoryLexicalBounds {
+    /// Content bytes one lexical unit may carry before it is left out.
+    pub unit_bytes_max: usize,
+    /// Lexical units one generation may serve, `[search.lexical] units_max`.
+    pub units_max: u32,
 }
 
 /// Captured source and derived projections for one added or replaced path.
@@ -86,8 +95,8 @@ pub struct StoredFile {
     pub source: String,
     /// Executable state.
     pub executable: bool,
-    /// Derived lexical facts.
-    pub lexical: Option<Vec<u8>>,
+    /// Whether the path carries a lexical projection.
+    pub lexical: bool,
     /// Derived semantic facts.
     pub semantic: Option<Vec<u8>>,
 }
@@ -136,6 +145,7 @@ impl Location {
 #[derive(Debug, Clone)]
 pub struct RepositoryView {
     store: Arc<RepositoryContent>,
+    units_max: Option<u32>,
     common: Arc<Path>,
     scope: [u8; 32],
     registration: [u8; 16],
@@ -169,10 +179,21 @@ impl RepositoryView {
         let registration = registration(&location.directory, &store)?;
         Ok(Self {
             store,
+            units_max: None,
             common: Arc::clone(&location.common),
             scope: scope.finalize().into(),
             registration,
         })
+    }
+
+    /// This view with publications refused once a generation serves more than `units_max`
+    /// lexical units.
+    #[must_use]
+    pub fn with_units_max(&self, units_max: u32) -> Self {
+        Self {
+            units_max: Some(units_max),
+            ..self.clone()
+        }
     }
 
     /// Serializes default-branch window selection and retention across this scope's worktrees.

@@ -7,7 +7,7 @@ use rusqlite::{OptionalExtension as _, Row, params};
 
 use super::{GenerationEntry, RepositoryView, StoredFile};
 
-const ANCESTORS: &str = "WITH RECURSIVE ancestors(id,depth) AS (
+pub(super) const ANCESTORS: &str = "WITH RECURSIVE ancestors(id,depth) AS (
     VALUES(?1,0) UNION ALL SELECT g.parent, a.depth+1 FROM ancestors a
     JOIN repo_generations g ON g.id=a.id WHERE g.parent IS NOT NULL)";
 
@@ -27,7 +27,7 @@ impl RepositoryView {
             let mut lookup = db.prepare_cached(
                 "SELECT b.bytes FROM repo_paths p
                  JOIN repo_generations g ON g.id=p.generation
-                 JOIN repo_payloads b ON b.digest=p.semantic
+                 JOIN repo_semantic b ON b.id=p.semantic
                  WHERE p.path=?1 AND p.source=?2 AND p.semantic IS NOT NULL AND g.scope=?3
                  ORDER BY p.generation DESC LIMIT 1",
             )?;
@@ -55,9 +55,8 @@ impl RepositoryView {
             let sql=format!("{ANCESTORS}, picked AS (
                 SELECT p.* FROM ancestors a JOIN repo_paths p ON p.generation=a.id
                 WHERE p.path=?2 ORDER BY depth LIMIT 1)
-                SELECT CAST(s.bytes AS TEXT),p.executable,l.bytes,m.bytes FROM picked p
-                JOIN repo_payloads s ON s.digest=p.source
-                LEFT JOIN repo_payloads l ON l.digest=p.lexical LEFT JOIN repo_payloads m ON m.digest=p.semantic");
+                SELECT CAST(s.bytes AS TEXT),p.executable,p.lexical IS NOT NULL,m.bytes FROM picked p
+                JOIN repo_payloads s ON s.digest=p.source LEFT JOIN repo_semantic m ON m.id=p.semantic");
             let value=tx.query_row(&sql,params![generation,path.as_str()],|row| Ok(StoredFile{
                 source:row.get(0)?,executable:row.get(1)?,lexical:row.get(2)?,semantic:row.get(3)?,
             })).optional()?;
@@ -81,7 +80,7 @@ impl RepositoryView {
             let sql=format!("{ANCESTORS}, ranked AS (
                 SELECT p.*,row_number() OVER (PARTITION BY path ORDER BY depth) AS rank FROM ancestors a
                 JOIN repo_paths p ON p.generation=a.id)
-                SELECT ranked.path,source,executable,lexical,semantic,length(b.bytes),lex.context
+                SELECT ranked.path,source,executable,lexical IS NOT NULL,semantic IS NOT NULL,length(b.bytes),lex.context
                 FROM ranked JOIN repo_payloads b ON b.digest=source
                 LEFT JOIN repo_lexical_contexts lex ON lex.generation=ranked.generation AND lex.path=ranked.path
                 WHERE rank=1 LIMIT ?2");
@@ -107,14 +106,10 @@ fn entry(row: &Row<'_>) -> rusqlite::Result<GenerationEntry> {
         digest: FileDigest::from_bytes(row.get(1)?),
         executable: row.get(2)?,
         bytes: usize::try_from(row.get::<_, i64>(5)?).map_err(|_| rusqlite::Error::InvalidQuery)?,
-        lexical: row
-            .get::<_, Option<[u8; 32]>>(3)?
-            .map(FileDigest::from_bytes),
+        lexical: row.get(3)?,
         lexical_context: row
             .get::<_, Option<[u8; 32]>>(6)?
             .map(FileDigest::from_bytes),
-        semantic: row
-            .get::<_, Option<[u8; 32]>>(4)?
-            .map(FileDigest::from_bytes),
+        semantic: row.get(4)?,
     })
 }

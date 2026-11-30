@@ -46,6 +46,19 @@ fn lexical_projection<'a>(
     }
 }
 
+/// Publishes `changes` on `head` with staged lexical rows, refusing a conflict.
+fn staged(
+    view: &RepositoryView,
+    head: Option<i64>,
+    revision: &str,
+    changes: &[GenerationChange<'_>],
+) -> Result<crate::repository_generation::GenerationHead, Box<dyn std::error::Error>> {
+    match view.publish_with(head, head, revision, None, changes, mark_ready)? {
+        PublishResult::Published(published) => Ok(published),
+        PublishResult::Conflict => Err(format!("{revision} conflicted").into()),
+    }
+}
+
 fn native(
     records: &[&LexicalDocumentRecord],
     query: &ParsedQuery,
@@ -177,11 +190,7 @@ fn selected_generation_matches_native_fts5_scores_fields_limits_and_frequencies(
         .zip(&encoded)
         .map(|(path, bytes)| lexical_projection(path, "source", bytes))
         .collect::<Vec<_>>();
-    let PublishResult::Published(base) =
-        view.publish_with(None, None, "base", None, &changes, stage)?
-    else {
-        panic!("base conflict")
-    };
+    let base = staged(&view, None, "base", &changes)?;
     let edited = document("b.ts", "new beta beta", "alpha");
     let replacement = serde_json::to_vec(&[&edited])?;
     let delta = [
@@ -191,11 +200,7 @@ fn selected_generation_matches_native_fts5_scores_fields_limits_and_frequencies(
             file: None,
         },
     ];
-    let PublishResult::Published(after) =
-        view.publish_with(Some(base.id), Some(base.id), "edit", None, &delta, stage)?
-    else {
-        panic!("edit conflict")
-    };
+    let after = staged(&view, Some(base.id), "edit", &delta)?;
     for (generation, items) in [
         (base.id, original.iter().collect::<Vec<_>>()),
         (
@@ -222,23 +227,14 @@ fn selected_generation_matches_native_fts5_scores_fields_limits_and_frequencies(
         (4, 1, 1, 1)
     );
     // A republished projection adds membership only. A corrupt replacement rolls back its head.
-    let PublishResult::Published(reused) = view.publish_with(
-        Some(after.id),
-        Some(after.id),
-        "reuse",
-        None,
-        &changes[..1],
-        stage,
-    )?
-    else {
-        panic!("reuse conflict")
-    };
+    let reused = staged(&view, Some(after.id), "reuse", &changes[..1])?;
     let projection_count = view.read("test count", |db| {
         db.query_row("SELECT count(*) FROM repo_lexical_projections", [], |r| {
             r.get::<_, i64>(0)
         })
     })?;
-    assert_eq!(projection_count, 6);
+    // A republished path writes its own projection row.
+    assert_eq!(projection_count, 7);
     assert!(
         view.publish_with(
             Some(reused.id),
@@ -246,7 +242,7 @@ fn selected_generation_matches_native_fts5_scores_fields_limits_and_frequencies(
             "broken",
             None,
             &[lexical_projection(&paths[0], "invalid", b"?")],
-            stage
+            mark_ready
         )
         .is_err()
     );
@@ -255,7 +251,7 @@ fn selected_generation_matches_native_fts5_scores_fields_limits_and_frequencies(
 }
 
 #[test]
-fn trigram_ranges_and_shared_empty_projections_follow_membership_and_compaction() -> TestResult {
+fn trigram_ranges_and_empty_projections_follow_membership_and_compaction() -> TestResult {
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let view = WorkspaceContentCache::default()
@@ -283,11 +279,7 @@ fn trigram_ranges_and_shared_empty_projections_follow_membership_and_compaction(
         .into_iter()
         .map(|(path, bytes)| lexical_projection(path, "source", bytes))
         .collect::<Vec<_>>();
-    let PublishResult::Published(base) =
-        view.publish_with(None, None, "base", None, &changes, stage)?
-    else {
-        panic!("base conflict")
-    };
+    let base = staged(&view, None, "base", &changes)?;
     let all = rift_ranking::Prefilter::All(
         ["one", "two"]
             .into_iter()
@@ -325,11 +317,7 @@ fn trigram_ranges_and_shared_empty_projections_follow_membership_and_compaction(
         path: &b,
         file: None,
     }];
-    let PublishResult::Published(head) =
-        view.publish_with(Some(base.id), Some(base.id), "edit", None, &edit, stage)?
-    else {
-        panic!("edit conflict")
-    };
+    let head = staged(&view, Some(base.id), "edit", &edit)?;
     assert!(
         view.pattern_candidates(head.id, &all, true, 0)?
             .candidates()
@@ -345,7 +333,7 @@ fn trigram_ranges_and_shared_empty_projections_follow_membership_and_compaction(
             "bad path",
             None,
             &wrong,
-            stage
+            mark_ready
         )
         .is_err()
     );
@@ -353,7 +341,8 @@ fn trigram_ranges_and_shared_empty_projections_follow_membership_and_compaction(
     let counts=view.read("count surviving rows",|db|{
         db.query_row("SELECT (SELECT count(*) FROM repo_lexical_projections),(SELECT count(*) FROM repo_lexical_documents),(SELECT count(*) FROM repo_lexical_fts),(SELECT count(*) FROM repo_lexical_trigram)",[],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?)))
     })?;
-    assert_eq!(counts, (2, 2, 2, 2));
+    // Each live path keeps its own projection, an empty one included.
+    assert_eq!(counts, (3, 2, 2, 2));
     assert_eq!(view.pattern_candidates(head.id, &all, false, 2)?, cross);
     Ok(())
 }
@@ -381,7 +370,7 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
             }),
         }];
         let PublishResult::Published(head) =
-            view.publish_with(expected, expected, text, None, &changes, stage)?
+            view.publish_with(expected, expected, text, None, &changes, mark_ready)?
         else {
             return Err("unexpected conflict".into());
         };
@@ -434,7 +423,7 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
 }
 
 #[test]
-fn shared_postings_keep_each_generations_exact_document_range() -> TestResult {
+fn each_generation_keeps_its_exact_document_range_through_compaction() -> TestResult {
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let view = WorkspaceContentCache::default()
@@ -459,7 +448,7 @@ fn shared_postings_keep_each_generations_exact_document_range() -> TestResult {
             }),
         }];
         let PublishResult::Published(head) =
-            view.publish_with(expected, expected, revision, None, &changes, stage)?
+            view.publish_with(expected, expected, revision, None, &changes, mark_ready)?
         else {
             return Err("unexpected conflict".into());
         };
@@ -470,7 +459,7 @@ fn shared_postings_keep_each_generations_exact_document_range() -> TestResult {
     let after = publish(Some(before), "after", 4)?;
     let current = view.pin_generation(after)?;
     let counts = || {
-        view.read("count shared postings", |db| {
+        view.read("count document postings", |db| {
             db.query_row(
                 "SELECT (SELECT count(*) FROM repo_lexical_documents),
                         (SELECT count(*) FROM repo_lexical_fts),
@@ -486,7 +475,9 @@ fn shared_postings_keep_each_generations_exact_document_range() -> TestResult {
             )
         })
     };
-    assert_eq!(counts()?, (2, 1, 1));
+    // Each generation's projection owns its document and postings until compaction folds
+    // the earlier generation.
+    assert_eq!(counts()?, (2, 2, 2));
     assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
     assert_eq!(counts()?, (1, 1, 1));
     let query = ParsedQuery::parse("searchable")?;
@@ -507,5 +498,67 @@ fn shared_postings_keep_each_generations_exact_document_range() -> TestResult {
         let rows = snapshot.pattern_candidates(&filter, true, 1)?;
         assert_eq!(rows.candidates()[0].spans(), &[range]);
     }
+    Ok(())
+}
+
+#[test]
+fn a_generation_past_units_max_is_refused_and_a_removal_frees_its_units() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = WorkspaceContentCache::default()
+        .for_workspace(tmp.path())?
+        .repository_view(&SymbolOwner::Local, "p")?
+        .ok_or("missing repository")?
+        .with_units_max(1);
+    let a = ProjectPath::new("a.txt")?;
+    let b = ProjectPath::new("b.txt")?;
+    let one = |path: &ProjectPath, text: &str| {
+        serde_json::to_vec(&[document(path.as_str(), text, "doc")])
+    };
+    let (a_bytes, b_bytes) = (one(&a, "alpha")?, one(&b, "beta")?);
+    let PublishResult::Published(base) = view.publish_with(
+        None,
+        None,
+        "base",
+        None,
+        &[lexical_projection(&a, "alpha", &a_bytes)],
+        mark_ready,
+    )?
+    else {
+        panic!("base conflict")
+    };
+    let refused = view
+        .publish_with(
+            Some(base.id),
+            Some(base.id),
+            "over",
+            None,
+            &[lexical_projection(&b, "beta", &b_bytes)],
+            mark_ready,
+        )
+        .expect_err("a second unit passes the bound");
+    assert_eq!(
+        refused.slug(),
+        rift_error::errors::index::lexical_unit_limit::SLUG
+    );
+    assert_eq!(view.head()?, Some(base.clone()));
+    let replaced = [
+        GenerationChange {
+            path: &a,
+            file: None,
+        },
+        lexical_projection(&b, "beta", &b_bytes),
+    ];
+    assert!(matches!(
+        view.publish_with(
+            Some(base.id),
+            Some(base.id),
+            "moved",
+            None,
+            &replaced,
+            mark_ready
+        )?,
+        PublishResult::Published(_)
+    ));
     Ok(())
 }

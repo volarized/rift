@@ -3,34 +3,22 @@ use std::sync::PoisonError;
 
 use rift_core::FileDigest;
 use rift_error::RiftError;
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
-use sha2::{Digest as _, Sha256};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 
-use super::{
-    GenerationChange, GenerationFile, GenerationHead, PublishResult, RepositoryView, field,
-};
+use super::{GenerationChange, GenerationFile, GenerationHead, PublishResult, RepositoryView};
 use crate::repository_content::{open_connection, storage_error};
 
 struct File<'a> {
     source: Option<FileDigest>,
-    lexical: Option<FileDigest>,
-    semantic: Option<FileDigest>,
     payload: Option<GenerationFile<'a>>,
 }
 
 struct Delta<'a> {
     paths: BTreeMap<&'a str, File<'a>>,
-    request: [u8; 32],
 }
 
 impl<'a> Delta<'a> {
-    fn new(
-        view: &RepositoryView,
-        base: Option<i64>,
-        revision: &str,
-        commit: Option<&str>,
-        changes: &[GenerationChange<'a>],
-    ) -> Result<Self, RiftError> {
+    fn new(view: &RepositoryView, changes: &[GenerationChange<'a>]) -> Result<Self, RiftError> {
         let mut paths = BTreeMap::new();
         for change in changes {
             let file = File {
@@ -38,12 +26,6 @@ impl<'a> Delta<'a> {
                     file.source_digest
                         .unwrap_or_else(|| FileDigest::of(file.source.as_bytes()))
                 }),
-                lexical: change
-                    .file
-                    .and_then(|file| file.lexical.map(FileDigest::of)),
-                semantic: change
-                    .file
-                    .and_then(|file| file.semantic.map(FileDigest::of)),
                 payload: change.file,
             };
             if paths.insert(change.path.as_str(), file).is_some() {
@@ -54,80 +36,93 @@ impl<'a> Delta<'a> {
                 ));
             }
         }
-        let mut hash = Sha256::new();
-        field(&mut hash, revision.as_bytes());
-        hash.update(base.unwrap_or_default().to_le_bytes());
-        hash.update([u8::from(commit.is_some())]);
-        field(&mut hash, commit.unwrap_or_default().as_bytes());
-        for (path, file) in &paths {
-            field(&mut hash, path.as_bytes());
-            hash.update([u8::from(file.payload.is_some_and(|file| file.executable))]);
-            for digest in [
-                file.source,
-                file.lexical,
-                file.semantic,
-                file.payload.and_then(|value| value.lexical_context),
-            ] {
-                hash.update([u8::from(digest.is_some())]);
-                if let Some(digest) = digest {
-                    hash.update(digest.as_bytes());
-                }
-            }
-        }
-        Ok(Self {
-            paths,
-            request: hash.finalize().into(),
-        })
+        Ok(Self { paths })
     }
 
-    fn write(&self, tx: &Transaction<'_>, generation: i64) -> rusqlite::Result<()> {
+    /// Writes this delta's rows and answers the change in lexical units it makes against
+    /// `base`.
+    fn write(
+        &self,
+        tx: &Transaction<'_>,
+        generation: i64,
+        base: Option<i64>,
+    ) -> rusqlite::Result<i64> {
         rift_tracing::traced!(
             component = "index",
             operation = "index.repository_payload_write",
-            { self.write_payloads(tx) }
+            { self.write_sources(tx) }
         )?;
         let mut change = tx.prepare_cached("INSERT INTO repo_paths(generation,path,source,executable,lexical,semantic) VALUES(?1,?2,?3,?4,?5,?6)")?;
         let mut lexical_context = tx.prepare_cached(
             "INSERT INTO repo_lexical_contexts(generation,path,context) VALUES(?1,?2,?3)",
         )?;
+        let mut semantic = tx.prepare_cached("INSERT INTO repo_semantic(bytes) VALUES(?1)")?;
+        let mut replaced = tx.prepare_cached(&format!(
+            "{} SELECT coalesce(v.documents,0) FROM ancestors a
+             JOIN repo_paths p ON p.generation=a.id AND p.path=?2
+             LEFT JOIN repo_lexical_projections v ON v.id=p.lexical ORDER BY a.depth LIMIT 1",
+            super::read::ANCESTORS
+        ))?;
+        let mut projections = None;
+        let mut documents = 0i64;
         for (path, file) in &self.paths {
+            if let Some(base) = base {
+                documents -= replaced
+                    .query_row(params![base, path], |row| row.get::<_, i64>(0))
+                    .optional()?
+                    .unwrap_or(0);
+            }
+            let lexical = match file.payload.and_then(|value| value.lexical) {
+                Some(bytes) => {
+                    let writer = match &mut projections {
+                        Some(writer) => writer,
+                        None => projections
+                            .insert(crate::repository_lexical::ProjectionWriter::new(tx)?),
+                    };
+                    let (projection, count) = writer.stage(path, bytes)?;
+                    documents += count;
+                    Some(projection)
+                }
+                None => None,
+            };
+            let semantic = match file.payload.and_then(|value| value.semantic) {
+                Some(bytes) => {
+                    semantic.execute([bytes])?;
+                    Some(tx.last_insert_rowid())
+                }
+                None => None,
+            };
             change.execute(params![
                 generation,
                 path,
                 file.source.as_ref().map(FileDigest::as_bytes),
                 file.payload.is_some_and(|file| file.executable),
-                file.lexical.as_ref().map(FileDigest::as_bytes),
-                file.semantic.as_ref().map(FileDigest::as_bytes)
+                lexical,
+                semantic
             ])?;
             if let Some(context) = file.payload.and_then(|value| value.lexical_context) {
                 lexical_context.execute(params![generation, path, context.as_bytes()])?;
             }
         }
-        Ok(())
+        Ok(documents)
     }
 
-    fn write_payloads(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    // Source bytes are keyed by the content digest the capture already holds, so worktrees
+    // that hold the same file share one copy.
+    fn write_sources(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
         const LARGE_PAYLOAD_BYTES: usize = 64 * 1024;
         let mut present = tx.prepare_cached("SELECT 1 FROM repo_payloads WHERE digest=?1")?;
         let mut put = tx.prepare_cached(
             "INSERT INTO repo_payloads(digest,bytes) VALUES(?1,?2) ON CONFLICT(digest) DO NOTHING",
         )?;
-        let mut payloads = BTreeMap::new();
+        let mut sources = BTreeMap::new();
         for file in self.paths.values() {
-            if let Some(value) = file.payload {
-                for (digest, bytes) in [
-                    (file.source, Some(value.source.as_bytes())),
-                    (file.lexical, value.lexical),
-                    (file.semantic, value.semantic),
-                ] {
-                    if let Some((digest, bytes)) = digest.zip(bytes) {
-                        payloads.entry(digest).or_insert(bytes);
-                    }
-                }
+            if let Some((digest, value)) = file.source.zip(file.payload) {
+                sources.entry(digest).or_insert(value.source.as_bytes());
             }
         }
         // Digest order follows the primary key, keeping nearby writes on the same pages.
-        for (digest, bytes) in payloads {
+        for (digest, bytes) in sources {
             if bytes.len() < LARGE_PAYLOAD_BYTES || !present.exists([digest.as_bytes()])? {
                 put.execute(params![digest.as_bytes(), bytes])?;
             }
@@ -167,16 +162,18 @@ impl RepositoryView {
         changes: &[GenerationChange<'_>],
         apply: impl FnOnce(&Transaction<'_>, i64) -> rusqlite::Result<()>,
     ) -> Result<PublishResult, RiftError> {
-        let delta = Delta::new(self, base, revision, commit, changes)?;
+        let delta = Delta::new(self, changes)?;
         self.transaction("publish checkout generation", |tx| {
             let current = self.current(tx)?;
             if let Some(head) = &current {
-                let already: bool = tx.query_row(
-                    "SELECT request=?2 FROM repo_generations WHERE id=?1",
-                    params![head.id, delta.request],
+                // The revision folds every published file, so a head with the same revision,
+                // parent and commit already holds this publication.
+                let parent: Option<i64> = tx.query_row(
+                    "SELECT parent FROM repo_generations WHERE id=?1",
+                    [head.id],
                     |row| row.get(0),
                 )?;
-                if already {
+                if head.revision == revision && head.commit.as_deref() == commit && parent == base {
                     return Ok(PublishResult::Published(head.clone()));
                 }
             }
@@ -214,7 +211,7 @@ impl RepositoryView {
         if let Some(head) = self.commit(oid)? {
             return Ok(head);
         }
-        let delta = Delta::new(self, parent, oid, Some(oid), changes)?;
+        let delta = Delta::new(self, changes)?;
         self.transaction("publish commit generation", |tx| {
             if let Some(head) = self.committed(tx, oid)? {
                 return Ok(head);
@@ -285,7 +282,13 @@ impl RepositoryView {
             )?;
             Ok(result)
         };
-        result().map_err(|error: rusqlite::Error| storage_error(&self.store.path, operation, error))
+        result().map_err(|error: rusqlite::Error| match error {
+            rusqlite::Error::ToSqlConversionFailure(cause) => match cause.downcast::<RiftError>() {
+                Ok(refusal) => *refusal,
+                Err(cause) => storage_error(&self.store.path, operation, cause),
+            },
+            error => storage_error(&self.store.path, operation, error),
+        })
     }
 
     fn add(
@@ -296,14 +299,35 @@ impl RepositoryView {
         commit: Option<&str>,
         delta: &Delta<'_>,
     ) -> rusqlite::Result<GenerationHead> {
-        tx.execute("INSERT INTO repo_generations(scope,parent,revision,git_commit,request) VALUES(?1,?2,?3,?4,?5)",params![self.scope,base,revision,commit,delta.request])?;
+        tx.execute(
+            "INSERT INTO repo_generations(scope,parent,revision,git_commit) VALUES(?1,?2,?3,?4)",
+            params![self.scope, base, revision, commit],
+        )?;
         let id = tx.last_insert_rowid();
-        rift_tracing::traced!(
+        let change = rift_tracing::traced!(
             component = "index",
             operation = "index.repository_delta_write",
             paths = delta.paths.len(),
-            { delta.write(tx, id) }
+            { delta.write(tx, id, base) }
         )?;
+        let documents: i64 = tx.query_row(
+            "UPDATE repo_generations SET documents=max(0,
+                coalesce((SELECT documents FROM repo_generations WHERE id=?2),0)+?3)
+             WHERE id=?1 RETURNING documents",
+            params![id, base, change],
+            |row| row.get(0),
+        )?;
+        if let Some(maximum) = self.units_max
+            && documents > i64::from(maximum)
+        {
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                rift_error::errors::index::lexical_unit_limit()
+                    .field("units_max")
+                    .observed(u64::try_from(documents).unwrap_or(u64::MAX))
+                    .maximum(u64::from(maximum))
+                    .error(),
+            )));
+        }
         Ok(GenerationHead {
             id,
             revision: revision.to_owned(),

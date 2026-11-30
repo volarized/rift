@@ -396,8 +396,9 @@ It keeps the default branch's newest `max_revisions` first-parent commits and wo
 The repository index keeps source and lexical facts in generations. The oldest retained
 first-parent commit on the default branch supplies the base. Later commits and worktree
 generations hold replacements and deletions. Lexical reads select the worktree's generation
-and rank the paths and postings that generation holds. Word and trigram postings can be shared
-by several generations. A read retains one SQLite snapshot while it uses them.
+and rank the paths and postings that generation holds. A path's word and trigram postings
+belong to the generation that published the path, and later generations inherit them until the
+path changes. A read retains one SQLite snapshot while it uses them.
 
 A registered syntax provider's facts are saved by source digest, analyzer revision, language,
 syntax bounds, and whether the provider treats the path as a declaration file. Worktrees

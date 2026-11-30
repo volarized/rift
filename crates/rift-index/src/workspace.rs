@@ -3918,7 +3918,7 @@ impl WorkspaceIndex {
     pub fn publish_repository_generation(
         &self,
         policy: &str,
-        unit_bytes_max: usize,
+        bounds: crate::repository_generation::RepositoryLexicalBounds,
         refresh: bool,
         changed: Option<(&WorkspaceFingerprint, &BTreeSet<ProjectPath>)>,
         (visibility, commits_max): (&SourceVisibility, usize),
@@ -3926,7 +3926,7 @@ impl WorkspaceIndex {
     ) -> Result<bool, RiftError> {
         self.publish_repository_generation_on(
             policy,
-            (unit_bytes_max, None),
+            (bounds, None),
             refresh,
             changed,
             (visibility, commits_max),
@@ -3942,7 +3942,10 @@ impl WorkspaceIndex {
     pub fn publish_repository_generation_on(
         &self,
         policy: &str,
-        projections: (usize, Option<&rayon::ThreadPool>),
+        projections: (
+            crate::repository_generation::RepositoryLexicalBounds,
+            Option<&rayon::ThreadPool>,
+        ),
         refresh: bool,
         changed: Option<(&WorkspaceFingerprint, &BTreeSet<ProjectPath>)>,
         (visibility, commits_max): (&SourceVisibility, usize),
@@ -4043,7 +4046,10 @@ impl WorkspaceIndex {
         view: &crate::repository_generation::RepositoryView,
         (revision, commit): (&str, Option<&str>),
         default_commit: Option<&str>,
-        projections: (usize, Option<&rayon::ThreadPool>),
+        projections: (
+            crate::repository_generation::RepositoryLexicalBounds,
+            Option<&rayon::ThreadPool>,
+        ),
     ) -> Result<bool, RiftError> {
         use crate::repository_generation::PublishResult;
 
@@ -4055,7 +4061,7 @@ impl WorkspaceIndex {
                     revision,
                     commit,
                     &[],
-                    crate::repository_lexical::stage
+                    crate::repository_lexical::mark_ready
                 )?,
                 PublishResult::Published(_)
             )
@@ -4086,7 +4092,10 @@ impl WorkspaceIndex {
         (expected, parent): (Option<i64>, Option<i64>),
         (revision, commit): (&str, Option<&str>),
         changes: Vec<crate::repository_generation::GenerationChange<'_>>,
-        projections: (usize, Option<&rayon::ThreadPool>),
+        (bounds, pool): (
+            crate::repository_generation::RepositoryLexicalBounds,
+            Option<&rayon::ThreadPool>,
+        ),
     ) -> Result<crate::repository_generation::PublishResult, RiftError> {
         let projections = rift_tracing::traced!(
             component = "index",
@@ -4099,10 +4108,10 @@ impl WorkspaceIndex {
                             .iter()
                             .filter(|change| change.file.is_some())
                             .map(|change| change.path),
-                        projections.0,
+                        bounds.unit_bytes_max,
                     )
                 };
-                match projections.1 {
+                match pool {
                     Some(pool) => {
                         let parent = rift_tracing::Span::current();
                         pool.install(|| parent.in_scope(derive))
@@ -4139,13 +4148,13 @@ impl WorkspaceIndex {
             operation = "index.repository_commit",
             paths = changes.len(),
             {
-                view.publish_with(
+                view.with_units_max(bounds.units_max).publish_with(
                     expected,
                     parent,
                     revision,
                     commit,
                     &changes,
-                    crate::repository_lexical::stage,
+                    crate::repository_lexical::mark_ready,
                 )
             }
         )
@@ -4179,7 +4188,7 @@ impl WorkspaceIndex {
                 && prior.is_some_and(|old| {
                     old.digest == digest
                         && old.executable == file.executable
-                        && old.lexical.is_some()
+                        && old.lexical
                         && old.lexical_context == file.lexical_context
                 })
             {

@@ -23,7 +23,7 @@ fn put<'a>(path: &'a ProjectPath, text: &'a str) -> GenerationChange<'a> {
             source: text,
             source_digest: None,
             executable: false,
-            lexical: Some(text.as_bytes()),
+            lexical: Some(b"[]"),
             lexical_context: Some(rift_core::FileDigest::of(text.as_bytes())),
             semantic: Some(b"shared semantic facts"),
         }),
@@ -82,7 +82,10 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
     let path = ProjectPath::new("view.html")?;
     build()?.publish_repository_generation(
         "context",
-        65_536,
+        super::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+            units_max: u32::MAX,
+        },
         false,
         None,
         (&visibility, 1),
@@ -95,7 +98,10 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
     std::fs::write(root.join("package.json"), "{}")?;
     build()?.publish_repository_generation(
         "context",
-        65_536,
+        super::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+            units_max: u32::MAX,
+        },
         false,
         None,
         (&visibility, 1),
@@ -108,7 +114,15 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
         original[&path].lexical_context,
         current[&path].lexical_context
     );
-    assert_ne!(original[&path].lexical, current[&path].lexical);
+    // The changed context republishes the path's projection in the new generation.
+    let republished = store.read("count republished paths", |db| {
+        db.query_row(
+            "SELECT count(*) FROM repo_paths WHERE generation=?1 AND path=?2 AND lexical IS NOT NULL",
+            params![after.id, path.as_str()],
+            |r| r.get::<_, u32>(0),
+        )
+    })?;
+    assert_eq!(republished, 1);
     assert_eq!(current, {
         WorkspaceContentCache::compact_repository(root)?;
         store.inventory(after.id, 32)?
@@ -149,17 +163,13 @@ fn worktrees_read_the_same_commit_and_keep_separate_policy_scoped_changes() -> T
         PublishResult::Published(edit.clone())
     );
     assert_eq!(main.file(same.id, &a)?.expect("file").source, "a");
-    assert_eq!(
-        side.file(edit.id, &a)?.expect("file").lexical,
-        Some(b"edited".to_vec())
-    );
+    let edited = side.file(edit.id, &a)?.expect("file");
+    assert_eq!(edited.source, "edited");
+    assert!(edited.lexical);
     assert!(side.file(edit.id, &b)?.is_none());
     let entries = side.inventory(edit.id, 1)?;
     assert_eq!(entries.len(), 1);
-    assert_eq!(
-        entries[&a].semantic,
-        Some(rift_core::FileDigest::of(b"shared semantic facts"))
-    );
+    assert!(entries[&a].semantic);
     assert!(main.inventory(same.id, 1).is_err());
     let other = view(&root, "other-policy")?;
     assert!(other.head()?.is_none());
@@ -191,7 +201,7 @@ fn worktrees_read_the_same_commit_and_keep_separate_policy_scoped_changes() -> T
             [],
             |r| r.get::<_, i64>(0)
         )?,
-        4
+        3
     );
     WorkspaceContentCache::compact_repository(&root)?;
     assert!(side.head()?.is_none());
@@ -203,7 +213,7 @@ fn worktrees_read_the_same_commit_and_keep_separate_policy_scoped_changes() -> T
             [],
             |r| r.get::<_, i64>(0)
         )?,
-        3
+        2
     );
     Ok(())
 }
@@ -518,10 +528,7 @@ fn invalid_repository_payload_is_a_replay_cache_miss() -> TestResult {
     let digest = FileDigest::of(b"source");
     assert!(cache.semantic_candidate(&path, digest).is_some());
     let db = Connection::open(&view.store.path)?;
-    db.execute(
-        "UPDATE repo_payloads SET bytes='invalid type' WHERE digest=?1",
-        [FileDigest::of(b"shared semantic facts").as_bytes()],
-    )?;
+    db.execute("UPDATE repo_semantic SET bytes='invalid type'", [])?;
     assert!(view.semantic_candidate(&path, digest).is_err());
     assert!(cache.semantic_candidate(&path, digest).is_none());
     Ok(())
@@ -568,7 +575,7 @@ fn matching_checkout_inherits_staged_rows_and_tombstones_and_reports_a_compacted
             },
             entry(&keep),
         ],
-        crate::repository_lexical::stage,
+        crate::repository_lexical::mark_ready,
     )?);
     assert_eq!(main.matching_checkout("edited")?, None);
     assert_eq!(side.matching_checkout("other")?, None);
@@ -585,7 +592,7 @@ fn matching_checkout_inherits_staged_rows_and_tombstones_and_reports_a_compacted
         "edited",
         None,
         &[],
-        crate::repository_lexical::stage,
+        crate::repository_lexical::mark_ready,
     )?);
     assert_eq!(side.inventory(child.id, 2)?, main.inventory(staged.id, 2)?);
     assert!(side.file(child.id, &remove)?.is_none());
@@ -604,7 +611,7 @@ fn matching_checkout_inherits_staged_rows_and_tombstones_and_reports_a_compacted
         "advanced",
         None,
         &[],
-        crate::repository_lexical::stage,
+        crate::repository_lexical::mark_ready,
     )?);
     assert!(WorkspaceContentCache::compact_repository(&root)?);
     assert_eq!(

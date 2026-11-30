@@ -97,7 +97,7 @@ impl RepositoryRead {
     pub fn lexical_frequencies(&self, terms: &BodyTerms) -> Result<FileRowFrequencies, RiftError> {
         let population = format!(
             "{LIVE} SELECT v.file_rows,live.lexical FROM live
-            JOIN repo_lexical_projections v ON v.digest=live.lexical"
+            JOIN repo_lexical_projections v ON v.id=live.lexical"
         );
         // Probe each candidate's postings by ID. Keep live membership in a set so
         // the query planner cannot scan every live projection for each candidate.
@@ -105,14 +105,13 @@ impl RepositoryRead {
                 SELECT DISTINCT doc FROM repo_lexical_words
                 WHERE term=?1 AND col='file_content'
             ) SELECT matching.doc,d.projection FROM matching
-            CROSS JOIN repo_lexical_documents d INDEXED BY repo_lexical_documents_posting
-            WHERE d.id=matching.doc";
+            CROSS JOIN repo_lexical_documents d WHERE d.id=matching.doc";
         self.read("read generation term frequencies", |db| {
             let mut population = db.prepare_cached(&population)?;
             let mut live = HashSet::new();
             let mut rows = 0_u64;
             let projections = population.query_map([self.generation()], |row| {
-                Ok((count_row(row)?, row.get::<_, [u8; 32]>(1)?))
+                Ok((count_row(row)?, row.get::<_, i64>(1)?))
             })?;
             for entry in projections {
                 let (count, projection) = entry?;
@@ -128,7 +127,7 @@ impl RepositoryRead {
             for term in terms.iter() {
                 visible.clear();
                 let postings = statement.query_map([term], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, [u8; 32]>(1)?))
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
                 })?;
                 for posting in postings {
                     let (id, projection) = posting?;
@@ -168,8 +167,8 @@ fn ranked(
         &format!(
             "{LIVE}
         SELECT coalesce(sum(v.documents),0),coalesce(sum(v.tokens),0),
-        coalesce(sum(v.documents),0)=(SELECT count(*) FROM repo_lexical_postings)
-        FROM live JOIN repo_lexical_projections v ON v.digest=live.lexical"
+        coalesce(sum(v.documents),0)=(SELECT count(*) FROM repo_lexical_documents)
+        FROM live JOIN repo_lexical_projections v ON v.id=live.lexical"
         ),
         [generation],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -345,7 +344,7 @@ fn native_ranking(
     }
     sql.push_str(
         " FROM repo_lexical_fts
-        CROSS JOIN repo_lexical_documents d INDEXED BY repo_lexical_documents_posting
+        CROSS JOIN repo_lexical_documents d
         CROSS JOIN live
         WHERE repo_lexical_fts MATCH ?2 AND d.id=repo_lexical_fts.rowid AND live.lexical=d.projection
         AND (?3 IS NULL OR live.path=?3) ORDER BY rank,d.identity LIMIT ?4",
@@ -436,7 +435,7 @@ fn occurrences(generation: i64, terms: Vec<String>, prefix: bool) -> (String, Ve
     }
     sql.push_str(
         " FROM frequencies f
-        CROSS JOIN repo_lexical_documents d INDEXED BY repo_lexical_documents_posting
+        CROSS JOIN repo_lexical_documents d
         CROSS JOIN live WHERE d.id=f.doc AND d.projection=live.lexical",
     );
     (sql, values)

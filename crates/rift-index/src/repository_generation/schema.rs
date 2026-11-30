@@ -8,7 +8,7 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         parent INTEGER REFERENCES repo_generations,
         revision TEXT NOT NULL,
         git_commit TEXT,
-        request BLOB NOT NULL
+        documents INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS repo_generation_parent ON repo_generations(parent);
     CREATE TABLE IF NOT EXISTS repo_views(
@@ -23,11 +23,14 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     CREATE TABLE IF NOT EXISTS repo_payloads(
         digest BLOB PRIMARY KEY, bytes BLOB NOT NULL
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS repo_semantic(
+        id INTEGER PRIMARY KEY, bytes BLOB NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS repo_paths(
         generation INTEGER NOT NULL REFERENCES repo_generations ON DELETE CASCADE,
         path TEXT NOT NULL,
         source BLOB REFERENCES repo_payloads, executable INTEGER NOT NULL,
-        lexical BLOB REFERENCES repo_payloads, semantic BLOB REFERENCES repo_payloads,
+        lexical INTEGER, semantic INTEGER REFERENCES repo_semantic,
         PRIMARY KEY(generation,path),
         CHECK (source IS NOT NULL OR (executable=0 AND lexical IS NULL AND semantic IS NULL))
     ) WITHOUT ROWID;
@@ -87,8 +90,9 @@ pub(crate) fn compact(
     tx.execute_batch("DELETE FROM repo_paths WHERE source IS NULL AND generation IN (SELECT id FROM repo_generations WHERE parent IS NULL);
         DELETE FROM repo_payloads WHERE digest NOT IN (
             SELECT source FROM repo_paths WHERE source IS NOT NULL
-            UNION SELECT lexical FROM repo_paths WHERE lexical IS NOT NULL
-            UNION SELECT semantic FROM repo_paths WHERE semantic IS NOT NULL
+        );
+        DELETE FROM repo_semantic WHERE id NOT IN (
+            SELECT semantic FROM repo_paths WHERE semantic IS NOT NULL
         );")?;
     crate::repository_lexical::compact(&tx)?;
     tx.commit()

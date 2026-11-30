@@ -915,7 +915,7 @@ impl ReadService {
     pub fn publish_repository_generation(
         &self,
         policy: &str,
-        unit_bytes_max: usize,
+        bounds: rift_index::repository_generation::RepositoryLexicalBounds,
         refresh: bool,
         changed: Option<(&WorkspaceFingerprint, &BTreeSet<CoreProjectPath>)>,
         base: (&SourceVisibility, usize),
@@ -923,7 +923,7 @@ impl ReadService {
     ) -> Result<bool, RiftError> {
         self.publish_repository_generation_on(
             policy,
-            (unit_bytes_max, None),
+            (bounds, None),
             refresh,
             changed,
             base,
@@ -939,7 +939,10 @@ impl ReadService {
     pub fn publish_repository_generation_on(
         &self,
         policy: &str,
-        projections: (usize, Option<&rayon::ThreadPool>),
+        projections: (
+            rift_index::repository_generation::RepositoryLexicalBounds,
+            Option<&rayon::ThreadPool>,
+        ),
         refresh: bool,
         changed: Option<(&WorkspaceFingerprint, &BTreeSet<CoreProjectPath>)>,
         base: (&SourceVisibility, usize),

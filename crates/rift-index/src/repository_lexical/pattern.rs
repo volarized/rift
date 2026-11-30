@@ -106,7 +106,7 @@ fn rows(
     let mut stmt = tx.prepare_cached(&format!(
         "{LIVE}
         SELECT live.path,d.byte_offset,d.byte_length FROM repo_lexical_trigram
-        CROSS JOIN repo_lexical_documents d INDEXED BY repo_lexical_documents_posting
+        CROSS JOIN repo_lexical_documents d
         CROSS JOIN live
         WHERE repo_lexical_trigram MATCH ?2 AND d.id=repo_lexical_trigram.rowid
         AND live.lexical=d.projection

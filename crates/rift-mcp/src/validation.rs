@@ -3316,6 +3316,8 @@ pub(crate) struct LexicalLaneBounds {
     pub(crate) transaction_units_max: usize,
     /// Content bytes one transaction writes, at most, whole files kept together.
     pub(crate) transaction_bytes_max: usize,
+    /// Units the index holds, at most, `[search.lexical] units_max`.
+    pub(crate) units_max: u32,
 }
 
 impl LexicalLaneBounds {
@@ -3325,6 +3327,7 @@ impl LexicalLaneBounds {
             unit_bytes_max: usize::try_from(limits.unit_bytes_max()).unwrap_or(usize::MAX),
             transaction_units_max: limits.transaction_units_max(),
             transaction_bytes_max: limits.transaction_bytes_max(),
+            units_max: limits.units_max(),
         }
     }
 }
@@ -4000,7 +4003,10 @@ impl<Store: LexicalStore> LexicalTask<Store> {
         if self.store.accepts_repository_generations() {
             let reads = Arc::clone(&published.reads);
             let policy = derivation.clone();
-            let unit_bytes_max = self.bounds.unit_bytes_max;
+            let bounds = rift_index::repository_generation::RepositoryLexicalBounds {
+                unit_bytes_max: self.bounds.unit_bytes_max,
+                units_max: self.bounds.units_max,
+            };
             let refresh = matches!(write, LexicalWrite::Refresh);
             let changed = repository_base.and_then(|base| {
                 let paths = match &write {
@@ -4028,7 +4034,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                     move |token, workers| {
                         reads.publish_repository_generation_on(
                             &policy,
-                            (unit_bytes_max, Some(workers)),
+                            (bounds, Some(workers)),
                             refresh,
                             changed.as_ref().map(|(base, paths)| (base, paths)),
                             (&visibility, revisions_max),
@@ -5821,6 +5827,7 @@ pub(crate) mod lexical_double {
         unit_bytes_max: usize::MAX,
         transaction_units_max: usize::MAX,
         transaction_bytes_max: usize::MAX,
+        units_max: u32::MAX,
     };
     /// The product version a test lane derives its rows under.
     pub(crate) const PRODUCT_VERSION: &str = "0.0.45";
@@ -11931,6 +11938,7 @@ pub(crate) mod tests {
         unit_bytes_max: usize::MAX,
         transaction_units_max: 1,
         transaction_bytes_max: usize::MAX,
+        units_max: u32::MAX,
     };
 
     /// A tree of three declaring files and the publication of it.
