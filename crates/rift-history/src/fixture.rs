@@ -80,6 +80,16 @@ fn plumb(root: &Path, arguments: &[&str], stdin: &[u8]) -> String {
         .to_owned()
 }
 
+/// The blob id `git hash-object` computes for the file at `path` below `root`.
+///
+/// # Panics
+///
+/// Panics when git cannot run or exits nonzero.
+#[must_use]
+pub fn hash_object(root: &Path, path: &str) -> String {
+    plumb(root, &["hash-object", path], b"")
+}
+
 /// Initializes a repository in `root` on branch `main`.
 ///
 /// # Panics

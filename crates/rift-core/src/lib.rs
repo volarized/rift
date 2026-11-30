@@ -4,6 +4,7 @@ pub mod acceptance;
 mod capture;
 mod configuration;
 mod digest;
+mod file_identity;
 mod identity;
 mod limits;
 mod name;
@@ -19,6 +20,9 @@ pub use configuration::{
     configuration_violation_error, is_absolute_program,
 };
 pub use digest::FileDigest;
+#[cfg(unix)]
+pub use file_identity::UnixStatus;
+pub use file_identity::{FileIdentity, FileStat, GitBlobId};
 pub use identity::{
     CompositionId, CompositionRevision, IndexRevision, ModelId, ModelRevision,
     ParsedSymbolIdentity, ProviderId, ProviderRevision, ProviderSymbolId, SourceResolverId,
