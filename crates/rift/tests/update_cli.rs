@@ -1,5 +1,5 @@
 //! Proves `rift update` fails typed on an unreachable network, never
-//! panicking on the async runtime and never drawing progress off a terminal.
+//! panicking on the async runtime and never drawing a spinner off a terminal.
 
 use crate::test_case;
 
@@ -41,6 +41,6 @@ fn update_reports_a_typed_failure_off_the_runtime() {
     );
     assert!(
         !stderr.contains("Checking the latest rift release"),
-        "stage lines are drawn on a terminal only, stderr: {stderr}"
+        "a running stage is drawn on a terminal only, stderr: {stderr}"
     );
 }

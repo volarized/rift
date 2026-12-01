@@ -12,7 +12,7 @@ use rift_tracing::Readings;
 
 use crate::style::{
     Format, Glyph, Output, OutputStyle, Report, Role, SPINNER_TICK, StatusLine, Stream, Table,
-    Verbosity, size, thousands,
+    Verbosity, log_prefix, size, thousands,
 };
 
 const SYNC_REVISIONS_DEFAULT: u64 = 3;
@@ -461,13 +461,6 @@ fn running_style() -> ProgressStyle {
 
 fn finished_style() -> ProgressStyle {
     ProgressStyle::with_template("{msg}").unwrap_or_else(|_| ProgressStyle::default_spinner())
-}
-
-/// The prefix of a stage line written where spinners cannot run, so a log of the run reads
-/// in order: `[rift][12:04:31] `.
-pub(super) fn log_prefix() -> String {
-    let now = jiff::Zoned::now();
-    format!("[rift][{}] ", now.strftime("%H:%M:%S"))
 }
 
 /// A count and its noun, singular for one.
@@ -1043,7 +1036,7 @@ mod tests {
             line(super::Stage::History, super::StageState::Running),
             "🔍 history analyzing...  2 Git revisions"
         );
-        let prefix = super::log_prefix();
+        let prefix = crate::style::log_prefix();
         assert!(prefix.starts_with("[rift]["), "{prefix}");
         assert_eq!(prefix.len(), "[rift][12:04:31] ".len(), "{prefix}");
     }

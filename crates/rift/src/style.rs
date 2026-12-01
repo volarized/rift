@@ -650,6 +650,13 @@ impl Table {
     }
 }
 
+/// The prefix of a stage line written where spinners cannot run, so a log of the run reads
+/// in order: `[rift][12:04:31] `.
+pub(crate) fn log_prefix() -> String {
+    let now = jiff::Zoned::now();
+    format!("[rift][{}] ", now.strftime("%H:%M:%S"))
+}
+
 /// `lines` as `style` shows them, each ended by a newline.
 pub(crate) fn rendered(lines: &[StatusLine], style: OutputStyle) -> String {
     let mut text = String::new();

@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 use rift_error::{RiftError, errors};
 use rift_mcp::skill::{GeneratedSkill, SKILL_NAME, SkillForm, TOOLS_REFERENCE_FILE};
+
+use crate::style::{Glyph, OutputStyle, Report, StatusLine};
 use serde_json::{Map, Value, json};
 
 /// Which agent's skill `rift install` generates. A single variant today;
@@ -32,7 +34,8 @@ pub(super) enum InstallTarget {
 }
 
 /// Where the generated skill lands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum InstallScope {
     /// Below the current workspace's `.claude/skills`.
     Project,
@@ -51,7 +54,8 @@ impl fmt::Display for InstallScope {
 
 /// What a completed skill write or removal produces, before the hook merge
 /// joins it into the printed [`InstallOutcome`].
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
 pub(super) enum SkillOutcome {
     /// The skill was generated and written.
     Written { scope: InstallScope, root: PathBuf },
@@ -59,25 +63,26 @@ pub(super) enum SkillOutcome {
     Removed { scope: InstallScope, root: PathBuf },
 }
 
-impl fmt::Display for SkillOutcome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl SkillOutcome {
+    fn line(&self) -> StatusLine {
         match self {
-            Self::Written { scope, root } => write!(
-                formatter,
-                "✨ wrote the rift Claude Code skill ({scope} scope) to {}",
-                root.display()
-            ),
-            Self::Removed { scope, root } => write!(
-                formatter,
-                "🗑️ removed the rift Claude Code skill ({scope} scope) from {}",
-                root.display()
-            ),
+            Self::Written { scope, root } => StatusLine::new(Glyph::Write)
+                .text(format!(
+                    "wrote the rift Claude Code skill ({scope} scope) to "
+                ))
+                .value(root.display().to_string()),
+            Self::Removed { scope, root } => StatusLine::new(Glyph::Clean)
+                .text(format!(
+                    "removed the rift Claude Code skill ({scope} scope) from "
+                ))
+                .value(root.display().to_string()),
         }
     }
 }
 
 /// What a completed hook merge or strip did to `.claude/settings.json`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
 pub(super) enum HookOutcome {
     /// `rift install claude` ran: the steering hook is present under
     /// `HOOK_MATCHER`, `changed` says whether this run added it or rewrote
@@ -94,41 +99,33 @@ pub(super) enum HookOutcome {
     },
 }
 
-impl fmt::Display for HookOutcome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl HookOutcome {
+    fn line(&self) -> StatusLine {
         match self {
             Self::Merged {
                 settings_path,
                 changed: true,
-            } => write!(
-                formatter,
-                "🪝 wrote the PreToolUse steering hook to {}",
-                settings_path.display()
-            ),
+            } => StatusLine::new(Glyph::Write)
+                .text("wrote the PreToolUse steering hook to ")
+                .value(settings_path.display().to_string()),
             Self::Merged {
                 settings_path,
                 changed: false,
-            } => write!(
-                formatter,
-                "🪝 the PreToolUse steering hook already runs `rift steer` in {}",
-                settings_path.display()
-            ),
+            } => StatusLine::new(Glyph::Idle)
+                .text("the PreToolUse steering hook already runs `rift steer` in ")
+                .value(settings_path.display().to_string()),
             Self::Stripped {
                 settings_path,
                 changed: true,
-            } => write!(
-                formatter,
-                "🗑️ removed the PreToolUse steering hook from {}",
-                settings_path.display()
-            ),
+            } => StatusLine::new(Glyph::Clean)
+                .text("removed the PreToolUse steering hook from ")
+                .value(settings_path.display().to_string()),
             Self::Stripped {
                 settings_path,
                 changed: false,
-            } => write!(
-                formatter,
-                "🪝 no PreToolUse steering hook to remove from {}",
-                settings_path.display()
-            ),
+            } => StatusLine::new(Glyph::Idle)
+                .text("no PreToolUse steering hook to remove from ")
+                .value(settings_path.display().to_string()),
         }
     }
 }
@@ -141,10 +138,31 @@ pub(super) struct InstallOutcome {
     hook: HookOutcome,
 }
 
-impl fmt::Display for InstallOutcome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(formatter, "{}", self.skill)?;
-        write!(formatter, "{}", self.hook)
+impl Report for InstallOutcome {
+    fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
+        let mut lines = vec![self.skill.line(), self.hook.line()];
+        if let SkillOutcome::Written {
+            scope: InstallScope::Project,
+            ..
+        } = self.skill
+        {
+            lines.push(
+                StatusLine::new(Glyph::Ok)
+                    .text("Claude Code reads the rift skill in this workspace."),
+            );
+        }
+        lines
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let mut document = serde_json::to_value(&self.skill).unwrap_or_default();
+        if let Some(fields) = document.as_object_mut() {
+            fields.insert(
+                "hook".to_owned(),
+                serde_json::to_value(&self.hook).unwrap_or_default(),
+            );
+        }
+        document
     }
 }
 
@@ -581,6 +599,70 @@ mod tests {
         write_skill(InstallScope::Project, skill_root.clone(), &generated)?;
         assert_eq!(fs::read_to_string(skill_root.join("SKILL.md"))?, skill_md);
         Ok(())
+    }
+
+    #[test]
+    fn install_outcomes_print_their_glyph_lines_and_json() {
+        use crate::style::{OutputStyle, Report as _};
+
+        let written = super::InstallOutcome {
+            skill: SkillOutcome::Written {
+                scope: InstallScope::Project,
+                root: "./.claude/skills/rift".into(),
+            },
+            hook: super::HookOutcome::Merged {
+                settings_path: "./.claude/settings.json".into(),
+                changed: false,
+            },
+        };
+        let printed: Vec<String> = written
+            .lines(OutputStyle::plain())
+            .iter()
+            .map(|line| line.render(OutputStyle::plain()))
+            .collect();
+        assert_eq!(
+            printed,
+            [
+                "✨ wrote the rift Claude Code skill (project scope) to ./.claude/skills/rift",
+                "💤 the PreToolUse steering hook already runs `rift steer` in ./.claude/settings.json",
+                "✅ Claude Code reads the rift skill in this workspace.",
+            ]
+        );
+        assert_eq!(
+            written.json(),
+            serde_json::json!({
+                "outcome": "written",
+                "scope": "project",
+                "root": "./.claude/skills/rift",
+                "hook": {
+                    "outcome": "merged",
+                    "settings_path": "./.claude/settings.json",
+                    "changed": false,
+                },
+            })
+        );
+        let removed = super::InstallOutcome {
+            skill: SkillOutcome::Removed {
+                scope: InstallScope::User,
+                root: "/home/dev/.claude/skills/rift".into(),
+            },
+            hook: super::HookOutcome::Stripped {
+                settings_path: "/home/dev/.claude/settings.json".into(),
+                changed: true,
+            },
+        };
+        let printed: Vec<String> = removed
+            .lines(OutputStyle::plain())
+            .iter()
+            .map(|line| line.render(OutputStyle::plain()))
+            .collect();
+        assert_eq!(
+            printed,
+            [
+                "🧹 removed the rift Claude Code skill (user scope) from /home/dev/.claude/skills/rift",
+                "🧹 removed the PreToolUse steering hook from /home/dev/.claude/settings.json",
+            ]
+        );
     }
 
     #[test]

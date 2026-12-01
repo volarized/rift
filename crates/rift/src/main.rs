@@ -428,28 +428,11 @@ fn report(output: &Output, path: &str, outcome: &CliOutcome) {
     match outcome {
         // The hook contract owns stdout in every format.
         CliOutcome::Steer(steer) => output.write_text(Stream::Stdout, &format!("{steer}\n")),
-        CliOutcome::Config(outcome) => output.report(path, &Interim(outcome)),
+        CliOutcome::Config(outcome) => output.report(path, outcome),
         CliOutcome::Index(outcome) => output.report(path, outcome),
         CliOutcome::Server(outcome) => output.report(path, outcome),
-        CliOutcome::Update(outcome) => output.report(path, &Interim(outcome)),
-        CliOutcome::Install(outcome) => output.report(path, &Interim(outcome)),
-    }
-}
-
-/// An outcome its command does not lay out yet: its printed text, one plain line each.
-struct Interim<'outcome, Outcome>(&'outcome Outcome);
-
-impl<Outcome: fmt::Display> style::Report for Interim<'_, Outcome> {
-    fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
-        self.0
-            .to_string()
-            .lines()
-            .map(|line| StatusLine::bare().plain(line))
-            .collect()
-    }
-
-    fn json(&self) -> serde_json::Value {
-        serde_json::json!({ "outcome": "text", "text": self.0.to_string() })
+        CliOutcome::Update(outcome) => output.report(path, outcome),
+        CliOutcome::Install(outcome) => output.report(path, outcome),
     }
 }
 
@@ -623,7 +606,7 @@ async fn run(
                 .map(|outcome| outcome.map(CliOutcome::Server))
                 .map_err(CliError::Server)
         }
-        Some(CliCommand::Update) => update::update()
+        Some(CliCommand::Update) => update::update(&output)
             .await
             .map(CliOutcome::Update)
             .map(Some)
@@ -855,7 +838,7 @@ mod tests {
         use super::style::Report as _;
 
         let outcome = super::update::UpdateOutcome::Current(semver::Version::new(0, 0, 11));
-        let lines = super::Interim(&outcome).lines(super::OutputStyle::plain());
+        let lines = outcome.lines(super::OutputStyle::plain());
         let rendered = lines[0].words();
         assert!(rendered.contains("latest version"), "{rendered}");
     }
