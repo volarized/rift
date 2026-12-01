@@ -9121,6 +9121,45 @@ done
         Ok(())
     }
 
+    /// A request capture refuses while an import root the publication observed has another
+    /// kind on disk: the publication resolved the package against the old one, so the read
+    /// waits for the rebuild that observes the new one.
+    #[tokio::test]
+    async fn a_request_capture_refuses_after_an_import_root_moves() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::create_dir(directory.path().join("beacon"))?;
+        fs::write(
+            directory.path().join("beacon/__init__.py"),
+            "def serve():\n    return 1\n",
+        )?;
+        fs::write(
+            directory.path().join("pyproject.toml"),
+            "[build-system]\nrequires=['pdm-backend']\nbuild-backend='pdm.backend'\n",
+        )?;
+        super::hermetic_workspace(directory.path(), "")?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        let current = Arc::clone(&server.published.read().await.current);
+        assert!(current.preparation.is_none());
+        let entry = rift_protocol::read::ProjectPath("src".to_owned());
+        assert_eq!(current.reads.build_paths().get(&entry), Some(&None));
+        server.capture_tree(&current).await?;
+
+        fs::create_dir(directory.path().join("src"))?;
+        let refused = server
+            .capture_tree(&current)
+            .await
+            .expect_err("the import root's kind moved");
+        assert_eq!(refused.slug(), errors::server::read_unavailable::SLUG);
+        assert!(
+            refused
+                .to_string()
+                .contains("captured build paths changed during validation"),
+            "{refused}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_capture_movement_names_the_recorded_files_and_the_configuration_file() -> TestResult
     {
