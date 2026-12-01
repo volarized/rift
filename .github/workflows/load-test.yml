@@ -1,0 +1,219 @@
+name: load-test
+
+# The corpus suites serve pinned Bun, Next.js, and FastAPI trees from an
+# optimized build and run for minutes each, so they run only when someone
+# dispatches this workflow for a branch: `just load-test-ci`. No push, pull
+# request, tag, or schedule starts it.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: load-test-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  OTEL_SDK_DISABLED: "false"
+
+jobs:
+  # The corpus profile compiles the whole workspace optimized and instrumented;
+  # every corpus entry runs from this one archive.
+  integration-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: integration
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: dev/uv.lock
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: just,cargo-llvm-cov@0.8.7,cargo-nextest@0.9.145,sccache@0.18.0
+      # The archive carries test binaries compiled from these exact Rust
+      # inputs; the corpus jobs check out the Python harness and the pinned
+      # trees fresh and pass `--workspace-remap .` to point the extracted
+      # archive at that checkout. A hit here is the same archive a fresh
+      # compile would produce, so a branch touching only docs, workflows, or
+      # `dev/` skips the build.
+      - uses: actions/cache@v6.1.0
+        id: integration-archive-cache
+        with:
+          path: target/integration.tar.zst
+          key: >-
+            integration-archive-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/**', 'vendor/**', '.config/nextest.toml', 'justfile') }}
+      # The R2 secrets reach this step alone, and the sccache server it starts
+      # holds them for every later compile. See `dev/src/rift_dev/build_cache.py`.
+      - name: Start the build cache
+        if: steps.integration-archive-cache.outputs.cache-hit != 'true'
+        env:
+          R2_BUILD_CACHE_ENDPOINT: ${{ secrets.R2_BUILD_CACHE_ENDPOINT }}
+          R2_BUILD_CACHE_READ_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_READ_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY }}
+          R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
+        run: uv run --locked --project dev rift-dev build-cache
+      - name: Build and archive the corpus suites
+        if: steps.integration-archive-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 30
+        run: just integration-archive
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: integration-archive
+          path: target/integration.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      - name: Report the build cache
+        if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
+        run: sccache --show-stats
+
+  # Each entry uploads its coverage under the `load` flag, which Codecov carries
+  # forward to later commits that upload none; see `codecov.yml`.
+  corpus:
+    needs: integration-build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repository: fastapi
+            case: workspace
+            test: test_fastapi_corpus
+            minutes: 5
+          - repository: bun
+            case: workspace
+            test: test_bun_workspace
+            minutes: 11
+          - repository: bun
+            case: stop
+            test: test_bun_stop
+            minutes: 10
+          # #733/#730 took 273/275 s; #734 reached 292 s of test work
+          # after 11 s of sync (303 s total). Use the Bun corpus bounds:
+          # 540 - 292 = 248 s test headroom; 600 - 540 - 30 s cleanup
+          # leaves 30 s for sync and archive setup in this 10-minute step.
+          - repository: bun
+            case: retained-material
+            test: read::canonical::tests::captured_preparation_views_measure_shared_accounting_cost
+            minutes: 10
+          - repository: nextjs
+            case: workspace
+            test: test_nextjs_corpus
+            minutes: 17
+          - repository: nextjs
+            case: churn
+            test: test_nextjs_churn
+            minutes: 13
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: dev/uv.lock
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: integration-archive
+          path: target
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: just,cargo-llvm-cov@0.8.7,cargo-nextest@0.9.145
+      - run: rustup component add llvm-tools-preview
+      - name: Install validating client
+        run: uv sync --locked --project dev
+      - uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/rift-corpus
+          key: corpus-${{ matrix.repository }}-${{ hashFiles('crates/rift/tests/corpus/pins.toml') }}
+      - name: Fetch pinned repository
+        run: just corpus-sync "${{ matrix.repository }}"
+      - name: Run corpus suite
+        id: corpus
+        timeout-minutes: ${{ matrix.minutes }}
+        env:
+          RIFT_CORPUS_REPORT: ${{ github.workspace }}/target/corpus/${{ matrix.repository }}.json
+          CORPUS_REPOSITORY: ${{ matrix.repository }}
+          CORPUS_CASE: ${{ matrix.case }}
+          CORPUS_TEST: ${{ matrix.test }}
+        run: |
+          if [ "$CORPUS_CASE" = retained-material ]; then
+            RIFT_RETAINED_MATERIAL_ROOT="$(just corpus-sync "$CORPUS_REPOSITORY")"
+            export RIFT_RETAINED_MATERIAL_ROOT
+            mkdir -p target/llvm-cov-target
+            uv run --locked --project dev rift-dev test nextest --coverage run \
+              --archive-file target/integration.tar.zst --extract-overwrite \
+              --workspace-remap . \
+              --profile corpus --no-tests fail --run-ignored all \
+              -E "test(=$CORPUS_TEST)"
+          else
+            just corpus-test "$CORPUS_REPOSITORY" "$CORPUS_TEST" target/integration.tar.zst
+          fi
+      - name: Report corpus coverage
+        if: ${{ !cancelled() && steps.corpus.outcome != 'skipped' }}
+        # `generate-check` validates generated wire bytes; coverage measures maintained Rust source.
+        run: uv run --locked --project dev rift-dev coverage-report --nextest-archive-file target/integration.tar.zst --ignore-filename-regex '(^|/)crates/rift-cloud-client/src/generated\.rs$' --lcov --output-path target/corpus.lcov
+      - uses: codecov/codecov-action@v7.1.1
+        if: ${{ !cancelled() && steps.corpus.outcome != 'skipped' }}
+        with:
+          disable_search: true
+          fail_ci_if_error: true
+          files: target/corpus.lcov
+          flags: load
+          name: corpus-${{ matrix.repository }}-${{ matrix.case }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+      - uses: codecov/codecov-action@v7.1.1
+        if: ${{ !cancelled() && steps.corpus.outcome != 'skipped' }}
+        with:
+          disable_search: true
+          fail_ci_if_error: true
+          files: target/nextest/corpus/junit.xml
+          flags: load
+          name: corpus-${{ matrix.repository }}-${{ matrix.case }}
+          report_type: test_results
+          token: ${{ secrets.CODECOV_TOKEN }}
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: corpus-${{ matrix.repository }}-${{ matrix.case }}
+          path: |
+            target/corpus/
+            target/corpus.lcov
+            target/nextest/corpus/junit.xml
+            target/nextest/corpus/failure-windows/
+            target/integration/nextest/
+            !target/integration/nextest/**/archive/**
+          if-no-files-found: warn
+          retention-days: 7
+
+  # A skipped job reports success, so this job runs under `always()` and
+  # refuses any result other than `success`, as the `ci` gate does.
+  gate:
+    needs:
+      - integration-build
+      - corpus
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every job to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          failed=$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"' <<< "$NEEDS")
+          if [ -n "$failed" ]; then
+            echo "$failed"
+            exit 1
+          fi

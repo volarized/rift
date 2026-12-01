@@ -105,11 +105,12 @@ Python developer tooling lives in the locked `rift-dev` package under `dev/`:
 | `just integration-archive` | Build the instrumented corpus test archive |
 | `just integration-cli` | Build the plain CLI the artifact checks serve |
 | `just integration-test` | Live language engines, models, corpus repositories, and served binary checks |
+| `just load-test-ci` | Dispatch the corpus suites in the `load-test` workflow for this branch |
 
-Unit tests, live language-engine suites, and the corpus, artifact, and agent checks run on pull
+Unit tests, live language-engine suites, and the artifact and agent checks run on pull
 requests and pushes to `main`, and every release target runs the unit suite natively, Windows
-without the nine server and proxy tests issue #388 tracks. Each target
-builds once, and every check that can share a build runs from it: CI reuses compiled test archives
+without the nine server and proxy tests issue #388 tracks. The corpus suites run when
+`just load-test-ci` dispatches the `load-test` workflow. Each target builds once, and every check that can share a build runs from it: CI reuses compiled test archives
 and keeps compiled crates in an R2 build cache.
 See [Testing](docs/content/docs/developer/testing.mdx) for prerequisites and commands.
 

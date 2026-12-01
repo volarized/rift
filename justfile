@@ -108,3 +108,7 @@ release tag:
 # Publish the docs from main.
 release-docs:
     gh workflow run rift-release-docs.yml --ref main
+
+# Run the corpus load suites on this branch. GitHub runs the branch as pushed.
+load-test-ci:
+    gh workflow run load-test.yml --ref "$(git branch --show-current)"
