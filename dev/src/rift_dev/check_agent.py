@@ -125,7 +125,9 @@ async def check_python_references(
     with Repo.init(root):
         pass
     (root / "rift.toml").write_text(
-        CONFIGURATION + "[source]\ninclude=['service.py','pyproject.toml']\n" + PYTHON_CONFIGURATION,
+        CONFIGURATION
+        + "[source]\ninclude=['service.py','pyproject.toml']\n"
+        + PYTHON_CONFIGURATION,
         encoding="utf-8",
         newline="",
     )
@@ -229,8 +231,12 @@ async def declaration_facet(client: Client, name: str) -> str:
     )
     elements = [
         object_value(entry, "element")
-        for declaration_value in array_value(listing.get("declarations"), "facets.declarations")
-        for entry in array_value(object_value(declaration_value, "declaration").get("syntax"), "syntax")
+        for declaration_value in array_value(
+            listing.get("declarations"), "facets.declarations"
+        )
+        for entry in array_value(
+            object_value(declaration_value, "declaration").get("syntax"), "syntax"
+        )
     ]
     require(
         listing.get("symbol") == identity,

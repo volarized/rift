@@ -18,7 +18,9 @@ BUILD_SECONDS_MAX = 1800.0
 
 def schema_export(*arguments: str) -> CargoCommand:
     """`rift-schema-export`, built and run through Cargo, with `arguments`."""
-    return CargoCommand("run", "--locked", "-q", "-p", "rift-schema-export", "--", *arguments)
+    return CargoCommand(
+        "run", "--locked", "-q", "-p", "rift-schema-export", "--", *arguments
+    )
 
 
 def generate(check: bool) -> None:

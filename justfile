@@ -2,8 +2,12 @@ set dotenv-load := false
 
 rift_dev := "uv run --locked --project dev rift-dev"
 
+# Rust formatting, then ruff on the development tooling. Ruff runs from `dev/`, the
+# project root its import sorting reads.
 format:
     {{ rift_dev }} fmt --all --check
+    cd dev && uv run --locked ruff format --check .
+    cd dev && uv run --locked ruff check .
 
 generate:
     {{ rift_dev }} generate
