@@ -318,6 +318,35 @@ fn groups_are_separated_by_a_blank_line_and_padded_apart() {
     );
 }
 
+/// An event outside every span that names a request joins that request's group, and an
+/// event naming another request starts a new group.
+#[test]
+fn an_event_outside_every_span_joins_the_group_of_the_request_it_names() {
+    let event = |offset_ms: i64, request: u32| {
+        record(
+            offset_ms,
+            "info",
+            ("mcp", "tools/call"),
+            "tool request completed",
+            &json!({"code.function.name": FACETS, "request_id": request.to_string()}),
+        )
+    };
+    let text = page(&[
+        request_close(0, 12, "facets", &json!({"status.code": "Ok"})),
+        event(1, 12),
+        event(2, 13),
+    ]);
+
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{text}");
+    assert!(
+        lines[1].contains("req=12") && lines[1].ends_with("tool request completed"),
+        "{text}"
+    );
+    assert_eq!(lines[2], "", "{text}");
+    assert!(lines[3].contains("req=13"), "{text}");
+}
+
 /// A live stream pads every column to its fixed width, and a wider value pushes the rest
 /// of its own line.
 #[test]

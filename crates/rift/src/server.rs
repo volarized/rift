@@ -3723,6 +3723,43 @@ mod tests {
         Ok(())
     }
 
+    /// Printing every record reads page after page while a page comes back full, and
+    /// answers the newest record it printed.
+    #[tokio::test]
+    async fn printing_every_record_reads_past_each_full_page() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let state_directory = directory.path().join(".rift");
+        std::fs::create_dir(&state_directory)?;
+        let store = LogStore::open(&state_directory.join("metrics"), None).await?;
+        let records: Vec<LogRecord> = (0..5)
+            .map(|index| {
+                LogRecord::new(index, "info", "rift", "index", "index.build", "kept", "{}")
+            })
+            .collect();
+        store.append(records, 1_000).await?;
+        store
+            .close(tokio::time::Instant::now() + SERVER_STOP_DEADLINE)
+            .await?;
+        let reader =
+            rift_mcp::WorkspaceStorage::open_logs(directory.path()).ok_or("recorded logs")?;
+        let stored = reader
+            .connect()?
+            .following(&LogQuery::newest(10).after(0))?;
+        assert_eq!(stored.len(), 5);
+        let newest = stored.last().ok_or("a stored record")?.identity();
+
+        let printed = super::print_records_after(
+            &reader,
+            &LogQuery::newest(2),
+            0,
+            &mut rift_tracing::LogLines::stored_page(),
+        )
+        .await?;
+
+        assert_eq!(printed, newest);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_refused_read_keeps_the_store_failure_on_its_source_chain() -> TestResult {
         let directory = tempfile::tempdir()?;

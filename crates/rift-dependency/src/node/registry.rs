@@ -262,6 +262,14 @@ mod tests {
     }
 
     #[test]
+    fn a_bunfig_without_an_install_table_keeps_the_npmrc_registry() {
+        let mut config = RegistryConfig::default();
+        assert!(config.read_npmrc(b"registry=https://registry.example/releases\n"));
+        assert!(config.read_bunfig(b"[run]\nshell = 'bun'\n"));
+        assert_eq!(config.registry("demo"), Some("registry.example/releases"));
+    }
+
+    #[test]
     fn invalid_scope_refuses_default_and_credentials() {
         let mut config = RegistryConfig::default();
         assert!(config.read_npmrc(

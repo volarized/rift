@@ -822,4 +822,22 @@ mod tests {
         );
         assert_eq!(bytes, usize::MAX);
     }
+
+    #[test]
+    fn documentation_source_target_counts_its_path_capacity() {
+        let mut path = String::with_capacity(256);
+        path.push_str("docs/guide.md");
+        let capacity = path.capacity();
+        let target = crate::documentation::DocumentationTarget::Source {
+            source: crate::documentation::DocumentationContentIdentity {
+                source: crate::documentation::DocumentationSourceIdentity::Project {
+                    path: crate::read::ProjectPath(path),
+                },
+                cell: None,
+            },
+            range: crate::read::TextRange { start: 0, end: 5 },
+        };
+        assert_eq!(target.get_heap_size(), capacity);
+        assert_eq!(target.get_size(), std::mem::size_of_val(&target) + capacity);
+    }
 }

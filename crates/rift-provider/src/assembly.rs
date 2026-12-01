@@ -1433,6 +1433,33 @@ mod tests {
         assert_eq!(assembled.clone(), assembled);
     }
 
+    /// A retained disagreement owns only its contribution key: the field it names holds no
+    /// heap, so the disagreement and its key measure the same.
+    #[test]
+    fn a_presentation_disagreement_measures_its_contribution_key() {
+        use get_size2::GetSize as _;
+
+        let graph = graph();
+        let record = graph
+            .records()
+            .iter()
+            .find(|record| record.identity().is_some())
+            .expect("established record");
+        let assembled =
+            SymbolAssembler::assemble(&graph, record, &[provider("lsp")]).expect("symbol");
+        let disagreements = assembled.disagreements();
+        assert!(!disagreements.is_empty());
+        for disagreement in disagreements {
+            let key = disagreement.contribution().get_heap_size();
+            assert!(key > 0);
+            assert_eq!(disagreement.get_heap_size(), key);
+            assert_eq!(
+                disagreement.get_size(),
+                std::mem::size_of_val(disagreement) + key
+            );
+        }
+    }
+
     #[test]
     fn assembly_refuses_record_from_another_index_revision() {
         let graph = graph();
