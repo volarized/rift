@@ -236,11 +236,15 @@ pub(super) fn run(
     };
     let scope_root = resolve_scope_root(scope)?;
     let settings_path = scope_root.join(".claude").join("settings.json");
-    let hook = write_hook(settings_path, remove)?;
-    let mcp = match scope {
-        InstallScope::Project => Some(write_mcp_entry(scope_root.join(MCP_FILE), remove)?),
+    let hook_plan = plan_hook(settings_path, remove)?;
+    let mcp_plan = match scope {
+        InstallScope::Project => Some(plan_mcp_entry(scope_root.join(MCP_FILE), remove)?),
         InstallScope::User => None,
     };
+    let hook = apply_hook(hook_plan, remove)?;
+    let mcp = mcp_plan
+        .map(|plan| apply_mcp_entry(plan, remove))
+        .transpose()?;
     let skill_root = scope_root.join(".claude").join("skills").join(SKILL_NAME);
     let skill = if remove {
         remove_skill(scope, skill_root)?
@@ -551,11 +555,28 @@ fn read_settings(path: &Path) -> Result<Value, RiftError> {
     }
 }
 
-/// Merges or strips the steering hook in `.claude/settings.json`, writing
-/// only when the merge actually changed something - so a rerun that changes
-/// nothing leaves the file byte-identical, and `--remove` on a document that
-/// never carried the hook creates no file.
-fn write_hook(settings_path: PathBuf, remove: bool) -> Result<HookOutcome, RiftError> {
+/// A JSON file read and merged in memory, not yet written: every target is
+/// planned before any is written, so a refused document leaves no partial install.
+struct JsonPlan {
+    path: PathBuf,
+    merged: Value,
+    changed: bool,
+}
+
+impl JsonPlan {
+    /// Writes the merged document, only when the merge changed something - so a
+    /// rerun that changes nothing leaves the file byte-identical, and `--remove`
+    /// on a document that never carried the entry creates no file.
+    fn write(&self) -> Result<(), RiftError> {
+        if self.changed {
+            write_json(&self.path, &self.merged)?;
+        }
+        Ok(())
+    }
+}
+
+/// Reads `.claude/settings.json` and merges or strips the steering hook in memory.
+fn plan_hook(settings_path: PathBuf, remove: bool) -> Result<JsonPlan, RiftError> {
     let existing = read_settings(&settings_path)?;
     let (merged, changed) = merge_steer_hook(existing, remove).map_err(|source| {
         errors::cli::install_settings_unparsable()
@@ -563,9 +584,21 @@ fn write_hook(settings_path: PathBuf, remove: bool) -> Result<HookOutcome, RiftE
             .source(source)
             .error()
     })?;
-    if changed {
-        write_json(&settings_path, &merged)?;
-    }
+    Ok(JsonPlan {
+        path: settings_path,
+        merged,
+        changed,
+    })
+}
+
+/// Writes a planned steering hook merge or strip.
+fn apply_hook(plan: JsonPlan, remove: bool) -> Result<HookOutcome, RiftError> {
+    plan.write()?;
+    let JsonPlan {
+        path: settings_path,
+        changed,
+        ..
+    } = plan;
     Ok(if remove {
         HookOutcome::Stripped {
             settings_path,
@@ -644,9 +677,8 @@ fn merge_mcp_entry(mut config: Value, remove: bool) -> Result<(Value, bool), Set
     Ok((config, changed))
 }
 
-/// Merges or strips the `rift` server entry in the project's `.mcp.json`,
-/// writing only when the merge changed something.
-fn write_mcp_entry(path: PathBuf, remove: bool) -> Result<McpOutcome, RiftError> {
+/// Reads the project's `.mcp.json` and merges or strips the `rift` server entry in memory.
+fn plan_mcp_entry(path: PathBuf, remove: bool) -> Result<JsonPlan, RiftError> {
     let existing = read_settings(&path)?;
     let (merged, changed) = merge_mcp_entry(existing, remove).map_err(|source| {
         errors::cli::install_settings_unparsable()
@@ -654,9 +686,17 @@ fn write_mcp_entry(path: PathBuf, remove: bool) -> Result<McpOutcome, RiftError>
             .source(source)
             .error()
     })?;
-    if changed {
-        write_json(&path, &merged)?;
-    }
+    Ok(JsonPlan {
+        path,
+        merged,
+        changed,
+    })
+}
+
+/// Writes a planned `.mcp.json` merge or strip.
+fn apply_mcp_entry(plan: JsonPlan, remove: bool) -> Result<McpOutcome, RiftError> {
+    plan.write()?;
+    let JsonPlan { path, changed, .. } = plan;
     Ok(if remove {
         McpOutcome::Stripped { path, changed }
     } else {
@@ -1175,6 +1215,10 @@ mod tests {
         ));
         assert!(matches!(
             merge_mcp_entry(json!({"mcpServers": []}), false),
+            Err(SettingsShape::McpServersNotObject)
+        ));
+        assert!(matches!(
+            merge_mcp_entry(json!({"mcpServers": []}), true),
             Err(SettingsShape::McpServersNotObject)
         ));
     }

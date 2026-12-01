@@ -368,3 +368,63 @@ fn remove_strips_only_the_rift_entry_from_mcp_json() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn malformed_mcp_json_is_refused_and_leaves_every_file_untouched() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join(".mcp.json");
+    fs::write(&path, b"{ not json")?;
+
+    let output = rift(root, &["install", "claude"])?;
+    assert!(
+        !output.status.success(),
+        "a malformed .mcp.json must refuse"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(".mcp.json"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&path)?,
+        "{ not json",
+        "the file must never be overwritten"
+    );
+    assert!(
+        !root.join(".claude").exists(),
+        "a refused install must write no hook and no skill"
+    );
+    Ok(())
+}
+
+#[test]
+fn install_keeps_the_key_order_of_an_existing_mcp_json() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join(".mcp.json");
+    fs::write(
+        &path,
+        r#"{"zeta": 1, "mcpServers": {"zulu": {}, "alpha": {}}, "beta": 2}"#,
+    )?;
+    require_success(&rift(root, &["install", "claude"])?, "install claude")?;
+
+    let text = fs::read_to_string(&path)?;
+    let order = [
+        "\"zeta\"",
+        "\"mcpServers\"",
+        "\"zulu\"",
+        "\"alpha\"",
+        "\"rift\"",
+        "\"beta\"",
+    ];
+    let positions: Vec<usize> = order
+        .iter()
+        .map(|key| {
+            text.find(key)
+                .ok_or_else(|| format!("{key} missing in {text}"))
+        })
+        .collect::<Result<_, _>>()?;
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "keys must keep their written order: {text}"
+    );
+    Ok(())
+}
