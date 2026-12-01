@@ -7,7 +7,8 @@ carries the generator and parser header license. [Grammar source](https://github
 
 The local grammar accepts `context(...)` prefixes on function types, keeps `context` valid as an
 identifier, and allows trailing commas in type parameter lists. The build script decompresses
-the parser into Cargo's output directory.
+the parser into Cargo's output directory. An empty workspace table keeps the crate outside the
+Rift workspace.
 
 ## Regenerate the parser
 
