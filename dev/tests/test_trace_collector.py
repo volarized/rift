@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import sys
+import threading
 import unittest
 from unittest.mock import AsyncMock, patch
 from urllib.request import Request, urlopen
@@ -12,6 +13,7 @@ from urllib.request import Request, urlopen
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
 )
+
 from rift_dev import trace
 
 
@@ -98,6 +100,24 @@ class IntakeTests(unittest.TestCase):
                 (request.intended_status, request.outcome), (400, "protobuf")
             )
             self.assertEqual(running.logs.received, 0)
+
+    def test_a_failed_close_leaves_settle_returning(self) -> None:
+        intake = trace.Intake()
+        release = threading.Event()
+        intake.put(0, release.wait)
+        try:
+            with (
+                patch.object(trace, "INTAKE_STOP_SECONDS", 0.05),
+                self.assertRaises(RuntimeError),
+            ):
+                intake.close()
+            settled = threading.Thread(target=intake.settle)
+            settled.start()
+            settled.join(2)
+            self.assertFalse(settled.is_alive())
+        finally:
+            release.set()
+            intake.thread.join(2)
 
 
 if sys.platform == "win32":
