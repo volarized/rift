@@ -241,3 +241,81 @@ fn scoped_owners_recheck_collisions_outside_the_candidate_path() {
         assert!(changed.scoped_anchors.is_empty());
     }
 }
+
+/// Names declared in several scopes of one file: a second function body and a static
+/// member beside an instance member of the same name. A name declared twice in one
+/// function scope stays one identity.
+const SCOPED: &str = "it(function () { function helper() {} });
+it(function () { var helper = 1; });
+it(function () { var again = 1; var again = 2; });
+export class A { static x() {} x() {} }
+export { A as Kept };
+";
+
+#[test]
+fn scoped_identities_are_carried_with_their_file_and_counted_once() {
+    let owner = SymbolOwner::Local;
+    let source = file("src/k.ts", SCOPED);
+    let (prepared, cache) = run(&owner, &[&source], None, None);
+    let scoped = &prepared.scoped_anchors[source.path().as_str()];
+    let namespace = &cache.files[source.path()].namespace;
+    assert!(Arc::ptr_eq(
+        namespace.scoped.as_ref().expect("captured scopes"),
+        scoped
+    ));
+    assert!(
+        scoped
+            .values()
+            .flat_map(BTreeMap::values)
+            .any(|identity| identity.as_str().ends_with("%231")),
+        "{scoped:?}"
+    );
+    assert!(!scoped.contains_key("again"), "{scoped:?}");
+    let (again, reused) = run(&owner, &[&source], None, Some(&cache));
+    assert!(Arc::ptr_eq(
+        &again.scoped_anchors[source.path().as_str()],
+        scoped
+    ));
+    assert!(Arc::ptr_eq(
+        namespace,
+        &reused.files[source.path()].namespace
+    ));
+
+    let identities = scoped
+        .values()
+        .flat_map(BTreeMap::values)
+        .chain(namespace.anchors.values())
+        .map(SymbolId::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    let text = identities
+        .iter()
+        .map(|identity| identity.len())
+        .sum::<usize>();
+    let (bytes, tracker) = cache.retained_size(get_size2::StandardTracker::new());
+    assert!(bytes >= text, "{bytes} < {text}");
+    // The second cache shares the first one's namespace, so the same tracker counts it once.
+    let (shared, _) = reused.retained_size(tracker);
+    assert!(shared < bytes, "{shared} >= {bytes}");
+}
+
+#[test]
+fn an_export_name_that_cannot_be_read_leaves_the_exports_unresolved() {
+    let owner = SymbolOwner::Local;
+    let readable = file("src/a.ts", "const value = 1; export { value as beacon };");
+    let (complete, _) = run(&owner, &[&readable], None, None);
+    assert!(!complete.unresolved_exports);
+    let escaped = file(
+        "src/a.ts",
+        "const value = 1; export { value as beacon }; export { value as 'od\\x64' };",
+    );
+    let (unreadable, _) = run(&owner, &[&escaped], None, None);
+    assert!(unreadable.unresolved_exports);
+    assert_eq!(
+        unreadable
+            .exports
+            .iter()
+            .map(|export| export.name.as_str())
+            .collect::<Vec<_>>(),
+        ["beacon"]
+    );
+}

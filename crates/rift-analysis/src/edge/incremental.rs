@@ -614,3 +614,86 @@ impl Snapshot {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rift_core::{
+        DeclarationBinding, FileDigest, ReferenceRole, SourcePath, SourceRange, SourceResolverId,
+        SourceUnitId, SymbolId,
+    };
+    use rift_protocol::read::EdgeKind;
+    use rift_provider::NormalizedTarget;
+
+    use super::{Candidate, INPUT_BYTES_MAX, candidate_material_fits};
+    use crate::static_resolution::{StaticOccurrence, StaticResolution};
+
+    fn callee() -> SymbolId {
+        let identity = rift_protocol::identity::SymbolIdentity::new(
+            rift_protocol::identity::SymbolOwner::Local,
+            rift_core::Language {
+                name: "rust".to_owned(),
+                dialect: None,
+            },
+            rift_protocol::identity::SymbolPath::declaration(
+                vec!["fixture".to_owned()],
+                vec!["callee".to_owned()],
+            ),
+        )
+        .expect("canonical fixture identity");
+        SymbolId::new(identity.wire_identity()).expect("fixture symbol")
+    }
+
+    fn occurrence(start: u64, edge_kind: Option<EdgeKind>) -> StaticOccurrence {
+        let unit = SourceUnitId::new(
+            SourceResolverId::new("project").expect("fixture resolver"),
+            SourcePath::new("src/lib.rs").expect("fixture path"),
+        )
+        .expect("fixture unit");
+        StaticOccurrence {
+            binding: DeclarationBinding::new(
+                unit,
+                SourceRange::new(start, start + 1).expect("fixture range"),
+            ),
+            target: NormalizedTarget::Symbol(callee()),
+            target_binding: None,
+            source_digest: FileDigest::of(b"capacity fixture"),
+            callee_range: rift_syntax::ByteRange {
+                start,
+                end: start + 1,
+            },
+            role: ReferenceRole::Call,
+            edge_from: None,
+            edge_kind,
+        }
+    }
+
+    /// Past the raw row bound, only the graph rows and the rows that can enter the
+    /// retained table count: a syntax edge without an authored source cannot.
+    #[test]
+    fn candidates_past_the_raw_bound_count_only_rows_that_can_be_retained() {
+        let mut resolution = StaticResolution {
+            occurrences: vec![
+                occurrence(1, None),
+                occurrence(3, Some(EdgeKind::Extends)),
+                occurrence(5, None),
+            ]
+            .into(),
+            ..StaticResolution::default()
+        };
+        let batches = super::super::static_batches(&mut resolution);
+        let maximum = INPUT_BYTES_MAX / std::mem::size_of::<Candidate>();
+        assert!(candidate_material_fits(maximum, maximum, &batches, None));
+        assert!(candidate_material_fits(
+            maximum - 2,
+            maximum + 1,
+            &batches,
+            None
+        ));
+        assert!(!candidate_material_fits(
+            maximum - 1,
+            maximum + 1,
+            &batches,
+            None
+        ));
+    }
+}

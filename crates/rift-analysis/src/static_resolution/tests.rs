@@ -851,6 +851,8 @@ use rift_syntax::DocumentPlacement;
 
 const WORK_MAX: usize = 10_000;
 
+mod budget_cuts;
+mod javascript_values;
 mod python_aliases;
 mod python_ancestry;
 mod python_callees;
@@ -865,6 +867,7 @@ mod python_names;
 mod python_optional;
 mod python_overloads;
 mod python_property_writes;
+mod python_receivers;
 mod python_scopes;
 
 #[test]
