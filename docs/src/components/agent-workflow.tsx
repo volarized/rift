@@ -4,10 +4,12 @@ import {
   ArrowsClockwiseIcon,
   ArrowUpIcon,
   BracketsCurlyIcon,
+  FlowArrowIcon,
   GlobeHemisphereWestIcon,
   MagnifyingGlassIcon,
   MapTrifoldIcon,
   PencilSimpleIcon,
+  ShareNetworkIcon,
   TreeStructureIcon,
 } from "@phosphor-icons/react/ssr";
 
@@ -43,7 +45,7 @@ const steps = [
     owner: "Rift",
     icon: BracketsCurlyIcon,
     position: "",
-    direction: "down",
+    direction: "right",
   },
   {
     title: "Facets",
@@ -52,6 +54,26 @@ const steps = [
     description: "Inspect syntax and choose the range to edit.",
     owner: "Rift",
     icon: TreeStructureIcon,
+    position: "",
+    direction: "down",
+  },
+  {
+    title: "Edges",
+    address: "edges",
+    href: "#tool-edges",
+    description: "Read the incoming and outgoing edges of a symbol.",
+    owner: "Rift",
+    icon: ShareNetworkIcon,
+    position: "@min-[40rem]:col-start-4 @min-[40rem]:row-start-2",
+    direction: "left",
+  },
+  {
+    title: "Flows",
+    address: "flows",
+    href: "#tool-flows",
+    description: "Read the paths of calls from one symbol to another.",
+    owner: "Rift",
+    icon: FlowArrowIcon,
     position: "@min-[40rem]:col-start-3 @min-[40rem]:row-start-2",
     direction: "left",
   },
@@ -94,12 +116,12 @@ export function AgentWorkflow() {
       aria-describedby="agent-workflow-description"
     >
       <p id="agent-workflow-description" className="sr-only">
-        Read the map, search, retrieve a symbol, inspect facets, then edit with the agent's tools.
-        Rift detects project file changes and updates the local index, closing the cycle back to the
-        map and subsequent reads. Search and Symbols also draw dependency facts from the global
-        index. Each card links to its documentation.
+        Read the map, search, retrieve a symbol, inspect facets, read edges and flows, then edit
+        with the agent's tools. Rift detects project file changes and updates the local index,
+        closing the cycle back to the map and subsequent reads. Search and Symbols also draw
+        dependency facts from the global index. Each card links to its documentation.
       </p>
-      <div className="mb-6 @min-[40rem]:mb-0 @min-[40rem]:grid @min-[40rem]:grid-cols-3 @min-[40rem]:gap-x-8">
+      <div className="mb-6 @min-[40rem]:mb-0 @min-[40rem]:grid @min-[40rem]:grid-cols-4 @min-[40rem]:gap-x-8">
         <aside
           aria-label="Dependency information source"
           className="@min-[40rem]:col-span-2 @min-[40rem]:col-start-2"
@@ -142,7 +164,7 @@ export function AgentWorkflow() {
             className="absolute top-1/2 -left-[9px] bg-background text-muted-foreground"
           />
         </div>
-        <ol className="m-0 grid list-none gap-8 p-0 @min-[40rem]:grid-cols-3">
+        <ol className="m-0 grid list-none gap-8 p-0 @min-[40rem]:grid-cols-4">
           {steps.map((step) => (
             <li key={step.href} className={`relative min-w-0 ${step.position}`}>
               <IconCard
