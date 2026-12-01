@@ -1239,9 +1239,9 @@ attempt can answer; Rift limits attempts to the configured count.
 
 Rig's batch builder fixes its chunk size to the model's `max_documents` capability and derives
 its own concurrency, so it cannot honor both `batch_inputs` and `max_in_flight`. The scheduler
-here cuts each batch to the lower of `batch_inputs` and what
-the model accepts, runs one local batch at a time, allows at most `max_in_flight` remote
-requests, and returns every completed batch to the input slots it came from.
+here cuts each batch to the lower of `batch_inputs` and what the model accepts, runs one local
+batch at a time, allows at most `max_in_flight` remote requests, and returns every completed
+batch to the input slots it came from.
 
 The model's own `config.json` decides which of two encoders reads it. A `model_type` of
 `model2vec` is a static model: the weights are one table of vectors, and the encoder embeds

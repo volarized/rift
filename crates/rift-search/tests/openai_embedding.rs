@@ -42,6 +42,8 @@ enum Answer {
     UnholdableCoordinate,
     /// The service refuses with the supplied status.
     Refuses(StatusCode),
+    /// The service refuses because the configured account has no remaining quota.
+    InsufficientQuota,
 }
 
 /// What the mock endpoint recorded about the requests it served.
@@ -106,6 +108,12 @@ async fn embeddings(
             json!({"error": {"message": "the model refused the request"}}).to_string(),
         );
     }
+    if state.answer == Answer::InsufficientQuota {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error": {"code": "insufficient_quota"}}).to_string(),
+        );
+    }
     let mut data: Vec<Value> = (0..inputs)
         .map(|position| {
             json!({
@@ -135,7 +143,7 @@ async fn embeddings(
                 first["embedding"] = json!(vec![f64::MAX; dimensions]);
             }
         }
-        Answer::InOrder | Answer::Refuses(_) => {}
+        Answer::InOrder | Answer::Refuses(_) | Answer::InsufficientQuota => {}
     }
     (
         StatusCode::OK,
@@ -333,6 +341,56 @@ async fn a_service_refusal_is_retried_up_to_the_attempt_bound() -> TestResult {
             "status {status} must spend the attempt bound"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_insufficient_quota_response_stops_retries() -> TestResult {
+    let (endpoint, recorded, _state) = serve(Answer::InsufficientQuota, Duration::ZERO).await?;
+    let mut settings = settings(endpoint, 3);
+    settings.attempts = 3;
+    let refused = models(&settings)?
+        .embed_documents(texts(1), BatchSchedule::new(8, 1))
+        .await;
+    assert!(refused.is_err(), "an exhausted quota must refuse the pass");
+    assert_eq!(
+        recorded.requests.load(Ordering::SeqCst),
+        1,
+        "insufficient_quota ends retries even when the status is 429"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_connection_dropped_without_a_reply_is_tried_up_to_the_attempt_bound() -> TestResult {
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let endpoint = format!("http://{}/v1", listener.local_addr()?);
+    let mut settings = settings(endpoint, 3);
+    settings.attempts = 3;
+    let models = models(&settings)?;
+    let request = models.embed_documents(texts(1), BatchSchedule::new(8, 1));
+    tokio::pin!(request);
+    let mut connections = 0;
+    // The request's timeout and attempt count bound the accept loop. Keeping
+    // both futures here drops the mock listener when the request ends.
+    let refused = loop {
+        tokio::select! {
+            result = &mut request => break result,
+            accepted = listener.accept() => {
+                let (socket, _) = accepted?;
+                connections += 1;
+                drop(socket);
+            }
+        }
+    };
+    assert!(
+        refused.is_err(),
+        "a connection closed without a reply must refuse the pass"
+    );
+    assert_eq!(
+        connections, 3,
+        "a transport failure without a response must spend the attempt bound"
+    );
     Ok(())
 }
 

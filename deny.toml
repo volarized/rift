@@ -43,7 +43,6 @@ wildcards = "deny"
 allow-wildcard-paths = true
 # rmcp 3.11.0 enables tracing-attributes 0.1.31, whose proc macro still uses syn 2.
 # gix-pack's clru 0.6.3 still pins hashbrown 0.16 while indexmap is on 0.17.
-# notify 8.2.0 still pins windows-sys 0.60 while Tokio and rustix use 0.61.
 # hyper-util 0.1 and reqwest's hyper-tls still pin base64 0.22 while rmcp's
 # HTTP transports are on 0.23.
 # lsp-types 0.97 still pins fluent-uri 0.1 while jsonschema's referencing and
@@ -75,7 +74,6 @@ skip = [
   { name = "fluent-uri", version = "0.1.4" },
   { name = "bitflags", version = "1.3.2" },
   { name = "hashbrown", version = "0.16.1" },
-  { name = "windows-sys", version = "0.60.2" },
   { name = "base64", version = "0.22.1" },
 
   # oas3-gen-support 0.28.0 uses bon and validator with darling 0.23 while its
@@ -84,18 +82,8 @@ skip = [
   { name = "darling_core", version = "0.23.0" },
   { name = "darling_macro", version = "0.23.0" },
 
-  # Rift's Windows process APIs use windows-sys 0.59, which pins windows-targets 0.52.
-  # These import libraries cannot be aligned with notify's windows-targets 0.53.
+  # Rift's Windows process APIs use windows-sys 0.59 while the rest of the graph uses 0.61.
   { name = "windows-sys", version = "0.59.0" },
-  { name = "windows-targets", version = "0.52.6" },
-  { name = "windows_aarch64_gnullvm", version = "0.52.6" },
-  { name = "windows_aarch64_msvc", version = "0.52.6" },
-  { name = "windows_i686_gnu", version = "0.52.6" },
-  { name = "windows_i686_gnullvm", version = "0.52.6" },
-  { name = "windows_i686_msvc", version = "0.52.6" },
-  { name = "windows_x86_64_gnu", version = "0.52.6" },
-  { name = "windows_x86_64_gnullvm", version = "0.52.6" },
-  { name = "windows_x86_64_msvc", version = "0.52.6" },
 
   { name = "base64", version = "0.13.1" },
   # Toasty 0.11 requires this bit-set stack; fancy-regex still requires 0.8.
