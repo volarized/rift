@@ -1,0 +1,546 @@
+//! `rift server list`: every rift server running on the machine, from the registrations each
+//! server keeps in `~/.rift/servers/` while it serves.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rift_mcp::ServerPresence;
+use rift_protocol::lock::{
+    SERVER_LOCK_FILE_NAME, SERVER_REGISTRY_DIRECTORY, ServerLock, ServerRegistration, ServerTasks,
+};
+
+use crate::style::{Glyph, OutputStyle, Report, Role, StatusLine, Table, size};
+
+/// Most entries one disk walk of a server's state folders reads.
+const DISK_WALK_ENTRIES_MAX: usize = 1_000_000;
+
+/// Bound on one listing: every server's probe, status request, and disk walk.
+const LIST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The folder below `.rift` holding the worktrees Rift checks out.
+const WORKTREES_FOLDER: &str = "worktrees";
+
+/// The folder holding the registrations, below `home`.
+pub(super) fn registry_directory(home: &Path) -> PathBuf {
+    home.join(rift_core::constants::RIFT_STATE_DIRECTORY)
+        .join(SERVER_REGISTRY_DIRECTORY)
+}
+
+/// A serving server's registration, removed when dropped.
+#[derive(Debug)]
+pub(super) struct Registered {
+    path: PathBuf,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        // A registration already gone leaves nothing to remove.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Registers the server that published the lock document at `lock` and serves `root`, in
+/// the home folder's registry. A machine with no home folder registers nothing, and a
+/// registration that cannot be written leaves the server unlisted, never stopped.
+pub(super) fn register(root: &Path, lock: &Path, repository: bool) -> Option<Registered> {
+    let home = std::env::home_dir().filter(|home| !home.as_os_str().is_empty())?;
+    let lock = lock.canonicalize().ok()?;
+    let document: ServerLock = serde_json::from_slice(&std::fs::read(&lock).ok()?).ok()?;
+    let root = root.canonicalize().ok()?;
+    let registration = ServerRegistration {
+        pid: document.pid,
+        port: document.port,
+        identity: document.identity,
+        root: root.clone(),
+        repository,
+        state_paths: state_paths(&root, &lock),
+        lock,
+    };
+    let directory = registry_directory(&home);
+    std::fs::create_dir_all(&directory).ok()?;
+    let path = directory.join(format!("{}.json", registration.pid));
+    let staged = directory.join(format!(".{}.json", registration.pid));
+    std::fs::write(&staged, serde_json::to_vec(&registration).ok()?).ok()?;
+    std::fs::rename(&staged, &path).ok()?;
+    Some(Registered { path })
+}
+
+/// The folders holding a server's state: the folder of its lock document, and the
+/// repository store under the Git common directory when the root sits in a repository.
+fn state_paths(root: &Path, lock: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = lock.parent().map(Path::to_path_buf).into_iter().collect();
+    let workspace = root.join(rift_core::constants::RIFT_STATE_DIRECTORY);
+    if workspace.is_dir() && !paths.contains(&workspace) {
+        paths.push(workspace);
+    }
+    if let Some(common) = rift_mcp::repository::discover_common_directory(root) {
+        let shared = common.join(rift_core::constants::RIFT_STATE_DIRECTORY);
+        if shared.is_dir() && !paths.iter().any(|path| path.starts_with(&shared)) {
+            paths.push(shared);
+        }
+    }
+    paths
+}
+
+/// One listed server.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct ListedServer {
+    /// The root the server serves, absolute.
+    path: PathBuf,
+    /// Whether one process serves the repository's workspaces.
+    repository: bool,
+    pid: u32,
+    port: u16,
+    version: String,
+    /// The server's work; absent when its status request went unanswered.
+    tasks: Option<ServerTasks>,
+    /// The server's resident set; absent when unanswered or unreported.
+    memory_bytes: Option<u64>,
+    /// The summed size of `state_paths`; absent when the walk did not end in time.
+    disk_bytes: Option<u64>,
+    state_paths: Vec<PathBuf>,
+}
+
+/// What `rift server list` found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Listing {
+    /// The servers the registry names that still serve, by path.
+    Servers(Vec<ListedServer>),
+    /// No home folder holds a registry.
+    NoHomeFolder,
+}
+
+/// Lists the servers the registry below `home` names that still serve. Every server is
+/// queried at once, all within [`LIST_TIMEOUT`]; a registration whose process is gone is
+/// removed, and one whose server does not answer a probe is left for a later listing.
+pub(super) async fn list(home: Option<&Path>) -> Listing {
+    let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
+        return Listing::NoHomeFolder;
+    };
+    let directory = registry_directory(home);
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return Listing::Servers(Vec::new());
+    };
+    let deadline = Instant::now() + LIST_TIMEOUT;
+    let mut queries = tokio::task::JoinSet::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(pid) = registration_pid(&path) {
+            queries.spawn(listed(path, pid, deadline));
+        }
+    }
+    let mut servers = Vec::new();
+    while let Some(joined) = queries.join_next().await {
+        if let Ok(Some(server)) = joined {
+            servers.push(server);
+        }
+    }
+    servers.sort_by(|left, right| left.path.cmp(&right.path));
+    Listing::Servers(servers)
+}
+
+/// The pid a registration's file name `<pid>.json` records; `None` for any other file,
+/// a staged `.<pid>.json` included.
+fn registration_pid(path: &Path) -> Option<u32> {
+    if path.extension()? != "json" {
+        return None;
+    }
+    path.file_stem()?.to_str()?.parse().ok()
+}
+
+/// The server the registration at `path` names, while it serves, with its status and disk
+/// size as far as they arrive before `deadline`.
+async fn listed(path: PathBuf, pid: u32, deadline: Instant) -> Option<ListedServer> {
+    let read = path.clone();
+    let probe = tokio::task::spawn_blocking(move || {
+        let registration = std::fs::read(&read)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ServerRegistration>(&bytes).ok())
+            .filter(|registration| registration.pid == pid);
+        let lock = registration.as_ref().and_then(serving);
+        let gone = lock.is_none() && super::process_gone(pid);
+        (registration, lock, gone)
+    });
+    let Ok(Ok((registration, lock, gone))) = tokio::time::timeout_at(deadline.into(), probe).await
+    else {
+        return None;
+    };
+    if gone {
+        // The process that wrote the registration ended without removing it.
+        let _ = std::fs::remove_file(&path);
+    }
+    let (registration, lock) = (registration?, lock?);
+    let state_paths = registration.state_paths.clone();
+    let disk = tokio::task::spawn_blocking(move || {
+        state_paths
+            .iter()
+            .map(|path| folder_bytes(path, deadline))
+            .sum::<Option<u64>>()
+    });
+    let (status, disk) = tokio::join!(
+        tokio::time::timeout_at(deadline.into(), rift_mcp::request_status(&lock)),
+        tokio::time::timeout_at(deadline.into(), disk),
+    );
+    let status = status.ok().flatten();
+    Some(ListedServer {
+        path: registration.root,
+        repository: registration.repository,
+        pid: registration.pid,
+        port: registration.port,
+        version: registration.identity.version,
+        tasks: status.map(|status| status.tasks),
+        memory_bytes: status.and_then(|status| status.memory_bytes),
+        disk_bytes: disk.ok().and_then(Result::ok).flatten(),
+        state_paths: registration.state_paths,
+    })
+}
+
+/// The lock of the server `registration` names, while a probe finds it serving with the
+/// same pid and port.
+fn serving(registration: &ServerRegistration) -> Option<ServerLock> {
+    if registration.lock.file_name()? != SERVER_LOCK_FILE_NAME {
+        return None;
+    }
+    match rift_mcp::probe_state_directory(registration.lock.parent()?) {
+        ServerPresence::Serving(lock)
+            if lock.pid == registration.pid && lock.port == registration.port =>
+        {
+            Some(*lock)
+        }
+        _ => None,
+    }
+}
+
+/// The summed size of the files below `folder`, symbolic links not followed and the
+/// worktrees a `.rift` folder holds left out; `None` when the walk passes `deadline` or
+/// [`DISK_WALK_ENTRIES_MAX`] entries before it ends.
+fn folder_bytes(folder: &Path, deadline: Instant) -> Option<u64> {
+    let mut total = 0_u64;
+    let mut pending = vec![folder.to_path_buf()];
+    let mut read = 0_usize;
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            read += 1;
+            if read > DISK_WALK_ENTRIES_MAX || Instant::now() >= deadline {
+                return None;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if !worktrees(&entry.path()) {
+                    pending.push(entry.path());
+                }
+            } else if kind.is_file() {
+                total = total.saturating_add(entry.metadata().map_or(0, |data| data.len()));
+            }
+        }
+    }
+    Some(total)
+}
+
+/// Whether `folder` is the `worktrees` folder of a `.rift` folder: checkouts Rift keeps,
+/// source rather than state.
+fn worktrees(folder: &Path) -> bool {
+    folder
+        .file_name()
+        .is_some_and(|name| name == WORKTREES_FOLDER)
+        && folder
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == rift_core::constants::RIFT_STATE_DIRECTORY)
+}
+
+/// `path` with the home folder spelled `~`.
+fn shown(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(relative) if relative.as_os_str().is_empty() => "~".to_owned(),
+        Some(relative) => format!("~/{}", relative.display()),
+        None => path.display().to_string(),
+    }
+}
+
+impl Listing {
+    /// One server serving the docs fixture, as the CLI reference shows a listing.
+    pub(crate) fn example() -> Self {
+        let root = PathBuf::from("/home/dev/example-project");
+        Self::Servers(vec![ListedServer {
+            state_paths: vec![root.join(rift_core::constants::RIFT_STATE_DIRECTORY)],
+            path: root,
+            repository: false,
+            pid: 51_234,
+            port: 41_873,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            tasks: Some(ServerTasks {
+                running: 0,
+                idle: 4,
+            }),
+            memory_bytes: Some(81_400_000),
+            disk_bytes: Some(9_800_000),
+        }])
+    }
+
+    pub(super) fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
+        let servers = match self {
+            Self::NoHomeFolder => {
+                return vec![
+                    StatusLine::new(Glyph::Idle)
+                        .text("no home folder, so no server registration can be read"),
+                ];
+            }
+            Self::Servers(servers) if servers.is_empty() => {
+                return vec![
+                    StatusLine::new(Glyph::Idle).text("no rift server is running on this machine"),
+                ];
+            }
+            Self::Servers(servers) => servers,
+        };
+        let home = std::env::home_dir();
+        let mut lines = vec![
+            StatusLine::new(Glyph::Info)
+                .value(servers.len().to_string())
+                .text(if servers.len() == 1 {
+                    " rift server on this machine"
+                } else {
+                    " rift servers on this machine"
+                }),
+            StatusLine::bare(),
+        ];
+        let mut table = Table::new(&[
+            ("PATH", false),
+            ("PID", true),
+            ("PORT", true),
+            ("VERSION", false),
+            ("TASKS (RUNNING / IDLE)", false),
+            ("MEMORY", true),
+            ("DISK", true),
+        ]);
+        let unknown = || ("unknown".to_owned(), Some(Role::Muted));
+        for server in servers {
+            let mut path = shown(&server.path, home.as_deref());
+            if server.repository {
+                path.push_str("  (repository)");
+            }
+            table.row(vec![
+                (path, None),
+                (server.pid.to_string(), None),
+                (server.port.to_string(), None),
+                (server.version.clone(), None),
+                server.tasks.map_or_else(unknown, |tasks| {
+                    (format!("{} / {}", tasks.running, tasks.idle), None)
+                }),
+                server
+                    .memory_bytes
+                    .map_or_else(unknown, |bytes| (size(bytes), None)),
+                server
+                    .disk_bytes
+                    .map_or_else(unknown, |bytes| (size(bytes), None)),
+            ]);
+        }
+        lines.extend(table.lines());
+        lines.push(StatusLine::bare());
+        lines.push(
+            StatusLine::new(Glyph::Hint)
+                .command("rift server stop")
+                .text(" in a workspace stops its server; ")
+                .command("rift server status")
+                .text(" shows one."),
+        );
+        lines
+    }
+}
+
+/// `rift server list --json`.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(crate) enum ListDocument<'listing> {
+    /// The servers the registry names that still serve.
+    Servers { servers: &'listing [ListedServer] },
+    /// No home folder holds a registry.
+    NoHomeFolder,
+}
+
+impl Report for Listing {
+    fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
+        Self::lines(self, style)
+    }
+
+    /// The folders each server keeps its state in, which the disk column sums.
+    fn details(&self) -> Vec<StatusLine> {
+        let Self::Servers(servers) = self else {
+            return Vec::new();
+        };
+        let home = std::env::home_dir();
+        let home = home.as_deref();
+        servers
+            .iter()
+            .flat_map(|server| {
+                let root = shown(&server.path, home);
+                server.state_paths.iter().map(move |path| {
+                    StatusLine::bare()
+                        .plain("   ")
+                        .styled(Role::Muted, format!("{root} state  "))
+                        .plain(shown(path, home))
+                })
+            })
+            .collect()
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let document = match self {
+            Self::Servers(servers) => ListDocument::Servers { servers },
+            Self::NoHomeFolder => ListDocument::NoHomeFolder,
+        };
+        serde_json::to_value(document).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ListedServer, Listing, folder_bytes, list, registration_pid, shown};
+    use crate::style::{OutputStyle, Report as _};
+    use rift_protocol::lock::ServerTasks;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn no_home_folder_lists_nothing_and_says_why() {
+        assert_eq!(list(None).await, Listing::NoHomeFolder);
+        assert_eq!(list(Some(Path::new(""))).await, Listing::NoHomeFolder);
+        let printed =
+            Listing::NoHomeFolder.lines(OutputStyle::plain())[0].render(OutputStyle::plain());
+        assert!(printed.starts_with("💤 no home folder"), "{printed}");
+    }
+
+    /// The pid of a process that ran and exited.
+    fn exited_pid() -> u32 {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("child");
+        let pid = child.id();
+        child.wait().expect("child exit");
+        pid
+    }
+
+    fn registration(home: &Path, pid: u32) -> rift_protocol::lock::ServerRegistration {
+        rift_protocol::lock::ServerRegistration {
+            pid,
+            port: 41_873,
+            identity: rift_protocol::lock::ProductIdentity {
+                version: "0.0.109".to_owned(),
+                schema_digest: "0".repeat(64),
+            },
+            root: home.join("workspace"),
+            repository: false,
+            lock: home.join("workspace/.rift/server.json"),
+            state_paths: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn registrations_are_removed_only_once_their_process_is_gone() {
+        let home = tempfile::tempdir().expect("home");
+        let directory = super::registry_directory(home.path());
+        std::fs::create_dir_all(&directory).expect("registry");
+        let unreadable = directory.join(format!("{}.json", exited_pid()));
+        std::fs::write(&unreadable, "not json").expect("unreadable");
+        let gone = exited_pid();
+        let stale = directory.join(format!("{gone}.json"));
+        let document = serde_json::to_vec(&registration(home.path(), gone)).expect("document");
+        std::fs::write(&stale, document).expect("stale");
+        let alive = std::process::id();
+        let unanswered = directory.join(format!("{alive}.json"));
+        let document = serde_json::to_vec(&registration(home.path(), alive)).expect("document");
+        std::fs::write(&unanswered, document).expect("unanswered");
+        let staged = directory.join(format!(".{alive}.json"));
+        std::fs::write(&staged, "staged").expect("staged");
+
+        assert_eq!(list(Some(home.path())).await, Listing::Servers(Vec::new()));
+        assert!(
+            !unreadable.exists(),
+            "an unreadable registration of a gone pid goes"
+        );
+        assert!(!stale.exists(), "a registration of a gone pid goes");
+        assert!(unanswered.exists(), "a live pid keeps its registration");
+        assert!(staged.exists(), "a staged registration is never read");
+    }
+
+    #[test]
+    fn only_pid_named_registrations_are_read() {
+        assert_eq!(registration_pid(Path::new("/r/42.json")), Some(42));
+        assert_eq!(registration_pid(Path::new("/r/.42.json")), None);
+        assert_eq!(registration_pid(Path::new("/r/42.tmp")), None);
+    }
+
+    #[test]
+    fn a_listing_shows_its_table_and_its_units() {
+        let listing = Listing::Servers(vec![ListedServer {
+            path: "/srv/demo".into(),
+            repository: true,
+            pid: 52_107,
+            port: 53_210,
+            version: "0.0.108".to_owned(),
+            tasks: Some(ServerTasks {
+                running: 1,
+                idle: 7,
+            }),
+            memory_bytes: Some(230_000_000),
+            disk_bytes: Some(1_200_000_000),
+            state_paths: vec!["/srv/demo/.rift".into()],
+        }]);
+        let printed: Vec<String> = listing
+            .lines(OutputStyle::plain())
+            .iter()
+            .map(|line| line.render(OutputStyle::plain()))
+            .collect();
+        assert_eq!(printed[0], "🔍 1 rift server on this machine");
+        assert!(printed[2].starts_with("PATH"), "{printed:?}");
+        assert!(
+            printed[3].contains("/srv/demo  (repository)"),
+            "{printed:?}"
+        );
+        assert!(printed[3].contains("1 / 7"), "{printed:?}");
+        assert!(printed[3].contains("230 MB"), "{printed:?}");
+        assert!(printed[3].ends_with("1.2 GB"), "{printed:?}");
+        let details: Vec<String> = listing
+            .details()
+            .iter()
+            .map(|line| line.render(OutputStyle::plain()))
+            .collect();
+        assert_eq!(details, ["   /srv/demo state  /srv/demo/.rift"]);
+        let document = listing.json();
+        assert_eq!(document["outcome"], "servers");
+        assert_eq!(document["servers"][0]["tasks"]["running"], 1);
+        assert_eq!(document["servers"][0]["memory_bytes"], 230_000_000);
+        assert_eq!(document["servers"][0]["disk_bytes"], 1_200_000_000);
+    }
+
+    #[test]
+    fn paths_under_home_read_with_a_tilde() {
+        let home = Path::new("/Users/me");
+        assert_eq!(
+            shown(Path::new("/Users/me/projects/rift"), Some(home)),
+            "~/projects/rift"
+        );
+        assert_eq!(shown(Path::new("/srv/demo"), Some(home)), "/srv/demo");
+    }
+
+    #[test]
+    fn a_folder_size_sums_its_files() {
+        let folder = tempfile::tempdir().expect("folder");
+        std::fs::create_dir(folder.path().join("nested")).expect("nested");
+        std::fs::write(folder.path().join("a"), [0_u8; 10]).expect("a");
+        std::fs::write(folder.path().join("nested/b"), [0_u8; 5]).expect("b");
+        std::fs::create_dir_all(folder.path().join(".rift/worktrees/feature")).expect("worktree");
+        std::fs::write(folder.path().join(".rift/worktrees/feature/c"), [0_u8; 7]).expect("c");
+        std::fs::write(folder.path().join(".rift/d"), [0_u8; 3]).expect("d");
+        let later = Instant::now() + Duration::from_secs(60);
+        assert_eq!(folder_bytes(folder.path(), later), Some(18));
+        assert_eq!(folder_bytes(folder.path(), Instant::now()), None);
+    }
+}

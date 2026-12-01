@@ -27,7 +27,7 @@ fn run_steer(root: &Path, stdin: &str, env: &[(&str, &str)]) -> TestResult<Outpu
         std::env::var_os("CARGO_BIN_EXE_rift")
             .ok_or("test runner must provide CARGO_BIN_EXE_rift")?,
     );
-    test_case::with_test_case_name(&mut command)
+    crate::harness::with_test_home(test_case::with_test_case_name(&mut command))
         .arg("steer")
         .current_dir(root)
         .stdin(Stdio::piped())

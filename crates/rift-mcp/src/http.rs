@@ -12,7 +12,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse as _, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use data_encoding::BASE64URL_NOPAD;
 use rift_error::{RiftError, errors};
 use rift_index::{DatabaseReadings, WorkspaceIndexLimits};
@@ -46,6 +46,8 @@ macro_rules! api_path {
 pub(crate) const MCP_PATH: &str = api_path!("/mcp");
 /// Path an authorized `POST` stops the server through.
 pub(crate) const STOP_PATH: &str = api_path!("/stop");
+/// Path an authorized `GET` reads the server's work and memory through.
+pub(crate) const STATUS_PATH: &str = api_path!("/status");
 /// Header selecting one workspace behind a repository server.
 pub(crate) const WORKSPACE_ROOT_HEADER: &str = "x-rift-workspace-root";
 /// Bytes of entropy behind one minted bearer token.
@@ -840,9 +842,14 @@ fn authenticated_router(
         check,
         idle: Arc::clone(idle),
     };
+    let status_idle = Arc::clone(idle);
     Router::new()
         .nest_service(MCP_PATH, mcp_service)
         .route(STOP_PATH, post(stop_server))
+        .route(
+            STATUS_PATH,
+            get(move || std::future::ready(status_response(&status_idle))),
+        )
         .with_state(stop.clone())
         .layer(middleware::from_fn_with_state(gate, authorize_request))
         .layer(middleware::from_fn(guard_loopback_boundary))
@@ -965,6 +972,72 @@ async fn stop_server(State(stop): State<CancellationToken>) -> StatusCode {
     StatusCode::ACCEPTED
 }
 
+/// The server's work and memory, from its request tracker and its own instruments: the
+/// blocking pool's `worker_pool.permit.count` and the process's `process.memory.usage`,
+/// collected through the in-process readings the server installed. A status request is
+/// never tracked, so it neither counts itself nor delays the idle deadline.
+pub(crate) fn server_status(idle: &IdleTracker) -> rift_protocol::lock::ServerStatus {
+    let requests = idle.active_requests();
+    let snapshot = rift_tracing::process_readings().map(|readings| readings.collect());
+    let reading = |name: &str, labels: &[(&str, &str)]| {
+        snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.sum(name, labels))
+    };
+    let used = reading(
+        "worker_pool.permit.count",
+        &[("worker_pool.permit.state", "used")],
+    )
+    .unwrap_or(0);
+    let available = reading(
+        "worker_pool.permit.count",
+        &[("worker_pool.permit.state", "available")],
+    )
+    .unwrap_or(0);
+    rift_protocol::lock::ServerStatus {
+        tasks: rift_protocol::lock::ServerTasks {
+            running: u64::try_from(requests)
+                .unwrap_or(u64::MAX)
+                .saturating_add(used),
+            idle: available,
+        },
+        memory_bytes: reading("process.memory.usage", &[]),
+    }
+}
+
+/// The status answer: [`server_status`] as `application/json`.
+pub(crate) fn status_response(idle: &IdleTracker) -> Response {
+    let body = serde_json::to_string(&server_status(idle)).unwrap_or_default();
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response()
+}
+
+/// Reads the status of the server `lock` records, with the token it records; absent when
+/// the server does not answer within [`STOP_REQUEST_TIMEOUT`] or answers anything else.
+pub async fn request_status(lock: &ServerLock) -> Option<rift_protocol::lock::ServerStatus> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(STOP_REQUEST_TIMEOUT)
+        .build()
+        .ok()?;
+    let response = client
+        .get(format!("http://127.0.0.1:{}{STATUS_PATH}", lock.port))
+        .bearer_auth(&lock.token)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let body = response.bytes().await.ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
 /// Bound on one stop request: connect, send, and read the answer.
 pub const STOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1026,7 +1099,7 @@ pub(crate) struct RequestGate {
 }
 
 /// Refuses requests the token policy does not accept, tracking every
-/// request that passes until its response completes.
+/// request that passes, except a status request, until its response completes.
 ///
 /// The token separates OS users sharing the machine; the loopback bind is
 /// the network boundary.
@@ -1041,6 +1114,11 @@ pub(crate) async fn authorize_request(
         .and_then(|value| value.to_str().ok());
     if !gate.check.accepts(authorization, &gate.token) {
         return unauthorized();
+    }
+    // A status request reads the tracker; counting it would make every listing a
+    // running request and push back the idle deadline it reports on.
+    if request.uri().path() == STATUS_PATH {
+        return next.run(request).await;
     }
     let activity = gate.idle.begin();
     let response = next.run(request).await;
@@ -1140,6 +1218,11 @@ impl IdleTracker {
         }
         drop(state);
         self.changed.notify_waiters();
+    }
+
+    /// Authorized requests that started but have not completed.
+    pub(crate) fn active_requests(&self) -> usize {
+        self.lock_state().active_requests
     }
 
     /// The instant the server becomes idle, absent while an authorized request remains active.
@@ -1249,8 +1332,9 @@ mod tests {
     use crate::validation::{IndexSupervisor, IndexValidation};
 
     use super::{
-        HttpServer, IdleTracker, TokenCheck, bearer_authorized, bind_first_free,
-        classify_serve_outcome, mint_token, stop_outcome_label, unauthorized, watch_idle,
+        HttpServer, IdleTracker, RequestGate, STATUS_PATH, TokenCheck, authorize_request,
+        bearer_authorized, bind_first_free, classify_serve_outcome, mint_token, status_response,
+        stop_outcome_label, unauthorized, watch_idle,
     };
 
     #[test]
@@ -2025,6 +2109,56 @@ mod tests {
         assert!(
             stop.is_cancelled(),
             "the deferred deadline must still stop the server"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_status_request_leaves_the_idle_deadline_where_it_was() {
+        use tower_service::Service as _;
+        let idle = Arc::new(IdleTracker::new());
+        let gate = RequestGate {
+            token: Arc::from("token"),
+            check: TokenCheck::Skipped,
+            idle: Arc::clone(&idle),
+        };
+        let status_idle = Arc::clone(&idle);
+        let mut router = axum::Router::new()
+            .route(
+                STATUS_PATH,
+                axum::routing::get(move || std::future::ready(status_response(&status_idle))),
+            )
+            .route(
+                "/work",
+                axum::routing::get(|| std::future::ready(StatusCode::OK)),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                gate,
+                authorize_request,
+            ));
+        let before = idle.idle_deadline(Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let request = |path: &str| {
+            axum::http::Request::get(path)
+                .body(axum::body::Body::empty())
+                .expect("request")
+        };
+        let answer = router.call(request(STATUS_PATH)).await.expect("status");
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let status: rift_protocol::lock::ServerStatus =
+            serde_json::from_slice(&body).expect("status document");
+        assert_eq!(
+            status.tasks.running, 0,
+            "a status request never counts itself"
+        );
+        assert_eq!(idle.idle_deadline(Duration::from_secs(5)), before);
+        let answer = router.call(request("/work")).await.expect("work");
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert!(
+            idle.idle_deadline(Duration::from_secs(5)) > before,
+            "any other request moves the deadline"
         );
     }
 

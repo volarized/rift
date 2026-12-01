@@ -17,7 +17,7 @@ fn update_reports_a_typed_failure_off_the_runtime() {
         std::env::var_os("CARGO_BIN_EXE_rift")
             .expect("test runner must provide CARGO_BIN_EXE_rift"),
     );
-    let output = test_case::with_test_case_name(&mut command)
+    let output = crate::harness::with_test_home(test_case::with_test_case_name(&mut command))
         .arg("update")
         .env("HTTP_PROXY", DEAD_PROXY)
         .env("HTTPS_PROXY", DEAD_PROXY)

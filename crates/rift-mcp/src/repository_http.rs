@@ -11,7 +11,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::{IntoResponse as _, Response};
-use axum::routing::{any, post};
+use axum::routing::{any, get, post};
 use rift_error::{RiftError, errors};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::{SERVER_WORKSPACES_MAX, ServerConfiguration};
@@ -26,8 +26,9 @@ use tower_service::Service as _;
 use crate::RiftMcp;
 use crate::election::{ElectionGuard, claim};
 use crate::http::{
-    HttpServer, IdleTracker, MCP_PATH, RequestGate, STOP_PATH, TokenCheck, WORKSPACE_ROOT_HEADER,
-    authorize_request, bind_loopback_listener, guard_loopback_boundary, mint_token, watch_idle,
+    HttpServer, IdleTracker, MCP_PATH, RequestGate, STATUS_PATH, STOP_PATH, TokenCheck,
+    WORKSPACE_ROOT_HEADER, authorize_request, bind_loopback_listener, guard_loopback_boundary,
+    mint_token, watch_idle,
 };
 use crate::identity::BuildCheckout;
 use crate::repository::{ServerConfigurationSelection, select_server_configuration};
@@ -799,9 +800,14 @@ fn authenticated_repository_router(
         check,
         idle: Arc::clone(idle),
     };
+    let status_idle = Arc::clone(idle);
     Router::new()
         .route(MCP_PATH, any(repository_mcp_request))
         .route(STOP_PATH, post(repository_stop_server))
+        .route(
+            STATUS_PATH,
+            get(move || std::future::ready(crate::http::status_response(&status_idle))),
+        )
         .with_state(RepositoryRouterState {
             registry,
             stop: stop.clone(),

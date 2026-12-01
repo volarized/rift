@@ -9,6 +9,10 @@
 //! [`rift_mcp::probe`] and, when stopping, the original process handle.
 //! The election module itself never polls.
 
+mod list;
+
+pub(crate) use list::{ListDocument, Listing};
+
 use std::io;
 use std::path::Path;
 use std::str::FromStr;
@@ -22,7 +26,7 @@ use rift_mcp::{
     TokenCheck, WorkspaceStorage, probe, read_serving, serve_elected_with_storage,
     spawn_detached_server,
 };
-use rift_protocol::lock::ServerLock;
+use rift_protocol::lock::{SERVER_LOCK_FILE_NAME, ServerLock};
 use rift_tracing::{
     LOG_PAGE_RECORDS_MAX, LogDrain, LogLines, LogQuery, LogReader, LogReads, RunningLogDrain,
     StoredLogRecord, install_panic_hook,
@@ -142,6 +146,8 @@ pub(super) enum ServerCommand {
     },
     /// Stop this workspace's server, then start a fresh detached one.
     Restart,
+    /// List every rift server running on this machine.
+    List,
     /// Report whether this workspace's server is serving.
     Status {
         /// Report repository server selected by this workspace.
@@ -509,6 +515,11 @@ pub(super) async fn run(
             }
         }
         ServerCommand::Restart => restart(root, output).await.map(Some),
+        ServerCommand::List => {
+            let listing = list::list(std::env::home_dir().as_deref()).await;
+            output.report("server list", &listing);
+            Ok(None)
+        }
         ServerCommand::Status { repository } => Ok(Some(if repository {
             repository_status(root)
         } else {
@@ -1050,6 +1061,12 @@ impl ProcessExit {
     }
 }
 
+/// Whether the process `pid` names is known to have exited; `false` while it runs or when
+/// its exit cannot be observed.
+fn process_gone(pid: u32) -> bool {
+    ProcessExit::open(pid).exited()
+}
+
 #[cfg(unix)]
 fn process_absent(error: &io::Error) -> bool {
     error.raw_os_error().map(nix::errno::Errno::from_raw) == Some(nix::errno::Errno::ESRCH)
@@ -1183,6 +1200,8 @@ async fn serve_foreground(
         }
     };
     let stop_signals = cancel_on_stop_signal(shutdown.clone());
+    // Listed before it says so: whoever reads Listening finds it in `rift server list`.
+    let registered = register_serving(root, repository);
     output.report(
         "server start",
         &ServerOutcome::Listening {
@@ -1194,6 +1213,8 @@ async fn serve_foreground(
     let (guard, deadline, stopped, mut database) = server
         .stopped_before_database(SERVER_STOP_DEADLINE, later_stages_reserve(repository))
         .await;
+    // A stopped server leaves the machine's listing first.
+    drop(registered);
     shutdown.cancel();
     stop_signals.abort();
     let _ = stop_signals.await;
@@ -1210,6 +1231,17 @@ async fn serve_foreground(
     let _ = stop_export(&export, deadline).await;
     retire_before_exit(guard);
     stopped.and(search).and(logs)
+}
+
+/// Registers the server serving `root` in the machine's listing, through the lock document
+/// it published.
+fn register_serving(root: &Path, repository: bool) -> Option<list::Registered> {
+    let lock = if repository {
+        repository_state_directory(root).map(|directory| directory.join(SERVER_LOCK_FILE_NAME))
+    } else {
+        Some(rift_mcp::document_path(root))
+    };
+    lock.and_then(|lock| list::register(root, &lock, repository))
 }
 
 /// Starts the log drain of a foreground server: writing into the metrics database of the
