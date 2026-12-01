@@ -313,6 +313,10 @@ jobs:
     timeout-minutes: 40
     env:
       GROUP: ${{ matrix.group }}
+      # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values
+      # from capturing one.
+      RUST_BACKTRACE: 1
+      RUST_LIB_BACKTRACE: 0
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -425,6 +429,10 @@ jobs:
     env:
       GROUP: ${{ matrix.group }}
       RIFT_UPDATE_TEST_BINARY: ${{ github.workspace }}/target/debug/rift
+      # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values
+      # from capturing one.
+      RUST_BACKTRACE: 1
+      RUST_LIB_BACKTRACE: 0
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -512,6 +520,10 @@ jobs:
       GROUP: ${{ matrix.group }}
       RUSTFLAGS: -C link-arg=/Brepro
       RIFT_UPDATE_TEST_BINARY: ${{ github.workspace }}/target/debug/rift.exe
+      # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values
+      # from capturing one.
+      RUST_BACKTRACE: 1
+      RUST_LIB_BACKTRACE: 0
     steps:
       - uses: actions/checkout@v7.0.1
         with:
