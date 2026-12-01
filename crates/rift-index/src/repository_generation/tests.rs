@@ -1000,3 +1000,42 @@ fn matching_checkout_inherits_staged_rows_and_tombstones_and_reports_a_compacted
     assert_eq!(main.checkout_parent(None, None)?, None);
     Ok(())
 }
+
+#[test]
+fn content_openers_of_a_fresh_wal_file_wait_out_a_slow_concurrent_opener() -> TestResult {
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    use crate::repository_content::RepositoryContent;
+
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().canonicalize()?.join("index");
+    // Another opener of the same file, such as the history store, holds the write lock while
+    // it creates its tables; on a slow disk that takes longer than one write waits.
+    let slow = Connection::open(&path)?;
+    let mode: String = slow.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    assert_eq!(mode, "wal");
+    slow.execute_batch("BEGIN IMMEDIATE; CREATE TABLE slow_opener(id INTEGER PRIMARY KEY);")?;
+    let openers = 8;
+    let barrier = Barrier::new(openers + 1);
+    let opened = std::thread::scope(|scope| {
+        let threads = (0..openers)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    RepositoryContent::open(path.clone()).map(drop)
+                })
+            })
+            .collect::<Vec<_>>();
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(200));
+        slow.execute_batch("COMMIT")?;
+        threads
+            .into_iter()
+            .map(|thread| thread.join().expect("content opener"))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Box::<dyn std::error::Error>::from)
+    })?;
+    assert_eq!(opened.len(), openers);
+    Ok(())
+}

@@ -21,6 +21,10 @@ const BATCH_FILES: usize = 8;
 const STORE_BYTES_MAX: i64 = 8 * 1024 * 1024 * 1024;
 const WAL_BYTES_TARGET: i64 = 64 * 1024 * 1024;
 pub(crate) const WRITE_WAIT: Duration = Duration::from_millis(50);
+// Concurrent openers of one fresh file, the history store and the workspace database among
+// them, each hold the write lock while they create their tables. Creating the store waits
+// for them as long as the history store waits.
+const OPEN_WAIT: Duration = Duration::from_secs(1);
 
 type Key = [u8; 32];
 
@@ -73,6 +77,8 @@ impl RepositoryContent {
                 CREATE INDEX IF NOT EXISTS source_syntax_analyzer ON source_syntax(analyzer);",
             )?;
             crate::repository_generation::initialize(&connection)?;
+            // The kept reader answers syntax lookups and waits only as long as a write.
+            connection.busy_timeout(WRITE_WAIT)?;
             connection.pragma_update(None, "query_only", true)?;
             Ok(connection)
         };
@@ -458,15 +464,16 @@ pub(crate) fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Con
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
         true,
     )?;
+    let wait = if create { OPEN_WAIT } else { WRITE_WAIT };
     if create {
         // The mode takes effect only while the file has no tables; an existing file keeps
         // its mode until compaction rebuilds it. Reading the header waits out a concurrent
         // opener that is creating the same file.
-        connection.busy_timeout(WRITE_WAIT)?;
+        connection.busy_timeout(wait)?;
         connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-        enter_wal(&connection, WRITE_WAIT)?;
+        enter_wal(&connection, wait)?;
     }
-    connection.busy_timeout(WRITE_WAIT)?;
+    connection.busy_timeout(wait)?;
     let page_size: i64 = connection.pragma_query_value(None, "page_size", |row| row.get(0))?;
     connection.pragma_update(None, "max_page_count", STORE_BYTES_MAX / page_size)?;
     connection.pragma_update(None, "foreign_keys", true)?;
