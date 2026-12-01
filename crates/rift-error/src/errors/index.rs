@@ -89,9 +89,9 @@ error_namespace! {
         message = "the repository index at {path} reached its accepted size limit of {maximum} bytes",
         action = "stop the workspace server, run `rift index compact`, then retry",
         fields = {
-            path: required(path),
             maximum: required(unsigned),
             observed: required(unsigned),
+            path: required(path),
             source: optional(source),
         },
     }
