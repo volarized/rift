@@ -866,17 +866,13 @@ class MetricStore:
                 else (value, count)
             )
 
-    def between(
-        self, since: int | None, until: int | None, name: str | None = None
-    ) -> list[MetricPoint]:
-        """The kept points with `time_unix_nano` in `[since, until)`, oldest first; only
-        those of instrument `name` when given."""
+    def between(self, since: int | None, until: int | None) -> list[MetricPoint]:
+        """The kept points with `time_unix_nano` in `[since, until)`, oldest first."""
         with self.lock:
             found = [
                 point
                 for point in self.points
-                if (name is None or point.name == name)
-                and within(point.time_unix_nano, since, until)
+                if within(point.time_unix_nano, since, until)
             ]
         return sorted(found, key=lambda point: point.time_unix_nano)
 
@@ -1134,6 +1130,7 @@ class Intake:
 
     def __init__(self) -> None:
         self.queue: queue.Queue[tuple[int, Callable[[], None]] | None] = queue.Queue()
+        self.closed = False
         self.room = threading.Condition()
         self.waiting_bytes = 0
         self.thread = threading.Thread(
@@ -1180,8 +1177,13 @@ class Intake:
         self.queue.put((size, store))
 
     def settle(self) -> None:
-        """Waits until every body handed over before this call is stored."""
-        self.queue.join()
+        """Waits until every body handed over before this call is stored.
+
+        Once `close` ran, returns at once: a successful close stored every body, and a
+        failed one already raised, so a reader of the stores sees what they hold.
+        """
+        if not self.closed:
+            self.queue.join()
 
     def close(self) -> None:
         """Stores every body handed over, then ends the thread within
@@ -1189,6 +1191,7 @@ class Intake:
 
         Raises `RuntimeError` when the thread is still running then.
         """
+        self.closed = True
         self.queue.put(None)
         self.thread.join(INTAKE_STOP_SECONDS)
         if self.thread.is_alive():
@@ -1307,7 +1310,6 @@ class Collector:
     metrics: MetricStore = field(default_factory=MetricStore)
     endpoint: str = ""
     logs: LogStore = field(default_factory=LogStore)
-    cases: CaseStore | None = None
     requests: RequestStore = field(default_factory=RequestStore)
     intake: Intake | None = None
 
@@ -1383,18 +1385,6 @@ class Collector:
                 logs=logs.logs,
             )
 
-    def points(
-        self, name: str, since: str | None = None, until: str | None = None
-    ) -> list[MetricPoint]:
-        """The points of instrument `name` with `time_unix_nano` from `since` until
-        `until`, ISO 8601 instants as `utc_now` prints them; oldest first."""
-        self.settle()
-        return self.metrics.between(
-            None if since is None else nanoseconds(since),
-            None if until is None else nanoseconds(until),
-            name,
-        )
-
 
 def resource_attribute(key: str, value: str) -> str:
     """`key=value` as `OTEL_RESOURCE_ATTRIBUTES` carries it.
@@ -1468,7 +1458,6 @@ def collector(
         SpanStore(spans_max, cases),
         MetricStore(points_max, cases),
         logs=LogStore(logs_max, cases),
-        cases=cases,
         requests=RequestStore(observe=request_observer),
         intake=intake,
     )

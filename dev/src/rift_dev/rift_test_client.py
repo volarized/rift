@@ -33,7 +33,7 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import BinaryIO, NamedTuple, Self, TextIO, TypeAlias, cast
+from typing import BinaryIO, NamedTuple, Self, TextIO, cast
 
 import psutil
 from jsonschema import Draft202012Validator
@@ -57,10 +57,8 @@ from rift_dev.trace import Collector, nanoseconds
 # not a `list[Json]` and cannot be passed where a JSON value is expected. The
 # covariant `Sequence` and `Mapping` accept both, and every consumer narrows
 # through `array_value` or `object_value` before it indexes or mutates.
-Json: TypeAlias = (
-    None | bool | int | float | str | Sequence["Json"] | Mapping[str, "Json"]
-)
-JsonObject: TypeAlias = dict[str, Json]
+type Json = None | bool | int | float | str | Sequence[Json] | Mapping[str, Json]
+type JsonObject = dict[str, Json]
 LOG_BYTES_MAX = 8 * 1024 * 1024
 # The filter every Rift child under test runs with. It is set, never inherited, so
 # an `RUST_LOG` in the developer's shell or the runner cannot change what a failed
@@ -288,7 +286,7 @@ def utc_now() -> str:
 
 
 # Runs `rift server logs` with these arguments and returns its stdout.
-LogsReader: TypeAlias = Callable[[Sequence[str]], str]
+type LogsReader = Callable[[Sequence[str]], str]
 
 
 def logs_arguments(

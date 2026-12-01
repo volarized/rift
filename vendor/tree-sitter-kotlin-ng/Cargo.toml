@@ -20,3 +20,5 @@ flate2 = { version = "1.1.9", default-features = false, features = ["rust_backen
 
 [dev-dependencies]
 tree-sitter = "=0.27.0"
+
+[workspace]
