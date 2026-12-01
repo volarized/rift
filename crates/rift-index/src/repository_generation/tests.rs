@@ -160,7 +160,7 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     };
     let publish =
         |index: &crate::WorkspaceIndex,
-         changed: Option<(&crate::WorkspaceFingerprint, &BTreeSet<ProjectPath>)>| {
+         changed: Option<(&crate::WorkspaceRevision, &BTreeSet<ProjectPath>)>| {
             index.publish_repository_generation(
                 "changed",
                 bounds,
@@ -181,7 +181,10 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     let before = store.head()?.expect("first checkout");
     let original = store.inventory(before.id, 32)?;
     let lockfile = ProjectPath::new("package-lock.json")?;
-    assert_eq!(
+    // The lockfile is stored under the identity its read observed, not a digest of
+    // its text.
+    assert!(original.contains_key(&lockfile));
+    assert_ne!(
         original[&lockfile].digest,
         rift_core::FileDigest::of(lock.as_bytes())
     );
@@ -191,16 +194,13 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     let second = build(&root)?;
     let opened = ProjectPath::new("open.ts")?;
     let changed = BTreeSet::from([opened.clone()]);
-    assert!(publish(&second, Some((first.fingerprint(), &changed)))?);
+    assert!(publish(&second, Some((first.revision(), &changed)))?);
     let after = store.head()?.expect("edited checkout");
     assert_ne!(after.id, before.id);
     assert_eq!(after.commit, before.commit);
     assert_ne!(after.revision, before.revision);
     let current = store.inventory(after.id, 32)?;
-    assert_eq!(
-        current[&opened].digest,
-        rift_core::FileDigest::of(edited.as_bytes())
-    );
+    assert_ne!(current[&opened].digest, original[&opened].digest);
     let close = ProjectPath::new("close.ts")?;
     assert_eq!(current[&close], original[&close]);
 
@@ -210,7 +210,18 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     assert!(publish(&build(&cold_root)?, None)?);
     let cold = view(&cold_root, "changed")?;
     let cold_head = cold.head()?.expect("cold checkout");
-    assert_eq!(current, cold.inventory(cold_head.id, 32)?);
+    // A file identity names one checkout's file, so the two roots agree on the paths
+    // and on what each holds for them, not on the keys.
+    let cold_inventory = cold.inventory(cold_head.id, 32)?;
+    assert!(current.keys().eq(cold_inventory.keys()));
+    for (path, entry) in &current {
+        let other = &cold_inventory[path];
+        assert_eq!(
+            (entry.executable, entry.lexical, entry.lexical_context),
+            (other.executable, other.lexical, other.lexical_context),
+            "{path}"
+        );
+    }
     Ok(())
 }
 
