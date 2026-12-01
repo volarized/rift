@@ -5,9 +5,8 @@ The runner is `@modelcontextprotocol/conformance`, pinned in
 validates every message the server sent against the specification's own JSON
 schema for the negotiated revision.
 
-The revision is 2025-11-25 because that is the one the served surface
-negotiates: rmcp 3.1.3 declares `ProtocolVersion::LATEST = V_2025_11_25`,
-and this repository pins no revision of its own.
+The runner validates revision 2025-11-25, the latest revision rmcp 3.11
+supports with `initialize` (`ProtocolVersion::LATEST_WITH_INITIALIZE`).
 
 The runner addresses a server by URL alone and sends no `Authorization`
 header, so the server this script starts runs under `--auth skip`, which the
