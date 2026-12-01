@@ -503,6 +503,8 @@ pub(crate) fn storage_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rift_core::ProjectPath;
+    use rift_syntax::SyntaxSource;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -543,6 +545,120 @@ mod tests {
             rift_error::errors::index::database_failed::SLUG,
             "{refusal:?}"
         );
+        Ok(())
+    }
+
+    // The store opens with `SQLITE_OPEN_NOFOLLOW`, so each test names its database through
+    // the canonical temporary directory: on macOS that directory sits behind a link.
+
+    const CREATE: &str = "CREATE TABLE source_syntax (
+        key BLOB PRIMARY KEY,
+        analyzer TEXT NOT NULL,
+        facts BLOB NOT NULL
+    ) WITHOUT ROWID;";
+
+    fn analyzed(
+        source: &str,
+    ) -> Result<(FileDigest, Arc<SyntaxFacts>), Box<dyn std::error::Error>> {
+        let provider =
+            rift_syntax::registry::provider_for_extension("rs").ok_or("Rust provider")?;
+        let path = ProjectPath::new("lib.rs")?;
+        let facts = provider
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: source,
+                },
+                SyntaxLimits::default(),
+            )?
+            .into_facts();
+        Ok((FileDigest::of(source.as_bytes()), facts))
+    }
+
+    fn remember(store: &RepositoryContent, digest: FileDigest, facts: &Arc<SyntaxFacts>) {
+        let provider = rift_syntax::registry::provider_for_extension("rs").expect("Rust provider");
+        store.remember(
+            digest,
+            (SyntaxLimits::default(), 0),
+            provider,
+            facts,
+            8,
+            false,
+        );
+    }
+
+    fn restored(store: &RepositoryContent, digest: FileDigest, source: &str) -> bool {
+        let provider = rift_syntax::registry::provider_for_extension("rs").expect("Rust provider");
+        store
+            .restore(digest, source, (SyntaxLimits::default(), 0), provider)
+            .is_some()
+    }
+
+    /// Runs one scheduled flush and waits for its blocking task: dropping the runtime
+    /// waits for every blocking task it started.
+    fn scheduled_flush(store: &Arc<RepositoryContent>, before_join: impl FnOnce()) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        {
+            let _entered = runtime.enter();
+            store.schedule_flush();
+        }
+        before_join();
+        drop(runtime);
+    }
+
+    /// A scheduled flush that cannot write keeps the pending facts and ends, so a later
+    /// schedule writes them once the store accepts writes again.
+    #[test]
+    fn a_failed_scheduled_flush_keeps_pending_facts_for_the_next_one() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(RepositoryContent::open(
+            directory.path().canonicalize()?.join("index.db"),
+        )?);
+        let source = "pub fn beacon() {}\n";
+        let (digest, facts) = analyzed(source)?;
+        remember(&store, digest, &facts);
+        Connection::open(&store.path)?.execute_batch("DROP TABLE source_syntax")?;
+
+        scheduled_flush(&store, || {});
+        assert!(!store.scheduled.load(Ordering::Acquire));
+        assert_eq!(store.pending.lock().expect("pending").len(), 1);
+
+        Connection::open(&store.path)?.execute_batch(CREATE)?;
+        scheduled_flush(&store, || {});
+        assert!(store.pending.lock().expect("pending").is_empty());
+        assert!(restored(&store, digest, source));
+        Ok(())
+    }
+
+    /// Facts accepted while a scheduled flush writes are written by the same task: it
+    /// flushes again instead of leaving them for a schedule that may never come.
+    #[test]
+    fn facts_accepted_during_a_scheduled_flush_are_written_by_it() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(RepositoryContent::open(
+            directory.path().canonicalize()?.join("index.db"),
+        )?);
+        let (first_source, second_source) = ("pub fn beacon() {}\n", "pub fn compass() {}\n");
+        let (first, first_facts) = analyzed(first_source)?;
+        let (second, second_facts) = analyzed(second_source)?;
+        remember(&store, first, &first_facts);
+
+        let turn = store.writer.lock().expect("write turn");
+        scheduled_flush(&store, || {
+            // The flush holds a second weak reference once it took its batch, and then
+            // waits for the write turn this test holds.
+            while Arc::weak_count(&first_facts) < 2 {
+                std::thread::yield_now();
+            }
+            remember(&store, second, &second_facts);
+            drop(turn);
+        });
+
+        assert!(store.pending.lock().expect("pending").is_empty());
+        assert!(restored(&store, first, first_source));
+        assert!(restored(&store, second, second_source));
         Ok(())
     }
 }
