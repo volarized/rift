@@ -891,6 +891,8 @@ fn warm_publications_equal_cold_builds_across_edits_additions_removals_and_manif
     let tsconfig = ProjectPath::new("tsconfig.json").expect("manifest path");
     let crate_first = "[package]\nname = 'first'\nversion = '0.1.0'";
     let crate_second = "[package]\nname = 'second'\nversion = '0.1.0'";
+    let crate_dependent =
+        "[package]\nname = 'second'\nversion = '0.1.0'\n[dependencies]\nserde = '1'";
     let package_first = r#"{ "name": "fixture", "type": "commonjs" }"#;
     let package_second = r#"{ "name": "fixture", "type": "module" }"#;
     let tsconfig_text = r#"{ "compilerOptions": { "baseUrl": "." } }"#;
@@ -909,6 +911,45 @@ fn warm_publications_equal_cold_builds_across_edits_additions_removals_and_manif
         "pub fn ready() { renamed(); } fn renamed() {}",
     );
     let extra = source_file("src/extra.rs", "pub fn more() { crate::helper::ready(); }");
+    let lib_reexport = source_file(
+        "src/lib.rs",
+        "mod helper; pub use helper::ready; pub fn start() { ready(); }",
+    );
+    let lib_reexport_edited = source_file(
+        "src/lib.rs",
+        "mod helper; pub use helper::ready as go; pub fn start() { go(); }",
+    );
+    let lib_shape = source_file(
+        "src/lib.rs",
+        "mod helper; mod shape; use shape::Area; pub use helper::ready as go; \
+         pub fn start() { go(); shape::Unit.area(); }",
+    );
+    let shape = source_file(
+        "src/shape.rs",
+        "pub trait Area { fn area(&self) -> u8; } pub struct Unit; \
+         impl Area for Unit { fn area(&self) -> u8 { one() } } \
+         fn one() -> u8 { 1 } fn two() -> u8 { 2 }",
+    );
+    let shape_edited = source_file(
+        "src/shape.rs",
+        "pub trait Area { fn area(&self) -> u8; } pub struct Unit; \
+         impl Area for Unit { fn area(&self) -> u8 { two() } } \
+         fn one() -> u8 { 1 } fn two() -> u8 { 2 }",
+    );
+    let lib_made = source_file(
+        "src/lib.rs",
+        "mod helper; mod made; mod shape; use serde::Serialize; use shape::Area; \
+         pub use helper::ready as go; \
+         pub fn start() { go(); shape::Unit.area(); made::first(); made::second(); }",
+    );
+    let made = source_file(
+        "src/made.rs",
+        "macro_rules! make { () => { pub fn first() {} }; } make!();",
+    );
+    let made_edited = source_file(
+        "src/made.rs",
+        "macro_rules! make { () => { pub fn second() {} }; } make!();",
+    );
     let index = source_file(
         "index.ts",
         "import { run } from './util.js'; import { added } from './added.js'; \
@@ -942,7 +983,7 @@ fn warm_publications_equal_cold_builds_across_edits_additions_removals_and_manif
     );
 
     // Each step is a complete tree: its files, then the Cargo and package manifests.
-    let steps: [(Vec<&IndexedFile>, &str, &str); 9] = [
+    let steps: [(Vec<&IndexedFile>, &str, &str); 16] = [
         // The import of `added.ts` finds nothing yet.
         (
             vec![&lib, &helper, &index, &util, &removed, &consumer],
@@ -1032,6 +1073,103 @@ fn warm_publications_equal_cold_builds_across_edits_additions_removals_and_manif
             crate_second,
             package_second,
         ),
+        // A `pub use` re-export, then an edit of the name it exports.
+        (
+            vec![
+                &lib_reexport,
+                &helper_renamed,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        (
+            vec![
+                &lib_reexport_edited,
+                &helper_renamed,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        // A trait implementation, then an edit of its method body.
+        (
+            vec![
+                &lib_shape,
+                &helper_renamed,
+                &shape,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        (
+            vec![
+                &lib_shape,
+                &helper_renamed,
+                &shape_edited,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        // A macro definition, then an edit that changes the item it generates while the
+        // file that calls both items stays the same.
+        (
+            vec![
+                &lib_made,
+                &helper_renamed,
+                &made,
+                &shape_edited,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        (
+            vec![
+                &lib_made,
+                &helper_renamed,
+                &made_edited,
+                &shape_edited,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        // A `[dependencies]` edit that declares the crate `src/lib.rs` imports from.
+        (
+            vec![
+                &lib_made,
+                &helper_renamed,
+                &made_edited,
+                &shape_edited,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_dependent,
+            package_second,
+        ),
     ];
 
     // Small edge limits end the static pass on its work budget at different places.
@@ -1078,6 +1216,15 @@ fn warm_publications_equal_cold_builds_across_edits_additions_removals_and_manif
                 .is_some_and(|(replay, previous)| replay.carries_rust_late_from(previous));
             carried_after_the_budget += usize::from(carried && warm.static_resolution.exhausted);
             if edges_max == 64 {
+                // Every step but the last changes what the static pass answers; the
+                // dependency edit names no source this fixture holds.
+                if let Some(previous) = previous.as_ref() {
+                    assert_eq!(
+                        static_outputs(previous) != static_outputs(&warm),
+                        step != 15,
+                        "changed answers at {at}"
+                    );
+                }
                 let replay = replay.expect("retained replay inputs");
                 // Only the ECMAScript edits leave every Rust input unchanged.
                 assert_eq!(carried, (1..=4).contains(&step), "late Rust at {at}");
@@ -1088,6 +1235,91 @@ fn warm_publications_equal_cold_builds_across_edits_additions_removals_and_manif
     }
     // Some late Rust passes that ended on the budget repeat from the same work left.
     assert!(carried_after_the_budget > 0);
+}
+
+#[test]
+fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
+    let lib = source_file(
+        "src/lib.rs",
+        "mod helper; pub fn start() { helper::ready(); }",
+    );
+    let helper = source_file(
+        "src/helper.rs",
+        "#[cfg(feature = \"primary\")] pub fn ready() { first(); } \
+         #[cfg(not(feature = \"primary\"))] pub fn ready() { second(); } \
+         fn first() {} fn second() {}",
+    );
+    let files = [&lib, &helper];
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname = 'first'\nversion = '0.1.0'\n[features]\nprimary = []\n",
+    )];
+    let language = Language::from_identity_segment("rust").expect("Rust language");
+    let sources = files
+        .iter()
+        .map(|file| PackageSource::new(file.path(), file.source()))
+        .collect::<Vec<_>>();
+    let project = |flags: &[&str], revision, previous: Option<&WorkspaceSemantics>| {
+        let input = NamespaceInput::project(
+            &SymbolOwner::Local,
+            &language,
+            &sources,
+            &metadata,
+            &[],
+            ExactPackageLimits::new(16, 32_768),
+        )
+        .expect("captured context");
+        let input = if flags.is_empty() {
+            input
+        } else {
+            input
+                .with_rust_configuration(&manifest, flags)
+                .expect("captured flags")
+        };
+        WorkspaceSemantics::prepare_captured_project_facts_after(
+            input, &files, 64, revision, previous,
+        )
+        .expect("captured admission")
+        .build(64, previous.map(WorkspaceSemantics::graph))
+        .expect("captured static semantics")
+        .semantics
+    };
+    let primary = ["feature=\"primary\""];
+    let steps: [&[&str]; 4] = [&[], &primary, &primary, &[]];
+    let mut previous: Option<WorkspaceSemantics> = None;
+    for (step, flags) in steps.into_iter().enumerate() {
+        let revision = u64::try_from(step).expect("step") + 1;
+        let warm = project(flags, revision, previous.as_ref());
+        let cold = project(flags, revision, None);
+        assert_eq!(
+            warm.graph().records(),
+            cold.graph().records(),
+            "step {step}"
+        );
+        assert_eq!(
+            warm.edges().edges().collect::<Vec<_>>(),
+            cold.edges().edges().collect::<Vec<_>>(),
+            "step {step}"
+        );
+        assert_eq!(static_outputs(&warm), static_outputs(&cold), "step {step}");
+        if let Some(previous) = previous.as_ref() {
+            let carried = warm
+                .static_resolution
+                .replay
+                .as_deref()
+                .zip(previous.static_resolution.replay.as_deref())
+                .is_some_and(|(replay, previous)| replay.carries_rust_late_from(previous));
+            // Only the repeated flags leave the Rust context unchanged.
+            assert_eq!(carried, step == 2, "late Rust at step {step}");
+            assert_eq!(
+                static_outputs(previous) != static_outputs(&warm),
+                step != 2,
+                "changed answers at step {step}"
+            );
+        }
+        previous = Some(warm);
+    }
 }
 
 #[test]
