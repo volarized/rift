@@ -143,7 +143,8 @@ jobs:
           persist-credentials: false
       # sccache holds the compiled crates; this cache keeps only the Cargo
       # registry and the Git dependencies, and only a push to main writes it.
-      # The test jobs and the release workflow restore it.
+      # `generate` and the release workflow restore it; the test groups restore
+      # the downloads `deps` saves.
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           shared-key: lint
