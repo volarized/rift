@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rift_core::{ProjectPath, SourceVisibility};
+use rift_core::{FileDigest, FileIdentity, ProjectPath, SourceVisibility};
 use rift_error::{RiftError, errors};
 use rift_history::{Repository, ResolvedRevision, TreeFile};
 use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
@@ -13,6 +13,16 @@ use crate::repository_generation::{
     GenerationChange, GenerationEntry, GenerationFile, GenerationHead, RepositoryView,
 };
 use crate::workspace::WorkspaceIndex;
+
+/// The key of one committed file: its blob id names the bytes, so a checkout whose file
+/// is that blob keys it the same without reading it.
+fn committed_digest(file: &TreeFile, text: &str) -> FileDigest {
+    FileIdentity::Blob {
+        id: file.blob(),
+        length: u64::try_from(text.len()).unwrap_or(u64::MAX),
+    }
+    .digest(None)
+}
 
 impl WorkspaceIndex {
     /// Imports the retained default branch commits oldest first. The first generation
@@ -72,7 +82,7 @@ impl WorkspaceIndex {
                 .map(|id| view.inventory(id, self.limits().files_max()))
                 .transpose()?
                 .unwrap_or_default();
-            let mut changes = BTreeMap::<ProjectPath, Option<(String, bool)>>::new();
+            let mut changes = BTreeMap::<ProjectPath, Option<(String, bool, FileDigest)>>::new();
             let mut admitted = (0usize, 0usize);
             for (path, entry) in &inventory {
                 if listed
@@ -104,7 +114,8 @@ impl WorkspaceIndex {
                     admitted.0 = admitted.0.saturating_add(1);
                     admitted.1 = admitted.1.saturating_add(text.len());
                     self.admit_generation(Path::new(path.as_str()), admitted)?;
-                    changes.insert(path, Some((text, file.executable())));
+                    let digest = committed_digest(file, &text);
+                    changes.insert(path, Some((text, file.executable(), digest)));
                 }
             }
             let delta = changes
@@ -113,7 +124,10 @@ impl WorkspaceIndex {
                     path,
                     file: file
                         .as_ref()
-                        .map(|(text, executable)| GenerationFile::source(text, *executable)),
+                        .map(|(text, executable, digest)| GenerationFile {
+                            source_digest: Some(*digest),
+                            ..GenerationFile::source(text, *executable)
+                        }),
                 })
                 .collect::<Vec<_>>();
             check_cancelled(cancelled)?;

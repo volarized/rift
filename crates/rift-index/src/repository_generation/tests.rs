@@ -301,6 +301,52 @@ fn a_path_the_build_projected_again_keeps_the_rows_its_parent_holds() -> TestRes
 }
 
 #[test]
+fn a_seeded_commit_names_each_file_by_its_blob_id() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    let source = "pub fn seeded() {}\n";
+    std::fs::write(root.join("seeded.rs"), source)?;
+    commit_all(root, "base");
+    let visibility = SourceVisibility::default();
+    crate::WorkspaceIndex::build(
+        root,
+        crate::WorkspaceIndexLimits::default(),
+        &visibility,
+        &TextFileInclusion::default(),
+    )?
+    .publish_repository_generation(
+        "p",
+        super::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+            units_max: u32::MAX,
+        },
+        false,
+        None,
+        (&visibility, 1),
+        &|| false,
+    )?;
+    let store = view(root, "p")?;
+    let head = rift_history::Repository::open(root)?.resolve("HEAD")?;
+    let seeded = store.commit(&head.commit_id())?.expect("seeded commit");
+    let id = rift_history::fixture::hash_object(root, "seeded.rs");
+    let mut bytes = [0_u8; 20];
+    for (position, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&id[position * 2..position * 2 + 2], 16)?;
+    }
+    let identity = rift_core::FileIdentity::Blob {
+        id: rift_core::GitBlobId::from_bytes(bytes),
+        length: u64::try_from(source.len())?,
+    };
+    let path = ProjectPath::new("seeded.rs")?;
+    assert_eq!(
+        store.inventory(seeded.id, 32)?[&path].digest,
+        identity.digest(None)
+    );
+    Ok(())
+}
+
+#[test]
 fn worktrees_read_the_same_commit_and_keep_separate_policy_scoped_changes() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("repo");
