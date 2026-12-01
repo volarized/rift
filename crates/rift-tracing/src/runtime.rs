@@ -172,6 +172,7 @@ pub struct TracingRuntime {
     /// Keeps the table of operations in flight reported in `operation.active`.
     _in_flight: Option<ObservationGuard>,
     logs: LogStream,
+    readings: Option<crate::Readings>,
 }
 
 /// How long [`TracingRuntime::shutdown`] waits for the OTLP export's final flush and
@@ -197,7 +198,14 @@ impl TracingRuntime {
             cardinality_limit: LOGS_CARDINALITY_LIMIT_DEFAULT,
             stderr_color: None,
             stderr_verbose: false,
+            readings: false,
         }
+    }
+
+    /// The in-process readings [`TracingRuntimeBuilder::readings`] asked for.
+    #[must_use]
+    pub fn readings(&self) -> Option<crate::Readings> {
+        self.readings.clone()
     }
 
     /// The process's OTLP export, for a stop that shuts it down inside its own budget; a
@@ -234,6 +242,7 @@ impl TracingRuntime {
             stall,
             _in_flight,
             logs,
+            readings: _,
         } = self;
         if let Some(stall) = stall {
             stall.stop().await;
@@ -268,6 +277,7 @@ pub struct TracingRuntimeBuilder {
     cardinality_limit: u32,
     stderr_color: Option<bool>,
     stderr_verbose: bool,
+    readings: bool,
 }
 
 impl TracingRuntimeBuilder {
@@ -318,6 +328,14 @@ impl TracingRuntimeBuilder {
     /// level is colored when stderr is a terminal and `NO_COLOR` is unset or empty.
     pub const fn stderr_color(mut self, color: bool) -> Self {
         self.stderr_color = Some(color);
+        self
+    }
+
+    /// Joins an in-process reader to the meter provider, so [`TracingRuntime::readings`]
+    /// collects the process's instruments on demand. Without an OTLP metrics endpoint the
+    /// provider then holds that reader alone; with one, the export is unchanged.
+    pub const fn readings(mut self) -> Self {
+        self.readings = true;
         self
     }
 
@@ -428,9 +446,11 @@ impl TracingRuntimeBuilder {
         let _entered = (tokio::runtime::Handle::try_current().is_err()
             && otlp::recorder_export_configured())
         .then(|| crate::recorder::test_runtime().enter());
+        let readings = self.readings.then(crate::readings::SharedReader::default);
         let (otlp_layer, export) = otlp::layer(
             capture_filter(self.capture.as_deref()),
             self.cardinality_limit,
+            readings.clone(),
         );
         let (writer, drain) = match self.stderr {
             StderrPolicy::Unbounded => (BoxMakeWriter::new(std::io::stderr), drain),
@@ -503,6 +523,11 @@ impl TracingRuntimeBuilder {
                 stall,
                 _in_flight: in_flight,
                 logs,
+                readings: readings.map(|reader| {
+                    let readings = crate::Readings::new(reader);
+                    crate::readings::install_process_readings(readings.clone());
+                    readings
+                }),
             },
             drain,
         ))

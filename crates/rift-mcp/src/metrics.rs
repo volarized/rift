@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use rift_tracing::{Histogram, ObservableUpDownCounter};
+use rift_tracing::{Counter, Histogram, ObservableUpDownCounter};
 use rmcp::ErrorData;
 use rmcp::model::{CallToolResponse, ErrorCode, ProtocolVersion};
 
@@ -25,6 +25,17 @@ pub(crate) const SCOPE: rift_tracing::InstrumentScope =
 /// `cache.entry.count`: entries held by the prepared resolution cache.
 pub(crate) static PREPARED_RESOLUTION_CACHE_ENTRIES: ObservableUpDownCounter<1> =
     ObservableUpDownCounter::declare(SCOPE, "cache.entry.count", "{entry}", &["cache.name"]);
+
+/// `index.symbols`: symbols an index sync published for the workspace's source.
+pub(crate) static INDEX_SYMBOLS: Counter<0> =
+    Counter::declare(SCOPE, "index.symbols", "{symbol}", &[]);
+/// `index.edges`: edges an index sync published between the workspace's symbols.
+pub(crate) static INDEX_EDGES: Counter<0> = Counter::declare(SCOPE, "index.edges", "{edge}", &[]);
+/// `index.pages`: documentation pages an index sync wrote.
+pub(crate) static INDEX_PAGES: Counter<0> = Counter::declare(SCOPE, "index.pages", "{page}", &[]);
+/// `history.revisions`: Git revisions an index sync analyzed and wrote.
+pub(crate) static HISTORY_REVISIONS: Counter<0> =
+    Counter::declare(SCOPE, "history.revisions", "{revision}", &[]);
 
 /// The `mcp.method.name` of the session's opening request.
 pub(crate) const INITIALIZE: &str = "initialize";

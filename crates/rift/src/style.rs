@@ -423,9 +423,9 @@ impl StatusLine {
 
 /// A completed command's outcome, as status lines and as the `--json` document.
 pub(crate) trait Report {
-    /// The outcome's stdout lines. `--quiet` prints the last one led by a glyph other than
-    /// the hint glyph.
-    fn lines(&self, verbosity: Verbosity) -> Vec<StatusLine>;
+    /// The outcome's stdout lines as `style` shows them. `--quiet` prints the last one led
+    /// by a glyph other than the hint glyph.
+    fn lines(&self, style: OutputStyle) -> Vec<StatusLine>;
 
     /// Lines `--verbose` adds after the outcome: facts the outcome carries that its lines
     /// leave out.
@@ -490,7 +490,7 @@ impl Output {
                 self.write_text(Stream::Stdout, &format!("{document}\n"));
             }
             Format::Human => {
-                let mut lines = outcome.lines(self.stdout.verbosity);
+                let mut lines = outcome.lines(self.stdout);
                 match self.stdout.verbosity {
                     Verbosity::Quiet => lines = quiet(lines),
                     Verbosity::Verbose => lines.extend(outcome.details()),
@@ -554,6 +554,99 @@ impl Drop for Spinner {
         if let Some(drawn) = self.drawn.take() {
             drawn.finish_and_clear();
         }
+    }
+}
+
+/// A size on disk or in memory: megabytes with two decimals below one megabyte, then
+/// decimal units with one decimal, as `rift index info` has always shown sizes.
+pub(crate) fn size(bytes: u64) -> String {
+    const BYTES_PER_MB: u64 = 1_000_000;
+    if bytes >= BYTES_PER_MB {
+        return crate::progress::rendered_bytes(bytes);
+    }
+    let hundredths = bytes / (BYTES_PER_MB / 100);
+    format!("0.{hundredths:02} MB")
+}
+
+/// Rows of padded columns under a muted header, with no box drawing.
+#[derive(Debug, Default)]
+pub(crate) struct Table {
+    header: Vec<&'static str>,
+    right: Vec<bool>,
+    rows: Vec<Vec<Span>>,
+}
+
+impl Table {
+    /// A table with one column per `(name, right_aligned)` pair.
+    pub(crate) fn new(columns: &[(&'static str, bool)]) -> Self {
+        Self {
+            header: columns.iter().map(|(name, _)| *name).collect(),
+            right: columns.iter().map(|(_, right)| *right).collect(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// Appends one row; a cell is text with an optional role.
+    pub(crate) fn row(&mut self, cells: Vec<(String, Option<Role>)>) {
+        self.rows.push(
+            cells
+                .into_iter()
+                .map(|(text, role)| Span { text, role })
+                .collect(),
+        );
+    }
+
+    /// The header line, then one line per row, each column padded to its widest cell.
+    pub(crate) fn lines(&self) -> Vec<StatusLine> {
+        use unicode_width::UnicodeWidthStr as _;
+
+        // A row may hold more cells than the header names; its extra columns have no
+        // header and align left.
+        let columns = self
+            .rows
+            .iter()
+            .map(Vec::len)
+            .chain([self.header.len()])
+            .max()
+            .unwrap_or(0);
+        let mut widths = vec![0; columns];
+        for (column, name) in self.header.iter().enumerate() {
+            widths[column] = name.width();
+        }
+        for row in &self.rows {
+            for (column, cell) in row.iter().enumerate() {
+                widths[column] = widths[column].max(cell.text.width());
+            }
+        }
+        // A line's last cell carries no trailing fill.
+        let pad = |column: usize, text: &str, last: usize| {
+            let fill = " ".repeat(widths[column].saturating_sub(text.width()));
+            let right = self.right.get(column).copied().unwrap_or(false);
+            match (right, column == last) {
+                (true, _) => format!("{fill}{text}"),
+                (false, true) => text.to_owned(),
+                (false, false) => format!("{text}{fill}"),
+            }
+        };
+        let mut header = StatusLine::bare();
+        for (column, name) in self.header.iter().enumerate() {
+            if column > 0 {
+                header = header.plain("  ");
+            }
+            header = header.styled(Role::Muted, pad(column, name, self.header.len() - 1));
+        }
+        let mut lines = vec![header];
+        for row in &self.rows {
+            let mut line = StatusLine::bare();
+            for (column, cell) in row.iter().enumerate() {
+                if column > 0 {
+                    line = line.plain("  ");
+                }
+                line = line.span(pad(column, &cell.text, row.len() - 1), cell.role);
+            }
+            lines.push(line);
+        }
+        lines
     }
 }
 
@@ -796,6 +889,61 @@ mod tests {
         ]);
         assert_eq!(bare[0].words(), "last");
         assert!(super::quiet(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_table_pads_columns_under_a_muted_header() {
+        let mut table = super::Table::new(&[("WORKTREE", false), ("SIZE", true), ("SYNC", false)]);
+        table.row(vec![
+            ("/home/dev/project".to_owned(), None),
+            ("9.8 MB".to_owned(), None),
+            ("idle".to_owned(), None),
+        ]);
+        table.row(vec![
+            ("/a".to_owned(), None),
+            ("412.6 MB".to_owned(), None),
+            ("syncing".to_owned(), Some(Role::Warning)),
+        ]);
+        let plain: Vec<String> = table
+            .lines()
+            .iter()
+            .map(|line| line.render(OutputStyle::plain()))
+            .collect();
+        assert_eq!(
+            plain,
+            [
+                "WORKTREE               SIZE  SYNC",
+                "/home/dev/project    9.8 MB  idle",
+                "/a                 412.6 MB  syncing",
+            ]
+        );
+        assert_eq!(table.lines()[0].spans()[0].role, Some(Role::Muted));
+    }
+
+    #[test]
+    fn a_row_longer_than_the_header_keeps_its_extra_cells() {
+        let mut table = super::Table::new(&[("NAME", false)]);
+        table.row(vec![
+            ("a".to_owned(), None),
+            ("extra".to_owned(), None),
+            ("tail".to_owned(), Some(Role::Muted)),
+        ]);
+        table.row(vec![("longer name".to_owned(), None)]);
+        let plain: Vec<String> = table
+            .lines()
+            .iter()
+            .map(|line| line.render(OutputStyle::plain()))
+            .collect();
+        assert_eq!(plain, ["NAME", "a            extra  tail", "longer name"]);
+    }
+
+    #[test]
+    fn sizes_use_megabytes_or_larger_units() {
+        assert_eq!(super::size(0), "0.00 MB");
+        assert_eq!(super::size(123_456), "0.12 MB");
+        assert_eq!(super::size(12_000_000), "12 MB");
+        assert_eq!(super::size(412_600_000), "412.6 MB");
+        assert_eq!(super::size(3_100_000_000), "3.1 GB");
     }
 
     #[test]

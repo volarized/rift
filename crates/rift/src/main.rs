@@ -131,6 +131,20 @@ impl Cli {
         }
     }
 
+    /// Whether this command reads the `rift-tracing` instruments it records while it runs: a
+    /// foreground sync shows its counts, and a prune reads its store sizes.
+    const fn reads_counters(&self) -> bool {
+        matches!(
+            &self.command,
+            Some(CliCommand::Index {
+                command: index::IndexCommand::Sync {
+                    background: false,
+                    ..
+                } | index::IndexCommand::Prune { .. }
+            })
+        )
+    }
+
     /// Whether this command owns the workspace server's log drain.
     const fn records_logs(&self) -> bool {
         matches!(
@@ -221,9 +235,12 @@ async fn main() -> ExitCode {
     let output = Output::of_process(cli.color, cli.format(), cli.verbosity());
     let serves = cli.records_logs();
     let logs = serves.then(|| rift_mcp::logs_configuration(&logs_root(&cli, Path::new("."))));
-    let tracing_builder = tracing_builder(serves, logs.as_ref())
+    let mut tracing_builder = tracing_builder(serves, logs.as_ref())
         .stderr_color(output.stderr.color)
         .stderr_verbose(cli.verbose);
+    if cli.reads_counters() {
+        tracing_builder = tracing_builder.readings();
+    }
     // `main` installs once; a refusal means something installed tracing before it, and
     // that installation stays in place while the process reports the refusal and leaves.
     let (tracing_runtime, drain) = match tracing_builder.install() {
@@ -235,7 +252,8 @@ async fn main() -> ExitCode {
     };
     let retention_records = logs.map_or(0, |logs| logs.retention_records);
     let export = tracing_runtime.export();
-    let succeeded = match run(cli, output, drain, retention_records, export).await {
+    let readings = tracing_runtime.readings();
+    let succeeded = match run(cli, output, drain, retention_records, export, readings).await {
         Ok(outcome) => {
             if let Some(outcome) = outcome {
                 report(&output, &path, &outcome);
@@ -411,7 +429,7 @@ fn report(output: &Output, path: &str, outcome: &CliOutcome) {
         // The hook contract owns stdout in every format.
         CliOutcome::Steer(steer) => output.write_text(Stream::Stdout, &format!("{steer}\n")),
         CliOutcome::Config(outcome) => output.report(path, &Interim(outcome)),
-        CliOutcome::Index(outcome) => output.report(path, &Interim(outcome)),
+        CliOutcome::Index(outcome) => output.report(path, outcome),
         CliOutcome::Server(outcome) => output.report(path, outcome),
         CliOutcome::Update(outcome) => output.report(path, &Interim(outcome)),
         CliOutcome::Install(outcome) => output.report(path, &Interim(outcome)),
@@ -422,7 +440,7 @@ fn report(output: &Output, path: &str, outcome: &CliOutcome) {
 struct Interim<'outcome, Outcome>(&'outcome Outcome);
 
 impl<Outcome: fmt::Display> style::Report for Interim<'_, Outcome> {
-    fn lines(&self, _verbosity: Verbosity) -> Vec<StatusLine> {
+    fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
         self.0
             .to_string()
             .lines()
@@ -567,6 +585,7 @@ async fn run(
     drain: Option<rift_tracing::LogDrain>,
     retention_records: u64,
     export: rift_tracing::OtlpExport,
+    readings: Option<rift_tracing::Readings>,
 ) -> Result<Option<CliOutcome>, CliError> {
     match cli.command {
         None => Ok(None),
@@ -593,7 +612,7 @@ async fn run(
             .map_err(|error| CliError::Mcp(error.mcp()))?;
             Ok(None)
         }
-        Some(CliCommand::Index { command }) => index::run(command)
+        Some(CliCommand::Index { command }) => index::run(command, &output, readings)
             .await
             .map(CliOutcome::Index)
             .map(Some)
@@ -761,6 +780,7 @@ mod tests {
             None,
             1_000,
             rift_tracing::OtlpExport::default(),
+            None,
         )
         .await
         .expect("empty invocation must succeed");
@@ -835,7 +855,7 @@ mod tests {
         use super::style::Report as _;
 
         let outcome = super::update::UpdateOutcome::Current(semver::Version::new(0, 0, 11));
-        let lines = super::Interim(&outcome).lines(super::Verbosity::Normal);
+        let lines = super::Interim(&outcome).lines(super::OutputStyle::plain());
         let rendered = lines[0].words();
         assert!(rendered.contains("latest version"), "{rendered}");
     }

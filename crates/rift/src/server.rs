@@ -14,7 +14,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use crate::style::{Format, Glyph, Output, Report, StatusLine, Stream, Verbosity};
+use crate::style::{Format, Glyph, Output, OutputStyle, Report, StatusLine, Stream};
 use rift_error::{ErrorContext, RiftError, errors};
 use rift_mcp::{
     PRESENCE_POLL_INTERVAL, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX, ServerPresence,
@@ -374,9 +374,9 @@ const STARTING_TEXT: &str = ": it is indexing the workspace, and `rift server st
 impl Report for ServerOutcome {
     #[expect(
         clippy::only_used_in_recursion,
-        reason = "the trait hands every outcome the verbosity; server lines read none"
+        reason = "the trait hands every outcome the style; server lines read none"
     )]
-    fn lines(&self, verbosity: Verbosity) -> Vec<StatusLine> {
+    fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
         match self {
             Self::Listening { port, pid } => vec![
                 StatusLine::new(Glyph::Start)
@@ -438,8 +438,8 @@ impl Report for ServerOutcome {
                     )),
             ],
             Self::Restarted { stopped, started } => {
-                let mut lines = stopped.lines(verbosity);
-                lines.extend(started.lines(verbosity));
+                let mut lines = stopped.lines(style);
+                lines.extend(started.lines(style));
                 lines
             }
         }
@@ -2489,7 +2489,7 @@ mod tests {
 
     #[test]
     fn a_terminal_reads_each_outcome_with_its_glyph_and_roles() {
-        use crate::style::{OutputStyle, Report as _, Verbosity};
+        use crate::style::{OutputStyle, Report as _};
 
         let terminal = OutputStyle {
             color: true,
@@ -2501,7 +2501,7 @@ mod tests {
             pid: 51_234,
             version: "0.0.109".to_owned(),
         }
-        .lines(Verbosity::Normal)[0]
+        .lines(terminal)[0]
             .render(terminal);
         assert_eq!(
             serving,
@@ -2510,7 +2510,7 @@ mod tests {
              \u{1b}[1mv0.0.109\u{1b}[0m\u{1b}[32m)\u{1b}[0m"
         );
         for outcome in every_outcome() {
-            for line in outcome.lines(Verbosity::Normal) {
+            for line in outcome.lines(OutputStyle::plain()) {
                 assert!(line.glyph().is_some(), "{outcome:?}");
                 let plain = line.render(OutputStyle::plain());
                 assert!(!plain.contains('\u{1b}'), "{plain}");
@@ -2520,10 +2520,10 @@ mod tests {
 
     /// The outcome's lines as a pipe reads them.
     fn printed(outcome: &ServerOutcome) -> String {
-        use crate::style::{OutputStyle, Report as _, Verbosity};
+        use crate::style::{OutputStyle, Report as _};
 
         outcome
-            .lines(Verbosity::Normal)
+            .lines(OutputStyle::plain())
             .iter()
             .map(|line| line.render(OutputStyle::plain()))
             .collect::<Vec<_>>()
