@@ -851,19 +851,6 @@ use rift_syntax::DocumentPlacement;
 
 const WORK_MAX: usize = 10_000;
 
-/// Budgets a sweep checks: every budget below 64, then budgets an eighth apart, so a
-/// sweep visits each order of magnitude about twenty times instead of every value.
-fn swept_budgets() -> impl Iterator<Item = usize> {
-    std::iter::successors(Some(0_usize), |&budget| {
-        Some(if budget < 64 {
-            budget + 1
-        } else {
-            budget + budget / 8
-        })
-    })
-    .take_while(|&budget| budget < WORK_MAX)
-}
-
 mod python_aliases;
 mod python_ancestry;
 mod python_callees;
@@ -2239,7 +2226,7 @@ fn files_resolved_apart_equal_one_pass_under_every_budget() {
         resolved_in_one_pass(captured, graph, documents, input, work_max)
     };
     let mut budgets = 0_usize;
-    for work_max in swept_budgets() {
+    for work_max in 0..WORK_MAX {
         let (exhausted, expected) = printed(work_max, one_pass);
         assert_eq!(
             printed(work_max, &resolve_unshared).1,
@@ -2311,7 +2298,7 @@ fn captured_static_replay_matches_the_bounded_pass() {
     let complete = resolve_replayed(&APART_SOURCES, &parsed, WORK_MAX, None);
     let replay = complete.replay.as_deref().expect("retained primary passes");
     let mut reused = 0;
-    for work_max in swept_budgets() {
+    for work_max in 0..WORK_MAX {
         let (result, first) = compare_replayed(&APART_SOURCES, &parsed, work_max, Some(replay));
         let (_, second) = compare_replayed(&APART_SOURCES, &parsed, work_max, first.as_deref());
         reused += second.as_deref().map_or(0, |replay| replay.reused);
@@ -2744,10 +2731,7 @@ fn deferred_rust_passes_replay_while_their_reads_hold() {
     );
     let rust = parse_sources(&RUST);
     // Budgets that end the pass inside the deferred passes, and one that does not.
-    for budget in swept_budgets()
-        .take_while(|&budget| budget < 600)
-        .chain([WORK_MAX])
-    {
+    for budget in (0..600).step_by(3).chain([WORK_MAX]) {
         let mut previous: Option<std::sync::Arc<super::StaticReplay>> = None;
         for (step, other) in [BEFORE, AFTER, BEFORE].into_iter().enumerate() {
             let sources = [RUST[0], RUST[1], other];
@@ -2977,7 +2961,7 @@ fn captured_rust_import_tables_keep_order_and_refuse_a_changed_source_set() {
         (warm, reused)
     };
     let mut reused = false;
-    for budget in swept_budgets() {
+    for budget in 0..WORK_MAX {
         let (answer, carried) = check(&after, &updated, budget);
         reused |= carried;
         if !answer.exhausted {
@@ -3061,7 +3045,7 @@ fn captured_rust_member_preparation_matches_fresh_targets_under_each_budget() {
         (warm, reused)
     };
     let mut reused = false;
-    for budget in swept_budgets() {
+    for budget in 0..WORK_MAX {
         let (resolution, carried) = compare(&after, &updated, budget);
         reused |= carried.0;
         if !resolution.exhausted {
@@ -3245,7 +3229,7 @@ fn captured_rust_returns_rebind_current_factory_owner_and_preserve_work() {
         assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "budget={budget}");
         (warm, reused)
     };
-    for budget in swept_budgets() {
+    for budget in 0..WORK_MAX {
         let (answer, _) = compare(&edited, &updated, budget);
         if !answer.exhausted {
             break;

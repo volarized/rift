@@ -1034,10 +1034,9 @@ fn warm_publications_equal_cold_builds_across_edits_additions_removals_and_manif
         ),
     ];
 
-    // Small edge limits end the static pass on its work budget at different places;
-    // past 16 every fourth limit is enough to reach the later places.
+    // Small edge limits end the static pass on its work budget at different places.
     let mut carried_after_the_budget = 0;
-    for edges_max in (1..=16).chain((20..=40).step_by(4)).chain([64]) {
+    for edges_max in (1..=40).chain([64]) {
         let mut previous: Option<WorkspaceSemantics> = None;
         for (step, (files, crate_manifest, package_manifest)) in steps.iter().enumerate() {
             let metadata = [
