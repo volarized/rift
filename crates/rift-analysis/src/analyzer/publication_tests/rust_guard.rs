@@ -115,7 +115,27 @@ fn local_deref_of_a_returned_guard_stores_its_member_call_and_read() {
         "this.fill()",
         Some("Guard/fill"),
     );
+    member_pair(
+        &format!("{SOURCE}{PAIR}"),
+        "Table/second",
+        "entry.reset()",
+        Some("Table/reset"),
+    );
+    member_pair(
+        &format!("{SOURCE}{METHOD}"),
+        "Table/visit",
+        "entry.reset()",
+        Some("Table/reset"),
+    );
 }
+
+/// The closure's second parameter takes the bound's second type; a further bound states none.
+const PAIR: &str = "pub fn pair<T, F: FnMut(fn(u8) -> u8, &mut T) + Send>(value: T, f: F) {}\n\
+                    impl Table { pub fn second(&mut self) { pair(self, |_, entry| entry.reset()); } }\n";
+/// A method's own `self` is no position of the arguments its call writes.
+const METHOD: &str = "impl Table {\n    \
+                          pub fn with<T, F: FnMut(&mut T)>(&self, value: T, f: F) {}\n    \
+                          pub fn visit(&mut self, other: &mut Table) { self.with(other, |entry| entry.reset()); }\n}\n";
 
 #[test]
 fn returned_guard_refuses_unproved_deref_targets_and_bounds() {
@@ -127,7 +147,24 @@ fn returned_guard_refuses_unproved_deref_targets_and_bounds() {
         SOURCE.replace("impl<T, F: FnMut(&mut T)> Deref for", "impl<T: Copy, F: FnMut(&mut T)> Deref for"),
         SOURCE.replace("use core::ops::{Deref, DerefMut};", "use core::ops::DerefMut;\ntrait Deref { type Target; fn deref(&self) -> &Self::Target; }"),
         SOURCE.replace("impl<T, F: FnMut(&mut T)> Deref for", "#[cfg(unavailable)]\nimpl<T, F: FnMut(&mut T)> Deref for"),
+        // The implementation names an undeclared type or one that is not a struct.
+        SOURCE.replace("Deref for Guard<T, F> { type", "Deref for Missing<T, F> { type"),
+        SOURCE.replace(
+            "pub struct Guard<T, F: FnMut(&mut T)> { value: T, dropfn: F }",
+            "pub enum Guard<T, F: FnMut(&mut T)> { Held { value: T, dropfn: F } }",
+        ),
+        // The applied arguments are not exactly the implementation's own parameters.
+        SOURCE.replace("Deref for Guard<T, F> { type", "Deref for Guard<T, G> { type"),
+        SOURCE.replace(
+            "impl<T, F: FnMut(&mut T)> Deref for Guard<T, F> { type Target = T;",
+            "impl Deref for Guard<u8, fn(&mut u8)> { type Target = u8;",
+        ),
+        SOURCE.replace(
+            "impl<T, F: FnMut(&mut T)> Deref for Guard<T, F> {",
+            "impl<T, F> Deref for Guard<T, F> where F: FnMut(&mut T) {",
+        ),
     ] {
+        assert_ne!(source, SOURCE, "each case changes the fixture");
         member_pair(&source, "Table/clear", "this.fill()", None);
     }
 }

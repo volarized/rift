@@ -5030,3 +5030,153 @@ fn guarded_macro_publication(
         .into_parts()
         .0
 }
+
+/// The prepared namespace of one released crate, owned as [`selected_anchors`] owns it.
+fn prepared_package(selected: &[(&str, &str)]) -> super::super::PreparedNamespace {
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "crate-root".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("actual owner origin");
+    let manifest = format!("{MANIFEST}[features]\noff=[]\n");
+    prepared_for_context(
+        &[("Cargo.toml", manifest.as_str())],
+        selected,
+        None,
+        false,
+        &crate_owner(),
+        &origin,
+        false,
+    )
+}
+
+fn export_pairs(prepared: &super::super::PreparedNamespace) -> Vec<(&str, &str)> {
+    prepared
+        .exports
+        .iter()
+        .map(|export| (export.identity.as_str(), export.target.as_str()))
+        .collect()
+}
+
+const PACKAGE_ROOT: &str = "rift://symbol/cargo/crate-root/rust/crate_root";
+
+#[test]
+fn a_module_two_integration_tests_declare_stays_outside_every_namespace_once() {
+    let prepared = prepared_package(&[
+        ("src/lib.rs", "pub fn library() {}"),
+        (
+            "tests/first.rs",
+            "mod common; fn first() { common::helper(); }",
+        ),
+        (
+            "tests/second.rs",
+            "mod common; fn second() { common::helper(); }",
+        ),
+        ("tests/common/mod.rs", "pub fn helper() {}"),
+    ]);
+    for path in ["tests/first.rs", "tests/second.rs", "tests/common/mod.rs"] {
+        assert!(prepared.outside_namespaces.contains(path), "{path}");
+    }
+    assert!(!prepared.outside_namespaces.contains("src/lib.rs"));
+}
+
+#[test]
+fn a_file_module_inside_nested_inline_modules_keeps_every_enclosing_name() {
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            (
+                "src/lib.rs",
+                "pub mod outer { pub mod inner { pub mod leaf; } }",
+            ),
+            ("src/outer/inner/leaf.rs", "pub fn reached() {}"),
+        ],
+        None,
+        false,
+    );
+    let identity = SymbolIdentity::parse(found["src/outer/inner/leaf.rs"]["reached"].as_str())
+        .expect("captured module identity");
+    assert_eq!(
+        identity.qualified_path(),
+        ["crate_root", "outer", "inner", "leaf", "reached"]
+    );
+}
+
+#[test]
+fn reexports_under_inactive_and_unknown_conditions_publish_no_alias() {
+    let prepared = prepared_package(&[(
+        "src/lib.rs",
+        "mod shapes { pub struct Circle; pub struct Square; pub struct Line; }\n\
+         #[cfg(feature = \"off\")] pub use shapes::Circle as Round;\n\
+         #[cfg(unknown)] pub use shapes::Line as Segment;\n\
+         pub use shapes::Square;\n",
+    )]);
+    assert_eq!(
+        export_pairs(&prepared),
+        [(
+            format!("{PACKAGE_ROOT}#Square").as_str(),
+            format!("{PACKAGE_ROOT}/shapes#Square").as_str()
+        )]
+    );
+    assert!(prepared.unresolved_exports);
+}
+
+#[test]
+fn a_macro_reexported_at_its_own_path_publishes_no_alias() {
+    let prepared = prepared_package(&[(
+        "src/lib.rs",
+        "macro_rules! helper { () => {} }\npub(crate) use helper;\n\
+         mod shapes { pub fn area() { struct Scratch; } }\npub use shapes::area;\n",
+    )]);
+    // The function-local `Scratch` has no module path, so it never stands for `area`.
+    assert_eq!(
+        export_pairs(&prepared),
+        [(
+            format!("{PACKAGE_ROOT}#area").as_str(),
+            format!("{PACKAGE_ROOT}/shapes#area").as_str()
+        )]
+    );
+}
+
+#[test]
+fn transparent_item_macros_accept_hidden_documentation_and_refuse_comment_prefixes() {
+    let body =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    for (definition, reached) in [
+        (format!("#[doc(hidden)]\n{body}"), true),
+        (
+            format!("#![cfg_attr(docsrs, feature(doc_cfg))]\n{body}"),
+            true,
+        ),
+        (
+            format!("/// Expands each item when the runtime is enabled.\n{body}"),
+            false,
+        ),
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                (
+                    "src/lib.rs",
+                    "#[macro_use] mod macros; cfg_rt! { pub mod runtime; }",
+                ),
+                ("src/macros.rs", definition.as_str()),
+                ("src/runtime.rs", "pub fn start() {}"),
+            ],
+            None,
+            false,
+        );
+        assert_eq!(
+            found.contains_key("src/runtime.rs"),
+            reached,
+            "{definition}"
+        );
+    }
+}

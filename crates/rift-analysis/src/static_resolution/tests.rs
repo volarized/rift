@@ -852,6 +852,7 @@ use rift_syntax::DocumentPlacement;
 const WORK_MAX: usize = 10_000;
 
 mod budget_cuts;
+mod external_owners;
 mod javascript_values;
 mod python_aliases;
 mod python_ancestry;
@@ -869,6 +870,10 @@ mod python_overloads;
 mod python_property_writes;
 mod python_receivers;
 mod python_scopes;
+mod replay_artifacts;
+mod replay_retention;
+mod rust_source_shapes;
+mod static_lookup_shapes;
 
 #[test]
 fn test_python_property_returns_resolve_instance_members_and_aliases() {

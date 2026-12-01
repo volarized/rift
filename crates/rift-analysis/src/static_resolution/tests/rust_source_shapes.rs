@@ -1,0 +1,458 @@
+//! Rust source shapes real crates write that each select or refuse one resolution path.
+
+use super::{WORK_MAX, resolution, source_of, target};
+use crate::static_resolution::StaticResolution;
+use rift_core::ReferenceRole;
+
+const MANIFEST: (&str, &str) = (
+    "Cargo.toml",
+    "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n[features]\noff=[]\n",
+);
+const ROOT: &str = "rift://symbol/local/rust/fixture";
+
+fn rust(source: &str) -> StaticResolution {
+    let result = resolution("rust", &[("src/lib.rs", source)], &[MANIFEST], WORK_MAX);
+    assert!(!result.exhausted, "{source}");
+    result
+}
+
+/// The local target each occurrence of `role` at the written `site` names.
+fn targets(
+    result: &StaticResolution,
+    source: &str,
+    role: ReferenceRole,
+    site: &str,
+) -> Vec<String> {
+    result
+        .occurrences
+        .iter()
+        .filter(|occurrence| occurrence.role == role && source_of(occurrence, source) == site)
+        .map(|occurrence| target(occurrence).to_owned())
+        .collect()
+}
+
+/// The dependency or standard-library target each external occurrence at `site` names.
+fn external(result: &StaticResolution, source: &str, site: &str) -> Vec<String> {
+    result
+        .external
+        .iter()
+        .filter(|occurrence| {
+            let range = occurrence.binding.range();
+            let start = usize::try_from(range.start()).expect("fixture start");
+            let end = usize::try_from(range.end()).expect("fixture end");
+            &source[start..end] == site
+        })
+        .map(|occurrence| occurrence.target.as_str().to_owned())
+        .collect()
+}
+
+fn call(result: &StaticResolution, source: &str, site: &str) -> Vec<String> {
+    targets(result, source, ReferenceRole::Call, site)
+}
+
+#[test]
+fn rust_trait_path_calls_select_the_one_implementation_of_the_argument_type() {
+    let source = "pub trait Render { fn render(&self) -> u8; }\n\
+                  pub struct Page;\n\
+                  impl Render for Page { fn render(&self) -> u8 { 1 } }\n\
+                  pub struct Note;\n\
+                  impl Note { pub fn render(self) -> u8 { 2 } }\n\
+                  pub trait Show { fn show(&self) -> u8; }\n\
+                  impl Show for &Page { fn show(&self) -> u8 { 4 } }\n\
+                  pub fn run(page: Page, note: Note, items: Vec<u8>) -> u8 {\n    \
+                      external::Render::render(&page) + external::Render::render(note)\n        \
+                      + external::Render::render(&items) + external::Show::show(&page)\n}\n";
+    let result = rust(source);
+    // `Note` declares `render` only on an inherent impl, so the trait path names nothing.
+    assert!(call(&result, source, "external::Render::render(note)").is_empty());
+    // The implementation for `&Page` is one of the owners a `Page` argument selects.
+    let shown = call(&result, source, "external::Show::show(&page)");
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0].ends_with("/show"), "{shown:?}");
+    // A standard library receiver has no local implementation to select.
+    assert!(call(&result, source, "external::Render::render(&items)").is_empty());
+    assert_eq!(
+        call(&result, source, "external::Render::render(&page)"),
+        [format!("{ROOT}#Page/render")]
+    );
+}
+
+#[test]
+fn rust_self_paths_in_trait_default_methods_name_the_trait_member() {
+    let source = "pub trait Shape {\n    \
+                      fn area(&self) -> u8;\n    \
+                      fn twice(&self) -> u8 { Self::area(self) * 2 }\n}\n\
+                  pub struct Square;\n\
+                  impl Square { pub fn side() -> u8 { 1 } }\n\
+                  pub fn side() -> u8 { fn local() -> u8 { Self::side() } local() }\n";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "Self::area(self)"),
+        [format!("{ROOT}#Shape/area")]
+    );
+    // `Self` in a free function's nested item names no implementation.
+    assert!(call(&result, source, "Self::side()").is_empty());
+}
+
+#[test]
+fn rust_paths_through_a_trait_cast_name_no_declaration() {
+    let source = "pub trait Named { fn name() -> u8; }\n\
+                  pub struct Item;\n\
+                  impl Item { pub fn name() -> u8 { 1 } }\n\
+                  impl Named for Item { fn name() -> u8 { 2 } }\n\
+                  pub fn run() -> u8 { <Item>::name() + <Item as Named>::name() }\n";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "<Item>::name()"),
+        [format!("{ROOT}#Item/name")]
+    );
+    assert!(call(&result, source, "<Item as Named>::name()").is_empty());
+}
+
+#[test]
+fn rust_inherent_and_trait_methods_of_one_name_prefer_the_inherent_one_once() {
+    let source = "pub trait Reset { fn reset(&mut self); }\n\
+                  pub struct Counter;\n\
+                  impl Counter { pub fn reset(&mut self) {} }\n\
+                  impl Counter { pub fn reset(&mut self) {} }\n\
+                  impl Reset for Counter { fn reset(&mut self) {} }\n\
+                  pub fn run(counter: &mut Counter) { Counter::reset(counter); }\n";
+    let result = rust(source);
+    // Two inherent declarations of one method leave the path ambiguous.
+    assert!(call(&result, source, "Counter::reset(counter)").is_empty());
+}
+
+#[test]
+fn rust_receiver_references_strip_to_their_operand() {
+    let source = "pub struct Cell;\n\
+                  impl Cell { pub fn get(&self) -> u8 { 1 } }\n\
+                  pub trait Read { fn read(&self) -> u8; }\n\
+                  impl Read for Cell { fn read(&self) -> u8 { 2 } }\n\
+                  pub fn run(cell: Cell) -> u8 { external::Read::read(&( cell )) + external::Read::read(&()) }\n";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "external::Read::read(&( cell ))"),
+        [format!("{ROOT}#Cell/read")]
+    );
+    assert!(call(&result, source, "external::Read::read(&())").is_empty());
+}
+
+#[test]
+fn rust_conditional_items_supply_no_macro_field_or_value_target() {
+    let source = "#[macro_export] macro_rules! exported { () => { 0 } }\n\
+                  macro_rules! local { () => { 0 } }\n\
+                  #[cfg(unknown)] macro_rules! hidden { () => { 0 } }\n\
+                  pub struct Point { pub x: u8 }\n\
+                  #[cfg(unknown)] pub const LIMIT: u8 = 1;\n\
+                  pub const KNOWN: u8 = 2;\n\
+                  pub fn take(value: u8) -> u8 { value }\n\
+                  pub fn run() -> u8 { crate::exported!() + local!() + hidden!() + take(KNOWN) + take(LIMIT) + Point { x: 1 }.x }\n\
+                  #[cfg(unknown)] pub fn later() -> u8 { crate::exported!() + Point { x: 2 }.x }\n";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "crate::exported!()"),
+        [format!("{ROOT}#exported")]
+    );
+    assert_eq!(call(&result, source, "local!()"), [format!("{ROOT}#local")]);
+    assert!(call(&result, source, "hidden!()").is_empty());
+    assert_eq!(
+        targets(&result, source, ReferenceRole::Read, "KNOWN"),
+        [format!("{ROOT}#KNOWN")]
+    );
+    assert!(targets(&result, source, ReferenceRole::Read, "LIMIT").is_empty());
+    // Only the active literal writes the field; the conditional function's literal does not.
+    assert_eq!(
+        targets(&result, source, ReferenceRole::Write, "x"),
+        [format!("{ROOT}#Point/x")]
+    );
+}
+
+#[test]
+fn rust_paths_through_function_local_items_name_no_module_declaration() {
+    let source = "pub mod shapes { pub struct Point { pub x: u8 } pub const ZERO: u8 = 0; }\n\
+                  pub fn take(value: u8) -> u8 { value }\n\
+                  pub fn outer() -> u8 { shapes::Point { x: 1 }.x + take(shapes::ZERO) }\n\
+                  pub fn inner() -> u8 {\n    \
+                      mod shapes { pub struct Point { pub x: u8 } pub const ZERO: u8 = 0; }\n    \
+                      shapes::Point { x: 3 }.x + take(shapes::ZERO)\n}\n";
+    let result = rust(source);
+    // The module-level paths resolve once, from `outer`; the function-local module
+    // shadows them inside `inner` and has no module path of its own.
+    let zero = format!("{ROOT}/shapes#ZERO");
+    let inner =
+        u64::try_from(source.find("pub fn inner").expect("inner function")).expect("offset");
+    let reads = result
+        .occurrences
+        .iter()
+        .filter(|occurrence| target(occurrence) == zero)
+        .map(|occurrence| occurrence.binding.range().start())
+        .collect::<Vec<_>>();
+    assert!(!reads.is_empty());
+    assert!(reads.iter().all(|start| *start < inner), "{reads:?}");
+    assert_eq!(
+        targets(&result, source, ReferenceRole::Write, "x"),
+        [format!("{ROOT}/shapes#Point/x")]
+    );
+}
+
+#[test]
+fn rust_extern_self_aliases_reach_tuple_structs_and_inherent_methods() {
+    let source = "extern crate self as facade;\n\
+                  pub struct Wrapper(pub u8);\n\
+                  impl Wrapper { pub fn open() -> Self { Wrapper(0) } }\n\
+                  pub fn run() -> u8 { facade::Wrapper(1).0 + facade::Wrapper::open().0 }\n";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "facade::Wrapper(1)"),
+        [format!("{ROOT}#Wrapper")]
+    );
+    assert_eq!(
+        call(&result, source, "facade::Wrapper::open()"),
+        [format!("{ROOT}#Wrapper/open")]
+    );
+}
+
+#[test]
+fn rust_formatting_trait_paths_and_long_runtime_paths() {
+    let source = "use std::fmt;\n\
+                  pub struct Hex(u8);\n\
+                  impl fmt::UpperHex for Hex {\n    \
+                      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::UpperHex::fmt(&self.0, f) }\n}\n\
+                  pub fn run() -> std::sync::Arc<u8> { std::sync::Arc::new(1) }\n";
+    let result = rust(source);
+    assert_eq!(
+        external(&result, source, "fmt::UpperHex::fmt(&self.0, f)"),
+        ["rift://symbol/stdlib/rust/rust/std/fmt#UpperHex/fmt"]
+    );
+    // Four segments name no module boundary unless the trait is a formatting trait.
+    assert!(external(&result, source, "std::sync::Arc::new(1)").is_empty());
+}
+
+/// Every (role, site, target) row of one pass, for comparing passes.
+fn rows(result: &StaticResolution, source: &str) -> std::collections::BTreeSet<String> {
+    let internal = result.occurrences.iter().map(|occurrence| {
+        format!(
+            "{:?} {} {}",
+            occurrence.role,
+            source_of(occurrence, source),
+            target(occurrence)
+        )
+    });
+    let external = result.external.iter().map(|occurrence| {
+        let range = occurrence.binding.range();
+        let start = usize::try_from(range.start()).expect("fixture start");
+        let end = usize::try_from(range.end()).expect("fixture end");
+        format!(
+            "{:?} {} {}",
+            occurrence.role,
+            &source[start..end],
+            occurrence.target.as_str()
+        )
+    });
+    internal.chain(external).collect()
+}
+
+#[test]
+fn rust_late_passes_keep_only_complete_rows_under_every_budget() {
+    let source = "extern crate std as platform;\n\
+                  pub const LIMIT: u8 = 3;\n\
+                  pub fn take(value: u8) -> u8 { value }\n\
+                  pub mod child {\n    \
+                      pub fn up() -> u8 { super::take(super::LIMIT) }\n    \
+                      pub fn pause() { platform::thread::yield_now(); }\n}\n\
+                  mod shapes { pub struct Thing; impl Thing { pub fn new() -> Self { Thing } } }\n\
+                  use shapes::Thing;\n\
+                  use std::thread::yield_now as pause;\n\
+                  pub fn run() -> u8 { Thing::new(); pause(); take(LIMIT) + take(child::up()) }\n";
+    let complete = rust(source);
+    let expected = rows(&complete, source);
+    for site in ["super::take", "Thing::new()", "pause()"] {
+        assert!(
+            expected.iter().any(|row| row.contains(site)),
+            "{site}: {expected:?}"
+        );
+    }
+    let mut exhausted = 0;
+    for work_max in 0..WORK_MAX {
+        let result = resolution("rust", &[("src/lib.rs", source)], &[MANIFEST], work_max);
+        let found = rows(&result, source);
+        assert!(
+            found.is_subset(&expected),
+            "work_max={work_max}: {:?}",
+            found.difference(&expected).collect::<Vec<_>>()
+        );
+        if !result.exhausted {
+            assert_eq!(found, expected, "work_max={work_max}");
+            break;
+        }
+        exhausted += 1;
+    }
+    assert!(exhausted > 0);
+}
+
+#[test]
+fn rust_extern_aliases_skip_conditional_and_crate_relative_calls() {
+    let source = "extern crate std as platform;\n\
+                  pub fn active() { platform::thread::yield_now(); crate::missing(); }\n\
+                  #[cfg(unknown)] pub fn hidden() { platform::thread::park(); }\n";
+    let result = rust(source);
+    assert_eq!(
+        external(&result, source, "platform::thread::yield_now()"),
+        ["rift://symbol/stdlib/rust/rust/std/thread#yield_now"]
+    );
+    assert!(external(&result, source, "platform::thread::park()").is_empty());
+    assert!(external(&result, source, "crate::missing()").is_empty());
+}
+
+#[test]
+fn rust_local_path_dependencies_name_the_dependency_crate_from_edition_2018() {
+    const LIBRARY: &str =
+        "pub fn shared() {}\npub struct Item;\nimpl Item { pub fn make() -> Self { Item } }\n";
+    let caller = "pub fn run() { a::shared(); a::Item::make(); a(); }\n";
+    let files = [
+        ("a/src/lib.rs", LIBRARY),
+        ("b/src/lib.rs", caller),
+        ("c/src/lib.rs", caller),
+    ];
+    let manifests = [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\n",
+        ),
+        (
+            "a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "b/Cargo.toml",
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\na = { path = \"../a\" }\n",
+        ),
+        (
+            "c/Cargo.toml",
+            "[package]\nname = \"c\"\nversion = \"0.1.0\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+        ),
+    ];
+    let result = resolution("rust", &files, &manifests, WORK_MAX);
+    assert!(!result.exhausted);
+    let from = |unit: &str| {
+        let unit = format!("rift://source/project/{unit}");
+        result
+            .occurrences
+            .iter()
+            .filter(|occurrence| {
+                occurrence.role == ReferenceRole::Call
+                    && occurrence.binding.unit().to_string() == unit
+            })
+            .map(|occurrence| {
+                (
+                    source_of(occurrence, caller).to_owned(),
+                    target(occurrence).to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let b = from("b/src/lib.rs");
+    assert!(
+        b.iter()
+            .any(|(site, target)| site == "a::shared()" && target.ends_with("/rust/a#shared")),
+        "{b:?}"
+    );
+    assert!(
+        b.iter().any(
+            |(site, target)| site == "a::Item::make()" && target.ends_with("/rust/a#Item/make")
+        ),
+        "{b:?}"
+    );
+    assert!(!b.iter().any(|(site, _)| site == "a()"), "{b:?}");
+    // Edition 2015 needs `extern crate` to name a dependency, so `c` resolves nothing in `a`.
+    assert!(from("c/src/lib.rs").is_empty());
+}
+
+#[test]
+fn rust_trait_path_calls_skip_implementations_without_a_receiver() {
+    let source = "pub trait Build { fn build() -> u8; fn size(&self) -> u8; }\n\
+                  pub struct Page;\n\
+                  impl Build for Page { fn build() -> u8 { 3 } fn size(&self) -> u8 { 1 } }\n\
+                  pub fn run(page: Page) -> u8 { external::Build::build(&page) + external::Build::size(&page) }\n";
+    let result = rust(source);
+    assert!(call(&result, source, "external::Build::build(&page)").is_empty());
+    assert_eq!(
+        call(&result, source, "external::Build::size(&page)"),
+        [format!("{ROOT}#Page/size")]
+    );
+}
+
+#[test]
+fn rust_module_emissions_of_escaped_names_replay_like_a_cold_pass() {
+    use super::{parse_sources, resolution_from_parsed, resolve_unshared};
+
+    const FILES: [(&str, &str); 2] = [
+        ("src/lib.rs", "mod child; pub fn root() { child::naïve(); }"),
+        ("src/child.rs", "pub fn naïve() {}"),
+    ];
+    let parsed = parse_sources(&FILES);
+    let pass = |previous: Option<&crate::static_resolution::StaticReplay>| {
+        resolution_from_parsed(
+            "rust",
+            &FILES,
+            &[MANIFEST],
+            WORK_MAX,
+            &parsed,
+            &|graph, documents, namespace, budget| {
+                crate::static_resolution::resolve_reusing(
+                    graph,
+                    documents,
+                    &[],
+                    namespace,
+                    budget,
+                    previous,
+                )
+            },
+        )
+    };
+    let first = pass(None);
+    let mut second = pass(first.replay.as_deref());
+    let replay = second.replay.take().expect("per-file receipts");
+    assert!(replay.reused_rust_module_files > 0);
+    let cold = resolution_from_parsed(
+        "rust",
+        &FILES,
+        &[MANIFEST],
+        WORK_MAX,
+        &parsed,
+        &resolve_unshared,
+    );
+    assert_eq!(format!("{second:?}"), format!("{cold:?}"));
+    assert_eq!(
+        call(&second, FILES[0].1, "child::naïve()"),
+        [format!("{ROOT}/child#na%C3%AFve")]
+    );
+}
+
+#[test]
+fn rust_cloned_and_function_field_values_keep_only_a_known_owner() {
+    let source = "pub struct Plain;\n\
+                  impl Plain { pub fn render(&self) -> u8 { 2 } }\n\
+                  pub struct Holder { pub make: fn() -> Plain }\n\
+                  fn pick() -> fn() -> Plain { || Plain }\n\
+                  pub fn run(plain: Plain, items: Vec<u8>, holder: Holder) -> u8 {\n    \
+                      let copied = plain.clone();\n    \
+                      let listed = items.clone();\n    \
+                      let made = (holder.make)();\n    \
+                      let picked = (pick())();\n    \
+                      copied.render() + listed.render() + made.render() + picked.render()\n}\n";
+    let result = rust(source);
+    // `Plain` declares no `clone`, so the standard `Clone::clone` returns a `Plain`.
+    assert_eq!(
+        call(&result, source, "copied.render()"),
+        [format!("{ROOT}#Plain/render")]
+    );
+    assert!(call(&result, source, "listed.render()").is_empty());
+    assert_eq!(
+        call(&result, source, "made.render()"),
+        [format!("{ROOT}#Plain/render")]
+    );
+    // A called call names no field whose function type states the returned owner.
+    assert!(call(&result, source, "picked.render()").is_empty());
+}

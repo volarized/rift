@@ -72,6 +72,11 @@ impl EcmascriptTier {
         );
     }
 
+    #[cfg(test)]
+    pub(super) const fn charged_bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(super) fn ranks(&self) -> impl Iterator<Item = &Rank> {
         self.candidates.keys()
     }
