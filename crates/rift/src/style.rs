@@ -50,11 +50,17 @@ pub(crate) enum Stream {
 
 /// What one stream shows: color, glyphs, redraws, format, and verbosity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent switches one stream decides once"
+)]
 pub(crate) struct OutputStyle {
     /// Whether spans carry ANSI styles.
     pub(crate) color: bool,
     /// Whether a line starts with its emoji; otherwise its plain tag.
     pub(crate) glyphs: bool,
+    /// Whether an operator watches the stream: a terminal outside `CI`.
+    pub(crate) terminal: bool,
     /// Whether running stages update their line in place.
     pub(crate) redraw: bool,
     pub(crate) format: Format,
@@ -68,6 +74,7 @@ impl OutputStyle {
         Self {
             color: false,
             glyphs: true,
+            terminal: false,
             redraw: false,
             format: Format::Human,
             verbosity: Verbosity::Normal,
@@ -100,10 +107,12 @@ impl OutputStyle {
                     !set("NO_COLOR") && (set("CLICOLOR_FORCE") || (!ci && terminal))
                 }
             };
-        let redraw = human && terminal && !ci && lookup("TERM").is_none_or(|term| term != "dumb");
+        let watched = human && terminal && !ci;
+        let redraw = watched && lookup("TERM").is_none_or(|term| term != "dumb");
         Self {
             color,
             glyphs: human && draws_emoji(&lookup),
+            terminal: watched,
             redraw,
             format,
             verbosity,
@@ -408,6 +417,23 @@ impl StatusLine {
     }
 }
 
+/// A completed command's outcome, as status lines and as the `--json` document.
+pub(crate) trait Report {
+    /// The outcome's stdout lines. `--quiet` prints the last one led by a glyph other than
+    /// the hint glyph.
+    fn lines(&self, verbosity: Verbosity) -> Vec<StatusLine>;
+
+    /// Lines `--verbose` adds after the outcome: facts the outcome carries that its lines
+    /// leave out.
+    fn details(&self) -> Vec<StatusLine> {
+        Vec::new()
+    }
+
+    /// The outcome as the `--json` document, without its `command` field: an object
+    /// whose `outcome` member names the variant in snake case.
+    fn json(&self) -> serde_json::Value;
+}
+
 /// Writes rendered lines to stdout and stderr, each with its own style.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Output {
@@ -424,6 +450,15 @@ impl Output {
         }
     }
 
+    /// An output with no color and no redraws on either stream, as a pipe reads it.
+    #[cfg(test)]
+    pub(crate) const fn plain() -> Self {
+        Self {
+            stdout: OutputStyle::plain(),
+            stderr: OutputStyle::plain(),
+        }
+    }
+
     /// The style of `stream`.
     pub(crate) const fn style(&self, stream: Stream) -> OutputStyle {
         match stream {
@@ -435,6 +470,31 @@ impl Output {
     /// Writes `lines` to `stream`, each rendered in that stream's style.
     pub(crate) fn write(&self, stream: Stream, lines: &[StatusLine]) {
         self.write_text(stream, &rendered(lines, self.style(stream)));
+    }
+
+    /// Writes a completed command's outcome on stdout: one JSON document whose first
+    /// member is `command`, or the outcome's lines, only the last one under `--quiet`.
+    pub(crate) fn report(&self, command: &str, outcome: &dyn Report) {
+        match self.stdout.format {
+            Format::Json => {
+                let mut document = serde_json::Map::new();
+                document.insert("command".to_owned(), command.into());
+                if let serde_json::Value::Object(fields) = outcome.json() {
+                    document.extend(fields);
+                }
+                let document = serde_json::Value::Object(document);
+                self.write_text(Stream::Stdout, &format!("{document}\n"));
+            }
+            Format::Human => {
+                let mut lines = outcome.lines(self.stdout.verbosity);
+                match self.stdout.verbosity {
+                    Verbosity::Quiet => lines = quiet(lines),
+                    Verbosity::Verbose => lines.extend(outcome.details()),
+                    Verbosity::Normal => {}
+                }
+                self.write(Stream::Stdout, &lines);
+            }
+        }
     }
 
     /// Writes `text` to `stream` as is; ANSI bytes are stripped when color is off.
@@ -470,6 +530,19 @@ pub(crate) fn rendered(lines: &[StatusLine], style: OutputStyle) -> String {
         text.push('\n');
     }
     text
+}
+
+/// The one line `--quiet` keeps: the last line led by a glyph other than the hint glyph, or
+/// the last line with text when no line carries a glyph.
+fn quiet(lines: Vec<StatusLine>) -> Vec<StatusLine> {
+    let outcome = lines
+        .iter()
+        .rposition(|line| line.glyph().is_some_and(|glyph| glyph != Glyph::Hint))
+        .or_else(|| lines.iter().rposition(|line| !line.spans.is_empty()));
+    outcome
+        .and_then(|index| lines.into_iter().nth(index))
+        .into_iter()
+        .collect()
 }
 
 /// A count with a comma between each group of three digits, as a terminal shows it.
@@ -669,6 +742,25 @@ mod tests {
         assert!(!decide(ColorChoice::Auto, true, &[]).glyphs);
         assert!(!decide(ColorChoice::Auto, true, &[("LANG", "C")]).glyphs);
         assert!(decide(ColorChoice::Auto, true, &[("LANG", "C.utf-8")]).glyphs);
+    }
+
+    #[test]
+    fn quiet_keeps_the_last_outcome_line_and_never_the_hint() {
+        let lines = vec![
+            StatusLine::new(Glyph::Idle).text("no rift server is running for this workspace"),
+            StatusLine::new(Glyph::Hint).command("rift server start"),
+            StatusLine::bare(),
+        ];
+        let kept = super::quiet(lines);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].glyph(), Some(Glyph::Idle));
+        let bare = super::quiet(vec![
+            StatusLine::bare().plain("first"),
+            StatusLine::bare().plain("last"),
+            StatusLine::bare(),
+        ]);
+        assert_eq!(bare[0].words(), "last");
+        assert!(super::quiet(Vec::new()).is_empty());
     }
 
     #[test]

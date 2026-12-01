@@ -8,6 +8,7 @@ mod feedback_manifest;
 mod install_cli;
 mod logs_cli;
 mod mcp_proxy;
+mod output_cli;
 mod server_cli;
 mod steer_cli;
 mod update_cli;
