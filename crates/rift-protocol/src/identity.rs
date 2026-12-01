@@ -521,6 +521,13 @@ impl<R> SymbolOwner<R> {
         )
     }
 
+    /// The text every symbol identity of this owner starts with, through the `/` before the
+    /// language segment: `rift://symbol/pypi/demo/`. A symbol identity names no registry.
+    #[must_use]
+    pub fn symbol_prefix(&self) -> String {
+        format!("{SYMBOL_URI_PREFIX}{}/", self.wire_owner(|_| None))
+    }
+
     fn map_registry<T>(self, map: impl FnOnce(R) -> T) -> SymbolOwner<T> {
         match self {
             Self::Local => SymbolOwner::Local,

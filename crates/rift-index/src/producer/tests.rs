@@ -250,7 +250,12 @@ fn producer_facts_enter_the_publication_under_their_producer() {
     let producer = facts.producer.clone();
     let accepted =
         accept_producer_facts(publication, facts, SyntaxLimits::default()).expect("accepted");
-    let added = &accepted.edges[before..];
+    assert_eq!(accepted.edges.len(), before + 2);
+    let added = accepted
+        .edges
+        .iter()
+        .filter(|edge| edge.producer.is_some())
+        .collect::<Vec<_>>();
     assert_eq!(added.len(), 2);
     assert_eq!(
         added[0].from.as_str(),
@@ -458,7 +463,13 @@ fn producer_extensions_reach_the_stored_edge() {
     );
     let accepted =
         accept_producer_facts(publication, facts, SyntaxLimits::default()).expect("accepted");
-    let stored = &accepted.edges[before];
+    assert_eq!(accepted.edges.len(), before + 1);
+    let imported = accepted
+        .edges
+        .iter()
+        .position(|edge| edge.producer.is_some())
+        .expect("imported edge");
+    let stored = &accepted.edges[imported];
     assert_eq!(
         serde_json::to_value(&stored.extensions).expect("extensions"),
         extension
@@ -466,7 +477,7 @@ fn producer_extensions_reach_the_stored_edge() {
     accepted.validate_facts().expect("facts agree");
     let wire = serde_json::to_string(&accepted).expect("serialize");
     let read: PackagePublication = serde_json::from_str(&wire).expect("deserialize");
-    assert_eq!(read.edges[before].extensions, stored.extensions);
+    assert_eq!(read.edges[imported].extensions, stored.extensions);
 }
 
 #[test]
@@ -483,11 +494,18 @@ fn imported_edges_do_not_depend_on_emission_order() {
         rift_protocol::canonical::canonical_json(accepted).expect("canonical publication")
     };
     assert_eq!(canonical(&first), canonical(&second));
-    let built_in = publication.edges.len();
-    assert_eq!(
-        first.edges[..built_in],
-        publication.edges[..],
-        "built-in edges keep their order"
+    assert!(
+        first
+            .edges
+            .is_sorted_by(|left, right| left.stored_order(right).is_le()),
+        "imported edges join the built-in ones in the stored edge order"
+    );
+    assert!(
+        publication
+            .edges
+            .iter()
+            .all(|edge| first.edges.contains(edge)),
+        "every built-in edge stays"
     );
 }
 

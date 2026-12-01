@@ -12,13 +12,14 @@ pub fn configuration_schema_document() -> String {
     render_schema::<crate::configuration::WorkspaceConfiguration>()
 }
 
-/// Renders the JSON Schema for one package publication.
+/// Renders the JSON Schema for one stored package publication, a
+/// [`PackageRecordFile`](crate::index::PackageRecordFile).
 ///
 /// A publication is a wire document, so its optional fields advertise no `null` arm
 /// ([`strip_optional_null_arms`]).
 #[must_use]
 pub fn package_index_schema_document() -> String {
-    let mut document = schemars::schema_for!(crate::index::PackagePublication).to_value();
+    let mut document = schemars::schema_for!(crate::index::PackageRecordFile).to_value();
     if let Some(schema) = document.as_object_mut() {
         strip_optional_null_arms(schema);
     }
