@@ -255,6 +255,16 @@ def coverage_report(context: typer.Context) -> None:
     suites.coverage_report(forwarded_arguments(context))
 
 
+@app.command(
+    "coverage-compare",
+    cls=ForwardingTyperCommand,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def coverage_compare(context: typer.Context) -> None:
+    """Fail naming each line `--baseline <lcov>...` covers and `--report <lcov>...` does not."""
+    CargoCommand("xtask", "coverage-compare", *forwarded_arguments(context)).run()
+
+
 @app.command("rust-architecture")
 def rust_architecture() -> None:
     """Check internal Cargo dependencies and test targets."""

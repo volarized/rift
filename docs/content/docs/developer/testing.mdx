@@ -4,14 +4,35 @@ title: Testing
 
 <VersionBadge version="v0.0.45" />
 
-Unit tests, live language-engine and embedding-model suites, and the corpus, artifact, agent, and
-cold-start checks all run on every pull request and push to `main`. The corpus checks run against
-pinned Next.js, Bun, and FastAPI repositories. Each release target other than x86-64 Linux builds
-every workspace target once and runs the unit suite from that build, so every test runs on the OS
-it targets. Windows runs the server and proxy regressions under the same `ci` profile.
-x86-64 Linux runs the unit suite from one instrumented archive, and the corpus checks there reuse one optimized archive
-rather than compiling their own. The `gate` job waits for every other `ci.yml` job
-and fails unless each one succeeded, and `main` accepts a pull request only once `gate` passes.
+Unit tests, live language-engine and embedding-model suites, and the artifact, agent, and
+cold-start checks all run on every pull request and push to `main`. Each release target other
+than x86-64 Linux builds every workspace target once and runs the unit suite from that build, so
+every test runs on the OS it targets. Windows runs the server and proxy regressions under the same
+`ci` profile. x86-64 Linux runs the unit suite from one instrumented archive. The `gate` job waits
+for every other `ci.yml` job and fails unless each one succeeded, and `main` accepts a pull request
+only once `gate` passes.
+
+The corpus checks run against pinned Next.js, Bun, and FastAPI repositories in the `load-test`
+workflow, which runs only when someone dispatches it for a branch:
+
+```sh
+just load-test-ci
+```
+
+The recipe dispatches `load-test.yml` for the current branch as GitHub has it, so push the branch
+first. Its corpus entries reuse one optimized archive rather than compiling their own, and each
+uploads its coverage under the Codecov flag `load`. A commit that uploads no `load` report carries
+the flag forward from its parent.
+
+`rift-dev coverage-compare` reads two sets of LCOV reports and fails naming each line the first
+set covers and the second does not, as file and line ranges:
+
+```sh
+uv run --locked --project dev rift-dev coverage-compare --baseline lcov.info corpus.lcov --report lcov.info
+```
+
+A set merges its reports per line. Both sets name source files by the paths the reports carry, so
+they come from checkouts at the same path.
 
 <VersionBadge version="v0.0.47" />
 
@@ -136,7 +157,7 @@ The local Git setting keeps this hook inside the repository. The hook runs `pre-
 applies `just quick-gate` from `.pre-commit-config.yaml`. CI runs the same hook over all files with
 `uv run --locked --project dev pre-commit run --all-files`. `just rust-gate` adds Rust documentation,
 doctests, dependency audit, unit tests, release tests, installer tests, and developer tooling checks.
-CI keeps native, live, corpus, artifact, agent, and cold-start suites in their own jobs.
+CI keeps native, live, artifact, agent, and cold-start suites in their own jobs.
 
 The hook sets `CARGO_PROFILE_DEV_DEBUG=0` when that variable is unset and keeps any value already
 supplied.
@@ -167,7 +188,7 @@ unit suite runs from. Windows runs none of them, for the reason
 The corpus suites need the optimized build and run from their own archive:
 `just integration-archive` writes an instrumented archive of the corpus suites alone, and
 `just integration-cli` the plain CLI the artifact checks serve. Each is cached on the exact Rust
-inputs that produce it, so a pull request that leaves Rust source and configuration untouched
+inputs that produce it, so a run on a commit that leaves Rust source and configuration untouched
 reuses the build instead of compiling it again.
 
 For one corpus repository, fetch its pinned source and run its suite:
@@ -180,8 +201,8 @@ just corpus-test nextjs
 ```
 
 Corpus suites use the optimized Cargo `corpus` profile with debug assertions, overflow checks,
-and line tables. Nextest runs one corpus test at a time. CI reuses one compiled archive across
-the corpus jobs.
+and line tables. Nextest runs one corpus test at a time. `load-test` reuses one compiled archive
+across the corpus jobs.
 
 Each corpus case stops its own actions thirty seconds before the deadline nextest ends it at, so
 removing the served checkout and writing the JSON report land inside that same deadline. A case

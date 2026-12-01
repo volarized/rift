@@ -4,7 +4,7 @@ flag_management:
   individual_flags:
     - name: cli
       carryforward: false
-    - name: corpus
+    - name: load
       carryforward: true
 
 # A notification waits for every coverage job `ci` runs, so it never describes a
@@ -15,14 +15,16 @@ flag_management:
 # they had almost none of to give: measured on one tree they reached three lines
 # the unit report did not, out of 78,757.
 #
-# The corpus job runs in `ci` as six matrix legs, and each leg uploads its own
-# `corpus` report beside the CLI job's `cli` report, so one run sends seven builds.
-# Waiting for two let Codecov compute a pull request's patch from two corpus legs
-# before the CLI report landed. Keep seven uploads per run in step with the CLI and
-# corpus jobs.
+# `ci` uploads one coverage report per run, the unit suite's `cli` report, so a
+# notification waits for that one. The corpus suites run only in `load-test`, which
+# someone dispatches for a branch: each of its six corpus entries uploads a `load`
+# report, and a commit that uploads none carries the `load` flag forward from its
+# parent. A `load-test` run whose first upload lands before the commit's `cli`
+# report meets this count too, and that notification describes corpus coverage
+# alone.
 codecov:
   notify:
-    after_n_builds: 7
+    after_n_builds: 1
 
 coverage:
   precision: 2
@@ -43,7 +45,7 @@ coverage:
 comment:
   layout: "reach, diff, flags, files"
   require_changes: false
-  after_n_builds: 7
+  after_n_builds: 1
 
 github_checks:
   annotations: true
