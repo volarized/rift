@@ -29,11 +29,12 @@ jiff.workspace = true
 regex-syntax.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true
+schemars.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-rift-error.workspace = true
+rift-error = { workspace = true, features = ["registry"] }
 rift-core.workspace = true
 rift-index.workspace = true
 rift-tracing.workspace = true
@@ -78,6 +79,12 @@ ty_vendored = { git = "https://github.com/astral-sh/ruff", rev = "fde7c6debc8ab1
 [[test]]
 name = "it"
 path = "tests/it.rs"
+
+# The capture `cargo xtask cli-reference` runs is its own executable, as `docs_examples`
+# is in rift-mcp.
+[[test]]
+name = "cli_reference"
+path = "tests/cli_reference.rs"
 
 [[test]]
 name = "corpus_bun"

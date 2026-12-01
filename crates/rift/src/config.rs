@@ -66,52 +66,112 @@ impl Report for ConfigOutcome {
     }
 
     fn json(&self) -> serde_json::Value {
-        match self {
-            Self::Written(path) => serde_json::json!({ "outcome": "written", "path": path }),
-            Self::Recommendations(recommendations) => serde_json::json!({
-                "outcome": "recommendations",
-                "root": recommendations.root,
-                "recommendations": recommendations
+        let document = match self {
+            Self::Written(path) => ConfigDocument::Written { path: path.clone() },
+            Self::Recommendations(recommendations) => ConfigDocument::Recommendations {
+                root: recommendations.root.clone(),
+                recommendations: recommendations
                     .items
                     .iter()
-                    .map(recommendation_json)
-                    .collect::<Vec<_>>(),
-            }),
+                    .map(RecommendationDocument::of)
+                    .collect(),
+            },
+        };
+        serde_json::to_value(document).unwrap_or_default()
+    }
+}
+
+/// `rift config --json`.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(crate) enum ConfigDocument {
+    /// `rift config set` wrote the configuration file at `path`.
+    Written { path: PathBuf },
+    /// `rift config recommend` found these language servers for the project at `root`.
+    Recommendations {
+        root: PathBuf,
+        recommendations: Vec<RecommendationDocument>,
+    },
+}
+
+/// Where one language's recommendation stands.
+#[derive(Clone, Copy, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RecommendationState {
+    /// The language already selects an engine.
+    Configured,
+    /// The proposed folder overlaps a different registered project.
+    Overlapping,
+    /// No installed supported executable was found.
+    Unavailable,
+    /// An installed executable, and the command that selects it.
+    Available,
+    /// An engine this build serves in process, and the command that selects it.
+    Embedded,
+}
+
+/// One language of `rift config recommend --json`.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct RecommendationDocument {
+    language: String,
+    root: String,
+    origin: String,
+    state: RecommendationState,
+    /// The executable or embedded engine; empty for `configured` and `overlapping`.
+    server: String,
+    /// The `rift config set` command that applies the recommendation.
+    command: Option<String>,
+}
+
+impl RecommendationDocument {
+    fn of(recommendation: &LspRecommendation) -> Self {
+        let (state, server) = recommendation_state(&recommendation.status);
+        let command = match &recommendation.status {
+            LspRecommendationStatus::Available { command, .. }
+            | LspRecommendationStatus::Embedded { command, .. } => Some(command.clone()),
+            _ => None,
+        };
+        Self {
+            language: recommendation.language.clone(),
+            root: recommendation.root.clone(),
+            origin: recommendation.origin.clone(),
+            state,
+            server,
+            command,
+        }
+    }
+}
+
+impl RecommendationState {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Configured => "configured",
+            Self::Overlapping => "overlapping",
+            Self::Unavailable => "unavailable",
+            Self::Available => "available",
+            Self::Embedded => "embedded",
         }
     }
 }
 
 /// The state column and the server column of one recommendation.
-fn recommendation_state(status: &LspRecommendationStatus) -> (&'static str, String) {
+fn recommendation_state(status: &LspRecommendationStatus) -> (RecommendationState, String) {
     match status {
-        LspRecommendationStatus::Configured => ("configured", String::new()),
-        LspRecommendationStatus::Overlapping => ("overlapping", String::new()),
-        LspRecommendationStatus::Unavailable { program } => ("unavailable", program.clone()),
-        LspRecommendationStatus::Available { program, .. } => ("available", program.clone()),
+        LspRecommendationStatus::Configured => (RecommendationState::Configured, String::new()),
+        LspRecommendationStatus::Overlapping => (RecommendationState::Overlapping, String::new()),
+        LspRecommendationStatus::Unavailable { program } => {
+            (RecommendationState::Unavailable, program.clone())
+        }
+        LspRecommendationStatus::Available { program, .. } => {
+            (RecommendationState::Available, program.clone())
+        }
         LspRecommendationStatus::Embedded { engine, .. } => (
-            "embedded",
+            RecommendationState::Embedded,
             match engine {
                 rift_protocol::configuration::EmbeddedEngine::Ty => "ty".to_owned(),
             },
         ),
     }
-}
-
-fn recommendation_json(recommendation: &LspRecommendation) -> serde_json::Value {
-    let (state, server) = recommendation_state(&recommendation.status);
-    let command = match &recommendation.status {
-        LspRecommendationStatus::Available { command, .. }
-        | LspRecommendationStatus::Embedded { command, .. } => Some(command.as_str()),
-        _ => None,
-    };
-    serde_json::json!({
-        "language": recommendation.language,
-        "root": recommendation.root,
-        "origin": recommendation.origin,
-        "state": state,
-        "server": server,
-        "command": command,
-    })
 }
 
 /// The heading, the table, and one line per language a terminal reads.
@@ -156,7 +216,7 @@ fn recommendation_lines(recommendations: &recommendations::Recommendations) -> V
             (recommendation.root.clone(), None),
             (recommendation.origin.clone(), None),
             (server, None),
-            (state.to_owned(), role),
+            (state.name().to_owned(), role),
         ]);
     }
     lines.extend(table.lines());

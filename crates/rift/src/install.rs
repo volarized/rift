@@ -34,7 +34,7 @@ pub(super) enum InstallTarget {
 }
 
 /// Where the generated skill lands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum InstallScope {
     /// Below the current workspace's `.claude/skills`.
@@ -54,7 +54,7 @@ impl fmt::Display for InstallScope {
 
 /// What a completed skill write or removal produces, before the hook merge
 /// joins it into the printed [`InstallOutcome`].
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub(super) enum SkillOutcome {
     /// The skill was generated and written.
@@ -81,7 +81,7 @@ impl SkillOutcome {
 }
 
 /// What a completed hook merge or strip did to `.claude/settings.json`.
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub(super) enum HookOutcome {
     /// `rift install claude` ran: the steering hook is present under
@@ -155,15 +155,20 @@ impl Report for InstallOutcome {
     }
 
     fn json(&self) -> serde_json::Value {
-        let mut document = serde_json::to_value(&self.skill).unwrap_or_default();
-        if let Some(fields) = document.as_object_mut() {
-            fields.insert(
-                "hook".to_owned(),
-                serde_json::to_value(&self.hook).unwrap_or_default(),
-            );
-        }
-        document
+        serde_json::to_value(InstallDocument {
+            skill: self.skill.clone(),
+            hook: self.hook.clone(),
+        })
+        .unwrap_or_default()
     }
+}
+
+/// `rift install --json`: the skill outcome, with the hook outcome under `hook`.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct InstallDocument {
+    #[serde(flatten)]
+    skill: SkillOutcome,
+    hook: HookOutcome,
 }
 
 /// Runs one `rift install` command against the current directory's workspace.

@@ -313,6 +313,7 @@ impl Role {
     ];
 
     /// The role's name.
+    #[cfg(test)]
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Success => "success",
@@ -321,6 +322,22 @@ impl Role {
             Self::Value => "value",
             Self::Command => "command",
             Self::Muted => "muted",
+        }
+    }
+
+    /// What spans in this role mark.
+    pub(crate) const fn meaning(self) -> &'static str {
+        match self {
+            Self::Success => "the text after the ok glyph",
+            Self::Failure => "the error code of a failure",
+            Self::Warning => "the text after the warn glyph",
+            Self::Value => {
+                "the one or two values a line reports: address, pid, path, count, version"
+            }
+            Self::Command => "a command the operator can copy",
+            Self::Muted => {
+                "causes, table headers, units, elapsed time, and hint text around a command"
+            }
         }
     }
 
@@ -410,11 +427,13 @@ impl StatusLine {
     }
 
     /// The line's spans, without the glyph.
+    #[cfg(test)]
     pub(crate) fn spans(&self) -> &[Span] {
         &self.spans
     }
 
     /// The line's text without glyph or style.
+    #[cfg(test)]
     pub(crate) fn words(&self) -> String {
         self.spans.iter().map(|span| span.text.as_str()).collect()
     }

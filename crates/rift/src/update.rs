@@ -40,7 +40,7 @@ const WINDOWS_UPDATE_PREPARED_NAME: &str = ".rift-update-new.exe";
 const WINDOWS_UPDATE_BACKUP_NAME: &str = ".rift-update-old.exe";
 /// Hidden subcommand run on the new binary to delete the replaced one.
 ///
-/// Must match the hidden `__CleanupUpdate` subcommand name in `main.rs`.
+/// Must match the hidden `__CleanupUpdate` subcommand name in `lib.rs`.
 #[cfg(windows)]
 const CLEANUP_SUBCOMMAND: &str = "__cleanup-update";
 /// Maximum removal attempts for one replaced Windows binary.
@@ -174,31 +174,56 @@ impl Report for UpdateOutcome {
     }
 
     fn json(&self) -> serde_json::Value {
-        match self {
-            Self::Current(version) => {
-                serde_json::json!({ "outcome": "current", "version": version.to_string() })
-            }
-            Self::Unreleased { current, latest } => serde_json::json!({
-                "outcome": "unreleased",
-                "current": current.to_string(),
-                "latest": latest.to_string(),
-            }),
-            Self::Updated { from, to, cleanup } => serde_json::json!({
-                "outcome": "updated",
-                "from": from.to_string(),
-                "to": to.to_string(),
-                "cleanup": match cleanup {
-                    OldBinaryCleanup::Unnecessary => serde_json::json!({ "outcome": "unnecessary" }),
-                    OldBinaryCleanup::Scheduled { pid } => {
-                        serde_json::json!({ "outcome": "scheduled", "pid": pid })
-                    }
+        let document = match self {
+            Self::Current(version) => UpdateDocument::Current {
+                version: version.to_string(),
+            },
+            Self::Unreleased { current, latest } => UpdateDocument::Unreleased {
+                current: current.to_string(),
+                latest: latest.to_string(),
+            },
+            Self::Updated { from, to, cleanup } => UpdateDocument::Updated {
+                from: from.to_string(),
+                to: to.to_string(),
+                cleanup: match cleanup {
+                    OldBinaryCleanup::Unnecessary => CleanupDocument::Unnecessary,
+                    OldBinaryCleanup::Scheduled { pid } => CleanupDocument::Scheduled { pid: *pid },
                     OldBinaryCleanup::Remaining(path) => {
-                        serde_json::json!({ "outcome": "remaining", "path": path })
+                        CleanupDocument::Remaining { path: path.clone() }
                     }
                 },
-            }),
-        }
+            },
+        };
+        serde_json::to_value(document).unwrap_or_default()
     }
+}
+
+/// `rift update --json`: the versions as `MAJOR.MINOR.PATCH` strings.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(crate) enum UpdateDocument {
+    /// The running binary is the latest release.
+    Current { version: String },
+    /// The running binary is newer than the latest release; nothing was replaced.
+    Unreleased { current: String, latest: String },
+    /// The latest release replaced the running binary.
+    Updated {
+        from: String,
+        to: String,
+        cleanup: CleanupDocument,
+    },
+}
+
+/// What became of the replaced binary.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(crate) enum CleanupDocument {
+    /// Replacement was atomic; no old binary remains.
+    Unnecessary,
+    /// A detached process removes the old binary once this one exits.
+    Scheduled { pid: u32 },
+    /// The old binary still sits at `path`.
+    Remaining { path: PathBuf },
 }
 
 #[derive(Debug, Deserialize)]

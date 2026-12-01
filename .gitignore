@@ -40,6 +40,8 @@ docs/public/schemas/
 # Artifacts generated from the Rust workspace.
 /crates/rift-analysis/analyzer-manifest.json
 /docs/public/cli-help.txt
+/docs/public/cli.json
+/docs/public/cli.schema.json
 /docs/public/errors.json
 /docs/public/global-api.openapi.json
 /docs/public/mcp.json
