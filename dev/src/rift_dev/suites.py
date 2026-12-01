@@ -6,9 +6,11 @@ run from it; without one, each suite compiles what it runs.
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 from collections.abc import Sequence
+from enum import StrEnum
 from pathlib import Path
 
 from rift_dev import doctest_run, nextest_run
@@ -31,7 +33,6 @@ CACHEDIR_TAG = (
     "# For information about cache directory tags see https://bford.info/cachedir/\n"
 )
 
-LIVE_ARCHIVE = REPOSITORY / "target/live-archive"
 COVERAGE_ENV_TARGET = REPOSITORY / "target/llvm-cov-tracing-opentelemetry"
 TRACING_OPENTELEMETRY = "tracing-opentelemetry"
 
@@ -145,48 +146,7 @@ def archive_selection(archive: Path | None, sources: list[str]) -> list[str]:
     ]
 
 
-def coverage_percentage(report: str) -> float:
-    """Read the weighted line total from LLVM's completed LCOV file records."""
-    files: set[str] = set()
-    current: str | None = None
-    totals: dict[str, int] = {}
-    count = 0
-    covered = 0
-    for line in report.splitlines():
-        if line.startswith("SF:"):
-            path = line[3:]
-            if current is not None or not path or path in files:
-                raise ValueError("coverage report has an invalid source record")
-            current = path
-        elif line == "end_of_record":
-            if current is None or set(totals) != {"LF", "LH"}:
-                raise ValueError("coverage report has no complete line totals")
-            found, hit = totals["LF"], totals["LH"]
-            if hit > found:
-                raise ValueError("coverage report has invalid line totals")
-            count += found
-            covered += hit
-            files.add(current)
-            current = None
-            totals = {}
-        elif line.startswith(("LF:", "LH:")):
-            field, value = line.split(":", 1)
-            if (
-                current is None
-                or field in totals
-                or not value.isascii()
-                or not value.isdecimal()
-            ):
-                raise ValueError("coverage report has invalid line totals")
-            totals[field] = int(value)
-        elif current is None and line:
-            raise ValueError("coverage report has data outside a source record")
-    if current is not None or not files:
-        raise ValueError("coverage report has no complete source records")
-    return covered * 100 / count if count else 0.0
-
-
-def unit(archive: Path | None, *, report: bool = True) -> None:
+def unit(*, report: bool = True) -> None:
     """Run the unit suite once and optionally write and check its report.
 
     Unit tests use local fixtures and require no language servers or model
@@ -195,15 +155,15 @@ def unit(archive: Path | None, *, report: bool = True) -> None:
     `--no-clean` is passed, so the suite runs no separate clean.
     """
     coverage_target()
-    selection = archive_selection(
-        archive, ["--workspace", "--all-targets", "--all-features", "--locked"]
-    )
     nextest_run.run(
         CargoCommand(
             "llvm-cov",
             "nextest",
             "--no-report",
-            *selection,
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--locked",
             "--profile",
             os.environ.get("NEXTEST_PROFILE", "ci"),
             "--no-tests",
@@ -212,54 +172,161 @@ def unit(archive: Path | None, *, report: bool = True) -> None:
     )
 
     if report:
-        unit_report(archive)
+        unit_report()
 
 
-def unit_report(archive: Path | None) -> None:
+def unit_report() -> None:
     """Write the unit LCOV report and enforce its line coverage floor."""
-    arguments = [
-        "--ignore-filename-regex",
-        GENERATED_CLIENT,
-        "--lcov",
-        "--output-path",
-        "lcov.info",
+    coverage_report(
+        [
+            "--ignore-filename-regex",
+            GENERATED_CLIENT,
+            "--lcov",
+            "--output-path",
+            "lcov.info",
+        ]
+    )
+    coverage_merge(REPOSITORY / "lcov.info", [REPOSITORY / "lcov.info"])
+
+
+class TestGroup(StrEnum):
+    """A set of workspace packages one CI test job builds and runs."""
+
+    MCP = "mcp"
+    ANALYSIS = "analysis"
+    CLI = "cli"
+    SERVER = "server"
+
+
+# `server` holds every workspace package no other group names, so a new crate is
+# tested without an edit here. The `election` test group runs `rift`'s server and
+# proxy suites one at a time, so `cli` holds `rift` alone.
+GROUP_PACKAGES: dict[TestGroup, tuple[str, ...]] = {
+    TestGroup.MCP: ("rift-mcp",),
+    TestGroup.ANALYSIS: ("rift-analysis", "rift-syntax", "rift-search", "rift-ranking"),
+    TestGroup.CLI: ("rift",),
+}
+
+
+def group_packages(group: TestGroup, workspace: Sequence[str]) -> list[str]:
+    """The packages `group` holds among the `workspace` package names.
+
+    >>> workspace = ["rift", "rift-analysis", "rift-index", "rift-mcp", "rift-ranking", "rift-search", "rift-syntax", "xtask"]
+    >>> [group_packages(group, workspace) for group in TestGroup]
+    [['rift-mcp'], ['rift-analysis', 'rift-syntax', 'rift-search', 'rift-ranking'], ['rift'], ['rift-index', 'xtask']]
+    >>> group_packages(TestGroup.CLI, ["rift-mcp"])
+    Traceback (most recent call last):
+    ...
+    ValueError: test groups name packages outside the workspace: rift, rift-analysis, rift-ranking, rift-search, rift-syntax
+    """
+    named = [package for packages in GROUP_PACKAGES.values() for package in packages]
+    unknown = sorted(set(named) - set(workspace))
+    if unknown:
+        raise ValueError(
+            f"test groups name packages outside the workspace: {', '.join(unknown)}"
+        )
+    if group is TestGroup.SERVER:
+        return sorted(set(workspace) - set(named))
+    return list(GROUP_PACKAGES[group])
+
+
+def group_selection(group: TestGroup) -> list[str]:
+    """Cargo's `-p` selection of `group`, with every target and feature."""
+    metadata = json.loads(
+        CargoCommand(
+            "metadata", "--no-deps", "--format-version", "1", "--locked"
+        ).output()
+    )
+    workspace = [package["name"] for package in metadata["packages"]]
+    selection = [
+        argument
+        for package in group_packages(group, workspace)
+        for argument in ("-p", package)
     ]
-    if archive is not None:
-        arguments.extend(("--nextest-archive-file", str(archive)))
-    coverage_report(arguments)
-    percentage = coverage_percentage((REPOSITORY / "lcov.info").read_text())
-    if percentage < float(COVERAGE_FLOOR):
-        raise ValueError(f"line coverage {percentage:.2f}% is below {COVERAGE_FLOOR}%")
+    return [*selection, "--all-targets", "--all-features", "--locked"]
 
 
-def live(archive: Path | None) -> None:
+def group_unit(group: TestGroup, lcov: Path | None) -> None:
+    """Run `group`'s unit tests, under coverage when `lcov` names where the report goes.
+
+    The build writes Cargo's timing report, which CI keeps with the test results.
+    """
+    run = [
+        *group_selection(group),
+        "--timings",
+        "--profile",
+        os.environ.get("NEXTEST_PROFILE", "ci"),
+        "--no-tests",
+        "fail",
+    ]
+    if lcov is None:
+        nextest_run.run(CargoCommand("nextest", "run", *run))
+        return
+    coverage_target()
+    nextest_run.run(CargoCommand("llvm-cov", "nextest", "--no-report", *run))
+    coverage_report(
+        [
+            "--ignore-filename-regex",
+            GENERATED_CLIENT,
+            "--lcov",
+            "--output-path",
+            str(lcov),
+        ]
+    )
+
+
+def group_live(group: TestGroup, *, coverage: bool) -> None:
+    """Run `group`'s live suites from the build its unit tests used.
+
+    `coverage` names the instrumented build `group_unit` made with a report path, so
+    no test binary compiles twice; that report is written before these suites
+    run, so they add no coverage.
+    """
+    run = [*group_selection(group), "--profile", "live", "--no-tests", "fail"]
+    command = (
+        CargoCommand("llvm-cov", "nextest", "--no-report", *run)
+        if coverage
+        else CargoCommand("nextest", "run", *run)
+    )
+    nextest_run.run(command.with_env(RIFT_ENGINE_LIVE="1", RIFT_LIVE_SEARCH="1"))
+
+
+def coverage_merge(output: Path, reports: Sequence[Path]) -> None:
+    """Merge `reports` per line into `output` and enforce the line coverage floor.
+
+    The floor reads the merged report's lines, the `DA:` records Codecov counts.
+    """
+    CargoCommand(
+        "xtask",
+        "coverage-merge",
+        "--output",
+        str(output),
+        "--floor",
+        COVERAGE_FLOOR,
+        *map(str, reports),
+    ).run()
+
+
+def live() -> None:
     """Runs the live suites, which drive real language engines and the model hub.
 
-    They read the same build the unit suites do, so they reuse the fast archive
-    instead of an optimized build of their own: what they exercise is the engine,
-    not the speed of Rift's own code. They report no coverage. Measured against
-    the unit report on one tree, the eight live tests reach three lines it does
-    not, out of 78,757, so the report they add is a workspace-wide one whose lines
-    are almost all zero. Uploading it made a pull request's patch figure read from
-    whichever job reported first.
+    They read the same build the unit suites do: what they exercise is the
+    engine, not the speed of Rift's own code. They report no coverage. Measured
+    against the unit report on one tree, the eight live tests reach three lines
+    it does not, out of 78,757.
     """
-    selection = ["--workspace", "--all-targets", "--all-features", "--locked"]
-    if archive is not None:
-        # Nextest extracts an archive into a directory it opens rather than
-        # creates, and a missing one refuses the run with exit code 96.
-        LIVE_ARCHIVE.mkdir(parents=True, exist_ok=True)
-        selection = [
-            "--archive-file",
-            str(archive),
-            "--extract-to",
-            str(LIVE_ARCHIVE.relative_to(REPOSITORY)),
-            "--extract-overwrite",
-            "--workspace-remap",
-            ".",
-        ]
     nextest_run.run(
         CargoCommand(
-            "nextest", "run", "--profile", "live", "--no-tests", "fail", *selection
+            "nextest",
+            "run",
+            "--profile",
+            "live",
+            "--no-tests",
+            "fail",
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--locked",
         ).with_env(RIFT_ENGINE_LIVE="1", RIFT_LIVE_SEARCH="1")
     )
 

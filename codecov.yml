@@ -15,7 +15,7 @@ flag_management:
 # they had almost none of to give: measured on one tree they reached three lines
 # the unit report did not, out of 78,757.
 #
-# `ci` uploads one coverage report per run, the unit suite's `cli` report, so a
+# `ci` uploads one coverage report per run, the `coverage` job's `cli` report, so a
 # notification waits for that one. The corpus suites run only in `load-test`, which
 # someone dispatches for a branch: each of its six corpus entries uploads a `load`
 # report, and a commit that uploads none carries the `load` flag forward from its

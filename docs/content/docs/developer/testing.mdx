@@ -5,13 +5,21 @@ title: Testing
 <VersionBadge version="v0.0.45" />
 
 Unit tests, live language-engine and embedding-model suites, and the artifact, agent, and
-cold-start checks all run on every pull request and push to `main`. Apple Silicon macOS and
-x86-64 Windows each build every workspace target once and run the unit suite from that build, so
-every test runs on the OS it targets. Windows runs the server and proxy regressions under the same
-`ci` profile. x86-64 Linux runs the unit suite from one instrumented archive. The `gate` job waits
-for every other `ci.yml` job and fails unless each one succeeded, and `main` accepts a pull request
-only once `gate` passes. A newer push to a pull request cancels its older run; a push to `main`
-cancels none, so every commit on `main` keeps its coverage report.
+cold-start checks all run on every pull request and push to `main`, on x86-64 Linux, Apple Silicon
+macOS, and x86-64 Windows. Each environment splits the workspace into four test groups, `mcp`,
+`analysis`, `cli`, and `server`: each group is a job that builds only its own packages' test
+targets, runs their unit tests, and then their live suites from the same build. `server` holds
+every package no other group names. Windows runs the server and proxy regressions under the same
+`ci` profile, and no live suites. Linux builds under coverage; the `coverage` job merges the Linux
+groups' reports per line and holds the merged report to the line coverage floor.
+
+A pull request that changes only files under `docs/` and Markdown files at the repository root
+runs `generate`, `docs`, and `gate` alone. `rift-dev changes` decides it from the change with
+renames split into deletion and addition, so a file moved out of `crates/` still runs every job,
+and a change it cannot read runs every job too. The `gate` job waits for every other `ci.yml` job and
+fails unless each one succeeded or, on such a pull request, was skipped for it. `main` accepts a
+pull request only once `gate` passes. A newer push to a pull request cancels its older run; a
+push to `main` cancels none, so every commit on `main` keeps its coverage report.
 
 The corpus checks run against pinned Next.js, Bun, and FastAPI repositories in the `load-test`
 workflow, which runs only when someone dispatches it for a branch. Its `native-extra` job runs the
@@ -65,7 +73,7 @@ cache entry. Replacement releases the preceding context and request.
 
 CI compiles through [sccache](https://github.com/mozilla/sccache), which keeps compiled crates in
 the `rift-oss-build-cache` R2 bucket, so a job compiles only the crates whose inputs changed since
-a cached build. On Windows the native jobs link with `/Brepro`: without it, every proc-macro build
+a cached build. On Windows the test jobs link with `/Brepro`: without it, every proc-macro build
 carries a new timestamp, and each crate that uses the macro misses the cache. The release workflow
 starts the same build cache and restores the Cargo registry `main` saved, so a tag recompiles only
 what changed since an earlier tag.
@@ -157,16 +165,27 @@ git config --local core.hooksPath .githooks
 ```
 
 The local Git setting keeps this hook inside the repository. The hook runs `pre-commit`, which
-applies `just quick-gate` from `.pre-commit-config.yaml`. CI runs the same hook over all files with
-`uv run --locked --project dev pre-commit run --all-files`. `just rust-gate` adds Rust documentation,
+applies `just quick-gate` from `.pre-commit-config.yaml`. `just rust-gate` adds Rust documentation,
 doctests, dependency audit, unit tests, release tests, installer tests, and developer tooling checks.
-CI keeps native, live, artifact, agent, and cold-start suites in their own jobs.
+CI splits the same recipes over two jobs, one step each: `lint` runs formatting, the lock and
+crate-boundary checks, Clippy, Rust documentation and its examples, and dependency policy;
+`generate` runs dashes, the development tooling tests in `dev/tests`, generated files, and the
+release and installer tests. Clippy compiles
+every target with every feature, so CI does not repeat `just check`'s compile.
 
 The hook sets `CARGO_PROFILE_DEV_DEBUG=0` when that variable is unset and keeps any value already
 supplied.
 
-CI retains compiled test archives and the CLI as artifacts. Test jobs reuse those artifacts.
-Dependency caches avoid compiling unchanged dependencies on each run.
+Dependency caches avoid compiling unchanged dependencies on each run. One test group runs locally
+the way CI's Linux job runs it:
+
+```sh
+uv run --locked --project dev rift-dev test group analysis --lcov target/analysis.lcov
+uv run --locked --project dev rift-dev test group-live analysis --coverage
+```
+
+Without `--lcov` and `--coverage`, the group builds and runs without coverage, as on macOS and
+Windows.
 
 ## Integration tests
 
@@ -181,18 +200,18 @@ just integration-test
 ```
 
 `just live-test` selects the live language-engine and model suites. They read the same build the
-unit suites do, so CI runs them on every pull request from the same archive `just fast-archive`
-writes: what they exercise is the engine integration, which any change can break.
+unit suites do, so each CI test group runs its own live suites from the build its unit tests used:
+what they exercise is the engine integration, which any change can break.
 
-CI also runs them on macOS, from an archive the Apple Silicon native job writes from the build its
-unit suite runs from. Windows runs none of them, for the reason
-[issue #388](https://github.com/volarized/rift/issues/388) records.
+CI runs them on Linux and macOS. Windows runs none of them, for the reason
+[issue #388](https://github.com/volarized/rift/issues/388) records. They install and run
+third-party packages, so in CI they run after the build cache server, which holds the cache's
+write credentials, has stopped.
 
 The corpus suites need the optimized build and run from their own archive:
-`just integration-archive` writes an instrumented archive of the corpus suites alone, and
-`just integration-cli` the plain CLI the artifact checks serve. Each is cached on the exact Rust
-inputs that produce it, so a run on a commit that leaves Rust source and configuration untouched
-reuses the build instead of compiling it again.
+`just integration-archive` writes an instrumented archive of the corpus suites alone. It is cached
+on the exact Rust inputs that produce it, so a run on a commit that leaves Rust source and
+configuration untouched reuses the build instead of compiling it again.
 
 For one corpus repository, fetch its pinned source and run its suite:
 
@@ -356,7 +375,8 @@ just coldstart-test --binary target/release/rift
 The container has no network, language servers, or existing Rift cache. It starts with an empty
 workspace, then reads a newly created source file. After configuration selects a missing language
 server, an incoming-reference request must report the launch failure while syntax reads remain
-available. CI runs this check with its compiled Linux artifact. A local macOS run needs a Linux binary.
+available. CI runs this check, and the artifact and agent checks, with the debug CLI its Linux
+`cli` test group builds. A local macOS run needs a Linux binary.
 
 When the cold check fails, it prints the container's standard error, the persisted records, the
 proxy's standard error, and the failure window read through `docker exec` from just before the

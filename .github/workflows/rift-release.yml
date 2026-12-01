@@ -41,14 +41,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # `registry` names the `main` job whose Cargo registry this target
-        # restores: the native job for the same target, and on x86-64 Linux,
-        # which has none, the job that builds the same `rift` package there.
+        # `registry` names the Cargo registry cache a `main` job saved for this
+        # target: `ci`'s `lint` on x86-64 Linux, `ci`'s Windows `cli` test job on
+        # x86-64 Windows, and `load-test`'s `native-extra` for the targets it
+        # runs. No job saves one for Apple Silicon macOS, whose `ci` test jobs run
+        # third-party packages; a missing registry costs a download, not a failure.
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             binary: target/release/rift
-            registry: integration-cli
+            registry: lint
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             binary: target/release/rift
@@ -61,8 +63,8 @@ jobs:
             target: aarch64-apple-darwin
             binary: target/release/rift
             registry: native-aarch64-apple-darwin
-          # See ci.yml's native job: without `/Brepro`, link.exe gives every
-          # proc-macro build new bytes, and its dependents miss the cache.
+          # See ci.yml's `test-windows` job: without `/Brepro`, link.exe gives
+          # every proc-macro build new bytes, and its dependents miss the cache.
           - os: windows-2025
             target: x86_64-pc-windows-msvc
             binary: target/release/rift.exe

@@ -4,7 +4,7 @@ mod errors;
 use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus};
 
-const USAGE: &str = "usage: cargo xtask <docs | analyzer-manifest | errors <generate|check> | docs-examples <generate|check> | coverage-compare --baseline <lcov>... --report <lcov>...>";
+const USAGE: &str = "usage: cargo xtask <docs | analyzer-manifest | errors <generate|check> | docs-examples <generate|check> | coverage-compare --baseline <lcov>... --report <lcov>... | coverage-merge --output <lcov> <lcov>...>";
 const HELP_COMMANDS: &[&[&str]] = &[
     &["--help"],
     &["config", "--help"],
@@ -50,6 +50,10 @@ fn run(arguments: &[String]) -> TaskResult {
             if task == "docs-examples" && matches!(mode.as_str(), "generate" | "check") =>
         {
             capture_docs_examples(root, mode, Command::status)
+        }
+        [task, arguments @ ..] if task == "coverage-merge" => {
+            println!("{}", coverage::merge_command(arguments)?);
+            Ok(())
         }
         [task, arguments @ ..] if task == "coverage-compare" => {
             let summary = coverage::Comparison::parse(arguments)?.run()?;

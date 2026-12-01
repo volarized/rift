@@ -17,6 +17,7 @@ from typer.core import TyperCommand
 from rift_dev import (
     build_cache,
     build_run,
+    changes,
     check_agent,
     check_artifact,
     check_coldstart,
@@ -265,6 +266,23 @@ def coverage_compare(context: typer.Context) -> None:
     CargoCommand("xtask", "coverage-compare", *forwarded_arguments(context)).run()
 
 
+@app.command("changes")
+def ci_changes(
+    event: Annotated[str, typer.Option(help="The GitHub event that started the run.")],
+) -> None:
+    """Decide whether `ci` runs its Rust jobs, and write `rust=` to GITHUB_OUTPUT."""
+    changes.main(event)
+
+
+@app.command("coverage-merge")
+def coverage_merge(
+    output: Annotated[Path, typer.Option(help="Where to write the merged report.")],
+    reports: Annotated[list[Path], typer.Argument()],
+) -> None:
+    """Merge LCOV reports per line and enforce the line coverage floor."""
+    suites.coverage_merge(output, reports)
+
+
 @app.command("rust-architecture")
 def rust_architecture() -> None:
     """Check internal Cargo dependencies and test targets."""
@@ -320,25 +338,37 @@ def release(tag: Annotated[str, typer.Argument()]) -> None:
 
 @test_app.command("unit")
 def unit_tests(
-    archive: ArchiveArgument = None,
     report: Annotated[
         bool,
         typer.Option("--report/--no-report", help="Write and check the LCOV report."),
     ] = True,
 ) -> None:
     """Run the unit suite under coverage."""
-    suites.unit(archive, report=report)
+    suites.unit(report=report)
 
 
-@test_app.command("unit-report")
-def unit_report(
-    archive: Annotated[
+@test_app.command("group")
+def group_tests(
+    group: Annotated[suites.TestGroup, typer.Argument()],
+    lcov: Annotated[
         Path | None,
-        typer.Argument(help="The nextest archive already used by the unit suite."),
+        typer.Option(help="Run under coverage and write the LCOV report here."),
     ] = None,
 ) -> None:
-    """Write the unit LCOV report and enforce its line coverage floor."""
-    suites.unit_report(archive)
+    """Run one CI test group's unit tests."""
+    suites.group_unit(group, lcov)
+
+
+@test_app.command("group-live")
+def group_live_tests(
+    group: Annotated[suites.TestGroup, typer.Argument()],
+    coverage: Annotated[
+        bool,
+        typer.Option(help="Reuse the instrumented build `group --lcov` made."),
+    ] = False,
+) -> None:
+    """Run one CI test group's live suites from its unit tests' build."""
+    suites.group_live(group, coverage=coverage)
 
 
 @test_app.command("doctest")
@@ -359,20 +389,10 @@ def archive(context: typer.Context) -> None:
     )
 
 
-@test_app.command(
-    "nextest-archive",
-    cls=ForwardingTyperCommand,
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
-)
-def nextest_archive(context: typer.Context) -> None:
-    """Build a cargo-nextest archive with compact output."""
-    build_run.run(forwarded_arguments(context), cargo_arguments=("nextest", "archive"))
-
-
 @test_app.command("live")
-def live_tests(archive: ArchiveArgument = None) -> None:
+def live_tests() -> None:
     """Run the live language-engine and model suites."""
-    suites.live(archive)
+    suites.live()
 
 
 @test_app.command(
@@ -437,7 +457,7 @@ def integration_test() -> None:
         print(pin.sync(), flush=True)
     for name in ("fastapi", "bun", "nextjs"):
         suites.corpus(name, None, None)
-    suites.live(None)
+    suites.live()
     artifact()
     agent()
     conformance()

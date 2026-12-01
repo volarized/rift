@@ -17,9 +17,36 @@ permissions:
 env:
   OTEL_SDK_DISABLED: "false"
 
+# The job budget: GitHub's Free plan runs 20 jobs at once, 5 of them on macOS.
+# A run starts at most 14: 12 test jobs (4 on macOS), `lint`, and `generate`.
 jobs:
+  # Whether the Rust jobs run. A pull request that changes only files under
+  # `docs/` and Markdown files at the repository root runs `generate`, `docs`,
+  # and `gate`; any other change, and every push to `main`, runs every job.
+  # `rift-dev changes` reads the change with renames split into deletion and
+  # addition, and a change it cannot read runs every job.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      rust: ${{ steps.paths.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: dev/uv.lock
+      - name: Classify the changed paths
+        id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+        run: uv run --locked --project dev rift-dev changes --event "$EVENT"
+
   docs:
-    needs: checks
+    needs: generate
     runs-on: ubuntu-latest
     timeout-minutes: 3
     defaults:
@@ -95,33 +122,34 @@ jobs:
       # patched picomatch release exists yet. Drop the ignore once one ships.
       - run: bun audit --audit-level=high --ignore=GHSA-fc5q-39xc-vjpf
 
-  # Every check that feeds no test job: formatting, generated files, crate
-  # boundaries, Clippy, Rust documentation and its examples, dependency policy,
-  # and the Python tooling. Only `gate` waits for it, so it runs beside the builds
-  # the test jobs wait for instead of ahead of them.
-  checks:
+  # Formatting, crate boundaries, Clippy, Rust documentation and its examples,
+  # and dependency policy. Clippy compiles every target with every feature and
+  # reports every error `cargo check` does, so `just check`'s compile is not run
+  # again here; its lock and crate-boundary checks are.
+  lint:
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       # sccache holds the compiled crates; this cache keeps only the Cargo
       # registry and the Git dependencies, and only a push to main writes it.
+      # The test jobs and the release workflow restore it.
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          shared-key: checks
+          shared-key: lint
           cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
-          cache-dependency-glob: |
-            dev/uv.lock
-            tools/rift-release/uv.lock
+          cache-dependency-glob: dev/uv.lock
       - uses: taiki-e/install-action@v2.90.6
         with:
-          tool: just,oas3-gen@0.28.0,cargo-audit,cargo-deny,sccache@0.18.0
+          tool: just,cargo-audit,cargo-deny,sccache@0.18.0
       - run: >-
           rustup toolchain install 1.98 --profile minimal
           --component rustfmt,clippy
@@ -137,9 +165,69 @@ jobs:
           R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
         run: uv run --locked --project dev rift-dev build-cache
+      - name: Format
+        run: just format
+      - name: Lock and crate boundaries
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null
+          uv run --locked --project dev rift-dev rust-architecture
+      - name: Clippy
+        run: just clippy
+      - name: Rust documentation
+        run: just docs
+      - name: Rust documentation examples
+        run: just doctest
+      - name: Dependency policy
+        timeout-minutes: 1
+        run: just audit
+      - name: Report the build cache
+        if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
+        run: sccache --show-stats
 
-      - run: uv run --locked --project dev pre-commit run --all-files --show-diff-on-failure
-        timeout-minutes: 30
+  # Generated files, dashes, and the development, release, and installer tooling. `docs`
+  # waits for the generated docs data this job uploads, and both run on a pull
+  # request that changes only documentation.
+  generate:
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: lint
+          cache-targets: false
+          save-if: false
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            dev/uv.lock
+            tools/rift-release/uv.lock
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: just,oas3-gen@0.28.0,sccache@0.18.0
+      - run: >-
+          rustup toolchain install 1.98 --profile minimal
+          --component rustfmt
+      # See `lint` for the secrets this step alone receives.
+      - name: Start the build cache
+        env:
+          R2_BUILD_CACHE_ENDPOINT: ${{ secrets.R2_BUILD_CACHE_ENDPOINT }}
+          R2_BUILD_CACHE_READ_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_READ_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY }}
+          R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
+        run: uv run --locked --project dev rift-dev build-cache
+      - name: Dashes
+        run: just dashes
+      - name: Test development tooling
+        timeout-minutes: 2
+        run: uv run --locked --project dev python -m unittest discover -s dev/tests -p 'test_*.py'
+      - name: Generated files
+        run: just generate-check
       - name: Upload generated docs data
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -153,12 +241,6 @@ jobs:
             docs/public/rift.schema.json
             docs/src/components/workspace-examples.generated.json
           if-no-files-found: error
-      - run: just audit
-        timeout-minutes: 1
-      # The pre-commit quick gate runs generated checks, the all-features
-      # workspace compile, and strict Clippy. Their cold builds belong within the build budget.
-      - run: just docs
-      - run: just doctest
       - name: Test release tooling
         id: release_tests
         timeout-minutes: 1
@@ -173,7 +255,6 @@ jobs:
         env:
           PYTEST_ADDOPTS: >-
             --junitxml=installers.junit.xml -o junit_family=legacy
-
       # Codecov uploads are skipped on Dependabot runs. A Dependabot-triggered
       # workflow reads the Dependabot secret scope, not the Actions scope that
       # holds `CODECOV_TOKEN`, so the upload fails with "Token required because
@@ -206,34 +287,61 @@ jobs:
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --show-stats
 
-  # One instrumented archive of every workspace test target: `rust` runs the unit
-  # suite from it and `live` the language-engine suites.
-  rust-build:
+  # Each test job builds one group of workspace packages, only their own test
+  # targets, runs their unit tests, and then their live suites from the same
+  # build. The groups live in `dev/src/rift_dev/suites.py` (`TestGroup`); `server`
+  # holds every package no other group names. No job waits for another job's
+  # build. Linux builds under coverage and writes the group's report.
+  #
+  # The live suites drive real language engines: rust-analyzer, the TypeScript
+  # server Bun installs from the fixture's lockfile, and the model hub the vector
+  # ranking reads. What they exercise is the engine integration, and any pull
+  # request can break it. They install and run third-party packages, so nothing
+  # that holds a secret runs before or after them in the same job: the build
+  # cache server, which holds the R2 write pair, stops first, the live step
+  # compiles nothing, the job runs no step with a Codecov token (`coverage`
+  # uploads the test results), every upload another job reads goes first, and
+  # the job saves neither a Cargo registry nor a uv cache.
+  test-linux:
+    name: test (linux, ${{ matrix.group }})
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [mcp, analysis, cli, server]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
+    env:
+      GROUP: ${{ matrix.group }}
+      # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values
+      # from capturing one.
+      RUST_BACKTRACE: 1
+      RUST_LIB_BACKTRACE: 0
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          shared-key: rust-build
+          shared-key: lint
           cache-targets: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
+          save-cache: false
           cache-dependency-glob: dev/uv.lock
       - uses: taiki-e/install-action@v2.90.6
         with:
-          tool: just,cargo-llvm-cov@0.8.7,cargo-nextest@0.9.145,sccache@0.18.0
+          tool: cargo-llvm-cov@0.8.7,cargo-nextest@0.9.145,sccache@0.18.0
+      # The minimal profile carries no `rust-src`, and the const-trait blanking
+      # test in `rift-syntax` walks the standard library's sources: without
+      # them it finds nothing to read and passes having checked nothing.
       - run: >-
           rustup toolchain install 1.98 --profile minimal
-          --component rustfmt,clippy
-      # The R2 secrets reach this step alone, and the sccache server it starts
-      # holds them for every later compile. The Actions scope holds the write
-      # pair and the Dependabot scope the read pair; a fork receives neither.
-      # See `dev/src/rift_dev/build_cache.py`.
+          --component llvm-tools-preview,rust-src,rust-analyzer
+      # See `lint` for the secrets this step alone receives.
       - name: Start the build cache
         env:
           R2_BUILD_CACHE_ENDPOINT: ${{ secrets.R2_BUILD_CACHE_ENDPOINT }}
@@ -242,88 +350,290 @@ jobs:
           R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
         run: uv run --locked --project dev rift-dev build-cache
-
-      - name: Archive unit tests
-        run: just fast-archive
+      - name: Build and run the group's unit tests
+        id: unit
+        timeout-minutes: 30
+        run: uv run --locked --project dev rift-dev test group "$GROUP" --lcov "target/$GROUP.lcov"
+      - name: Stop the build cache
+        if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
+        run: sccache --stop-server
       - uses: actions/upload-artifact@v7.0.2
+        if: ${{ steps.unit.outcome == 'success' }}
         with:
-          name: fast-build
+          name: unit-linux-${{ matrix.group }}
           path: |
-            target/fast.tar.zst
-          compression-level: 0
+            target/${{ matrix.group }}.lcov
+            target/nextest/ci/junit.xml
+          if-no-files-found: error
+          retention-days: 7
+      # `artifact` serves the CLI this group built.
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ steps.unit.outcome == 'success' && matrix.group == 'cli' }}
+        with:
+          name: rift-linux-debug
+          path: target/llvm-cov-target/debug/rift
+          if-no-files-found: error
+          retention-days: 7
+      - uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.bun/install/cache
+            ~/.cache/huggingface/hub
+          key: live-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: live-${{ runner.os }}-
+      - name: Run the group's live suites
+        id: live
+        timeout-minutes: 15
+        env:
+          RUSTC_WRAPPER: ""
+        run: uv run --locked --project dev rift-dev test group-live "$GROUP" --coverage
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
+        with:
+          name: test-linux-${{ matrix.group }}
+          path: |
+            target/nextest/ci/junit.xml
+            target/nextest/ci/failure-windows/
+            target/nextest/live/junit.xml
+            target/nextest/live/failure-windows/
+            target/integration/nextest/
+            !target/integration/nextest/**/archive/**
+            target/llvm-cov-target/cargo-timings/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The same groups on Apple Silicon macOS, without coverage. As on Linux, the
+  # live suites run last, after the build cache stops, and the job saves neither
+  # a Cargo registry nor a uv cache.
+  test-macos:
+    name: test (macos, ${{ matrix.group }})
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [mcp, analysis, cli, server]
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      GROUP: ${{ matrix.group }}
+      # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values
+      # from capturing one.
+      RUST_BACKTRACE: 1
+      RUST_LIB_BACKTRACE: 0
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          save-cache: false
+          cache-dependency-glob: dev/uv.lock
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-nextest@0.9.145,sccache@0.18.0
+      - run: >-
+          rustup toolchain install 1.98 --profile minimal
+          --component rust-src,rust-analyzer
+      # See `lint` for the secrets this step alone receives.
+      - name: Start the build cache
+        env:
+          R2_BUILD_CACHE_ENDPOINT: ${{ secrets.R2_BUILD_CACHE_ENDPOINT }}
+          R2_BUILD_CACHE_READ_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_READ_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY }}
+          R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
+        run: uv run --locked --project dev rift-dev build-cache
+      - name: Build and run the group's unit tests
+        id: unit
+        timeout-minutes: 30
+        run: uv run --locked --project dev rift-dev test group "$GROUP"
+      - name: Stop the build cache
+        if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
+        run: sccache --stop-server
+      - uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.bun/install/cache
+            ~/.cache/huggingface/hub
+          key: live-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: live-${{ runner.os }}-
+      - name: Run the group's live suites
+        id: live
+        timeout-minutes: 15
+        env:
+          RUSTC_WRAPPER: ""
+        run: uv run --locked --project dev rift-dev test group-live "$GROUP"
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
+        with:
+          name: test-macos-${{ matrix.group }}
+          path: |
+            target/nextest/ci/junit.xml
+            target/nextest/ci/failure-windows/
+            target/nextest/live/junit.xml
+            target/nextest/live/failure-windows/
+            target/integration/nextest/
+            !target/integration/nextest/**/archive/**
+            target/cargo-timings/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The same groups on x86-64 Windows, without coverage and without live suites:
+  # a detached server there inherits the starting process's output pipes (issue
+  # #388). The `cli` group also runs the running-binary update regression and the
+  # installer tests.
+  #
+  # rustc links a proc-macro DLL with `/DEBUG` and no `/Brepro`, so link.exe
+  # stamps every build with a new timestamp and PDB signature. sccache hashes
+  # that DLL into the key of each crate using the macro, and none of those
+  # crates ever hit. `/Brepro` makes the link reproducible.
+  test-windows:
+    name: test (windows, ${{ matrix.group }})
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [mcp, analysis, cli, server]
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      GROUP: ${{ matrix.group }}
+      RUSTFLAGS: -C link-arg=/Brepro
+      RIFT_UPDATE_TEST_BINARY: ${{ github.workspace }}/target/debug/rift.exe
+      # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values
+      # from capturing one.
+      RUST_BACKTRACE: 1
+      RUST_LIB_BACKTRACE: 0
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # Cargo's libgit2 checkout needs this for Ruff's snapshot paths.
+      - name: Enable long Git paths
+        run: git config --global core.longpaths true
+      # The release workflow restores this registry for its Windows x86-64 build.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: native-x86_64-pc-windows-msvc
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.group == 'cli' }}
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            dev/uv.lock
+            tools/rift-release/uv.lock
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-nextest@0.9.145,sccache@0.18.0
+      # The build passes no `--target`: with one, cargo keeps RUSTFLAGS from
+      # proc-macros and build scripts. The toolchain's host is therefore held to
+      # the release target.
+      - name: Install the toolchain
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          rustup component add rust-src
+          rustc --print host-tuple | grep -Fx x86_64-pc-windows-msvc
+      # See `lint` for the secrets this step alone receives.
+      - name: Start the build cache
+        env:
+          R2_BUILD_CACHE_ENDPOINT: ${{ secrets.R2_BUILD_CACHE_ENDPOINT }}
+          R2_BUILD_CACHE_READ_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_READ_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY }}
+          R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
+        run: uv run --locked --project dev rift-dev build-cache
+      - name: Build and run the group's unit tests
+        id: unit
+        timeout-minutes: 30
+        run: uv run --locked --project dev rift-dev test group "$GROUP"
+      # The parent launches its ignored child probe with the fixture environment.
+      # Select only the parent here; --run-ignored all on the unit suite would
+      # also enable unrelated ignored regressions. Keep both JUnit reports.
+      # https://github.com/volarized/rift/issues/477
+      - name: Run the Windows running binary update regression
+        if: ${{ !cancelled() && matrix.group == 'cli' }}
+        run: >-
+          uv run --locked --project dev
+          rift-dev test nextest run --locked
+          -p rift --all-targets --all-features --profile ci-windows-update --no-tests fail
+          --run-ignored all
+          -E 'binary_id(=rift::bin/rift) and test(=update::tests::windows_publish_replaces_running_binary_and_cleans_backup)'
+      - name: Test installers
+        if: ${{ !cancelled() && matrix.group == 'cli' }}
+        timeout-minutes: 2
+        run: >-
+          uv run --locked --project tools/rift-release pytest
+          tools/rift-release/tests/test_installers.py
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
+        with:
+          name: test-windows-${{ matrix.group }}
+          path: |
+            target/nextest/ci/junit.xml
+            target/nextest/ci/failure-windows/
+            target/nextest/ci-windows-update/junit.xml
+            target/integration/nextest/
+            !target/integration/nextest/**/archive/**
+            target/cargo-timings/
           if-no-files-found: error
           retention-days: 7
       - name: Report the build cache
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --show-stats
 
-  rust:
-    needs: rust-build
-    if: ${{ !cancelled() }}
+  # The Linux groups' reports merged per line: the one coverage report a run
+  # uploads, held to the line coverage floor. See the note in `codecov.yml`.
+  coverage:
+    needs: test-linux
+    if: ${{ !cancelled() && needs.test-linux.result == 'success' }}
     runs-on: ubuntu-24.04
-    # Allow the measured 22m42s archive delivery, 13 minutes for the tests,
-    # and 5 minutes for the coverage report, with time for setup and uploads.
-    timeout-minutes: 45
-    env:
-      NEXTEST_PROFILE: ci-linux-archive
-    permissions:
-      contents: read
-
+    timeout-minutes: 10
     steps:
-      - name: Require successful build
-        if: ${{ !cancelled() && needs.rust-build.result != 'success' }}
-        run: |
-          echo "::error::Rust build did not succeed"
-          exit 1
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: fast-build
-          path: target
+          pattern: unit-linux-*
+          path: target/groups
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
           cache-dependency-glob: dev/uv.lock
       - uses: taiki-e/install-action@v2.90.6
         with:
-          tool: just,cargo-llvm-cov@0.8.7,cargo-nextest@0.9.145
-
-      # `rustup help toolchain install` documents a comma-separated component
-      # list. Install every CI component from the pinned release in one step.
-      # The minimal profile carries no `rust-src`, and the const-trait blanking
-      # test in `rift-syntax` walks the standard library's sources: without
-      # them it finds nothing to read and passes having checked nothing.
-      - run: >-
-          rustup toolchain install 1.98 --profile minimal
-          --component rustfmt,clippy,llvm-tools-preview,rust-src
-
-      # The 540 s suite deadline leaves time for the measured 171 s of
-      # coverage cleanup and archive extraction inside this step.
-      - name: Run Rust tests
-        run: just test target/fast.tar.zst --no-report
-        id: rust_tests
-        timeout-minutes: 13
-      - name: Report Rust coverage
-        run: uv run --locked --project dev rift-dev test unit-report target/fast.tar.zst
-        timeout-minutes: 5
-      - name: Preserve Rust coverage and test results
-        if: ${{ !cancelled() && steps.rust_tests.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v7.0.2
+          tool: sccache@0.18.0
+      # See `lint` for the secrets this step alone receives.
+      - name: Start the build cache
+        env:
+          R2_BUILD_CACHE_ENDPOINT: ${{ secrets.R2_BUILD_CACHE_ENDPOINT }}
+          R2_BUILD_CACHE_READ_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_READ_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY }}
+          R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
+        run: uv run --locked --project dev rift-dev build-cache
+      - name: Merge the group reports and check the floor
+        run: uv run --locked --project dev rift-dev coverage-merge --output lcov.info target/groups/unit-linux-*/*.lcov
+      - uses: actions/upload-artifact@v7.0.2
         with:
-          name: fast-results
-          path: |
-            lcov.info
-            target/nextest/${{ env.NEXTEST_PROFILE }}/junit.xml
-            target/nextest/${{ env.NEXTEST_PROFILE }}/failure-windows/
-            target/integration/nextest/
-            !target/integration/nextest/**/archive/**
+          name: coverage
+          path: lcov.info
           if-no-files-found: error
           retention-days: 7
-
-      # Dependabot runs skip the uploads; see the note in `checks`.
+      # Dependabot runs skip the uploads; see the note in `generate`.
       - name: Upload CLI coverage
         if: ${{ github.actor != 'dependabot[bot]' }}
         uses: codecov/codecov-action@v7.1.1
@@ -334,383 +644,44 @@ jobs:
           flags: cli
           name: rift-cli
           token: ${{ secrets.CODECOV_TOKEN }}
-
+      - name: Collect the groups' test results
+        run: |
+          for group in target/groups/unit-linux-*; do
+            cp "$group/nextest/ci/junit.xml" "target/${group##*/}.junit.xml"
+          done
       - name: Upload Rust test results
-        if: ${{ !cancelled() && steps.rust_tests.outcome != 'skipped' && github.actor != 'dependabot[bot]' }}
+        if: ${{ github.actor != 'dependabot[bot]' }}
         uses: codecov/codecov-action@v7.1.1
         with:
           disable_search: true
           fail_ci_if_error: true
-          files: target/nextest/${{ env.NEXTEST_PROFILE }}/junit.xml
+          files: target/unit-linux-mcp.junit.xml,target/unit-linux-analysis.junit.xml,target/unit-linux-cli.junit.xml,target/unit-linux-server.junit.xml
           flags: gate
           name: rift-gate
           report_type: test_results
           token: ${{ secrets.CODECOV_TOKEN }}
 
-  # The live suites drive real language engines: rust-analyzer, the TypeScript
-  # server Bun installs, and the model hub the vector ranking reads. They run
-  # against the same build the unit suites do, so they reuse that archive rather
-  # than compiling an optimized one of their own - what they exercise is the
-  # engine integration, and any pull request can break it.
-  #
-  # They report no coverage, so `rust` remains the one job uploading a coverage
-  # report for a pull request. See the note in `codecov.yml`.
-  live:
-    needs: rust-build
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
-    # Allow the shared archive's measured 22m42s delivery plus 2m14s for other steps.
-    # The live test step keeps its own execution deadline.
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - name: Require successful build
-        if: ${{ !cancelled() && needs.rust-build.result != 'success' }}
-        run: |
-          echo "::error::Rust build did not succeed"
-          exit 1
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          name: fast-build
-          path: target
-      - uses: astral-sh/setup-uv@v10.4.0
-        with:
-          enable-cache: true
-          cache-dependency-glob: dev/uv.lock
-      - uses: taiki-e/install-action@v2.90.6
-        with:
-          tool: just,cargo-nextest@0.9.145
-      - run: >-
-          rustup toolchain install 1.98 --profile minimal
-          --component rust-analyzer
-      - uses: oven-sh/setup-bun@v2.2.0
-        with:
-          bun-version: latest
-      - uses: actions/cache@v6.1.0
-        with:
-          path: |
-            ~/.bun/install/cache
-            ~/.cache/huggingface/hub
-          key: live-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: live-${{ runner.os }}-
-      - name: Run live engines
-        id: live
-        timeout-minutes: 15
-        run: just live-test target/fast.tar.zst
-      - uses: actions/upload-artifact@v7.0.2
-        if: ${{ !cancelled() && steps.live.outcome != 'skipped' }}
-        with:
-          name: live-results
-          path: |
-            target/nextest/live/junit.xml
-            target/nextest/live/failure-windows/
-            target/integration/nextest/
-            !target/integration/nextest/**/archive/**
-          if-no-files-found: error
-          retention-days: 7
-
-  # The live suites on macOS, run from the archive the `native` job's
-  # aarch64-apple-darwin leg writes, since a binary built for Linux cannot run
-  # there. Windows runs no live suite: a detached server there inherits the
-  # starting process's output pipes (issue #388). A failed macOS leg uploads no
-  # archive, and the download below fails this job with it.
-  live-macos:
-    needs: native
-    if: ${{ !cancelled() }}
-    runs-on: macos-15
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          name: native-live
-          path: target
-      - uses: astral-sh/setup-uv@v10.4.0
-        with:
-          enable-cache: true
-          cache-dependency-glob: dev/uv.lock
-      - uses: taiki-e/install-action@v2.90.6
-        with:
-          tool: just,cargo-nextest@0.9.145
-      - run: >-
-          rustup toolchain install 1.98 --profile minimal
-          --component rust-analyzer
-      - uses: oven-sh/setup-bun@v2.2.0
-        with:
-          bun-version: latest
-      - uses: actions/cache@v6.1.0
-        with:
-          path: |
-            ~/.bun/install/cache
-            ~/.cache/huggingface/hub
-          key: live-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: live-${{ runner.os }}-
-      - name: Run live engines
-        id: live
-        timeout-minutes: 15
-        run: just live-test target/native-live.tar.zst
-      - uses: actions/upload-artifact@v7.0.2
-        if: ${{ !cancelled() && steps.live.outcome != 'skipped' }}
-        with:
-          name: live-results-macos
-          path: |
-            target/nextest/live/junit.xml
-            target/nextest/live/failure-windows/
-            target/integration/nextest/
-            !target/integration/nextest/**/archive/**
-          if-no-files-found: error
-          retention-days: 7
-
-  installers:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 2
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v10.4.0
-        with:
-          enable-cache: true
-          cache-dependency-glob: |
-            dev/uv.lock
-            tools/rift-release/uv.lock
-      - run: >-
-          uv run --locked --project tools/rift-release pytest
-          tools/rift-release/tests/test_installers.py
-
-  # Feature resolution is per target: a dependency graph that compiles on
-  # Linux proves nothing about the Windows graph (v0.0.2 shipped a Windows
-  # build break CI never saw). Apple Silicon macOS and x86-64 Windows each build
-  # every workspace target once and run the unit suite from that build, so
-  # process exit, server election, and every other test run on the OS they
-  # target. x86-64 Linux runs the suite inside `rust`, from the archive
-  # `rust-build` compiled. The other three release targets run the same suite in
-  # `load-test.yml`'s `native-extra` job.
-  native:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # The live suites' macOS job runs from this leg's build.
-          - os: macos-15
-            target: aarch64-apple-darwin
-            live: true
-          # rustc links a proc-macro DLL with `/DEBUG` and no `/Brepro`, so
-          # link.exe stamps every build with a new timestamp and PDB signature.
-          # sccache hashes that DLL into the key of each crate using the macro,
-          # and none of those crates ever hit. `/Brepro` makes the link
-          # reproducible.
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            rustflags: -C link-arg=/Brepro
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      # Cargo's libgit2 checkout needs this for Ruff's snapshot paths.
-      - name: Enable long Git paths
-        if: ${{ runner.os == 'Windows' }}
-        run: git config --global core.longpaths true
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          shared-key: native-${{ matrix.target }}
-          cache-targets: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: astral-sh/setup-uv@v10.4.0
-        with:
-          enable-cache: true
-          cache-dependency-glob: dev/uv.lock
-      - uses: taiki-e/install-action@v2.90.6
-        with:
-          tool: cargo-nextest@0.9.145,sccache@0.18.0
-      # Each runner builds for its own host, so the build passes no
-      # `--target`: with one, cargo keeps RUSTFLAGS from proc-macros and build
-      # scripts. The toolchain's host is therefore held to the matrix target.
-      # `rust-src` gives the const-trait blanking test in `rift-syntax` the
-      # standard library's sources to walk, as the `rust` job's install does.
-      - name: Install the toolchain for this target
-        run: |
-          rustup target add "${{ matrix.target }}"
-          rustup component add rust-src
-          rustc --print host-tuple | grep -Fx "${{ matrix.target }}"
-      # The R2 secrets reach this step alone, and the sccache server it starts
-      # holds them for every later compile. The Actions scope holds the write
-      # pair and the Dependabot scope the read pair; a fork receives neither.
-      # See `dev/src/rift_dev/build_cache.py`.
-      - name: Start the build cache
-        env:
-          R2_BUILD_CACHE_ENDPOINT: ${{ secrets.R2_BUILD_CACHE_ENDPOINT }}
-          R2_BUILD_CACHE_READ_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_READ_ACCESS_KEY_ID }}
-          R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY }}
-          R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
-          R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
-        run: uv run --locked --project dev rift-dev build-cache
-      # `live-macos` runs the live suites from this archive, so the compile below
-      # finds every target already built and macOS compiles the workspace once.
-      # The filterset leaves out the corpus suites, as `just fast-archive` does.
-      - name: Build every target and archive the live suites
-        if: ${{ matrix.live }}
-        env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
-        run: >-
-          uv run --locked --project dev
-          rift-dev test nextest-archive --locked
-          --workspace --all-targets --all-features
-          --archive-file target/native-live.tar.zst
-          -E 'not binary(/^corpus_/)'
-      - uses: actions/upload-artifact@v7.0.2
-        if: ${{ matrix.live }}
-        with:
-          name: native-live
-          path: target/native-live.tar.zst
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 7
-      # The ci profile's default filter keeps the live and corpus suites out.
-      # Ignored regressions retain their issue links and do not run here.
-      # The Windows publisher's ignored parent runs separately below.
-      # Nextest writes each run's report under its selected profile's folder.
-      # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values from
-      # capturing one.
-      - name: Build every target and run the unit suite
-        env:
-          RIFT_UPDATE_TEST_BINARY: >-
-            ${{ github.workspace }}/target/debug/rift${{ runner.os == 'Windows' && '.exe' || '' }}
-          RUSTFLAGS: ${{ matrix.rustflags }}
-          RUST_BACKTRACE: 1
-          RUST_LIB_BACKTRACE: 0
-        run: >-
-          uv run --locked --project dev
-          rift-dev test nextest run --locked
-          --workspace --all-targets --all-features --profile ci --no-tests fail
-          -E 'not test(/_probe$/)'
-      - uses: actions/upload-artifact@v7.0.2
-        if: always()
-        with:
-          name: native-tests-${{ matrix.target }}
-          path: |
-            target/nextest/ci/junit.xml
-            target/nextest/ci/failure-windows/
-            target/integration/nextest/
-            !target/integration/nextest/**/archive/**
-          if-no-files-found: error
-          retention-days: 7
-      # The parent launches its ignored child probe with the fixture environment.
-      # Select only the parent here; --run-ignored all on the unit suite would
-      # also enable unrelated ignored regressions. Keep both JUnit reports.
-      # https://github.com/volarized/rift/issues/477
-      - name: Run the Windows running binary update regression
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        env:
-          RIFT_UPDATE_TEST_BINARY: ${{ github.workspace }}/target/debug/rift.exe
-          RUSTFLAGS: ${{ matrix.rustflags }}
-          RUST_BACKTRACE: 1
-          RUST_LIB_BACKTRACE: 0
-        run: >-
-          uv run --locked --project dev
-          rift-dev test nextest run --locked
-          --workspace --all-targets --all-features --profile ci-windows-update --no-tests fail
-          --run-ignored all
-          -E 'binary_id(=rift::bin/rift) and test(=update::tests::windows_publish_replaces_running_binary_and_cleans_backup)'
-      - uses: actions/upload-artifact@v7.0.2
-        if: ${{ always() && runner.os == 'Windows' }}
-        with:
-          name: native-update-tests-${{ matrix.target }}
-          path: target/nextest/ci-windows-update/junit.xml
-          if-no-files-found: error
-          retention-days: 7
-      - name: Report the build cache
-        if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
-        run: sccache --show-stats
-
-  # The artifact job serves the plain CLI from the corpus profile's optimized
-  # build. The corpus suites run from their own archive in `load-test.yml`.
-  integration-cli:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          shared-key: integration-cli
-          cache-targets: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: astral-sh/setup-uv@v10.4.0
-        with:
-          enable-cache: true
-          cache-dependency-glob: dev/uv.lock
-      - uses: taiki-e/install-action@v2.90.6
-        with:
-          tool: just,sccache@0.18.0
-      # Keyed on the Rust inputs: the same inputs produce the same CLI.
-      - uses: actions/cache@v6.1.0
-        id: integration-cli-cache
-        with:
-          path: target/integration-cli.tar.zst
-          key: >-
-            integration-cli-${{ runner.os }}-${{ runner.arch }}-${{
-            hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/**', 'vendor/**', 'justfile') }}
-      # The R2 secrets reach this step alone, and the sccache server it starts
-      # holds them for every later compile. The Actions scope holds the write
-      # pair and the Dependabot scope the read pair; a fork receives neither.
-      # See `dev/src/rift_dev/build_cache.py`.
-      - name: Start the build cache
-        if: steps.integration-cli-cache.outputs.cache-hit != 'true'
-        env:
-          R2_BUILD_CACHE_ENDPOINT: ${{ secrets.R2_BUILD_CACHE_ENDPOINT }}
-          R2_BUILD_CACHE_READ_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_READ_ACCESS_KEY_ID }}
-          R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY }}
-          R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
-          R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
-        run: uv run --locked --project dev rift-dev build-cache
-      - name: Build and archive the CLI
-        if: steps.integration-cli-cache.outputs.cache-hit != 'true'
-        timeout-minutes: 30
-        run: just integration-cli
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: integration-cli
-          path: target/integration-cli.tar.zst
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 7
-      - name: Report the build cache
-        if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
-        run: sccache --show-stats
-
-  # The supplied binary serves real requests: the artifact and agent checks, the
-  # MCP conformance runner, and cold first use in a container.
+  # The debug CLI the Linux `cli` group built serves real requests: the
+  # artifact and agent checks, the MCP conformance runner, and cold first use in
+  # a container. The checks assert function, not speed; their bounds are hang
+  # guards. The binary is instrumented for coverage, so its profile data goes to
+  # a directory outside the served workspaces.
   artifact:
-    needs: integration-cli
+    needs: test-linux
+    if: ${{ !cancelled() && needs.test-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      LLVM_PROFILE_FILE: /tmp/rift-profraw/rift-%p-%m.profraw
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: integration-cli
-          path: target
+          name: rift-linux-debug
+          path: target/rift-debug
+      - run: chmod +x target/rift-debug/rift
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
@@ -718,30 +689,25 @@ jobs:
       - uses: taiki-e/install-action@v2.90.6
         with:
           tool: just
-      # The conformance runner is a Bun package; the checks around it drive the
-      # supplied binary through the Python harness. None of them compiles Rust,
-      # and none starts an external language engine: the agent checks use the
-      # embedded `ty`, and the cold container is meant to have no engine at all.
+      # The conformance runner is a Bun package installed from its lockfile; the
+      # checks around it drive the binary through the Python harness. None of
+      # them compiles Rust, and none starts an external language engine.
       - uses: oven-sh/setup-bun@v2.2.0
         with:
-          bun-version: latest
+          bun-version: 1.4.5
       - uses: actions/cache@v6.1.0
         with:
           path: ~/.bun/install/cache
           key: conformance-${{ runner.os }}-${{ hashFiles('tools/mcp-conformance/bun.lock') }}
           restore-keys: conformance-${{ runner.os }}-
       - run: uv sync --locked --project dev
-      - name: Extract compiled CLI
-        run: |
-          mkdir -p target/integration-cli
-          tar --zstd -xf target/integration-cli.tar.zst -C target/integration-cli
       - name: Validate artifact and MCP client
         run: |
-          just artifact-test --binary target/integration-cli/rift --junit target/integration/artifact.xml
-          just agent-test --binary target/integration-cli/rift --junit target/integration/agent.xml
-          just conformance --binary target/integration-cli/rift
+          just artifact-test --binary target/rift-debug/rift --junit target/integration/artifact.xml
+          just agent-test --binary target/rift-debug/rift --junit target/integration/agent.xml
+          just conformance --binary target/rift-debug/rift
       - name: Validate cold first use
-        run: just coldstart-test --binary target/integration-cli/rift --junit target/integration/coldstart.xml
+        run: just coldstart-test --binary target/rift-debug/rift --junit target/integration/coldstart.xml
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
@@ -750,20 +716,21 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The one check the `main` ruleset requires. A job whose dependency failed is
-  # skipped, and a skipped job reports success to a required check, so this job
-  # runs under `always()` and refuses any result other than `success`.
+  # The required check: the `main` ruleset requires `gate`. A job whose
+  # dependency failed is skipped, and a skipped job reports success to a required
+  # check, so this job runs under `always()` and refuses any result other than
+  # `success`. The one exception: a job `changes` turned off for a
+  # documentation-only pull request may be skipped.
   gate:
     needs:
+      - changes
       - docs
-      - checks
-      - rust-build
-      - rust
-      - live
-      - live-macos
-      - installers
-      - native
-      - integration-cli
+      - generate
+      - lint
+      - test-linux
+      - test-macos
+      - test-windows
+      - coverage
       - artifact
     if: ${{ always() }}
     runs-on: ubuntu-24.04
@@ -772,8 +739,14 @@ jobs:
       - name: Require every job to succeed
         env:
           NEEDS: ${{ toJSON(needs) }}
+          RUST: ${{ needs.changes.outputs.rust }}
         run: |
-          failed=$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"' <<< "$NEEDS")
+          filtered='["lint","test-linux","test-macos","test-windows","coverage","artifact"]'
+          failed=$(jq -r --arg rust "$RUST" --argjson filtered "$filtered" '
+            to_entries[]
+            | select(.value.result != "success")
+            | select(($rust == "false" and .value.result == "skipped" and (.key | IN($filtered[]))) | not)
+            | "\(.key): \(.value.result)"' <<< "$NEEDS")
           if [ -n "$failed" ]; then
             echo "$failed"
             exit 1

@@ -201,8 +201,8 @@ jobs:
 
   # The unit suite on the three release targets `ci` leaves out: aarch64
   # Linux, x86-64 macOS, and aarch64 Windows, each building every workspace
-  # target once on its own host. `ci`'s `native` job runs the same steps on
-  # Apple Silicon macOS and x86-64 Windows.
+  # target once on its own host. `ci`'s test jobs run the same suite, split in
+  # package groups, on x86-64 Linux, Apple Silicon macOS, and x86-64 Windows.
   native-extra:
     strategy:
       fail-fast: false
@@ -218,7 +218,7 @@ jobs:
           # `cryptography`, which the MCP client needs, publishes no Windows
           # ARM wheel, so `rift-dev` runs on x64 Python under the runner's
           # x64 emulation; what it starts, sccache, is the native binary.
-          # `/Brepro`: see `ci.yml`'s `native` job.
+          # `/Brepro`: see `ci.yml`'s `test-windows` job.
           - os: windows-11-arm
             profile: ci-windows-arm
             target: aarch64-pc-windows-msvc
