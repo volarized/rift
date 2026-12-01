@@ -42,10 +42,9 @@ jobs:
       fail-fast: false
       matrix:
         # `registry` names the Cargo registry cache a `main` job saved for this
-        # target: `ci`'s `lint` on x86-64 Linux, `ci`'s Windows `cli` test job on
-        # x86-64 Windows, and `load-test`'s `native-extra` for the targets it
-        # runs. No job saves one for Apple Silicon macOS, whose `ci` test jobs run
-        # third-party packages; a missing registry costs a download, not a failure.
+        # target: `ci`'s `lint` on x86-64 Linux, and `load-test`'s `native-extra`
+        # for the targets it runs. No job saves one under the other names; a
+        # missing registry costs a download, not a failure.
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu

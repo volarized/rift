@@ -648,8 +648,14 @@ mod tests {
         let turn = store.writer.lock().expect("write turn");
         scheduled_flush(&store, || {
             // The flush holds a second weak reference once it took its batch, and then
-            // waits for the write turn this test holds.
+            // waits for the write turn this test holds. A flush that never takes its
+            // batch fails the test at the deadline.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while Arc::weak_count(&first_facts) < 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the scheduled flush did not take its batch within 10 s"
+                );
                 std::thread::yield_now();
             }
             remember(&store, second, &second_facts);
