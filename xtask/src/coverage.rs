@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const USAGE: &str =
     "usage: cargo xtask coverage-compare --baseline <lcov>... --report <lcov>...";
-pub(crate) const MERGE_USAGE: &str = "usage: cargo xtask coverage-merge --output <lcov> <lcov>...";
+pub(crate) const MERGE_USAGE: &str =
+    "usage: cargo xtask coverage-merge --output <lcov> [--floor <percent>] <lcov>...";
 
 /// A 1-based source line number, as an LCOV `DA:` record names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -282,26 +283,54 @@ impl Comparison {
     }
 }
 
-/// Parses `--output <lcov> <lcov>...`, merges the reports per line, writes the
-/// merged report, and states its line totals.
+/// Parses `--output <lcov> [--floor <percent>] <lcov>...`, merges the reports per
+/// line, writes the merged report, states its line coverage, and fails when that is
+/// below the floor.
 pub(crate) fn merge_command(arguments: &[String]) -> Result<String, Box<dyn std::error::Error>> {
-    let [flag, output, reports @ ..] = arguments else {
+    let [flag, output, rest @ ..] = arguments else {
         return Err(MERGE_USAGE.into());
     };
-    if flag != "--output" || output.starts_with("--") || reports.is_empty() {
+    let (floor, reports) = match rest {
+        [floor_flag, floor, reports @ ..] if floor_flag == "--floor" => {
+            let floor = floor
+                .parse::<f64>()
+                .ok()
+                .filter(|floor| (0.0..=100.0).contains(floor))
+                .ok_or(MERGE_USAGE)?;
+            (Some(floor), reports)
+        }
+        reports => (None, reports),
+    };
+    let flag_misplaced = |value: &String| value.starts_with("--");
+    if flag != "--output" || flag_misplaced(output) || reports.is_empty() {
         return Err(MERGE_USAGE.into());
     }
-    if reports.iter().any(|report| report.starts_with("--")) {
+    if reports.iter().any(flag_misplaced) {
         return Err(MERGE_USAGE.into());
     }
     let reports = reports.iter().map(PathBuf::from).collect::<Vec<_>>();
     let counts = LineCounts::read(&reports)?;
     std::fs::write(output, counts.to_lcov()).map_err(|error| format!("{output}: {error}"))?;
     let (found, hit) = counts.totals();
-    Ok(format!(
-        "{output}: {hit} of {found} lines covered from {} reports",
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "line counts stay far below 2^52"
+    )]
+    let percent = if found == 0 {
+        0.0
+    } else {
+        hit as f64 * 100.0 / found as f64
+    };
+    let summary = format!(
+        "{output}: {hit} of {found} lines covered ({percent:.2}%) from {} reports",
         reports.len()
-    ))
+    );
+    match floor {
+        Some(floor) if percent < floor => {
+            Err(format!("{summary}; line coverage is below the {floor}% floor").into())
+        }
+        _ => Ok(summary),
+    }
 }
 
 #[cfg(test)]
@@ -388,11 +417,28 @@ mod tests {
             merge_command(&arguments(&["--output", &output, &first, &second])).expect("a merge");
         assert_eq!(
             summary,
-            format!("{output}: 2 of 2 lines covered from 2 reports")
+            format!("{output}: 2 of 2 lines covered (100.00%) from 2 reports")
         );
         assert_eq!(
             std::fs::read_to_string(&output).expect("the merged report"),
             "SF:/w/a.rs\nDA:1,1\nDA:2,1\nLF:2\nLH:2\nend_of_record\n"
+        );
+        let floor = |percent: &str| {
+            merge_command(&arguments(&[
+                "--output", &output, "--floor", percent, &first,
+            ]))
+        };
+        assert_eq!(
+            floor("50").expect("a report at its floor"),
+            format!("{output}: 1 of 2 lines covered (50.00%) from 1 reports")
+        );
+        assert_eq!(
+            floor("86")
+                .expect_err("a report below its floor")
+                .to_string(),
+            format!(
+                "{output}: 1 of 2 lines covered (50.00%) from 1 reports; line coverage is below the 86% floor"
+            )
         );
         for invalid in [
             &[][..],
@@ -400,6 +446,9 @@ mod tests {
             &["out.lcov", "a.lcov"],
             &["--output", "--report", "a.lcov"],
             &["--output", "out.lcov", "a.lcov", "--other"],
+            &["--output", "out.lcov", "--floor", "x", "a.lcov"],
+            &["--output", "out.lcov", "--floor", "101", "a.lcov"],
+            &["--output", "out.lcov", "--floor", "86"],
         ] {
             assert_eq!(
                 merge_command(&arguments(invalid))

@@ -146,47 +146,6 @@ def archive_selection(archive: Path | None, sources: list[str]) -> list[str]:
     ]
 
 
-def coverage_percentage(report: str) -> float:
-    """Read the weighted line total from LLVM's completed LCOV file records."""
-    files: set[str] = set()
-    current: str | None = None
-    totals: dict[str, int] = {}
-    count = 0
-    covered = 0
-    for line in report.splitlines():
-        if line.startswith("SF:"):
-            path = line[3:]
-            if current is not None or not path or path in files:
-                raise ValueError("coverage report has an invalid source record")
-            current = path
-        elif line == "end_of_record":
-            if current is None or set(totals) != {"LF", "LH"}:
-                raise ValueError("coverage report has no complete line totals")
-            found, hit = totals["LF"], totals["LH"]
-            if hit > found:
-                raise ValueError("coverage report has invalid line totals")
-            count += found
-            covered += hit
-            files.add(current)
-            current = None
-            totals = {}
-        elif line.startswith(("LF:", "LH:")):
-            field, value = line.split(":", 1)
-            if (
-                current is None
-                or field in totals
-                or not value.isascii()
-                or not value.isdecimal()
-            ):
-                raise ValueError("coverage report has invalid line totals")
-            totals[field] = int(value)
-        elif current is None and line:
-            raise ValueError("coverage report has data outside a source record")
-    if current is not None or not files:
-        raise ValueError("coverage report has no complete source records")
-    return covered * 100 / count if count else 0.0
-
-
 def unit(*, report: bool = True) -> None:
     """Run the unit suite once and optionally write and check its report.
 
@@ -227,15 +186,7 @@ def unit_report() -> None:
             "lcov.info",
         ]
     )
-    require_floor(REPOSITORY / "lcov.info")
-
-
-def require_floor(report: Path) -> None:
-    """Fail when `report`'s line coverage is below `COVERAGE_FLOOR`."""
-    percentage = coverage_percentage(report.read_text(encoding="utf-8"))
-    print(f"line coverage {percentage:.2f}% (floor {COVERAGE_FLOOR}%)")
-    if percentage < float(COVERAGE_FLOOR):
-        raise ValueError(f"line coverage {percentage:.2f}% is below {COVERAGE_FLOOR}%")
+    coverage_merge(REPOSITORY / "lcov.info", [REPOSITORY / "lcov.info"])
 
 
 class TestGroup(StrEnum):
@@ -346,9 +297,14 @@ def coverage_merge(output: Path, reports: Sequence[Path]) -> None:
     The floor reads the merged report's lines, the `DA:` records Codecov counts.
     """
     CargoCommand(
-        "xtask", "coverage-merge", "--output", str(output), *map(str, reports)
+        "xtask",
+        "coverage-merge",
+        "--output",
+        str(output),
+        "--floor",
+        COVERAGE_FLOOR,
+        *map(str, reports),
     ).run()
-    require_floor(output)
 
 
 def live() -> None:
