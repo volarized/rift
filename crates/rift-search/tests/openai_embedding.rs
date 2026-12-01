@@ -40,11 +40,8 @@ enum Answer {
     FewerThanAsked,
     /// A coordinate past what the stored `f32` format can hold.
     UnholdableCoordinate,
-    /// The service refuses with a status another attempt could answer.
-    Refuses,
-    /// The service refuses the request as sent, with a status every repeat
-    /// would meet again.
-    RefusesTheRequest,
+    /// The service refuses with the supplied status.
+    Refuses(StatusCode),
 }
 
 /// What the mock endpoint recorded about the requests it served.
@@ -103,16 +100,10 @@ async fn embeddings(
     }
     state.recorded.in_flight.fetch_sub(1, Ordering::SeqCst);
 
-    if state.answer == Answer::Refuses {
+    if let Answer::Refuses(status) = state.answer {
         return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error": {"message": "the model is loading"}}).to_string(),
-        );
-    }
-    if state.answer == Answer::RefusesTheRequest {
-        return (
-            StatusCode::BAD_REQUEST,
-            json!({"error": {"message": "this model does not serve that width"}}).to_string(),
+            status,
+            json!({"error": {"message": "the model refused the request"}}).to_string(),
         );
     }
     let mut data: Vec<Value> = (0..inputs)
@@ -144,7 +135,7 @@ async fn embeddings(
                 first["embedding"] = json!(vec![f64::MAX; dimensions]);
             }
         }
-        Answer::InOrder | Answer::Refuses | Answer::RefusesTheRequest => {}
+        Answer::InOrder | Answer::Refuses(_) => {}
     }
     (
         StatusCode::OK,
@@ -250,12 +241,18 @@ async fn a_reversed_response_still_lands_each_vector_on_its_own_input() -> TestR
 
 #[tokio::test]
 async fn a_duplicate_response_index_is_refused() -> TestResult {
-    let (endpoint, _recorded, _state) = serve(Answer::DuplicateIndex, Duration::ZERO).await?;
-    let settings = settings(endpoint, 3);
+    let (endpoint, recorded, _state) = serve(Answer::DuplicateIndex, Duration::ZERO).await?;
+    let mut settings = settings(endpoint, 3);
+    settings.attempts = 3;
     let refused = models(&settings)?
         .embed_documents(texts(3), BatchSchedule::new(8, 1))
         .await;
     assert!(refused.is_err(), "a repeated index must be refused");
+    assert_eq!(
+        recorded.requests.load(Ordering::SeqCst),
+        1,
+        "a repeated index refuses the response without another attempt"
+    );
     Ok(())
 }
 
@@ -301,35 +298,41 @@ async fn a_request_the_service_refuses_is_sent_once() -> TestResult {
     // at once: retrying a rejected width, credential, or model spends the
     // pass's budget on the same refusal and delays the answer the caller is
     // waiting for.
-    let (endpoint, recorded, _state) = serve(Answer::RefusesTheRequest, Duration::ZERO).await?;
-    let mut settings = settings(endpoint, 3);
-    settings.attempts = 3;
-    let refused = models(&settings)?
-        .embed_documents(texts(1), BatchSchedule::new(8, 1))
-        .await;
-    assert!(refused.is_err(), "a refused request must refuse the pass");
-    assert_eq!(
-        recorded.requests.load(Ordering::SeqCst),
-        1,
-        "the status decides, not the fact that an error arrived"
-    );
+    for status in [400, 401, 403, 404, 409, 413, 422, 499] {
+        let answer = Answer::Refuses(StatusCode::from_u16(status)?);
+        let (endpoint, recorded, _state) = serve(answer, Duration::ZERO).await?;
+        let mut settings = settings(endpoint, 3);
+        settings.attempts = 3;
+        let refused = models(&settings)?
+            .embed_documents(texts(1), BatchSchedule::new(8, 1))
+            .await;
+        assert!(refused.is_err(), "status {status} must refuse the pass");
+        assert_eq!(
+            recorded.requests.load(Ordering::SeqCst),
+            1,
+            "status {status} refuses the request as sent"
+        );
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn a_service_refusal_is_retried_up_to_the_attempt_bound() -> TestResult {
-    let (endpoint, recorded, _state) = serve(Answer::Refuses, Duration::ZERO).await?;
-    let mut settings = settings(endpoint, 3);
-    settings.attempts = 3;
-    let refused = models(&settings)?
-        .embed_documents(texts(1), BatchSchedule::new(8, 1))
-        .await;
-    assert!(refused.is_err(), "a refusing service must refuse the pass");
-    assert_eq!(
-        recorded.requests.load(Ordering::SeqCst),
-        3,
-        "the attempt bound is what stops the retry"
-    );
+    for status in [408, 425, 429, 500, 502, 503, 504, 599] {
+        let answer = Answer::Refuses(StatusCode::from_u16(status)?);
+        let (endpoint, recorded, _state) = serve(answer, Duration::ZERO).await?;
+        let mut settings = settings(endpoint, 3);
+        settings.attempts = 3;
+        let refused = models(&settings)?
+            .embed_documents(texts(1), BatchSchedule::new(8, 1))
+            .await;
+        assert!(refused.is_err(), "status {status} must refuse the pass");
+        assert_eq!(
+            recorded.requests.load(Ordering::SeqCst),
+            3,
+            "status {status} must spend the attempt bound"
+        );
+    }
     Ok(())
 }
 
@@ -365,13 +368,19 @@ async fn the_concurrency_bound_limits_the_requests_open_at_once() -> TestResult 
 
 #[tokio::test]
 async fn a_request_past_its_timeout_is_refused() -> TestResult {
-    let (endpoint, _recorded, _state) = serve(Answer::InOrder, Duration::from_millis(400)).await?;
+    let (endpoint, recorded, _state) = serve(Answer::InOrder, Duration::from_millis(400)).await?;
     let mut settings = settings(endpoint, 2);
+    settings.attempts = 3;
     settings.request_timeout = Duration::from_millis(50);
     let refused = models(&settings)?
         .embed_documents(texts(1), BatchSchedule::new(8, 1))
         .await;
     assert!(refused.is_err(), "a request past its timeout must refuse");
+    assert_eq!(
+        recorded.requests.load(Ordering::SeqCst),
+        3,
+        "a request timeout must spend the attempt bound"
+    );
     Ok(())
 }
 
