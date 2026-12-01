@@ -10,7 +10,7 @@
 //! embedded into.
 //!
 //! The OpenAI-compatible arm uses Rig's HTTP transport and provider configuration,
-//! but builds the request body and decodes the response here. Rig 0.45.0 ignores
+//! but builds the request body and decodes the response here. Rig ignores
 //! each response `index` and pairs vectors with inputs positionally
 //! (`src/providers/openai/wire/modality.rs`), so a service answering out of order
 //! would attach every vector to the wrong declaration. Nothing in Rift's
@@ -25,7 +25,7 @@ use data_encoding::HEXLOWER;
 use rig_core::driver::{Exchange, Local, Opened, Opening, Step, Transport};
 use rig_core::embeddings::{Embedding, EmbeddingResponse};
 use rig_core::error::ProviderError;
-use rig_core::http_client::{Error as HttpClientError, HttpClientExt, Request};
+use rig_core::http_client::{HttpClientExt, Request};
 use rig_core::operation::Embedding as EmbeddingOperation;
 use rig_core::providers::openai;
 use rig_core::wire::Capabilities;
@@ -48,16 +48,6 @@ pub const REMOTE_INPUTS_MAX: usize = 2_048;
 const EMBEDDINGS_PATH: &str = "/embeddings";
 /// Characters one embedding-space identity renders as.
 const SPACE_IDENTITY_CHARS: usize = 16;
-/// The status a service answers when it timed the request out itself.
-const REQUEST_TIMEOUT_STATUS: u16 = 408;
-/// The status a service answers when the request arrived before it was ready.
-const TOO_EARLY_STATUS: u16 = 425;
-/// The status a service answers when the caller is over its rate limit.
-const TOO_MANY_REQUESTS_STATUS: u16 = 429;
-/// The first status a service answers its own failures with.
-const SERVER_FAILURE_STATUS_MIN: u16 = 500;
-/// The last status a service answers its own failures with.
-const SERVER_FAILURE_STATUS_MAX: u16 = 599;
 
 /// What a model does to a query before embedding it.
 ///
@@ -738,11 +728,11 @@ impl RiftOpenAiEmbeddingModel {
     async fn request(&self, inputs: &[String]) -> Result<Vec<Vec<f64>>, Box<ProviderError>> {
         let mut attempted = self.attempt(inputs).await;
         let mut remaining = self.attempts.saturating_sub(1);
-        while remaining > 0 && attempted.as_ref().is_err_and(AttemptFailure::is_transient) {
+        while remaining > 0 && attempted.as_ref().is_err_and(|error| error.is_retryable()) {
             attempted = self.attempt(inputs).await;
             remaining -= 1;
         }
-        attempted.map_err(AttemptFailure::into_error)
+        attempted
     }
 
     /// One request and one decode.
@@ -750,13 +740,13 @@ impl RiftOpenAiEmbeddingModel {
     /// A non-success status never reaches a response here: the transport
     /// refuses it first (`rig-reqwest`'s `into_response`), so
     /// the status the retry reads rides on the transport failure.
-    async fn attempt(&self, inputs: &[String]) -> Result<Vec<Vec<f64>>, AttemptFailure> {
+    async fn attempt(&self, inputs: &[String]) -> Result<Vec<Vec<f64>>, Box<ProviderError>> {
         let body = serde_json::to_vec(&EmbeddingRequestBody {
             model: &self.model,
             input: inputs,
             dimensions: self.dimensions,
         })
-        .map_err(|error| AttemptFailure::refused(Box::new(error.into())))?;
+        .map_err(|error| Box::new(ProviderError::from(error)))?;
         let request = Request::post(format!(
             "{}{}",
             self.provider.base_url.trim_end_matches('/'),
@@ -767,91 +757,18 @@ impl RiftOpenAiEmbeddingModel {
             "Authorization",
             format!("Bearer {}", self.provider.api_key.expose()),
         )
-        .body(body)
-        .map_err(|error| AttemptFailure::refused(Box::new(ProviderError::request(error))))?;
+        .body(body.into())
+        .map_err(|error| Box::new(ProviderError::request(error)))?;
         let response = HttpClientExt::send(&self.client, request)
             .await
-            .map_err(|error| AttemptFailure::new(outcome_of(&error), Box::new(error.into())))?;
-        let received: Vec<u8> = response
+            .map_err(|error| Box::new(ProviderError::from(error)))?;
+        let received = response
             .into_body()
             .await
-            .map_err(|error| AttemptFailure::transient(Box::new(error.into())))?;
+            .map_err(|error| Box::new(ProviderError::from(error)))?;
         let decoded: EmbeddingResponseBody = serde_json::from_slice(&received)
-            .map_err(|error| AttemptFailure::refused(Box::new(error.into())))?;
-        placed_by_index(decoded.data, inputs.len()).map_err(AttemptFailure::refused)
-    }
-}
-
-/// What one failed attempt says about trying again.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AttemptOutcome {
-    /// Another attempt could answer differently.
-    Transient,
-    /// The service refuses the request itself, and will answer every repeat
-    /// of it the same way.
-    Refused,
-}
-
-/// One failed attempt: what went wrong, and whether another is worth making.
-#[derive(Debug)]
-struct AttemptFailure {
-    outcome: AttemptOutcome,
-    error: Box<ProviderError>,
-}
-
-impl AttemptFailure {
-    /// Names the outcome and the failure it carries.
-    const fn new(outcome: AttemptOutcome, error: Box<ProviderError>) -> Self {
-        Self { outcome, error }
-    }
-
-    /// A failure another attempt could answer differently.
-    const fn transient(error: Box<ProviderError>) -> Self {
-        Self::new(AttemptOutcome::Transient, error)
-    }
-
-    /// A failure every repeat of this request would meet again.
-    const fn refused(error: Box<ProviderError>) -> Self {
-        Self::new(AttemptOutcome::Refused, error)
-    }
-
-    /// Whether another attempt is worth making.
-    const fn is_transient(&self) -> bool {
-        matches!(self.outcome, AttemptOutcome::Transient)
-    }
-
-    /// The failure this attempt carries.
-    fn into_error(self) -> Box<ProviderError> {
-        self.error
-    }
-}
-
-/// What one transport failure says about trying again.
-///
-/// A failure carrying no status is the request never reaching the service,
-/// which another attempt can answer. A failure carrying one is classified by
-/// [`outcome_of_status`].
-fn outcome_of(error: &HttpClientError) -> AttemptOutcome {
-    match error.non_success_status().map(|status| status.as_u16()) {
-        Some(status) => outcome_of_status(status),
-        None => AttemptOutcome::Transient,
-    }
-}
-
-/// What one response status says about trying again.
-///
-/// The service declares a timeout, a rate limit, and its own failures as
-/// statuses another attempt can answer. Every other status refuses the
-/// request as sent: a malformed body, a rejected credential, a model the
-/// service does not serve, and a width it does not accept all answer the
-/// same way however often they are repeated.
-const fn outcome_of_status(status: u16) -> AttemptOutcome {
-    match status {
-        REQUEST_TIMEOUT_STATUS | TOO_EARLY_STATUS | TOO_MANY_REQUESTS_STATUS => {
-            AttemptOutcome::Transient
-        }
-        SERVER_FAILURE_STATUS_MIN..=SERVER_FAILURE_STATUS_MAX => AttemptOutcome::Transient,
-        _ => AttemptOutcome::Refused,
+            .map_err(|error| Box::new(ProviderError::from(error)))?;
+        placed_by_index(decoded.data, inputs.len())
     }
 }
 
@@ -996,9 +913,9 @@ fn embedding_reply(
 #[cfg(test)]
 mod tests {
     use super::{
-        AttemptOutcome, BatchSchedule, EmbeddingDatum, EmbeddingSpace, HttpClientError,
-        LOCAL_INPUTS_MAX, QueryTransformation, RemoteEmbeddingSettings, RiftOpenAiEmbeddingModel,
-        embed_all, narrowed, outcome_of, outcome_of_status, placed_by_index, stored_coordinate,
+        BatchSchedule, EmbeddingDatum, EmbeddingSpace, LOCAL_INPUTS_MAX, QueryTransformation,
+        RemoteEmbeddingSettings, RiftOpenAiEmbeddingModel, embed_all, narrowed, placed_by_index,
+        stored_coordinate,
     };
     use rift_error::errors;
     use rig_core::driver::{Exchange, Local, Opening, Step, Transport};
@@ -1229,33 +1146,6 @@ mod tests {
             format!("{refused}").contains("1 embeddings for 2 documents"),
             "the refusal names both counts: {refused}"
         );
-    }
-
-    #[test]
-    fn test_a_transport_failure_carrying_no_status_is_tried_again() {
-        assert_eq!(
-            outcome_of(&HttpClientError::NoHeaders),
-            AttemptOutcome::Transient,
-            "a request that never reached the service is worth another attempt"
-        );
-    }
-
-    #[test]
-    fn test_the_status_decides_whether_another_attempt_runs() {
-        for status in [408, 425, 429, 500, 502, 503, 504, 599] {
-            assert_eq!(
-                outcome_of_status(status),
-                AttemptOutcome::Transient,
-                "status {status} is one another attempt can answer"
-            );
-        }
-        for status in [400, 401, 403, 404, 409, 413, 422, 499] {
-            assert_eq!(
-                outcome_of_status(status),
-                AttemptOutcome::Refused,
-                "status {status} refuses the request as sent"
-            );
-        }
     }
 
     #[test]

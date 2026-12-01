@@ -1211,12 +1211,13 @@ error. The docs build exports the registry from `rift-error` as `errors.json`.
 `rift-search` owns the tier. The default runs the encoder in the server's own process, so
 answering a query touches neither the network nor a subprocess.
 
-Every model reaches the tier through one contract:
-[`rig-core`](https://crates.io/crates/rig-core)'s `EmbeddingModel`, pinned at `=0.42.0`. One
-enum holds the concrete pairs the server can run, and each method matches once and hands the
-concrete model to a generic helper, so no boxed model callback and no untyped provider map
-exists. Adding a family changes the loader and its adapter tests. Search, fusion, `SQLite`,
-and MCP keep calling the same method.
+Every model implements [`rig-core`](https://crates.io/crates/rig-core)'s
+`Transport<Local<Embedding>>`; `Model::call` drives each batch. One enum holds the concrete
+pairs the server can run, and each method matches once and hands the concrete model to a
+generic helper.
+
+Adding a family changes the loader and its adapter tests. Search, fusion, `SQLite`, and MCP
+keep calling the same method.
 
 A local model is two handles over one loaded encoder: documents embed through one and queries
 through the other. A BERT retrieval checkpoint prefixes the query with its own instruction and
@@ -1228,18 +1229,19 @@ constructor cannot fail.
 The `openai_compatible` arm builds on the same contract. Rig's client carries the credential
 the `api_key_env` variable named, the configured base URL, and an HTTP client holding the
 configured request timeout. Rift issues the `/embeddings` request and decodes the response
-itself. Rig 0.42.0 parses each response `index` and then zips the response array with the
-input array by position, so a service answering out of order would attach every vector to the
+itself. Rig ignores each response `index` and pairs the response array with the input array
+by position, so a service answering out of order would attach every vector to the
 wrong declaration. Rift's contract makes array order meaningless: the declared `index` decides,
 and a duplicate index, a missing one, or one past the request's own length is refused rather
 than mis-associated. The mock-endpoint suite serves reversed and malformed responses to prove
-it, and makes no external request.
+it, and makes no external request. `ProviderError::is_retryable` decides whether another
+attempt can answer; Rift limits attempts to the configured count.
 
-Batching is Rift's, not the library's. Rig's own batch builder fixes its chunk size to the
-model's `MAX_DOCUMENTS` and derives its own concurrency, so it cannot honor both `batch_inputs`
-and `max_in_flight`. The scheduler here cuts each batch to the lower of `batch_inputs` and what
-the model accepts, runs one local batch at a time, allows at most `max_in_flight` remote
-requests, and returns every completed batch to the input slots it came from.
+Rig's batch builder fixes its chunk size to the model's `max_documents` capability and derives
+its own concurrency, so it cannot honor both `batch_inputs` and `max_in_flight`. The scheduler
+here cuts each batch to the lower of `batch_inputs` and what the model accepts, runs one local
+batch at a time, allows at most `max_in_flight` remote requests, and returns every completed
+batch to the input slots it came from.
 
 The model's own `config.json` decides which of two encoders reads it. A `model_type` of
 `model2vec` is a static model: the weights are one table of vectors, and the encoder embeds
