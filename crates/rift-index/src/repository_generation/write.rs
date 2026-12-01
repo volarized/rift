@@ -274,12 +274,18 @@ impl RepositoryView {
             let mut db = open_connection(&self.store.path, false)?;
             db.pragma_update(None, "cache_size", -WRITE_CACHE_KIB)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            rift_tracing::traced!(
+                component = "index",
+                operation = "index.repository_analyzer_retire",
+                { self.store.retire_other_analyzers(&tx) }
+            )?;
             let result = write(&tx)?;
             rift_tracing::traced!(
                 component = "index",
                 operation = "index.repository_wal_commit",
                 { tx.commit() }
             )?;
+            self.store.committed();
             Ok(result)
         };
         result().map_err(|error: rusqlite::Error| match error {
@@ -299,6 +305,9 @@ impl RepositoryView {
         commit: Option<&str>,
         delta: &Delta<'_>,
     ) -> rusqlite::Result<GenerationHead> {
+        super::register_analyzer(tx, &self.store.analyzer)?;
+        tx.prepare_cached("INSERT OR IGNORE INTO repo_scopes(scope,analyzer) VALUES(?1,?2)")?
+            .execute(params![self.scope, self.store.analyzer])?;
         tx.execute(
             "INSERT INTO repo_generations(scope,parent,revision,git_commit) VALUES(?1,?2,?3,?4)",
             params![self.scope, base, revision, commit],

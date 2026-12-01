@@ -9,7 +9,7 @@ use std::time::Duration;
 use rift_core::FileDigest;
 use rift_error::RiftError;
 use rift_syntax::{SYNTAX_FACTS_BYTES_MAX, SyntaxFacts, SyntaxLimits, SyntaxProvider};
-use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Transaction, params};
 use sha2::{Digest as _, Sha256};
 
 use crate::DatabaseName;
@@ -24,12 +24,14 @@ type Key = [u8; 32];
 #[derive(Debug)]
 pub(crate) struct RepositoryContent {
     pub(crate) path: PathBuf,
-    analyzer: String,
+    pub(crate) analyzer: String,
     pub(crate) reader: Mutex<Connection>,
     pending: Mutex<BTreeMap<Key, Weak<SyntaxFacts>>>,
     pub(crate) writer: Mutex<()>,
     syntax_flush: Mutex<()>,
     scheduled: AtomicBool,
+    /// Set once a write of this handle commits; that write retired other analyzer revisions.
+    retired: AtomicBool,
 }
 
 impl RepositoryContent {
@@ -38,6 +40,12 @@ impl RepositoryContent {
     }
 
     pub(crate) fn open(path: PathBuf) -> Result<Self, RiftError> {
+        Self::open_as(path, rift_analysis::analyzer_digest())
+    }
+
+    /// Opens the store for the analyzer revision `analyzer`, which keys its syntax facts and
+    /// generation scopes.
+    pub(crate) fn open_as(path: PathBuf, analyzer: String) -> Result<Self, RiftError> {
         let opened = || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -57,13 +65,40 @@ impl RepositoryContent {
         let reader = opened().map_err(|source| storage_error(&path, "open", source))?;
         Ok(Self {
             path,
-            analyzer: rift_analysis::analyzer_digest(),
+            analyzer,
             reader: Mutex::new(reader),
             pending: Mutex::default(),
             writer: Mutex::default(),
             syntax_flush: Mutex::default(),
             scheduled: AtomicBool::default(),
+            retired: AtomicBool::default(),
         })
+    }
+
+    /// Runs in the transaction of this handle's first write, before that write. Unless this
+    /// analyzer revision alone wrote the file, deletes the syntax facts and generation scopes of
+    /// every other revision, so the write reuses their pages instead of growing the file.
+    ///
+    /// Later writes of the handle skip it: a server of another revision that keeps running
+    /// writes its scope again, and retiring it on every write would make both servers
+    /// write full seeds in turn. `rift index compact` retires such a scope.
+    pub(crate) fn retire_other_analyzers(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
+        if self.retired.load(Ordering::Acquire)
+            || crate::repository_generation::sole_analyzer(tx, &self.analyzer)?
+        {
+            return Ok(());
+        }
+        tx.execute(
+            "DELETE FROM source_syntax WHERE analyzer!=?1",
+            [&self.analyzer],
+        )?;
+        crate::repository_generation::retire(tx, &self.analyzer)?;
+        crate::repository_generation::release_unreferenced(tx)
+    }
+
+    /// Records that a write of this handle committed, with the retirement it ran.
+    pub(crate) fn committed(&self) {
+        self.retired.store(true, Ordering::Release);
     }
 
     fn key(
@@ -207,6 +242,8 @@ impl RepositoryContent {
                     // Only the database write competes with generation publication.
                     let _turn = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
                     let transaction = connection.transaction()?;
+                    self.retire_other_analyzers(&transaction)?;
+                    crate::repository_generation::register_analyzer(&transaction, &self.analyzer)?;
                     {
                         let mut insert = transaction.prepare_cached(
                             "INSERT INTO source_syntax(key, analyzer, facts) VALUES (?1, ?2, ?3)
@@ -218,6 +255,7 @@ impl RepositoryContent {
                         }
                     }
                     transaction.commit()?;
+                    self.committed();
                 }
                 let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
                 for (key, facts) in batch {
@@ -235,15 +273,13 @@ impl RepositoryContent {
     }
 
     pub(crate) fn compact(path: &Path, common_directory: &Path) -> Result<(), RiftError> {
+        let analyzer = rift_analysis::analyzer_digest();
         let mut connection = open_connection(path, false)
             .map_err(|source| storage_error(path, "compact", source))?;
         connection
-            .execute(
-                "DELETE FROM source_syntax WHERE analyzer != ?1",
-                [rift_analysis::analyzer_digest()],
-            )
+            .execute("DELETE FROM source_syntax WHERE analyzer!=?1", [&analyzer])
             .map_err(|source| storage_error(path, "compact", source))?;
-        crate::repository_generation::compact(&mut connection, common_directory)
+        crate::repository_generation::compact(&mut connection, common_directory, &analyzer)
             .map_err(|source| storage_error(path, "compact generations", source))?;
         reclaim_free_pages(&connection)
             .map_err(|source| storage_error(path, "reclaim free pages", source))?;

@@ -164,7 +164,8 @@ fn column_tokens(bytes: &[u8]) -> rusqlite::Result<i64> {
     Ok(total)
 }
 
-pub(crate) fn compact(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+/// Deletes projections no generation path references, with their documents and postings.
+pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "DELETE FROM repo_lexical_projections WHERE id NOT IN
             (SELECT lexical FROM repo_paths WHERE lexical IS NOT NULL);
@@ -176,8 +177,14 @@ pub(crate) fn compact(tx: &Transaction<'_>) -> rusqlite::Result<()> {
                 (SELECT 1 FROM repo_lexical_projections p WHERE p.id=d.projection));
         DELETE FROM repo_lexical_documents WHERE NOT EXISTS
             (SELECT 1 FROM repo_lexical_projections p
-             WHERE p.id=repo_lexical_documents.projection);
-        INSERT INTO repo_lexical_fts(repo_lexical_fts) VALUES('optimize');
+             WHERE p.id=repo_lexical_documents.projection);",
+    )
+}
+
+/// Merges the segments of both full-text indexes.
+pub(crate) fn optimize(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "INSERT INTO repo_lexical_fts(repo_lexical_fts) VALUES('optimize');
         INSERT INTO repo_lexical_trigram(repo_lexical_trigram) VALUES('optimize');",
     )
 }

@@ -410,6 +410,218 @@ fn compaction_returns_freed_pages_to_the_file_system() -> TestResult {
     Ok(())
 }
 
+/// The store and checkout location of the repository at `root`, opened per analyzer revision.
+struct Revisions {
+    store: std::path::PathBuf,
+    location: super::Location,
+    paths: Vec<ProjectPath>,
+}
+
+impl Revisions {
+    fn new(root: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let repository = rift_history::Repository::open(root)?;
+        Ok(Self {
+            store: crate::repository_content::RepositoryContent::path(
+                repository.common_directory(),
+            ),
+            location: super::Location::new(&repository),
+            paths: (0..64)
+                .map(|file| ProjectPath::new(format!("src/{file}.rs")))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Opens the view of analyzer revision `analyzer` and publishes one commit seed and one
+    /// checkout generation over it. Sources are equal across revisions; semantic facts differ.
+    fn seed(
+        &self,
+        analyzer: &str,
+    ) -> Result<(RepositoryView, GenerationHead), Box<dyn std::error::Error>> {
+        let content = crate::repository_content::RepositoryContent::open_as(
+            self.store.clone(),
+            analyzer.to_owned(),
+        )?;
+        let view = RepositoryView::open(
+            std::sync::Arc::new(content),
+            &self.location,
+            &SymbolOwner::Local,
+            "p",
+        )?;
+        let sources = self
+            .paths
+            .iter()
+            .map(|path| format!("fn {}() {{}}\n", path.as_str().len()).repeat(256))
+            .collect::<Vec<_>>();
+        let facts = self
+            .paths
+            .iter()
+            .map(|path| format!("{analyzer}{}", path.as_str()).repeat(64))
+            .collect::<Vec<_>>();
+        let changes = self
+            .paths
+            .iter()
+            .zip(&sources)
+            .zip(&facts)
+            .map(|((path, source), facts)| GenerationChange {
+                path,
+                file: Some(GenerationFile {
+                    semantic: Some(facts.as_bytes()),
+                    ..GenerationFile::source(source, false)
+                }),
+            })
+            .collect::<Vec<_>>();
+        let commit = view.publish_commit("base", None, &changes)?;
+        let head = published(view.publish(
+            None,
+            Some(commit.id),
+            "tree",
+            None,
+            &[put(&self.paths[0], analyzer)],
+        )?);
+        Ok((view, head))
+    }
+}
+
+fn pages(path: &Path) -> Result<i64, rusqlite::Error> {
+    Connection::open(path)?.pragma_query_value(None, "page_count", |row| row.get(0))
+}
+
+fn rows(db: &Connection, table: &str) -> Result<i64, rusqlite::Error> {
+    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+}
+
+#[test]
+fn a_new_analyzer_revision_retires_earlier_scopes_and_reuses_their_pages() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let revisions = Revisions::new(tmp.path())?;
+    let current = rift_analysis::analyzer_digest();
+    let analyzers = [
+        "0".repeat(current.len()),
+        "1".repeat(current.len()),
+        current,
+    ];
+
+    let empty = {
+        let content = crate::repository_content::RepositoryContent::open_as(
+            revisions.store.clone(),
+            analyzers[0].clone(),
+        )?;
+        drop(content);
+        pages(&revisions.store)?
+    };
+    let (mut earlier, _) = revisions.seed(&analyzers[0])?;
+    let seeded = pages(&revisions.store)?;
+    let db = Connection::open(&revisions.store)?;
+    let seed_rows = [
+        rows(&db, "repo_generations")?,
+        rows(&db, "repo_paths")?,
+        rows(&db, "repo_semantic")?,
+        rows(&db, "repo_payloads")?,
+    ];
+    assert!(
+        seeded > empty,
+        "{seeded} pages after a seed, {empty} before"
+    );
+
+    for analyzer in &analyzers[1..] {
+        db.execute(
+            "INSERT INTO source_syntax(key,analyzer,facts) VALUES(randomblob(32),?1,x'00')",
+            [&earlier.store.analyzer],
+        )?;
+        let (view, head) = revisions.seed(analyzer)?;
+        assert_eq!(view.head()?, Some(head));
+        assert_eq!(
+            earlier.head()?,
+            None,
+            "the earlier revision's checkout view is retired"
+        );
+        assert_eq!(
+            earlier.commit("base")?,
+            None,
+            "its retained commit is retired"
+        );
+        assert_eq!(
+            [
+                rows(&db, "repo_generations")?,
+                rows(&db, "repo_paths")?,
+                rows(&db, "repo_semantic")?,
+                rows(&db, "repo_payloads")?,
+            ],
+            seed_rows,
+            "one revision's rows remain"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM repo_generations WHERE scope!=?1",
+                [view.scope],
+                |row| row.get::<_, i64>(0)
+            )?,
+            0
+        );
+        assert_eq!(
+            rows(&db, "source_syntax")?,
+            0,
+            "syntax facts of the earlier revision"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT group_concat(analyzer) FROM repo_analyzers",
+                [],
+                |row| row.get::<_, String>(0)
+            )?,
+            *analyzer
+        );
+        let grown = pages(&revisions.store)? - seeded;
+        assert!(
+            grown * 4 < seeded - empty,
+            "revision {analyzer} grew the store by {grown} pages; one seed takes {}",
+            seeded - empty
+        );
+        earlier = view;
+    }
+    Ok(())
+}
+
+#[test]
+fn compaction_retires_a_scope_an_earlier_revision_wrote_after_its_retirement() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let revisions = Revisions::new(tmp.path())?;
+    let current = rift_analysis::analyzer_digest();
+    let (earlier, _) = revisions.seed(&"0".repeat(current.len()))?;
+    let (view, head) = revisions.seed(&current)?;
+    let retired = pages(&revisions.store)?;
+
+    // A server of the earlier revision that keeps running seeds its scope again. Its first
+    // write already committed, so it leaves the current revision's scope in place.
+    let again = earlier.publish_commit("base", None, &[put(&revisions.paths[0], "again")])?;
+    assert_eq!(earlier.commit("base")?, Some(again));
+    assert_eq!(view.head()?, Some(head.clone()));
+
+    assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
+    assert_eq!(earlier.commit("base")?, None);
+    assert_eq!(view.head()?, Some(head));
+    assert_eq!(
+        view.commit("base")?.map(|commit| commit.revision),
+        Some("base".to_owned())
+    );
+    let db = Connection::open(&revisions.store)?;
+    assert_eq!(
+        db.query_row(
+            "SELECT group_concat(analyzer) FROM repo_analyzers",
+            [],
+            |row| row.get::<_, String>(0)
+        )?,
+        current
+    );
+    assert_eq!(rows(&db, "repo_scopes")?, 1);
+    assert!(pages(&revisions.store)? <= retired);
+    Ok(())
+}
+
 #[test]
 fn semantic_lookup_shares_committed_candidates_only_within_the_same_project_and_policy()
 -> TestResult {
