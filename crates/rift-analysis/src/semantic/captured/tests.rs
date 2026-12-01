@@ -1323,6 +1323,61 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
 }
 
 #[test]
+fn carried_rust_namespaces_past_their_recorded_work_resolve_without_the_carry() {
+    let lib = source_file(
+        "src/lib.rs",
+        "mod helper; pub fn start() { helper::ready(); }",
+    );
+    let helper = source_file("src/helper.rs", "pub fn ready() { inner(); } fn inner() {}");
+    let before = source_file("index.ts", "export function initial() {}");
+    let after = source_file("index.ts", "export function updated() {}");
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname = 'first'\nversion = '0.1.0'",
+    )];
+    let mut first = project_with_metadata(&[&lib, &helper, &before], &metadata, 1, None);
+    // `src/lib.rs` runs again and builds the namespaces, which cannot fit no work.
+    let held = Arc::get_mut(
+        first
+            .static_resolution
+            .replay
+            .as_mut()
+            .expect("captured replay"),
+    )
+    .expect("unshared replay");
+    held.saturate_without("src/lib.rs");
+    held.record_no_rust_namespace_work();
+    let warm = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, Some(&first));
+    let cold = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, None);
+    assert_eq!(warm.graph().records(), cold.graph().records());
+    assert_eq!(
+        warm.edges().edges().collect::<Vec<_>>(),
+        cold.edges().edges().collect::<Vec<_>>()
+    );
+    assert_eq!(static_outputs(&warm), static_outputs(&cold));
+    assert!(
+        static_outputs(&warm).contains("ready"),
+        "resolved Rust calls"
+    );
+    let replay = warm
+        .static_resolution
+        .replay
+        .as_deref()
+        .expect("retained replay inputs");
+    // The publication kept nothing of the earlier one.
+    assert!(
+        !replay.carries_rust_late_from(
+            first
+                .static_resolution
+                .replay
+                .as_deref()
+                .expect("captured replay")
+        )
+    );
+}
+
+#[test]
 fn carried_rust_namespaces_are_built_when_a_rust_file_pass_runs_again() {
     let lib = source_file(
         "src/lib.rs",

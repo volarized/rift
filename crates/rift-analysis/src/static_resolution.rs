@@ -417,18 +417,40 @@ fn resolve_reusing_from(
     {
         return resolve(graph, documents, shared, namespace, work_max);
     }
-    resolve_by_prepared(
-        graph,
-        (documents, shared),
-        namespace,
-        work_max,
-        previous,
-        |index, work, resolution| {
-            let replay =
-                replay::Replay::new(index, namespace, shared.is_empty(), previous, artifacts);
-            index.resolve_files_using(FileWork::CAPTURED, work, resolution, Some(replay));
-        },
-    )
+    let resolve_from = |previous: Option<&StaticReplay>| {
+        resolve_by_prepared(
+            graph,
+            (documents, shared),
+            namespace,
+            work_max,
+            previous,
+            |index, work, resolution| {
+                let replay =
+                    replay::Replay::new(index, namespace, shared.is_empty(), previous, artifacts);
+                index.resolve_files_using(FileWork::CAPTURED, work, resolution, Some(replay));
+            },
+        )
+    };
+    match resolve_from(previous) {
+        (resolution, RustCarry::Fit) => resolution,
+        // The pass read namespaces that are not the earlier ones, so nothing it carried
+        // holds: the same sources resolve again with no earlier publication.
+        (_, RustCarry::Unfit) => {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.static_resolution",
+                "Carried Rust namespaces did not fit their recorded work; resolving without the previous publication"
+            );
+            resolve_from(None).0
+        }
+    }
+}
+
+/// Whether Rust namespaces built on first use fit the work their earlier build recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RustCarry {
+    Fit,
+    Unfit,
 }
 
 /// Runs one static pass whose files `files` resolves against the built index.
@@ -442,7 +464,7 @@ fn resolve_by<'source>(
     work_max: usize,
     files: impl FnOnce(&Index<'source>, &mut Work, &mut StaticResolution),
 ) -> StaticResolution {
-    resolve_by_prepared(graph, documents, namespace, work_max, None, files)
+    resolve_by_prepared(graph, documents, namespace, work_max, None, files).0
 }
 
 fn resolve_by_prepared<'source>(
@@ -455,7 +477,7 @@ fn resolve_by_prepared<'source>(
     work_max: usize,
     previous: Option<&StaticReplay>,
     files: impl FnOnce(&Index<'source>, &mut Work, &mut StaticResolution),
-) -> StaticResolution {
+) -> (StaticResolution, RustCarry) {
     let mut edge_calls: BTreeMap<_, _> = documents
         .0
         .iter()
@@ -476,12 +498,13 @@ fn resolve_by_prepared<'source>(
         for coverage in edge_calls.values_mut() {
             coverage.unavailable = true;
         }
-        return StaticResolution {
+        let unavailable = StaticResolution {
             exhausted: work.exhausted,
             ended: true,
             edge_calls,
             ..StaticResolution::default()
         };
+        return (unavailable, RustCarry::Fit);
     };
     let mut resolution = StaticResolution {
         unavailable_sources: index.unavailable_sources,
@@ -495,7 +518,7 @@ fn resolve_by_prepared<'source>(
             files(&index, &mut work, &mut resolution);
         }
     );
-    rift_tracing::traced!(
+    let resolution = rift_tracing::traced!(
         component = "analysis",
         operation = "analysis.static_late",
         {
@@ -508,7 +531,16 @@ fn resolve_by_prepared<'source>(
                 resolution,
             )
         }
-    )
+    );
+    let carry = if index
+        .rust_carry_unfit
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        RustCarry::Unfit
+    } else {
+        RustCarry::Fit
+    };
+    (resolution, carry)
 }
 
 fn resolve_late<'source>(
@@ -2436,6 +2468,9 @@ struct Index<'source> {
     /// Whether an earlier publication over the same Rust selection, configuration and
     /// graph units carries the Rust results.
     rust_carried: bool,
+    /// Set when a namespace build on first use did not fit its recorded work. The pass
+    /// that read those namespaces is then resolved again without its carry.
+    rust_carry_unfit: std::sync::atomic::AtomicBool,
     javascript: javascript::PackageModes<'source>,
     owners: external::Owners<'source>,
     edge_python: python_edges::EdgePythonModules,
@@ -2610,6 +2645,7 @@ impl<'source> Index<'source> {
             rust_prior: rust.prior,
             rust_namespace_used: rust.used,
             rust_carried: rust.carried,
+            rust_carry_unfit: std::sync::atomic::AtomicBool::new(false),
             javascript,
             owners,
             edge_python,
@@ -2671,10 +2707,10 @@ impl<'source> Index<'source> {
                     )
                 }
             );
-            debug_assert!(
-                built.is_some() && !work.exhausted,
-                "carried Rust namespaces fit their recorded work"
-            );
+            if built.is_none() || work.exhausted {
+                self.rust_carry_unfit
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             built.unwrap_or_default()
         })
     }

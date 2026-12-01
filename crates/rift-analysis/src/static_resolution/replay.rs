@@ -1943,6 +1943,12 @@ impl StaticReplay {
                 })
     }
 
+    /// Records no work for the Rust namespaces, so a build on first use cannot fit it.
+    #[cfg(test)]
+    pub(crate) fn record_no_rust_namespace_work(&mut self) {
+        self.rust_namespace_used = Some(0);
+    }
+
     #[cfg(test)]
     pub(crate) fn saturate_without(&mut self, path: &str) {
         assert!(self.entries.remove(path).is_some());
