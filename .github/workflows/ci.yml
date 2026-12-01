@@ -24,6 +24,7 @@ env:
 
 # The job budget: GitHub's Free plan runs 20 jobs at once, 5 of them on macOS.
 # A run starts at most 14: 12 test jobs (4 on macOS), `lint`, and `generate`.
+# A push to `main` adds the three `deps` jobs, one of them on macOS.
 jobs:
   # Whether the Rust jobs run. A pull request that changes only files under
   # `docs/` and Markdown files at the repository root runs `generate`, `docs`,
@@ -185,17 +186,6 @@ jobs:
       - name: Dependency policy
         timeout-minutes: 1
         run: just audit
-      # The macOS test groups save no cache of their own (see `test-linux`), and
-      # the registry above is keyed to Linux. This copy holds the same downloads
-      # under paths the two systems share, so the macOS groups restore it.
-      - uses: actions/cache/save@v6.1.0
-        if: ${{ github.ref == 'refs/heads/main' }}
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-downloads-${{ hashFiles('Cargo.lock') }}
       - name: Report the build cache
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --show-stats
@@ -309,6 +299,64 @@ jobs:
   # holds every package no other group names. No job waits for another job's
   # build. Linux builds under coverage and writes the group's report.
   #
+  # Each system's Cargo registry and Git dependencies. `cargo fetch` downloads
+  # them and runs no build script and no other third-party code, so this job is
+  # the one that saves them; the test groups only restore. It runs on a push to
+  # `main` and ends at once when the lockfile's downloads are already saved.
+  deps:
+    name: deps (${{ matrix.name }})
+    if: ${{ github.event_name == 'push' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-24.04
+            home: ~/.cargo
+          - name: macos
+            os: macos-15
+            home: ~/.cargo
+          - name: windows
+            os: windows-2025
+            home: D:/cargo-home
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - id: saved
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            ${{ matrix.home }}/registry/index
+            ${{ matrix.home }}/registry/cache
+            ${{ matrix.home }}/git/db
+          key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          lookup-only: true
+      # Long paths for Ruff's snapshot files, and the Cargo home `test-windows` reads.
+      - name: Prepare Windows
+        if: ${{ steps.saved.outputs.cache-hit != 'true' && runner.os == 'Windows' }}
+        run: |
+          git config --global core.longpaths true
+          echo "CARGO_HOME=${{ matrix.home }}" >> "$GITHUB_ENV"
+      - name: Fetch dependencies
+        if: ${{ steps.saved.outputs.cache-hit != 'true' }}
+        run: |
+          rustup toolchain install 1.98 --profile minimal
+          cargo fetch --locked
+      - uses: actions/cache/save@v6.1.0
+        if: ${{ steps.saved.outputs.cache-hit != 'true' }}
+        with:
+          path: |
+            ${{ matrix.home }}/registry/index
+            ${{ matrix.home }}/registry/cache
+            ${{ matrix.home }}/git/db
+          key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
   # The live suites drive real language engines: rust-analyzer, the TypeScript
   # server Bun installs from the fixture's lockfile, and the model hub the vector
   # ranking reads. What they exercise is the engine integration, and any pull
@@ -338,11 +386,15 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: Swatinem/rust-cache@v2.9.3
+      # The downloads `deps` saved on `main`; a miss downloads them.
+      - uses: actions/cache/restore@v6.1.0
         with:
-          shared-key: lint
-          cache-targets: false
-          save-if: false
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: deps-${{ runner.os }}-
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
@@ -447,15 +499,15 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      # The downloads `lint` saved on `main`; a miss downloads them.
+      # The downloads `deps` saved on `main`; a miss downloads them.
       - uses: actions/cache/restore@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-downloads-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-downloads-
+          key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: deps-${{ runner.os }}-
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
@@ -543,6 +595,8 @@ jobs:
       GROUP: ${{ matrix.group }}
       RUSTFLAGS: -C link-arg=/Brepro
       RIFT_UPDATE_TEST_BINARY: ${{ github.workspace }}/target/debug/rift.exe
+      # Cargo's downloads and unpacked sources live on the runner's `D:` drive.
+      CARGO_HOME: D:/cargo-home
       # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values
       # from capturing one.
       RUST_BACKTRACE: 1
@@ -554,12 +608,15 @@ jobs:
       # Cargo's libgit2 checkout needs this for Ruff's snapshot paths.
       - name: Enable long Git paths
         run: git config --global core.longpaths true
-      # The release workflow restores this registry for its Windows x86-64 build.
-      - uses: Swatinem/rust-cache@v2.9.3
+      # The downloads `deps` saved on `main`; a miss downloads them.
+      - uses: actions/cache/restore@v6.1.0
         with:
-          shared-key: native-x86_64-pc-windows-msvc
-          cache-targets: false
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.group == 'cli' }}
+          path: |
+            D:/cargo-home/registry/index
+            D:/cargo-home/registry/cache
+            D:/cargo-home/git/db
+          key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: deps-${{ runner.os }}-
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
@@ -753,11 +810,13 @@ jobs:
   # The required check: the `main` ruleset requires `gate`. A job whose
   # dependency failed is skipped, and a skipped job reports success to a required
   # check, so this job runs under `always()` and refuses any result other than
-  # `success`. The one exception: a job `changes` turned off for a
-  # documentation-only pull request may be skipped.
+  # `success`. Two exceptions: a job `changes` turned off for a
+  # documentation-only pull request may be skipped, and so may `deps` on a
+  # pull request, where it never runs.
   gate:
     needs:
       - changes
+      - deps
       - docs
       - generate
       - lint
@@ -774,12 +833,14 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           RUST: ${{ needs.changes.outputs.rust }}
+          EVENT: ${{ github.event_name }}
         run: |
           filtered='["lint","test-linux","test-macos","test-windows","coverage","artifact"]'
-          failed=$(jq -r --arg rust "$RUST" --argjson filtered "$filtered" '
+          failed=$(jq -r --arg rust "$RUST" --arg event "$EVENT" --argjson filtered "$filtered" '
             to_entries[]
             | select(.value.result != "success")
             | select(($rust == "false" and .value.result == "skipped" and (.key | IN($filtered[]))) | not)
+            | select(($event != "push" and .value.result == "skipped" and .key == "deps") | not)
             | "\(.key): \(.value.result)"' <<< "$NEEDS")
           if [ -n "$failed" ]; then
             echo "$failed"

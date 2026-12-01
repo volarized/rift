@@ -200,11 +200,12 @@ class TestGroup(StrEnum):
 
 # `server` holds every workspace package no other group names, so a new crate is
 # tested without an edit here. The `election` test group runs `rift`'s server and
-# proxy suites one at a time, so `cli` holds `rift` alone.
+# proxy suites one at a time, which leaves the job's other test threads idle;
+# `rift-index` runs on them.
 GROUP_PACKAGES: dict[TestGroup, tuple[str, ...]] = {
     TestGroup.MCP: ("rift-mcp",),
     TestGroup.ANALYSIS: ("rift-analysis", "rift-syntax", "rift-search", "rift-ranking"),
-    TestGroup.CLI: ("rift",),
+    TestGroup.CLI: ("rift", "rift-index"),
 }
 
 
@@ -213,11 +214,11 @@ def group_packages(group: TestGroup, workspace: Sequence[str]) -> list[str]:
 
     >>> workspace = ["rift", "rift-analysis", "rift-index", "rift-mcp", "rift-ranking", "rift-search", "rift-syntax", "xtask"]
     >>> [group_packages(group, workspace) for group in TestGroup]
-    [['rift-mcp'], ['rift-analysis', 'rift-syntax', 'rift-search', 'rift-ranking'], ['rift'], ['rift-index', 'xtask']]
+    [['rift-mcp'], ['rift-analysis', 'rift-syntax', 'rift-search', 'rift-ranking'], ['rift', 'rift-index'], ['xtask']]
     >>> group_packages(TestGroup.CLI, ["rift-mcp"])
     Traceback (most recent call last):
     ...
-    ValueError: test groups name packages outside the workspace: rift, rift-analysis, rift-ranking, rift-search, rift-syntax
+    ValueError: test groups name packages outside the workspace: rift, rift-analysis, rift-index, rift-ranking, rift-search, rift-syntax
     """
     named = [package for packages in GROUP_PACKAGES.values() for package in packages]
     unknown = sorted(set(named) - set(workspace))
