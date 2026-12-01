@@ -10,6 +10,10 @@ use std::fmt::Write as _;
 use std::io::{self, IsTerminal as _, Write as _};
 
 use anstyle::{AnsiColor, Style};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+
+/// Redraw interval of a spinner standing for a running stage.
+pub(crate) const SPINNER_TICK: std::time::Duration = std::time::Duration::from_millis(80);
 
 /// When color applies, as `--color` spells it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -497,6 +501,23 @@ impl Output {
         }
     }
 
+    /// Draws `line` with a spinner after it on stderr until the returned [`Spinner`] drops,
+    /// which clears it. Draws nothing where stderr cannot redraw, under `--quiet`, or under
+    /// `--json`.
+    pub(crate) fn spinner(&self, line: &StatusLine) -> Spinner {
+        if !self.stderr.redraw || self.stderr.verbosity == Verbosity::Quiet {
+            return Spinner { drawn: None };
+        }
+        let drawn = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr())
+            .with_style(
+                ProgressStyle::with_template("{msg} {spinner}")
+                    .unwrap_or_else(|_| ProgressStyle::default_spinner()),
+            )
+            .with_message(line.render(self.stderr));
+        drawn.enable_steady_tick(SPINNER_TICK);
+        Spinner { drawn: Some(drawn) }
+    }
+
     /// Writes `text` to `stream` as is; ANSI bytes are stripped when color is off.
     pub(crate) fn write_text(&self, stream: Stream, text: &str) {
         let choice = if self.style(stream).color {
@@ -519,6 +540,20 @@ impl Output {
                     .and_then(|()| writer.flush())
             }
         };
+    }
+}
+
+/// A spinner line on stderr, cleared when dropped.
+#[derive(Debug)]
+pub(crate) struct Spinner {
+    drawn: Option<ProgressBar>,
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        if let Some(drawn) = self.drawn.take() {
+            drawn.finish_and_clear();
+        }
     }
 }
 

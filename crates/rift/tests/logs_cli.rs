@@ -764,6 +764,30 @@ async fn stopped_logs_ignore_invalid_configuration_and_a_held_election() -> Test
         !before.stdout.is_empty(),
         "the stopped server left persisted diagnostics"
     );
+    let json = run_rift(root, &["server", "logs", "--json"]).await?;
+    require_success(&json, "stopped logs as JSON Lines")?;
+    let documents = String::from_utf8(json.stdout)?;
+    let records: Vec<serde_json::Value> = documents
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert!(
+        !records.is_empty(),
+        "one JSON object per record: {documents}"
+    );
+    for record in &records {
+        for member in [
+            "recorded_at",
+            "level",
+            "target",
+            "component",
+            "operation",
+            "message",
+        ] {
+            assert!(record[member].is_string(), "{member} in {record}");
+        }
+        assert!(record["fields"].is_object(), "{record}");
+    }
     std::fs::write(root.join("rift.toml"), "[invalid configuration")?;
     let guard = rift_mcp::claim(root)?;
     let after = run_rift(root, &["server", "logs"]).await?;

@@ -348,6 +348,9 @@ impl CliError {
         if style.verbosity == Verbosity::Verbose {
             lines.push(StatusLine::bare().styled(Role::Muted, format!("  slug: {}", self.slug())));
         }
+        if terminal && let Some(hint) = error_hint(&code) {
+            lines.push(hint);
+        }
         lines
     }
 
@@ -392,6 +395,16 @@ struct ErrorFields {
     causes: Vec<String>,
 }
 
+/// The follow-up command a terminal reads after a failure with `code`, when one helps.
+fn error_hint(code: &str) -> Option<StatusLine> {
+    match code {
+        "server_start_failed" | "server_start_timed_out" | "server_stop_failed" => {
+            Some(StatusLine::new(Glyph::Hint).command("rift server logs --level error --tail 20"))
+        }
+        _ => None,
+    }
+}
+
 /// Writes a completed command's outcome on stdout in the selected format.
 fn report(output: &Output, path: &str, outcome: &CliOutcome) {
     match outcome {
@@ -399,7 +412,7 @@ fn report(output: &Output, path: &str, outcome: &CliOutcome) {
         CliOutcome::Steer(steer) => output.write_text(Stream::Stdout, &format!("{steer}\n")),
         CliOutcome::Config(outcome) => output.report(path, &Interim(outcome)),
         CliOutcome::Index(outcome) => output.report(path, &Interim(outcome)),
-        CliOutcome::Server(outcome) => output.report(path, &Interim(outcome)),
+        CliOutcome::Server(outcome) => output.report(path, outcome),
         CliOutcome::Update(outcome) => output.report(path, &Interim(outcome)),
         CliOutcome::Install(outcome) => output.report(path, &Interim(outcome)),
     }
@@ -555,7 +568,6 @@ async fn run(
     retention_records: u64,
     export: rift_tracing::OtlpExport,
 ) -> Result<Option<CliOutcome>, CliError> {
-    let _ = output;
     match cli.command {
         None => Ok(None),
         Some(CliCommand::Config { command }) => {
@@ -587,7 +599,7 @@ async fn run(
             .map(Some)
             .map_err(CliError::Index),
         Some(CliCommand::Server { command }) => {
-            server::run(command, drain, retention_records, export)
+            server::run(command, drain, retention_records, export, &output)
                 .await
                 .map(|outcome| outcome.map(CliOutcome::Server))
                 .map_err(CliError::Server)
@@ -1229,6 +1241,25 @@ mod tests {
         assert_eq!(
             lines.last().map(|line| line.render(verbose)).as_deref(),
             Some("  slug: rift.cli.server_stop_timed_out")
+        );
+        assert_eq!(error.lines(super::OutputStyle::plain()).len(), 1);
+    }
+
+    #[test]
+    fn a_server_failure_hints_at_its_error_records_on_a_terminal_alone() {
+        let error = CliError::Server(
+            rift_error::errors::cli::server_stop_timed_out()
+                .waited(std::time::Duration::ZERO)
+                .error(),
+        );
+        let terminal = super::OutputStyle {
+            terminal: true,
+            ..super::OutputStyle::plain()
+        };
+        let lines = error.lines(terminal);
+        assert_eq!(
+            lines.last().map(|line| line.render(terminal)).as_deref(),
+            Some("💡 rift server logs --level error --tail 20")
         );
         assert_eq!(error.lines(super::OutputStyle::plain()).len(), 1);
     }
