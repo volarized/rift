@@ -1,8 +1,10 @@
 //! `Span`: the context an operation runs in, held by Rift code without the backend type.
 
 use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
-use tracing::instrument::Instrument as _;
+use tracing::instrument::{Instrument as _, Instrumented};
 use tracing::span::Id;
 
 /// The context an operation runs in: a parent for later work, and fields set after opening.
@@ -35,12 +37,64 @@ impl Span {
         self.0.in_scope(work)
     }
 
-    /// Attaches this span to `work`, entering it for each poll and for the drop of `work`.
+    /// Attaches this span to `work`: for each poll and for the drop of `work`, the span's
+    /// dispatcher is current and the span is entered.
     ///
     /// The span is never held entered across a suspension, so a multi-threaded
-    /// runtime can resume `work` on another thread.
+    /// runtime can resume `work` on another thread. The spans `work` opens, and the close
+    /// of each, reach the dispatcher this span opened under, whichever is the thread's
+    /// default when `work` resumes. The poll that completes `work` drops it with this span.
     pub fn instrument<Work: Future>(self, work: Work) -> impl Future<Output = Work::Output> {
-        work.instrument(self.0)
+        InSpan {
+            stage: Attached::Running {
+                work: work.instrument(self.0),
+            },
+        }
+    }
+}
+
+pin_project_lite::pin_project! {
+    /// Work running under its span, or done: the work and its span drop together.
+    #[project = AttachedProjection]
+    enum Attached<Work> {
+        Running { #[pin] work: Instrumented<Work> },
+        Spent,
+    }
+}
+
+pin_project_lite::pin_project! {
+    /// The future [`Span::instrument`] returns.
+    ///
+    /// The registry closes a span's parent through the current dispatcher when it releases
+    /// the span, so the work polls and drops under the dispatcher its span opened under.
+    struct InSpan<Work> {
+        #[pin]
+        stage: Attached<Work>,
+    }
+
+    impl<Work> PinnedDrop for InSpan<Work> {
+        fn drop(this: Pin<&mut Self>) {
+            let mut stage = this.project().stage;
+            if let AttachedProjection::Running { work } = stage.as_mut().project() {
+                let _dispatcher = span_dispatch(work.span());
+                stage.set(Attached::Spent);
+            }
+        }
+    }
+}
+
+impl<Work: Future> Future for InSpan<Work> {
+    type Output = Work::Output;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Work::Output> {
+        let mut stage = self.project().stage;
+        let AttachedProjection::Running { work } = stage.as_mut().project() else {
+            panic!("an instrumented future was polled after it completed")
+        };
+        let _dispatcher = span_dispatch(work.span());
+        let output = std::task::ready!(work.poll(context));
+        stage.set(Attached::Spent);
+        Poll::Ready(output)
     }
 }
 
