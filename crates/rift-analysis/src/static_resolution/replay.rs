@@ -669,14 +669,6 @@ impl Rank {
     }
 }
 
-/// How many evaluated runs of one deferred Rust pass were recorded and retained.
-#[derive(Debug, Default, Clone, Copy)]
-struct RustPassCounts {
-    recomputed: usize,
-    captured: usize,
-    retained: usize,
-}
-
 /// Which Rust preparations this publication reused. Carried namespaces reuse every
 /// table the earlier publication retained.
 struct RustReuse {
@@ -708,7 +700,7 @@ impl RustReuse {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct RustTables {
     emissions: Option<Arc<Emissions>>,
     imports: Option<Arc<Imports>>,
@@ -732,31 +724,19 @@ impl RustTables {
         }
     }
 
-    /// The same tables for a publication whose Rust namespaces are carried, with the
-    /// bytes they are charged.
-    fn carried(&self) -> (Self, usize) {
-        let mut bytes = 0_usize;
-        if self.imports.is_some() {
-            bytes = self.import_bytes;
-        }
-        if self.member_types.is_some() {
-            bytes = bytes.saturating_add(self.member_bytes);
-        }
-        if let Some(returns) = &self.returns {
-            bytes = bytes.saturating_add(returns.measured_size());
-        }
-        if let Some(emissions) = &self.emissions {
-            bytes = bytes.saturating_add(emissions.bytes());
-        }
-        let tables = Self {
-            emissions: self.emissions.clone(),
-            imports: self.imports.clone(),
-            member_types: self.member_types.clone(),
-            returns: self.returns.clone(),
-            import_bytes: self.import_bytes,
-            member_bytes: self.member_bytes,
-        };
-        (tables, bytes)
+    /// The bytes a publication is charged for the tables it retains.
+    fn retained_bytes(&self) -> usize {
+        let imports = self.imports.as_ref().map_or(0, |_| self.import_bytes);
+        let members = self.member_types.as_ref().map_or(0, |_| self.member_bytes);
+        let returns = self
+            .returns
+            .as_ref()
+            .map_or(0, |returns| returns.measured_size());
+        let emissions = self.emissions.as_ref().map_or(0, |held| held.bytes());
+        imports
+            .saturating_add(members)
+            .saturating_add(returns)
+            .saturating_add(emissions)
     }
 }
 
@@ -842,7 +822,6 @@ pub(super) struct Replay<'index, 'source> {
     /// Deferred Rust passes added from the previous publication.
     reused_rust_passes: usize,
     /// Evaluated deferred Rust passes, by pass.
-    rust_passes: [RustPassCounts; 5],
     recomputed: usize,
     reused_work: usize,
     recomputed_work: usize,
@@ -1096,7 +1075,6 @@ impl<'index, 'source> Replay<'index, 'source> {
             reused_rust_paths: 0,
             rust_recomputed: 0,
             reused_rust_passes: 0,
-            rust_passes: Default::default(),
             recomputed: 0,
             reused_work: 0,
             recomputed_work: 0,
@@ -1242,7 +1220,6 @@ impl<'index, 'source> Replay<'index, 'source> {
         let index = self.index;
         if self.current.rust.is_none() || self.current.sources.get(path).is_none_or(Option::is_none)
         {
-            self.rust_passes[pass as usize].recomputed += 1;
             return index
                 .resolve_deferred_rust(file, pass, &macro_imports, work, resolution)
                 .map(|pass| DeferredReferences::Rust {
@@ -1305,11 +1282,8 @@ impl<'index, 'source> Replay<'index, 'source> {
                 exhausted: work.exhausted,
             }
         });
-        let captured = Entry::capture(file, &apart, reads, budget);
-        self.rust_passes[pass as usize].recomputed += 1;
-        self.rust_passes[pass as usize].captured += usize::from(captured.is_some());
-        if let Some(result) = captured {
-            self.rust_passes[pass as usize].retained += usize::from(self.retain_rust_pass(
+        if let Some(result) = Entry::capture(file, &apart, reads, budget) {
+            self.retain_rust_pass(
                 path,
                 pass,
                 RustPathEntry {
@@ -1317,7 +1291,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                     result,
                     import_charges: Box::default(),
                 },
-            ));
+            );
         }
         resolution.join(file, apart.resolution, false);
         apart.deferred_references
@@ -1339,7 +1313,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         let (found, reads) = record(path.as_str(), || {
             index.rust_macro_import_rows(file, &macro_imports, work)
         });
-        let next = (file.rust_local_count != 0).then_some(RustReferencePass::LocalBindings);
+        let next = pass.following(file, &macro_imports);
         let mut apart = StaticResolution::default();
         for (row, _) in &found {
             apart.occurrences.push(row.clone());
@@ -1357,11 +1331,8 @@ impl<'index, 'source> Replay<'index, 'source> {
             .iter()
             .map(|&(_, left)| budget.saturating_sub(left))
             .collect::<Box<_>>();
-        let captured = Entry::capture(file, &apart, reads, budget);
-        self.rust_passes[pass as usize].recomputed += 1;
-        self.rust_passes[pass as usize].captured += usize::from(captured.is_some());
-        if let Some(result) = captured {
-            self.rust_passes[pass as usize].retained += usize::from(self.retain_rust_pass(
+        if let Some(result) = Entry::capture(file, &apart, reads, budget) {
+            self.retain_rust_pass(
                 path,
                 pass,
                 RustPathEntry {
@@ -1369,7 +1340,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                     result,
                     import_charges,
                 },
-            ));
+            );
         }
         if let Some(left) = super::rust::admit_macro_imports(resolution, found) {
             work.budget = LoopBudget::new(left);
@@ -1383,15 +1354,13 @@ impl<'index, 'source> Replay<'index, 'source> {
         path: &ProjectPath,
         pass: RustReferencePass,
         mut entry: RustPathEntry,
-    ) -> bool {
+    ) {
         let extra = entry.extra_bytes();
-        let admitted = self.admit(path, Pass::Rust(pass), &mut entry.result, extra, false);
-        if admitted {
+        if self.admit(path, Pass::Rust(pass), &mut entry.result, extra, false) {
             self.current
                 .rust_references
                 .insert((path.clone(), pass), entry);
         }
-        admitted
     }
 
     pub(super) fn retain(
@@ -1629,7 +1598,6 @@ impl<'index, 'source> Replay<'index, 'source> {
             rust_namespaces_built = self.index.rust_namespaces.get().is_some(),
             recomputed_rust_files = self.rust_recomputed,
             reused_rust_passes = self.reused_rust_passes,
-            rust_passes = ?self.rust_passes,
             rust_settled = self.current.rust_settled,
             rust_carried = self.index.rust_carried,
             retained_rust_return_bytes = self.current.rust_tables.returns.as_ref().map_or(0, |returns| returns.measured_size()),
@@ -1741,33 +1709,30 @@ impl StaticReplay {
         }
         let Some(rust) = index.rust_namespaces.get() else {
             // The carried namespaces equal the earlier ones, and so do their tables.
-            return previous.map_or((tables, 0), |previous| previous.rust_tables.carried());
+            return previous.map_or((tables, 0), |previous| {
+                let tables = previous.rust_tables.clone();
+                let bytes = tables.retained_bytes();
+                (tables, bytes)
+            });
         };
 
-        let mut bytes = 0_usize;
         if let Some(size) = rust.imports.measured_size() {
             tables.import_bytes = size;
             if size <= RETAINED_RUST_IMPORT_BYTES_MAX {
                 tables.imports = Some(Arc::clone(&rust.imports));
-                bytes = size;
             }
         }
         if let Some(members) = &rust.member_types {
-            let size = members.measured_size();
-            tables.member_bytes = size;
-            if size <= RETAINED_RUST_MEMBER_BYTES_MAX {
+            tables.member_bytes = members.measured_size();
+            if tables.member_bytes <= RETAINED_RUST_MEMBER_BYTES_MAX {
                 tables.member_types = Some(Arc::clone(members));
-                bytes = bytes.saturating_add(size);
             }
         }
-        if let Some(returns) = &rust.returns {
-            tables.returns = Some(Arc::clone(returns));
-            bytes = bytes.saturating_add(returns.measured_size());
-        }
+        tables.returns = rust.returns.as_ref().map(Arc::clone);
         if !rust.emissions.is_empty() {
-            bytes = bytes.saturating_add(rust.emissions.bytes());
             tables.emissions = Some(Arc::clone(&rust.emissions));
         }
+        let bytes = tables.retained_bytes();
         (tables, bytes)
     }
 
@@ -1816,7 +1781,7 @@ impl StaticReplay {
 
     /// The tables a namespace build on first use reuses.
     pub(super) fn carried_rust_tables(&self) -> RustTables {
-        self.rust_tables.carried().0
+        self.rust_tables.clone()
     }
 
     /// The work of the earlier Rust namespaces when this publication may carry every Rust

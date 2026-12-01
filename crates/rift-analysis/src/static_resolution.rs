@@ -801,6 +801,23 @@ enum RustReferencePass {
 
 impl get_size2::GetSize for RustReferencePass {}
 
+impl RustReferencePass {
+    /// The next class after this one that has source evidence in `file`.
+    fn following(self, file: &File<'_>, macro_imports: &[ByteRange]) -> Option<Self> {
+        let imports = !macro_imports.is_empty();
+        let textual = imports || !file.facts.rust_textual_macro_calls().is_empty();
+        let root = textual || !file.facts.rust_root_macro_calls().is_empty();
+        let locals = (file.rust_local_count != 0).then_some(Self::LocalBindings);
+        match self {
+            Self::Paths => root.then_some(Self::RootMacros).or(locals),
+            Self::RootMacros => textual.then_some(Self::TextualMacros).or(locals),
+            Self::TextualMacros => imports.then_some(Self::MacroImports).or(locals),
+            Self::MacroImports => locals,
+            Self::LocalBindings => None,
+        }
+    }
+}
+
 struct DeferredImports<'source> {
     python_qualifiers: Vec<python_edges::PythonImportQualifier<'source>>,
     rust_macros: Vec<ByteRange>,
@@ -3174,39 +3191,24 @@ impl<'source> Index<'source> {
         work: &mut Work,
         resolution: &mut StaticResolution,
     ) -> Option<RustReferencePass> {
-        let locals = (file.rust_local_count != 0).then_some(RustReferencePass::LocalBindings);
         match pass {
             RustReferencePass::Paths => {
                 self.rust_call_qualifiers(file, work, resolution);
                 self.rust_value_reads(file, work, resolution);
                 self.rust_field_sites(file, work, resolution);
-                (!file.facts.rust_root_macro_calls().is_empty()
-                    || !file.facts.rust_textual_macro_calls().is_empty()
-                    || !macro_imports.is_empty())
-                .then_some(RustReferencePass::RootMacros)
-                .or(locals)
             }
-            RustReferencePass::RootMacros => {
-                self.rust_root_macro_calls(file, work, resolution);
-                (!file.facts.rust_textual_macro_calls().is_empty() || !macro_imports.is_empty())
-                    .then_some(RustReferencePass::TextualMacros)
-                    .or(locals)
-            }
+            RustReferencePass::RootMacros => self.rust_root_macro_calls(file, work, resolution),
             RustReferencePass::TextualMacros => {
                 self.rust_textual_macro_calls(file, work, resolution);
-                (!macro_imports.is_empty())
-                    .then_some(RustReferencePass::MacroImports)
-                    .or(locals)
             }
             RustReferencePass::MacroImports => {
                 self.rust_macro_imports(file, macro_imports, work, resolution);
-                locals
             }
             RustReferencePass::LocalBindings => {
                 self.rust_local_bindings(file, false, work, resolution);
-                None
             }
         }
+        pass.following(file, macro_imports)
     }
 
     /// One file's pass under its own budget, with a result of its own.
