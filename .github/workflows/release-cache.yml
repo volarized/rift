@@ -7,16 +7,12 @@ name: release-cache
 # target and built in 385 to 900 s; `v0.0.107`, after `syn`, `rig-core` and
 # `jsonschema` moved, missed 211 to 298 and built in 843 to over 1800 s.
 #
-# This workflow runs the same build on the same runners whenever `main` changes
-# the lockfile or the toolchain, so the next tag misses only the workspace
-# crates. It packages and publishes nothing.
+# This workflow runs the same build on the same runners, so the next tag misses
+# only the workspace crates. It packages and publishes nothing. It runs on
+# dispatch alone (`just release-cache`): `just release` refuses a tag whose
+# dependencies or toolchain differ from the last tag's until this workflow
+# passed on the commit to tag.
 on:
-  push:
-    branches: [main]
-    paths:
-      - Cargo.lock
-      - rust-toolchain.toml
-      - .github/workflows/release-cache.yml
   workflow_dispatch:
 
 concurrency:
@@ -33,6 +29,9 @@ jobs:
   # The runners, the toolchain, the flags, and the build command are those of
   # `rift-release`'s `build` job: the cache key of a crate holds its compiler
   # flags and paths, so a difference here fills entries no tag reads.
+  # The job writes the cache every later build reads, so it holds the R2 pair in
+  # one step, which hands it to the cache server alone, and runs nothing after
+  # the build but the cache's own report: no test, no engine, no package install.
   build:
     strategy:
       fail-fast: false
