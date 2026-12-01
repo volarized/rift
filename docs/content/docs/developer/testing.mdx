@@ -8,11 +8,17 @@ Unit tests, live language-engine and embedding-model suites, and the artifact, a
 cold-start checks all run on every pull request and push to `main`, on x86-64 Linux, Apple Silicon
 macOS, and x86-64 Windows. Each environment splits the workspace into four test groups, `mcp`,
 `analysis`, `cli`, and `server`: each group is a job that builds only its own packages' test
-targets, runs their unit tests, and then their live suites from the same build. `cli` holds `rift` and `rift-index`, and `server` holds
-every package no other group names. On a push to `main` a `deps` job per environment saves the
-Cargo downloads, which the test groups restore. Windows runs the server and proxy regressions under the same
-`ci` profile, and no live suites. Linux builds under coverage; the `coverage` job merges the Linux
-groups' reports per line and holds the merged report to the line coverage floor.
+targets, runs their unit tests, and then their live suites from the same build. `cli` holds `rift`
+and `rift-index`, and `server` holds every package no other group names. On a push to `main` a
+`deps` job per environment saves the Cargo downloads, which the test groups restore. Windows runs
+the server and proxy regressions under the same `ci` profile, and no live suites. Linux builds
+under coverage; the `coverage` job merges the Linux groups' reports per line and holds the merged
+report to the line coverage floor.
+
+GitHub cancels a job its hosted runners did not take within 15 minutes, which happens to the macOS
+groups when several runs wait for the five macOS runners. The `ci-rerun` workflow runs that
+attempt's cancelled jobs again, up to three more attempts, when every job that did not succeed is
+one no runner took.
 
 A pull request that changes only files under `docs/` and Markdown files at the repository root
 runs `generate`, `docs`, and `gate` alone. `rift-dev changes` decides it from the change with
