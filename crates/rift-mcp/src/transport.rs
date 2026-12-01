@@ -429,12 +429,17 @@ mod tests {
         }
     }
 
-    /// A handler with no overrides at all: every method not registered by
-    /// name answers through rmcp's own default routing, which is exactly
-    /// what these tests need to observe - the guard's behavior, not any
-    /// tool logic.
+    /// Advertises tools so rmcp's default routing can exercise the guard.
     struct DefaultHandler;
-    impl rmcp::ServerHandler for DefaultHandler {}
+    impl rmcp::ServerHandler for DefaultHandler {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            rmcp::model::ServerConfig::new(
+                rmcp::model::ServerCapabilities::builder()
+                    .enable_tools()
+                    .build(),
+            )
+        }
+    }
 
     /// One end-to-end guarded session: a controllable fake stdin writer
     /// and a line reader over the guard's real output. The initialize

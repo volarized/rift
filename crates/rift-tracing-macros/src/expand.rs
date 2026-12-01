@@ -56,6 +56,7 @@ pub(crate) fn timed(
     let ItemFn {
         attrs,
         vis,
+        modifiers: _,
         sig,
         block,
     } = function;

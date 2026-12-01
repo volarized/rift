@@ -72,7 +72,7 @@ indicatif = { version = "0.18.6", default-features = false, features = ["unicode
 jiff = { version = "0.2.35", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 lsp-types = "0.97.0"
 mimalloc = { version = "=0.1.52", features = ["v2", "override"] }
-nix = { version = "0.31.3", features = ["signal"] }
+nix = { version = "0.32.0", features = ["signal"] }
 notify = "=8.2.2"
 oas3-gen-support = "=0.28.0"
 oas3 = "=0.22.0"
@@ -141,7 +141,7 @@ rig-core = { version = "=0.45.0", default-features = false }
 rig-reqwest = { version = "=0.45.0", default-features = false }
 # The index and history store link the same bundled SQLite.
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
-rmcp = { version = "=3.10.0", default-features = false, features = ["macros", "server", "transport-io"] }
+rmcp = { version = "=3.11.0", default-features = false, features = ["macros", "server", "transport-io"] }
 same-file = "1.0.6"
 schemars = { version = "=1.2.3", default-features = false, features = ["derive", "std"] }
 semver = "1.0.28"
@@ -160,7 +160,7 @@ toasty-driver-sqlite = { version = "=0.11.0", path = "vendor/toasty-driver-sqlit
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 toml_edit = { version = "=0.25.15", default-features = false, features = ["parse", "display"] }
 toml = { version = "1.1.4", default-features = false, features = ["parse", "serde"] }
-syn = { version = "2.0.119", features = ["full"] }
+syn = { version = "3.0.3", features = ["full"] }
 # The process sampler reads one process: its resident and virtual memory, CPU time and usage,
 # open files, and disk bytes. `system` alone; 0.39 builds against the `windows` 0.62 the
 # lock already holds.
@@ -174,7 +174,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "=2.5.9"
 tree-sitter-rst = "=0.2.0"
 validator = { version = "0.21", features = ["derive"] }
-waitpid-any = "=0.3.0"
+waitpid-any = "=0.3.1"
 which = "=8.0.6"
 windows-spawn = "=0.1.0"
 windows-sys = { version = "0.59.0", features = ["Win32_Foundation"] }
@@ -197,12 +197,12 @@ tree-sitter-rust = { path = "vendor/tree-sitter-rust", version = "=0.24.2" }
 tree-sitter-toml-ng = "=0.7.0"
 tree-sitter-typescript = { path = "vendor/tree-sitter-typescript", version = "=0.21.1" }
 tree-sitter-yaml = "=0.7.2"
-jsonschema = { version = "0.58.5", default-features = false }
+jsonschema = { version = "0.61.2", default-features = false }
 tempfile = "3.27.0"
 unicode-normalization = "0.1.24"
 unicode-ident = "1.0.24"
 unicode-width = "0.2.2"
-zip = { version = "=9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs", "zstd"] }
+zip = { version = "=9.8.1", default-features = false, features = ["deflate-flate2-zlib-rs", "zstd"] }
 zstd = { version = "=0.14.4", default-features = false }
 
 # Embedded ty pins the Ruff revision that moved its archive reader to zip 9.

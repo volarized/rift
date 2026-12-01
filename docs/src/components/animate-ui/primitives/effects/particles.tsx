@@ -1,11 +1,11 @@
 "use client";
 
 import { AnimatePresence, type HTMLMotionProps, motion } from "motion/react";
-import type * as React from "react";
+import * as React from "react";
 
 import { Slot, type WithAsChild } from "@/components/animate-ui/primitives/animate/slot";
 import { type UseIsInViewOptions, useIsInView } from "@/hooks/use-is-in-view";
-import { getStrictContext } from "@/lib/get-strict-context";
+import { useStrictContext } from "@/lib/get-strict-context";
 
 type Side = "top" | "bottom" | "left" | "right";
 type Align = "start" | "center" | "end";
@@ -15,8 +15,7 @@ type ParticlesContextType = {
   isInView: boolean;
 };
 
-const [ParticlesProvider, useParticles] =
-  getStrictContext<ParticlesContextType>("ParticlesContext");
+const ParticlesContext = React.createContext<ParticlesContextType | undefined>(undefined);
 
 type ParticlesProps = WithAsChild<
   Omit<HTMLMotionProps<"div">, "children"> & {
@@ -45,11 +44,11 @@ function Particles({
   const Component = asChild ? Slot : motion.div;
 
   return (
-    <ParticlesProvider value={{ animate, isInView }}>
+    <ParticlesContext.Provider value={{ animate, isInView }}>
       <Component ref={localRef} style={{ position: "relative", ...style }} {...props}>
         {children}
       </Component>
-    </ParticlesProvider>
+    </ParticlesContext.Provider>
   );
 }
 
@@ -81,7 +80,7 @@ function ParticlesEffect({
   style,
   ...props
 }: ParticlesEffectProps) {
-  const { animate, isInView } = useParticles();
+  const { animate, isInView } = useStrictContext(ParticlesContext, "ParticlesContext");
 
   const isVertical = side === "top" || side === "bottom";
   const alignPct = align === "start" ? "0%" : align === "end" ? "100%" : "50%";
