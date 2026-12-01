@@ -1,0 +1,96 @@
+# Compiles the release profile's dependencies into the build cache before a tag needs them.
+name: release-cache
+
+# `rift-release` compiles through the R2 build cache, and nothing but a release
+# fills the release profile's part of it. A tag after a dependency change then
+# compiles those dependencies itself: `v0.0.106` missed 17 to 20 crates per
+# target and built in 385 to 900 s; `v0.0.107`, after `syn`, `rig-core` and
+# `jsonschema` moved, missed 211 to 298 and built in 843 to over 1800 s.
+#
+# This workflow runs the same build on the same runners whenever `main` changes
+# the lockfile or the toolchain, so the next tag misses only the workspace
+# crates. It packages and publishes nothing.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/release-cache.yml
+  workflow_dispatch:
+
+concurrency:
+  group: release-cache
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  OTEL_SDK_DISABLED: "false"
+
+jobs:
+  # The runners, the toolchain, the flags, and the build command are those of
+  # `rift-release`'s `build` job: the cache key of a crate holds its compiler
+  # flags and paths, so a difference here fills entries no tag reads.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            rustflags: -C link-arg=/Brepro
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            rustflags: -C link-arg=/Brepro
+    runs-on: ${{ matrix.os }}
+    # No release waits on this job, so its bound covers a build with nothing cached.
+    timeout-minutes: 120
+    env:
+      UV_PYTHON: ${{ matrix.os == 'windows-11-arm' && 'cpython-3.12-windows-x86_64-none' || '3.12' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Enable long Git paths
+        if: ${{ runner.os == 'Windows' }}
+        run: git config --global core.longpaths true
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          save-cache: false
+          cache-dependency-glob: |
+            dev/uv.lock
+            tools/rift-release/uv.lock
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: sccache@0.18.0
+      - name: Install the toolchain for this target
+        shell: bash
+        run: |
+          rustup target add "${{ matrix.target }}"
+          rustc --print host-tuple | grep -Fx "${{ matrix.target }}"
+      - name: Start the build cache
+        env:
+          R2_BUILD_CACHE_ENDPOINT: ${{ secrets.R2_BUILD_CACHE_ENDPOINT }}
+          R2_BUILD_CACHE_READ_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_READ_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY }}
+          R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
+        run: uv run --locked --project dev rift-dev build-cache
+      - name: Build release binary
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: uv run --locked --project dev rift-dev build --release --locked --package rift
+      - name: Report the build cache
+        if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
+        run: sccache --show-stats
