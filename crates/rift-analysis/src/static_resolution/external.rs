@@ -623,7 +623,7 @@ impl<'source> Index<'source> {
         let language = file.document.facts.language();
         match binding.kind {
             StaticBindingKind::RustUse { path } => {
-                let parts = self.rust.spelled_use(file, path, work)?;
+                let parts = self.rust().spelled_use(file, path, work)?;
                 self.rust_external_path(file, &parts, ReferenceRole::Import, work)
             }
             StaticBindingKind::PythonImport { .. } | StaticBindingKind::PythonModule { .. } => {
@@ -678,7 +678,9 @@ impl<'source> Index<'source> {
     ) -> Option<rift_core::SymbolId> {
         let text = file.text(range)?;
         let text = without_generic_arguments(text, work)?;
-        let parts = self.rust.spelled_path(file, position, &text, value, work)?;
+        let parts = self
+            .rust()
+            .spelled_path(file, position, &text, value, work)?;
         let role = if value {
             ReferenceRole::Call
         } else {

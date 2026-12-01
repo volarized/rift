@@ -8,6 +8,7 @@ use rift_provider::NormalizedTarget;
 use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind, StaticCall};
 
 use super::super::external::RUST_RUNTIME_CRATES;
+use super::super::replay::Recovered;
 use super::super::{Bindings, ExternalOccurrence, Index, StaticResolution};
 use super::{Binding, ExternCallee, File, Namespace, Namespaces, Target, Work, is_type_binding};
 use crate::EnclosingDefinitions;
@@ -44,7 +45,8 @@ impl<'source> Index<'source> {
         &self,
         work: &mut Work,
         result: &mut StaticResolution,
-    ) {
+    ) -> Recovered {
+        let mut recovered = Recovered::new();
         let mut candidates = std::mem::take(&mut result.rust_extern_candidates);
         let start = (result.occurrences.len(), result.external.len());
         for path in &self.rust_extern_files {
@@ -80,6 +82,7 @@ impl<'source> Index<'source> {
                     }
                 }
                 result.unresolved_sites = result.unresolved_sites.saturating_sub(resolved.len());
+                recovered.push((unit.clone(), resolved));
             }
             for &binding in &file.rust_extern_aliases {
                 if !work.charge() {
@@ -93,6 +96,7 @@ impl<'source> Index<'source> {
         if start != (result.occurrences.len(), result.external.len()) {
             result.rust_extern_alias_start = Some(start);
         }
+        recovered
     }
 
     fn resolve_extern_call(
@@ -102,7 +106,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) -> bool {
-        match self.rust.extern_callee(file, call, work) {
+        match self.rust().extern_callee(file, call, work) {
             Some(ExternCallee::Local(target)) => {
                 let Some(occurrence) = self.occurrence(
                     file,

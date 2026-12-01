@@ -5,7 +5,12 @@ mod ecmascript_tier;
 mod occurrences;
 mod probes;
 mod retained_size;
+mod rust_late;
 mod units;
+
+pub(super) use rust_late::{
+    AfterExtern as LateAfterExtern, Before as LateBefore, Recovered, RustLate,
+};
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -619,18 +624,21 @@ impl Entry {
 struct RustPathEntry {
     macro_imports: Box<[ByteRange]>,
     result: Arc<Entry>,
+    /// For the macro import pass: the work charged through each resolved import.
+    import_charges: Box<[usize]>,
 }
 
 impl RustPathEntry {
     fn extra_bytes(&self) -> usize {
         std::mem::size_of_val(self.macro_imports.as_ref())
+            .saturating_add(std::mem::size_of_val(self.import_charges.as_ref()))
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Pass {
     Primary,
-    RustPaths,
+    Rust(RustReferencePass),
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -661,8 +669,39 @@ impl Rank {
     }
 }
 
-#[derive(Debug, Default)]
-struct RustTables {
+/// Which Rust preparations this publication reused. Carried namespaces reuse every
+/// table the earlier publication retained.
+struct RustReuse {
+    imports: bool,
+    member_types: bool,
+    returns: bool,
+    module_files: usize,
+    module_bytes: usize,
+}
+
+impl RustReuse {
+    fn of(index: &Index<'_>, carried: &RustTables) -> Self {
+        match index.rust_namespaces.get() {
+            Some(rust) => Self {
+                imports: rust.reused_imports,
+                member_types: rust.reused_member_types,
+                returns: rust.reused_returns,
+                module_files: rust.emissions.reused,
+                module_bytes: rust.emissions.bytes(),
+            },
+            None => Self {
+                imports: carried.imports.is_some(),
+                member_types: carried.member_types.is_some(),
+                returns: carried.returns.is_some(),
+                module_files: carried.emissions.as_ref().map_or(0, |held| held.len()),
+                module_bytes: carried.emissions.as_ref().map_or(0, |held| held.bytes()),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct RustTables {
     emissions: Option<Arc<Emissions>>,
     imports: Option<Arc<Imports>>,
     member_types: Option<Arc<PreparedMembers>>,
@@ -671,8 +710,45 @@ struct RustTables {
     member_bytes: usize,
 }
 
+impl RustTables {
+    /// The earlier preparations for a Rust selection equal to the one they were built from.
+    pub(super) fn prepared(&self) -> PreparedRust<'_> {
+        PreparedRust {
+            emissions: self
+                .emissions
+                .as_deref()
+                .map(super::rust::PriorEmissions::Complete),
+            imports: self.imports.as_ref(),
+            member_types: self.member_types.as_ref(),
+            returns: self.returns.as_ref(),
+        }
+    }
+
+    /// The bytes a publication is charged for the tables it retains.
+    fn retained_bytes(&self) -> usize {
+        let imports = self.imports.as_ref().map_or(0, |_| self.import_bytes);
+        let members = self.member_types.as_ref().map_or(0, |_| self.member_bytes);
+        let returns = self
+            .returns
+            .as_ref()
+            .map_or(0, |returns| returns.measured_size());
+        let emissions = self.emissions.as_ref().map_or(0, |held| held.bytes());
+        imports
+            .saturating_add(members)
+            .saturating_add(returns)
+            .saturating_add(emissions)
+    }
+}
+
 /// Results retained from one immutable workspace snapshot.
 #[derive(Debug, Default)]
+#[cfg_attr(
+    test,
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "test builds also count which Rust preparations a publication reused"
+    )
+)]
 pub(crate) struct StaticReplay {
     publication: Option<Weak<PublicationSet>>,
     javascript: Option<JavaScriptContext>,
@@ -685,7 +761,14 @@ pub(crate) struct StaticReplay {
     entries: BTreeMap<ProjectPath, Arc<Entry>>,
     graph_reads: Arc<[Arc<GraphRead>]>,
     units: Box<[UnitStamp]>,
-    rust_references: BTreeMap<ProjectPath, RustPathEntry>,
+    rust_references: BTreeMap<(ProjectPath, RustReferencePass), RustPathEntry>,
+    /// The work the Rust namespaces of this selection charge.
+    rust_namespace_used: Option<usize>,
+    /// The late Rust passes over this selection.
+    pub(super) rust_late: Option<Arc<RustLate>>,
+    /// Whether this publication has the Rust selection, configuration and graph units of
+    /// the previous one, so the late Rust output held there may repeat here.
+    pub(super) rust_settled: bool,
     bytes: usize,
     portable_javascript: OnceLock<Option<[u8; 32]>>,
     portable_rust: OnceLock<Option<[u8; 32]>>,
@@ -715,6 +798,10 @@ pub(crate) struct StaticReplay {
     pub(super) carried_graph_reads: usize,
     #[cfg(test)]
     pub(super) reserved_ecmascript_files: usize,
+    #[cfg(test)]
+    pub(crate) built_rust_namespaces: bool,
+    #[cfg(test)]
+    pub(super) reused_rust_passes: usize,
 }
 
 pub(super) struct Replay<'index, 'source> {
@@ -730,6 +817,11 @@ pub(super) struct Replay<'index, 'source> {
     reused_rust: usize,
     restored: usize,
     reused_rust_paths: usize,
+    /// Rust primary passes evaluated in this publication.
+    rust_recomputed: usize,
+    /// Deferred Rust passes added from the previous publication.
+    reused_rust_passes: usize,
+    /// Evaluated deferred Rust passes, by pass.
     recomputed: usize,
     reused_work: usize,
     recomputed_work: usize,
@@ -934,7 +1026,8 @@ impl<'index, 'source> Replay<'index, 'source> {
             })
             .collect();
         let (scopes, scope_bytes) = StaticReplay::retain_scopes(index, &sources);
-        let (rust_tables, table_bytes) = StaticReplay::retain_rust_tables(index, rust.as_ref());
+        let (rust_tables, table_bytes) =
+            StaticReplay::retain_rust_tables(index, rust.as_ref(), previous);
         if let Some(previous) = previous {
             previous.note_removed_sources(&index.files, &mut changed);
         }
@@ -966,6 +1059,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 rust,
                 rust_paths,
                 rust_tables,
+                rust_namespace_used: index.rust_namespace_used,
                 sources,
                 declarations,
                 scopes,
@@ -979,6 +1073,8 @@ impl<'index, 'source> Replay<'index, 'source> {
             reused_rust: 0,
             restored: 0,
             reused_rust_paths: 0,
+            rust_recomputed: 0,
+            reused_rust_passes: 0,
             recomputed: 0,
             reused_work: 0,
             recomputed_work: 0,
@@ -1108,9 +1204,13 @@ impl<'index, 'source> Replay<'index, 'source> {
         }
     }
 
-    pub(super) fn resolve_rust_paths(
+    /// Resolves one deferred Rust reference pass, replaying the earlier result while its
+    /// reads still hold. The macro import pass lowers the counts of the whole pass, so it
+    /// always runs in place.
+    pub(super) fn resolve_rust_pass(
         &mut self,
         file: &File<'source>,
+        pass: RustReferencePass,
         macro_imports: Vec<ByteRange>,
         work: &mut Work,
         resolution: &mut StaticResolution,
@@ -1121,13 +1221,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         if self.current.rust.is_none() || self.current.sources.get(path).is_none_or(Option::is_none)
         {
             return index
-                .resolve_deferred_rust(
-                    file,
-                    &RustReferencePass::Paths,
-                    &macro_imports,
-                    work,
-                    resolution,
-                )
+                .resolve_deferred_rust(file, pass, &macro_imports, work, resolution)
                 .map(|pass| DeferredReferences::Rust {
                     pass,
                     macro_imports,
@@ -1136,7 +1230,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         let prior = self
             .previous
             .filter(|_| self.rust_matches)
-            .and_then(|previous| previous.rust_references.get(path))
+            .and_then(|previous| previous.rust_references.get(&(path.clone(), pass)))
             .filter(|prior| {
                 prior.macro_imports.as_ref() == macro_imports.as_slice()
                     && prior.result.matches(&self.changed, &self.checks, budget)
@@ -1146,21 +1240,38 @@ impl<'index, 'source> Replay<'index, 'source> {
             let entry = &prior.result;
             work.budget = LoopBudget::new(budget.saturating_sub(entry.used));
             work.exhausted = entry.exhausted;
-            self.reused_rust_paths += 1;
-            let next = entry.append_into(file, resolution, false);
-            self.retain_rust_paths(path, prior);
+            self.reused_rust_paths += usize::from(pass == RustReferencePass::Paths);
+            self.reused_rust_passes += 1;
+            let next = if pass == RustReferencePass::MacroImports {
+                let mut rows = Vec::with_capacity(prior.import_charges.len());
+                entry.primary.occurrences.append(
+                    file.document.placement.unit(),
+                    entry.primary.source_digest,
+                    &entry.targets,
+                    [Some(&mut rows), None, None, None],
+                );
+                let found = rows
+                    .into_iter()
+                    .zip(&prior.import_charges)
+                    .map(|(row, &charged)| (row, budget.saturating_sub(charged)));
+                if let Some(left) = super::rust::admit_macro_imports(resolution, found) {
+                    work.budget = LoopBudget::new(left);
+                    work.exhausted = false;
+                }
+                entry.primary.deferred.clone().map(Deferred::replay)
+            } else {
+                entry.append_into(file, resolution, false)
+            };
+            self.retain_rust_pass(path, pass, prior);
             return next;
+        }
+        if pass == RustReferencePass::MacroImports {
+            return self.resolve_macro_imports(file, macro_imports, work, resolution);
         }
 
         let (apart, reads) = record(path.as_str(), || {
             let mut apart = StaticResolution::default();
-            let next = index.resolve_deferred_rust(
-                file,
-                &RustReferencePass::Paths,
-                &macro_imports,
-                work,
-                &mut apart,
-            );
+            let next = index.resolve_deferred_rust(file, pass, &macro_imports, work, &mut apart);
             FileResolution {
                 resolution: apart,
                 deferred_references: next.map(|pass| DeferredReferences::Rust {
@@ -1172,11 +1283,13 @@ impl<'index, 'source> Replay<'index, 'source> {
             }
         });
         if let Some(result) = Entry::capture(file, &apart, reads, budget) {
-            self.retain_rust_paths(
+            self.retain_rust_pass(
                 path,
+                pass,
                 RustPathEntry {
                     macro_imports: macro_imports.into_boxed_slice(),
                     result,
+                    import_charges: Box::default(),
                 },
             );
         }
@@ -1184,10 +1297,69 @@ impl<'index, 'source> Replay<'index, 'source> {
         apart.deferred_references
     }
 
-    fn retain_rust_paths(&mut self, path: &ProjectPath, mut entry: RustPathEntry) {
+    /// Resolves every named macro import of one file apart, records the work charged
+    /// through each, and then adds them as the pass in place would.
+    fn resolve_macro_imports(
+        &mut self,
+        file: &File<'source>,
+        macro_imports: Vec<ByteRange>,
+        work: &mut Work,
+        resolution: &mut StaticResolution,
+    ) -> Option<DeferredReferences<'source>> {
+        let path = file.document.path;
+        let pass = RustReferencePass::MacroImports;
+        let budget = work.budget.remaining();
+        let index = self.index;
+        let (found, reads) = record(path.as_str(), || {
+            index.rust_macro_import_rows(file, &macro_imports, work)
+        });
+        let next = pass.following(file, &macro_imports);
+        let mut apart = StaticResolution::default();
+        for (row, _) in &found {
+            apart.occurrences.push(row.clone());
+        }
+        let apart = FileResolution {
+            resolution: apart,
+            deferred_references: next.map(|pass| DeferredReferences::Rust {
+                pass,
+                macro_imports: macro_imports.clone(),
+            }),
+            used: budget.saturating_sub(work.budget.remaining()),
+            exhausted: work.exhausted,
+        };
+        let import_charges = found
+            .iter()
+            .map(|&(_, left)| budget.saturating_sub(left))
+            .collect::<Box<_>>();
+        if let Some(result) = Entry::capture(file, &apart, reads, budget) {
+            self.retain_rust_pass(
+                path,
+                pass,
+                RustPathEntry {
+                    macro_imports: macro_imports.into_boxed_slice(),
+                    result,
+                    import_charges,
+                },
+            );
+        }
+        if let Some(left) = super::rust::admit_macro_imports(resolution, found) {
+            work.budget = LoopBudget::new(left);
+            work.exhausted = false;
+        }
+        apart.deferred_references
+    }
+
+    fn retain_rust_pass(
+        &mut self,
+        path: &ProjectPath,
+        pass: RustReferencePass,
+        mut entry: RustPathEntry,
+    ) {
         let extra = entry.extra_bytes();
-        if self.admit(path, Pass::RustPaths, &mut entry.result, extra, false) {
-            self.current.rust_references.insert(path.clone(), entry);
+        if self.admit(path, Pass::Rust(pass), &mut entry.result, extra, false) {
+            self.current
+                .rust_references
+                .insert((path.clone(), pass), entry);
         }
     }
 
@@ -1207,7 +1379,9 @@ impl<'index, 'source> Replay<'index, 'source> {
         } else {
             self.recomputed_work = self.recomputed_work.saturating_add(used);
         }
-        self.reused_rust += usize::from(reused && file.document.facts.language().name == "rust");
+        let rust = file.document.facts.language().name == "rust";
+        self.reused_rust += usize::from(reused && rust);
+        self.rust_recomputed += usize::from(!reused && rust);
         self.reused += usize::from(reused);
         self.recomputed += usize::from(!reused);
         if let Some(mut entry) = entry {
@@ -1295,11 +1469,11 @@ impl<'index, 'source> Replay<'index, 'source> {
                             .remove(&prior.path)
                             .expect("ranked primary entry");
                     }
-                    Pass::RustPaths => {
+                    Pass::Rust(pass) => {
                         self.current
                             .rust_references
-                            .remove(&prior.path)
-                            .expect("ranked Rust path entry");
+                            .remove(&(prior.path.clone(), pass))
+                            .expect("ranked Rust pass entry");
                     }
                 }
             }
@@ -1396,6 +1570,11 @@ impl<'index, 'source> Replay<'index, 'source> {
             self.current.intern_paths();
             self.current.graph_reads = self.proofs.probes.into_ordered();
         }
+        // The late Rust passes read the Rust files, the Rust namespaces and graph rows of
+        // Rust units, which are unchanged when the namespaces are carried. They also read
+        // call parent sites and extern candidates, which the held output compares itself.
+        self.current.rust_settled = self.index.rust_carried && self.rust_matches;
+        let rust = RustReuse::of(self.index, &self.current.rust_tables);
         rift_tracing::info!(
             component = "analysis",
             operation = "analysis.static_replay",
@@ -1407,15 +1586,20 @@ impl<'index, 'source> Replay<'index, 'source> {
             retained_declaration_files = self.current.declarations.len(),
             reused_scope_files = self.index.javascript.reused_scopes,
             retained_scope_files = self.current.scopes.len(),
-            reused_rust_imports = self.index.rust.reused_imports,
+            reused_rust_imports = rust.imports,
             retained_rust_imports = self.current.rust_tables.imports.is_some(),
             offered_rust_import_bytes = self.current.rust_tables.import_bytes,
-            reused_rust_member_types = self.index.rust.reused_member_types,
+            reused_rust_member_types = rust.member_types,
             retained_rust_member_types = self.current.rust_tables.member_types.is_some(),
             offered_rust_member_bytes = self.current.rust_tables.member_bytes,
-            rust_module_files_reused = self.index.rust.emissions.reused,
-            rust_module_bytes = self.index.rust.emissions.bytes(),
-            reused_rust_returns = self.index.rust.reused_returns,
+            rust_module_files_reused = rust.module_files,
+            rust_module_bytes = rust.module_bytes,
+            reused_rust_returns = rust.returns,
+            rust_namespaces_built = self.index.rust_namespaces.get().is_some(),
+            recomputed_rust_files = self.rust_recomputed,
+            reused_rust_passes = self.reused_rust_passes,
+            rust_settled = self.current.rust_settled,
+            rust_carried = self.index.rust_carried,
             retained_rust_return_bytes = self.current.rust_tables.returns.as_ref().map_or(0, |returns| returns.measured_size()),
             retained_rust_path_files = self.current.rust_references.len(),
             recomputed_files = self.recomputed,
@@ -1459,19 +1643,23 @@ impl<'index, 'source> Replay<'index, 'source> {
             #[cfg(test)]
             reused_scopes: self.index.javascript.reused_scopes,
             #[cfg(test)]
-            reused_rust_imports: self.index.rust.reused_imports,
+            reused_rust_imports: rust.imports,
             #[cfg(test)]
-            reused_rust_member_types: self.index.rust.reused_member_types,
+            reused_rust_member_types: rust.member_types,
             #[cfg(test)]
-            reused_rust_module_files: self.index.rust.emissions.reused,
+            reused_rust_module_files: rust.module_files,
             #[cfg(test)]
-            reused_rust_returns: self.index.rust.reused_returns,
+            reused_rust_returns: rust.returns,
             #[cfg(test)]
             unrecorded_typescript_location_hits: self.primary.typescript.unrecorded_location_hits,
             #[cfg(test)]
             carried_graph_reads: self.checks.carried_graph_reads,
             #[cfg(test)]
             reserved_ecmascript_files,
+            #[cfg(test)]
+            built_rust_namespaces: self.index.rust_namespaces.get().is_some(),
+            #[cfg(test)]
+            reused_rust_passes: self.reused_rust_passes,
             ..self.current
         })
     }
@@ -1488,7 +1676,18 @@ impl StaticReplay {
                     .as_ref()
                     .map(|anchor| anchor.rows.as_ptr().addr())
             })
+            .chain(
+                self.rust_late
+                    .as_ref()
+                    .and_then(|late| late.rows())
+                    .map(|rows| Arc::as_ptr(rows).addr()),
+            )
             .collect()
+    }
+
+    /// Whether this publication records the Rust context its late Rust passes read.
+    pub(super) fn records_rust(&self) -> bool {
+        self.rust.is_some()
     }
 
     fn unit_stamp(&self, unit: &SourceUnitId) -> Option<&UnitStamp> {
@@ -1499,36 +1698,41 @@ impl StaticReplay {
         self.units.get(position)
     }
 
-    fn retain_rust_tables(index: &Index<'_>, context: Option<&RustContext>) -> (RustTables, usize) {
+    fn retain_rust_tables(
+        index: &Index<'_>,
+        context: Option<&RustContext>,
+        previous: Option<&Self>,
+    ) -> (RustTables, usize) {
         let mut tables = RustTables::default();
         if context.is_none() {
             return (tables, 0);
         }
+        let Some(rust) = index.rust_namespaces.get() else {
+            // The carried namespaces equal the earlier ones, and so do their tables.
+            return previous.map_or((tables, 0), |previous| {
+                let tables = previous.rust_tables.clone();
+                let bytes = tables.retained_bytes();
+                (tables, bytes)
+            });
+        };
 
-        let mut bytes = 0_usize;
-        if let Some(size) = index.rust.imports.measured_size() {
+        if let Some(size) = rust.imports.measured_size() {
             tables.import_bytes = size;
             if size <= RETAINED_RUST_IMPORT_BYTES_MAX {
-                tables.imports = Some(Arc::clone(&index.rust.imports));
-                bytes = size;
+                tables.imports = Some(Arc::clone(&rust.imports));
             }
         }
-        if let Some(members) = &index.rust.member_types {
-            let size = members.measured_size();
-            tables.member_bytes = size;
-            if size <= RETAINED_RUST_MEMBER_BYTES_MAX {
+        if let Some(members) = &rust.member_types {
+            tables.member_bytes = members.measured_size();
+            if tables.member_bytes <= RETAINED_RUST_MEMBER_BYTES_MAX {
                 tables.member_types = Some(Arc::clone(members));
-                bytes = bytes.saturating_add(size);
             }
         }
-        if let Some(returns) = &index.rust.returns {
-            tables.returns = Some(Arc::clone(returns));
-            bytes = bytes.saturating_add(returns.measured_size());
+        tables.returns = rust.returns.as_ref().map(Arc::clone);
+        if !rust.emissions.is_empty() {
+            tables.emissions = Some(Arc::clone(&rust.emissions));
         }
-        if !index.rust.emissions.is_empty() {
-            bytes = bytes.saturating_add(index.rust.emissions.bytes());
-            tables.emissions = Some(Arc::clone(&index.rust.emissions));
-        }
+        let bytes = tables.retained_bytes();
         (tables, bytes)
     }
 
@@ -1573,6 +1777,47 @@ impl StaticReplay {
             member_types: complete.then_some(member_types).flatten(),
             returns: complete.then_some(returns).flatten(),
         })
+    }
+
+    /// The tables a namespace build on first use reuses.
+    pub(super) fn carried_rust_tables(&self) -> RustTables {
+        self.rust_tables.clone()
+    }
+
+    /// The work of the earlier Rust namespaces when this publication may carry every Rust
+    /// result: the same Rust paths with the same syntax, content, placement and package
+    /// admissions, the same Rust context, graph rows of every Rust unit carried unmoved,
+    /// and recorded late Rust passes.
+    pub(super) fn rust_carry_for(
+        &self,
+        graph: &NormalizedGraph,
+        files: &BTreeMap<&str, File<'_>>,
+        namespace: &NamespaceInput<'_>,
+    ) -> Option<usize> {
+        let used = self.rust_namespace_used?;
+        self.rust_late.as_ref()?;
+        let context = RustContext::captured(namespace)?;
+        if self.rust.as_ref() != Some(&context) {
+            return None;
+        }
+        let moved = graph.carried_units_from(self.publication.as_ref()?)?;
+        let mut prior = self.rust_paths.iter();
+        let complete = files
+            .values()
+            .filter(|file| file.document.facts.language().name == "rust")
+            .all(|file| {
+                prior.next().is_some_and(|path| {
+                    path == file.document.path
+                        && !moved.contains(file.document.placement.unit())
+                        && self
+                            .sources
+                            .get(path)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|held| held.matches(file))
+                })
+            })
+            && prior.next().is_none();
+        complete.then_some(used)
     }
 
     pub(super) fn rust_emissions_for(&self, file: &File<'_>) -> Option<&Arc<FileEmissions>> {
@@ -1698,8 +1943,14 @@ impl StaticReplay {
                 })
     }
 
+    /// Records no work for the Rust namespaces, so a build on first use cannot fit it.
     #[cfg(test)]
-    pub(super) fn saturate_without(&mut self, path: &str) {
+    pub(crate) fn record_no_rust_namespace_work(&mut self) {
+        self.rust_namespace_used = Some(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saturate_without(&mut self, path: &str) {
         assert!(self.entries.remove(path).is_some());
         self.bytes = RETAINED_BYTES_MAX;
     }
@@ -1750,6 +2001,15 @@ impl StaticReplay {
             .is_some_and(|entry| entry.primary.occurrences.references_probe_target())
     }
 
+    /// Whether this publication added the late Rust output held by `previous`.
+    #[cfg(test)]
+    pub(crate) fn carries_rust_late_from(&self, previous: &Self) -> bool {
+        self.rust_late
+            .as_ref()
+            .zip(previous.rust_late.as_ref())
+            .is_some_and(|(current, previous)| Arc::ptr_eq(current, previous))
+    }
+
     #[cfg(test)]
     pub(super) fn holds_primary(&self, path: &str) -> bool {
         self.entries.contains_key(path)
@@ -1763,8 +2023,8 @@ impl StaticReplay {
     fn ranked_entry(&self, path: &ProjectPath, pass: Pass) -> (&Entry, usize) {
         match pass {
             Pass::Primary => (&self.entries[path], 0),
-            Pass::RustPaths => {
-                let entry = &self.rust_references[path];
+            Pass::Rust(pass) => {
+                let entry = &self.rust_references[&(path.clone(), pass)];
                 (&entry.result, entry.extra_bytes())
             }
         }
@@ -1959,7 +2219,7 @@ impl Primary {
                 pass,
                 macro_imports,
             }) => Some(Deferred::Rust {
-                pass: pass.clone(),
+                pass: *pass,
                 macro_imports: macro_imports.clone(),
             }),
             None => None,

@@ -2710,6 +2710,81 @@ fn small_graph_changes_keep_primary_admission_without_reusing_stale_files() {
 }
 
 #[test]
+fn deferred_rust_passes_replay_while_their_reads_hold() {
+    const RUST: [(&str, &str); 2] = [
+        (
+            "src/lib.rs",
+            "mod leaf; macro_rules! twice { ($e:expr) => { $e; $e }; } \
+             #[macro_export] macro_rules! shout { () => {}; } \
+             pub fn root() { let local = 1; let _ = local; twice!(leaf::run()); }",
+        ),
+        (
+            "src/leaf.rs",
+            "use crate::shout; pub fn run() { let value = 2; let _ = value; shout!(); }",
+        ),
+    ];
+    const BEFORE: (&str, &str) = ("other.ts", "export function before() {}");
+    const AFTER: (&str, &str) = ("other.ts", "export function after() {}");
+    const MANIFEST: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = 'replay'\nversion = '0.1.0'\n",
+    );
+    let rust = parse_sources(&RUST);
+    // Budgets that end the pass inside the deferred passes, and one that does not.
+    for budget in (0..600).step_by(3).chain([WORK_MAX]) {
+        let mut previous: Option<std::sync::Arc<super::StaticReplay>> = None;
+        for (step, other) in [BEFORE, AFTER, BEFORE].into_iter().enumerate() {
+            let sources = [RUST[0], RUST[1], other];
+            let mut parsed = rust.clone();
+            parsed.extend(parse_sources(&[other]));
+            let held = previous.clone();
+            let mut warm = resolution_from_parsed(
+                "rust",
+                &sources,
+                &[MANIFEST],
+                budget,
+                &parsed,
+                &|graph, documents, namespace, work_max| {
+                    super::resolve_reusing(
+                        graph,
+                        documents,
+                        &[],
+                        namespace,
+                        work_max,
+                        held.as_deref(),
+                    )
+                },
+            );
+            let cold = resolution_from_parsed(
+                "rust",
+                &sources,
+                &[MANIFEST],
+                budget,
+                &parsed,
+                &resolve_unshared,
+            );
+            let retained = warm.replay.take();
+            assert_eq!(
+                format!("{warm:?}"),
+                format!("{cold:?}"),
+                "step {step} under {budget}"
+            );
+            if budget == WORK_MAX && step > 0 {
+                let retained = retained.as_deref().expect("retained Rust passes");
+                // Paths in both files, then the textual macro call and the macro import.
+                assert!(
+                    retained.reused_rust_passes >= retained.reused_rust_paths + 2,
+                    "step {step}: {} of {}",
+                    retained.reused_rust_passes,
+                    retained.reused_rust_paths
+                );
+            }
+            previous = retained;
+        }
+    }
+}
+
+#[test]
 fn captured_rust_replay_keeps_the_namespace_and_configuration_current() {
     const BASE: [(&str, &str); 2] = [
         ("src/lib.rs", "mod leaf; pub fn root() { leaf::run(); }"),

@@ -75,6 +75,7 @@ impl StaticReplay {
             }
             None => (0, tracker),
         };
+        let (rust_late, tracker) = self.rust_late_size(tracker);
         let (paths, tracker) = self.rust_paths.get_heap_size_with_tracker(tracker);
         let (units, tracker) = self.units.iter().fold(
             (std::mem::size_of_val(self.units.as_ref()), tracker),
@@ -94,6 +95,7 @@ impl StaticReplay {
                 .saturating_add(members)
                 .saturating_add(returns)
                 .saturating_add(emissions)
+                .saturating_add(rust_late)
                 .saturating_add(paths)
                 .saturating_add(graph_reads)
                 .saturating_add(units)
@@ -103,6 +105,17 @@ impl StaticReplay {
                 .saturating_add(publication),
             tracker,
         )
+    }
+}
+
+impl StaticReplay {
+    fn rust_late_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        match &self.rust_late {
+            Some(late) => {
+                retained_arc_material(late, tracker, |late, tracker| (late.bytes(), tracker))
+            }
+            None => (0, tracker),
+        }
     }
 }
 

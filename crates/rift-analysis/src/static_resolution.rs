@@ -417,18 +417,40 @@ fn resolve_reusing_from(
     {
         return resolve(graph, documents, shared, namespace, work_max);
     }
-    resolve_by_prepared(
-        graph,
-        (documents, shared),
-        namespace,
-        work_max,
-        previous,
-        |index, work, resolution| {
-            let replay =
-                replay::Replay::new(index, namespace, shared.is_empty(), previous, artifacts);
-            index.resolve_files_using(FileWork::CAPTURED, work, resolution, Some(replay));
-        },
-    )
+    let resolve_from = |previous: Option<&StaticReplay>| {
+        resolve_by_prepared(
+            graph,
+            (documents, shared),
+            namespace,
+            work_max,
+            previous,
+            |index, work, resolution| {
+                let replay =
+                    replay::Replay::new(index, namespace, shared.is_empty(), previous, artifacts);
+                index.resolve_files_using(FileWork::CAPTURED, work, resolution, Some(replay));
+            },
+        )
+    };
+    match resolve_from(previous) {
+        (resolution, RustCarry::Fit) => resolution,
+        // The pass read namespaces that are not the earlier ones, so nothing it carried
+        // holds: the same sources resolve again with no earlier publication.
+        (_, RustCarry::Unfit) => {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.static_resolution",
+                "Carried Rust namespaces did not fit their recorded work; resolving without the previous publication"
+            );
+            resolve_from(None).0
+        }
+    }
+}
+
+/// Whether Rust namespaces built on first use fit the work their earlier build recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RustCarry {
+    Fit,
+    Unfit,
 }
 
 /// Runs one static pass whose files `files` resolves against the built index.
@@ -442,7 +464,7 @@ fn resolve_by<'source>(
     work_max: usize,
     files: impl FnOnce(&Index<'source>, &mut Work, &mut StaticResolution),
 ) -> StaticResolution {
-    resolve_by_prepared(graph, documents, namespace, work_max, None, files)
+    resolve_by_prepared(graph, documents, namespace, work_max, None, files).0
 }
 
 fn resolve_by_prepared<'source>(
@@ -455,7 +477,7 @@ fn resolve_by_prepared<'source>(
     work_max: usize,
     previous: Option<&StaticReplay>,
     files: impl FnOnce(&Index<'source>, &mut Work, &mut StaticResolution),
-) -> StaticResolution {
+) -> (StaticResolution, RustCarry) {
     let mut edge_calls: BTreeMap<_, _> = documents
         .0
         .iter()
@@ -476,12 +498,13 @@ fn resolve_by_prepared<'source>(
         for coverage in edge_calls.values_mut() {
             coverage.unavailable = true;
         }
-        return StaticResolution {
+        let unavailable = StaticResolution {
             exhausted: work.exhausted,
             ended: true,
             edge_calls,
             ..StaticResolution::default()
         };
+        return (unavailable, RustCarry::Fit);
     };
     let mut resolution = StaticResolution {
         unavailable_sources: index.unavailable_sources,
@@ -495,47 +518,138 @@ fn resolve_by_prepared<'source>(
             files(&index, &mut work, &mut resolution);
         }
     );
-    rift_tracing::traced!(
+    let resolution = rift_tracing::traced!(
         component = "analysis",
         operation = "analysis.static_late",
-        { resolve_late(&index, documents.1, namespace, work_max, work, resolution) }
-    )
+        {
+            resolve_late(
+                &index,
+                documents.1,
+                namespace,
+                (work_max, previous),
+                work,
+                resolution,
+            )
+        }
+    );
+    let carry = if index
+        .rust_carry_unfit
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        RustCarry::Unfit
+    } else {
+        RustCarry::Fit
+    };
+    (resolution, carry)
 }
 
 fn resolve_late<'source>(
     index: &Index<'source>,
     shared: &'source [StaticSource<'source>],
     namespace: &NamespaceInput<'_>,
-    work_max: usize,
+    (work_max, previous): (usize, Option<&StaticReplay>),
     mut work: Work,
     mut resolution: StaticResolution,
 ) -> StaticResolution {
     append_deferred_ecmascript(&mut resolution);
     external::admit_declared(namespace, &mut resolution.external, work_max);
-    index.resolve_rust_extern_aliases(&mut work, &mut resolution);
-    index.resolve_rust_receivers(&mut work, &mut resolution);
-    index.resolve_rust_generics(&mut work, &mut resolution);
-    index.resolve_rust_library_root(&mut work, &mut resolution);
-    resolution.rust_crate_paths_start = index.resolve_rust_crate_references(
+    resolve_rust_late(
+        index,
+        shared,
+        namespace,
+        previous,
         &mut work,
         &mut resolution,
-        StaticFacts::rust_crate_paths,
     );
-    resolution.rust_crate_visibility_start = index.resolve_rust_crate_references(
-        &mut work,
-        &mut resolution,
-        StaticFacts::rust_crate_visibility,
-    );
-    index.resolve_rust_argument_values(&mut work, &mut resolution);
-    index.resolve_rust_import_qualifiers(&mut work, &mut resolution);
-    index.resolve_rust_shorthand(&mut work, &mut resolution);
-    index.resolve_rust_shared_sources(shared, namespace, &mut work, &mut resolution);
-    index.resolve_rust_parent_modules(&mut work, &mut resolution);
     index.resolve_python_comprehension_reads(&mut work, &mut resolution);
     resolution.javascript_callback_pattern_start = append_late_occurrences(
         &mut resolution.occurrences,
         &mut resolution.deferred_javascript_callback_patterns,
     );
+    resolve_late_after_rust(index, work, resolution)
+}
+
+/// Runs the late Rust passes, or adds the output the previous publication recorded for
+/// them when the same Rust selection and the same inputs repeat that run.
+fn resolve_rust_late<'source>(
+    index: &Index<'source>,
+    shared: &'source [StaticSource<'source>],
+    namespace: &NamespaceInput<'_>,
+    previous: Option<&StaticReplay>,
+    work: &mut Work,
+    resolution: &mut StaticResolution,
+) {
+    let held = previous
+        .and_then(|previous| previous.rust_late.clone())
+        .filter(|_| {
+            resolution
+                .replay
+                .as_ref()
+                .is_some_and(|replay| replay.rust_settled)
+        })
+        .filter(|late| late.repeats_under(resolution, work));
+    if let Some(late) = held {
+        late.append_into(resolution);
+        late.charge(work);
+        if let Some(replay) = resolution.replay.as_mut().and_then(Arc::get_mut) {
+            replay.rust_late = Some(late);
+        }
+        rift_tracing::info!(
+            component = "analysis",
+            operation = "analysis.static_rust_late",
+            replayed = true,
+            "Added the late Rust passes of the previous publication"
+        );
+        return;
+    }
+    let capture = shared.is_empty()
+        && !work.exhausted
+        && resolution
+            .replay
+            .as_ref()
+            .is_some_and(|replay| replay.records_rust());
+    let before = capture.then(|| replay::LateBefore::capture(resolution, work.budget.remaining()));
+    let recovered = index.resolve_rust_extern_aliases(work, resolution);
+    let after_extern = capture.then(|| replay::LateAfterExtern::capture(resolution));
+    index.resolve_rust_receivers(work, resolution);
+    index.resolve_rust_generics(work, resolution);
+    index.resolve_rust_library_root(work, resolution);
+    resolution.rust_crate_paths_start =
+        index.resolve_rust_crate_references(work, resolution, StaticFacts::rust_crate_paths);
+    resolution.rust_crate_visibility_start =
+        index.resolve_rust_crate_references(work, resolution, StaticFacts::rust_crate_visibility);
+    index.resolve_rust_argument_values(work, resolution);
+    index.resolve_rust_import_qualifiers(work, resolution);
+    index.resolve_rust_shorthand(work, resolution);
+    index.resolve_rust_shared_sources(shared, namespace, work, resolution);
+    index.resolve_rust_parent_modules(work, resolution);
+    if let Some((before, after_extern)) = before.zip(after_extern) {
+        let late = replay::RustLate::capture(
+            resolution,
+            before,
+            &after_extern,
+            recovered,
+            (work.budget.remaining(), work.exhausted),
+        );
+        rift_tracing::info!(
+            component = "analysis",
+            operation = "analysis.static_rust_late",
+            replayed = false,
+            retained = late.is_some(),
+            "Resolved the late Rust passes"
+        );
+        if let Some(replay) = resolution.replay.as_mut().and_then(Arc::get_mut) {
+            replay.rust_late = late;
+        }
+    }
+}
+
+/// The late passes after the Rust and first Python passes, in their fixed order.
+fn resolve_late_after_rust(
+    index: &Index<'_>,
+    mut work: Work,
+    mut resolution: StaticResolution,
+) -> StaticResolution {
     index.resolve_javascript_lexical_alias_calls(&mut work, &mut resolution);
     index.resolve_javascript_assigned_members(&mut work, &mut resolution);
     resolution.typescript_signature_type_parameter_start = append_late_occurrences(
@@ -706,13 +820,34 @@ enum DeferredReferences<'source> {
     },
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 enum RustReferencePass {
     Paths,
     RootMacros,
     TextualMacros,
     MacroImports,
     LocalBindings,
+}
+
+impl get_size2::GetSize for RustReferencePass {}
+
+impl RustReferencePass {
+    /// The next class after this one that has source evidence in `file`.
+    fn following(self, file: &File<'_>, macro_imports: &[ByteRange]) -> Option<Self> {
+        let imports = !macro_imports.is_empty();
+        let textual = imports || !file.facts.rust_textual_macro_calls().is_empty();
+        let root = textual || !file.facts.rust_root_macro_calls().is_empty();
+        let locals = (file.rust_local_count != 0).then_some(Self::LocalBindings);
+        match self {
+            Self::Paths => root.then_some(Self::RootMacros).or(locals),
+            Self::RootMacros => textual.then_some(Self::TextualMacros).or(locals),
+            Self::TextualMacros => imports.then_some(Self::MacroImports).or(locals),
+            Self::MacroImports => locals,
+            Self::LocalBindings => None,
+        }
+    }
 }
 
 struct DeferredImports<'source> {
@@ -2321,7 +2456,21 @@ struct Index<'source> {
     provider: ProviderId,
     files: replay::Files<'source>,
     rust_extern_files: Vec<&'source str>,
-    rust: rust::Namespaces<'source>,
+    /// Built in preparation, or on first use when an earlier publication carries the
+    /// Rust results.
+    rust_namespaces: OnceLock<rust::Namespaces<'source>>,
+    /// The input a namespace build on first use reads.
+    rust_input: NamespaceInput<'source>,
+    /// The earlier tables a namespace build on first use reuses.
+    rust_prior: replay::RustTables,
+    /// The work the Rust namespaces charge, when their build did not end on the budget.
+    rust_namespace_used: Option<usize>,
+    /// Whether an earlier publication over the same Rust selection, configuration and
+    /// graph units carries the Rust results.
+    rust_carried: bool,
+    /// Set when a namespace build on first use did not fit its recorded work. The pass
+    /// that read those namespaces is then resolved again without its carry.
+    rust_carry_unfit: std::sync::atomic::AtomicBool,
     javascript: javascript::PackageModes<'source>,
     owners: external::Owners<'source>,
     edge_python: python_edges::EdgePythonModules,
@@ -2337,6 +2486,65 @@ struct Index<'source> {
     /// Budget every file pass consumed, joined or not.
     #[cfg(test)]
     performed: std::sync::atomic::AtomicUsize,
+}
+
+/// The Rust namespaces of one preparation, built now or deferred to first use.
+struct RustPreparation<'source> {
+    namespaces: OnceLock<rust::Namespaces<'source>>,
+    prior: replay::RustTables,
+    used: Option<usize>,
+    carried: bool,
+}
+
+impl<'source> RustPreparation<'source> {
+    /// An earlier publication over the same Rust selection carries every Rust result
+    /// whose observations still hold. The namespaces are then built only on first use,
+    /// and this pass charges the work the earlier build used.
+    fn new(
+        graph: &NormalizedGraph,
+        (files, shared): (
+            &Arc<BTreeMap<&'source str, File<'source>>>,
+            &'source [StaticSource<'source>],
+        ),
+        namespace: &NamespaceInput<'_>,
+        admitted_binding: &impl Fn(Target<'source>) -> bool,
+        work: &mut Work,
+        previous: Option<&StaticReplay>,
+    ) -> Option<Self> {
+        let previous = previous.filter(|_| shared.is_empty());
+        let selection =
+            previous.and_then(|previous| previous.rust_carry_for(graph, files, namespace));
+        if let Some(used) =
+            selection.filter(|&used| !work.exhausted && used <= work.budget.remaining())
+        {
+            work.budget = LoopBudget::new(work.budget.remaining() - used);
+            return Some(Self {
+                namespaces: OnceLock::new(),
+                prior: previous
+                    .map(StaticReplay::carried_rust_tables)
+                    .unwrap_or_default(),
+                used: Some(used),
+                carried: true,
+            });
+        }
+        let before = work.budget.remaining();
+        let built = rift_tracing::traced!(
+            component = "analysis",
+            operation = "analysis.static_rust_namespaces",
+            {
+                let previous = previous
+                    .and_then(|previous| previous.rust_tables_for(files, namespace))
+                    .unwrap_or_default();
+                rust::Namespaces::new(files, shared, namespace, admitted_binding, work, previous)
+            }
+        )?;
+        Some(Self {
+            namespaces: OnceLock::from(built),
+            prior: replay::RustTables::default(),
+            used: (!work.exhausted).then(|| before - work.budget.remaining()),
+            carried: selection.is_some(),
+        })
+    }
 }
 
 impl<'source> Index<'source> {
@@ -2413,23 +2621,13 @@ impl<'source> Index<'source> {
         }
         rust_extern_files.sort_unstable();
         let files = Arc::new(files);
-        let rust = rift_tracing::traced!(
-            component = "analysis",
-            operation = "analysis.static_rust_namespaces",
-            {
-                let previous = previous
-                    .filter(|_| documents.1.is_empty())
-                    .and_then(|previous| previous.rust_tables_for(&files, namespace))
-                    .unwrap_or_default();
-                rust::Namespaces::new(
-                    &files,
-                    documents.1,
-                    namespace,
-                    &admitted_binding,
-                    work,
-                    previous,
-                )
-            }
+        let rust = RustPreparation::new(
+            graph,
+            (&files, documents.1),
+            namespace,
+            &admitted_binding,
+            work,
+            previous,
         )?;
         let javascript = rift_tracing::traced!(
             component = "analysis",
@@ -2442,7 +2640,12 @@ impl<'source> Index<'source> {
             provider: provider?,
             files: replay::Files(files),
             rust_extern_files,
-            rust,
+            rust_namespaces: rust.namespaces,
+            rust_input: *namespace,
+            rust_prior: rust.prior,
+            rust_namespace_used: rust.used,
+            rust_carried: rust.carried,
+            rust_carry_unfit: std::sync::atomic::AtomicBool::new(false),
             javascript,
             owners,
             edge_python,
@@ -2476,6 +2679,40 @@ impl<'source> Index<'source> {
             })
             .and_then(|position| graph.record_state(position))
             .is_some_and(|(state, _)| state == rift_core::SymbolResolution::Established)
+    }
+
+    /// The Rust namespaces of this selection. A carried preparation builds them here on
+    /// first use, under the work their earlier build used and this pass already charged.
+    fn rust(&self) -> &rust::Namespaces<'source> {
+        self.rust_namespaces.get_or_init(|| {
+            let admitted = |target| {
+                Self::admitted_binding(
+                    self.graph,
+                    Some((&self.provider, self.syntax_publication)),
+                    target,
+                )
+            };
+            let mut work = Work::new(self.rust_namespace_used.unwrap_or_default());
+            let built = rift_tracing::traced!(
+                component = "analysis",
+                operation = "analysis.static_rust_namespaces",
+                {
+                    rust::Namespaces::new(
+                        &self.files.0,
+                        &[],
+                        &self.rust_input,
+                        &admitted,
+                        &mut work,
+                        self.rust_prior.prepared(),
+                    )
+                }
+            );
+            if built.is_none() || work.exhausted {
+                self.rust_carry_unfit
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            built.unwrap_or_default()
+        })
     }
 
     /// The site of an import whose declaration a dependency or the standard library owns.
@@ -2839,11 +3076,11 @@ impl<'source> Index<'source> {
         match (sites, replay) {
             (
                 DeferredReferences::Rust {
-                    pass: RustReferencePass::Paths,
+                    pass,
                     macro_imports,
                 },
                 Some(replay),
-            ) => replay.resolve_rust_paths(file, macro_imports, work, resolution),
+            ) => replay.resolve_rust_pass(file, pass, macro_imports, work, resolution),
             (sites, _) => self.resolve_deferred_sites(file, sites, work, resolution),
         }
     }
@@ -2941,7 +3178,7 @@ impl<'source> Index<'source> {
                 pass,
                 macro_imports,
             } => self
-                .resolve_deferred_rust(file, &pass, &macro_imports, work, resolution)
+                .resolve_deferred_rust(file, pass, &macro_imports, work, resolution)
                 .map(|pass| DeferredReferences::Rust {
                     pass,
                     macro_imports,
@@ -2985,44 +3222,29 @@ impl<'source> Index<'source> {
     fn resolve_deferred_rust(
         &self,
         file: &File<'source>,
-        pass: &RustReferencePass,
+        pass: RustReferencePass,
         macro_imports: &[ByteRange],
         work: &mut Work,
         resolution: &mut StaticResolution,
     ) -> Option<RustReferencePass> {
-        let locals = (file.rust_local_count != 0).then_some(RustReferencePass::LocalBindings);
         match pass {
             RustReferencePass::Paths => {
                 self.rust_call_qualifiers(file, work, resolution);
                 self.rust_value_reads(file, work, resolution);
                 self.rust_field_sites(file, work, resolution);
-                (!file.facts.rust_root_macro_calls().is_empty()
-                    || !file.facts.rust_textual_macro_calls().is_empty()
-                    || !macro_imports.is_empty())
-                .then_some(RustReferencePass::RootMacros)
-                .or(locals)
             }
-            RustReferencePass::RootMacros => {
-                self.rust_root_macro_calls(file, work, resolution);
-                (!file.facts.rust_textual_macro_calls().is_empty() || !macro_imports.is_empty())
-                    .then_some(RustReferencePass::TextualMacros)
-                    .or(locals)
-            }
+            RustReferencePass::RootMacros => self.rust_root_macro_calls(file, work, resolution),
             RustReferencePass::TextualMacros => {
                 self.rust_textual_macro_calls(file, work, resolution);
-                (!macro_imports.is_empty())
-                    .then_some(RustReferencePass::MacroImports)
-                    .or(locals)
             }
             RustReferencePass::MacroImports => {
                 self.rust_macro_imports(file, macro_imports, work, resolution);
-                locals
             }
             RustReferencePass::LocalBindings => {
                 self.rust_local_bindings(file, false, work, resolution);
-                None
             }
         }
+        pass.following(file, macro_imports)
     }
 
     /// One file's pass under its own budget, with a result of its own.
@@ -3485,7 +3707,7 @@ impl<'source> Index<'source> {
         match file.document.facts.language().name.as_str() {
             "javascript" | "typescript" => self.edge_javascript_target(file, range, work),
             "python" => self.python_type(file, range, work),
-            "rust" => self.rust.edge_type_target(file, range, work),
+            "rust" => self.rust().edge_type_target(file, range, work),
             _ => None,
         }
     }
@@ -3501,7 +3723,7 @@ impl<'source> Index<'source> {
         }
         match file.document.facts.language().name.as_str() {
             "javascript" | "typescript" => self.javascript_call(file, call, work),
-            "rust" => self.rust.call(file, call, work),
+            "rust" => self.rust().call(file, call, work),
             "python" => self.edge_python_call(file, call, work),
             _ => None,
         }
@@ -3518,7 +3740,9 @@ impl<'source> Index<'source> {
             | StaticBindingKind::JavaScriptRequire {
                 export: Some(_), ..
             } => Some((binding.name, self.javascript_import(file, binding, work))),
-            StaticBindingKind::RustUse { path } => Some((path, self.rust.import(file, path, work))),
+            StaticBindingKind::RustUse { path } => {
+                Some((path, self.rust().import(file, path, work)))
+            }
             StaticBindingKind::PythonImport { .. } | StaticBindingKind::PythonModule { .. } => {
                 Some((
                     binding.name,

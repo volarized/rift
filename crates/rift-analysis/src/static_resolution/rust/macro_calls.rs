@@ -7,7 +7,28 @@ use rift_protocol::read::EdgeKind;
 use rift_syntax::{ByteRange, StaticRustMacroDefinition};
 
 use super::{Namespaces, namespace_visible};
-use crate::static_resolution::{File, Index, StaticResolution, Target, Work};
+use crate::static_resolution::{File, Index, StaticOccurrence, StaticResolution, Target, Work};
+
+/// Adds resolved macro imports in site order. Each one replaces an import the earlier
+/// passes left out, so the pass ends once none is left out. The result is the work left
+/// at that import, which is all the pass charged.
+pub(in crate::static_resolution) fn admit_macro_imports(
+    result: &mut StaticResolution,
+    found: impl IntoIterator<Item = (StaticOccurrence, usize)>,
+) -> Option<usize> {
+    for (occurrence, left) in found {
+        let Some(remaining) = result.omitted.get_mut(&EdgeKind::Imports) else {
+            return Some(left);
+        };
+        *remaining = remaining.saturating_sub(1);
+        if *remaining == 0 {
+            result.omitted.remove(&EdgeKind::Imports);
+        }
+        result.unresolved_sites = result.unresolved_sites.saturating_sub(1);
+        result.record_kind(Some(occurrence), EdgeKind::Imports);
+    }
+    None
+}
 
 impl<'source> Index<'source> {
     pub(in crate::static_resolution) fn rust_root_macro_calls(
@@ -24,7 +45,9 @@ impl<'source> Index<'source> {
                 continue;
             }
             let occurrence = file.text(call.name).and_then(|name| {
-                let target = self.rust.root_macro_target(file, call.range, name, work)?;
+                let target = self
+                    .rust()
+                    .root_macro_target(file, call.range, name, work)?;
                 self.occurrence(file, call.range, call.name, ReferenceRole::Call, target)
             });
             result.record_kind(occurrence, EdgeKind::Calls);
@@ -62,7 +85,7 @@ impl<'source> Index<'source> {
                 continue;
             }
             let occurrence = self
-                .rust
+                .rust()
                 .textual_macro_target(file, call.range, name, definitions, work)
                 .and_then(|target| {
                     self.occurrence(file, call.range, call.name, ReferenceRole::Call, target)
@@ -77,30 +100,38 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
+        let found = self.rust_macro_import_rows(file, sites, work);
+        if let Some(left) = admit_macro_imports(result, found) {
+            work.budget = rift_core::LoopBudget::new(left);
+            work.exhausted = false;
+        }
+    }
+
+    /// Resolves the named macro imports in site order, each with the work left once it
+    /// is resolved.
+    pub(in crate::static_resolution) fn rust_macro_import_rows(
+        &self,
+        file: &File<'source>,
+        sites: &[ByteRange],
+        work: &mut Work,
+    ) -> Vec<(StaticOccurrence, usize)> {
+        let mut found = Vec::new();
         for &site in sites {
             if !work.charge() {
-                return;
+                break;
             }
             let occurrence = self
-                .rust
+                .rust()
                 .macro_import_target(file, site, work)
                 .and_then(|target| self.rust_import_occurrence(file, site, target, work));
             if work.exhausted {
-                return;
+                break;
             }
-            let Some(occurrence) = occurrence else {
-                continue;
-            };
-            let Some(remaining) = result.omitted.get_mut(&EdgeKind::Imports) else {
-                return;
-            };
-            *remaining = remaining.saturating_sub(1);
-            if *remaining == 0 {
-                result.omitted.remove(&EdgeKind::Imports);
+            if let Some(occurrence) = occurrence {
+                found.push((occurrence, work.budget.remaining()));
             }
-            result.unresolved_sites = result.unresolved_sites.saturating_sub(1);
-            result.record_kind(Some(occurrence), EdgeKind::Imports);
         }
+        found
     }
 }
 

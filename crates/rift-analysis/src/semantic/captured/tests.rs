@@ -41,6 +41,16 @@ fn project_with_metadata(
     revision: u64,
     previous: Option<&WorkspaceSemantics>,
 ) -> WorkspaceSemantics {
+    project_with_edges(files, metadata, revision, previous, 64)
+}
+
+fn project_with_edges(
+    files: &[&IndexedFile],
+    metadata: &[PackageSource<'_>],
+    revision: u64,
+    previous: Option<&WorkspaceSemantics>,
+    edges_max: usize,
+) -> WorkspaceSemantics {
     let language = Language::from_identity_segment("javascript").expect("JavaScript language");
     let sources = files
         .iter()
@@ -57,7 +67,7 @@ fn project_with_metadata(
     .expect("captured context");
     WorkspaceSemantics::prepare_captured_project_facts_after(input, files, 64, revision, previous)
         .expect("captured admission")
-        .build(64, previous.map(WorkspaceSemantics::graph))
+        .build(edges_max, previous.map(WorkspaceSemantics::graph))
         .expect("captured static semantics")
         .semantics
 }
@@ -848,5 +858,613 @@ fn captured_project_reexports_recheck_missing_targets_and_ambiguous_stars() {
         aliases(&warm)
             .iter()
             .any(|(from, to)| from.ends_with("index.ts#kept") && to.ends_with("first.ts#kept"))
+    );
+}
+
+/// Every observable static output of one publication, without the retained replay inputs.
+fn static_outputs(view: &WorkspaceSemantics) -> String {
+    let resolution = &view.static_resolution;
+    format!(
+        "{:?}",
+        (
+            view.static_occurrences().collect::<Vec<_>>(),
+            &resolution.external,
+            &resolution.edge_calls,
+            &resolution.omitted,
+            resolution.analyzed_sources,
+            resolution.unavailable_sources,
+            resolution.unresolved_sites,
+            resolution.exhausted,
+            resolution.ended,
+        )
+    )
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered sequence of trees, each compared with its cold build"
+)]
+fn warm_publications_equal_cold_builds_across_edits_additions_removals_and_manifests() {
+    let cargo = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let package = ProjectPath::new("package.json").expect("manifest path");
+    let tsconfig = ProjectPath::new("tsconfig.json").expect("manifest path");
+    let crate_first = "[package]\nname = 'first'\nversion = '0.1.0'";
+    let crate_second = "[package]\nname = 'second'\nversion = '0.1.0'";
+    let crate_dependent =
+        "[package]\nname = 'second'\nversion = '0.1.0'\n[dependencies]\nserde = '1'";
+    let package_first = r#"{ "name": "fixture", "type": "commonjs" }"#;
+    let package_second = r#"{ "name": "fixture", "type": "module" }"#;
+    let tsconfig_text = r#"{ "compilerOptions": { "baseUrl": "." } }"#;
+
+    let lib = source_file(
+        "src/lib.rs",
+        "mod helper; pub fn start() { helper::ready(); }",
+    );
+    let lib_extra = source_file(
+        "src/lib.rs",
+        "mod extra; mod helper; pub fn start() { helper::ready(); extra::more(); }",
+    );
+    let helper = source_file("src/helper.rs", "pub fn ready() { inner(); } fn inner() {}");
+    let helper_renamed = source_file(
+        "src/helper.rs",
+        "pub fn ready() { renamed(); } fn renamed() {}",
+    );
+    let extra = source_file("src/extra.rs", "pub fn more() { crate::helper::ready(); }");
+    let lib_reexport = source_file(
+        "src/lib.rs",
+        "mod helper; pub use helper::ready; pub fn start() { ready(); }",
+    );
+    let lib_reexport_edited = source_file(
+        "src/lib.rs",
+        "mod helper; pub use helper::ready as go; pub fn start() { go(); }",
+    );
+    let lib_shape = source_file(
+        "src/lib.rs",
+        "mod helper; mod shape; use shape::Area; pub use helper::ready as go; \
+         pub fn start() { go(); shape::Unit.area(); }",
+    );
+    let shape = source_file(
+        "src/shape.rs",
+        "pub trait Area { fn area(&self) -> u8; } pub struct Unit; \
+         impl Area for Unit { fn area(&self) -> u8 { one() } } \
+         fn one() -> u8 { 1 } fn two() -> u8 { 2 }",
+    );
+    let shape_edited = source_file(
+        "src/shape.rs",
+        "pub trait Area { fn area(&self) -> u8; } pub struct Unit; \
+         impl Area for Unit { fn area(&self) -> u8 { two() } } \
+         fn one() -> u8 { 1 } fn two() -> u8 { 2 }",
+    );
+    let lib_made = source_file(
+        "src/lib.rs",
+        "mod helper; mod made; mod shape; use serde::Serialize; use shape::Area; \
+         pub use helper::ready as go; \
+         pub fn start() { go(); shape::Unit.area(); made::first(); made::second(); }",
+    );
+    let made = source_file(
+        "src/made.rs",
+        "macro_rules! make { () => { pub fn first() {} }; } make!();",
+    );
+    let made_edited = source_file(
+        "src/made.rs",
+        "macro_rules! make { () => { pub fn second() {} }; } make!();",
+    );
+    let index = source_file(
+        "index.ts",
+        "import { run } from './util.js'; import { added } from './added.js'; \
+         export function main() { run(); added(); }",
+    );
+    let index_moved = source_file(
+        "index.ts",
+        "import { run } from './utils.js'; import { added } from './added.js'; \
+         export function main() { run(); added(); }",
+    );
+    let util = source_file(
+        "util.ts",
+        "export function run() { local(); } function local() {}",
+    );
+    let util_edited = source_file(
+        "util.ts",
+        "export function run() { other(); } function other() {}",
+    );
+    let utils = source_file(
+        "utils.ts",
+        "export function run() { other(); } function other() {}",
+    );
+    let added = source_file("added.ts", "export function added() { return 1; }");
+    let removed = source_file(
+        "removed.js",
+        "const { run } = require('./util.js'); function call() { run(); } module.exports = call;",
+    );
+    let consumer = source_file(
+        "consumer.ts",
+        "import call from './removed.js'; export function use() { call(); }",
+    );
+
+    // Each step is a complete tree: its files, then the Cargo and package manifests.
+    let steps: [(Vec<&IndexedFile>, &str, &str); 16] = [
+        // The import of `added.ts` finds nothing yet.
+        (
+            vec![&lib, &helper, &index, &util, &removed, &consumer],
+            crate_first,
+            package_first,
+        ),
+        (
+            vec![&lib, &helper, &index, &util_edited, &removed, &consumer],
+            crate_first,
+            package_first,
+        ),
+        // An addition that an earlier lookup missed.
+        (
+            vec![
+                &lib,
+                &helper,
+                &index,
+                &util_edited,
+                &added,
+                &removed,
+                &consumer,
+            ],
+            crate_first,
+            package_first,
+        ),
+        // A removal that another file reads.
+        (
+            vec![&lib, &helper, &index, &util_edited, &added, &consumer],
+            crate_first,
+            package_first,
+        ),
+        // A rename: the old path disappears, the new path appears, and the importer follows.
+        (
+            vec![&lib, &helper, &index_moved, &utils, &added, &consumer],
+            crate_first,
+            package_first,
+        ),
+        (
+            vec![
+                &lib,
+                &helper_renamed,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_first,
+            package_first,
+        ),
+        // A Rust addition and the module declaration that reaches it.
+        (
+            vec![
+                &lib_extra,
+                &helper_renamed,
+                &extra,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_first,
+            package_first,
+        ),
+        (
+            vec![
+                &lib_extra,
+                &helper_renamed,
+                &extra,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        // A Rust removal after the manifest edits.
+        (
+            vec![
+                &lib,
+                &helper_renamed,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        // A `pub use` re-export, then an edit of the name it exports.
+        (
+            vec![
+                &lib_reexport,
+                &helper_renamed,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        (
+            vec![
+                &lib_reexport_edited,
+                &helper_renamed,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        // A trait implementation, then an edit of its method body.
+        (
+            vec![
+                &lib_shape,
+                &helper_renamed,
+                &shape,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        (
+            vec![
+                &lib_shape,
+                &helper_renamed,
+                &shape_edited,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        // A macro definition, then an edit that changes the item it generates while the
+        // file that calls both items stays the same.
+        (
+            vec![
+                &lib_made,
+                &helper_renamed,
+                &made,
+                &shape_edited,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        (
+            vec![
+                &lib_made,
+                &helper_renamed,
+                &made_edited,
+                &shape_edited,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_second,
+            package_second,
+        ),
+        // A `[dependencies]` edit that declares the crate `src/lib.rs` imports from.
+        (
+            vec![
+                &lib_made,
+                &helper_renamed,
+                &made_edited,
+                &shape_edited,
+                &index_moved,
+                &utils,
+                &added,
+                &consumer,
+            ],
+            crate_dependent,
+            package_second,
+        ),
+    ];
+
+    // Small edge limits end the static pass on its work budget at different places.
+    let mut carried_after_the_budget = 0;
+    for edges_max in (1..=40).chain([64]) {
+        let mut previous: Option<WorkspaceSemantics> = None;
+        for (step, (files, crate_manifest, package_manifest)) in steps.iter().enumerate() {
+            let metadata = [
+                PackageSource::new(&cargo, crate_manifest),
+                PackageSource::new(&package, package_manifest),
+                PackageSource::new(&tsconfig, tsconfig_text),
+            ];
+            let revision = u64::try_from(step).expect("step") + 1;
+            let at = format!("step {step} with {edges_max} edges");
+            let warm = project_with_edges(files, &metadata, revision, previous.as_ref(), edges_max);
+            let cold = project_with_edges(files, &metadata, revision, None, edges_max);
+            assert_eq!(
+                warm.graph().records(),
+                cold.graph().records(),
+                "records at {at}"
+            );
+            assert_eq!(
+                warm.graph().edges(),
+                cold.graph().edges(),
+                "graph edges at {at}"
+            );
+            assert_eq!(
+                warm.edges().edges().collect::<Vec<_>>(),
+                cold.edges().edges().collect::<Vec<_>>(),
+                "edges at {at}"
+            );
+            assert_eq!(
+                static_outputs(&warm),
+                static_outputs(&cold),
+                "static resolution at {at}"
+            );
+            let replay = warm.static_resolution.replay.as_deref();
+            let carried = replay
+                .zip(
+                    previous
+                        .as_ref()
+                        .and_then(|previous| previous.static_resolution.replay.as_deref()),
+                )
+                .is_some_and(|(replay, previous)| replay.carries_rust_late_from(previous));
+            carried_after_the_budget += usize::from(carried && warm.static_resolution.exhausted);
+            if edges_max == 64 {
+                // Every step but the last changes what the static pass answers; the
+                // dependency edit names no source this fixture holds.
+                if let Some(previous) = previous.as_ref() {
+                    assert_eq!(
+                        static_outputs(previous) != static_outputs(&warm),
+                        step != 15,
+                        "changed answers at {at}"
+                    );
+                }
+                let replay = replay.expect("retained replay inputs");
+                // Only the ECMAScript edits leave every Rust input unchanged.
+                assert_eq!(carried, (1..=4).contains(&step), "late Rust at {at}");
+                assert_eq!(replay.built_rust_namespaces, !carried, "namespaces at {at}");
+            }
+            previous = Some(warm);
+        }
+    }
+    // Some late Rust passes that ended on the budget repeat from the same work left.
+    assert!(carried_after_the_budget > 0);
+}
+
+#[test]
+fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
+    let lib = source_file(
+        "src/lib.rs",
+        "mod helper; pub fn start() { helper::ready(); }",
+    );
+    let helper = source_file(
+        "src/helper.rs",
+        "#[cfg(feature = \"primary\")] pub fn ready() { first(); } \
+         #[cfg(not(feature = \"primary\"))] pub fn ready() { second(); } \
+         fn first() {} fn second() {}",
+    );
+    let files = [&lib, &helper];
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname = 'first'\nversion = '0.1.0'\n[features]\nprimary = []\n",
+    )];
+    let language = Language::from_identity_segment("rust").expect("Rust language");
+    let sources = files
+        .iter()
+        .map(|file| PackageSource::new(file.path(), file.source()))
+        .collect::<Vec<_>>();
+    let project = |flags: &[&str], revision, previous: Option<&WorkspaceSemantics>| {
+        let input = NamespaceInput::project(
+            &SymbolOwner::Local,
+            &language,
+            &sources,
+            &metadata,
+            &[],
+            ExactPackageLimits::new(16, 32_768),
+        )
+        .expect("captured context");
+        let input = if flags.is_empty() {
+            input
+        } else {
+            input
+                .with_rust_configuration(&manifest, flags)
+                .expect("captured flags")
+        };
+        WorkspaceSemantics::prepare_captured_project_facts_after(
+            input, &files, 64, revision, previous,
+        )
+        .expect("captured admission")
+        .build(64, previous.map(WorkspaceSemantics::graph))
+        .expect("captured static semantics")
+        .semantics
+    };
+    let primary = ["feature=\"primary\""];
+    let steps: [&[&str]; 4] = [&[], &primary, &primary, &[]];
+    let mut previous: Option<WorkspaceSemantics> = None;
+    for (step, flags) in steps.into_iter().enumerate() {
+        let revision = u64::try_from(step).expect("step") + 1;
+        let warm = project(flags, revision, previous.as_ref());
+        let cold = project(flags, revision, None);
+        assert_eq!(
+            warm.graph().records(),
+            cold.graph().records(),
+            "step {step}"
+        );
+        assert_eq!(
+            warm.edges().edges().collect::<Vec<_>>(),
+            cold.edges().edges().collect::<Vec<_>>(),
+            "step {step}"
+        );
+        assert_eq!(static_outputs(&warm), static_outputs(&cold), "step {step}");
+        if let Some(previous) = previous.as_ref() {
+            let carried = warm
+                .static_resolution
+                .replay
+                .as_deref()
+                .zip(previous.static_resolution.replay.as_deref())
+                .is_some_and(|(replay, previous)| replay.carries_rust_late_from(previous));
+            // Only the repeated flags leave the Rust context unchanged.
+            assert_eq!(carried, step == 2, "late Rust at step {step}");
+            assert_eq!(
+                static_outputs(previous) != static_outputs(&warm),
+                step != 2,
+                "changed answers at step {step}"
+            );
+        }
+        previous = Some(warm);
+    }
+}
+
+#[test]
+fn carried_late_rust_passes_keep_the_calls_an_extern_alias_recovers() {
+    let lib = source_file(
+        "src/lib.rs",
+        "extern crate self as me; mod helper; \
+         pub fn start() { me::helper::ready(); me::finish(); } pub fn finish() {}",
+    );
+    let helper = source_file("src/helper.rs", "pub fn ready() {}");
+    let before = source_file("index.ts", "export function initial() {}");
+    let after = source_file("index.ts", "export function updated() {}");
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname = 'first'\nversion = '0.1.0'",
+    )];
+    let first = project_with_metadata(&[&lib, &helper, &before], &metadata, 1, None);
+    let warm = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, Some(&first));
+    let cold = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, None);
+    assert_eq!(warm.graph().records(), cold.graph().records());
+    assert_eq!(
+        warm.edges().edges().collect::<Vec<_>>(),
+        cold.edges().edges().collect::<Vec<_>>()
+    );
+    assert_eq!(static_outputs(&warm), static_outputs(&cold));
+    let replay = warm
+        .static_resolution
+        .replay
+        .as_deref()
+        .expect("retained replay inputs");
+    assert!(!replay.built_rust_namespaces);
+    assert!(
+        replay.carries_rust_late_from(
+            first
+                .static_resolution
+                .replay
+                .as_deref()
+                .expect("captured replay")
+        )
+    );
+}
+
+#[test]
+fn carried_rust_namespaces_past_their_recorded_work_resolve_without_the_carry() {
+    let lib = source_file(
+        "src/lib.rs",
+        "mod helper; pub fn start() { helper::ready(); }",
+    );
+    let helper = source_file("src/helper.rs", "pub fn ready() { inner(); } fn inner() {}");
+    let before = source_file("index.ts", "export function initial() {}");
+    let after = source_file("index.ts", "export function updated() {}");
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname = 'first'\nversion = '0.1.0'",
+    )];
+    let mut first = project_with_metadata(&[&lib, &helper, &before], &metadata, 1, None);
+    // `src/lib.rs` runs again and builds the namespaces, which cannot fit no work.
+    let held = Arc::get_mut(
+        first
+            .static_resolution
+            .replay
+            .as_mut()
+            .expect("captured replay"),
+    )
+    .expect("unshared replay");
+    held.saturate_without("src/lib.rs");
+    held.record_no_rust_namespace_work();
+    let warm = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, Some(&first));
+    let cold = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, None);
+    assert_eq!(warm.graph().records(), cold.graph().records());
+    assert_eq!(
+        warm.edges().edges().collect::<Vec<_>>(),
+        cold.edges().edges().collect::<Vec<_>>()
+    );
+    assert_eq!(static_outputs(&warm), static_outputs(&cold));
+    assert!(
+        static_outputs(&warm).contains("ready"),
+        "resolved Rust calls"
+    );
+    let replay = warm
+        .static_resolution
+        .replay
+        .as_deref()
+        .expect("retained replay inputs");
+    // The publication kept nothing of the earlier one.
+    assert!(
+        !replay.carries_rust_late_from(
+            first
+                .static_resolution
+                .replay
+                .as_deref()
+                .expect("captured replay")
+        )
+    );
+}
+
+#[test]
+fn carried_rust_namespaces_are_built_when_a_rust_file_pass_runs_again() {
+    let lib = source_file(
+        "src/lib.rs",
+        "mod helper; pub fn start() { helper::ready(); }",
+    );
+    let helper = source_file("src/helper.rs", "pub fn ready() { inner(); } fn inner() {}");
+    let before = source_file("index.ts", "export function initial() {}");
+    let after = source_file("index.ts", "export function updated() {}");
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname = 'first'\nversion = '0.1.0'",
+    )];
+    let mut first = project_with_metadata(&[&lib, &helper, &before], &metadata, 1, None);
+    // Without its held primary result, `src/lib.rs` runs again and reads the namespaces.
+    Arc::get_mut(
+        first
+            .static_resolution
+            .replay
+            .as_mut()
+            .expect("captured replay"),
+    )
+    .expect("unshared replay")
+    .saturate_without("src/lib.rs");
+    let warm = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, Some(&first));
+    let cold = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, None);
+    assert_eq!(warm.graph().records(), cold.graph().records());
+    assert_eq!(
+        warm.edges().edges().collect::<Vec<_>>(),
+        cold.edges().edges().collect::<Vec<_>>()
+    );
+    assert_eq!(static_outputs(&warm), static_outputs(&cold));
+    let replay = warm
+        .static_resolution
+        .replay
+        .as_deref()
+        .expect("retained replay inputs");
+    assert!(replay.built_rust_namespaces);
+    // The late Rust passes read the same call sites from the evaluated primary pass.
+    assert!(
+        replay.carries_rust_late_from(
+            first
+                .static_resolution
+                .replay
+                .as_deref()
+                .expect("captured replay")
+        )
     );
 }

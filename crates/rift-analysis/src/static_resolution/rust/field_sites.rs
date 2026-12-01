@@ -27,7 +27,7 @@ impl<'source> Index<'source> {
                 (ReferenceRole::Read, EdgeKind::Reads)
             };
             let occurrence = self
-                .rust
+                .rust()
                 .field_site_target(file, *site, work)
                 .and_then(|target| self.occurrence(file, site.field, site.field, role, target));
             result.record_kind(occurrence, kind);

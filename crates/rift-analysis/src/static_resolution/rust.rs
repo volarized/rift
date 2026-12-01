@@ -7,6 +7,7 @@ mod field_sites;
 mod imports;
 mod local_crates;
 mod macro_calls;
+pub(super) use macro_calls::admit_macro_imports;
 mod members;
 mod receivers;
 mod references;
