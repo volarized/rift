@@ -268,6 +268,28 @@ impl Glyph {
     }
 }
 
+/// The glyph leading each top-level command's description in `--help`, a vocabulary of its
+/// own: one glyph per command, each one code point two columns wide.
+pub(crate) const HELP_GLYPHS: [(&str, char); 7] = [
+    ("config", '🔧'),
+    ("mcp", '🔌'),
+    ("index", '📚'),
+    ("server", '🌐'),
+    ("update", '🆕'),
+    ("install", '🧩'),
+    ("steer", '🧭'),
+];
+
+/// The styles of `--help`: section headings bold, literals in the command role, and
+/// placeholders muted.
+pub(crate) const fn help_styles() -> clap::builder::Styles {
+    clap::builder::Styles::styled()
+        .header(Style::new().bold())
+        .usage(Style::new().bold())
+        .literal(Role::Command.style())
+        .placeholder(Role::Muted.style())
+}
+
 /// The color role of a span. The layer maps a role to one ANSI style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -951,6 +973,17 @@ mod tests {
         assert_eq!(super::size(12_000_000), "12 MB");
         assert_eq!(super::size(412_600_000), "412.6 MB");
         assert_eq!(super::size(3_100_000_000), "3.1 GB");
+    }
+
+    #[test]
+    fn help_glyphs_are_one_code_point_two_columns_wide_and_distinct() {
+        let glyphs: std::collections::BTreeSet<char> =
+            super::HELP_GLYPHS.iter().map(|(_, glyph)| *glyph).collect();
+        assert_eq!(glyphs.len(), super::HELP_GLYPHS.len());
+        for glyph in glyphs {
+            assert_eq!(glyph.width(), Some(2), "{glyph}");
+            assert!(Glyph::ALL.iter().all(|status| status.emoji() != glyph));
+        }
     }
 
     #[test]

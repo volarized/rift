@@ -23,9 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-#[cfg(test)]
-use clap::Command;
-use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
+use clap::{ArgMatches, Command, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use rift_mcp::McpErrorExt as _;
 use rift_tracing::{StderrPolicy, TracingRuntime};
 use style::{ColorChoice, Format, Glyph, Output, OutputStyle, Role, StatusLine, Stream, Verbosity};
@@ -194,7 +192,24 @@ fn logs_root(cli: &Cli, start: &Path) -> PathBuf {
 
 #[cfg(test)]
 fn cli_command() -> Command {
-    Cli::command()
+    command()
+}
+
+/// The command tree as `rift` parses and prints it: help styled by role, and each top-level
+/// command's description led by its help glyph.
+fn command() -> Command {
+    let command = Cli::command().styles(style::help_styles());
+    style::HELP_GLYPHS
+        .iter()
+        .fold(command, |command, (name, glyph)| {
+            command.mut_subcommand(name, |subcommand| {
+                let about = subcommand
+                    .get_about()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                subcommand.about(format!("{glyph} {about}"))
+            })
+        })
 }
 
 /// The command path below `rift` the matches name, such as `server status`; empty for
@@ -211,10 +226,10 @@ fn command_path(matches: &ArgMatches) -> String {
 
 /// Parses the process arguments; clap prints a refusal and exits 2.
 fn parse() -> (Cli, String) {
-    let matches = Cli::command().get_matches();
+    let matches = command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     if cli.json && matches!(cli.command, Some(CliCommand::Mcp { .. })) {
-        Cli::command()
+        command()
             .error(
                 clap::error::ErrorKind::ArgumentConflict,
                 "`--json` does not apply to `rift mcp`; `--output` selects its answer format",
@@ -413,6 +428,60 @@ struct ErrorFields {
     causes: Vec<String>,
 }
 
+/// The help `rift` prints with no command, and the line that says where to start.
+#[derive(Debug)]
+struct HelpOutcome {
+    /// The help with clap's styles as ANSI bytes; the writer strips them when color is off.
+    help: String,
+}
+
+impl HelpOutcome {
+    fn new() -> Self {
+        Self {
+            help: command().render_help().ansi().to_string(),
+        }
+    }
+}
+
+impl style::Report for HelpOutcome {
+    fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
+        let mut lines: Vec<StatusLine> = self
+            .help
+            .trim_end()
+            .lines()
+            .map(|line| StatusLine::bare().plain(line))
+            .collect();
+        lines.push(StatusLine::bare());
+        lines.push(
+            StatusLine::new(Glyph::Hint)
+                .text("Start with ")
+                .command("rift index sync --initial")
+                .text(", then point your agent at ")
+                .command("rift mcp")
+                .text("."),
+        );
+        lines
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::to_value(HelpDocument::Help { help: plain_help() }).unwrap_or_default()
+    }
+}
+
+/// The help as `--json` carries it: the command tree's own text, with no glyph and no
+/// escape byte.
+fn plain_help() -> String {
+    Cli::command().render_help().to_string()
+}
+
+/// `rift --json` with no command.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(crate) enum HelpDocument {
+    /// The help text.
+    Help { help: String },
+}
+
 /// The follow-up command a terminal reads after a failure with `code`, when one helps.
 fn error_hint(code: &str) -> Option<StatusLine> {
     match code {
@@ -428,6 +497,8 @@ fn report(output: &Output, path: &str, outcome: &CliOutcome) {
     match outcome {
         // The hook contract owns stdout in every format.
         CliOutcome::Steer(steer) => output.write_text(Stream::Stdout, &format!("{steer}\n")),
+        // `rift` with no command answers as `help` names it.
+        CliOutcome::Help(outcome) => output.report("help", outcome),
         CliOutcome::Config(outcome) => output.report(path, outcome),
         CliOutcome::Index(outcome) => output.report(path, outcome),
         CliOutcome::Server(outcome) => output.report(path, outcome),
@@ -530,6 +601,8 @@ impl std::error::Error for CliError {
 /// What a completed command prints.
 #[derive(Debug)]
 enum CliOutcome {
+    /// `rift` with no command: the help and where to start.
+    Help(HelpOutcome),
     Config(config::ConfigOutcome),
     Index(index::IndexOutcome),
     Server(server::ServerOutcome),
@@ -571,7 +644,7 @@ async fn run(
     readings: Option<rift_tracing::Readings>,
 ) -> Result<Option<CliOutcome>, CliError> {
     match cli.command {
-        None => Ok(None),
+        None => Ok(Some(CliOutcome::Help(HelpOutcome::new()))),
         Some(CliCommand::Config { command }) => {
             let home = std::env::home_dir();
             let result = update::run_blocking(move || {
@@ -750,12 +823,54 @@ mod tests {
     }
 
     #[test]
+    fn the_help_document_carries_no_glyph_and_no_escape() {
+        use super::style::Report as _;
+
+        let document = super::HelpOutcome::new().json();
+        assert_eq!(document["outcome"], "help");
+        let help = document["help"].as_str().expect("help text");
+        assert!(help.contains("Usage: rift"), "{help}");
+        assert!(help.is_ascii(), "{help}");
+    }
+
+    #[test]
+    fn help_keeps_its_text_with_color_off() {
+        let help = super::cli_command().render_help().to_string();
+        assert_eq!(help.trim_end(), HELP);
+    }
+
+    /// `rift --help` with color off.
+    const HELP: &str = concat!(
+        "agentic development toolkit\n",
+        "\n",
+        "Usage: rift [OPTIONS] [COMMAND]\n",
+        "\n",
+        "Commands:\n",
+        "  config   🔧 Set this project's or the user's configuration\n",
+        "  mcp      🔌 Serve agents over stdio MCP by proxying this workspace's rift server\n",
+        "  index    📚 Build and inspect the local workspace index\n",
+        "  server   🌐 Manage this workspace's HTTP MCP server\n",
+        "  update   🆕 Replace current Rift binary with latest official release\n",
+        "  install  🧩 Generate or remove a coding agent's Rift skill\n",
+        "  steer    🧭 Answer one Claude Code `PreToolUse` hook call from stdin\n",
+        "  help     Print this message or the help of the given subcommand(s)\n",
+        "\n",
+        "Options:\n",
+        "      --color <WHEN>  When to color output: `auto` follows the terminal, `NO_COLOR`, and `CLICOLOR_FORCE` [default: auto] [possible values: auto, always, never]\n",
+        "      --json          Print one JSON document instead of status lines\n",
+        "  -q, --quiet         Print the outcome's last line and errors only\n",
+        "  -v, --verbose       Print detail lines, and debug records on stderr unless `RUST_LOG` is set\n",
+        "  -h, --help          Print help\n",
+        "  -V, --version       Print version",
+    );
+
+    #[test]
     fn empty_invocation_remains_valid() {
         assert!(Cli::try_parse_from(["rift"]).is_ok());
     }
 
     #[tokio::test]
-    async fn empty_invocation_runs_no_command() {
+    async fn empty_invocation_prints_the_help_and_where_to_start() {
         let cli = Cli::try_parse_from(["rift"]).expect("empty invocation must parse");
         let outcome = super::run(
             cli,
@@ -767,7 +882,28 @@ mod tests {
         )
         .await
         .expect("empty invocation must succeed");
-        assert!(outcome.is_none());
+        let Some(super::CliOutcome::Help(help)) = outcome else {
+            panic!("an empty invocation prints the help: {outcome:?}");
+        };
+        // The help carries clap's styles; the writer strips them when color is off.
+        let printed: Vec<String> = super::style::Report::lines(&help, super::OutputStyle::plain())
+            .iter()
+            .map(|line| {
+                anstream::adapter::strip_str(&line.render(super::OutputStyle::plain())).to_string()
+            })
+            .collect();
+        assert!(
+            printed[0].contains("agentic development toolkit"),
+            "{printed:?}"
+        );
+        assert!(
+            printed.iter().any(|line| line.starts_with("Usage: rift")),
+            "{printed:?}"
+        );
+        assert_eq!(
+            printed.last().map(String::as_str),
+            Some("💡 Start with rift index sync --initial, then point your agent at rift mcp.")
+        );
     }
 
     #[test]
