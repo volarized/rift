@@ -253,6 +253,54 @@ fn a_checkout_past_the_lexical_unit_bound_publishes_no_generation() -> TestResul
 }
 
 #[test]
+fn a_path_the_build_projected_again_keeps_the_rows_its_parent_holds() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    std::fs::write(root.join("kept.rs"), "pub fn kept() {}\n")?;
+    std::fs::write(root.join("back.rs"), "pub fn back() {}\n")?;
+    commit_all(root, "base");
+    let visibility = SourceVisibility::default();
+    let bounds = super::RepositoryLexicalBounds {
+        unit_bytes_max: 65_536,
+        units_max: u32::MAX,
+    };
+    let first = crate::WorkspaceIndex::build(
+        root,
+        crate::WorkspaceIndexLimits::default(),
+        &visibility,
+        &TextFileInclusion::default(),
+    )?;
+    first.publish_repository_generation("p", bounds, false, None, (&visibility, 1), &|| false)?;
+    let store = view(root, "p")?;
+    let before = store.head()?.expect("first checkout");
+
+    // The file leaves the build and comes back untouched, as every file does for the
+    // first build after a start: the build projects it again, and the parent already
+    // holds its rows under the same content and context.
+    let without = SourceVisibility::new(Vec::new(), vec!["back.rs".to_owned()], true);
+    let back = ProjectPath::new("back.rs")?;
+    let again = first.rescanned(&without)?.rescanned(&visibility)?;
+    assert!(again.lexical_projection_changes().contains(&back));
+    again.publish_repository_generation("p", bounds, false, None, (&visibility, 1), &|| false)?;
+    let after = store.head()?.expect("second checkout");
+    assert_ne!(before.id, after.id);
+    assert_eq!(
+        store.inventory(before.id, 32)?,
+        store.inventory(after.id, 32)?
+    );
+    let written = store.read("count rewritten paths", |db| {
+        db.query_row(
+            "SELECT count(*) FROM repo_paths WHERE generation=?1",
+            params![after.id],
+            |row| row.get::<_, u32>(0),
+        )
+    })?;
+    assert_eq!(written, 0);
+    Ok(())
+}
+
+#[test]
 fn worktrees_read_the_same_commit_and_keep_separate_policy_scoped_changes() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("repo");

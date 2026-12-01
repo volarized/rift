@@ -4307,8 +4307,12 @@ impl WorkspaceIndex {
                 continue;
             };
             let prior = old.remove(path);
+            // A stored projection is derived from the file's content and its lexical
+            // context alone, so a path the parent holds under the same two keeps its rows.
+            // The paths this build projected again say nothing here: they are relative
+            // to the index the build started from, which a first build after a start
+            // does not have.
             if !refresh
-                && self.lexical_projection_changes.binary_search(path).is_err()
                 && prior.is_some_and(|old| {
                     old.digest == digest
                         && old.executable == file.executable
