@@ -12,6 +12,11 @@ mod mcp;
 mod progress;
 mod server;
 mod steer;
+#[expect(
+    dead_code,
+    reason = "the commands write through this layer from the next change on"
+)]
+mod style;
 mod update;
 use std::fmt;
 use std::path::{Path, PathBuf};

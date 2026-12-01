@@ -4756,6 +4756,8 @@ dependencies = [
 name = "rift"
 version = "0.0.107"
 dependencies = [
+ "anstream",
+ "anstyle",
  "axum",
  "clap",
  "data-encoding",

@@ -17,6 +17,8 @@ autotests = false
 workspace = true
 
 [dependencies]
+anstream.workspace = true
+anstyle.workspace = true
 digest-io.workspace = true
 data-encoding.workspace = true
 clap.workspace = true
