@@ -1,9 +1,8 @@
 //! Proves the Streamable-HTTP serving core through live rmcp clients: token
 //! policies, tool round trips, the stop route, the idle timeout, and shutdown.
 
-mod hermetic_search;
-#[allow(dead_code)]
-mod workspace_client;
+use crate::hermetic_search;
+use crate::workspace_client;
 
 use workspace_client::{await_workspace_ready, failed_call};
 

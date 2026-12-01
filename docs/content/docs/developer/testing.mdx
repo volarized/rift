@@ -96,6 +96,15 @@ Some suites start a server that binds the loopback port range, which is machine-
 runs each test in its own process, so those suites share one `election` test group that admits a
 single test at a time.
 
+Eight crates compile their files under `tests/` into one test executable, `it`: `tests/it.rs`
+declares each file as a module, so a test's name starts with its file's name, as in
+`server_cli::stops_cleanly`, and `-E 'test(/^server_cli::/)'` selects one file. A new file
+joins the `mod` list in `tests/it.rs`; `rift-dev rust-architecture` refuses a file that declares a
+test and belongs to no test target. The live and corpus suites keep executables of their own,
+because the test selection reads their names, and so does `docs_examples`, which `just generate`
+builds alone. Test builds carry no debug info: a failed assertion
+prints its file and line, and a backtrace names functions without lines.
+
 `just test` runs one instrumented nextest invocation through `rift-dev`. The appliance sets
 `OTEL_SDK_DISABLED=false` and starts a local OTLP HTTP/protobuf collector before execution.
 Test processes and their children inherit the same logs, traces, and metrics endpoints. The

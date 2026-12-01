@@ -1,6 +1,6 @@
 //! Real-binary checks of telemetry configuration writes.
 
-mod test_case;
+use crate::test_case;
 
 use std::fs;
 use std::path::Path;

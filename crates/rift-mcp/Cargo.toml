@@ -72,81 +72,15 @@ strum.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
-name = "additional_languages"
-path = "tests/additional_languages.rs"
+name = "it"
+path = "tests/it.rs"
 
-[[test]]
-name = "body_matches"
-path = "tests/body_matches.rs"
-
-[[test]]
-name = "configuration_admission"
-path = "tests/configuration_admission.rs"
-
+# `cargo xtask docs` builds this target alone, in the `dev` profile.
 [[test]]
 name = "docs_examples"
 path = "tests/docs_examples.rs"
 
 [[test]]
-name = "documentation_selection"
-path = "tests/documentation_selection.rs"
-
-[[test]]
-name = "error_contract"
-path = "tests/error_contract.rs"
-
-[[test]]
-name = "flow_search"
-path = "tests/flow_search.rs"
-
-[[test]]
-name = "edge_query"
-path = "tests/edge_query.rs"
-
-[[test]]
-name = "global_routing"
-path = "tests/global_routing.rs"
-
-[[test]]
-name = "http_serve"
-path = "tests/http_serve.rs"
-
-[[test]]
-name = "index_bounds"
-path = "tests/index_bounds.rs"
-
-[[test]]
 name = "live_vector_search"
 path = "tests/live_vector_search.rs"
 
-[[test]]
-name = "map_resource"
-path = "tests/map_resource.rs"
-
-[[test]]
-name = "history_store"
-path = "tests/history_store.rs"
-
-[[test]]
-name = "search_change"
-path = "tests/search_change.rs"
-
-[[test]]
-name = "search_traversal"
-path = "tests/search_traversal.rs"
-
-[[test]]
-name = "source_exclusion"
-path = "tests/source_exclusion.rs"
-
-[[test]]
-name = "surface_validation"
-path = "tests/surface_validation.rs"
-
-[[test]]
-name = "embedded_python"
-path = "tests/embedded_python.rs"
-
-[[test]]
-name = "engine_facts"
-path = "tests/engine_facts.rs"

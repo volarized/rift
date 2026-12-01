@@ -50,7 +50,7 @@ async fn wait_until_configured(client: &Client) -> TestResult<WorkspaceMap> {
             if map.recommendations.is_empty() {
                 return Ok(map);
             }
-            tokio::time::sleep(crate::PRESENCE_POLL_INTERVAL).await;
+            tokio::time::sleep(super::PRESENCE_POLL_INTERVAL).await;
         }
     })
     .await?

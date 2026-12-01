@@ -7,9 +7,8 @@
 //! way: a file the workspace's `.gitignore` hides joins the index on the next request after
 //! the key lands, and `exclude` still decides over it.
 
-mod hermetic_search;
-#[allow(dead_code)]
-mod workspace_client;
+use crate::hermetic_search;
+use crate::workspace_client;
 
 use std::error::Error;
 use std::fs;

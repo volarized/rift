@@ -3,9 +3,8 @@
 //! the wire `ErrorCode` enum directly, so the two cannot name different code
 //! sets.
 
-mod hermetic_search;
-#[allow(dead_code)]
-mod workspace_client;
+use crate::hermetic_search;
+use crate::workspace_client;
 
 use std::error::Error;
 use std::fs;

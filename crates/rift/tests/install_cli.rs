@@ -3,8 +3,7 @@
 //! `--user` scope writes under an overridden `HOME` and never touches the
 //! workspace directory the command runs in.
 
-// Names the test each spawned `rift` serves.
-mod test_case;
+use crate::test_case;
 
 use std::error::Error;
 use std::fs;

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "Storage-independent source and semantic analysis for Rift"
+autotests = false
 
 [lints]
 workspace = true
@@ -59,3 +60,7 @@ jsonschema.workspace = true
 rift-tracing = { workspace = true, features = ["fixtures"] }
 schemars.workspace = true
 tempfile.workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it.rs"

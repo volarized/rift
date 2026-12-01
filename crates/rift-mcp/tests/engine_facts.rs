@@ -15,17 +15,10 @@
 //! request the recording does not hold answers `null`. The `live_` cases drive the real
 //! servers under `RIFT_ENGINE_LIVE` and check the same rule without the recorded counts.
 
-mod hermetic_search;
-#[path = "../../rift-lsp/tests/live_engine_gate.rs"]
-mod live_engine_gate;
+use crate::live_engine_gate;
 #[cfg(unix)]
-#[path = "../../rift-lsp/tests/typescript_install.rs"]
-mod typescript_install;
-#[allow(
-    dead_code,
-    reason = "this suite serves plain and prepared roots and reads through SPARQL alone"
-)]
-mod workspace_client;
+use crate::typescript_install;
+use crate::workspace_client;
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]

@@ -15,9 +15,8 @@
 //! `force_include` matching more files than its bound refuses naming the field, the bound,
 //! and the count.
 
-mod hermetic_search;
-#[allow(dead_code)]
-mod workspace_client;
+use crate::hermetic_search;
+use crate::workspace_client;
 
 use std::fs;
 

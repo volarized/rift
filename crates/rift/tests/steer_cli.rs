@@ -4,8 +4,7 @@
 //! `crates/rift/src/steer.rs`; this proves the process-level wiring: reading
 //! stdin, probing the real filesystem, and writing the marker.
 
-// Names the test each spawned `rift` serves.
-mod test_case;
+use crate::test_case;
 
 use std::error::Error;
 use std::fs;

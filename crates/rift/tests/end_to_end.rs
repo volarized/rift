@@ -7,17 +7,7 @@
 //! Every case reaches the shared harness in `harness.rs` - `laid_out_workspace`,
 //! `proxy_client`, `proxied_call` - the same entry points `mcp_proxy.rs` uses.
 
-#[expect(dead_code, reason = "shared end-to-end helper, used by sibling suites")]
-mod engine_fixture;
-#[expect(dead_code, reason = "shared end-to-end helper, used by sibling suites")]
-mod harness;
-#[expect(dead_code, reason = "shared end-to-end helper, used by sibling suites")]
-mod rust_engine;
-#[allow(
-    dead_code,
-    reason = "shared test identity helper, used by sibling suites"
-)]
-mod test_case;
+use crate::harness;
 
 use harness::{
     FailureWindow, StopOnDrop, TestResult, assigned_port_key, await_workspace_ready,

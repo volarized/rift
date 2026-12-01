@@ -1,13 +1,7 @@
 //! Incoming Python references through the embedded and external ty engines.
 
-mod hermetic_search;
-#[path = "../../rift-lsp/tests/live_engine_gate.rs"]
-mod live_engine_gate;
-#[expect(
-    dead_code,
-    reason = "This suite uses the relative-root workspace fixture."
-)]
-mod workspace_client;
+use crate::live_engine_gate;
+use crate::workspace_client;
 
 use serde_json::json;
 use workspace_client::{

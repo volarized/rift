@@ -31,37 +31,23 @@
 #[cfg(unix)]
 #[path = "mcp_proxy/dependency_query.rs"]
 mod dependency_query;
-mod engine_fixture;
 #[path = "mcp_proxy/extra_profiles.rs"]
 mod extra_profiles;
-#[path = "../../rift-mcp/tests/global_api.rs"]
-#[allow(
-    dead_code,
-    reason = "the shared surface fixture uses a subset of the global API"
-)]
-mod global_api;
-mod harness;
-#[path = "../../rift-mcp/tests/hermetic_search.rs"]
-mod hermetic_search;
-mod live_engine_gate;
+use crate::global_api;
+use crate::harness;
+use crate::live_engine_gate;
 #[cfg(unix)]
 #[path = "mcp_proxy/lsp_profiles.rs"]
 mod lsp_profiles;
 #[cfg(unix)]
 #[path = "mcp_proxy/map_recommendations.rs"]
 mod map_recommendations;
-mod rust_engine;
+use crate::rust_engine;
 #[path = "../../rift-mcp/tests/surface_corpus.rs"]
 mod surface_corpus;
-mod test_case;
 #[path = "../../rift-mcp/tests/text_complete/mod.rs"]
 mod text_complete;
-#[path = "../../rift-mcp/tests/workspace_client.rs"]
-#[allow(
-    dead_code,
-    reason = "shared fixture helpers serve several integration suites"
-)]
-mod workspace_client;
+use crate::workspace_client;
 
 use std::fmt::Write as _;
 use std::fs;

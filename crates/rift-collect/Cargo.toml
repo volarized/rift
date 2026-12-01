@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "Incremental collection of source-backed semantic facts"
+autotests = false
 
 [lints]
 workspace = true
@@ -36,3 +37,7 @@ tempfile.workspace = true
 name = "rift-collect"
 path = "src/main.rs"
 required-features = ["runtime"]
+
+[[test]]
+name = "it"
+path = "tests/it.rs"

@@ -3,12 +3,8 @@
 //! served commit, with each version's author and the file's move followed, and a second
 //! worktree's server reading the store the first one filled.
 
-mod hermetic_search;
-// `served_relative_workspace` and its `relative_spelling` helper are part of
-// `workspace_client`'s shared surface; this binary drives no engine, so the root spelling
-// never matters here.
-#[allow(dead_code)]
-mod workspace_client;
+use crate::hermetic_search;
+use crate::workspace_client;
 
 use std::collections::BTreeSet;
 use std::fs;

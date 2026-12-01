@@ -366,7 +366,7 @@ fn facts_restore_in_another_process_with_current_placement() {
     let mut child = Command::new(std::env::current_exe().expect("test executable"))
         .args([
             "--exact",
-            "process_restore::restored_facts_in_child",
+            "package_syntax::process_restore::restored_facts_in_child",
             "--nocapture",
         ])
         .env("RIFT_SYNTAX_RESTORE_FIXTURE", path)
