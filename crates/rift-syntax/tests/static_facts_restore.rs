@@ -1,0 +1,752 @@
+//! Static facts of each written source shape restore exactly from their stored parts.
+//!
+//! Restoring checks every recorded range against the original source, so each case writes
+//! the shape that records one kind of fact and requires that fact to be present.
+
+use std::collections::BTreeMap;
+
+use rift_core::ProjectPath;
+use rift_syntax::{
+    ByteRange, CssSyntaxProvider, DocumentPlacement, JavaScriptSyntaxProvider, PlacedAlias,
+    ShippedLanguage, StaticBindingKind, StaticFacts, StaticFunctionContext, SyntaxDocument,
+    SyntaxExportKind, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, SyntaxProvider, SyntaxSource,
+    TypeScriptDialect, tailwind_symbols,
+};
+
+fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
+    let language = shipped.language();
+    let provider =
+        rift_syntax::registry::provider_for_language(&language).expect("shipped provider");
+    provider
+        .analyze(
+            SyntaxSource {
+                path: &ProjectPath::new("source").expect("fixture path"),
+                text,
+            },
+            SyntaxLimits::default(),
+        )
+        .expect("fixture parses")
+}
+
+fn parts(facts: &SyntaxFacts) -> SyntaxFactsParts {
+    SyntaxFactsParts {
+        origin: facts.origin(),
+        language: facts.language().clone(),
+        symbols: facts.symbols().to_vec(),
+        left_out_symbols: facts.left_out_symbols().to_vec(),
+        has_errors: facts.has_errors(),
+        variance_errors_only: facts.variance_errors_only(),
+        left_out_declarations: facts.left_out_declaration_count(),
+        markdown_facts: facts.markdown_facts().cloned(),
+        export_bindings: facts.export_bindings().map(<[_]>::to_vec),
+        macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
+        scope: facts.scope().map(<[_]>::to_vec),
+        static_facts: facts.static_facts().cloned(),
+        source_digest: *facts.source_digest().expect("source witness"),
+    }
+}
+
+/// Parses `text`, then requires the checked restore and the stored bytes to give back the
+/// same facts.
+fn restored(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
+    let document = parsed(shipped, text);
+    let restored = SyntaxFacts::from_parts(text, SyntaxLimits::default(), parts(document.facts()))
+        .unwrap_or_else(|error| panic!("{shipped:?} restores {text:?}: {error}"));
+    assert_eq!(&restored, document.facts(), "{shipped:?} {text:?}");
+    let bytes = document.facts().encode().expect("captured bytes");
+    let decoded = SyntaxFacts::decode(text, SyntaxLimits::default(), &bytes)
+        .unwrap_or_else(|error| panic!("{shipped:?} decodes {text:?}: {error}"));
+    assert_eq!(&decoded, document.facts(), "{shipped:?} {text:?}");
+    document
+}
+
+fn statics(document: &SyntaxDocument) -> &StaticFacts {
+    document.facts().static_facts().expect("static facts")
+}
+
+fn spelled(text: &str, range: ByteRange) -> &str {
+    &text[usize::try_from(range.start).expect("start")..usize::try_from(range.end).expect("end")]
+}
+
+#[test]
+fn an_anonymous_default_export_function_restores_with_its_callable() {
+    let text = "module.exports = function () { return 1; };\n";
+    let document = restored(ShippedLanguage::JavaScript, text);
+    let export = statics(&document)
+        .commonjs_export()
+        .expect("checked export");
+    let callable = export.anonymous_callable.expect("anonymous callable");
+    assert_eq!(spelled(text, callable), "function () { return 1; }");
+}
+
+#[test]
+fn rust_rows_of_calls_fields_generics_and_conditions_restore() {
+    let text = "#[cfg(unix)]
+fn gated() {}
+struct Point { x: i32 }
+impl Point {
+    fn origin() -> Self { Self { x: 0 } }
+}
+fn run<T: Clone>(value: T, items: Vec<i32>) -> T {
+    let point = Point { x: 1 };
+    let Point { x } = point;
+    Vec::push(&mut items.clone(), x);
+    apply(|item: i32| item, 2);
+    if let Some(first) = items.first() { drop(first); }
+    while let Some(next) = None::<i32> { drop(next); }
+    for item in items { drop(item); }
+    match x { m!() => {}, _ => {} }
+    let copy: T = value.clone();
+    copy
+}
+type Pointer = fn(input: u8) -> u8;
+";
+    let document = restored(ShippedLanguage::Rust, text);
+    let facts = statics(&document);
+    assert!(
+        facts
+            .conditional_items()
+            .iter()
+            .any(|item| spelled(text, item.attribute) == "#[cfg(unix)]")
+    );
+    assert!(
+        facts
+            .receiver_arguments()
+            .iter()
+            .any(|(_, argument)| spelled(text, *argument) == "&mut items.clone()")
+    );
+    assert!(facts.closure_calls().iter().any(|(call, arguments)| {
+        spelled(text, *call) == "apply(|item: i32| item, 2)" && arguments.len() == 2
+    }));
+    assert!(facts.rust_field_sites().iter().any(|site| {
+        spelled(text, site.field) == "x"
+            && site
+                .literal
+                .is_some_and(|literal| spelled(text, literal) == "Point { x: 1 }")
+    }));
+    assert!(!facts.rust_generic_references().is_empty());
+}
+
+#[test]
+fn typescript_function_contexts_and_destructured_calls_restore() {
+    let text = "type Make = (() => Thing);
+type Pick = (input: Thing) => Thing;
+const nested = () => () => 1;
+function outer() { return (value: number) => value; }
+const { a, ...rest } = make();
+const { b: { c } } = make();
+function shaped(): { a: Thing; m(): void } { return make(); }
+run((): { a: Thing } => make());
+let held: [Thing | Other] = make();
+const handlers = ({ run: (x) => x });
+(target as Api).handlers = ({ run: (x) => x });
+const quoted = { \"run\": (x) => x };
+";
+    let document = restored(ShippedLanguage::TypeScript, text);
+    let facts = statics(&document);
+    assert!(
+        facts
+            .function_contexts()
+            .iter()
+            .any(|(_, context)| matches!(context, StaticFunctionContext::Returned(_)))
+    );
+}
+
+#[test]
+fn javascript_assigned_values_documentation_and_patterns_restore() {
+    let text = "/** @typedef {import('./model').User} User */
+/** @typedef {Object} Plain */
+/**
+ * @param {Array<User>} users
+ * @param {User[]|null} more
+ * @param {User[]|Item[]} mixed
+ * @param {{name: string}} options
+ * @param {Map<User>} map
+ * @returns {User}
+ */
+function load(users, more, mixed, options = {}, map) { return users[0]; }
+/** @param {User} user */
+const pick = user => user;
+/** @param {User} first */
+function rest({ first }) {}
+function assign() {
+    let made;
+    let object;
+    made = create();
+    object = {};
+}
+({ a: b, c = 1, ...d } = source);
+[e = 2] = list;
+with (scope) { value; }
+const { f, ...others } = require('./module');
+const callback = ({ g }) => g;
+";
+    let document = restored(ShippedLanguage::JavaScript, text);
+    let facts = statics(&document);
+    assert!(facts.bindings().iter().any(|binding| {
+        matches!(binding.kind, StaticBindingKind::JavaScriptTypeImport { .. })
+            && spelled(text, binding.name) == "User"
+    }));
+    assert!(
+        facts
+            .assigned_calls()
+            .iter()
+            .any(|row| spelled(text, row.call) == "create()")
+    );
+    assert!(
+        facts
+            .assigned_objects()
+            .iter()
+            .any(|row| spelled(text, row.object) == "{}")
+    );
+    assert!(facts.element_types().iter().any(
+        |(name, element)| spelled(text, *name) == "users" && spelled(text, *element) == "User"
+    ));
+    assert!(!facts.callback_pattern_parameters().is_empty());
+    assert!(!facts.unsupported_bindings().is_empty());
+}
+
+#[test]
+fn javascript_class_values_and_namespaces_restore() {
+    let text = "import * as tools from './tools';
+const Widget = class { render() {} };
+export default (function () {});
+function typed(é, b) {}
+";
+    let document = restored(ShippedLanguage::JavaScript, text);
+    let facts = statics(&document);
+    assert!(
+        facts
+            .bindings()
+            .iter()
+            .any(|binding| matches!(binding.kind, StaticBindingKind::JavaScriptClassValue { .. }))
+    );
+}
+
+#[test]
+fn python_initializers_guards_and_bindings_restore() {
+    let text = "import os
+import os.path as paths
+from dataclasses import dataclass, field
+
+@dataclass
+class Point:
+    x: int
+    y: int = 0
+
+@dataclass(frozen)
+class Frozen:
+    x: int
+
+@dataclass
+class Computed:
+    x: int = field()
+
+class Client:
+    def open(self: \"Client\", path) -> \"Client\":
+        self.path = path
+        return self
+
+def check(value, other):
+    if None is not value:
+        pass
+    if value.name is not None:
+        pass
+    if not callable(value):
+        return
+    if not isinstance(value, (int, str)):
+        return
+    if not isinstance(other, int):
+        pass
+    first, second = value
+    alias = value
+    for item in other:
+        pass
+    return Point(x=1, y=2)
+
+@staticmethod
+def decorated() -> int:
+    return 1
+";
+    let document = restored(ShippedLanguage::Python, text);
+    let facts = statics(&document);
+    let initializer = facts
+        .python_initializers()
+        .iter()
+        .find(|initializer| spelled(text, initializer.decorator) == "dataclass")
+        .expect("dataclass initializer");
+    let fields = initializer
+        .fields
+        .iter()
+        .map(|field| (spelled(text, field.name), spelled(text, field.annotation)))
+        .collect::<Vec<_>>();
+    assert_eq!(fields, [("x", "int"), ("y", "int")]);
+    assert_eq!(facts.python_initializers().len(), 1);
+}
+
+/// Heap material counts each initializer field a Python class writes.
+#[test]
+fn python_initializer_fields_count_toward_retained_material() {
+    let with = "@dataclass\nclass Point:\n    x: int\n    y: int\n    z: int\n";
+    let without = "class Point:\n    x: int\n    y: int\n    z: int\n";
+    let with = parsed(ShippedLanguage::Python, with);
+    let without = parsed(ShippedLanguage::Python, without);
+    assert_eq!(statics(&with).python_initializers()[0].fields.len(), 3);
+    assert!(statics(&without).python_initializers().is_empty());
+    let field = std::mem::size_of::<rift_syntax::StaticPythonInitializerField>();
+    assert!(
+        get_size2::GetSize::get_heap_size(with.facts())
+            >= get_size2::GetSize::get_heap_size(without.facts()) + 3 * field
+    );
+}
+
+#[test]
+fn star_exports_restore_with_their_source_and_name() {
+    let text = "export * from './all';\nexport * as tools from './tools';\n";
+    for shipped in [ShippedLanguage::JavaScript, ShippedLanguage::TypeScript] {
+        let document = restored(shipped, text);
+        let kinds = document
+            .facts()
+            .export_bindings()
+            .expect("export bindings")
+            .iter()
+            .map(|binding| binding.kind)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [SyntaxExportKind::All, SyntaxExportKind::Namespace],
+            "{shipped:?}"
+        );
+    }
+}
+
+/// Inline modules after a closed sibling restore against the scope that encloses them.
+#[test]
+fn sibling_rust_module_scopes_restore() {
+    let text = "mod first { mod inner {} }\nmod second { fn open() {} }\n";
+    let document = restored(ShippedLanguage::Rust, text);
+    let scopes = document.facts().scope().expect("module scopes");
+    let spelled_scopes = scopes
+        .iter()
+        .map(|(range, _)| spelled(text, *range))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        spelled_scopes,
+        [text, "{ mod inner {} }", "{}", "{ fn open() {} }"]
+    );
+}
+
+/// Every direct token of a macro body is checked, numeric, byte, C string and escaped
+/// character literals included.
+#[test]
+fn macro_tokens_of_every_literal_form_are_complete() {
+    let text = "m!(1u8, 0x1F, 1.5e3, b\"x\", c\"y\", '\\x41', '\\u{1F600}');\n";
+    let document = restored(ShippedLanguage::Rust, text);
+    let (_, _, children) = &document.facts().macro_invocations().expect("invocations")[0];
+    let tokens = children
+        .as_ref()
+        .expect("complete direct tokens")
+        .iter()
+        .map(|range| spelled(text, *range))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        tokens,
+        [
+            "1u8",
+            "0x1F",
+            "1.5e3",
+            "b\"x\"",
+            "c\"y\"",
+            "'\\x41'",
+            "'\\u{1F600}'"
+        ]
+    );
+    for refused in ["m!('\\xZZ');\n", "m!('\\u{}');\n"] {
+        let document = parsed(ShippedLanguage::Rust, refused);
+        let (_, _, children) = &document.facts().macro_invocations().expect("invocations")[0];
+        assert!(children.is_none(), "{refused}");
+    }
+}
+
+/// A module a macro body writes with its own braces is no module item of the invocation.
+#[test]
+fn macro_module_items_need_a_closing_semicolon() {
+    let text = "m! { mod declared; }\nm! { mod inline {} }\n";
+    let document = restored(ShippedLanguage::Rust, text);
+    let modules = document
+        .facts()
+        .macro_invocations()
+        .expect("invocations")
+        .iter()
+        .map(|(_, modules, _)| {
+            modules
+                .iter()
+                .map(|range| spelled(text, *range))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(modules, [vec!["mod declared;"], vec![]]);
+}
+
+/// Placements that differ only in an export alias have different digests.
+#[test]
+fn placement_digest_covers_every_alias_field() {
+    let path = ProjectPath::new("src/facade.rs").expect("path");
+    let alias = |target: &str| PlacedAlias {
+        name: "Job".to_owned(),
+        qualified_name: "Job".to_owned(),
+        identity: rift_core::SymbolId::new("rift://symbol/local/rust/fixture/facade/Job")
+            .expect("alias identity"),
+        target_identity: format!("rift://symbol/rust/src/{target}.rs/Job"),
+        range: ByteRange { start: 0, end: 10 },
+        visibility: None,
+    };
+    let placed = |aliases| {
+        DocumentPlacement::project_path(&path)
+            .expect("placement")
+            .with_aliases(aliases)
+            .placement_digest()
+            .expect("digest")
+    };
+    let bare = placed(Vec::new());
+    let task = placed(vec![alias("task")]);
+    assert_eq!(task, placed(vec![alias("task")]));
+    assert_ne!(task, bare);
+    assert_ne!(task, placed(vec![alias("work")]));
+}
+
+/// A placeholder module that calls `Object` for anything but the module marker keeps no
+/// initialization.
+#[test]
+fn class_export_initializations_refuse_other_object_calls() {
+    let initialization = |text: &str| {
+        let later = text.rfind("exports.Bus = Bus").expect("later assignment");
+        let earlier = text.find("exports.Bus").expect("placeholder");
+        let range = |start: usize, length: usize| ByteRange {
+            start: u64::try_from(start).expect("start"),
+            end: u64::try_from(start + length).expect("end"),
+        };
+        let later = range(later, "exports.Bus = Bus".len());
+        let initializations = BTreeMap::from([(later, range(earlier, "exports.Bus".len()))]);
+        JavaScriptSyntaxProvider::commonjs_class_export_initializations(
+            text,
+            SyntaxLimits::default(),
+            &initializations,
+        )
+        .contains(&later)
+    };
+    let marker = "Object.defineProperty(exports, \"__esModule\", { value: true });\n";
+    let placeholder = "exports.Bus = void 0;\nclass Bus {}\nexports.Bus = Bus;\n";
+    assert!(initialization(&format!("{marker}{placeholder}")));
+    assert!(!initialization(&format!(
+        "{marker}{placeholder}Object.keys(exports);\n"
+    )));
+}
+
+#[test]
+fn tailwind_reads_expression_class_literals_and_leaves_other_rules() {
+    let limits = SyntaxLimits::default();
+    let tsx = TypeScriptDialect::Tsx.provider();
+    let text = "const panel = <section className={\"flex\"} />;";
+    let path = ProjectPath::new("src/panel.tsx").expect("fixture path");
+    let source = SyntaxSource { path: &path, text };
+    let document = tsx.analyze(source, limits).expect("source document");
+    let facts = tailwind_symbols(source, &document, 4, limits).expect("Tailwind facts");
+    assert!(facts.symbols.iter().any(|symbol| symbol.name == "flex"));
+
+    let css = CssSyntaxProvider::default();
+    let text = "@media (min-width: 1px) { .panel { color: rgb(0 0 0); } }\n@unknown-rule thing;\n.mark { color: theme(colors.red); }\n";
+    let path = ProjectPath::new("src/panel.css").expect("fixture path");
+    let source = SyntaxSource { path: &path, text };
+    let document = css.analyze(source, limits).expect("source document");
+    let facts = tailwind_symbols(source, &document, 4, limits).expect("Tailwind facts");
+    let names = facts
+        .symbols
+        .iter()
+        .map(|symbol| symbol.name.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.contains("media") || name.contains("unknown") || name.contains("rgb"))
+    );
+}
+
+#[test]
+fn written_shapes_of_each_language_restore() {
+    let cases = [
+        (
+            ShippedLanguage::JavaScript,
+            "const Base = class {};\nconst Widget = class extends Base {};\nfunction owner(items) { items.map(({ x }) => x); var x; }\nfunction spread(...[first]) { return first; }\nimport { lone }\n",
+        ),
+        (
+            ShippedLanguage::TypeScript,
+            "function bound(this: Window, é: number) {}\nlet mapped: { [K in Keys]: K } = make();\ntype Twice = (x: number) => void;\ntype Twice = (y: string) => void;\nexport default class extends Base {}\n",
+        ),
+        (
+            ShippedLanguage::Python,
+            "class Client:\n    def open(self: \"Client\", path):\n        self.path = path\n\n@decorate\nclass Wrapped:\n    pass\n",
+        ),
+        (
+            ShippedLanguage::Rust,
+            "struct Wrapper<T> { inner: T }\nfn build() { let r#type = 1; let made = Wrapper::<u8> { inner: 1 }; let Wrapper { inner, .. } = made; drop((r#type, inner)); }\nimpl Wrapper<u8> { fn open() {} garbage( ) }\nfn broken() { let x = (1 + ; }\n",
+        ),
+    ];
+    for (shipped, text) in cases {
+        restored(shipped, text);
+    }
+}
+
+/// A root error whose body writes braces inside comments still leaves out only that body.
+#[test]
+fn root_error_recovery_reads_past_braces_in_comments() {
+    let signatures = "  // a comment closing } early\n  /* and } here */\n  <T extends Before, U extends number>(\n    data: T,\n    status?: U\n  ): Wrapped<T, U, 'body'\n  <T extends Before, U extends number>(\n    data: T,\n    init?: Init<U>\n  ): Wrapped<T, U, 'body'>\n  <T extends null, U extends number>(\n    data: T,\n    status?: U\n  ): Wrapped<null, U, 'body'>\n";
+    let tail = "export class Item {\n  read() { return 1 }\n}\nexport function later(item: Item) { return item.read() }\n";
+    let text =
+        format!("export type Before = string\nexport interface Respond {{\n{signatures}}}\n{tail}");
+    let path = ProjectPath::new("main.ts").expect("source path");
+    let source = SyntaxSource {
+        path: &path,
+        text: &text,
+    };
+    let provider = rift_syntax::registry::provider_for_extension("ts").expect("provider");
+    let document = provider
+        .analyze(source, SyntaxLimits::DEFAULT)
+        .expect("source facts");
+    assert!(document.has_errors());
+    let ranges = document
+        .symbols()
+        .iter()
+        .map(|symbol| symbol.item_range)
+        .collect::<Vec<_>>();
+    let invalid = provider
+        .invalid_declarations(source, SyntaxLimits::DEFAULT, &ranges)
+        .expect("declaration validation");
+    let valid = document
+        .symbols()
+        .iter()
+        .filter(|symbol| !invalid.contains(&symbol.item_range))
+        .map(|symbol| symbol.name.as_str())
+        .collect::<Vec<_>>();
+    for name in ["Before", "Respond", "Item", "read", "later"] {
+        assert!(valid.contains(&name), "{name} kept in {valid:?}");
+    }
+    // A root error holding no inner error names no body to leave out.
+    for text in [")", "( A :"] {
+        let unbalanced = SyntaxSource { path: &path, text };
+        let document = provider
+            .analyze(unbalanced, SyntaxLimits::DEFAULT)
+            .expect("source facts");
+        assert!(document.has_errors(), "{text}");
+        assert!(document.symbols().is_empty(), "{text}");
+    }
+}
+
+fn declared(shipped: ShippedLanguage, text: &str) -> Vec<(String, &'static str)> {
+    parsed(shipped, text)
+        .symbols()
+        .iter()
+        .map(|symbol| (symbol.qualified_name.clone(), symbol.kind))
+        .collect()
+}
+
+/// A member function assigned inside another member function keeps the receiver's
+/// qualification, beside an anonymous default class.
+#[test]
+fn nested_member_functions_keep_their_receiver() {
+    let text = "var res = {};\nres.outer = function () { res.inner = function () {}; };\nexport default class {}\n";
+    assert_eq!(
+        declared(ShippedLanguage::JavaScript, text),
+        [
+            ("res".to_owned(), "variable"),
+            ("res.outer".to_owned(), "method"),
+            ("res.inner".to_owned(), "method"),
+            ("default".to_owned(), "class"),
+        ]
+    );
+}
+
+/// Native declarations name each written declarator; a declaration whose name the parser
+/// leaves missing declares nothing.
+#[test]
+fn native_declarations_need_a_written_name() {
+    let names = |shipped, text| {
+        declared(shipped, text)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(
+            ShippedLanguage::Cython,
+            "ctypedef int Count\ncdef enum Color:\n    red\ncdef struct Point:\n    int x\ncdef public int shared\n"
+        ),
+        ["Count", "Color", "Point", "Point::x", "shared"]
+    );
+    assert_eq!(
+        names(
+            ShippedLanguage::C,
+            "typedef int ;\nstruct { int x; } anonymous;\nint (*pointer)(void);\n"
+        ),
+        ["anonymous", "pointer"]
+    );
+}
+
+/// A callable type outside every declaration declares no parameter, and a union of object
+/// types inside a tuple types no owner.
+#[test]
+fn typescript_types_outside_a_declaration_declare_nothing() {
+    assert!(
+        declared(
+            ShippedLanguage::TypeScript,
+            "make() as (y: number) => void;\n"
+        )
+        .is_empty()
+    );
+    let tuple = parsed(
+        ShippedLanguage::TypeScript,
+        "type Tuple = [{ a: A } | { b: B }];\n",
+    );
+    assert!(statics(&tuple).typescript_union_branches().is_empty());
+    let parenthesized = parsed(
+        ShippedLanguage::TypeScript,
+        "type Wrapped = ({ a: A } | { b: B });\n",
+    );
+    assert_eq!(statics(&parenthesized).typescript_union_branches().len(), 2);
+}
+
+/// A comment inside a destructuring assignment writes nothing.
+#[test]
+fn destructuring_assignments_read_past_comments() {
+    let text = "({ a /* note */ } = source);\n";
+    let document = restored(ShippedLanguage::JavaScript, text);
+    let assigned = statics(&document)
+        .assignments()
+        .iter()
+        .map(|range| spelled(text, *range))
+        .collect::<Vec<_>>();
+    assert_eq!(assigned, ["a"]);
+}
+
+/// A raw binding hides the parameter it spells, and a raw shorthand field binds no
+/// shorthand name.
+#[test]
+fn rust_raw_names_leave_their_local_bindings_out() {
+    let plain = "struct Kind { kind: u8 }\nfn read(kind: Kind, value: u8) -> u8 { let Kind { kind } = kind; let other = kind; other }\n";
+    let raw = "struct Kind { r#type: u8 }\nfn read(kind: Kind, value: u8) -> u8 { let Kind { r#type } = kind; let r#value = r#type; r#value }\n";
+    let locals = |text| {
+        declared(ShippedLanguage::Rust, text)
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("read::"))
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        locals(plain),
+        [
+            "read::kind#parameter0",
+            "read::value#parameter0",
+            "read::kind#shorthand0",
+            "read::other#0"
+        ]
+    );
+    assert_eq!(locals(raw), ["read::kind#parameter0"]);
+}
+
+/// A rule whose selector the parser leaves missing declares no selector; its properties
+/// stay.
+#[test]
+fn css_rules_without_a_written_selector_declare_only_their_properties() {
+    let text = "{ color: red }\n";
+    let document = parsed(ShippedLanguage::Css, text);
+    assert!(document.has_errors());
+    let names = document
+        .symbols()
+        .iter()
+        .map(|symbol| (symbol.qualified_name.as_str(), symbol.kind))
+        .collect::<Vec<_>>();
+    assert_eq!(names, [("color", "property")]);
+}
+
+/// An assignment the parser reads only inside an error declares no variable.
+#[test]
+fn python_assignments_inside_an_error_declare_nothing() {
+    let declared = |text| {
+        parsed(ShippedLanguage::Python, text)
+            .symbols()
+            .iter()
+            .map(|symbol| symbol.qualified_name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(declared("x = 1\n"), [".", "x"]);
+    assert_eq!(declared("x = 1 )\n"), ["."]);
+}
+
+/// An unread place takes the type of no binding outside it.
+#[test]
+fn rust_values_outside_an_unread_place_keep_their_initializer() {
+    let text = "struct W;\nimpl W { fn open() {} garbage( ) }\nfn ok() { let value = make(); drop(value); }\n";
+    let document = restored(ShippedLanguage::Rust, text);
+    let facts = statics(&document);
+    assert!(
+        facts
+            .unsupported_bindings()
+            .iter()
+            .any(|place| spelled(text, *place).starts_with("garbage"))
+    );
+    let value = facts
+        .bindings()
+        .iter()
+        .find(|binding| spelled(text, binding.name) == "value")
+        .expect("value binding");
+    let StaticBindingKind::RustValue { initializer } = value.kind else {
+        panic!("typed value: {:?}", value.kind);
+    };
+    assert_eq!(spelled(text, initializer), "make()");
+}
+
+/// A receiver written through a parameter of the same name leaves its callable member
+/// aliases unknown.
+#[test]
+fn member_aliases_need_every_receiver_write_owned_by_the_receiver() {
+    let alias = "var req = {};\nreq.get = req.header = function header() { return 1; };\nmodule.exports = req;\n";
+    let aliased = parsed(ShippedLanguage::JavaScript, alias);
+    assert_eq!(statics(&aliased).member_aliases().len(), 1);
+    let shadowed = format!("{alias}function reset(req) {{ req.extra = 1; }}\n");
+    let shadowed = restored(ShippedLanguage::JavaScript, &shadowed);
+    assert!(statics(&shadowed).member_aliases().is_empty());
+}
+
+/// A callback parameter whose qualified name passes the name bound declares nothing; its
+/// sibling callback keeps its parameter.
+#[test]
+fn callback_parameters_past_the_name_bound_declare_nothing() {
+    let long = "k".repeat(9_000);
+    let text = format!("run((short) => short);\nrun(({long}) => 1);\n");
+    let document = parsed(ShippedLanguage::JavaScript, &text);
+    let names = document
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.is_ecmascript_callback_parameter())
+        .map(|symbol| symbol.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["short"]);
+}
+
+/// After `module.exports` is replaced, `Object.defineProperty` names an export only on
+/// `module.exports` itself: `exports` names the replaced object.
+#[test]
+fn defined_exports_after_a_replacement_follow_the_exported_object() {
+    let text = "module.exports = create;\nfunction create() {}\nObject.defineProperty(module.exports, \"kept\", { value: create });\nObject.defineProperty(exports, \"lost\", { value: create });\nObject.defineProperty(exports, \"short\");\n";
+    let document = restored(ShippedLanguage::JavaScript, text);
+    let mut names = document
+        .facts()
+        .export_bindings()
+        .expect("export bindings")
+        .iter()
+        .filter(|binding| binding.kind == SyntaxExportKind::Named)
+        .filter_map(|binding| binding.exported.map(|name| spelled(text, name)))
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, ["kept"]);
+}

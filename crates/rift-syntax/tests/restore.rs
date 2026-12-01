@@ -2767,6 +2767,7 @@ fn literal_function_headers_keep_original_lifetime_arguments_and_where_bounds() 
     for source in [
         "fn spawn<F>(future: F) -> JoinHandle<F::Output> where F: Future + Send + 'static, F::Output: Send + 'static,",
         "fn spawn_inner<T>(future: T, meta: SpawnMeta<'_>) -> JoinHandle<T::Output> where T: Future + Send + 'static, T::Output: Send + 'static,",
+        "fn open(path: Path,)",
     ] {
         let tokens = literal_function_header_tokens(source);
         assert!(SyntaxDocument::function_header(
@@ -2794,6 +2795,8 @@ fn literal_function_headers_refuse_bounds_malformed_and_truncated_tokens() {
         "fn spawn_inner<T>(future: T) where T: Future +",
         "fn spawn_inner<T>(future: T) extra",
         "fn spawn_inner<T>(future: T, meta: SpawnMeta<'_>, extra)",
+        "fn spawn_inner<T>(future: T) where T: Clone U: Copy",
+        "fn spawn_inner<T>(future: Pair<T U>)",
     ] {
         let tokens = literal_function_header_tokens(source);
         assert!(
