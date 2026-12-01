@@ -53,7 +53,6 @@ optional `language`, whose default is `sparql`:
 <ReadExample name="select-symbols" />
 
 The **response** tab shows an aligned table in a code block.
-See [search result text](/docs/developer/protocol/mcp#search-result-text) for the format.
 
 The empty prefix names `urn:rift:vocabulary:`. `r:`, `rdf:`, `rdfs:`, and `xsd:` are also
 available. An explicit `PREFIX` declaration can name another namespace.
@@ -109,8 +108,8 @@ remain in effect. A truncated acquisition cannot establish a complete SPARQL ans
 A service can select `:scope "global"` for collected dependency facts, or `:scope "all"`
 for the accepted project and dependency contexts. `:paths`, `:packages`, and `:change`
 carry their existing structured values as `rdf:JSON` literals. `:rev` selects a supported
-committed revision. The [protocol reference](/docs/developer/protocol/mcp#search-scope)
-describes selection and refusal behavior.
+committed revision. Accepted `local@name` and `local@name:profile` contexts select an extra
+project or profile. `SERVICE :flows` reads `local`.
 
 `:packages` names releases beside the ones the workspace depends on. Each entry names its
 `manager`, `registry`, and `name`, and an optional exact `version`. Without one, the newest
@@ -118,8 +117,9 @@ collected release answers. This request finds `beacon` in the example package `d
 
 <ReadExample name="package-scope" />
 
-The server refuses a `:packages` value written as a plain string, and an entry that names no
-`registry`. A workspace whose [`[search] default_scope`](/docs/developer/configuration#search)
+An entry for a package the workspace already depends on replaces that dependency for this read.
+The server refuses a `:packages` value written as a plain string, an entry that names no
+`registry`, and `:packages` beside the `local` scope or a git revision. A workspace whose [`[search] default_scope`](/docs/developer/configuration#search)
 is `global` reads this service with no `:scope`.
 
 Global edge queries read facts already collected for the selected package or runtime.
@@ -195,9 +195,12 @@ An incomplete history store cannot establish a complete answer.
 Send the returned `revision` with later pages. SPARQL `LIMIT` and `OFFSET` bound the result
 set before paging. `ASK` returns a boolean without pagination.
 
+<McpTool name="search" />
+
 ## Symbols [#tool-symbols]
 
-Pass the symbol ID for `load_config` to `symbols`.
+Pass the symbol ID for `load_config` to `symbols`. `id` takes one ID or a list of them, and the
+answer holds one entry per ID, in request order.
 
 <ReadExample name="local-symbol" />
 
@@ -205,7 +208,7 @@ The `revision` for a runtime symbol such as Python's `len` names its release.
 
 <ReadExample name="runtime-symbol" />
 
-The default selection is `["documentation", "source", "edges"]`. Use `include` to add selections
+The default selection is `["documentation", "source"]`. Use `include` to add selections
 and `exclude` to remove them. If both arrays name a field, `exclude` wins.
 
 | Selection | Result |
@@ -213,13 +216,13 @@ and `exclude` to remove them. If both arrays name a field, `exclude` wins.
 | `documentation` | Attached documentation and bounded documentation that refers to the symbol |
 | `source` | A source excerpt from each declaration |
 | `history` | The commits that touched a project symbol and the symbols changed beside it, or the releases that changed a package or runtime symbol |
-| `edges` | Incoming and outgoing edges for the symbol |
 
 This request excludes source.
 
 <ReadExample name="local-symbol-selection" />
 
-Use [`facets`](#tool-facets) to read a declaration with its own source range and edges.
+Use [`facets`](#tool-facets) to read a declaration with its own source range and edges, and
+[`edges`](#tool-edges) to read the edges of a symbol.
 
 `history` answers edges from the symbol. The commit edges come first, newest first, each naming
 its commit as a `rift://revision/git/<commit>` revision with the commit's author and the path the
@@ -292,7 +295,8 @@ A malformed symbol ID fails validation before lookup.
 <ReadExample name="malformed-symbol" />
 
 An incomplete exact selection returns the requested `id` and a typed `reason`.
-See the [symbol reference](/docs/developer/protocol/mcp#tool-symbols) for bounds and refusals.
+
+<McpTool name="symbols" />
 
 ## Facets [#tool-facets]
 
@@ -310,6 +314,45 @@ The declaration's `source.span.unit` names its source unit, such as
 
 Send `page` with the same symbol and revision to read later declarations.
 
+<McpTool name="facets" />
+
+## Edges [#tool-edges]
+
+`edges` reads the known edges of a symbol and reports the `revision` it read. Pass the symbol ID
+for `load_config`. The answer groups its edges under `in:` and `out:`, and each edge names its
+`kind` and the symbol at its other end. `id` takes one ID or a list of them, and the answer holds
+one entry per ID, in request order.
+
+<ReadExample name="local-edges" />
+
+Use [`search`](#tool-search) for walks over several edges.
+
+<McpTool name="edges" />
+
+## Flows [#tool-flows]
+
+`flows` reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
+lead from one to the other, shortest first, each listing its steps in call order. Both symbols
+belong to one owner, and `max_results` bounds the flows returned, at most 32.
+
+`SERVICE :flows` runs the same walk inside `search`, seeded with symbols matched by ranked text.
+The caller supplies a constant string in `:query` and may supply an integer `:max_results` from
+1 to 32, whose default is 5:
+
+<ReadExample name="flows" />
+
+`:steps` links a flow to its ordered steps. Each step carries a zero-based `:index` and a `:value`
+that identifies the symbol, which a query can join with symbol facts such as `:name`. The
+destination step of a call can carry several `:evidence` occurrences, each with a `:range` for the
+original call site.
+
+The service applies `:max_results` to whole flows before SPARQL evaluates the outer query. Outer
+`LIMIT` and `OFFSET` apply to solution rows and can split a flow's steps. When a provider covers
+only part of the required calls, the server returns the usable paths and logs
+`edge_coverage_missing`. A discovery bound that cuts the search logs `traversal_truncated`.
+
+<McpTool name="flows" />
+
 ## Feedback [#tool-feedback]
 
 `feedback` sends a report from the local Rift server to the public Rift intake at
@@ -324,8 +367,8 @@ conversation, show the user that excerpt and get approval to send it in this rep
 
 The `include` array names the diagnostic fields to send. Pass `["os", "rift_version"]` to
 send both diagnostics. Omit it or pass `[]` to send the text alone.
-See the [feedback reference](/docs/developer/protocol/mcp#tool-feedback) for a request example
-and failure behavior.
+
+<McpTool name="feedback" />
 
 ## Edits and index updates [#edit-and-index-updates]
 
@@ -335,7 +378,7 @@ when they change, so the next read can use the new code.
 `search` also reaches collected package and runtime facts. `symbols` reads the exact
 owner named in its canonical identity. Edits to project source update
 the local index. See [Index](/docs/developer/architecture#index) for local updates and
-[package scope](/docs/developer/protocol/mcp#symbols-scope) for dependency reads.
+[package scope](#symbols-scope) for dependency reads.
 
 ## Reading results [#reads]
 
@@ -350,8 +393,6 @@ A query over the captured inventory answers from partly covered facts. An empty 
 
 The proxy returns text by default. Start `rift mcp --output=all` for structured
 results and output schemas. The map then carries both compact text and JSON.
-
-The [result content reference](/docs/developer/protocol/mcp#result-content) defines the form.
 
 <Accordions>
 <Accordion title="Earlier revisions" id="revision-reads">
@@ -376,8 +417,6 @@ below `HEAD`. Revision reads use committed source and require a Git repository.
 A tree revision pins a read to the working tree an earlier answer reported. Once the project
 changes and the index serves another tree, the server refuses that read with
 `resource_not_found` instead of answering from the newer tree.
-See [revision-addressed reads](/docs/developer/protocol/mcp#revision-reads) for configuration
-and argument constraints.
 
 </Accordion>
 <Accordion title="Errors" id="errors">
@@ -385,8 +424,8 @@ and argument constraints.
 Text starts with a short error heading and explains the failure. If indexing is in progress,
 the message says when to try again.
 
-See [tool execution failures](/docs/developer/protocol/mcp#tool-execution-failures) for examples
-and the complete form. The [error registry](/docs/developer/errors) lists registered errors.
+The [error registry](/docs/developer/errors) describes how failures travel and lists registered
+errors.
 
 </Accordion>
 </Accordions>
@@ -404,4 +443,3 @@ Open JSON for their effective settings.
 
 During setup, run any relevant `rift config set` commands the map recommends from the workspace
 root. Read the map again after an update. Rift refreshes it when it publishes a new index.
-See the [map reference](/docs/developer/protocol/mcp#resource-map) for fields and preparation behavior.

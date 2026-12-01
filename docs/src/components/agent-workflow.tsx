@@ -106,7 +106,7 @@ export function AgentWorkflow() {
         >
           <IconCard
             title="Global index"
-            href="/docs/developer/protocol/mcp#symbols-scope"
+            href="/docs/mcp#symbols-scope"
             icon={GlobeHemisphereWestIcon}
             className="border-dashed"
           >

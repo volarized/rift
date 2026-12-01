@@ -45,7 +45,7 @@ implemented as `rift mcp` and `rift server`.
 agent over the stdio transport and forwards each request to the workspace's `rift server` over
 Streamable HTTP. The process holds no state of its own - state lives in the `rift server`. To
 reach the workspace's server it checks the server lock file -
-[`ServerLock`](/docs/developer/protocol/reference#ServerLock) at `.rift/server.json` - and starts a
+`ServerLock` at `.rift/server.json` - and starts a
 server when no live one stands behind it.
 
 A server that `rift mcp` or `rift server start` starts exits when its claim on `.rift/server.lock`
@@ -450,7 +450,7 @@ each larger part of the files would build them again for the files already publi
 publication owns its map, source catalog, configuration, and preparation counts.
 
 `search` and `symbols` use the declarations already prepared. The server logs
-[`local_index_preparing`](/docs/developer/protocol/mcp#reads) until the selected local scope is
+[`local_index_preparing`](/docs/mcp#reads) until the selected local scope is
 complete, including for an exact read that already found a declaration. A `facets` read refuses
 while source preparation is incomplete.
 
@@ -464,7 +464,7 @@ the path-independent syntax facts, and the index releases them when it takes the
 read parses the captured bytes again under the same provider and syntax bounds, once per file per
 answer, and groups the syntax structure by declaration.
 
-The [`rift://map`](/docs/developer/protocol/mcp#resource-map) resource reads the published map.
+The [`rift://map`](/docs/mcp#resource-map) resource reads the published map.
 It carries the index revision and the effective language settings and counts from that publication.
 
 The process-owned content cache holds weak references to captured bytes and path-independent
