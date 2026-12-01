@@ -130,6 +130,128 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
     Ok(())
 }
 
+/// A publication over the checkout the store already holds writes only the paths the
+/// caller names as changed, and reaches the inventory a cold publication of the same tree
+/// reaches. A lockfile search leaves out stays in both inventories by its digests.
+#[test]
+fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> TestResult {
+    let bounds = super::RepositoryLexicalBounds {
+        unit_bytes_max: 65_536,
+        units_max: u32::MAX,
+    };
+    let visibility = SourceVisibility::default();
+    let lock = r#"{"lockfileVersion":3,"packages":{}}"#;
+    let tree = |root: &Path, opened: &str| -> TestResult {
+        init(root);
+        std::fs::write(root.join("package.json"), r#"{"name":"beacon"}"#)?;
+        std::fs::write(root.join("package-lock.json"), lock)?;
+        std::fs::write(root.join("open.ts"), opened)?;
+        std::fs::write(root.join("close.ts"), "export function close() {}\n")?;
+        commit_all(root, "base");
+        Ok(())
+    };
+    let build = |root: &Path| {
+        crate::WorkspaceIndex::build(
+            root,
+            crate::WorkspaceIndexLimits::default(),
+            &visibility,
+            &TextFileInclusion::default(),
+        )
+    };
+    let publish =
+        |index: &crate::WorkspaceIndex,
+         changed: Option<(&crate::WorkspaceFingerprint, &BTreeSet<ProjectPath>)>| {
+            index.publish_repository_generation(
+                "changed",
+                bounds,
+                false,
+                changed,
+                (&visibility, 1),
+                &|| false,
+            )
+        };
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("edited");
+    std::fs::create_dir(&root)?;
+    tree(&root, "export function open() {}\n")?;
+    let first = build(&root)?;
+    assert!(publish(&first, None)?);
+    let store = view(&root, "changed")?;
+    let before = store.head()?.expect("first checkout");
+    let original = store.inventory(before.id, 32)?;
+    let lockfile = ProjectPath::new("package-lock.json")?;
+    assert_eq!(
+        original[&lockfile].digest,
+        rift_core::FileDigest::of(lock.as_bytes())
+    );
+
+    let edited = "export function open(): number { return 1; }\n";
+    std::fs::write(root.join("open.ts"), edited)?;
+    let second = build(&root)?;
+    let opened = ProjectPath::new("open.ts")?;
+    let changed = BTreeSet::from([opened.clone()]);
+    assert!(publish(&second, Some((first.fingerprint(), &changed)))?);
+    let after = store.head()?.expect("edited checkout");
+    assert_ne!(after.id, before.id);
+    assert_eq!(after.commit, before.commit);
+    assert_ne!(after.revision, before.revision);
+    let current = store.inventory(after.id, 32)?;
+    assert_eq!(
+        current[&opened].digest,
+        rift_core::FileDigest::of(edited.as_bytes())
+    );
+    let close = ProjectPath::new("close.ts")?;
+    assert_eq!(current[&close], original[&close]);
+
+    let cold_root = tmp.path().join("cold");
+    std::fs::create_dir(&cold_root)?;
+    tree(&cold_root, edited)?;
+    assert!(publish(&build(&cold_root)?, None)?);
+    let cold = view(&cold_root, "changed")?;
+    let cold_head = cold.head()?.expect("cold checkout");
+    assert_eq!(current, cold.inventory(cold_head.id, 32)?);
+    Ok(())
+}
+
+/// A checkout whose lexical units pass `units_max` is refused whole: the publication
+/// names the bound and the store keeps no generation.
+#[test]
+fn a_checkout_past_the_lexical_unit_bound_publishes_no_generation() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    std::fs::write(root.join("open.rs"), "pub fn open() {}\n")?;
+    std::fs::write(root.join("close.rs"), "pub fn close() {}\n")?;
+    commit_all(root, "base");
+    let visibility = SourceVisibility::default();
+    let index = crate::WorkspaceIndex::build(
+        root,
+        crate::WorkspaceIndexLimits::default(),
+        &visibility,
+        &TextFileInclusion::default(),
+    )?;
+    let refused = index
+        .publish_repository_generation(
+            "bounded",
+            super::RepositoryLexicalBounds {
+                unit_bytes_max: 65_536,
+                units_max: 1,
+            },
+            false,
+            None,
+            (&visibility, 1),
+            &|| false,
+        )
+        .expect_err("two files pass one unit");
+    assert_eq!(
+        refused.slug(),
+        rift_error::errors::index::lexical_unit_limit::SLUG
+    );
+    assert_eq!(view(root, "bounded")?.head()?, None);
+    Ok(())
+}
+
 #[test]
 fn worktrees_read_the_same_commit_and_keep_separate_policy_scoped_changes() -> TestResult {
     let tmp = tempfile::tempdir()?;
@@ -215,6 +337,41 @@ fn worktrees_read_the_same_commit_and_keep_separate_policy_scoped_changes() -> T
         )?,
         2
     );
+    Ok(())
+}
+
+/// A source past the large payload size that the store already holds is not written a
+/// second time: the later path shares the stored copy.
+#[test]
+fn a_large_source_the_store_holds_is_shared_by_a_later_path() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let store = view(tmp.path(), "large")?;
+    let text = "// held\n".repeat(16 * 1024);
+    assert!(text.len() >= 64 * 1024);
+    let (first, second) = (
+        ProjectPath::new("first.rs")?,
+        ProjectPath::new("second.rs")?,
+    );
+    let base = published(store.publish(None, None, "first", None, &[put(&first, &text)])?);
+    let next = published(store.publish(
+        Some(base.id),
+        Some(base.id),
+        "second",
+        None,
+        &[put(&second, &text)],
+    )?);
+    for path in [&first, &second] {
+        let file = store.file(next.id, path)?.expect("stored path");
+        assert_eq!(file.source, text);
+    }
+    let digest = rift_core::FileDigest::of(text.as_bytes());
+    let copies: u32 = Connection::open(&store.store.path)?.query_row(
+        "SELECT count(*) FROM repo_payloads WHERE digest=?1",
+        [digest.as_bytes()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(copies, 1);
     Ok(())
 }
 

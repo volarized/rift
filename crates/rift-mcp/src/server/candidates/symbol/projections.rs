@@ -602,6 +602,62 @@ mod tests {
     const SYMBOL: &str = "rift://symbol/local/rust/app/known";
     const NEIGHBOR: &str = "rift://symbol/local/rust/app/helper";
 
+    /// An edge store the edge bound cut short still answers what it holds, and each section
+    /// that reads it records that the captured index omits some edges.
+    #[tokio::test]
+    async fn an_incomplete_edge_store_warns_beside_the_edges_it_holds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        std::fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn helper() {}\npub fn first() { helper(); }\npub fn second() { helper(); }\n",
+        )?;
+        let reads = ReadService::build(
+            directory.path(),
+            rift_index::WorkspaceIndexLimits::default().with_edges(1)?,
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            rift_protocol::configuration::HistoryConfiguration::default(),
+        )?;
+        let store = reads.edges();
+        assert!(!store.is_complete());
+        let lookup = serde_json::from_value(json!({"name": "helper", "scope": "local"}))?;
+        let answer = reads.get_symbol(&lookup)?;
+        let target = answer
+            .hits
+            .iter()
+            .find(|hit| hit.symbol.name == "helper")
+            .and_then(|hit| hit.symbol.id.clone())
+            .ok_or("an identified helper")?;
+        let key = rift_core::SymbolId::new(target.as_str())?;
+
+        let edges = project_edges(&reads, &target)?;
+        assert_eq!(
+            edges.len(),
+            store.incoming(&key).len() + store.outgoing(&key).len()
+        );
+        let params: FacetsParams = serde_json::from_value(json!({"symbol": target.as_str()}))?;
+        let facets = project_facets(&reads, &params)?;
+        assert!(!facets.declarations.is_empty());
+        drop(recorder);
+
+        let warned = drain
+            .queued_records()
+            .into_iter()
+            .filter(|record| {
+                record.message() == "symbol section is unavailable"
+                    && record.fields().contains("\"section\":\"edges\"")
+            })
+            .count();
+        assert_eq!(warned, 2);
+        Ok(())
+    }
+
     #[test]
     fn default_symbol_budget_admits_both_directions_before_stopping() {
         let incoming =

@@ -532,3 +532,27 @@ pub(super) fn split_references(mut written: &str) -> (Vec<Reference>, &str) {
         written = unique.unwrap_or(rest);
     }
 }
+
+#[cfg(test)]
+mod written_type_tests {
+    use super::bracketed;
+
+    #[test]
+    fn bracketed_types_split_an_array_length_only_at_depth_zero() {
+        assert_eq!(bracketed("[u8]"), Some(("u8", None)));
+        assert_eq!(
+            bracketed("[[u8; 4]; 2]"),
+            Some(("[u8; 4]; 2", Some("[u8; 4]")))
+        );
+        assert_eq!(
+            bracketed("[fn(u8) -> [u8; 2]; 3]"),
+            Some(("fn(u8) -> [u8; 2]; 3", Some("fn(u8) -> [u8; 2]")))
+        );
+        assert_eq!(
+            bracketed("[(A, B); N]"),
+            Some(("(A, B); N", Some("(A, B)")))
+        );
+        assert_eq!(bracketed("u8"), None);
+        assert_eq!(bracketed("[u8)]"), None);
+    }
+}

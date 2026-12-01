@@ -480,4 +480,31 @@ mod tests {
         assert!(super::PYTHON_BUILTINS.is_sorted());
         assert!(super::NODE_BUILTIN_MODULES.is_sorted());
     }
+
+    #[test]
+    fn every_standard_formatting_trait_member_path_has_a_module_boundary() {
+        let path = |parts: [&str; 4]| parts.map(str::to_owned);
+        for name in [
+            "Binary", "Debug", "Display", "LowerExp", "LowerHex", "Octal", "Pointer", "UpperExp",
+            "UpperHex", "Write",
+        ] {
+            for library in ["core", "std"] {
+                assert!(
+                    super::rust_formatting_trait(&path([library, "fmt", name, "fmt"])),
+                    "{library}::fmt::{name}"
+                );
+            }
+        }
+        assert!(!super::rust_formatting_trait(&path([
+            "alloc", "fmt", "Display", "fmt"
+        ])));
+        assert!(!super::rust_formatting_trait(&path([
+            "std", "sync", "Arc", "new"
+        ])));
+        assert!(!super::rust_formatting_trait(&[
+            "std".to_owned(),
+            "fmt".to_owned(),
+            "Display".to_owned()
+        ]));
+    }
 }

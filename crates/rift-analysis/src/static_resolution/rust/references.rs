@@ -1522,3 +1522,55 @@ fn dereferenced(file: &File<'_>, range: ByteRange) -> Option<ByteRange> {
         end: range.end,
     })
 }
+
+#[cfg(test)]
+mod written_parameter_tests {
+    use super::{closure_bound_parameter, closure_parameter_position, split_top_level};
+
+    #[test]
+    fn top_level_parts_skip_nested_groups_and_return_arrows() {
+        assert_eq!(
+            split_top_level("fn(u8) -> u8, &mut T, [u8; 2]"),
+            Some(vec!["fn(u8) -> u8", " &mut T", " [u8; 2]"])
+        );
+        assert_eq!(
+            split_top_level("Vec<(A, B)>, C"),
+            Some(vec!["Vec<(A, B)>", " C"])
+        );
+        assert_eq!(split_top_level("A, (B"), None);
+        assert_eq!(split_top_level("A)"), None);
+    }
+
+    #[test]
+    fn closure_parameters_name_their_position_and_tuple_element() {
+        let closure = "|index, (left, right), typed: u8| left";
+        let at = |name: &str| closure.find(name).expect("written parameter");
+        assert_eq!(
+            closure_parameter_position(closure, at("index")),
+            Some((0, None))
+        );
+        assert_eq!(
+            closure_parameter_position(closure, at("left")),
+            Some((1, Some(0)))
+        );
+        assert_eq!(
+            closure_parameter_position(closure, at("right")),
+            Some((1, Some(1)))
+        );
+        // An annotated parameter states its own type; the bound gives it none.
+        assert_eq!(closure_parameter_position(closure, at("typed")), None);
+        // A name in the closure body is no parameter.
+        assert_eq!(closure_parameter_position(closure, closure.len() - 2), None);
+    }
+
+    #[test]
+    fn closure_bounds_name_the_written_parameter_type() {
+        assert_eq!(
+            closure_bound_parameter("FnMut(fn(u8) -> u8, &mut T) -> bool", 1),
+            Some("&mut T")
+        );
+        assert_eq!(closure_bound_parameter("Fn((A, B))", 0), Some("(A, B)"));
+        assert_eq!(closure_bound_parameter("Send", 0), None);
+        assert_eq!(closure_bound_parameter("FnOnce(T)", 1), None);
+    }
+}

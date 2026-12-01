@@ -936,6 +936,66 @@ mod tests {
         Ok(())
     }
 
+    /// A `src` import root the publication observed absent that appears without an event
+    /// can change where the package's modules resolve, so background validation asks for a
+    /// whole workspace rebuild; while it stays absent, validation queues nothing.
+    #[tokio::test]
+    async fn background_capture_rebuilds_the_workspace_when_an_import_root_appears()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = pinned_workspace()?;
+        std::fs::create_dir(directory.path().join("beacon"))?;
+        std::fs::write(
+            directory.path().join("beacon/__init__.py"),
+            "def serve():\n    return 1\n",
+        )?;
+        std::fs::write(
+            directory.path().join("pyproject.toml"),
+            "[build-system]\nrequires=['pdm-backend']\nbuild-backend='pdm.backend'\n",
+        )?;
+        let limits = rift_index::WorkspaceIndexLimits::default();
+        let super::super::WorkspaceCandidate::Stable {
+            published: current, ..
+        } = super::super::build_workspace_candidate(
+            directory.path(),
+            limits,
+            &super::super::RebuildRequest::initial(0),
+        )?
+        else {
+            return Err("fixture configuration must remain stable".into());
+        };
+        let entry = rift_protocol::read::ProjectPath("src".to_owned());
+        assert_eq!(current.reads.build_paths().get(&entry), Some(&None));
+        let (validation, _invalidations) = super::super::IndexValidation::new(limits.files_max());
+        let context = IndexSupervisorContext {
+            root: directory.path().to_path_buf(),
+            limits,
+            published: Arc::new(tokio::sync::RwLock::new(super::super::IndexState {
+                current,
+                failure: None,
+            })),
+            validation,
+            blocking: crate::server::BlockingExecutor::isolated(1, 60_000),
+            population: None,
+            lexical: None,
+        };
+        let mut background = BackgroundValidation::new(&ServerConfiguration::default());
+        background.validate(&context).await?;
+        assert_eq!(context.validation.observed_epoch(), 0);
+
+        // An empty `src` holds no source, so only the import root's kind moved.
+        std::fs::create_dir(directory.path().join("src"))?;
+        background.validate(&context).await?;
+        assert_eq!(context.validation.observed_epoch(), 1);
+        assert!(
+            context
+                .validation
+                .take_pending()
+                .work
+                .covers_whole_workspace()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn partial_publication_discovers_a_file_created_without_an_event()
     -> Result<(), Box<dyn std::error::Error>> {

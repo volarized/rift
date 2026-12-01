@@ -1657,6 +1657,26 @@ mod tests {
     }
 
     #[test]
+    fn definitions_without_adjacency_count_the_publication_only_once_it_is_released() {
+        let normalized = graph(vec![definition(
+            "alpha",
+            fixture_symbol("alpha").as_str(),
+            "src/lib.rs",
+            (0, 40),
+        )]);
+        let definitions = super::UnitDefinitions::build(&normalized);
+        assert!(definitions.adjacency.is_none());
+        let (held, _) = definitions.retained_heap(get_size2::StandardTracker::new());
+        assert!(held > 0, "one unit keeps its definition spans");
+        drop(normalized);
+        let (released, _) = definitions.retained_heap(get_size2::StandardTracker::new());
+        assert_eq!(
+            released - held,
+            std::mem::size_of::<PublicationSet>() + 2 * std::mem::size_of::<usize>(),
+        );
+    }
+
+    #[test]
     fn building_the_same_graph_twice_produces_equal_stores() {
         let occurrence = binding("src/lib.rs", 30, 35);
         let contributions = vec![

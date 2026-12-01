@@ -529,4 +529,23 @@ mod tests {
             Presence::Unknown
         ));
     }
+
+    #[test]
+    fn a_nested_main_names_runtime_candidates_only_when_it_is_written() {
+        assert!(super::nested_runtime_candidates("", "lib").is_none());
+        assert!(super::nested_runtime_candidates("main.ts", "lib").is_none());
+        let script = super::nested_runtime_candidates("main.js", "lib").expect("written script");
+        assert!(script.explicit_script);
+        assert_eq!(
+            script.paths.first().map(String::as_str),
+            Some("lib/main.js")
+        );
+        let folder = super::nested_runtime_candidates("dist", "lib").expect("written folder");
+        assert!(!folder.explicit_script);
+        assert!(folder.paths.iter().any(|path| path == "lib/dist/index.js"));
+        assert_eq!(
+            folder.paths.last().map(String::as_str),
+            Some("lib/index.node")
+        );
+    }
 }

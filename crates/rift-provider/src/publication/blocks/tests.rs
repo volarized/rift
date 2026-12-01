@@ -444,6 +444,130 @@ fn formatting_merges_and_splits_exact_groups_without_rebinding_other_units() {
     }
 }
 
+/// The previous graph, the next publication carrying `a.rs` and `m.rs` from `held`, and a
+/// fresh `z.rs` block.
+fn carried_before_changed(
+    held: &Arc<PublicationSet>,
+    rev: u64,
+    changed: SourceBlock,
+) -> Arc<PublicationSet> {
+    let old = held.provider(&provider()).expect("previous provider");
+    let carried = |range, path| {
+        old.carry_source(
+            range,
+            &unit(path),
+            (scope(rev - 1).1, scope(rev - 1).2),
+            scope(rev),
+        )
+        .expect("carried block")
+    };
+    set(
+        rev,
+        vec![carried(0..1, "a.rs"), carried(1..3, "m.rs"), changed],
+        Some((old, &[(0..3, 0)])),
+    )
+}
+
+/// The last unit's rows split and join again. It regroups alone: `m.rs`, whose anchors
+/// only surround `z.rs`'s anchor, stays carried, and the regrouped records follow every
+/// carried one. The warm graph equals the cold one.
+#[test]
+fn a_changed_last_unit_regroups_after_every_carried_unit() {
+    const ALPHA: &str = "rift://symbol/local/rust/app#Alpha";
+    const MIKE: &str = "rift://symbol/local/rust/app#Mike";
+    const ZULU: &str = "rift://symbol/local/rust/app#Zulu";
+    let changed = |rev, joined| {
+        block(
+            "z.rs",
+            rev,
+            vec![
+                row("z.rs", rev, "left", 0, None, None),
+                row("z.rs", rev, "right", if joined { 0 } else { 2 }, None, None),
+                row("z.rs", rev, "mike", 4, Some(MIKE), None),
+            ],
+        )
+    };
+    let mut held = set(
+        1,
+        vec![
+            block("a.rs", 1, vec![row("a.rs", 1, "open", 0, None, None)]),
+            block(
+                "m.rs",
+                1,
+                vec![
+                    row("m.rs", 1, "alpha", 0, Some(ALPHA), None),
+                    row("m.rs", 1, "zulu", 2, Some(ZULU), None),
+                ],
+            ),
+            changed(1, true),
+        ],
+        None,
+    );
+    let mut before = graph(&held, 1, None);
+    for (rev, joined, reason) in [
+        (2, false, "regrouped_binding_split"),
+        (3, true, "regrouped_binding_merge"),
+    ] {
+        let next = carried_before_changed(&held, rev, changed(rev, joined));
+        let warm = graph(&next, rev, Some(&before));
+        assert_eq!(warm.group_work().0, reason);
+        let cold = graph(&next, rev, None);
+        assert_eq!(warm.records(), cold.records());
+        assert_eq!(warm.candidates(), cold.candidates());
+        assert_eq!(warm.edges(), cold.edges());
+        assert_eq!(warm.references(), cold.references());
+        let current = next.provider(&provider()).expect("current publication");
+        for row in current.contributions() {
+            assert_eq!(
+                warm.record_position_for(row.key().reference()),
+                cold.record_position_for(row.key().reference())
+            );
+        }
+        before = warm;
+        held = next;
+    }
+}
+
+/// A changed unit holding more rows than one regroup reads rebuilds every record instead,
+/// and still reaches the cold graph.
+#[test]
+fn a_changed_unit_past_the_regroup_row_bound_rebuilds_every_record() {
+    let changed = |rev, split| {
+        let rows = (0..=65_536_u64)
+            .map(|index| {
+                let start = if split && index == 1 {
+                    2
+                } else {
+                    2 * (index / 2)
+                };
+                row("z.rs", rev, &format!("row{index}"), start, None, None)
+            })
+            .collect();
+        block("z.rs", rev, rows)
+    };
+    let held = set(
+        1,
+        vec![
+            block("a.rs", 1, vec![row("a.rs", 1, "open", 0, None, None)]),
+            block(
+                "m.rs",
+                1,
+                vec![
+                    row("m.rs", 1, "alpha", 0, None, None),
+                    row("m.rs", 1, "zulu", 2, None, None),
+                ],
+            ),
+            changed(1, false),
+        ],
+        None,
+    );
+    let before = graph(&held, 1, None);
+    let next = carried_before_changed(&held, 2, changed(2, true));
+    let warm = graph(&next, 2, Some(&before));
+    assert_eq!(warm.group_work().0, "physical_binding_or_claimant");
+    assert_eq!(warm.records(), graph(&next, 2, None).records());
+}
+
 #[test]
 fn changing_one_binding_class_preserves_other_conflict_candidates() {
     const LEFT: &str = "rift://symbol/local/rust/app#Left";

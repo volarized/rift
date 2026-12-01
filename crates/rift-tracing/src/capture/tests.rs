@@ -447,6 +447,63 @@ fn an_event_inside_nested_spans_carries_the_root_and_the_nearest_span() {
     );
 }
 
+/// Emits one event outside every span while another event is dispatched, as a layer that
+/// logs from its own `on_event` does.
+struct EmitsDuringDispatch;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EmitsDuringDispatch {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() == "outer" {
+            tracing::info!(target: "inner", parent: None, "emitted during dispatch");
+        }
+    }
+}
+
+/// An event emitted while another one is dispatched replaces the span the context layer
+/// holds for this thread; the first event still carries its own span, found again from
+/// the subscriber.
+///
+/// Only the global dispatcher hands such an event to the subscriber: while a scoped one
+/// is set, `tracing-core` 0.1.36 `get_default` answers `Dispatch::none` inside another
+/// dispatch. Nextest runs this test in a process of its own, so it sets the global one.
+#[test]
+fn an_event_keeps_its_span_when_another_event_is_dispatched_inside_it() {
+    let (sink, mut drain) = log_capture();
+    crate::capture::registry()
+        .with(EmitsDuringDispatch)
+        .with(sink)
+        .try_init()
+        .expect("the global subscriber");
+
+    let span = tracing::info_span!("mcp.request", component = "mcp", request_id = 9);
+    span.in_scope(|| tracing::info!(target: "outer", "outer event"));
+    drop(span);
+
+    let records = event_fields(queued(&mut drain));
+    let inner = records
+        .iter()
+        .find(|(message, _)| message == "emitted during dispatch")
+        .expect("the inner event is captured");
+    assert_eq!(inner.1, serde_json::json!({}));
+    let outer = records
+        .iter()
+        .find(|(message, _)| message == "outer event")
+        .expect("the outer event is captured");
+    assert_eq!(
+        outer.1,
+        serde_json::json!({
+            "root_span": {
+                "name": "mcp.request",
+                "fields": {"component": "mcp", "request_id": "9"},
+            },
+        })
+    );
+}
+
 /// The function that opens the span of [`a_field_recorded_after_open_reaches_later_events`].
 const RECORDED_AFTER_OPEN: &str =
     "rift_tracing::capture::tests::a_field_recorded_after_open_reaches_later_events";

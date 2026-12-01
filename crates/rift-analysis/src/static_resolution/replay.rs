@@ -2015,6 +2015,35 @@ impl StaticReplay {
         self.entries.contains_key(path)
     }
 
+    /// The retained size, the retained size once every held declaration table is already
+    /// counted elsewhere, and the number of those tables.
+    #[cfg(test)]
+    pub(super) fn retained_beside_declarations(&self) -> (usize, usize, usize) {
+        let (total, _) = self.retained_size(get_size2::StandardTracker::new());
+        let mut tracker = get_size2::StandardTracker::new();
+        for lookup in self.declarations.values() {
+            get_size2::GetSizeTracker::track(&mut tracker, Arc::as_ptr(lookup).cast::<()>());
+        }
+        let (rest, _) = self.retained_size(tracker);
+        (total, rest, self.declarations.len())
+    }
+
+    /// Offers, in order, the primary pass of each held source to an empty ECMAScript tier
+    /// under the path beside it, and answers the paths the tier keeps with their charged
+    /// bytes.
+    #[cfg(test)]
+    pub(super) fn ecmascript_tier_keeps(
+        &self,
+        offered: &[(ProjectPath, &str)],
+    ) -> (Vec<ProjectPath>, usize) {
+        let mut tier = EcmascriptTier::default();
+        for (path, source) in offered {
+            tier.offer(path, &self.entries[*source]);
+        }
+        let kept = tier.ranks().map(|rank| rank.path.clone()).collect();
+        (kept, tier.charged_bytes())
+    }
+
     #[cfg(test)]
     pub(super) fn shares_graph_reads(&self, previous: &Self) -> bool {
         Arc::ptr_eq(&self.graph_reads, &previous.graph_reads)

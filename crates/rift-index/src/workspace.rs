@@ -8729,6 +8729,16 @@ mod tests {
             .find_map(|(key, value)| (key == "path").then(|| PathBuf::from(value)))
     }
 
+    #[test]
+    fn a_bounded_field_is_cut_back_to_a_character_boundary() {
+        assert_eq!(bounded_field("open", 4), "open");
+        assert_eq!(bounded_field("opens", 4), "open");
+        // `é` takes bytes 1 and 2, so a 2-byte bound would split it.
+        assert_eq!(bounded_field("aéb", 2), "a");
+        assert_eq!(bounded_field("aéb", 3), "aé");
+        assert_eq!(bounded_field("é", 1), "");
+    }
+
     fn warning_matches(
         warning: &WorkspaceIndexWarning,
         path: &ProjectPath,
@@ -15538,6 +15548,11 @@ mod tests {
             "[package]\nname='beacon'\nversion='1.0.0'\n",
         )
         .expect("captured namespace");
+        fs::write(
+            root.path().join("README.md"),
+            "# Beacon\n\nCalibrates bearings before each transit.\n",
+        )
+        .expect("workspace documentation");
         let index = WorkspaceIndex::build(
             root.path(),
             WorkspaceIndexLimits::default(),
@@ -15553,16 +15568,13 @@ mod tests {
             DocumentationLayer::shared_with_limits([Arc::clone(&index.documentation)], &limits)
                 .expect("canonical owner layer");
         let original_count = layer.mapping_count();
+        let blocks = &index.documentation.index().blocks;
         assert_eq!(
-            index
-                .documentation
-                .index()
-                .blocks
-                .iter()
-                .filter(|block| block.symbol.is_some())
-                .count(),
+            blocks.iter().filter(|block| block.symbol.is_some()).count(),
             1
         );
+        // The README's blocks name no owner, so the association below skips them.
+        assert!(blocks.iter().any(|block| block.symbol.is_none()));
         index
             .associate_documentation_owners(&mut layer)
             .expect("physical owner association");

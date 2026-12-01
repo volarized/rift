@@ -196,3 +196,58 @@ impl GetSize for ReferenceState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use get_size2::GetSize as _;
+    use rift_protocol::documentation::DocumentationReferenceEvidence;
+    use rift_protocol::read::SymbolId;
+
+    use super::{
+        DependencyKey, DependencyState, FragmentKey, LanguageKey, NameState, ReferenceState,
+    };
+
+    #[test]
+    fn reference_dependencies_count_the_text_they_own() {
+        let authored = String::from("Client::open");
+        let name = String::from("rust");
+        let dialect = String::from("edition2024");
+        let owned = authored.capacity() + name.capacity() + dialect.capacity();
+        let key = DependencyKey::Reference {
+            authored,
+            language: Some(LanguageKey {
+                name,
+                dialect: Some(dialect),
+            }),
+        };
+        assert_eq!(key.get_heap_size(), owned);
+        let bare = DependencyKey::Reference {
+            authored: String::new(),
+            language: None,
+        };
+        assert_eq!(bare.get_heap_size(), 0);
+
+        let symbol = SymbolId("rift://symbol/local/rust/app/Client/open".to_owned());
+        let held = symbol.0.capacity();
+        let matched = DependencyState::Reference(ReferenceState::Match(
+            symbol,
+            DocumentationReferenceEvidence::UniqueName,
+        ));
+        assert_eq!(matched.get_heap_size(), held);
+        for state in [ReferenceState::Missing, ReferenceState::Ambiguous] {
+            assert_eq!(DependencyState::Reference(state).get_heap_size(), 0);
+        }
+        for state in [NameState::Missing, NameState::Ambiguous] {
+            assert_eq!(DependencyState::Qualified(state).get_heap_size(), 0);
+        }
+    }
+
+    #[test]
+    fn whole_source_and_invalid_fragments_own_no_text() {
+        let name = String::from("installation");
+        let owned = name.capacity();
+        assert_eq!(FragmentKey::Name(name).get_heap_size(), owned);
+        assert_eq!(FragmentKey::WholeSource.get_heap_size(), 0);
+        assert_eq!(FragmentKey::Invalid.get_heap_size(), 0);
+    }
+}

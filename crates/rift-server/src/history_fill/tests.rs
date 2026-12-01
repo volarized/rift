@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
@@ -430,6 +431,47 @@ fn a_blob_past_the_syntax_bound_answers_no_declaration() -> TestResult {
 
     assert_eq!(analyzed.record().paths.len(), 1);
     assert!(analyzed.record().declarations.is_empty(), "{analyzed:?}");
+    Ok(())
+}
+
+#[test]
+fn a_blob_past_the_syntax_element_bound_answers_no_declaration_and_counts_its_bytes() -> TestResult
+{
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    init(root);
+    let small = "pub fn small() {}\n";
+    write(root, "src/lib.rs", small)?;
+    commit_all(root, "small");
+    let mut statements = String::new();
+    for index in 0..32 {
+        writeln!(statements, "    let value{index} = {index};")?;
+    }
+    let grown = format!("pub fn small() {{\n{statements}}}\n");
+    write(root, "src/lib.rs", &grown)?;
+    commit_all(root, "grown");
+    let analysis = HistoryAnalysis::open(
+        root,
+        &everything(10),
+        (
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        ),
+        SyntaxLimits::new(65_536, 64, 512)?,
+    )?;
+    let plan = analysis.plan(&HashMap::new())?;
+
+    let analyzed = analysis
+        .analyze(&plan.pending()[0], &|| false)?
+        .ok_or("nothing cancels the analysis")?;
+
+    assert_eq!(analyzed.record().paths.len(), 1);
+    assert!(analyzed.record().declarations.is_empty(), "{analyzed:?}");
+    assert_eq!(
+        analyzed.parsed_bytes(),
+        u64::try_from(small.len() + grown.len())?
+    );
     Ok(())
 }
 

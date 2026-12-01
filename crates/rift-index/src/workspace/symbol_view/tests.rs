@@ -332,6 +332,76 @@ fn captured_object_inventory_stays_complete_beside_an_unresolved_framework() {
     );
 }
 
+/// A declaration whose name the identity bounds refuse is left out of the file's symbols,
+/// so its language's identity coverage is incomplete while another language's stays
+/// complete.
+#[test]
+fn a_left_out_declaration_leaves_its_language_identity_coverage_incomplete() {
+    let root = tempfile::tempdir().expect("workspace");
+    fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+    )
+    .expect("captured metadata");
+    fs::write(root.path().join("lib.rs"), "pub fn finish() {}\n").expect("captured source");
+    fs::write(root.path().join("index.ts"), "export function open() {}\n").expect("script");
+    let build = || {
+        WorkspaceIndex::build(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("index")
+    };
+    let language = |index: &WorkspaceIndex, path: &str| {
+        index
+            .file(&rift_core::ProjectPath::new(path).expect("path"))
+            .expect("indexed source")
+            .syntax()
+            .language()
+            .clone()
+    };
+    let complete = build();
+    let rust = language(&complete, "lib.rs");
+    let typescript = language(&complete, "index.ts");
+    assert!(
+        complete
+            .identity_coverage_complete(&rust)
+            .expect("coverage")
+    );
+
+    let name = "n".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
+    fs::write(
+        root.path().join("lib.rs"),
+        format!("pub fn {name}() {{}}\npub fn finish() {{}}\n"),
+    )
+    .expect("captured source");
+    let left_out = build();
+    let file = left_out
+        .file(&rift_core::ProjectPath::new("lib.rs").expect("path"))
+        .expect("indexed source");
+    assert_eq!(file.syntax().left_out_symbols().len(), 1);
+    assert!(
+        left_out
+            .warnings()
+            .iter()
+            .all(|warning| !warning.leaves_inventory_partial()),
+        "{:?}",
+        left_out.warnings()
+    );
+    assert!(
+        !left_out
+            .identity_coverage_complete(&rust)
+            .expect("coverage")
+    );
+    assert!(
+        left_out
+            .identity_coverage_complete(&typescript)
+            .expect("coverage")
+    );
+}
+
 /// `pub fn <name>() {}` padded with a line comment to exactly `bytes` bytes.
 fn rust_source_of(name: &str, bytes: usize) -> String {
     let mut source = format!("pub fn {name}() {{}}\n//");

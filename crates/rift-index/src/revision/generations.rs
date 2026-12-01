@@ -281,6 +281,42 @@ mod tests {
         Ok(())
     }
 
+    /// A committed source holding a NUL byte is binary: the seeded generation leaves it
+    /// out and keeps the text sources beside it.
+    #[test]
+    fn a_committed_binary_source_is_left_out_of_the_seeded_generation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root);
+        std::fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        std::fs::write(root.join("blob.rs"), "pub fn held() {}\0\n")?;
+        commit_all(root, "base");
+        let commit = Repository::open(root)?.resolve("HEAD")?.commit_id();
+        let visibility = SourceVisibility::default();
+        let index = WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &visibility,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let view = WorkspaceContentCache::default()
+            .for_workspace(root)?
+            .repository_view(&SymbolOwner::Local, "policy")?
+            .expect("versioned root");
+        index.seed_repository_generations(&visibility, 1, &view, &|| false)?;
+        let seeded = view.commit(&commit)?.expect("seeded commit");
+        assert!(
+            view.file(seeded.id, &ProjectPath::new("blob.rs")?)?
+                .is_none()
+        );
+        let lib = view
+            .file(seeded.id, &ProjectPath::new("lib.rs")?)?
+            .expect("text source");
+        assert_eq!(lib.source, "pub fn beacon() {}\n");
+        Ok(())
+    }
+
     #[test]
     fn default_commit_generations_track_mode_changes_removals_and_cancellation()
     -> Result<(), Box<dyn std::error::Error>> {
