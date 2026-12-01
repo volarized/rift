@@ -4740,8 +4740,6 @@ impl ServerHandler for RiftMcp {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
-                .enable_prompts()
-                .enable_completions()
                 .build(),
         )
         .with_server_info(Implementation::new("rift", env!("CARGO_PKG_VERSION")));
@@ -7261,33 +7259,6 @@ done
             })
             .sum();
         assert_eq!(refused_reads, 1, "{snapshot:?}");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn client_lists_empty_prompts_and_receives_empty_completions() -> TestResult {
-        use rmcp::model::{ArgumentInfo, CompleteRequestParams, Reference};
-
-        let (_directory, server) = fixture().await?;
-        let (server_transport, client_transport) = tokio::io::duplex(16 * 1024);
-        let server_task = tokio::spawn(async move {
-            let service = server
-                .serve(server_transport)
-                .await
-                .expect("server must initialize");
-            service.waiting().await.expect("server must stop cleanly");
-        });
-        let client = ().serve(client_transport).await?;
-        let prompts = client.list_prompts(None).await?;
-        assert!(prompts.prompts.is_empty());
-        let reference = Reference::for_prompt("test_prompt");
-        let argument = ArgumentInfo::new("language", "rust");
-        let completion = client
-            .complete(CompleteRequestParams::new(reference, argument))
-            .await?;
-        assert!(completion.completion.values.is_empty());
-        client.cancel().await?;
-        server_task.await?;
         Ok(())
     }
 

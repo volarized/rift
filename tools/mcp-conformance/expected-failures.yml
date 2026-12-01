@@ -52,6 +52,12 @@ server:
   - prompts-get-embedded-resource
   - prompts-get-with-image
 
+  # rmcp 3.11 answers "method not found" for a list method whose capability
+  # the server does not declare. Rift declares only `resources` and `tools`;
+  # completion requests follow the same capability check.
+  - prompts-list
+  - completion-complete
+
   # The transport serves each request on its own and creates no session, so
   # it issues no `Mcp-Session-Id` and this scenario cannot open a second
   # stream against one. Its check warns rather than failing, and a warning
