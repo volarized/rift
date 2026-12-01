@@ -345,6 +345,7 @@ def telemetry_notes(
     upper = nanoseconds(until)
     start = since or "the first point received"
     notes: list[str] = []
+    collector.settle()
     if collector.metrics.received == 0:
         notes.append(NO_POINTS)
     else:
@@ -415,6 +416,7 @@ def collector_counts(collector: Collector | None) -> JsonObject | None:
     """What `collector` received and dropped; None when none started."""
     if collector is None:
         return None
+    collector.settle()
     return {
         "points": collector.metrics.received,
         "spans": collector.spans.received,

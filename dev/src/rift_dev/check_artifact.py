@@ -153,6 +153,7 @@ async def check_external_change(client: Client, root: Path) -> None:
 
 def check_database_readings_follow_close(telemetry: Collector) -> None:
     """Require standard OTLP to retain database readings after the server closes SQLite."""
+    telemetry.settle()
     closes = [
         entry
         for entry in telemetry.logs.between(None, None)
