@@ -1,10 +1,8 @@
 version: 2
 
-# TEMPORARY PAUSE (2026-11-24): version updates are off and open pull requests are not
-# rebased, so that dependency runs do not hold the macOS runners a release needs (#1067).
-# Security updates are not affected. To undo: delete every `open-pull-requests-limit: 0`
-# and `rebase-strategy: "disabled"` line below and put back the limit of 5 for the two bun
-# entries and cargo.
+# Bun and Cargo version updates remain paused to reserve macOS runners (#1067).
+# Security updates remain enabled. Restore their pull request limits to 5 to resume.
+# Rebasing stays disabled for all ecosystems.
 
 # Commit prefixes carry 🤖 so Dependabot's commits match the repo's
 # emoji-prefixed convention and are greppable as machine-authored.
@@ -41,9 +39,9 @@ updates:
       # that only the matching fumadocs-core exports, and fumadocs-ui carries
       # its own copy of fumadocs-core. Split across separate pull requests,
       # each major fails against the versions the others still pin, so the
-      # group is what can land. Cargo, uv, and github-actions majors stay
-      # ungrouped: those are independent packages, and grouping them would let
-      # one breaking bump hold back the rest.
+      # group is what can land. Cargo majors outside the rig group stay
+      # ungrouped, as do uv and github-actions majors. These are independent
+      # packages; grouping them would let one breaking bump hold back the rest.
       docs-major:
         update-types: [major]
 
@@ -76,6 +74,8 @@ updates:
       prefix: "🤖 build"
       include: scope
     groups:
+      rig:
+        patterns: ["rig-*"]
       cargo-minor-patch:
         update-types: [minor, patch]
 
@@ -85,7 +85,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 0
+    open-pull-requests-limit: 5
     rebase-strategy: "disabled"
     commit-message:
       prefix: "🤖 build"
@@ -98,7 +98,7 @@ updates:
     directory: /dev
     schedule:
       interval: weekly
-    open-pull-requests-limit: 0
+    open-pull-requests-limit: 5
     rebase-strategy: "disabled"
     commit-message:
       prefix: "🤖 build"
