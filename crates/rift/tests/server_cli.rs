@@ -8,20 +8,9 @@
 //! orphan-safety net, and a drop guard stops any server a failed test leaves
 //! behind.
 
-// The shared end-to-end harness brings its failure window; this suite reaches a subset.
-#[expect(dead_code, reason = "shared end-to-end helper, used by sibling suites")]
-mod engine_fixture;
-#[expect(dead_code, reason = "shared end-to-end helper, used by sibling suites")]
-mod harness;
-#[path = "../../rift-mcp/tests/query/mod.rs"]
-mod query;
-#[expect(dead_code, reason = "shared end-to-end helper, used by sibling suites")]
-mod rust_engine;
-#[allow(
-    dead_code,
-    reason = "shared test identity helper, used by sibling suites"
-)]
-mod test_case;
+use crate::harness;
+use crate::test_case;
+use crate::workspace_client::query;
 
 use std::error::Error;
 use std::fs;
@@ -2071,8 +2060,8 @@ fn a_refused_foreground_start_names_the_published_holder() -> TestResult {
 /// own window printed - a nextest timeout or another kill - and fails when it printed one.
 ///
 /// Run it after the nextest run, alone, so it prints no window of a test still running:
-/// `cargo nextest run -p rift --test server_cli --run-ignored only --no-tests fail -E
-/// 'test(=failure_windows_of_ended_tests)'`.
+/// `cargo nextest run -p rift --test it --run-ignored only --no-tests fail -E
+/// 'test(=server_cli::failure_windows_of_ended_tests)'`.
 /// An attempt id in the form nextest documents: run id, binary id, stress index, test name.
 const FIXTURE_ATTEMPT: &str =
     "55459fda-13fe-406a-b4e3-0230fd52bb03:rift::server_cli@stress-3$a_case";

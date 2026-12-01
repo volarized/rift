@@ -2,12 +2,8 @@
 //! workspace: an introduced declaration, a removed one, a signature change, a comparison
 //! against the working tree's uncommitted edits, and the refusals a comparison answers.
 
-mod hermetic_search;
-// `served_relative_workspace` and its `relative_spelling` helper are part of
-// `workspace_client`'s shared surface; this binary drives no engine, so the root spelling
-// never matters here.
-#[allow(dead_code)]
-mod workspace_client;
+use crate::hermetic_search;
+use crate::workspace_client;
 
 use std::fs;
 

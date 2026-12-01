@@ -1,8 +1,7 @@
 //! Proves `rift update` fails typed on an unreachable network, never
 //! panicking on the async runtime and never drawing progress off a terminal.
 
-// Names the test each spawned `rift` serves.
-mod test_case;
+use crate::test_case;
 
 use std::process::Command;
 

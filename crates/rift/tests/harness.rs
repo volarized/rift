@@ -2,13 +2,11 @@
 //! child, and the proxied call helpers every end-to-end suite drives
 //! through.
 //!
-//! `mcp_proxy.rs` and `end_to_end.rs` each declare `mod harness;` and reach
-//! this module's items through `crate::` from their own test bodies -
-//! Cargo compiles each crate's integration test binary separately, so this
-//! file is compiled once per binary that declares it, the same way
-//! `engine_fixture.rs`, `live_engine_gate.rs`, and `rust_engine.rs` already
-//! are. Adding a capability an end-to-end case needs means adding it here,
-//! in this module's own vocabulary, not building a second harness.
+//! `it.rs` declares this module once, beside `engine_fixture.rs`,
+//! `live_engine_gate.rs`, and `rust_engine.rs`; `mcp_proxy.rs`, `end_to_end.rs`,
+//! and the other suites reach its items through `crate::harness`. Adding a
+//! capability an end-to-end case needs means adding it here, in this module's
+//! own vocabulary, not building a second harness.
 
 use std::error::Error;
 use std::fmt::Write as _;

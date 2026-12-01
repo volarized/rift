@@ -2,9 +2,8 @@
 //! rmcp client: an invalid file fails every tool as `configuration_invalid`,
 //! and fixing the file recovers without a restart.
 
-mod hermetic_search;
-#[allow(dead_code)]
-mod workspace_client;
+use crate::hermetic_search;
+use crate::workspace_client;
 
 use workspace_client::{
     ToolFailure, await_workspace_ready, failed_call, query_after_population, tool_request,

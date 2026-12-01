@@ -74,8 +74,8 @@ unicode-width.workspace = true
 ty_vendored = { git = "https://github.com/astral-sh/ruff", rev = "fde7c6debc8ab1507d1e2bd74e5d8d8c394acef1" }
 
 [[test]]
-name = "config_cli"
-path = "tests/config_cli.rs"
+name = "it"
+path = "tests/it.rs"
 
 [[test]]
 name = "corpus_bun"
@@ -89,34 +89,3 @@ path = "tests/corpus_nextjs.rs"
 name = "corpus_fastapi"
 path = "tests/corpus_fastapi.rs"
 
-[[test]]
-name = "end_to_end"
-path = "tests/end_to_end.rs"
-
-[[test]]
-name = "feedback_manifest"
-path = "tests/feedback_manifest.rs"
-
-[[test]]
-name = "install_cli"
-path = "tests/install_cli.rs"
-
-[[test]]
-name = "logs_cli"
-path = "tests/logs_cli.rs"
-
-[[test]]
-name = "mcp_proxy"
-path = "tests/mcp_proxy.rs"
-
-[[test]]
-name = "server_cli"
-path = "tests/server_cli.rs"
-
-[[test]]
-name = "steer_cli"
-path = "tests/steer_cli.rs"
-
-[[test]]
-name = "update_cli"
-path = "tests/update_cli.rs"

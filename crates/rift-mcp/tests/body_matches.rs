@@ -3,9 +3,8 @@
 //! stores the declaration's source; and a lockfile the index leaves out answers no search
 //! while a request selecting it says so.
 
-mod hermetic_search;
-#[allow(dead_code)]
-mod workspace_client;
+use crate::hermetic_search;
+use crate::workspace_client;
 
 use std::error::Error;
 use std::fs;

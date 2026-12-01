@@ -2,18 +2,7 @@
 //!
 //! Cases drive the compiled CLI against serving and stopped workspaces.
 
-// Shared helpers also serve sibling end-to-end suites.
-#[expect(dead_code, reason = "shared end-to-end helper, used by sibling suites")]
-mod engine_fixture;
-#[expect(dead_code, reason = "shared end-to-end helper, used by sibling suites")]
-mod harness;
-#[expect(dead_code, reason = "shared end-to-end helper, used by sibling suites")]
-mod rust_engine;
-#[allow(
-    dead_code,
-    reason = "shared test identity helper, used by sibling suites"
-)]
-mod test_case;
+use crate::harness;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

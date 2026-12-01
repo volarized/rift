@@ -1,20 +1,13 @@
 //! Served read requests and responses validate against their advertised schemas.
 
 #[cfg(unix)]
-mod fake_engine;
-#[allow(
-    dead_code,
-    reason = "shared fixture global API exposes helpers this suite does not use"
-)]
-mod global_api;
-mod hermetic_search;
-#[path = "python_runtime/environment.rs"]
-mod python_runtime_environment;
-// This binary serves its own fixture and uses `workspace_client` only to wait for map readiness.
-#[expect(dead_code, reason = "the relative-root helpers serve other suites")]
-mod workspace_client;
+use crate::fake_engine;
+use crate::global_api;
+use crate::python_runtime_environment;
+use crate::workspace_client;
 // The text checks of `facets`, `search`, and `get_symbol` results, and their own tests; this
-// binary alone declares it.
+// suite alone declares it.
+#[path = "text_complete/mod.rs"]
 mod text_complete;
 
 use std::collections::{BTreeMap, BTreeSet};

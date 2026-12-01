@@ -1,16 +1,9 @@
 //! Flow discovery, slicing and replay over the public search tool.
 
-mod hermetic_search;
-#[path = "../../rift-lsp/tests/live_engine_gate.rs"]
-mod live_engine_gate;
+use crate::live_engine_gate;
 #[cfg(unix)]
-#[path = "../../rift-lsp/tests/typescript_install.rs"]
-mod typescript_install;
-#[expect(
-    dead_code,
-    reason = "shared workspace helpers serve several integration suites"
-)]
-mod workspace_client;
+use crate::typescript_install;
+use crate::workspace_client;
 
 use rift_protocol::query::{QueryLanguage, QueryParams};
 use serde_json::Value;

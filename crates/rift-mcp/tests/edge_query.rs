@@ -1,12 +1,6 @@
 //! Edge queries through the public MCP client.
 
-#[expect(
-    dead_code,
-    reason = "shared workspace helpers serve several integration suites"
-)]
-mod workspace_client;
-
-mod hermetic_search;
+use crate::workspace_client;
 
 use rift_protocol::query::{QueryLanguage, QueryParams};
 use serde_json::json;
@@ -624,8 +618,7 @@ async fn test_edge_reference_locations_in_unopened_documents_are_resolved() -> T
     Ok(())
 }
 
-#[path = "../../rift-lsp/tests/live_engine_gate.rs"]
-mod live_engine_gate;
+use crate::live_engine_gate;
 
 #[tokio::test]
 async fn test_edge_rust_struct_usages_and_call_directions_agree_on_the_same_engine() -> TestResult {

@@ -11,29 +11,18 @@
 //! typescript-language-server themselves under `RIFT_ENGINE_LIVE`.
 
 #[cfg(unix)]
-mod fake_engine;
+use crate::fake_engine;
+#[path = "graph_query/mod.rs"]
 mod graph_query;
 
 #[cfg(unix)]
-#[path = "announced_work/mod.rs"]
-mod announced_work;
-#[allow(
-    dead_code,
-    reason = "shared fixture global API exposes helpers this suite does not use"
-)]
-mod global_api;
-mod hermetic_search;
-#[path = "../../rift-lsp/tests/live_engine_gate.rs"]
-mod live_engine_gate;
-#[path = "python_runtime/environment.rs"]
-mod python_runtime_environment;
+use crate::announced_work;
+use crate::global_api;
+use crate::live_engine_gate;
+use crate::python_runtime_environment;
 #[cfg(unix)]
-#[path = "../../rift-lsp/tests/typescript_install.rs"]
-mod typescript_install;
-// `served_relative_workspace` and its `relative_spelling` helper are part of
-// `workspace_client`'s shared surface; this binary serves its root the plain way.
-#[allow(dead_code)]
-mod workspace_client;
+use crate::typescript_install;
+use crate::workspace_client;
 
 use rift_protocol::error::{ErrorCode, RetryDirective};
 use serde_json::{Value, json};

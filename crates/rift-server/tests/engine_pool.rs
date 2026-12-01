@@ -33,6 +33,7 @@ use rift_protocol::read::Language;
 use rift_protocol::retry::RestartPolicy;
 use rift_server::{EnginePool, LspProcessKey};
 
+#[path = "process_lifecycle.rs"]
 mod process_lifecycle;
 
 type ProcessTables = (

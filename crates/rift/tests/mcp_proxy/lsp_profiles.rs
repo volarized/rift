@@ -270,7 +270,7 @@ async fn require_engine_root(logs: &Path, name: &str, root: &Path) -> TestResult
     let requests = logs.join(format!("{name}.requests"));
     let expected_uri = format!("file://{}", root.canonicalize()?.display());
     let root_field = format!("\"rootUri\":\"{expected_uri}\"");
-    let recorded = crate::wait_for(100, "profile engine initialization", || {
+    let recorded = super::wait_for(100, "profile engine initialization", || {
         fs::read_to_string(&requests)
             .ok()
             .filter(|text| text.contains(&root_field))

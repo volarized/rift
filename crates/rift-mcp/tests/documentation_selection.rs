@@ -3,9 +3,8 @@
 //! table overrides that default on the next request after `rift.toml` changes, through the
 //! same reconcile path every index-owned table takes.
 
-mod hermetic_search;
-#[allow(dead_code)]
-mod workspace_client;
+use crate::hermetic_search;
+use crate::workspace_client;
 
 use std::error::Error;
 use std::fs;

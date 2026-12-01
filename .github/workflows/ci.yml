@@ -16,6 +16,11 @@ permissions:
 
 env:
   OTEL_SDK_DISABLED: "false"
+  # CI builds tests without debug info; a local build keeps the line tables of
+  # `[profile.test]`. A failed assertion still prints its file and line, a
+  # backtrace names functions without lines, and the coverage report reads the
+  # instrumentation's own maps.
+  CARGO_PROFILE_TEST_DEBUG: "false"
 
 # The job budget: GitHub's Free plan runs 20 jobs at once, 5 of them on macOS.
 # A run starts at most 14: 12 test jobs (4 on macOS), `lint`, and `generate`.
@@ -180,6 +185,17 @@ jobs:
       - name: Dependency policy
         timeout-minutes: 1
         run: just audit
+      # The macOS test groups save no cache of their own (see `test-linux`), and
+      # the registry above is keyed to Linux. This copy holds the same downloads
+      # under paths the two systems share, so the macOS groups restore it.
+      - uses: actions/cache/save@v6.1.0
+        if: ${{ github.ref == 'refs/heads/main' }}
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-downloads-${{ hashFiles('Cargo.lock') }}
       - name: Report the build cache
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --show-stats
@@ -350,6 +366,9 @@ jobs:
           R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
         run: uv run --locked --project dev rift-dev build-cache
+      # Downloads and unpacks every dependency, so the build step's time is the build's.
+      - name: Fetch dependencies
+        run: cargo fetch --locked
       - name: Build and run the group's unit tests
         id: unit
         timeout-minutes: 30
@@ -428,6 +447,15 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      # The downloads `lint` saved on `main`; a miss downloads them.
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-downloads-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-downloads-
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
@@ -448,6 +476,9 @@ jobs:
           R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
         run: uv run --locked --project dev rift-dev build-cache
+      # Downloads and unpacks every dependency, so the build step's time is the build's.
+      - name: Fetch dependencies
+        run: cargo fetch --locked
       - name: Build and run the group's unit tests
         id: unit
         timeout-minutes: 30
@@ -555,6 +586,9 @@ jobs:
           R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
         run: uv run --locked --project dev rift-dev build-cache
+      # Downloads and unpacks every dependency, so the build step's time is the build's.
+      - name: Fetch dependencies
+        run: cargo fetch --locked
       - name: Build and run the group's unit tests
         id: unit
         timeout-minutes: 30

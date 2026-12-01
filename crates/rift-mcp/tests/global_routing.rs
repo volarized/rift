@@ -2,21 +2,11 @@
 //! come from the served snapshot, the package hits from a fixture global API, and every
 //! context entry no public registry serves has a typed warning in the server log.
 
-#[allow(
-    dead_code,
-    reason = "shared integration fixture exposes helpers this suite does not use"
-)]
-mod fake_engine;
+use crate::fake_engine;
 
-#[path = "announced_work/mod.rs"]
-mod announced_work;
-mod global_api;
-mod hermetic_search;
-#[allow(
-    dead_code,
-    reason = "shared integration fixture exposes helpers this suite does not use"
-)]
-mod workspace_client;
+use crate::announced_work;
+use crate::global_api;
+use crate::workspace_client;
 
 use std::{fs, time::Duration};
 

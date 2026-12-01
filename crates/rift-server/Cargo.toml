@@ -73,13 +73,5 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
-name = "engine_pool"
-path = "tests/engine_pool.rs"
-
-[[test]]
-name = "local_index_oracle"
-path = "tests/local_index_oracle.rs"
-
-[[test]]
-name = "symbol_alternatives"
-path = "tests/symbol_alternatives.rs"
+name = "it"
+path = "tests/it.rs"

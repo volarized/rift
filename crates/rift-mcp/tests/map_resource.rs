@@ -5,11 +5,8 @@
 //! handler directly would leave that routing unproven. This one drives a live rmcp client,
 //! the way an agent does.
 
-mod hermetic_search;
-// `workspace_client` carries the shared served-workspace scaffolding; this binary reads
-// resources rather than calling tools, so it uses one entry point.
-#[allow(dead_code)]
-mod workspace_client;
+use crate::hermetic_search;
+use crate::workspace_client;
 
 use rmcp::model::{ErrorCode, ReadResourceRequestParams};
 use serde_json::{Value, json};
