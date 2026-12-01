@@ -24,8 +24,10 @@ bound refused or dropped is counted in `Dropped`, so a report cannot describe an
 incomplete capture as complete.
 
 `collector()` serves the receiver on `127.0.0.1`, on a port the system picks, from a
-thread of the calling process, and stops it on exit. The stores take a lock, so the
-caller reads them while the thread writes.
+thread of the calling process, and stops it on exit. The receiver answers an export
+once its body is read; one `Intake` thread decodes and stores it after the answer. The
+stores take a lock, so the caller reads them while that thread writes, after
+`Collector.settle` when it needs every export answered so far.
 """
 
 from __future__ import annotations
@@ -34,14 +36,16 @@ import asyncio
 import json
 import math
 import os
+import queue
 import signal
 import socket
 import sys
 import threading
 import time
+import traceback
 import zlib
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -110,6 +114,11 @@ WINDOWS_ERROR_NETNAME_DELETED = 64
 ACCEPT_RETRY_SECONDS = 0.01
 # uvicorn's bound on open connections draining at stop, in whole seconds.
 GRACEFUL_STOP_SECONDS = 2
+# Decoded bytes of the export bodies answered and waiting for `Intake` to store them. A
+# body past it is answered once enough waiting bytes are stored.
+INTAKE_BYTES_MAX = 64 * 1024 * 1024
+# What `Intake.close` waits for the waiting bodies to be stored.
+INTAKE_STOP_SECONDS = 30.0
 # The attribute that names a span's MCP request; a printed log record names it `req`.
 SPAN_REQUEST_KEY = "request_id"
 # The attribute that holds the duration a Rift operation records on completion.
@@ -252,7 +261,13 @@ class StoreReceipt:
 
 @dataclass(slots=True)
 class ExportRequest:
-    """One bounded OTLP/HTTP request, including requests that fail before decode."""
+    """One bounded OTLP/HTTP request, including requests that fail before decode.
+
+    A body that passes the content type, gzip, and size checks is answered 200 at
+    `answered_unix_nano`, then decoded and stored; `finished_unix_nano`,
+    `intended_status`, and `outcome` record that decode and store. A request refused
+    before then is answered with its `intended_status` when it finishes.
+    """
 
     request_id: int
     path: str
@@ -261,24 +276,14 @@ class ExportRequest:
     body_decoded_unix_nano: int | None = None
     decoded_unix_nano: int | None = None
     stored_unix_nano: int | None = None
-    handler_finished_unix_nano: int | None = None
+    answered_unix_nano: int | None = None
+    finished_unix_nano: int | None = None
     encoded_bytes: int | None = None
     decoded_bytes: int | None = None
     intended_status: int | None = None
     outcome: str = "pending"
     identities: tuple[RequestIdentity, ...] = ()
     identities_omitted: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class RequestSnapshot:
-    """The requests selected for one failure, with every bound count."""
-
-    requests: tuple[ExportRequest, ...]
-    received: int
-    retained: int
-    dropped: int
-    omitted: int
 
 
 class RequestStore:
@@ -314,79 +319,16 @@ class RequestStore:
     def finish(
         self, request: ExportRequest, status: int, outcome: str
     ) -> ExportRequest:
-        """Records handler status and finish time before returning a response."""
+        """Records the request's status and finish time."""
         self.update(
             request,
-            handler_finished_unix_nano=time.time_ns(),
+            finished_unix_nano=time.time_ns(),
             intended_status=status,
             outcome=outcome,
         )
         if self.observe is not None:
             self.observe(replace(request))
         return request
-
-    def for_failure(self, names: Sequence[str], pids: set[str]) -> RequestSnapshot:
-        """Selects decoded requests for the failed test's cases or registered processes.
-
-        Requests without decoded identities stay visible, bounded to the newest quarter
-        of the report limit.
-        """
-        return self._select(names, pids, include_unassigned=True)
-
-    def for_cases(self, names: Sequence[str], pids: set[str]) -> RequestSnapshot:
-        """Selects decoded requests attributed to the given test cases."""
-        return self._select(names, pids, include_unassigned=False)
-
-    def for_run(self, failed_ids: set[int]) -> RequestSnapshot:
-        """Returns attributed requests and failed unassigned requests for one test run."""
-        with self.lock:
-            held = tuple(
-                replace(request)
-                for request in self.requests
-                if request.identities or request.request_id in failed_ids
-            )
-            return RequestSnapshot(
-                requests=held,
-                received=self.received,
-                retained=len(held),
-                dropped=self.dropped,
-                omitted=0,
-            )
-
-    def _select(
-        self, names: Sequence[str], pids: set[str], *, include_unassigned: bool
-    ) -> RequestSnapshot:
-        with self.lock:
-            held = tuple(replace(request) for request in self.requests)
-            received = self.received
-            dropped = self.dropped
-        cases = set(names)
-        unassigned: list[ExportRequest] = []
-        matched: list[ExportRequest] = []
-        for request in held:
-            if any(
-                identity.test_case in cases
-                or (identity.pid is not None and identity.pid in pids)
-                for identity in request.identities
-            ):
-                matched.append(request)
-            elif include_unassigned and not request.identities:
-                unassigned.append(request)
-        unassigned_limit = EXPORT_REQUEST_REPORT_MAX // 4
-        selected = [
-            *matched,
-            *(unassigned[-unassigned_limit:] if include_unassigned else ()),
-        ]
-        selected.sort(key=lambda request: request.arrived_unix_nano)
-        omitted = max(0, len(selected) - EXPORT_REQUEST_REPORT_MAX)
-        requests = tuple(selected[-EXPORT_REQUEST_REPORT_MAX:])
-        return RequestSnapshot(
-            requests=requests,
-            received=received,
-            retained=len(held),
-            dropped=dropped,
-            omitted=omitted,
-        )
 
 
 def value_text(value: AnyValue) -> str:
@@ -1089,8 +1031,8 @@ class CaseTelemetry:
 class CaseStore:
     """Points, spans, and log records by the `test.case.name` of their sender's resource.
 
-    A runner that knows when each test ends takes a failed test's telemetry with `take`
-    and drops a passed test's with `forget`, so the store holds the tests still running.
+    A runner that knows when each test ends drops a passed test's entry from `tests`, so
+    the store holds the tests still running and the tests that failed.
     A sender that carries no `test.case.name` is counted under `unattributed`; a test past
     `CASES_MAX` held at once is counted under `refused`.
     """
@@ -1143,24 +1085,6 @@ class CaseStore:
                     held.dropped.logs += 1
                 held.logs.append(item)
 
-    def matching(self, names: Callable[[str], bool]) -> list[str]:
-        """The held test names `names` accepts."""
-        with self.lock:
-            return [test for test in self.tests if names(test)]
-
-    def take(self, test: str) -> CaseTelemetry | None:
-        """Removes and answers what `test`'s processes sent; None when none sent anything."""
-        with self.lock:
-            return self.tests.pop(test, None)
-
-    def forget(self, names: Callable[[str], bool]) -> int:
-        """Drops every held test `names` accepts; answers how many."""
-        with self.lock:
-            gone = [test for test in self.tests if names(test)]
-            for test in gone:
-                del self.tests[test]
-            return len(gone)
-
 
 def inflate(body: bytes, encoding: str | None) -> bytes | None:
     """The request body, gunzipped when `encoding` says so; None past `BODY_BYTES_MAX`.
@@ -1197,37 +1121,128 @@ async def bounded_body(request: Request) -> tuple[bytes | None, int]:
     return b"".join(chunks), size
 
 
+class Intake:
+    """Decodes and stores answered export bodies on one thread, in arrival order.
+
+    The receiver answers an export once its body is read and checked, so a sender's
+    final flush waits for neither protobuf decode nor the stores, which take the
+    interpreter lock and each store's lock for a large body. Bodies waiting to be stored
+    hold at most `INTAKE_BYTES_MAX` decoded bytes; past it the receiver answers the
+    next body once enough of them are stored. `settle` waits until every body handed
+    over before it is stored, so a reader sees every export a sender saw answered.
+    """
+
+    def __init__(self) -> None:
+        self.queue: queue.Queue[tuple[int, Callable[[], None]] | None] = queue.Queue()
+        self.room = threading.Condition()
+        self.waiting_bytes = 0
+        self.thread = threading.Thread(
+            target=self.drain, name="rift-otlp-intake", daemon=True
+        )
+        self.thread.start()
+
+    def drain(self) -> None:
+        while (waiting := self.queue.get()) is not None:
+            size, store = waiting
+            try:
+                store()
+            except Exception:  # noqa: BLE001 - the request records the failure.
+                traceback.print_exc()
+            finally:
+                with self.room:
+                    self.waiting_bytes -= size
+                    self.room.notify_all()
+                self.queue.task_done()
+        self.queue.task_done()
+
+    def reserve(self, size: int, *, wait: bool) -> bool:
+        """Counts `size` waiting bytes; past the bound, waits for room or answers False.
+
+        A body is admitted whenever nothing waits, so one body past the bound still
+        passes.
+        """
+        with self.room:
+            while self.waiting_bytes and self.waiting_bytes + size > INTAKE_BYTES_MAX:
+                if not wait:
+                    return False
+                self.room.wait()
+            self.waiting_bytes += size
+            return True
+
+    async def admit(self, size: int) -> None:
+        """Counts a body of `size` decoded bytes as waiting, waiting off the event loop
+        while the waiting bodies fill the bound."""
+        if not self.reserve(size, wait=False):
+            await asyncio.to_thread(self.reserve, size, wait=True)
+
+    def put(self, size: int, store: Callable[[], None]) -> None:
+        """Hands over `store` for a body `admit` counted with `size`."""
+        self.queue.put((size, store))
+
+    def settle(self) -> None:
+        """Waits until every body handed over before this call is stored."""
+        self.queue.join()
+
+    def close(self) -> None:
+        """Stores every body handed over, then ends the thread within
+        `INTAKE_STOP_SECONDS`.
+
+        Raises `RuntimeError` when the thread is still running then.
+        """
+        self.queue.put(None)
+        self.thread.join(INTAKE_STOP_SECONDS)
+        if self.thread.is_alive():
+            raise RuntimeError(
+                f"the OTLP intake outlived its {INTAKE_STOP_SECONDS}s stop"
+            )
+
+
 def receiver(
     spans: SpanStore,
-    metrics: MetricStore | None = None,
-    logs: LogStore | None = None,
-    cases: CaseStore | None = None,
-    requests: RequestStore | None = None,
+    metrics: MetricStore,
+    logs: LogStore,
+    requests: RequestStore,
+    intake: Intake,
 ) -> Starlette:
     """The application that feeds OTLP/HTTP export requests into `spans`, `metrics`, and
-    `logs`.
+    `logs` through `intake`.
 
-    Starlette answers any other path with 404 and any other method with 405. Decode and
-    retention run outside the HTTP event loop so other export bodies keep draining.
+    Starlette answers any other path with 404 and any other method with 405. An export
+    whose body passes the content type, gzip, and size checks is answered 200 before
+    `intake` decodes and stores it; `requests` records the decode and store outcome.
     """
-    held = metrics if metrics is not None else MetricStore()
-    records = logs if logs is not None else LogStore()
-    request_records = requests if requests is not None else RequestStore()
 
     def route(
         path: str,
         keep: Callable[[bytes], StoreReceipt],
         response: bytes,
-        noun: str,
     ) -> Route:
+        def store(observed: ExportRequest, body: bytes) -> None:
+            try:
+                receipt = keep(body)
+            except DecodeError:
+                requests.finish(observed, 400, "protobuf")
+                return
+            except Exception:
+                requests.finish(observed, 500, "receiver-error")
+                raise
+            requests.update(
+                observed,
+                decoded_unix_nano=receipt.decoded_unix_nano,
+                stored_unix_nano=receipt.stored_unix_nano,
+                identities=receipt.identities,
+                identities_omitted=receipt.identities_omitted,
+            )
+            requests.finish(observed, 200, "ok")
+
         async def export(request: Request) -> Response:
-            observed = request_records.begin(path)
+            observed = requests.begin(path)
             if request.headers.get("content-type", "").split(";")[0] != PROTOBUF:
-                request_records.finish(observed, 415, "content-type")
+                requests.finish(observed, 415, "content-type")
                 return PlainTextResponse(f"the collector reads {PROTOBUF}", 415)
             try:
                 encoded, encoded_bytes = await bounded_body(request)
-                request_records.update(
+                requests.update(
                     observed,
                     body_read_unix_nano=time.time_ns(),
                     encoded_bytes=encoded_bytes,
@@ -1238,66 +1253,44 @@ def receiver(
                     else inflate(encoded, request.headers.get("content-encoding"))
                 )
             except zlib.error:
-                request_records.finish(observed, 400, "gzip")
+                requests.finish(observed, 400, "gzip")
                 return PlainTextResponse("the body is not gzip", 400)
             except ClientDisconnect:
-                request_records.finish(observed, 400, "disconnect")
+                requests.finish(observed, 400, "disconnect")
                 return PlainTextResponse("the exporter disconnected", 400)
             except Exception:
-                request_records.finish(observed, 500, "receiver-error")
+                requests.finish(observed, 500, "receiver-error")
                 raise
-            request_records.update(
+            requests.update(
                 observed,
                 body_decoded_unix_nano=time.time_ns(),
                 decoded_bytes=None if body is None else len(body),
             )
             if body is None:
-                with held.lock:
-                    held.dropped.bodies += 1
-                request_records.finish(observed, 413, "body-bound")
+                with metrics.lock:
+                    metrics.dropped.bodies += 1
+                requests.finish(observed, 413, "body-bound")
                 return PlainTextResponse(
                     f"a body is at most {BODY_BYTES_MAX} bytes, encoded and decoded",
                     413,
                 )
-            try:
-                receipt = await asyncio.to_thread(keep, body)
-            except DecodeError:
-                request_records.finish(observed, 400, "protobuf")
-                return PlainTextResponse(f"the body is not an {noun}", 400)
-            except Exception:
-                request_records.finish(observed, 500, "receiver-error")
-                raise
-            request_records.update(
-                observed,
-                decoded_unix_nano=receipt.decoded_unix_nano,
-                stored_unix_nano=receipt.stored_unix_nano,
-                identities=receipt.identities,
-                identities_omitted=receipt.identities_omitted,
-            )
-            request_records.finish(observed, 200, "ok")
+            await intake.admit(len(body))
+            requests.update(observed, answered_unix_nano=time.time_ns())
+            intake.put(len(body), lambda: store(observed, body))
             return Response(response, media_type=PROTOBUF)
 
         return Route(path, export, methods=["POST"])
 
     routes = [
         route(
-            TRACES_PATH,
-            spans.record,
-            ExportTraceServiceResponse().SerializeToString(),
-            "ExportTraceServiceRequest",
+            TRACES_PATH, spans.record, ExportTraceServiceResponse().SerializeToString()
         ),
         route(
             METRICS_PATH,
-            held.record,
+            metrics.record,
             ExportMetricsServiceResponse().SerializeToString(),
-            "ExportMetricsServiceRequest",
         ),
-        route(
-            LOGS_PATH,
-            records.record,
-            ExportLogsServiceResponse().SerializeToString(),
-            "ExportLogsServiceRequest",
-        ),
+        route(LOGS_PATH, logs.record, ExportLogsServiceResponse().SerializeToString()),
     ]
     return Starlette(routes=routes)
 
@@ -1306,7 +1299,8 @@ def receiver(
 class Collector:
     """The stores one collector fills and the base URL it receives at.
 
-    `endpoint` is empty for stores no receiver serves.
+    `endpoint` is empty for stores no receiver serves. A reader that needs every export
+    a sender saw answered calls `settle` first.
     """
 
     spans: SpanStore = field(default_factory=SpanStore)
@@ -1315,6 +1309,12 @@ class Collector:
     logs: LogStore = field(default_factory=LogStore)
     cases: CaseStore | None = None
     requests: RequestStore = field(default_factory=RequestStore)
+    intake: Intake | None = None
+
+    def settle(self) -> None:
+        """Waits until every export answered so far is stored."""
+        if self.intake is not None:
+            self.intake.settle()
 
     def environment(
         self,
@@ -1365,6 +1365,7 @@ class Collector:
 
     def dropped(self) -> Dropped:
         """What the bounds of both stores refused or dropped."""
+        self.settle()
         with self.metrics.lock, self.spans.lock, self.logs.lock:
             metrics, spans, logs = (
                 self.metrics.dropped,
@@ -1387,6 +1388,7 @@ class Collector:
     ) -> list[MetricPoint]:
         """The points of instrument `name` with `time_unix_nano` from `since` until
         `until`, ISO 8601 instants as `utc_now` prints them; oldest first."""
+        self.settle()
         return self.metrics.between(
             None if since is None else nanoseconds(since),
             None if until is None else nanoseconds(until),
@@ -1457,15 +1459,18 @@ def collector(
 
     The socket is bound before the thread starts, on a port the system picks, and the
     block starts once uvicorn accepts connections, within `COLLECTOR_START_SECONDS`.
-    The exit asks uvicorn to stop and joins the thread within
-    `COLLECTOR_STOP_SECONDS`; a thread still running then raises `RuntimeError`.
+    The exit asks uvicorn to stop and joins the thread within `COLLECTOR_STOP_SECONDS`,
+    then stores every answered export within `INTAKE_STOP_SECONDS`; a thread still
+    running then raises `RuntimeError`.
     """
+    intake = Intake()
     stores = Collector(
         SpanStore(spans_max, cases),
         MetricStore(points_max, cases),
         logs=LogStore(logs_max, cases),
         cases=cases,
         requests=RequestStore(observe=request_observer),
+        intake=intake,
     )
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -1477,8 +1482,8 @@ def collector(
                     stores.spans,
                     stores.metrics,
                     stores.logs,
-                    stores.cases,
                     stores.requests,
+                    intake,
                 ),
                 lifespan="off",
                 log_config=None,
@@ -1524,6 +1529,7 @@ def collector(
             )
     finally:
         listener.close()
+        intake.close()
 
 
 def interrupt(*_: object) -> None:
@@ -1540,9 +1546,10 @@ def collect(host: str, port: int) -> None:
     """
     store = SpanStore()
     metrics = MetricStore()
+    intake = Intake()
     server = uvicorn.Server(
         uvicorn.Config(
-            receiver(store, metrics),
+            receiver(store, metrics, LogStore(), RequestStore(), intake),
             host=host,
             port=port,
             lifespan="off",
@@ -1560,6 +1567,7 @@ def collect(host: str, port: int) -> None:
         server.run()
     except KeyboardInterrupt:
         pass
+    intake.close()
     for timing in store.summary():
         print(timing.as_json_line())
     for metric in metrics.summary():

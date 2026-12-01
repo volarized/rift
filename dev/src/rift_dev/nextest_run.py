@@ -1255,7 +1255,7 @@ def collection_report(
         f"received={artifact.received} retained={artifact.retained} omitted={artifact.omitted} unassigned={artifact.unassigned}",
         f"diagnostic cache evictions: {served.dropped().counts()}",
         f"requests received={served.requests.received}; newest retained timing rows below, at most {EXPORT_REQUEST_REPORT_MAX}",
-        "handler_finished is recorded before returning the HTTP response; intended_status is not client receipt",
+        "an accepted body is answered 200 at answered, then decoded and stored; finished, intended_status, and outcome record that decode and store",
         *[request.model_dump_json() for request in requests],
         f"original records: {artifact.path}",
     ]

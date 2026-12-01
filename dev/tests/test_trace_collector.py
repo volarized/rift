@@ -1,4 +1,4 @@
-"""Loopback acceptance recovery for the development OTLP collector."""
+"""Loopback acceptance recovery and export intake of the development OTLP collector."""
 
 from __future__ import annotations
 
@@ -9,6 +9,9 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from urllib.request import Request, urlopen
 
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
+    ExportLogsServiceRequest,
+)
 from rift_dev import trace
 
 
@@ -55,6 +58,46 @@ class AcceptRetryTests(unittest.IsolatedAsyncioTestCase):
                     await trace._accept_after_windows_disconnect(accept, listener)
                 self.assertIs(failure.exception, error)
                 self.assertEqual(accept.await_count, attempts)
+
+
+def _post(endpoint: str, path: str, body: bytes) -> int:
+    request = Request(
+        endpoint + path, data=body, headers={"Content-Type": trace.PROTOBUF}
+    )
+    with urlopen(request, timeout=2) as response:
+        response.read()
+        return response.status
+
+
+class IntakeTests(unittest.TestCase):
+    def test_an_export_is_answered_while_its_store_waits(self) -> None:
+        export = ExportLogsServiceRequest()
+        export.resource_logs.add().scope_logs.add().log_records.add().body.string_value = "stop stage ended"
+        with trace.collector() as running:
+            with running.logs.lock:
+                status = _post(
+                    running.endpoint, trace.LOGS_PATH, export.SerializeToString()
+                )
+                self.assertEqual(running.logs.received, 0)
+            running.settle()
+            self.assertEqual(status, 200)
+            self.assertEqual(running.logs.received, 1)
+            (request,) = running.requests.requests
+            self.assertEqual((request.intended_status, request.outcome), (200, "ok"))
+            assert request.answered_unix_nano is not None
+            assert request.stored_unix_nano is not None
+            self.assertLess(request.answered_unix_nano, request.stored_unix_nano)
+
+    def test_a_body_that_does_not_decode_is_recorded_as_a_failed_request(self) -> None:
+        with trace.collector() as running:
+            status = _post(running.endpoint, trace.LOGS_PATH, b"\xff\xff\xff")
+            running.settle()
+            self.assertEqual(status, 200)
+            (request,) = running.requests.requests
+            self.assertEqual(
+                (request.intended_status, request.outcome), (400, "protobuf")
+            )
+            self.assertEqual(running.logs.received, 0)
 
 
 if sys.platform == "win32":
