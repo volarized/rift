@@ -297,10 +297,11 @@ jobs:
   # server Bun installs from the fixture's lockfile, and the model hub the vector
   # ranking reads. What they exercise is the engine integration, and any pull
   # request can break it. They install and run third-party packages, so nothing
-  # that holds a secret runs after them: the build cache server, which holds the
-  # R2 write pair, stops first, the live step compiles nothing, every upload that
-  # needs a token or feeds another job goes before them, and the job saves no
-  # Cargo registry cache.
+  # that holds a secret runs before or after them in the same job: the build
+  # cache server, which holds the R2 write pair, stops first, the live step
+  # compiles nothing, the job runs no step with a Codecov token (`coverage`
+  # uploads the test results), every upload another job reads goes first, and
+  # the job saves neither a Cargo registry nor a uv cache.
   test-linux:
     name: test (linux, ${{ matrix.group }})
     needs: changes
@@ -329,6 +330,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
+          save-cache: false
           cache-dependency-glob: dev/uv.lock
       - uses: taiki-e/install-action@v2.90.6
         with:
@@ -358,8 +360,10 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ steps.unit.outcome == 'success' }}
         with:
-          name: lcov-linux-${{ matrix.group }}
-          path: target/${{ matrix.group }}.lcov
+          name: unit-linux-${{ matrix.group }}
+          path: |
+            target/${{ matrix.group }}.lcov
+            target/nextest/ci/junit.xml
           if-no-files-found: error
           retention-days: 7
       # `artifact` serves the CLI this group built.
@@ -370,18 +374,6 @@ jobs:
           path: target/llvm-cov-target/debug/rift
           if-no-files-found: error
           retention-days: 7
-      # Dependabot runs skip the uploads; see the note in `generate`.
-      - name: Upload Rust test results
-        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' && github.actor != 'dependabot[bot]' }}
-        uses: codecov/codecov-action@v7.1.1
-        with:
-          disable_search: true
-          fail_ci_if_error: true
-          files: target/nextest/ci/junit.xml
-          flags: gate
-          name: rift-gate-linux-${{ matrix.group }}
-          report_type: test_results
-          token: ${{ secrets.CODECOV_TOKEN }}
       - uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: 1.4.5
@@ -414,8 +406,8 @@ jobs:
           retention-days: 7
 
   # The same groups on Apple Silicon macOS, without coverage. As on Linux, the
-  # live suites run last, after the build cache stops, and the job saves no Cargo
-  # registry cache.
+  # live suites run last, after the build cache stops, and the job saves neither
+  # a Cargo registry nor a uv cache.
   test-macos:
     name: test (macos, ${{ matrix.group }})
     needs: changes
@@ -428,7 +420,6 @@ jobs:
     timeout-minutes: 40
     env:
       GROUP: ${{ matrix.group }}
-      RIFT_UPDATE_TEST_BINARY: ${{ github.workspace }}/target/debug/rift
       # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values
       # from capturing one.
       RUST_BACKTRACE: 1
@@ -440,6 +431,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
+          save-cache: false
           cache-dependency-glob: dev/uv.lock
       - uses: taiki-e/install-action@v2.90.6
         with:
@@ -615,7 +607,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8.0.2
         with:
-          pattern: lcov-linux-*
+          pattern: unit-linux-*
           path: target/groups
       - uses: astral-sh/setup-uv@v10.4.0
         with:
@@ -634,7 +626,7 @@ jobs:
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
         run: uv run --locked --project dev rift-dev build-cache
       - name: Merge the group reports and check the floor
-        run: uv run --locked --project dev rift-dev coverage-merge --output lcov.info target/groups/lcov-linux-*/*.lcov
+        run: uv run --locked --project dev rift-dev coverage-merge --output lcov.info target/groups/unit-linux-*/*.lcov
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: coverage
@@ -651,6 +643,22 @@ jobs:
           files: lcov.info
           flags: cli
           name: rift-cli
+          token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Collect the groups' test results
+        run: |
+          for group in target/groups/unit-linux-*; do
+            cp "$group/nextest/ci/junit.xml" "target/${group##*/}.junit.xml"
+          done
+      - name: Upload Rust test results
+        if: ${{ github.actor != 'dependabot[bot]' }}
+        uses: codecov/codecov-action@v7.1.1
+        with:
+          disable_search: true
+          fail_ci_if_error: true
+          files: target/unit-linux-mcp.junit.xml,target/unit-linux-analysis.junit.xml,target/unit-linux-cli.junit.xml,target/unit-linux-server.junit.xml
+          flags: gate
+          name: rift-gate
+          report_type: test_results
           token: ${{ secrets.CODECOV_TOKEN }}
 
   # The debug CLI the Linux `cli` group built serves real requests: the
@@ -708,11 +716,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The one check the `main` ruleset requires. A job whose dependency failed is
-  # skipped, and a skipped job reports success to a required check, so this job
-  # runs under `always()` and refuses any result other than `success`. The one
-  # exception: a job `changes` turned off for a documentation-only pull request
-  # may be skipped.
+  # The required check: the `main` ruleset requires `gate`. A job whose
+  # dependency failed is skipped, and a skipped job reports success to a required
+  # check, so this job runs under `always()` and refuses any result other than
+  # `success`. The one exception: a job `changes` turned off for a
+  # documentation-only pull request may be skipped.
   gate:
     needs:
       - changes
