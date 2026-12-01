@@ -51,20 +51,11 @@ audit:
 clean:
     {{ rift_dev }} clean
 
-# Archive the unit and live suites once; both execution jobs reuse these
-# binaries. The execution job's limit counts the transfer as well as the run, so
-# the archive carries less of both: the filterset leaves out the corpus binaries,
-# which only the corpus profile runs and which need the optimized build, and the
-# compression level trades build time for bytes. Measured over one revision,
-# level 9 costs 17 seconds where level 19 costs six minutes for 15% more.
-fast-archive:
-    {{ rift_dev }} test archive --workspace --all-targets --all-features --locked --profile ci --archive-file target/fast.tar.zst --zstd-level 9 -E 'not binary(/^corpus_/)'
-
 test *args:
     {{ rift_dev }} test unit {{ args }}
 
-live-test *args:
-    {{ rift_dev }} test live {{ args }}
+live-test:
+    {{ rift_dev }} test live
 
 release-test:
     uv run --locked --project tools/rift-release pytest tools/rift-release/tests/test_release.py
@@ -75,13 +66,8 @@ installer-test:
 corpus-sync *args:
     {{ rift_dev }} corpus sync {{ args }}
 
-# The plain CLI the artifact job serves, from the corpus profile.
-integration-cli:
-    {{ rift_dev }} build --locked --profile corpus -p rift
-    tar --zstd -cf target/integration-cli.tar.zst -C target/corpus rift
-
 # The archive carries the three corpus suites and the rift-server unit binary
-# for retained material accounting; the live suites use the fast archive.
+# for retained material accounting.
 integration-archive:
     {{ rift_dev }} test archive -p rift -p rift-server --all-features --locked --cargo-profile corpus --profile corpus --archive-file target/integration.tar.zst --lib --test corpus_bun --test corpus_fastapi --test corpus_nextjs -E 'binary(/^corpus_/) or package(=rift-server)'
 
