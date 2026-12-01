@@ -240,7 +240,6 @@ jobs:
         with:
           name: docs-generated
           path: |
-            docs/public/cli-help.txt
             docs/public/cli.json
             docs/public/cli.schema.json
             docs/public/errors.json

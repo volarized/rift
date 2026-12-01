@@ -6,18 +6,6 @@ use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus};
 
 const USAGE: &str = "usage: cargo xtask <docs | analyzer-manifest | errors <generate|check> | docs-examples <generate|check> | cli-reference <generate|check> | coverage-compare --baseline <lcov>... --report <lcov>... | coverage-merge --output <lcov> <lcov>...>";
-const HELP_COMMANDS: &[&[&str]] = &[
-    &["--help"],
-    &["config", "--help"],
-    &["config", "set", "--help"],
-    &["mcp", "--help"],
-    &["index", "--help"],
-    &["index", "sync", "--help"],
-    &["index", "prune", "--help"],
-    &["index", "info", "--help"],
-    &["server", "--help"],
-    &["server", "logs", "--help"],
-];
 
 type TaskResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -40,7 +28,6 @@ fn run(arguments: &[String]) -> TaskResult {
         [task] if task == "docs" => {
             export_schema(root, "--docs")?;
             export_errors(root, "generate")?;
-            export_cli_help(root)?;
             capture_cli_reference(root, "generate", Command::status)?;
             export_typescript(root)?;
             capture_docs_examples(root, "generate", Command::status)
@@ -116,35 +103,6 @@ fn export_errors(root: &Path, mode: &str) -> TaskResult {
         std::fs::create_dir_all(root.join("docs/public"))?;
         std::fs::write(path, json)?;
     }
-    Ok(())
-}
-
-fn export_cli_help(root: &Path) -> TaskResult {
-    let mut transcript = String::new();
-    for (index, arguments) in HELP_COMMANDS.iter().enumerate() {
-        let output = cargo(root)
-            .args(["run", "--locked", "--quiet", "-p", "rift", "--"])
-            .args(*arguments)
-            .output()?;
-        if !output.status.success() {
-            return Err(format!(
-                "rift {} failed: {}\n{}",
-                arguments.join(" "),
-                output.status,
-                String::from_utf8_lossy(&output.stderr),
-            )
-            .into());
-        }
-        if index > 0 {
-            transcript.push('\n');
-        }
-        std::fmt::Write::write_fmt(
-            &mut transcript,
-            format_args!("$ rift {}\n", arguments.join(" ")),
-        )?;
-        transcript.push_str(&String::from_utf8(output.stdout)?);
-    }
-    std::fs::write(root.join("docs/public/cli-help.txt"), transcript)?;
     Ok(())
 }
 
