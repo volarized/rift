@@ -1323,6 +1323,47 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
 }
 
 #[test]
+fn carried_late_rust_passes_keep_the_calls_an_extern_alias_recovers() {
+    let lib = source_file(
+        "src/lib.rs",
+        "extern crate self as me; mod helper; \
+         pub fn start() { me::helper::ready(); me::finish(); } pub fn finish() {}",
+    );
+    let helper = source_file("src/helper.rs", "pub fn ready() {}");
+    let before = source_file("index.ts", "export function initial() {}");
+    let after = source_file("index.ts", "export function updated() {}");
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname = 'first'\nversion = '0.1.0'",
+    )];
+    let first = project_with_metadata(&[&lib, &helper, &before], &metadata, 1, None);
+    let warm = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, Some(&first));
+    let cold = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, None);
+    assert_eq!(warm.graph().records(), cold.graph().records());
+    assert_eq!(
+        warm.edges().edges().collect::<Vec<_>>(),
+        cold.edges().edges().collect::<Vec<_>>()
+    );
+    assert_eq!(static_outputs(&warm), static_outputs(&cold));
+    let replay = warm
+        .static_resolution
+        .replay
+        .as_deref()
+        .expect("retained replay inputs");
+    assert!(!replay.built_rust_namespaces);
+    assert!(
+        replay.carries_rust_late_from(
+            first
+                .static_resolution
+                .replay
+                .as_deref()
+                .expect("captured replay")
+        )
+    );
+}
+
+#[test]
 fn carried_rust_namespaces_past_their_recorded_work_resolve_without_the_carry() {
     let lib = source_file(
         "src/lib.rs",
