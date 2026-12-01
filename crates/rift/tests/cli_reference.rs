@@ -158,6 +158,36 @@ fn rendered_examples_match_their_outcome_schemas() -> TestResult {
 }
 
 #[test]
+fn the_docs_page_documents_every_visible_leaf_and_names_no_other() -> TestResult {
+    let page = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/content/docs/cli.mdx"),
+    )?;
+    let pattern = regex::Regex::new(r#"<CliCommand path="([^"]*)" />"#)?;
+    let documented: BTreeSet<String> = pattern
+        .captures_iter(&page)
+        .map(|captures| captures[1].to_owned())
+        .collect();
+    let reference = rift::reference::reference();
+    let commands: BTreeSet<String> = reference
+        .commands
+        .iter()
+        .map(|command| command.path.join(" "))
+        .collect();
+    for path in &documented {
+        assert!(commands.contains(path), "cli.mdx names no command `{path}`");
+    }
+    for command in &reference.commands {
+        let leaf = !command.group && !command.path.is_empty() && !command.hidden;
+        let path = command.path.join(" ");
+        assert!(
+            !leaf || documented.contains(&path),
+            "cli.mdx has no <CliCommand path=\"{path}\" />"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn leaves_carry_an_outcome_schema_except_mcp_and_steer() {
     let reference = rift::reference::reference();
     for command in &reference.commands {

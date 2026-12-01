@@ -246,8 +246,11 @@ jobs:
             docs/public/errors.json
             docs/public/global-api.openapi.json
             docs/public/mcp.json
+            docs/public/mcp.schema.json
             docs/public/package-index.schema.json
             docs/public/rift.schema.json
+            docs/src/components/cli-reference.generated.d.ts
+            docs/src/components/mcp.generated.d.ts
             docs/src/components/workspace-examples.generated.json
           if-no-files-found: error
       - name: Test release tooling

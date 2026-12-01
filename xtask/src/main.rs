@@ -1,5 +1,6 @@
 mod coverage;
 mod errors;
+mod typescript;
 
 use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus};
@@ -41,6 +42,7 @@ fn run(arguments: &[String]) -> TaskResult {
             export_errors(root, "generate")?;
             export_cli_help(root)?;
             capture_cli_reference(root, "generate", Command::status)?;
+            export_typescript(root)?;
             capture_docs_examples(root, "generate", Command::status)
         }
         [task] if task == "analyzer-manifest" => export_schema(root, "--analyzer-manifest"),
@@ -143,6 +145,34 @@ fn export_cli_help(root: &Path) -> TaskResult {
         transcript.push_str(&String::from_utf8(output.stdout)?);
     }
     std::fs::write(root.join("docs/public/cli-help.txt"), transcript)?;
+    Ok(())
+}
+
+/// The generated TypeScript declarations: each schema below `docs/public`, the declaration
+/// file below `docs/src/components` it becomes, and the name of its root type.
+const TYPESCRIPT_DECLARATIONS: [(&str, &str, &str); 2] = [
+    (
+        "docs/public/cli.schema.json",
+        "docs/src/components/cli-reference.generated.d.ts",
+        "CliReference",
+    ),
+    (
+        "docs/public/mcp.schema.json",
+        "docs/src/components/mcp.generated.d.ts",
+        "McpDocument",
+    ),
+];
+
+/// Writes the TypeScript declarations of the exported schemas the docs components read.
+fn export_typescript(root: &Path) -> TaskResult {
+    for (schema, declarations, name) in TYPESCRIPT_DECLARATIONS {
+        let schema: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(schema))?)?;
+        std::fs::write(
+            root.join(declarations),
+            typescript::declarations(&schema, name)?,
+        )?;
+    }
     Ok(())
 }
 

@@ -6,7 +6,7 @@ title: Usage
 
 Claude Code decides which tool to call from a skill's description and its supporting files.
 Without one naming Rift's tools, an agent falls back to grepping the repository even when a
-`rift mcp` server already indexes it. `rift install claude` writes that skill.
+`rift mcp` server already indexes it. [`rift install claude`](/docs/cli#rift-install) writes that skill.
 
 ## Install
 
@@ -62,7 +62,8 @@ project entry or disable the plugin for that project.
 
 ## Index maintenance
 
-Build the source and documentation index before the agent's first read.
+Build the source and documentation index with [`rift index sync`](/docs/cli#rift-index-sync)
+before the agent's first read.
 
 ```sh
 rift index sync --initial
@@ -75,13 +76,12 @@ sync modes keep generations for the three newest first-parent commits on the def
 default. A worktree generation inherits source and search facts and records replacements and
 deletions. Git history retains up to three additional first-parent commits from each live worktree
 outside the default branch's history, or selects releases when configured to do so.
-Set `--max-revisions` to change that limit. Pass `--background` to detach the sync.
-`rift index info` shows whether a sync is running, the index size for each worktree,
+[`rift index info`](/docs/cli#rift-index-info) shows whether a sync is running, the index size for each worktree,
 and symbol and edge counts from the last recorded index publication. Counts are unknown
 until the server or a sync publishes them. Sync needs the workspace's write lock.
 A detached sync writes errors to `.rift/index-sync.log`.
 
-Run `rift index compact` while the workspace server is stopped. In Git repositories it deletes the
+Run [`rift index compact`](/docs/cli#rift-index-compact) while the workspace server is stopped. In Git repositories it deletes the
 rows of other analyzer revisions, folds unpinned generations into their children, removes
 unreferenced source and search rows, merges the search index segments, and returns the freed pages
 to the file system. Compaction is one-way: a folded generation can no longer be read. The command
@@ -93,9 +93,8 @@ the log.
 rift index prune --all --revisions=3
 ```
 
-This trims history outside the selected windows across the repository's shared
-store and worktree stores. Add `--only-worktrees` to trim only history stored in
-linked worktrees. The history provider can fill older revisions again if its
+[`rift index prune`](/docs/cli#rift-index-prune) trims history outside the selected windows
+across the repository's shared store and worktree stores. The history provider can fill older revisions again if its
 configured `max_revisions` is larger.
 
 ## What the skill teaches
@@ -121,7 +120,7 @@ when a refusal needs more detail.
 A skill changes what an agent reaches for. Habit still wins the first time it needs to search.
 Claude Code agents call `Grep` and `Glob` from training, even in a workspace `rift mcp` already
 indexes, and a session whose tool set lists neither runs `grep`, `rg`, or `find` through `Bash`.
-`rift steer` catches that first call and redirects it.
+[`rift steer`](/docs/cli#rift-steer) catches that first call and redirects it.
 
 `rift install claude` writes a `PreToolUse` hook alongside the skill:
 

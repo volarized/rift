@@ -60,8 +60,9 @@ enum CliCommand {
         /// Forwards text and structured tool answers with `all`, and text alone with `text`.
         #[arg(long, value_enum, default_value_t = mcp::OutputMode::Text, value_name = "MODE")]
         output: mcp::OutputMode,
-        /// Adds a configured local project by registration name.
-        #[arg(long, value_name = "NAME")]
+        /// Adds a local project for this connection as `name=path`, replacing a saved
+        /// registration of the same name.
+        #[arg(long, value_name = "NAME=PATH")]
         extra: Vec<String>,
     },
     /// Build and inspect the local workspace index.

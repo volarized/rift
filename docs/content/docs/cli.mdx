@@ -1,0 +1,108 @@
+---
+title: CLI
+description: Commands of the rift executable, their arguments, and what they print.
+---
+
+`rift` is one executable. Each command acts on the workspace in the current directory. The
+reference below is generated from the command tree and from captured runs of each command in
+the documentation fixture.
+
+## Commands
+
+<CliCommandIndex />
+
+## Output
+
+Four inputs decide how a command writes:
+
+- the stream: a terminal shows color, tables, and spinners that update in place; a pipe reads
+  the same lines and glyphs without color, and each finished stage once;
+- `--color <auto|always|never>`: under `auto`, `NO_COLOR` turns color off, `CLICOLOR_FORCE`
+  turns it on, and `CI` turns color and in-place redraws off;
+- `--json`: exactly one JSON document on stdout, or on stderr for a failure, with no glyph and
+  no ANSI byte; every document names its `command` and its `outcome`;
+- `-q`, `--quiet` prints the outcome's last line and errors only; `-v`, `--verbose` adds debug
+  records on stderr unless `RUST_LOG` is set.
+
+A command prints its stage lines on stderr and its outcome on stdout. A failure prints nothing
+on stdout. Each status line starts with one glyph naming the kind of step. Where the terminal
+cannot draw emoji, the line carries the glyph's name between brackets instead.
+
+<CliGlyphs />
+
+## Exit codes
+
+<CliExitCodes />
+
+The code inside `error[...]` and the `slug` of a JSON failure name the cause in the
+[error registry](/docs/developer/errors).
+
+## Environment
+
+<CliEnvironment />
+
+## rift config
+
+### rift config set
+
+<CliCommand path="config set" />
+
+### rift config recommend
+
+<CliCommand path="config recommend" />
+
+## rift index
+
+### rift index sync
+
+<CliCommand path="index sync" />
+
+### rift index prune
+
+<CliCommand path="index prune" />
+
+### rift index compact
+
+<CliCommand path="index compact" />
+
+### rift index info
+
+<CliCommand path="index info" />
+
+## rift server
+
+### rift server start
+
+<CliCommand path="server start" />
+
+### rift server stop
+
+<CliCommand path="server stop" />
+
+### rift server restart
+
+<CliCommand path="server restart" />
+
+### rift server status
+
+<CliCommand path="server status" />
+
+### rift server logs
+
+<CliCommand path="server logs" />
+
+## rift mcp
+
+<CliCommand path="mcp" />
+
+## rift install
+
+<CliCommand path="install" />
+
+## rift steer
+
+<CliCommand path="steer" />
+
+## rift update
+
+<CliCommand path="update" />

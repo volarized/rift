@@ -98,22 +98,50 @@ pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
 pub fn schema_document() -> String {
     let mut tools = RiftMcp::tool_router().list_all();
     tools.sort_by(|left, right| left.name.cmp(&right.name));
-    let tools: Vec<_> = tools
-        .into_iter()
-        .map(|tool| {
-            json!({
-                "name": tool.name,
-                "description": tool.description,
-                "input_schema": tool.input_schema,
-                "output_schema": tool.output_schema,
+    let document = McpDocument {
+        description: DOCUMENT_DESCRIPTION.to_owned(),
+        tools: tools
+            .into_iter()
+            .map(|tool| McpToolDefinition {
+                name: tool.name.into_owned(),
+                description: tool.description.map(std::borrow::Cow::into_owned),
+                input_schema: (*tool.input_schema).clone(),
+                output_schema: tool.output_schema.map(|schema| (*schema).clone()),
             })
-        })
-        .collect();
-    let document = json!({
-        "description": DOCUMENT_DESCRIPTION,
-        "tools": tools,
-    });
+            .collect(),
+    };
+    let document = serde_json::to_value(document).unwrap_or_default();
     rift_protocol::schema::render_json_document(document)
+}
+
+/// The JSON Schema of the document [`schema_document`] renders, which the docs build turns
+/// into the TypeScript type its components read the document through.
+#[must_use]
+pub fn schema_document_schema() -> String {
+    let schema = serde_json::to_value(schemars::schema_for!(McpDocument)).unwrap_or_default();
+    rift_protocol::schema::render_json_document(schema)
+}
+
+/// The document the docs site publishes as `mcp.json`.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct McpDocument {
+    /// What the document describes.
+    pub description: String,
+    /// Every served tool, sorted by name.
+    pub tools: Vec<McpToolDefinition>,
+}
+
+/// One served tool of [`McpDocument`].
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct McpToolDefinition {
+    /// The tool's name.
+    pub name: String,
+    /// The tool's description.
+    pub description: Option<String>,
+    /// JSON Schema of the tool's arguments.
+    pub input_schema: serde_json::Map<String, serde_json::Value>,
+    /// JSON Schema of the tool's structured answer.
+    pub output_schema: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Returns the served tool listing `RiftMcp` runs, sorted by name.
