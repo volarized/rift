@@ -71,6 +71,7 @@ jsonschema.workspace = true
 rift-history = { workspace = true, features = ["fixtures"] }
 rift-ranking.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
+regex.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "test-util"] }

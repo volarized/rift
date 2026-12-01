@@ -4771,6 +4771,7 @@ dependencies = [
  "mimalloc",
  "nix 0.32.0",
  "oxrdf",
+ "regex",
  "regex-syntax",
  "reqwest",
  "rift-core",

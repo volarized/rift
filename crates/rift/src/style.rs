@@ -73,7 +73,6 @@ pub(crate) struct OutputStyle {
 
 impl OutputStyle {
     /// A style with no color, emoji glyphs, and no redraws, as a pipe reads it.
-    #[cfg(test)]
     pub(crate) const fn plain() -> Self {
         Self {
             color: false,

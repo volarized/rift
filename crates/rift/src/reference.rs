@@ -556,6 +556,370 @@ pub fn reference() -> CliReference {
     }
 }
 
+/// The workspace state an example needs before it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixtureState {
+    /// The docs fixture as committed, with no index.
+    NoIndex,
+    /// The docs fixture after `rift index sync --initial`.
+    Indexed,
+    /// The docs fixture with its server serving.
+    ServerRunning,
+}
+
+/// One example as declared: what the capture runs and what it expects.
+#[derive(Clone, Copy, Debug)]
+pub struct ExampleDeclaration {
+    /// Command path the example documents.
+    pub path: &'static [&'static str],
+    /// Stable id, unique within the command.
+    pub id: &'static str,
+    /// One-line title.
+    pub title: &'static str,
+    /// Arguments after `rift`.
+    pub arguments: &'static [&'static str],
+    /// The state the capture prepares first.
+    pub state: FixtureState,
+    /// The exit code the run must return.
+    pub exit_code: u8,
+    /// What the process reads on stdin.
+    pub stdin: Option<&'static str>,
+    /// Whether the command answers `--json`.
+    pub json: bool,
+}
+
+/// An example with `json` on, no stdin, and exit code 0.
+const fn example(
+    path: &'static [&'static str],
+    id: &'static str,
+    title: &'static str,
+    arguments: &'static [&'static str],
+    state: FixtureState,
+) -> ExampleDeclaration {
+    ExampleDeclaration {
+        path,
+        id,
+        title,
+        arguments,
+        state,
+        exit_code: 0,
+        stdin: None,
+        json: true,
+    }
+}
+
+/// Every example the capture runs, in the order of the commands.
+pub const EXAMPLES: &[ExampleDeclaration] = &[
+    example(
+        &["config", "set"],
+        "telemetry",
+        "Disable request statistics for this project",
+        &["config", "set", "--telemetry.disabled=true"],
+        FixtureState::NoIndex,
+    ),
+    example(
+        &["config", "recommend"],
+        "recommend",
+        "Recommend language servers for the visible project files",
+        &["config", "recommend"],
+        FixtureState::NoIndex,
+    ),
+    ExampleDeclaration {
+        exit_code: 2,
+        json: false,
+        ..example(
+            &["mcp"],
+            "json-refused",
+            "`--json` is refused; `--output` selects the answer format",
+            &["mcp", "--json"],
+            FixtureState::NoIndex,
+        )
+    },
+    example(
+        &["index", "sync"],
+        "initial",
+        "Build the index and analyze recent Git revisions",
+        &["index", "sync", "--initial"],
+        FixtureState::NoIndex,
+    ),
+    example(
+        &["index", "prune"],
+        "prune",
+        "Keep the newest Git revision",
+        &["index", "prune", "--all", "--revisions=1"],
+        FixtureState::Indexed,
+    ),
+    example(
+        &["index", "compact"],
+        "compact",
+        "Compact the index",
+        &["index", "compact"],
+        FixtureState::Indexed,
+    ),
+    example(
+        &["index", "info"],
+        "info",
+        "Index sizes and totals",
+        &["index", "info"],
+        FixtureState::Indexed,
+    ),
+    example(
+        &["server", "start"],
+        "start",
+        "Start the workspace server",
+        &["server", "start"],
+        FixtureState::NoIndex,
+    ),
+    example(
+        &["server", "stop"],
+        "stop",
+        "Stop the workspace server",
+        &["server", "stop"],
+        FixtureState::ServerRunning,
+    ),
+    example(
+        &["server", "restart"],
+        "restart",
+        "Restart the workspace server",
+        &["server", "restart"],
+        FixtureState::ServerRunning,
+    ),
+    example(
+        &["server", "status"],
+        "serving",
+        "A server is serving",
+        &["server", "status"],
+        FixtureState::ServerRunning,
+    ),
+    example(
+        &["server", "status"],
+        "not-running",
+        "No server is running",
+        &["server", "status"],
+        FixtureState::NoIndex,
+    ),
+    ExampleDeclaration {
+        json: false,
+        ..example(
+            &["server", "logs"],
+            "empty",
+            "A workspace with no recorded diagnostics",
+            &["server", "logs"],
+            FixtureState::NoIndex,
+        )
+    },
+    ExampleDeclaration {
+        exit_code: 1,
+        ..example(
+            &["update"],
+            "unreachable",
+            "The release lookup fails",
+            &["update"],
+            FixtureState::NoIndex,
+        )
+    },
+    example(
+        &["install"],
+        "claude",
+        "Write the Claude Code skill and steering hook",
+        &["install", "claude"],
+        FixtureState::NoIndex,
+    ),
+    ExampleDeclaration {
+        stdin: Some("{}"),
+        json: false,
+        ..example(
+            &["steer"],
+            "empty-call",
+            "A hook call that names no tool",
+            &["steer"],
+            FixtureState::NoIndex,
+        )
+    },
+];
+
+/// The ANSI sequences the output layer emits, by the role they open.
+fn role_of(sequence: &str) -> Option<Role> {
+    Role::ALL
+        .into_iter()
+        .find(|role| role.style().render().to_string() == sequence)
+}
+
+/// Splits `line` into spans by the ANSI sequences the output layer emits.
+///
+/// # Errors
+///
+/// Refuses any escape sequence the six roles and the reset do not emit, so an unplanned
+/// style cannot reach the docs.
+pub fn spans(line: &str) -> Result<Vec<CliSpan>, String> {
+    const RESET: &str = "\u{1b}[0m";
+    let mut spans: Vec<CliSpan> = Vec::new();
+    let mut role: Option<Role> = None;
+    let mut rest = line;
+    while !rest.is_empty() {
+        let Some(start) = rest.find('\u{1b}') else {
+            push_span(&mut spans, rest, role);
+            break;
+        };
+        push_span(&mut spans, &rest[..start], role);
+        rest = &rest[start..];
+        // An opening is one or two sequences: `failure` sets bold, then red.
+        let sequences: Vec<&str> = rest
+            .match_indices('m')
+            .take(2)
+            .map(|(end, _)| &rest[..=end])
+            .collect();
+        if rest.starts_with(RESET) {
+            role = None;
+            rest = &rest[RESET.len()..];
+        } else if let Some((matched, found)) = sequences
+            .iter()
+            .rev()
+            .find_map(|sequence| role_of(sequence).map(|found| (*sequence, found)))
+        {
+            role = Some(found);
+            rest = &rest[matched.len()..];
+        } else {
+            return Err(format!("unplanned escape sequence in {line:?}"));
+        }
+    }
+    Ok(spans)
+}
+
+fn push_span(spans: &mut Vec<CliSpan>, text: &str, role: Option<Role>) {
+    if text.is_empty() {
+        return;
+    }
+    let role = role.map(CliRoleName::from);
+    match spans.last_mut() {
+        Some(last) if last.role == role => last.text.push_str(text),
+        _ => spans.push(CliSpan {
+            text: text.to_owned(),
+            role,
+        }),
+    }
+}
+
+/// The terminal view of a run: its stderr lines, then its stdout lines.
+///
+/// # Errors
+///
+/// Refuses a line [`spans`] refuses.
+pub fn terminal(stderr: &str, stdout: &str) -> Result<Vec<CliLine>, String> {
+    let mut lines = Vec::new();
+    for (stream, text) in [(CliStream::Stderr, stderr), (CliStream::Stdout, stdout)] {
+        for line in text.lines() {
+            lines.push(CliLine {
+                stream,
+                spans: spans(line)?,
+            });
+        }
+    }
+    Ok(lines)
+}
+
+/// The examples the output layer renders in process, for commands the capture cannot run
+/// to success: `rift update` needs a published release. Each pairs its command path with
+/// the example.
+///
+/// # Errors
+///
+/// Refuses a rendered line [`spans`] refuses.
+pub fn rendered_examples() -> Result<Vec<(Vec<String>, CliExample)>, String> {
+    use semver::Version;
+
+    use crate::style::{Output, OutputStyle, Report as _};
+    use crate::update::{OldBinaryCleanup, UpdateOutcome, UpdateStage};
+
+    let terminal_style = OutputStyle {
+        color: true,
+        ..OutputStyle::plain()
+    };
+    let output = Output {
+        stdout: terminal_style,
+        stderr: terminal_style,
+    };
+    let latest = Version::new(0, 0, 109);
+    let render = |stages: Vec<UpdateStage>,
+                  outcome: &UpdateOutcome|
+     -> Result<CliExample, String> {
+        let stderr = crate::progress::rendered_stages(output, stages);
+        let stdout: String = crate::style::rendered(&outcome.lines(terminal_style), terminal_style);
+        let piped: String =
+            crate::style::rendered(&outcome.lines(OutputStyle::plain()), OutputStyle::plain());
+        Ok(CliExample {
+            id: String::new(),
+            title: String::new(),
+            arguments: vec!["update".to_owned()],
+            source: CliExampleSource::Rendered,
+            exit_code: 0,
+            terminal: terminal(&stderr, &stdout)?,
+            piped_stdout: piped,
+            json: Some(json_document("update", outcome.json())),
+        })
+    };
+    let updated = render(
+        vec![
+            UpdateStage::CheckingRelease,
+            UpdateStage::ReleaseFound {
+                latest: latest.clone(),
+            },
+            UpdateStage::Downloading {
+                received_bytes: 12_300_000,
+                total_bytes: Some(12_300_000),
+            },
+            UpdateStage::Verifying,
+            UpdateStage::Extracting,
+            UpdateStage::Installing,
+            UpdateStage::Installed,
+        ],
+        &UpdateOutcome::Updated {
+            from: Version::new(0, 0, 108),
+            to: latest.clone(),
+            cleanup: OldBinaryCleanup::Unnecessary,
+        },
+    )?;
+    let current = render(
+        vec![
+            UpdateStage::CheckingRelease,
+            UpdateStage::ReleaseFound {
+                latest: latest.clone(),
+            },
+        ],
+        &UpdateOutcome::Current(latest),
+    )?;
+    let path = vec!["update".to_owned()];
+    Ok(vec![
+        (
+            path.clone(),
+            CliExample {
+                id: "updated".to_owned(),
+                title: "A newer release replaces the binary".to_owned(),
+                ..updated
+            },
+        ),
+        (
+            path,
+            CliExample {
+                id: "current".to_owned(),
+                title: "The binary is the latest release".to_owned(),
+                ..current
+            },
+        ),
+    ])
+}
+
+/// The `--json` document of `command` with `fields`, as [`crate::style::Output::report`]
+/// writes it.
+fn json_document(command: &str, fields: serde_json::Value) -> serde_json::Value {
+    let mut document = serde_json::Map::new();
+    document.insert("command".to_owned(), command.into());
+    if let serde_json::Value::Object(fields) = fields {
+        document.extend(fields);
+    }
+    serde_json::Value::Object(document)
+}
+
 /// The JSON Schema `docs/public/cli.schema.json` holds.
 #[must_use]
 pub fn schema() -> schemars::Schema {
@@ -588,7 +952,44 @@ pub fn document(value: &impl Serialize) -> Result<String, serde_json::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::reference;
+    use super::{CliRoleName, reference, spans};
+
+    #[test]
+    fn spans_follow_the_six_roles_and_refuse_any_other_escape() {
+        let parsed = spans(
+            "✅ \u{1b}[32mrift server listening on \u{1b}[0m\u{1b}[1m127.0.0.1:41873\u{1b}[0m",
+        )
+        .expect("planned escapes");
+        let read: Vec<(&str, Option<CliRoleName>)> = parsed
+            .iter()
+            .map(|span| (span.text.as_str(), span.role))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("✅ ", None),
+                ("rift server listening on ", Some(CliRoleName::Success)),
+                ("127.0.0.1:41873", Some(CliRoleName::Value)),
+            ]
+        );
+        let failure = spans("❌ rift: \u{1b}[1m\u{1b}[31merror[x]\u{1b}[0m: y").expect("failure");
+        assert_eq!(failure[1].role, Some(CliRoleName::Failure));
+        assert_eq!(failure[1].text, "error[x]");
+        assert!(spans("\u{1b}[35mmagenta\u{1b}[0m").is_err());
+        assert!(spans("\u{1b}[4munderline").is_err());
+    }
+
+    #[test]
+    fn rendered_update_examples_end_with_their_outcome() {
+        let examples = super::rendered_examples().expect("rendered examples");
+        assert_eq!(examples.len(), 2);
+        for (path, example) in &examples {
+            assert_eq!(path, &["update"]);
+            let last = example.terminal.last().expect("an outcome line");
+            assert!(last.spans[0].text.starts_with('✅'), "{example:?}");
+            assert!(example.piped_stdout.starts_with("✅ "), "{example:?}");
+        }
+    }
 
     #[test]
     fn every_registered_cli_failure_belongs_to_a_command() {

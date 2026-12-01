@@ -55,6 +55,8 @@ type StageSink = Box<dyn Fn(&str) + Send + Sync>;
 pub(crate) struct TerminalProgress {
     output: Output,
     sink: StageSink,
+    /// Whether a finished line written to the sink carries the `[rift][HH:MM:SS]` prefix.
+    prefixed: bool,
     line: Mutex<StageLine>,
 }
 
@@ -71,6 +73,7 @@ impl TerminalProgress {
         Self {
             output,
             sink,
+            prefixed: true,
             line: Mutex::new(StageLine {
                 drawn: ProgressBar::hidden(),
                 latest: None,
@@ -103,7 +106,12 @@ impl TerminalProgress {
         if self.redraws() {
             stage.finish(rendered);
         } else if self.shows() {
-            (self.sink)(&format!("{}{rendered}\n", log_prefix()));
+            let prefix = if self.prefixed {
+                log_prefix()
+            } else {
+                String::new()
+            };
+            (self.sink)(&format!("{prefix}{rendered}\n"));
         }
     }
 }
@@ -170,6 +178,34 @@ impl UpdateProgress for TerminalProgress {
             }
         }
     }
+}
+
+/// The finished stage lines a terminal keeps after `stages`, in `output`'s stderr style:
+/// what the docs show for an update the capture cannot run.
+pub(crate) fn rendered_stages(output: Output, stages: Vec<UpdateStage>) -> String {
+    let kept = std::sync::Arc::new(Mutex::new(String::new()));
+    let sink = std::sync::Arc::clone(&kept);
+    let mut progress = TerminalProgress::with_sink(
+        Output {
+            stderr: crate::style::OutputStyle {
+                redraw: false,
+                ..output.stderr
+            },
+            ..output
+        },
+        Box::new(move |text| {
+            sink.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_str(text);
+        }),
+    );
+    progress.prefixed = false;
+    for stage in stages {
+        progress.report(stage);
+    }
+    drop(progress);
+    let kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    kept.clone()
 }
 
 /// The line drawn while the latest release is being looked up.
