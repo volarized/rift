@@ -5,9 +5,11 @@ on:
   push:
     branches: [main]
 
+# A newer push to a pull request cancels its older run. A push to `main` never
+# cancels one, so every commit on `main` keeps its coverage upload.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -490,23 +492,17 @@ jobs:
 
   # Feature resolution is per target: a dependency graph that compiles on
   # Linux proves nothing about the Windows graph (v0.0.2 shipped a Windows
-  # build break CI never saw). Each release target other than x86-64 Linux
-  # builds every workspace target once and runs the unit suite from that build,
-  # so process exit, server election, and every other test run on the OS they
+  # build break CI never saw). Apple Silicon macOS and x86-64 Windows each build
+  # every workspace target once and run the unit suite from that build, so
+  # process exit, server election, and every other test run on the OS they
   # target. x86-64 Linux runs the suite inside `rust`, from the archive
-  # `rust-build` compiled.
+  # `rust-build` compiled. The other three release targets run the same suite in
+  # `load-test.yml`'s `native-extra` job.
   native:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          # The slowest leg runs under a global timeout of its own; the
-          # profile's comment in `.config/nextest.toml` derives it.
-          - os: macos-15-intel
-            profile: ci-macos-intel
-            target: x86_64-apple-darwin
           # The live suites' macOS job runs from this leg's build.
           - os: macos-15
             target: aarch64-apple-darwin
@@ -518,14 +514,6 @@ jobs:
           # reproducible.
           - os: windows-2025
             target: x86_64-pc-windows-msvc
-            rustflags: -C link-arg=/Brepro
-          # `cryptography`, which the MCP client needs, publishes no Windows
-          # ARM wheel, so `rift-dev` runs on x64 Python under the runner's
-          # x64 emulation; what it starts, sccache, is the native binary.
-          - os: windows-11-arm
-            profile: ci-windows-arm
-            target: aarch64-pc-windows-msvc
-            python: cpython-3.12-windows-x86_64-none
             rustflags: -C link-arg=/Brepro
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -573,7 +561,7 @@ jobs:
           R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY }}
           R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
-        run: uv run --locked ${{ matrix.python && format('--python {0}', matrix.python) }} --project dev rift-dev build-cache
+        run: uv run --locked --project dev rift-dev build-cache
       # `live-macos` runs the live suites from this archive, so the compile below
       # finds every target already built and macOS compiles the workspace once.
       # The filterset leaves out the corpus suites, as `just fast-archive` does.
@@ -582,7 +570,7 @@ jobs:
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: >-
-          uv run --locked ${{ matrix.python && format('--python {0}', matrix.python) }} --project dev
+          uv run --locked --project dev
           rift-dev test nextest-archive --locked
           --workspace --all-targets --all-features
           --archive-file target/native-live.tar.zst
@@ -599,18 +587,6 @@ jobs:
       # Ignored regressions retain their issue links and do not run here.
       # The Windows publisher's ignored parent runs separately below.
       # Nextest writes each run's report under its selected profile's folder.
-      - name: Report Linux ARM runner resources
-        if: ${{ matrix.os == 'ubuntu-24.04-arm' }}
-        run: |
-          nproc
-          free -m
-          df -h .
-          for metric in memory.max memory.events; do
-            if test -r "/sys/fs/cgroup/$metric"; then
-              printf '%s\n' "$metric"
-              cat "/sys/fs/cgroup/$metric"
-            fi
-          done
       # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values from
       # capturing one.
       - name: Build every target and run the unit suite
@@ -621,18 +597,17 @@ jobs:
           RUST_BACKTRACE: 1
           RUST_LIB_BACKTRACE: 0
         run: >-
-          ${{ matrix.os == 'ubuntu-24.04-arm' && 'env CARGO_BUILD_JOBS=2' || '' }}
-          uv run --locked ${{ matrix.python && format('--python {0}', matrix.python) }} --project dev
+          uv run --locked --project dev
           rift-dev test nextest run --locked
-          --workspace --all-targets --all-features --profile ${{ matrix.profile || 'ci' }} --no-tests fail
+          --workspace --all-targets --all-features --profile ci --no-tests fail
           -E 'not test(/_probe$/)'
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: native-tests-${{ matrix.target }}
           path: |
-            target/nextest/${{ matrix.profile || 'ci' }}/junit.xml
-            target/nextest/${{ matrix.profile || 'ci' }}/failure-windows/
+            target/nextest/ci/junit.xml
+            target/nextest/ci/failure-windows/
             target/integration/nextest/
             !target/integration/nextest/**/archive/**
           if-no-files-found: error
@@ -649,7 +624,7 @@ jobs:
           RUST_BACKTRACE: 1
           RUST_LIB_BACKTRACE: 0
         run: >-
-          uv run --locked ${{ matrix.python && format('--python {0}', matrix.python) }} --project dev
+          uv run --locked --project dev
           rift-dev test nextest run --locked
           --workspace --all-targets --all-features --profile ci-windows-update --no-tests fail
           --run-ignored all

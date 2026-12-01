@@ -1,7 +1,8 @@
 name: load-test
 
 # The corpus suites serve pinned Bun, Next.js, and FastAPI trees from an
-# optimized build and run for minutes each, so they run only when someone
+# optimized build and run for minutes each, and `native-extra` runs the unit
+# suite on the three release targets `ci` leaves out. Both run only when someone
 # dispatches this workflow for a branch: `just load-test-ci`. No push, pull
 # request, tag, or schedule starts it.
 on:
@@ -198,12 +199,155 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  # The unit suite on the three release targets `ci` leaves out: aarch64
+  # Linux, x86-64 macOS, and aarch64 Windows, each building every workspace
+  # target once on its own host. `ci`'s `native` job runs the same steps on
+  # Apple Silicon macOS and x86-64 Windows.
+  native-extra:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          # The slowest leg runs under a global timeout of its own; the
+          # profile's comment in `.config/nextest.toml` derives it.
+          - os: macos-15-intel
+            profile: ci-macos-intel
+            target: x86_64-apple-darwin
+          # `cryptography`, which the MCP client needs, publishes no Windows
+          # ARM wheel, so `rift-dev` runs on x64 Python under the runner's
+          # x64 emulation; what it starts, sccache, is the native binary.
+          # `/Brepro`: see `ci.yml`'s `native` job.
+          - os: windows-11-arm
+            profile: ci-windows-arm
+            target: aarch64-pc-windows-msvc
+            python: cpython-3.12-windows-x86_64-none
+            rustflags: -C link-arg=/Brepro
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # Cargo's libgit2 checkout needs this for Ruff's snapshot paths.
+      - name: Enable long Git paths
+        if: ${{ runner.os == 'Windows' }}
+        run: git config --global core.longpaths true
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: native-${{ matrix.target }}
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: dev/uv.lock
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-nextest@0.9.145,sccache@0.18.0
+      # Each runner builds for its own host, so the build passes no
+      # `--target`: with one, cargo keeps RUSTFLAGS from proc-macros and build
+      # scripts. The toolchain's host is therefore held to the matrix target.
+      # `rust-src` gives the const-trait blanking test in `rift-syntax` the
+      # standard library's sources to walk, as `ci`'s `rust` job's install does.
+      - name: Install the toolchain for this target
+        run: |
+          rustup target add "${{ matrix.target }}"
+          rustup component add rust-src
+          rustc --print host-tuple | grep -Fx "${{ matrix.target }}"
+      # The R2 secrets reach this step alone, and the sccache server it starts
+      # holds them for every later compile. The Actions scope holds the write
+      # pair and the Dependabot scope the read pair; a fork receives neither.
+      # See `dev/src/rift_dev/build_cache.py`.
+      - name: Start the build cache
+        env:
+          R2_BUILD_CACHE_ENDPOINT: ${{ secrets.R2_BUILD_CACHE_ENDPOINT }}
+          R2_BUILD_CACHE_READ_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_READ_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY }}
+          R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
+          R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
+        run: uv run --locked ${{ matrix.python && format('--python {0}', matrix.python) }} --project dev rift-dev build-cache
+      # The ci profile's default filter keeps the live and corpus suites out.
+      # Ignored regressions retain their issue links and do not run here.
+      # The Windows publisher's ignored parent runs separately below.
+      # Nextest writes each run's report under its selected profile's folder.
+      - name: Report Linux ARM runner resources
+        if: ${{ matrix.os == 'ubuntu-24.04-arm' }}
+        run: |
+          nproc
+          free -m
+          df -h .
+          for metric in memory.max memory.events; do
+            if test -r "/sys/fs/cgroup/$metric"; then
+              printf '%s\n' "$metric"
+              cat "/sys/fs/cgroup/$metric"
+            fi
+          done
+      # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values from
+      # capturing one.
+      - name: Build every target and run the unit suite
+        env:
+          RIFT_UPDATE_TEST_BINARY: >-
+            ${{ github.workspace }}/target/debug/rift${{ runner.os == 'Windows' && '.exe' || '' }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          RUST_BACKTRACE: 1
+          RUST_LIB_BACKTRACE: 0
+        run: >-
+          ${{ matrix.os == 'ubuntu-24.04-arm' && 'env CARGO_BUILD_JOBS=2' || '' }}
+          uv run --locked ${{ matrix.python && format('--python {0}', matrix.python) }} --project dev
+          rift-dev test nextest run --locked
+          --workspace --all-targets --all-features --profile ${{ matrix.profile || 'ci' }} --no-tests fail
+          -E 'not test(/_probe$/)'
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: native-tests-${{ matrix.target }}
+          path: |
+            target/nextest/${{ matrix.profile || 'ci' }}/junit.xml
+            target/nextest/${{ matrix.profile || 'ci' }}/failure-windows/
+            target/integration/nextest/
+            !target/integration/nextest/**/archive/**
+          if-no-files-found: error
+          retention-days: 7
+      # The parent launches its ignored child probe with the fixture environment.
+      # Select only the parent here; --run-ignored all on the unit suite would
+      # also enable unrelated ignored regressions. Keep both JUnit reports.
+      # https://github.com/volarized/rift/issues/477
+      - name: Run the Windows running binary update regression
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        env:
+          RIFT_UPDATE_TEST_BINARY: ${{ github.workspace }}/target/debug/rift.exe
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          RUST_BACKTRACE: 1
+          RUST_LIB_BACKTRACE: 0
+        run: >-
+          uv run --locked ${{ matrix.python && format('--python {0}', matrix.python) }} --project dev
+          rift-dev test nextest run --locked
+          --workspace --all-targets --all-features --profile ci-windows-update --no-tests fail
+          --run-ignored all
+          -E 'binary_id(=rift::bin/rift) and test(=update::tests::windows_publish_replaces_running_binary_and_cleans_backup)'
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ always() && runner.os == 'Windows' }}
+        with:
+          name: native-update-tests-${{ matrix.target }}
+          path: target/nextest/ci-windows-update/junit.xml
+          if-no-files-found: error
+          retention-days: 7
+      - name: Report the build cache
+        if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
+        run: sccache --show-stats
+
   # A skipped job reports success, so this job runs under `always()` and
   # refuses any result other than `success`, as the `ci` gate does.
   gate:
     needs:
       - integration-build
       - corpus
+      - native-extra
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
