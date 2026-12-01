@@ -5,7 +5,14 @@ import * as React from "react";
 
 import { Slot, type WithAsChild } from "@/components/animate-ui/primitives/animate/slot";
 import { type UseIsInViewOptions, useIsInView } from "@/hooks/use-is-in-view";
-import { useStrictContext } from "@/lib/get-strict-context";
+
+function useStrictContext<T>(context: React.Context<T | undefined>, name?: string): T {
+  const value = React.useContext(context);
+  if (value === undefined) {
+    throw new Error(`useContext must be used within ${name ?? "a Provider"}`);
+  }
+  return value;
+}
 
 type Side = "top" | "bottom" | "left" | "right";
 type Align = "start" | "center" | "end";
