@@ -611,11 +611,15 @@ jobs:
               cat "/sys/fs/cgroup/$metric"
             fi
           done
+      # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values from
+      # capturing one.
       - name: Build every target and run the unit suite
         env:
           RIFT_UPDATE_TEST_BINARY: >-
             ${{ github.workspace }}/target/debug/rift${{ runner.os == 'Windows' && '.exe' || '' }}
           RUSTFLAGS: ${{ matrix.rustflags }}
+          RUST_BACKTRACE: 1
+          RUST_LIB_BACKTRACE: 0
         run: >-
           ${{ matrix.os == 'ubuntu-24.04-arm' && 'env CARGO_BUILD_JOBS=2' || '' }}
           uv run --locked ${{ matrix.python && format('--python {0}', matrix.python) }} --project dev
@@ -642,6 +646,8 @@ jobs:
         env:
           RIFT_UPDATE_TEST_BINARY: ${{ github.workspace }}/target/debug/rift.exe
           RUSTFLAGS: ${{ matrix.rustflags }}
+          RUST_BACKTRACE: 1
+          RUST_LIB_BACKTRACE: 0
         run: >-
           uv run --locked ${{ matrix.python && format('--python {0}', matrix.python) }} --project dev
           rift-dev test nextest run --locked
