@@ -1,7 +1,7 @@
-//! Compares the lines two sets of LCOV reports cover.
+//! Merges LCOV reports per line and compares the lines two sets of them cover.
 //!
-//! A set is one or more reports merged per line: a line is covered when any report
-//! of the set gives it a nonzero count. Source files are named by the `SF:` path
+//! A set is one or more reports merged per line: a line's count is the sum of the
+//! counts its reports give it, and it is covered when that sum is nonzero. Source files are named by the `SF:` path
 //! exactly as the reports spell it, so both sets must come from checkouts at the
 //! same path, as CI runners' are. A `TN:` test name may stand before a record; every
 //! other record kind but `SF:`, `DA:` and `end_of_record` is read past.
@@ -12,10 +12,15 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const USAGE: &str =
     "usage: cargo xtask coverage-compare --baseline <lcov>... --report <lcov>...";
+pub(crate) const MERGE_USAGE: &str = "usage: cargo xtask coverage-merge --output <lcov> <lcov>...";
 
 /// A 1-based source line number, as an LCOV `DA:` record names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct LineNumber(u32);
+
+/// The execution count of every line one set of reports records, by source file.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct LineCounts(BTreeMap<String, BTreeMap<LineNumber, u64>>);
 
 /// The covered lines of one set of reports, by source file.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -43,21 +48,21 @@ impl fmt::Display for ReportError {
 
 impl std::error::Error for ReportError {}
 
-impl CoveredLines {
+impl LineCounts {
     /// Reads and merges every report in `reports`.
     pub(crate) fn read(reports: &[PathBuf]) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut covered = Self::default();
+        let mut counts = Self::default();
         for report in reports {
             let text = std::fs::read_to_string(report)
                 .map_err(|error| format!("{}: {error}", report.display()))?;
-            covered.merge(report, &text)?;
+            counts.merge(report, &text)?;
         }
-        Ok(covered)
+        Ok(counts)
     }
 
-    /// Adds the lines one report's `text` covers. `report` names it in errors.
+    /// Adds the line counts of one report's `text`. `report` names it in errors.
     pub(crate) fn merge(&mut self, report: &Path, text: &str) -> Result<(), ReportError> {
-        let mut source: Option<&mut BTreeSet<LineNumber>> = None;
+        let mut source: Option<&mut BTreeMap<LineNumber, u64>> = None;
         for (index, line) in text.lines().enumerate() {
             let error = |problem| ReportError {
                 report: report.to_owned(),
@@ -82,9 +87,8 @@ impl CoveredLines {
                     .ok_or_else(|| error("line record outside a source record"))?;
                 let (number, count) =
                     line_record(fields).ok_or_else(|| error("invalid line record"))?;
-                if count > 0 {
-                    lines.insert(number);
-                }
+                let total = lines.entry(number).or_default();
+                *total = total.saturating_add(count);
             } else if source.is_none() && !line.is_empty() && !line.starts_with("TN:") {
                 return Err(error("data outside a source record"));
             }
@@ -99,6 +103,36 @@ impl CoveredLines {
         Ok(())
     }
 
+    /// The lines with a nonzero count.
+    pub(crate) fn covered(&self) -> CoveredLines {
+        CoveredLines(
+            self.0
+                .iter()
+                .map(|(file, lines)| {
+                    let covered = lines
+                        .iter()
+                        .filter(|&(_, &count)| count > 0)
+                        .map(|(&number, _)| number)
+                        .collect();
+                    (file.clone(), covered)
+                })
+                .collect(),
+        )
+    }
+
+    /// One LCOV report: per file its `DA:` records, then `LF:` and `LH:`.
+    pub(crate) fn to_lcov(&self) -> String {
+        Lcov(self).to_string()
+    }
+
+    /// Counts the lines the reports record, and those covered.
+    pub(crate) fn totals(&self) -> (usize, usize) {
+        let found = self.0.values().map(BTreeMap::len).sum();
+        (found, self.covered().len())
+    }
+}
+
+impl CoveredLines {
     /// Counts the covered lines over every file.
     pub(crate) fn len(&self) -> usize {
         self.0.values().map(BTreeSet::len).sum()
@@ -122,6 +156,23 @@ impl CoveredLines {
             }
         }
         missing
+    }
+}
+
+/// The LCOV text of a set of line counts.
+struct Lcov<'a>(&'a LineCounts);
+
+impl fmt::Display for Lcov<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (file, lines) in &self.0.0 {
+            writeln!(formatter, "SF:{file}")?;
+            for (number, count) in lines {
+                writeln!(formatter, "DA:{},{count}", number.0)?;
+            }
+            let hit = lines.values().filter(|&&count| count > 0).count();
+            writeln!(formatter, "LF:{}\nLH:{hit}\nend_of_record", lines.len())?;
+        }
+        Ok(())
     }
 }
 
@@ -213,8 +264,8 @@ impl Comparison {
     /// Reads both sets and fails naming every baseline line the report set leaves
     /// uncovered.
     pub(crate) fn run(&self) -> Result<String, Box<dyn std::error::Error>> {
-        let baseline = CoveredLines::read(&self.baseline)?;
-        let report = CoveredLines::read(&self.report)?;
+        let baseline = LineCounts::read(&self.baseline)?.covered();
+        let report = LineCounts::read(&self.report)?.covered();
         let missing = baseline.missing_from(&report);
         if !missing.is_empty() {
             return Err(format!(
@@ -231,18 +282,46 @@ impl Comparison {
     }
 }
 
+/// Parses `--output <lcov> <lcov>...`, merges the reports per line, writes the
+/// merged report, and states its line totals.
+pub(crate) fn merge_command(arguments: &[String]) -> Result<String, Box<dyn std::error::Error>> {
+    let [flag, output, reports @ ..] = arguments else {
+        return Err(MERGE_USAGE.into());
+    };
+    if flag != "--output" || output.starts_with("--") || reports.is_empty() {
+        return Err(MERGE_USAGE.into());
+    }
+    if reports.iter().any(|report| report.starts_with("--")) {
+        return Err(MERGE_USAGE.into());
+    }
+    let reports = reports.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let counts = LineCounts::read(&reports)?;
+    std::fs::write(output, counts.to_lcov()).map_err(|error| format!("{output}: {error}"))?;
+    let (found, hit) = counts.totals();
+    Ok(format!(
+        "{output}: {hit} of {found} lines covered from {} reports",
+        reports.len()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{Comparison, CoveredLines, ReportError, USAGE};
+    use super::{
+        Comparison, CoveredLines, LineCounts, MERGE_USAGE, ReportError, USAGE, merge_command,
+    };
 
-    fn covered(text: &str) -> CoveredLines {
-        let mut lines = CoveredLines::default();
-        lines
+    fn counts(text: &str) -> LineCounts {
+        let mut counts = LineCounts::default();
+        counts
             .merge(Path::new("a.lcov"), text)
             .expect("a valid report");
-        lines
+        counts
+    }
+
+    fn covered(text: &str) -> CoveredLines {
+        counts(text).covered()
     }
 
     fn arguments(values: &[&str]) -> Vec<String> {
@@ -260,14 +339,76 @@ mod tests {
 
     #[test]
     fn reports_of_one_set_merge_per_line() {
-        let mut lines = covered("SF:/w/a.rs\nDA:1,1\nDA:2,0\nend_of_record\n");
+        let mut lines = counts("SF:/w/a.rs\nDA:1,1\nDA:2,0\nend_of_record\n");
         lines
             .merge(
                 Path::new("b.lcov"),
                 "SF:/w/a.rs\nDA:2,5\nend_of_record\nSF:/w/b.rs\nDA:7,1\nend_of_record\n",
             )
             .expect("a valid report");
-        assert_eq!(lines.to_string(), "/w/a.rs: 1-2\n/w/b.rs: 7\n");
+        assert_eq!(lines.covered().to_string(), "/w/a.rs: 1-2\n/w/b.rs: 7\n");
+    }
+
+    #[test]
+    fn a_merged_report_sums_counts_and_states_its_totals() {
+        let mut lines = counts("SF:/w/a.rs\nDA:1,1\nDA:2,0\nDA:3,0\nend_of_record\n");
+        lines
+            .merge(
+                Path::new("b.lcov"),
+                "SF:/w/a.rs\nDA:1,2\nDA:2,4\nend_of_record\nSF:/w/b.rs\nDA:5,0\nend_of_record\n",
+            )
+            .expect("a valid report");
+        assert_eq!(
+            lines.to_lcov(),
+            "SF:/w/a.rs\nDA:1,3\nDA:2,4\nDA:3,0\nLF:3\nLH:2\nend_of_record\n\
+             SF:/w/b.rs\nDA:5,0\nLF:1\nLH:0\nend_of_record\n"
+        );
+        assert_eq!(lines.totals(), (4, 2));
+        assert_eq!(counts(&lines.to_lcov()), lines);
+        let mut saturated = counts(&format!("SF:/w/a.rs\nDA:1,{}\nend_of_record\n", u64::MAX));
+        saturated
+            .merge(Path::new("b.lcov"), "SF:/w/a.rs\nDA:1,1\nend_of_record\n")
+            .expect("a valid report");
+        assert_eq!(saturated.totals(), (1, 1));
+    }
+
+    #[test]
+    fn the_merge_command_writes_one_report() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let write = |name: &str, text: &str| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, text).expect("a report");
+            path.to_string_lossy().into_owned()
+        };
+        let first = write("a.lcov", "SF:/w/a.rs\nDA:1,1\nDA:2,0\nend_of_record\n");
+        let second = write("b.lcov", "SF:/w/a.rs\nDA:2,1\nend_of_record\n");
+        let output = directory.path().join("merged.lcov");
+        let output = output.to_string_lossy().into_owned();
+        let summary =
+            merge_command(&arguments(&["--output", &output, &first, &second])).expect("a merge");
+        assert_eq!(
+            summary,
+            format!("{output}: 2 of 2 lines covered from 2 reports")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&output).expect("the merged report"),
+            "SF:/w/a.rs\nDA:1,1\nDA:2,1\nLF:2\nLH:2\nend_of_record\n"
+        );
+        for invalid in [
+            &[][..],
+            &["--output", "out.lcov"],
+            &["out.lcov", "a.lcov"],
+            &["--output", "--report", "a.lcov"],
+            &["--output", "out.lcov", "a.lcov", "--other"],
+        ] {
+            assert_eq!(
+                merge_command(&arguments(invalid))
+                    .expect_err("invalid arguments")
+                    .to_string(),
+                MERGE_USAGE,
+                "{invalid:?}"
+            );
+        }
     }
 
     #[test]
@@ -327,7 +468,7 @@ mod tests {
                 "report ends inside a source record",
             ),
         ] {
-            let error = CoveredLines::default()
+            let error = LineCounts::default()
                 .merge(Path::new("r.lcov"), text)
                 .expect_err(text);
             assert_eq!(
