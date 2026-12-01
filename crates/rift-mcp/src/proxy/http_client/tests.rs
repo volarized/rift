@@ -537,7 +537,15 @@ async fn unfinished_sse_and_complete_post_response_share_the_raw_byte_bound() ->
 
 #[derive(Clone)]
 struct HttpHandler;
-impl rmcp::ServerHandler for HttpHandler {}
+impl rmcp::ServerHandler for HttpHandler {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+        )
+    }
+}
 
 async fn response_value(
     answer: StreamableHttpPostResponse,
