@@ -23,10 +23,11 @@ jobs:
   # Whether the Rust jobs run. A pull request that changes only files under
   # `docs/` and Markdown files at the repository root runs `generate`, `docs`,
   # and `gate`; any other change, and every push to `main`, runs every job.
-  # A pull request checks out the merge commit, whose first parent is the base.
+  # `rift-dev changes` reads the change with renames split into deletion and
+  # addition, and a change it cannot read runs every job.
   changes:
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 3
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
     steps:
@@ -34,21 +35,15 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: dev/uv.lock
       - name: Classify the changed paths
         id: paths
         env:
           EVENT: ${{ github.event_name }}
-        run: |
-          if [ "$EVENT" != pull_request ]; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git diff --name-only HEAD^1 HEAD | tee changed.txt
-          if grep -Ev '^docs/|^[^/]+\.md$' changed.txt | grep -q .; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "rust=false" >> "$GITHUB_OUTPUT"
-          fi
+        run: uv run --locked --project dev rift-dev changes --event "$EVENT"
 
   docs:
     needs: generate
@@ -189,7 +184,7 @@ jobs:
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --show-stats
 
-  # Generated files, dashes, and the release and installer tooling. `docs`
+  # Generated files, dashes, and the development, release, and installer tooling. `docs`
   # waits for the generated docs data this job uploads, and both run on a pull
   # request that changes only documentation.
   generate:
@@ -228,6 +223,9 @@ jobs:
         run: uv run --locked --project dev rift-dev build-cache
       - name: Dashes
         run: just dashes
+      - name: Test development tooling
+        timeout-minutes: 2
+        run: uv run --locked --project dev python -m unittest discover -s dev/tests -p 'test_*.py'
       - name: Generated files
         run: just generate-check
       - name: Upload generated docs data

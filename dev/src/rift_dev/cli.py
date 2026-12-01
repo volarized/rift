@@ -17,6 +17,7 @@ from typer.core import TyperCommand
 from rift_dev import (
     build_cache,
     build_run,
+    changes,
     check_agent,
     check_artifact,
     check_coldstart,
@@ -263,6 +264,14 @@ def coverage_report(context: typer.Context) -> None:
 def coverage_compare(context: typer.Context) -> None:
     """Fail naming each line `--baseline <lcov>...` covers and `--report <lcov>...` does not."""
     CargoCommand("xtask", "coverage-compare", *forwarded_arguments(context)).run()
+
+
+@app.command("changes")
+def ci_changes(
+    event: Annotated[str, typer.Option(help="The GitHub event that started the run.")],
+) -> None:
+    """Decide whether `ci` runs its Rust jobs, and write `rust=` to GITHUB_OUTPUT."""
+    changes.main(event)
 
 
 @app.command("coverage-merge")

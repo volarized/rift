@@ -14,7 +14,9 @@ every package no other group names. Windows runs the server and proxy regression
 groups' reports per line and holds the merged report to the line coverage floor.
 
 A pull request that changes only files under `docs/` and Markdown files at the repository root
-runs `generate`, `docs`, and `gate` alone. The `gate` job waits for every other `ci.yml` job and
+runs `generate`, `docs`, and `gate` alone. `rift-dev changes` decides it from the change with
+renames split into deletion and addition, so a file moved out of `crates/` still runs every job,
+and a change it cannot read runs every job too. The `gate` job waits for every other `ci.yml` job and
 fails unless each one succeeded or, on such a pull request, was skipped for it. `main` accepts a
 pull request only once `gate` passes. A newer push to a pull request cancels its older run; a
 push to `main` cancels none, so every commit on `main` keeps its coverage report.
@@ -167,7 +169,8 @@ applies `just quick-gate` from `.pre-commit-config.yaml`. `just rust-gate` adds 
 doctests, dependency audit, unit tests, release tests, installer tests, and developer tooling checks.
 CI splits the same recipes over two jobs, one step each: `lint` runs formatting, the lock and
 crate-boundary checks, Clippy, Rust documentation and its examples, and dependency policy;
-`generate` runs dashes, generated files, and the release and installer tests. Clippy compiles
+`generate` runs dashes, the development tooling tests in `dev/tests`, generated files, and the
+release and installer tests. Clippy compiles
 every target with every feature, so CI does not repeat `just check`'s compile.
 
 The hook sets `CARGO_PROFILE_DEV_DEBUG=0` when that variable is unset and keeps any value already
