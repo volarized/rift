@@ -1,4 +1,4 @@
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("
@@ -42,16 +42,52 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
             ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS repo_paths_semantic_source ON repo_paths(path,source,generation DESC)
-        WHERE semantic IS NOT NULL;")?;
+        WHERE semantic IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS repo_scopes(
+        scope BLOB PRIMARY KEY, analyzer TEXT NOT NULL
+    ) WITHOUT ROWID;")?;
     crate::repository_lexical::initialize(db)
+}
+
+/// Deletes the checkout views, retained commits and generations of every scope `analyzer`
+/// did not register, with the other revisions' registrations. Generations whose scope no
+/// revision registered go with them.
+pub(crate) fn retire(tx: &Transaction<'_>, analyzer: &str) -> rusqlite::Result<()> {
+    for table in ["repo_views", "repo_commits", "repo_generations"] {
+        tx.execute(
+            &format!(
+                "DELETE FROM {table} WHERE scope NOT IN
+                    (SELECT scope FROM repo_scopes WHERE analyzer=?1)"
+            ),
+            [analyzer],
+        )?;
+    }
+    tx.execute("DELETE FROM repo_scopes WHERE analyzer!=?1", [analyzer])?;
+    Ok(())
+}
+
+/// Deletes source payloads, semantic facts and lexical projections no generation path
+/// references.
+pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "DELETE FROM repo_payloads WHERE digest NOT IN (
+            SELECT source FROM repo_paths WHERE source IS NOT NULL
+        );
+        DELETE FROM repo_semantic WHERE id NOT IN (
+            SELECT semantic FROM repo_paths WHERE semantic IS NOT NULL
+        );",
+    )?;
+    crate::repository_lexical::release_unreferenced(tx)
 }
 
 pub(crate) fn compact(
     db: &mut Connection,
     common_directory: &std::path::Path,
+    retire: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
     initialize(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    retire(&tx)?;
     release_removed_checkouts(&tx, common_directory)?;
     // Keep all checkout and retained commit parents visible while removing abandoned generations.
     tx.execute_batch("WITH RECURSIVE live(id) AS (
@@ -87,14 +123,9 @@ pub(crate) fn compact(
         tx.execute("DELETE FROM repo_generations WHERE id=?1", [parent])?;
         folded.insert(parent, child);
     }
-    tx.execute_batch("DELETE FROM repo_paths WHERE source IS NULL AND generation IN (SELECT id FROM repo_generations WHERE parent IS NULL);
-        DELETE FROM repo_payloads WHERE digest NOT IN (
-            SELECT source FROM repo_paths WHERE source IS NOT NULL
-        );
-        DELETE FROM repo_semantic WHERE id NOT IN (
-            SELECT semantic FROM repo_paths WHERE semantic IS NOT NULL
-        );")?;
-    crate::repository_lexical::compact(&tx)?;
+    tx.execute("DELETE FROM repo_paths WHERE source IS NULL AND generation IN (SELECT id FROM repo_generations WHERE parent IS NULL)", [])?;
+    release_unreferenced(&tx)?;
+    crate::repository_lexical::optimize(&tx)?;
     tx.commit()
 }
 

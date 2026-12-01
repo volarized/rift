@@ -4969,6 +4969,7 @@ version = "0.0.106"
 dependencies = [
  "async-trait",
  "data-encoding",
+ "fs4",
  "get-size2",
  "ignore",
  "nix 0.32.0",

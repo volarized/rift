@@ -400,6 +400,13 @@ and rank the paths and postings that generation holds. A path's word and trigram
 belong to the generation that published the path, and later generations inherit them until the
 path changes. A read retains one SQLite snapshot while it uses them.
 
+Generations and syntax facts belong to the analyzer revision that wrote them. The first write of a
+server deletes the generations, checkout views, retained commits, and syntax facts of every other
+analyzer revision in the same transaction, so the file holds one revision's seed and the new seed
+reuses the freed pages. A server of another revision that keeps running writes its rows again;
+the next server start or `rift index compact` deletes them. The file holds at most 8 GiB, and a
+write past that limit fails with `rift.index.repository_size_limit`.
+
 A registered syntax provider's facts are saved by source digest, analyzer revision, language,
 syntax bounds, and whether the provider treats the path as a declaration file. Worktrees
 validate the source bytes before restoring those facts. Persisted static resolution results also

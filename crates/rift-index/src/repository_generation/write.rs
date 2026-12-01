@@ -6,7 +6,7 @@ use rift_error::RiftError;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 
 use super::{GenerationChange, GenerationFile, GenerationHead, PublishResult, RepositoryView};
-use crate::repository_content::{open_connection, storage_error};
+use crate::repository_content::{open_connection, storage_error, write_error};
 
 struct File<'a> {
     source: Option<FileDigest>,
@@ -274,12 +274,18 @@ impl RepositoryView {
             let mut db = open_connection(&self.store.path, false)?;
             db.pragma_update(None, "cache_size", -WRITE_CACHE_KIB)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            rift_tracing::traced!(
+                component = "index",
+                operation = "index.repository_analyzer_retire",
+                { self.store.retire_other_analyzers(&tx) }
+            )?;
             let result = write(&tx)?;
             rift_tracing::traced!(
                 component = "index",
                 operation = "index.repository_wal_commit",
                 { tx.commit() }
             )?;
+            self.store.committed();
             Ok(result)
         };
         result().map_err(|error: rusqlite::Error| match error {
@@ -287,7 +293,7 @@ impl RepositoryView {
                 Ok(refusal) => *refusal,
                 Err(cause) => storage_error(&self.store.path, operation, cause),
             },
-            error => storage_error(&self.store.path, operation, error),
+            error => write_error(&self.store.path, operation, error),
         })
     }
 
@@ -299,6 +305,8 @@ impl RepositoryView {
         commit: Option<&str>,
         delta: &Delta<'_>,
     ) -> rusqlite::Result<GenerationHead> {
+        tx.prepare_cached("INSERT OR IGNORE INTO repo_scopes(scope,analyzer) VALUES(?1,?2)")?
+            .execute(params![self.scope, self.store.analyzer.as_str()])?;
         tx.execute(
             "INSERT INTO repo_generations(scope,parent,revision,git_commit) VALUES(?1,?2,?3,?4)",
             params![self.scope, base, revision, commit],

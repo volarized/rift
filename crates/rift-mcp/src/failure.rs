@@ -478,6 +478,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.index.lexical_record_limit",
                 "rift.index.lexical_unit_limit",
                 "rift.index.lexical_unit_too_large",
+                "rift.index.repository_size_limit",
                 "rift.index.workspace_documentation_limit",
                 "rift.index.workspace_file_too_large",
                 "rift.index.workspace_result_limit",

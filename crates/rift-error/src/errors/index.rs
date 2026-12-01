@@ -85,6 +85,17 @@ error_namespace! {
         },
     }
 
+    repository_size_limit {
+        message = "the repository index at {path} reached its accepted size limit of {maximum} bytes",
+        action = "stop the workspace server, run `rift index compact`, then retry",
+        fields = {
+            maximum: required(unsigned),
+            observed: required(unsigned),
+            path: required(path),
+            source: optional(source),
+        },
+    }
+
     workspace_cancelled {
         message = "workspace indexing was cancelled",
         action = "retry workspace indexing",
