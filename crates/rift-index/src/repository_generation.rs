@@ -17,9 +17,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::repository_content::{RepositoryContent, storage_error};
 pub use pinned::RepositoryRead;
-pub(crate) use schema::{
-    compact, initialize, register_analyzer, release_unreferenced, retire, sole_analyzer,
-};
+pub(crate) use schema::{compact, initialize, release_unreferenced, retire};
 
 /// An immutable inventory with its public revision and captured Git commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +172,7 @@ impl RepositoryView {
             .map_err(|error| storage_error(&store.path, "open generation", error))?;
         let mut scope = Sha256::new();
         field(&mut scope, b"rift-index-generation-1");
-        field(&mut scope, store.analyzer.as_bytes());
+        field(&mut scope, store.analyzer.as_str().as_bytes());
         field(&mut scope, location.relative.as_os_str().as_encoded_bytes());
         field(&mut scope, &owner);
         field(&mut scope, policy.as_bytes());

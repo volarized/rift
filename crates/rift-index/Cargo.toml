@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 data-encoding.workspace = true
+fs4.workspace = true
 get-size2.workspace = true
 async-trait.workspace = true
 ignore.workspace = true

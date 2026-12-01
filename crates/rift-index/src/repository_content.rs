@@ -9,7 +9,10 @@ use std::time::Duration;
 use rift_core::FileDigest;
 use rift_error::RiftError;
 use rift_syntax::{SYNTAX_FACTS_BYTES_MAX, SyntaxFacts, SyntaxLimits, SyntaxProvider};
-use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Transaction, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior,
+    params,
+};
 use sha2::{Digest as _, Sha256};
 
 use crate::DatabaseName;
@@ -21,10 +24,26 @@ pub(crate) const WRITE_WAIT: Duration = Duration::from_millis(50);
 
 type Key = [u8; 32];
 
+/// Digest of one analyzer revision. Syntax facts and generation scopes carry the revision
+/// that wrote them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AnalyzerDigest(String);
+
+impl AnalyzerDigest {
+    /// The analyzer revision of this binary.
+    pub(crate) fn current() -> Self {
+        Self(rift_analysis::analyzer_digest())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct RepositoryContent {
     pub(crate) path: PathBuf,
-    pub(crate) analyzer: String,
+    pub(crate) analyzer: AnalyzerDigest,
     pub(crate) reader: Mutex<Connection>,
     pending: Mutex<BTreeMap<Key, Weak<SyntaxFacts>>>,
     pub(crate) writer: Mutex<()>,
@@ -40,12 +59,6 @@ impl RepositoryContent {
     }
 
     pub(crate) fn open(path: PathBuf) -> Result<Self, RiftError> {
-        Self::open_as(path, rift_analysis::analyzer_digest())
-    }
-
-    /// Opens the store for the analyzer revision `analyzer`, which keys its syntax facts and
-    /// generation scopes.
-    pub(crate) fn open_as(path: PathBuf, analyzer: String) -> Result<Self, RiftError> {
         let opened = || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -56,7 +69,8 @@ impl RepositoryContent {
                     key BLOB PRIMARY KEY,
                     analyzer TEXT NOT NULL,
                     facts BLOB NOT NULL
-                ) WITHOUT ROWID;",
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS source_syntax_analyzer ON source_syntax(analyzer);",
             )?;
             crate::repository_generation::initialize(&connection)?;
             connection.pragma_update(None, "query_only", true)?;
@@ -65,7 +79,7 @@ impl RepositoryContent {
         let reader = opened().map_err(|source| storage_error(&path, "open", source))?;
         Ok(Self {
             path,
-            analyzer,
+            analyzer: AnalyzerDigest::current(),
             reader: Mutex::new(reader),
             pending: Mutex::default(),
             writer: Mutex::default(),
@@ -75,24 +89,28 @@ impl RepositoryContent {
         })
     }
 
-    /// Runs in the transaction of this handle's first write, before that write. Unless this
-    /// analyzer revision alone wrote the file, deletes the syntax facts and generation scopes of
-    /// every other revision, so the write reuses their pages instead of growing the file.
+    /// The same store under another analyzer revision.
+    #[cfg(test)]
+    pub(crate) fn open_as(path: PathBuf, analyzer: &str) -> Result<Self, RiftError> {
+        Ok(Self {
+            analyzer: AnalyzerDigest(analyzer.to_owned()),
+            ..Self::open(path)?
+        })
+    }
+
+    /// Runs in the transaction of this handle's first write, before that write. When rows of
+    /// another analyzer revision remain, or generations no revision registered, deletes them
+    /// with the syntax facts of every other revision, so the write reuses their pages instead
+    /// of growing the file.
     ///
     /// Later writes of the handle skip it: a server of another revision that keeps running
     /// writes its scope again, and retiring it on every write would make both servers
-    /// write full seeds in turn. `rift index compact` retires such a scope.
+    /// write full seeds in turn. The next handle or `rift index compact` retires such a scope.
     pub(crate) fn retire_other_analyzers(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
-        if self.retired.load(Ordering::Acquire)
-            || crate::repository_generation::sole_analyzer(tx, &self.analyzer)?
-        {
+        if self.retired.load(Ordering::Acquire) || !foreign_rows(tx, &self.analyzer)? {
             return Ok(());
         }
-        tx.execute(
-            "DELETE FROM source_syntax WHERE analyzer!=?1",
-            [&self.analyzer],
-        )?;
-        crate::repository_generation::retire(tx, &self.analyzer)?;
+        retire(tx, &self.analyzer)?;
         crate::repository_generation::release_unreferenced(tx)
     }
 
@@ -108,7 +126,7 @@ impl RepositoryContent {
         provider: &dyn SyntaxProvider,
     ) -> Key {
         let mut hasher = Sha256::new();
-        hasher.update(&self.analyzer);
+        hasher.update(self.analyzer.as_str());
         hasher.update(rift_syntax::SYNTAX_FACTS_FORMAT_REVISION.to_le_bytes());
         hasher.update(digest.as_bytes());
         hasher.update([path_mode]);
@@ -241,9 +259,11 @@ impl RepositoryContent {
                 if !encoded.is_empty() {
                     // Only the database write competes with generation publication.
                     let _turn = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-                    let transaction = connection.transaction()?;
+                    // Retirement reads before it writes, so the transaction takes the write
+                    // lock at its start, where the busy handler can wait for it.
+                    let transaction =
+                        connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     self.retire_other_analyzers(&transaction)?;
-                    crate::repository_generation::register_analyzer(&transaction, &self.analyzer)?;
                     {
                         let mut insert = transaction.prepare_cached(
                             "INSERT INTO source_syntax(key, analyzer, facts) VALUES (?1, ?2, ?3)
@@ -251,7 +271,7 @@ impl RepositoryContent {
                              WHERE source_syntax.facts != excluded.facts",
                         )?;
                         for (key, bytes) in encoded {
-                            insert.execute(params![key, self.analyzer, bytes])?;
+                            insert.execute(params![key, self.analyzer.as_str(), bytes])?;
                         }
                     }
                     transaction.commit()?;
@@ -269,18 +289,16 @@ impl RepositoryContent {
             }
             Ok(())
         };
-        write().map_err(|source| storage_error(&self.path, "write syntax facts", source))
+        write().map_err(|source| write_error(&self.path, "write syntax facts", source))
     }
 
     pub(crate) fn compact(path: &Path, common_directory: &Path) -> Result<(), RiftError> {
-        let analyzer = rift_analysis::analyzer_digest();
         let mut connection = open_connection(path, false)
             .map_err(|source| storage_error(path, "compact", source))?;
-        connection
-            .execute("DELETE FROM source_syntax WHERE analyzer!=?1", [&analyzer])
-            .map_err(|source| storage_error(path, "compact", source))?;
-        crate::repository_generation::compact(&mut connection, common_directory, &analyzer)
-            .map_err(|source| storage_error(path, "compact generations", source))?;
+        crate::repository_generation::compact(&mut connection, common_directory, |tx| {
+            retire(tx, &AnalyzerDigest::current())
+        })
+        .map_err(|source| storage_error(path, "compact generations", source))?;
         reclaim_free_pages(&connection)
             .map_err(|source| storage_error(path, "reclaim free pages", source))?;
         let (busy, frames, checkpointed): (bool, i64, i64) = connection
@@ -299,6 +317,78 @@ impl RepositoryContent {
         }
         Ok(())
     }
+}
+
+/// Whether rows of another analyzer revision remain: syntax facts it saved, or a generation
+/// whose scope `analyzer` did not register.
+fn foreign_rows(db: &Connection, analyzer: &AnalyzerDigest) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM source_syntax WHERE analyzer<?1)
+            OR EXISTS(SELECT 1 FROM source_syntax WHERE analyzer>?1)
+            OR EXISTS(SELECT 1 FROM repo_generations
+                WHERE scope NOT IN (SELECT scope FROM repo_scopes WHERE analyzer=?1))",
+        [analyzer.as_str()],
+        |row| row.get(0),
+    )
+}
+
+/// Deletes the syntax facts and generation scopes of every analyzer revision but `analyzer`.
+fn retire(tx: &Transaction<'_>, analyzer: &AnalyzerDigest) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM source_syntax WHERE analyzer<?1 OR analyzer>?1",
+        [analyzer.as_str()],
+    )?;
+    crate::repository_generation::retire(tx, analyzer.as_str())
+}
+
+/// Maps a failed write of the store at `path`. SQLite reports both a full file system and
+/// the `max_page_count` cap as `SQLITE_FULL`; when the file system still holds room for the
+/// file to reach `STORE_BYTES_MAX`, the cap refused the write.
+pub(crate) fn write_error(
+    path: &Path,
+    operation: &'static str,
+    error: rusqlite::Error,
+) -> RiftError {
+    write_error_under(path, operation, error, STORE_BYTES_MAX.unsigned_abs())
+}
+
+fn write_error_under(
+    path: &Path,
+    operation: &'static str,
+    error: rusqlite::Error,
+    bytes_max: u64,
+) -> RiftError {
+    if error.sqlite_error_code() == Some(ErrorCode::DiskFull)
+        && let Some(bytes) = stored_bytes(path)
+        && path
+            .parent()
+            .and_then(|directory| fs4::available_space(directory).ok())
+            .is_some_and(|free| free >= bytes_max.saturating_sub(bytes))
+    {
+        return rift_error::errors::index::repository_size_limit()
+            .path(path)
+            .maximum(bytes_max)
+            .observed(bytes)
+            .source(std::io::Error::other(format!("{operation}: {error}")))
+            .error();
+    }
+    storage_error(path, operation, error)
+}
+
+/// Committed size of the store at `path`, in bytes.
+fn stored_bytes(path: &Path) -> Option<u64> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .ok()?;
+    let pages: i64 = db
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .ok()?;
+    let page_size: i64 = db
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .ok()?;
+    u64::try_from(pages.checked_mul(page_size)?).ok()
 }
 
 /// `PRAGMA auto_vacuum` value of a file that records the page back-pointers incremental
@@ -401,4 +491,51 @@ pub(crate) fn storage_error(
         .path(path)
         .source(std::io::Error::other(format!("{operation}: {source}")))
         .error()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_write_past_the_page_cap_names_the_size_limit() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        // The store refuses a path through a symbolic link, such as the macOS temporary directory.
+        let path = directory.path().canonicalize()?.join("index");
+        let db = open_connection(&path, true)?;
+        assert_eq!(STORE_BYTES_MAX, 8 << 30, "the store caps at 8 GiB");
+        db.execute_batch("CREATE TABLE rows(bytes BLOB)")?;
+        let page_size: i64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        let pages: i64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+        db.pragma_update(None, "max_page_count", pages + 4)?;
+        let write = || db.execute("INSERT INTO rows VALUES(zeroblob(?1))", [page_size * 16]);
+
+        let error = write().expect_err("the cap refuses the write");
+        assert_eq!(error.sqlite_error_code(), Some(ErrorCode::DiskFull));
+        let maximum = u64::try_from((pages + 4) * page_size)?;
+        let refusal = write_error_under(&path, "write rows", error, maximum);
+        assert_eq!(
+            refusal.slug(),
+            rift_error::errors::index::repository_size_limit::SLUG,
+            "{refusal:?}"
+        );
+        assert!(
+            refusal
+                .context()
+                .any(|(key, value)| key == "maximum" && value == maximum.to_string()),
+            "{refusal:?}"
+        );
+
+        // No file system holds a file that reaches this limit, so the space ran out first.
+        let error = write().expect_err("the cap refuses the write");
+        let refusal = write_error_under(&path, "write rows", error, u64::MAX);
+        assert_eq!(
+            refusal.slug(),
+            rift_error::errors::index::database_failed::SLUG,
+            "{refusal:?}"
+        );
+        Ok(())
+    }
 }

@@ -43,35 +43,15 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS repo_paths_semantic_source ON repo_paths(path,source,generation DESC)
         WHERE semantic IS NOT NULL;
-    CREATE TABLE IF NOT EXISTS repo_analyzers(analyzer TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS repo_scopes(
-        scope BLOB PRIMARY KEY,
-        analyzer TEXT NOT NULL REFERENCES repo_analyzers ON DELETE CASCADE
+        scope BLOB PRIMARY KEY, analyzer TEXT NOT NULL
     ) WITHOUT ROWID;")?;
     crate::repository_lexical::initialize(db)
 }
 
-/// Records that `analyzer` writes this file. Each write registers its revision, so a revision
-/// that writes again after another revision retired it is seen by the next retirement.
-pub(crate) fn register_analyzer(tx: &Transaction<'_>, analyzer: &str) -> rusqlite::Result<()> {
-    tx.prepare_cached("INSERT OR IGNORE INTO repo_analyzers(analyzer) VALUES(?1)")?
-        .execute([analyzer])?;
-    Ok(())
-}
-
-/// Whether `analyzer` is the only analyzer revision registered in this file.
-pub(crate) fn sole_analyzer(db: &Connection, analyzer: &str) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM repo_analyzers WHERE analyzer=?1)
-            AND NOT EXISTS(SELECT 1 FROM repo_analyzers WHERE analyzer!=?1)",
-        [analyzer],
-        |row| row.get(0),
-    )
-}
-
 /// Deletes the checkout views, retained commits and generations of every scope `analyzer`
-/// did not register, then leaves `analyzer` the only registered revision. Rows no scope
-/// registered, written before the registry existed, go with them.
+/// did not register, with the other revisions' registrations. Generations whose scope no
+/// revision registered go with them.
 pub(crate) fn retire(tx: &Transaction<'_>, analyzer: &str) -> rusqlite::Result<()> {
     for table in ["repo_views", "repo_commits", "repo_generations"] {
         tx.execute(
@@ -82,8 +62,8 @@ pub(crate) fn retire(tx: &Transaction<'_>, analyzer: &str) -> rusqlite::Result<(
             [analyzer],
         )?;
     }
-    tx.execute("DELETE FROM repo_analyzers WHERE analyzer!=?1", [analyzer])?;
-    register_analyzer(tx, analyzer)
+    tx.execute("DELETE FROM repo_scopes WHERE analyzer!=?1", [analyzer])?;
+    Ok(())
 }
 
 /// Deletes source payloads, semantic facts and lexical projections no generation path
@@ -103,11 +83,11 @@ pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()>
 pub(crate) fn compact(
     db: &mut Connection,
     common_directory: &std::path::Path,
-    analyzer: &str,
+    retire: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
     initialize(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    retire(&tx, analyzer)?;
+    retire(&tx)?;
     release_removed_checkouts(&tx, common_directory)?;
     // Keep all checkout and retained commit parents visible while removing abandoned generations.
     tx.execute_batch("WITH RECURSIVE live(id) AS (

@@ -437,10 +437,8 @@ impl Revisions {
         &self,
         analyzer: &str,
     ) -> Result<(RepositoryView, GenerationHead), Box<dyn std::error::Error>> {
-        let content = crate::repository_content::RepositoryContent::open_as(
-            self.store.clone(),
-            analyzer.to_owned(),
-        )?;
+        let content =
+            crate::repository_content::RepositoryContent::open_as(self.store.clone(), analyzer)?;
         let view = RepositoryView::open(
             std::sync::Arc::new(content),
             &self.location,
@@ -507,7 +505,7 @@ fn a_new_analyzer_revision_retires_earlier_scopes_and_reuses_their_pages() -> Te
     let empty = {
         let content = crate::repository_content::RepositoryContent::open_as(
             revisions.store.clone(),
-            analyzers[0].clone(),
+            &analyzers[0],
         )?;
         drop(content);
         pages(&revisions.store)?
@@ -529,7 +527,7 @@ fn a_new_analyzer_revision_retires_earlier_scopes_and_reuses_their_pages() -> Te
     for analyzer in &analyzers[1..] {
         db.execute(
             "INSERT INTO source_syntax(key,analyzer,facts) VALUES(randomblob(32),?1,x'00')",
-            [&earlier.store.analyzer],
+            [earlier.store.analyzer.as_str()],
         )?;
         let (view, head) = revisions.seed(analyzer)?;
         assert_eq!(view.head()?, Some(head));
@@ -568,7 +566,7 @@ fn a_new_analyzer_revision_retires_earlier_scopes_and_reuses_their_pages() -> Te
         );
         assert_eq!(
             db.query_row(
-                "SELECT group_concat(analyzer) FROM repo_analyzers",
+                "SELECT group_concat(analyzer) FROM repo_scopes",
                 [],
                 |row| row.get::<_, String>(0)
             )?,
@@ -611,7 +609,7 @@ fn compaction_retires_a_scope_an_earlier_revision_wrote_after_its_retirement() -
     let db = Connection::open(&revisions.store)?;
     assert_eq!(
         db.query_row(
-            "SELECT group_concat(analyzer) FROM repo_analyzers",
+            "SELECT group_concat(analyzer) FROM repo_scopes",
             [],
             |row| row.get::<_, String>(0)
         )?,
@@ -619,6 +617,165 @@ fn compaction_retires_a_scope_an_earlier_revision_wrote_after_its_retirement() -
     );
     assert_eq!(rows(&db, "repo_scopes")?, 1);
     assert!(pages(&revisions.store)? <= retired);
+    Ok(())
+}
+
+/// Generations whose scope `analyzer` did not register.
+fn unregistered(db: &Connection, analyzer: &str) -> Result<i64, rusqlite::Error> {
+    db.query_row(
+        "SELECT count(*) FROM repo_generations
+         WHERE scope NOT IN (SELECT scope FROM repo_scopes WHERE analyzer=?1)",
+        [analyzer],
+        |row| row.get(0),
+    )
+}
+
+#[test]
+fn the_first_publish_retires_generations_no_revision_registered() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let revisions = Revisions::new(tmp.path())?;
+    let current = rift_analysis::analyzer_digest();
+    let (earlier, _) = revisions.seed(&"0".repeat(current.len()))?;
+    let db = Connection::open(&revisions.store)?;
+    // A file written before scopes were registered holds the same rows and no registry.
+    db.execute_batch("DROP TABLE repo_scopes")?;
+    let seeded = rows(&db, "repo_generations")?;
+
+    let (view, head) = revisions.seed(&current)?;
+    assert_eq!(view.head()?, Some(head));
+    assert_eq!(earlier.commit("base")?, None);
+    assert_eq!(unregistered(&db, &current)?, 0);
+    assert_eq!(rows(&db, "repo_generations")?, seeded);
+
+    // A server built before the registry that keeps running writes unregistered rows again.
+    // Its write does not retire the current revision, and the next handle retires it.
+    earlier.publish_commit("unregistered", None, &[put(&revisions.paths[0], "again")])?;
+    db.execute("DELETE FROM repo_scopes WHERE analyzer!=?1", [&current])?;
+    assert_eq!(unregistered(&db, &current)?, 1);
+    let (view, head) = revisions.seed(&current)?;
+    assert_eq!(view.head()?, Some(head));
+    assert_eq!(earlier.commit("unregistered")?, None);
+    assert_eq!(unregistered(&db, &current)?, 0);
+    Ok(())
+}
+
+#[test]
+fn the_first_syntax_flush_retires_earlier_revisions() -> TestResult {
+    use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let revisions = Revisions::new(tmp.path())?;
+    let current = rift_analysis::analyzer_digest();
+    let (earlier, _) = revisions.seed(&"0".repeat(current.len()))?;
+
+    let provider = registry::provider_for_extension("rs").ok_or("Rust provider")?;
+    let path = ProjectPath::new("lib.rs")?;
+    let source = "pub fn beacon() {}\n";
+    let limits = SyntaxLimits::default();
+    let facts = provider
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text: source,
+            },
+            limits,
+        )?
+        .into_facts();
+    let cache = WorkspaceContentCache::default().for_workspace(tmp.path())?;
+    cache.remember(
+        rift_core::FileDigest::of(source.as_bytes()),
+        (limits, 0),
+        provider,
+        &facts,
+        2,
+        false,
+    );
+    cache.flush_repository()?;
+
+    assert_eq!(earlier.head()?, None);
+    assert_eq!(earlier.commit("base")?, None);
+    let db = Connection::open(&revisions.store)?;
+    assert_eq!(rows(&db, "repo_generations")?, 0);
+    assert_eq!(rows(&db, "repo_semantic")?, 0);
+    assert_eq!(rows(&db, "repo_scopes")?, 0);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM source_syntax WHERE analyzer=?1",
+            [&current],
+            |row| row.get::<_, i64>(0)
+        )?,
+        rows(&db, "source_syntax")?
+    );
+    assert_eq!(rows(&db, "source_syntax")?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_workspace_publication_under_a_new_revision_replaces_the_earlier_seed() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    for file in 0..16 {
+        std::fs::write(
+            root.join(format!("{file}.rs")),
+            format!("pub fn f{file}() {{}}\n").repeat(64),
+        )?;
+    }
+    commit_all(root, "base");
+    std::fs::write(root.join("0.rs"), "pub fn edited() {}\n")?;
+    let visibility = SourceVisibility::default();
+    let publish = || -> Result<bool, Box<dyn std::error::Error>> {
+        Ok(crate::WorkspaceIndex::build(
+            root,
+            crate::WorkspaceIndexLimits::default(),
+            &visibility,
+            &TextFileInclusion::default(),
+        )?
+        .publish_repository_generation(
+            "p",
+            super::RepositoryLexicalBounds {
+                unit_bytes_max: 65_536,
+                units_max: u32::MAX,
+            },
+            false,
+            None,
+            (&visibility, 1),
+            &|| false,
+        )?)
+    };
+    assert!(publish()?);
+    let store = view(root, "p")?;
+    let db = Connection::open(&store.store.path)?;
+    let published = [
+        rows(&db, "repo_generations")?,
+        rows(&db, "repo_paths")?,
+        rows(&db, "repo_lexical_projections")?,
+    ];
+    let pages_published = pages(&store.store.path)?;
+
+    // The same rows as another analyzer revision would have written them.
+    let earlier = "0".repeat(store.store.analyzer.as_str().len());
+    db.execute_batch(&format!(
+        "UPDATE repo_generations SET scope=zeroblob(32);
+         UPDATE repo_views SET scope=zeroblob(32);
+         UPDATE repo_commits SET scope=zeroblob(32);
+         UPDATE repo_scopes SET scope=zeroblob(32), analyzer='{earlier}';"
+    ))?;
+    assert_eq!(store.head()?, None);
+
+    assert!(publish()?);
+    assert!(store.head()?.is_some());
+    assert_eq!(
+        [
+            rows(&db, "repo_generations")?,
+            rows(&db, "repo_paths")?,
+            rows(&db, "repo_lexical_projections")?,
+        ],
+        published
+    );
+    assert_eq!(unregistered(&db, store.store.analyzer.as_str())?, 0);
+    assert!(pages(&store.store.path)? <= pages_published + 8);
     Ok(())
 }
 

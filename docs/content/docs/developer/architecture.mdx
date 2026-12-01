@@ -404,7 +404,8 @@ Generations and syntax facts belong to the analyzer revision that wrote them. Th
 server deletes the generations, checkout views, retained commits, and syntax facts of every other
 analyzer revision in the same transaction, so the file holds one revision's seed and the new seed
 reuses the freed pages. A server of another revision that keeps running writes its rows again;
-`rift index compact` deletes them.
+the next server start or `rift index compact` deletes them. The file holds at most 8 GiB, and a
+write past that limit fails with `rift.index.repository_size_limit`.
 
 A registered syntax provider's facts are saved by source digest, analyzer revision, language,
 syntax bounds, and whether the provider treats the path as a declaration file. Worktrees
