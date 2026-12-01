@@ -36,7 +36,7 @@ error_namespace! {
     }
 
     install_settings_unparsable {
-        message = "the target settings.json could not be read as a JSON hook document: {path}",
+        message = "the install target could not be read as a JSON document it can merge into: {path}",
         action = "fix or remove the file, then run the same `rift install` command again",
         fields = {
             path: required(path),

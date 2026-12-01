@@ -115,6 +115,10 @@ fn user_scope_writes_under_the_overridden_home_and_never_touches_the_workspace()
         !workspace.path().join(".claude").exists(),
         "a user-scope install must never touch the workspace"
     );
+    assert!(
+        !workspace.path().join(".mcp.json").exists() && !home.path().join(".mcp.json").exists(),
+        "a user-scope install writes no .mcp.json"
+    );
     Ok(())
 }
 
@@ -290,6 +294,77 @@ fn unparseable_settings_json_is_refused_without_being_overwritten() -> TestResul
     assert!(
         !claude_directory.join("skills").exists(),
         "a refused install must write nothing else"
+    );
+    Ok(())
+}
+
+#[test]
+fn install_creates_a_project_mcp_json_with_the_rift_entry() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    require_success(&rift(root, &["install", "claude"])?, "install claude")?;
+
+    let config: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join(".mcp.json"))?)?;
+    assert_eq!(
+        config,
+        serde_json::json!({"mcpServers": {"rift": {"command": "rift", "args": ["mcp"]}}})
+    );
+    Ok(())
+}
+
+#[test]
+fn install_merges_into_an_existing_mcp_json_and_keeps_other_servers() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join(".mcp.json");
+    fs::write(
+        &path,
+        r#"{"mcpServers": {"docs": {"command": "docs", "args": ["serve"]}}}"#,
+    )?;
+    require_success(&rift(root, &["install", "claude"])?, "install claude")?;
+
+    let config: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+    assert_eq!(
+        config["mcpServers"]["docs"],
+        serde_json::json!({"command": "docs", "args": ["serve"]})
+    );
+    assert_eq!(
+        config["mcpServers"]["rift"],
+        serde_json::json!({"command": "rift", "args": ["mcp"]})
+    );
+    Ok(())
+}
+
+#[test]
+fn install_rerun_leaves_mcp_json_byte_identical() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    require_success(&rift(root, &["install", "claude"])?, "install claude")?;
+    let path = root.join(".mcp.json");
+    let first = fs::read_to_string(&path)?;
+
+    require_success(&rift(root, &["install", "claude"])?, "repeated install")?;
+    assert_eq!(first, fs::read_to_string(&path)?);
+    Ok(())
+}
+
+#[test]
+fn remove_strips_only_the_rift_entry_from_mcp_json() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join(".mcp.json");
+    fs::write(&path, r#"{"mcpServers": {"docs": {"command": "docs"}}}"#)?;
+    require_success(&rift(root, &["install", "claude"])?, "install claude")?;
+    require_success(
+        &rift(root, &["install", "claude", "--remove"])?,
+        "install claude --remove",
+    )?;
+
+    let config: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+    assert_eq!(
+        config,
+        serde_json::json!({"mcpServers": {"docs": {"command": "docs"}}})
     );
     Ok(())
 }

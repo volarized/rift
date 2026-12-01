@@ -1,5 +1,6 @@
-//! `rift install claude` - writes and removes the Claude Code skill, and
-//! merges the `rift steer` `PreToolUse` hook into `.claude/settings.json`.
+//! `rift install claude` - writes and removes the Claude Code skill, merges
+//! the `rift steer` `PreToolUse` hook into `.claude/settings.json`, and
+//! merges the `rift` server entry into the project's `.mcp.json`.
 //!
 //! The skill's content comes from [`rift_mcp::skill::generate`], the
 //! sans-I/O core shared with the repository's Claude Code plugin export.
@@ -8,6 +9,7 @@
 //! touching anything the steering hook does not own. The rest of this
 //! module is the thin filesystem shell: it resolves the target scope,
 //! writes the generated files atomically, and removes them.
+//! [`merge_mcp_entry`] is the same kind of core for the server entry.
 
 use std::error::Error as StdError;
 use std::ffi::OsString;
@@ -133,18 +135,82 @@ impl fmt::Display for HookOutcome {
     }
 }
 
-/// What a completed `rift install` command prints: the skill outcome, then
-/// the `.claude/settings.json` steering hook merge.
+/// What a completed `.mcp.json` server entry merge or strip did.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum McpOutcome {
+    /// `rift install claude` ran: the `rift` server entry is present;
+    /// `changed` says whether this run added it.
+    Merged { path: PathBuf, changed: bool },
+    /// `rift install claude --remove` ran: the entry is absent; `changed`
+    /// says whether this run removed it.
+    Stripped { path: PathBuf, changed: bool },
+}
+
+impl fmt::Display for McpOutcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Merged {
+                path,
+                changed: true,
+            } => {
+                write!(
+                    formatter,
+                    "🔌 wrote the rift MCP server entry to {}",
+                    path.display()
+                )
+            }
+            Self::Merged {
+                path,
+                changed: false,
+            } => {
+                write!(
+                    formatter,
+                    "🔌 the rift MCP server entry is already in {}",
+                    path.display()
+                )
+            }
+            Self::Stripped {
+                path,
+                changed: true,
+            } => {
+                write!(
+                    formatter,
+                    "🗑️ removed the rift MCP server entry from {}",
+                    path.display()
+                )
+            }
+            Self::Stripped {
+                path,
+                changed: false,
+            } => {
+                write!(
+                    formatter,
+                    "🔌 no rift MCP server entry to remove from {}",
+                    path.display()
+                )
+            }
+        }
+    }
+}
+
+/// What a completed `rift install` command prints: the skill outcome, the
+/// `.claude/settings.json` steering hook merge, then the project's `.mcp.json`
+/// server entry merge. The user scope has no `.mcp.json` and prints no entry line.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct InstallOutcome {
     skill: SkillOutcome,
     hook: HookOutcome,
+    mcp: Option<McpOutcome>,
 }
 
 impl fmt::Display for InstallOutcome {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(formatter, "{}", self.skill)?;
-        write!(formatter, "{}", self.hook)
+        write!(formatter, "{}", self.hook)?;
+        if let Some(mcp) = &self.mcp {
+            write!(formatter, "\n{mcp}")?;
+        }
+        Ok(())
     }
 }
 
@@ -171,6 +237,10 @@ pub(super) fn run(
     let scope_root = resolve_scope_root(scope)?;
     let settings_path = scope_root.join(".claude").join("settings.json");
     let hook = write_hook(settings_path, remove)?;
+    let mcp = match scope {
+        InstallScope::Project => Some(write_mcp_entry(scope_root.join(MCP_FILE), remove)?),
+        InstallScope::User => None,
+    };
     let skill_root = scope_root.join(".claude").join("skills").join(SKILL_NAME);
     let skill = if remove {
         remove_skill(scope, skill_root)?
@@ -184,7 +254,7 @@ pub(super) fn run(
             })?;
         write_skill(scope, skill_root, &generated)?
     };
-    Ok(InstallOutcome { skill, hook })
+    Ok(InstallOutcome { skill, hook, mcp })
 }
 
 /// The scope's root directory, before `.claude/skills/rift` is appended.
@@ -301,6 +371,8 @@ enum SettingsShape {
     HooksNotObject,
     /// `hooks.PreToolUse` exists and is not a JSON array.
     PreToolUseNotArray,
+    /// `mcpServers` exists and is not a JSON object.
+    McpServersNotObject,
 }
 
 impl fmt::Display for SettingsShape {
@@ -309,6 +381,7 @@ impl fmt::Display for SettingsShape {
             Self::RootNotObject => "the document's top level is not a JSON object",
             Self::HooksNotObject => "the `hooks` key is not a JSON object",
             Self::PreToolUseNotArray => "the `hooks.PreToolUse` key is not a JSON array",
+            Self::McpServersNotObject => "the `mcpServers` key is not a JSON object",
         })
     }
 }
@@ -491,16 +564,7 @@ fn write_hook(settings_path: PathBuf, remove: bool) -> Result<HookOutcome, RiftE
             .error()
     })?;
     if changed {
-        let parent = settings_path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|source| {
-            errors::cli::install_write_failed()
-                .path(parent)
-                .source(source)
-                .error()
-        })?;
-        let mut rendered = format!("{merged:#}");
-        rendered.push('\n');
-        write_atomic(&settings_path, &rendered)?;
+        write_json(&settings_path, &merged)?;
     }
     Ok(if remove {
         HookOutcome::Stripped {
@@ -512,6 +576,91 @@ fn write_hook(settings_path: PathBuf, remove: bool) -> Result<HookOutcome, RiftE
             settings_path,
             changed,
         }
+    })
+}
+
+/// Writes `document` pretty-printed to `path`, creating the parent directory.
+fn write_json(path: &Path, document: &Value) -> Result<(), RiftError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| {
+        errors::cli::install_write_failed()
+            .path(parent)
+            .source(source)
+            .error()
+    })?;
+    let mut rendered = format!("{document:#}");
+    rendered.push('\n');
+    write_atomic(path, &rendered)
+}
+
+/// File below the project root that carries the Claude Code project's MCP servers.
+const MCP_FILE: &str = ".mcp.json";
+/// Key of the installed server entry under `mcpServers`.
+const MCP_SERVER: &str = "rift";
+
+/// The server entry the Claude Code plugin's own `.mcp.json` spells.
+fn mcp_entry() -> Value {
+    json!({"command": "rift", "args": ["mcp"]})
+}
+
+/// Merges (or strips) the `rift` server entry into the `.mcp.json`
+/// document `config`, keeping every other server and key untouched.
+///
+/// Pure and deterministic: an entry already present, whatever its arguments,
+/// is left as the operator wrote it and answers `changed: false`. Stripping
+/// drops `mcpServers` once empty.
+///
+/// # Errors
+///
+/// Returns [`SettingsShape`] when `config` or its `mcpServers` member is not
+/// a JSON object.
+fn merge_mcp_entry(mut config: Value, remove: bool) -> Result<(Value, bool), SettingsShape> {
+    let Value::Object(root) = &mut config else {
+        return Err(SettingsShape::RootNotObject);
+    };
+    let changed = if remove {
+        match root.get_mut("mcpServers") {
+            None => false,
+            Some(Value::Object(servers)) => {
+                let changed = servers.remove(MCP_SERVER).is_some();
+                if changed && servers.is_empty() {
+                    root.remove("mcpServers");
+                }
+                changed
+            }
+            Some(_) => return Err(SettingsShape::McpServersNotObject),
+        }
+    } else {
+        let Value::Object(servers) = root.entry("mcpServers").or_insert_with(|| json!({})) else {
+            return Err(SettingsShape::McpServersNotObject);
+        };
+        if servers.contains_key(MCP_SERVER) {
+            false
+        } else {
+            servers.insert(MCP_SERVER.to_owned(), mcp_entry());
+            true
+        }
+    };
+    Ok((config, changed))
+}
+
+/// Merges or strips the `rift` server entry in the project's `.mcp.json`,
+/// writing only when the merge changed something.
+fn write_mcp_entry(path: PathBuf, remove: bool) -> Result<McpOutcome, RiftError> {
+    let existing = read_settings(&path)?;
+    let (merged, changed) = merge_mcp_entry(existing, remove).map_err(|source| {
+        errors::cli::install_settings_unparsable()
+            .path(path.clone())
+            .source(source)
+            .error()
+    })?;
+    if changed {
+        write_json(&path, &merged)?;
+    }
+    Ok(if remove {
+        McpOutcome::Stripped { path, changed }
+    } else {
+        McpOutcome::Merged { path, changed }
     })
 }
 
@@ -527,7 +676,7 @@ mod tests {
 
     use super::{
         HOOK_COMMAND, HOOK_MATCHER, InstallScope, SettingsShape, SkillOutcome, errors,
-        home_directory, merge_steer_hook, remove_skill, write_skill,
+        home_directory, merge_mcp_entry, merge_steer_hook, remove_skill, write_skill,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -968,5 +1117,65 @@ mod tests {
         assert_eq!(error.slug(), errors::cli::install_settings_unparsable::SLUG);
         assert!(error.source().is_some(), "{error}");
         Ok(())
+    }
+
+    #[test]
+    fn mcp_entry_merge_creates_the_document_and_is_idempotent() -> TestResult {
+        let (created, changed) = merge_mcp_entry(json!({}), false)?;
+        assert!(changed);
+        assert_eq!(
+            created,
+            json!({"mcpServers": {"rift": {"command": "rift", "args": ["mcp"]}}})
+        );
+        let (again, changed) = merge_mcp_entry(created.clone(), false)?;
+        assert!(!changed);
+        assert_eq!(again, created);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_entry_merge_keeps_other_servers_and_an_existing_rift_entry() -> TestResult {
+        let existing = json!({
+            "other": 1,
+            "mcpServers": {"docs": {"command": "docs"}},
+        });
+        let (merged, changed) = merge_mcp_entry(existing, false)?;
+        assert!(changed);
+        assert_eq!(merged["other"], json!(1));
+        assert_eq!(merged["mcpServers"]["docs"], json!({"command": "docs"}));
+
+        let custom =
+            json!({"mcpServers": {"rift": {"command": "rift", "args": ["mcp", "--output=all"]}}});
+        let (kept, changed) = merge_mcp_entry(custom.clone(), false)?;
+        assert!(!changed);
+        assert_eq!(kept, custom);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_entry_strip_removes_only_the_rift_entry() -> TestResult {
+        let existing = json!({"mcpServers": {"rift": {"command": "rift"}, "docs": {}}});
+        let (stripped, changed) = merge_mcp_entry(existing, true)?;
+        assert!(changed);
+        assert_eq!(stripped, json!({"mcpServers": {"docs": {}}}));
+        let (emptied, changed) = merge_mcp_entry(json!({"mcpServers": {"rift": {}}}), true)?;
+        assert!(changed);
+        assert_eq!(emptied, json!({}));
+        let (absent, changed) = merge_mcp_entry(json!({}), true)?;
+        assert!(!changed);
+        assert_eq!(absent, json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_entry_merge_refuses_unexpected_shapes() {
+        assert!(matches!(
+            merge_mcp_entry(json!([]), false),
+            Err(SettingsShape::RootNotObject)
+        ));
+        assert!(matches!(
+            merge_mcp_entry(json!({"mcpServers": []}), false),
+            Err(SettingsShape::McpServersNotObject)
+        ));
     }
 }
