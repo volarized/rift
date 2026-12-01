@@ -5,15 +5,18 @@ title: Testing
 <VersionBadge version="v0.0.45" />
 
 Unit tests, live language-engine and embedding-model suites, and the artifact, agent, and
-cold-start checks all run on every pull request and push to `main`. Each release target other
-than x86-64 Linux builds every workspace target once and runs the unit suite from that build, so
+cold-start checks all run on every pull request and push to `main`. Apple Silicon macOS and
+x86-64 Windows each build every workspace target once and run the unit suite from that build, so
 every test runs on the OS it targets. Windows runs the server and proxy regressions under the same
 `ci` profile. x86-64 Linux runs the unit suite from one instrumented archive. The `gate` job waits
 for every other `ci.yml` job and fails unless each one succeeded, and `main` accepts a pull request
-only once `gate` passes.
+only once `gate` passes. A newer push to a pull request cancels its older run; a push to `main`
+cancels none, so every commit on `main` keeps its coverage report.
 
 The corpus checks run against pinned Next.js, Bun, and FastAPI repositories in the `load-test`
-workflow, which runs only when someone dispatches it for a branch:
+workflow, which runs only when someone dispatches it for a branch. Its `native-extra` job runs the
+unit suite natively on the other three release targets: aarch64 Linux, x86-64 macOS, and aarch64
+Windows, the last with the running-binary update regression as well.
 
 ```sh
 just load-test-ci
