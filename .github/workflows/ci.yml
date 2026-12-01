@@ -16,6 +16,11 @@ permissions:
 
 env:
   OTEL_SDK_DISABLED: "false"
+  # CI builds tests without debug info; a local build keeps the line tables of
+  # `[profile.test]`. A failed assertion still prints its file and line, a
+  # backtrace names functions without lines, and the coverage report reads the
+  # instrumentation's own maps.
+  CARGO_PROFILE_TEST_DEBUG: "false"
 
 # The job budget: GitHub's Free plan runs 20 jobs at once, 5 of them on macOS.
 # A run starts at most 14: 12 test jobs (4 on macOS), `lint`, and `generate`.

@@ -233,12 +233,8 @@ missing_errors_doc = "warn"
 missing_panics_doc = "warn"
 must_use_candidate = "warn"
 
-# Test builds carry no debug info. A failed assertion still prints its file and line, a
-# backtrace names each function without a line, and the coverage report reads the
-# instrumentation's own maps. Measured on aarch64 macOS over one revision, compiler CPU
-# seconds: the workspace libraries 238 to 179 and the unit test executables 492 to 391.
 [profile.test]
-debug = false
+debug = "line-tables-only"
 
 # Corpus tests serve large repositories with coverage instrumentation enabled.
 [profile.corpus]

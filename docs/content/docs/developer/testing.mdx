@@ -102,8 +102,9 @@ declares each file as a module, so a test's name starts with its file's name, as
 joins the `mod` list in `tests/it.rs`; `rift-dev rust-architecture` refuses a file that declares a
 test and belongs to no test target. The live and corpus suites keep executables of their own,
 because the test selection reads their names, and so does `docs_examples`, which `just generate`
-builds alone. Test builds carry no debug info: a failed assertion
-prints its file and line, and a backtrace names functions without lines.
+builds alone. CI builds tests without debug info
+(`CARGO_PROFILE_TEST_DEBUG` in the workflows): a failed assertion prints its file and line, and a
+backtrace names functions without lines. A local build keeps line tables.
 
 `just test` runs one instrumented nextest invocation through `rift-dev`. The appliance sets
 `OTEL_SDK_DISABLED=false` and starts a local OTLP HTTP/protobuf collector before execution.
