@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from rift_dev.changes import rust_needed
+from rift_dev.changes import docs_dependencies_changed, rust_needed
 
 
 def git(repository: Path, *arguments: str) -> None:
@@ -45,6 +45,9 @@ class PullRequestChangeTests(unittest.TestCase):
 
     def needed(self) -> bool:
         return rust_needed("pull_request", self.repository)
+
+    def audited(self) -> bool:
+        return docs_dependencies_changed("pull_request", self.repository)
 
     def test_documentation_alone_skips_the_rust_jobs(self) -> None:
         self.write("docs/content/index.mdx", "# Rift\n\nMore.\n")
@@ -91,6 +94,26 @@ class PullRequestChangeTests(unittest.TestCase):
         self.write("README.md", "# Rift\n\nMore.\n")
         self.commit("docs")
         self.assertTrue(rust_needed("push", self.repository))
+
+    def test_the_audit_runs_only_when_a_dependency_file_changes(self) -> None:
+        self.write("docs/content/index.mdx", "# Rift\n\nMore.\n")
+        self.commit("docs")
+        self.assertFalse(self.audited())
+        for path in ("docs/package.json", "docs/bun.lock"):
+            with self.subTest(path=path):
+                self.write(path, "{}\n")
+                self.commit(path)
+                self.assertTrue(self.audited())
+                git(self.repository, "reset", "-q", "--hard", "HEAD^")
+
+    def test_an_unreadable_base_runs_the_audit(self) -> None:
+        orphan = Path(self.directory.name) / "orphan"
+        orphan.mkdir()
+        git(orphan, "init", "-q", "-b", "main")
+        self.assertTrue(docs_dependencies_changed("pull_request", orphan))
+
+    def test_a_push_runs_the_audit(self) -> None:
+        self.assertTrue(docs_dependencies_changed("push", self.repository))
 
 
 if __name__ == "__main__":
