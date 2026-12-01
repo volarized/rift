@@ -62,6 +62,14 @@ class PullRequestChangeTests(unittest.TestCase):
         self.commit("move")
         self.assertTrue(self.needed())
 
+    def test_an_installer_script_runs_the_rust_jobs(self) -> None:
+        for installer in ("docs/public/install.sh", "docs/public/install.ps1"):
+            with self.subTest(installer=installer):
+                self.write(installer, f"# {installer}\n")
+                self.commit(installer)
+                self.assertTrue(self.needed())
+                git(self.repository, "reset", "-q", "--hard", "HEAD^")
+
     def test_markdown_inside_a_crate_runs_the_rust_jobs(self) -> None:
         self.write("crates/rift/README.md", "# Crate\n")
         self.commit("crate readme")

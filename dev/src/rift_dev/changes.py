@@ -1,7 +1,7 @@
 """Decide whether a pull request needs the Rust jobs of `ci`.
 
-A pull request needs them unless every path it changes is under `docs/` or is a
-Markdown file at the repository root. The paths come from `git diff --no-renames`,
+A pull request needs them unless every path it changes is under `docs/`, other
+than the two installer scripts, or is a Markdown file at the repository root. The paths come from `git diff --no-renames`,
 so a file moved out of `crates/` names its old path as well as its new one. Every
 failure to read the change decides that the Rust jobs run.
 """
@@ -16,6 +16,8 @@ from pathlib import Path
 from rift_dev.commands import REPOSITORY, CommandFailed, GitCommand
 
 DOCUMENTATION = re.compile(r"docs/.+|[^/]+\.md")
+# The installers ship from `docs/public`, and the installer tests read them.
+INSTALLERS = frozenset({"docs/public/install.sh", "docs/public/install.ps1"})
 
 
 def documentation_only(paths: Sequence[str]) -> bool:
@@ -25,10 +27,14 @@ def documentation_only(paths: Sequence[str]) -> bool:
     True
     >>> documentation_only(["docs/content/index.mdx", "crates/rift/README.md"])
     False
+    >>> documentation_only(["docs/public/install.sh"])
+    False
     >>> documentation_only([])
     False
     """
-    return bool(paths) and all(DOCUMENTATION.fullmatch(path) for path in paths)
+    return bool(paths) and all(
+        DOCUMENTATION.fullmatch(path) and path not in INSTALLERS for path in paths
+    )
 
 
 def changed_paths(base: str, repository: Path = REPOSITORY) -> list[str] | None:
