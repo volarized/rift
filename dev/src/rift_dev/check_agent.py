@@ -54,7 +54,11 @@ build-backend='setuptools.build_meta'
 py-modules=['service']
 """
 STANDARD_INT = "rift://symbol/stdlib/cpython/python/builtins#int"
+# Resolve runtime declarations from the embedded engine's stubs in this fixture.
 PYTHON_CONFIGURATION = """
+[global]
+enabled = false
+
 [languages.python.lsp]
 embedded = "ty"
 startup_timeout = "2m"
