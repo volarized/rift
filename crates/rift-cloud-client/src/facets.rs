@@ -9,11 +9,8 @@ use rift_protocol::{
 
 use crate::{
     GlobalClient, PAGE_LIMIT_MAX, active_response_body_bytes_max, contract, failure, response,
-    serialize_body, smaller_bound, supports_feature, validate_body_for_capabilities,
+    serialize_body, smaller_bound, validate_body_for_capabilities,
 };
-
-/// The capability feature a global API advertises when it serves `/v1/facets`.
-const FACETS_FEATURE: &str = "facets";
 
 /// The bounds one facets page answers within: the advertised page and source bounds, each cut
 /// to the client's own.
@@ -39,20 +36,14 @@ impl GlobalClient {
                 ));
             }
             let symbol = validate_request(request)?;
-            let capabilities = self.get_capabilities().await?;
-            if !supports_feature(&capabilities, FACETS_FEATURE) {
-                return Err(failure::configuration_invalid(
-                    "feature",
-                    &format!("global API does not advertise feature: {FACETS_FEATURE}"),
-                ));
-            }
+            let capabilities = self.capabilities().await?;
+            crate::require_feature(&capabilities, crate::Feature::Facets)?;
             let body = serialize_body(request, self.inner.config.max_request)?;
             validate_body_for_capabilities(&body, &capabilities, self.inner.config.max_request)?;
             let raw = self
                 .request(
                     contract::Endpoint::Facets,
                     Some(body),
-                    None,
                     active_response_body_bytes_max(&capabilities, self.inner.config.max_response),
                 )
                 .await;

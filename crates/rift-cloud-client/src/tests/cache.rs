@@ -21,26 +21,23 @@ async fn test_cache_entries_sum_owners_and_follow_final_clone_drop() {
     let (server, client) = operation_client(OperationFixture::EchoResolution).await;
     let second = GlobalClient::new(server.config()).expect("second client");
     let clone = client.clone();
-    assert_entries(&recorder, "CachedCapabilities", 0.0);
-    assert_entries(&recorder, "CachedResolution", 0.0);
+    assert_entries(&recorder, "CachedContext", 0.0);
     assert_entries(&recorder, "CachedFailure", 0.0);
 
     let mut request = resolution_request();
     assert!(client.resolve_package_context(&request).await.is_ok());
     assert!(second.resolve_package_context(&request).await.is_ok());
-    assert_entries(&recorder, "CachedCapabilities", 2.0);
-    assert_entries(&recorder, "CachedResolution", 2.0);
+    assert_entries(&recorder, "CachedContext", 2.0);
     request.entries[0].name = "demo-next".to_owned();
     assert!(clone.resolve_package_context(&request).await.is_ok());
-    assert_entries(&recorder, "CachedResolution", 2.0);
+    assert_entries(&recorder, "CachedContext", 2.0);
 
     drop(client);
-    assert_entries(&recorder, "CachedResolution", 2.0);
+    assert_entries(&recorder, "CachedContext", 2.0);
     drop(second);
-    assert_entries(&recorder, "CachedCapabilities", 1.0);
-    assert_entries(&recorder, "CachedResolution", 1.0);
+    assert_entries(&recorder, "CachedContext", 1.0);
     drop(clone);
-    for cache_name in ["CachedCapabilities", "CachedResolution", "CachedFailure"] {
+    for cache_name in ["CachedContext", "CachedFailure"] {
         let labels = [("cache.name", cache_name)];
         assert!(
             recorder
@@ -52,7 +49,7 @@ async fn test_cache_entries_sum_owners_and_follow_final_clone_drop() {
 }
 
 #[tokio::test]
-async fn test_cache_entries_count_expired_failure_until_capabilities_clear_it() {
+async fn test_cache_entries_count_expired_failure_until_a_context_clears_it() {
     let (recorder, _drain) = ScopedRecorder::builder().install().expect("recorder");
     let server = FixtureServer::start(FixtureMode::StatusSequence(vec![
         StatusCode::UNAUTHORIZED,
@@ -63,19 +60,19 @@ async fn test_cache_entries_count_expired_failure_until_capabilities_clear_it() 
     .await
     .expect("fixture server");
     let client = GlobalClient::new(server.config()).expect("fixture client");
-    assert!(client.get_capabilities().await.is_err());
+    assert!(client.capabilities().await.is_err());
     assert_entries(&recorder, "CachedFailure", 1.0);
-    assert_entries(&recorder, "CachedCapabilities", 0.0);
+    assert_entries(&recorder, "CachedContext", 0.0);
     expire_failure(&client).await;
     assert_entries(&recorder, "CachedFailure", 1.0);
-    assert!(client.get_capabilities().await.is_err());
+    assert!(client.capabilities().await.is_err());
     assert_entries(&recorder, "CachedFailure", 1.0);
     expire_failure(&client).await;
-    assert!(client.get_capabilities().await.is_ok());
-    assert_entries(&recorder, "CachedCapabilities", 1.0);
+    assert!(client.capabilities().await.is_ok());
+    assert_entries(&recorder, "CachedContext", 1.0);
     assert_entries(&recorder, "CachedFailure", 0.0);
-    assert!(client.get_capabilities().await.is_ok());
-    assert_entries(&recorder, "CachedCapabilities", 1.0);
+    assert!(client.capabilities().await.is_ok());
+    assert_entries(&recorder, "CachedContext", 1.0);
     assert_entries(&recorder, "CachedFailure", 0.0);
 }
 

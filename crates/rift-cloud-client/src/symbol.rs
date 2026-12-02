@@ -9,8 +9,8 @@ use rift_protocol::{
 };
 
 use crate::{
-    GlobalClient, SYMBOL_DOCUMENTATION_FEATURE, active_response_body_bytes_max, contract, failure,
-    response, serialize_body, smaller_bound, supports_feature, validate_body_for_capabilities,
+    Feature, GlobalClient, active_response_body_bytes_max, contract, failure, response,
+    serialize_body, smaller_bound, supports_feature, validate_body_for_capabilities,
 };
 
 impl GlobalClient {
@@ -51,23 +51,18 @@ impl GlobalClient {
                 ));
             }
             validate_request(request)?;
-            let capabilities = self.get_capabilities().await?;
+            let capabilities = self.capabilities().await?;
             let documentation_unavailable = request.include.documentation
-                && !supports_feature(&capabilities, SYMBOL_DOCUMENTATION_FEATURE);
+                && !supports_feature(&capabilities, Feature::SymbolDocumentation);
             if documentation_unavailable && require_documentation {
-                return Err(failure::configuration_invalid(
-                    "feature",
-                    &format!(
-                        "global API does not advertise feature: {SYMBOL_DOCUMENTATION_FEATURE}"
-                    ),
-                ));
+                crate::require_feature(&capabilities, Feature::SymbolDocumentation)?;
             }
             let mut available;
             let request = if documentation_unavailable {
                 rift_tracing::warn!(
                     component = "global",
                     operation = "read.symbol.documentation",
-                    feature = SYMBOL_DOCUMENTATION_FEATURE,
+                    feature = Feature::SymbolDocumentation.name(),
                     "the global API does not advertise symbol documentation"
                 );
                 available = request.clone();
@@ -82,7 +77,6 @@ impl GlobalClient {
                 .request(
                     contract::Endpoint::Symbols,
                     Some(body),
-                    None,
                     active_response_body_bytes_max(&capabilities, self.inner.config.max_response),
                 )
                 .await
