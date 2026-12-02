@@ -99,7 +99,7 @@ requests as soon as the file is accepted.
 <VersionBadge version="v0.0.47" />
 
 Initial source preparation runs in the background. A local read can return prepared files. The
-server logs [`local_index_preparing`](/docs/developer/protocol/mcp#reads) independently of lexical
+server logs [`local_index_preparing`](/docs/mcp#reads) independently of lexical
 and vector readiness. A `facets` read refuses while source preparation is incomplete.
 
 Three additional keys bound background validation and repository serving:
@@ -549,11 +549,10 @@ max_response = "32mb"
 max_source = "1mb"
 max_symbols = 10000
 max_sources = 10000
-max_seeds = 64
+max_ids = 64
 max_kinds = 16
 max_edges = 1000
 max_occurrences = 1000
-capabilities_ttl = "15m"
 resolution_ttl = "15m"
 failure_ttl = "30s"
 ```
@@ -575,10 +574,11 @@ failure_ttl = "30s"
   default `1mb`. The client applies the smaller of this value and the source bound the global
   API advertises. Documentation excerpts also keep their separate response bound
 - `max_symbols` and `max_sources` cap original symbol and source records per edge page
-- `max_seeds` and `max_kinds` cap selected subjects and kinds per edge request
+- `max_ids` and `max_kinds` cap the symbol IDs and kinds one edge request names
 - `max_edges` and `max_occurrences` cap edge and occurrence projections per group.
-  The client applies the smaller of each positive count and the bound the global API advertises
-- `capabilities_ttl` and `resolution_ttl` default to `"15m"` and accept `1m` to `24h`
+  The client applies the smaller of each positive count and the bound the global API returns
+- `resolution_ttl` defaults to `"15m"` and accepts `1m` to `24h`. It bounds how long the client
+  keeps the global API's read bounds and package resolutions
 - `failure_ttl` defaults to `"30s"` and accepts `1s` to `1h`
 
 When `token_env` names a non-empty valid value, the client sends it as the `Authorization: Bearer`
@@ -1264,7 +1264,7 @@ journal_size_limit = "64mb"
 <VersionBadge version="v0.0.80" />
 
 By default, a `SERVICE :search` that selects no
-[`:scope`](/docs/developer/protocol/mcp#search-scope) reads the primary project. A workspace that
+[`:scope`](/docs/mcp#search-scope) reads the primary project. A workspace that
 holds no project source and serves package lookup alone would have to write `:scope "global"`
 in every query, so `default_scope` selects the scope such a service reads:
 
@@ -1274,15 +1274,14 @@ default_scope = "global"
 ```
 
 - `default_scope` is `local`, the default, `global`, or `all`. A service that selects its own
-  `:scope` keeps it, and [`SERVICE :flows`](/docs/developer/protocol/mcp#search-flows) reads
+  `:scope` keeps it, and [`SERVICE :flows`](/docs/mcp#tool-flows) reads
   `local` under every value
 - a scope that selects one project or profile, such as `local@api`, is refused
 - the server refuses `global` and `all` beside `:rev`, `:change`, and a
-  [commit search](/docs/developer/protocol/mcp#search-commits), so under either value such a
+  [commit search](/docs/mcp#search-commits), so under either value such a
   service selects `:scope "local"` itself
-- under `global`, `tools/list` serves `search`, `symbols`, and `facets` examples that read a
-  crates.io release in place of the project examples, so a server that holds no project lists
-  examples it answers
+- under `global`, `tools/list` serves `search`, `symbols`, `facets`, `edges`, and `flows`
+  examples that read a crates.io release in place of the project examples
 
 <VersionBadge version="v0.0.46" />
 
@@ -1313,7 +1312,7 @@ A lockfile search leaves out answers no search and no symbol lookup, while
 `lockfile_excluded` when a search selects the file through `paths.include`. Naming it in
 `paths.force_include` searches it for one request.
 
-A regex [`pattern`](/docs/developer/protocol/mcp#search-pattern) search runs under four `[search]`
+A regex [`pattern`](/docs/mcp#search-pattern) search runs under four `[search]`
 keys:
 
 ```toml

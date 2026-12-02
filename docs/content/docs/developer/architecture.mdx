@@ -60,7 +60,7 @@ The server stores searchable provider output in an embedded index under `.rift`.
 <VersionBadge version="v0.0.11" />
 
 When the server starts, it writes `.rift/server.json` following the
-[`ServerLock`](/docs/developer/protocol/reference#ServerLock) model. The file gives each `rift mcp`
+`ServerLock` model. The file gives each `rift mcp`
 process the port and token it needs to reach that server. For example:
 
 ```json
@@ -194,7 +194,7 @@ reports the rest as a degradation. For a read whose `scope` reaches packages, th
 records `620 of 876 package.json manifests were not read: at most 256 are read per workspace`.
 
 Each readable project file becomes a source unit in the source catalog, named by a
-[`SourceUnitId`](/docs/developer/protocol/reference#SourceUnitId) such as
+`SourceUnitId` such as
 `rift://source/project/src/lib.rs`. A package file the global index answers from takes the same
 form. Its
 `location` says whether it belongs to the project, a dependency, the standard library, or an
@@ -299,7 +299,7 @@ collected OSS package versions. A `global` search reaches collected package and 
 context. Explicit `packages` replaces versions of named packages or adds packages the context
 lacks. An omitted list keeps the snapshot context unchanged. An `all` search merges global results with the
 primary project and accepted extra projects. A package declaration is a
-[`Symbol`](/docs/developer/protocol/reference#Symbol) like any other, and its returned `id`
+`Symbol` like any other, and its returned `id`
 selects one exact [`symbols`](/docs/mcp#symbols-scope) read.
 
 The local server analyzes no package source itself.
@@ -309,8 +309,8 @@ files become the declarations the global index answers from.
 When global access is disabled or the global API cannot answer, the server logs why package facts
 are missing. It logs `package_absent` or `package_requirement_absent` when the publication holds
 no matching release, `package_substituted` when the nearest release answers, and
-`package_unavailable` for an entry no public registry serves. The
-[MCP reference](/docs/developer/protocol/mcp#reads) lists these records.
+`package_unavailable` for an entry no public registry serves. Run `rift server logs` to inspect
+these records.
 
 ## Providers
 
@@ -460,7 +460,7 @@ then owns scheduling, caching, and invalidation. MCP requests do not assemble or
 composition. Composition controls data flow and provider selection. It cannot establish
 Contribution equivalence or `SymbolRecord` identity.
 
-Each provider has a stable [`ProviderId`](/docs/developer/protocol/reference#ProviderId). It
+Each provider has a stable `ProviderId`. It
 derives an immutable Contribution collection from one tree revision and publishes it atomically.
 
 While a provider catches up after a change, requests may serve its previous revision. The server
@@ -491,7 +491,7 @@ declarations and syntax elements from the files the workspace's source policy in
 
 The server starts with an empty publication, then publishes discovered paths, the first bounded
 batch of prepared files, and the complete index. Reads answer from prepared source. The server
-logs [`local_index_preparing`](/docs/developer/protocol/mcp#reads) while the selected local scope
+logs [`local_index_preparing`](/docs/mcp#reads) while the selected local scope
 is incomplete. A `facets` request refuses while source preparation is incomplete. Static edges are
 resolved by the publication that completes preparation: an earlier publication holds none and
 reports its static call coverage as unavailable.
@@ -579,7 +579,7 @@ the server counts it in a `large_file_skipped` record.
 
 [`search`](/docs/mcp#tool-search) is for reads where the exact name isn't known.
 It ranks declaration names, signatures, documentation, and file content from the index, and it
-answers a regex [`pattern`](/docs/developer/protocol/mcp#search-pattern) from the same stored
+answers a regex [`pattern`](/docs/mcp#search-pattern) from the same stored
 text.
 
 #### The document shape
@@ -656,7 +656,7 @@ The read returns at most 32 references per symbol and 16 KiB of documentation ex
 page. The server logs missing bytes and reached bounds.
 
 A package's documentation comes from the global index. Global documentation requests use the
-package REST client only after the service advertises the corresponding capability. Workspace
+package REST client only after the service advertises the corresponding feature. Workspace
 paths and source bytes remain local.
 
 #### Query phases
@@ -717,7 +717,7 @@ comparable inside one answer and nowhere else.
   languages={["Rust", "JavaScript", "TypeScript", "Markdown", "JSON", "YAML", "TOML", "Python"]}
 />
 
-A regex [`pattern`](/docs/developer/protocol/mcp#search-pattern) answers from a trigram index
+A regex [`pattern`](/docs/mcp#search-pattern) answers from a trigram index
 over the same stored file text, so the text still lives in one place. A trigram index records
 which rows hold each run of three characters.
 
@@ -729,7 +729,7 @@ published index holds, line by line as ripgrep reads it.
 The trigram index is filled in the background after the rows it covers are written, so no search
 waits for it. A row it doesn't hold yet is verified beside the rows it selects, and when those rows
 pass the search's bounds, the answer covers the rows the index holds. The server logs
-[`pattern_index_preparing`](/docs/developer/protocol/mcp#search-pattern).
+[`pattern_index_preparing`](/docs/mcp#search-pattern).
 
 The plan never rules out a row that could hold a match: a class too large to expand, a
 repetition that can match nothing, and a literal shorter than three characters each require

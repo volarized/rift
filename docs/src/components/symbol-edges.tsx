@@ -144,7 +144,7 @@ export function SymbolEdges() {
           ))}
         </ol>
         <Link
-          href="/docs/developer/protocol/mcp#search-flows"
+          href="/docs/mcp#tool-flows"
           className="absolute bottom-4 left-4 flex items-center gap-2 text-sm font-medium text-foreground hover:text-fd-primary @min-[40rem]:left-6"
         >
           <FlowArrowIcon size={20} weight="light" aria-hidden="true" />
