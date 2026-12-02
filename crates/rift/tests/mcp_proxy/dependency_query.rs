@@ -117,13 +117,13 @@ async fn proxy_keeps_dependency_call_paths_and_original_source_bytes() -> TestRe
         unadmitted["reason"], "insufficient_coverage",
         "{unadmitted}"
     );
-    assert!(
-        !fixture
-            .requests()
-            .await
-            .iter()
-            .any(|request| request.uri.ends_with("/declarations"))
-    );
+    assert!(!fixture.requests().await.iter().any(|request| {
+        request.uri.ends_with("/facets")
+            && request
+                .body
+                .as_ref()
+                .is_some_and(|body| body.get("positions").is_some())
+    }));
     client.cancel().await?;
     failure_window.passed();
     Ok(())
