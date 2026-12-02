@@ -31,6 +31,7 @@ from rift_dev.rift_test_client import (
     ToolFailure,
     array_value,
     object_value,
+    only_symbol,
     string_value,
 )
 
@@ -215,7 +216,9 @@ async def read_edit(
     attempt_count = 0
     while True:
         try:
-            result = await client.call("facets", {"symbol": symbol, "max_results": 10})
+            result = only_symbol(
+                await client.call("facets", {"symbol": symbol, "max_results": 10})
+            )
             break
         except ToolFailure as failure:
             attempts.append(failure.text)

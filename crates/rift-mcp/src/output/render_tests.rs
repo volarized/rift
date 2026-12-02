@@ -5,9 +5,9 @@ use rift_protocol::error::{
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     CommitAuthor, DiagnosticContext, Documentation, DocumentationFormat, EdgeKind, ExactKind,
-    Extensions, FacetsResult, HistoryChange, HistoryCommit, HistoryEdge, Language, PackageIdentity,
-    Pagination, ProjectPath, ReadWarning, RevisionId, Signature, SourceKind, SourceLocationKind,
-    SourceUnitId, Symbol, SymbolHistory, SymbolId, SymbolKind, SymbolLookupHit, SymbolLookupResult,
+    Extensions, HistoryChange, HistoryCommit, HistoryEdge, Language, PackageIdentity, Pagination,
+    ProjectPath, ReadWarning, RevisionId, Signature, SourceKind, SourceLocationKind, SourceUnitId,
+    Symbol, SymbolFacets, SymbolHistory, SymbolId, SymbolKind, SymbolLookupHit, SymbolLookupResult,
     SymbolOrigin, SymbolVersionKind, TextRange,
 };
 use rift_protocol::revision::Revision;
@@ -1625,7 +1625,7 @@ fn no_line_of_a_sample_of_each_tool_starts_with_a_space() {
     let mut texts = vec![
         rendered(&example::<SearchResult>(0)),
         rendered(&example::<SymbolLookupResult>(0)),
-        rendered(&example::<FacetsResult>(0)),
+        rendered(&example::<SymbolFacets>(0)),
         rendered(&error_data(ErrorCode::InternalError, "first")),
         rendered(&search_result(
             vec![readme_hit(), main_hit(), reload_hit()],
@@ -2776,7 +2776,7 @@ fn a_search_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
 
 #[test]
 fn a_facets_read_keeps_syntax_details_in_json() {
-    let mut answer = example::<FacetsResult>(0);
+    let mut answer = example::<SymbolFacets>(0);
     answer.declarations[0].syntax[0].kind = ExactKind("a | b".to_owned());
     let text = rendered(&answer);
     assert!(!text.contains("a | b"), "{text}");
@@ -3081,7 +3081,7 @@ fn control_characters_in_symbol_lookup_facts_are_escaped() {
 
 #[test]
 fn facets_render_declaration_location_source_and_edges_heading() {
-    let answer = example::<FacetsResult>(0);
+    let answer = example::<SymbolFacets>(0);
     let text = rendered(&answer);
     let declaration = &answer.declarations[0];
     assert!(text.contains("facet 1 of "), "{text}");
@@ -3099,7 +3099,7 @@ fn facets_render_declaration_location_source_and_edges_heading() {
 
 #[test]
 fn facets_render_empty_declarations_and_continuation() {
-    let mut answer = example::<FacetsResult>(0);
+    let mut answer = example::<SymbolFacets>(0);
     answer.declarations.clear();
     answer.pagination = Pagination::new(2, 10, 20);
     let text = rendered(&answer);
@@ -3311,7 +3311,7 @@ fn identities_are_written_whole_and_hashes_are_cut() {
         symbols.lines().any(|line| line == entry(symbol_id)),
         "{symbols}"
     );
-    let mut answer = example::<FacetsResult>(0);
+    let mut answer = example::<SymbolFacets>(0);
     answer.symbol = SymbolId(symbol_id.to_owned());
     let facets = rendered(&answer);
     assert!(
@@ -3353,7 +3353,7 @@ fn an_answer_over_the_byte_limit_yields_no_text() {
 fn the_compact_text_of_every_authored_example_is_shorter_in_bytes_than_its_json_text() {
     assert_text_shorter_than_json::<SearchResult>();
     assert_text_shorter_than_json::<SymbolLookupResult>();
-    assert_text_shorter_than_json::<FacetsResult>();
+    assert_text_shorter_than_json::<SymbolFacets>();
 }
 
 // StatsAlloc is used only by this ignored measurement; run it alone in a release build.
@@ -3520,7 +3520,7 @@ fn output_allocation_cost() {
 
     measure_allocations::<SearchResult>("search");
     measure_allocations::<SymbolLookupResult>("symbols");
-    measure_allocations::<FacetsResult>("facets");
+    measure_allocations::<SymbolFacets>("facets");
 }
 
 #[test]

@@ -22,7 +22,7 @@ use rift_protocol::configuration::{
 use rift_protocol::error as wire;
 use rift_protocol::lock::ProductIdentity;
 use rift_protocol::map::LspState;
-use rift_protocol::mcp_facets::FacetsResult;
+use rift_protocol::mcp_facets::SymbolFacets;
 use rift_protocol::read::{
     FacetsParams, ReadWarning, SearchParams, SearchResult, SearchScope, SymbolLookupResult,
     TraversalDirection, TreeRevision,
@@ -979,7 +979,7 @@ impl ReadAnswer for SearchResult {
     }
 }
 
-impl ReadAnswer for FacetsResult {
+impl ReadAnswer for SymbolFacets {
     fn warnings_mut(&mut self) -> &mut Vec<ReadWarning> {
         &mut self.warnings
     }
@@ -1613,6 +1613,11 @@ const ENGINE_READ_GRACE: Duration = Duration::from_millis(50);
 /// The factor covers a check that runs slower than the capture it is predicted from,
 /// such as one queued behind other work on the worker pool.
 const WALK_CAPTURE_RESERVE_FACTOR: u32 = 2;
+
+tokio::task_local! {
+    /// The deadline a list read set for every entry it reads.
+    static LIST_DEADLINE: RequestDeadline;
+}
 
 /// The instant every readiness wait inside one request must end by.
 ///
@@ -3616,7 +3621,8 @@ impl RiftMcp {
         u32::try_from(self.limits.results_max()).unwrap_or(u32::MAX)
     }
 
-    /// Reads every declaration of `symbol` with its location, source, and syntax structure.
+    /// Reads every declaration of `symbol`, or of each symbol of a list, with its location,
+    /// source, and syntax structure. The answer holds one entry per symbol, in request order.
     /// The result includes each declaration's syntax tree.
     /// `page` selects declarations at the revision the answer names.
     /// Use `revision` to read a commit or release, or to pin the served working tree.
@@ -3624,12 +3630,85 @@ impl RiftMcp {
     async fn facets(
         &self,
         Parameters(params): Parameters<FacetsParams>,
-    ) -> Result<Json<FacetsResult>, ToolFailure> {
-        self.read_facets(params).await
+    ) -> Result<Json<rift_protocol::mcp_facets::FacetsResult>, ToolFailure> {
+        use rift_protocol::mcp_facets::{FacetsEntry, FacetsResult};
+        use rift_protocol::symbol_read::{SymbolIds, SymbolUnavailableReason};
+
+        let several = params.symbol.as_slice().len() > 1;
+        self.under_one_deadline(Box::pin(async {
+            let mut symbols: Vec<Option<FacetsEntry>> = vec![None; params.symbol.as_slice().len()];
+            let lists = self
+                .release_lists(
+                    "facets",
+                    &params.symbol,
+                    params.registry.as_ref(),
+                    params.revision.as_ref(),
+                )
+                .await?;
+            for group in lists.iter().flat_map(|lists| &lists.groups) {
+                let Some(lists) = &lists else { break };
+                let read = Box::pin(candidates::release_group_facets(lists, group, &params));
+                match read.await {
+                    Ok(facets) => {
+                        for ((position, _), facets) in group.ids.iter().zip(facets) {
+                            symbols[*position] = Some(facets);
+                        }
+                    }
+                    // In a list of several, a failed global read is the answer of each of its
+                    // symbols; the others stand.
+                    Err(_) if several => {
+                        for (position, id) in &group.ids {
+                            symbols[*position] = Some(FacetsEntry::unavailable(
+                                id.clone(),
+                                SymbolUnavailableReason::ReadFailed,
+                            ));
+                        }
+                    }
+                    Err(failure) => return Err(failure),
+                }
+            }
+            for (slot, id) in symbols.iter_mut().zip(&params.symbol) {
+                if slot.is_none() {
+                    let mut single = params.clone();
+                    single.symbol = SymbolIds::one(id.clone());
+                    let read = Box::pin(self.read_symbol_facets(single)).await;
+                    *slot = Some(match read {
+                        Ok(Json(facets)) => FacetsEntry::Read(facets),
+                        Err(ToolFailure::Registered(failure, _))
+                            if several
+                                && failure.registered().slug()
+                                    == errors::server::read_symbol_not_found::SLUG =>
+                        {
+                            FacetsEntry::unavailable(
+                                id.clone(),
+                                SymbolUnavailableReason::ReadFailed,
+                            )
+                        }
+                        Err(failure) => return Err(failure),
+                    });
+                }
+            }
+            Ok(Json(FacetsResult {
+                symbols: symbols.into_iter().flatten().collect(),
+            }))
+        }))
+        .await
     }
 
-    async fn read_facets(&self, params: FacetsParams) -> Result<Json<FacetsResult>, ToolFailure> {
-        if is_release_symbol(&params.symbol)? {
+    /// Reads the facets of the one symbol `params` names.
+    async fn read_symbol_facets(
+        &self,
+        params: FacetsParams,
+    ) -> Result<Json<SymbolFacets>, ToolFailure> {
+        let [symbol] = params.symbol.as_slice() else {
+            return Err(errors::server::read_invalid()
+                .field("symbol")
+                .violation("one read names one symbol")
+                .error()
+                .mcp()
+                .tool_failure(wire::ErrorPhase::Read));
+        };
+        if is_release_symbol(symbol)? {
             return self.global_facets(&params).await;
         }
         let git = params.revision.as_ref().and_then(Revision::git_revision);
@@ -3857,9 +3936,19 @@ impl RiftMcp {
         )
     }
 
-    /// The deadline every wait in one request shares, starting now.
+    /// The deadline every wait in one request shares: the one a list read set for all its
+    /// entries, else one starting now.
     async fn request_deadline(&self) -> RequestDeadline {
+        if let Ok(deadline) = LIST_DEADLINE.try_with(|deadline| *deadline) {
+            return deadline;
+        }
         RequestDeadline::starting(self.readiness_timeout().await)
+    }
+
+    /// Runs `read`, a read of each entry of one list, under one deadline every entry shares.
+    async fn under_one_deadline<T>(&self, read: impl std::future::Future<Output = T>) -> T {
+        let deadline = self.request_deadline().await;
+        LIST_DEADLINE.scope(deadline, read).await
     }
 
     /// The `[server] readiness_timeout` this request's waits are bounded by,
@@ -7355,6 +7444,7 @@ done
         let structured = facets
             .structured_content
             .ok_or("facets must return structured content")?;
+        let structured = &structured["symbols"][0];
         let item = &structured["declarations"][0];
         assert_eq!(item["kind"], json!("function_item"), "{structured}");
         assert_eq!(item["declaration"], json!(0), "{structured}");
@@ -9508,7 +9598,7 @@ done
         capture_a_tree_that_keeps_moving(&server, directory.path());
         let params = serde_json::from_value(json!({"symbol": id}))?;
 
-        let answer = tokio::time::timeout(RECONCILED_READ_MAX, server.read_facets(params))
+        let answer = tokio::time::timeout(RECONCILED_READ_MAX, server.read_symbol_facets(params))
             .await
             .map_err(|_| "a facets listing whose tree keeps moving must answer within the bound")??
             .0;
@@ -11414,7 +11504,7 @@ done
             Some("src/blob.rs")
         );
         let facets = server
-            .read_facets(rift_protocol::read::FacetsParams::of(id.clone()))
+            .read_symbol_facets(rift_protocol::read::FacetsParams::of(id.clone()))
             .await?
             .0;
         assert_eq!(&facets.symbol, &id, "{facets:?}");

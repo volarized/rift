@@ -61,13 +61,27 @@ fn text_states(tool: &str, result: &CallToolResult) -> Result<(), String> {
         SYMBOLS_TOOL => symbols_text_states(text, structured),
         EDGES_TOOL => edges_text_states(text, structured),
         FLOWS_TOOL => flows_text_states(text, structured),
-        FACETS_TOOL if structured.get("declarations").is_some() => {
-            syntax_elements_summary_text_states(text, structured)
-        }
-        FACETS_TOOL => syntax_elements_summary_text_states(text, structured),
+        FACETS_TOOL => facets_text_states(text, structured),
         other => Err(format!("no text check for the tool `{other}`")),
     };
     verdict.map_err(|failure| format!("{failure}\n--- text ---\n{text}"))
+}
+
+/// Checks a `facets` answer: one entry states what a facets read promises, and several
+/// entries each open their own block naming their symbol, in request order.
+fn facets_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
+    let entries = structured["symbols"].as_array().ok_or("$.symbols")?;
+    if let [entry] = entries.as_slice() {
+        return syntax_elements_summary_text_states(text, entry);
+    }
+    let mut lines = text.lines();
+    for entry in entries {
+        let symbol = entry["symbol"].as_str().ok_or("$.symbols[].symbol")?;
+        if !lines.any(|line| line.ends_with(symbol)) {
+            return Err(format!("missing the block of {symbol}"));
+        }
+    }
+    Ok(())
 }
 
 /// Checks that a compact syntax elements read carries its exact excerpt and named structure.
@@ -687,11 +701,11 @@ mod tests {
         assert!(text_states(FACETS_TOOL, &search).is_err());
         let syntax_elements = result_of(
             "rift://symbol/local/rust/app#beacon\nNo declaration source available.\n",
-            json!({
+            json!({"symbols": [{
                 "symbol": "rift://symbol/local/rust/app#beacon",
                 "declarations": [],
                 "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1"
-            }),
+            }]}),
         );
         assert_eq!(text_states(FACETS_TOOL, &syntax_elements), Ok(()));
         let answer = result_of(

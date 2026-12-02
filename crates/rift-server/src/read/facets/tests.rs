@@ -7,7 +7,7 @@ use rift_error::errors;
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
 use rift_protocol::dependencies::{DependenciesConfiguration, DependencyResolution};
-use rift_protocol::read::{FacetsParams, FacetsResult, SymbolId};
+use rift_protocol::read::{FacetsParams, SymbolFacets, SymbolId};
 
 use super::{PageBounds, symbol_page};
 
@@ -71,7 +71,7 @@ fn identity(service: &ReadService, name: &str) -> TestResult<SymbolId> {
     Ok(symbol_id(service.index(), matched)?.ok_or("established identity")?)
 }
 
-fn symbol_kinds(service: &ReadService, id: &SymbolId) -> Result<FacetsResult, RiftError> {
+fn symbol_kinds(service: &ReadService, id: &SymbolId) -> Result<SymbolFacets, RiftError> {
     service.facets(&FacetsParams::of(id.clone()))
 }
 

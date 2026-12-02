@@ -1610,7 +1610,7 @@ mod tests {
     fn graph_adjacency_capability(direction: &str, kinds: &[&str]) -> Value {
         json!({
             "direction": direction, "kinds": kinds, "bounds": {
-                "max_seeds": 8, "max_kinds": 4, "max_edges": 100,
+                "max_ids": 8, "max_kinds": 4, "max_edges": 100,
                 "max_occurrences": 100, "max_symbols": 100, "max_sources": 100
             }
         })
@@ -1677,7 +1677,7 @@ mod tests {
                 async move {
                     let request: Value = serde_json::from_slice(&bytes).expect("valid raw edge request");
                     let facet = request["edges"]["kinds"][0].as_str().unwrap_or_default();
-                    let seed = request["edges"]["seeds"][0].as_str().unwrap_or_default();
+                    let seed = request["edges"]["id"].as_str().unwrap_or_default();
                     let (next, number) = match seed {
                         ROOT => (A, 1_u64),
                         A => (B, 2),
@@ -1729,7 +1729,7 @@ mod tests {
                 assert_eq!(request["edges"]["direction"], "in");
                 assert_eq!(request["edges"]["kinds"], json!(["calls"]));
                 assert_eq!(request["packages"].as_array().expect("exact domain").len(), 2);
-                let (seed, caller, id) = match request["edges"]["seeds"][0].as_str() {
+                let (seed, caller, id) = match request["edges"]["id"].as_str() {
                     Some(PACKAGE_GREETING) => (PACKAGE_GREETING, PACKAGE_BRIDGE, 1),
                     Some(PACKAGE_BRIDGE) => (PACKAGE_BRIDGE, PACKAGE_ENTRY, 2),
                     Some(PACKAGE_ENTRY) => {
@@ -2196,12 +2196,12 @@ mod tests {
                 "source_kind":"authored", "location":"dependency",
                 "package":{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}
             });
-            json_response(&json!({
+            json_response(&json!({"symbols": [{
                 "outcome":"found", "revision":RELEASE, "pagination":{"page":1,"pages":1,"max_results":1,"total":1},
                 "symbol":{"id":ROOT,"registry":"crates.io","name":"root","language":"rust","kind":"function","origin":origin},
                 "declarations":[{"origin":origin,"unit":UNIT,"range":{"start":0,"end":12},"line":1,
                     "signature_indices":[],"type_indices":[],"documentation_indices":[]}]
-            }))
+            }]}))
         }))
         .route("/rift/v1/facets", axum::routing::post(move |bytes: axum::body::Bytes| {
             let observed = Arc::clone(&observed);
@@ -2227,7 +2227,7 @@ mod tests {
                 let pagination = rift_protocol::read::Pagination::new(page_number, max_results, 2);
                 let selected = declarations.into_iter().skip(pagination.offset()).take(usize::try_from(max_results).expect("fixture count")).collect::<Vec<_>>();
                 let page = json!({"symbol":ROOT,"revision":RELEASE,"declarations":selected,"pagination":pagination});
-                json_response(&page)
+                json_response(&json!({"symbols":[page]}))
             }
         }));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;

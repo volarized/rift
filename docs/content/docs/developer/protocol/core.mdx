@@ -2,12 +2,11 @@
 title: Core
 ---
 
-The core models describe source files and the facts providers return about them. The
-[reference](/docs/developer/protocol/reference) links their generated schemas.
+The core models describe source files and the facts providers return about them.
 
 ## Paths and files
 
-[`ProjectPath`](/docs/developer/protocol/reference#ProjectPath) is a normalized UTF-8 path relative
+`ProjectPath` is a normalized UTF-8 path relative
 to the workspace root. It uses `/`, contains no `.` or `..` component, and cannot name `.rift`,
 where the server stores its own state. Normalized means Unicode NFC.
 
@@ -15,7 +14,7 @@ The index skips symlinks. A linked file answers under its own path when the sour
 
 ## Source locations
 
-[`TextRange`](/docs/developer/protocol/reference#TextRange) is a pair of half-open UTF-8 byte offsets.
+`TextRange` is a pair of half-open UTF-8 byte offsets.
 Each provider converts its toolchain's positions to byte offsets, so ranges from different
 providers use one scale.
 
@@ -30,7 +29,7 @@ and lockfiles, then publish a source catalog of the project's source units and t
 project depends on. A resolver reads no package source, downloads no package, and does not change
 the environment.
 
-[`SourceUnitId`](/docs/developer/protocol/reference#SourceUnitId) names one unit in that catalog,
+`SourceUnitId` names one unit in that catalog,
 and a package file the global index answers from takes the same form:
 `rift://source/cargo/crates.io/demo/src/lib.rs`. This package address names its manager,
 registry and package, then the physical path in the package. It names no version: a read selects
@@ -38,24 +37,24 @@ the release whose bytes it answers through its `revision`. A project source addr
 `rift://source/project/` followed by its project-relative path. Logical symbol identities remain
 separate from these physical addresses.
 
-The key is never a digest. A [`Digest`](/docs/developer/protocol/reference#Digest) reaches the
+The key is never a digest. A `Digest` reaches the
 wire only as a short witness where byte identity matters: the first eight hex characters of a
 SHA-256. The server computes and compares the full digest internally, so it never travels whole.
 
-A syntax element has no identity of its own. A [`SyntaxElement`](/docs/developer/protocol/reference#SyntaxElement) is
+A syntax element has no identity of its own. A `SyntaxElement` is
 addressed by its place: element `index` of declaration `declaration` of `symbol`, counted in
 pre-order from the declaration's item at 0, or element `index` of its `unit` when no declaration
 holds it, counted from the unit's file element at 0. A nested declaration's subtree counts toward the nested symbol alone, so an edit inside
 one declaration leaves the indexes of every other declaration's syntax elements unchanged.
 
-[`SourceLocationKind`](/docs/developer/protocol/reference#SourceLocationKind) names where a
+`SourceLocationKind` names where a
 declaration's source belongs: project, dependency, standard library, or external source.
-[`SourceKind`](/docs/developer/protocol/reference#SourceKind) names how the source came to exist:
+`SourceKind` names how the source came to exist:
 authored, generated, or synthetic for a declaration with no source unit. The two stay separate
 because generated code can belong to the project or to a dependency.
 
 A declaration in that package file carries both in its
-[`SymbolOrigin`](/docs/developer/protocol/reference#SymbolOrigin), beside the package that owns
+`SymbolOrigin`, beside the package that owns
 it:
 
 ```json
@@ -86,10 +85,10 @@ covered under the `types` family.
 
 A search result carries the answer and `pagination` for paged results. A successful exact
 symbol lookup carries the `symbol` and the `revision` it was read at. A paged symbol answer
-also carries declaration `pagination`. See [Reads](/docs/developer/protocol/mcp#reads) for
+also carries declaration `pagination`. See [Reads](/docs/mcp#reads) for
 paging and the diagnostic records available through `rift server logs`.
 
-[`SymbolOrigin`](/docs/developer/protocol/reference#SymbolOrigin) keeps source location separate from
+`SymbolOrigin` keeps source location separate from
 source kind. A synthetic symbol carries neither a location nor a package. Dependency and
 standard-library symbols can carry facts even when their provider cannot return source bytes.
 The declaration's own source-catalog unit, where its location differs from the project, rides on
@@ -112,11 +111,11 @@ SPARQL keeps `:provider` for explicit selections and filters over the stored fac
 ## History facts
 
 The `history` family is resolved from the workspace's version-control history rather than from
-the current tree. A [`SymbolHistory`](/docs/developer/protocol/reference#SymbolHistory) is one
+the current tree. A `SymbolHistory` is one
 symbol's history as edges. Each commit edge, a
-[`HistoryEdge`](/docs/developer/protocol/reference#HistoryEdge) of kind `introduced_in`,
+`HistoryEdge` of kind `introduced_in`,
 `changed_in`, `renamed_from`, or `removed_in`, names a
-[`HistoryCommit`](/docs/developer/protocol/reference#HistoryCommit): the commit as a
+`HistoryCommit`: the commit as a
 `rift://revision/git/<commit>` revision, its author and time, and the path the declaration lived
 at in it. A `co_changes` edge names another symbol and the number of listed commits that changed
 both.
@@ -127,13 +126,13 @@ naming a release of the symbol's owner as a `rift://revision/cargo/crates.io/dem
 revision. A release history carries no commit or `co_changes` edge.
 
 The history store keys each declaration change by the path and qualified name the commit held. A
-[`SymbolId`](/docs/developer/protocol/reference#SymbolId) depends on the module layout of the tree
+`SymbolId` depends on the module layout of the tree
 that holds the declaration, so the server binds those keys to symbols through the served tree: a
 `renamed_from` edge names the path the declaration came from, and a co-changed declaration the
 served tree no longer holds answers no `co_changes` edge.
 
 The walk is bounded by the configured history depth. A commit that changed more than 256
 declarations counts toward no `co_changes` edge, and one history answers at most 32 of them.
-[`CoChangeTruncation`](/docs/developer/protocol/reference#CoChangeTruncation) counts what either
+`CoChangeTruncation` counts what either
 bound left out. The history rides a [`symbols`](/docs/mcp#tool-symbols) result when the
 request asks for it.

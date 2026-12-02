@@ -12,17 +12,21 @@ mod mcp;
 mod progress;
 mod server;
 mod steer;
+#[expect(
+    dead_code,
+    reason = "the commands of the next changes in this stack write through the rest of the layer"
+)]
+mod style;
 mod update;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-#[cfg(test)]
-use clap::{Command, CommandFactory};
-use clap::{Parser, Subcommand};
+use clap::{ArgMatches, Command, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use rift_mcp::McpErrorExt as _;
 use rift_tracing::{StderrPolicy, TracingRuntime};
+use style::{ColorChoice, Format, Glyph, Output, OutputStyle, Role, StatusLine, Stream, Verbosity};
 
 /// The checkout this binary was built from, as `build.rs` recorded it. Every server and
 /// proxy this binary runs names its build through it.
@@ -36,6 +40,18 @@ const BUILD_CHECKOUT: rift_mcp::BuildCheckout =
     about = "agentic development toolkit"
 )]
 struct Cli {
+    /// When to color output: `auto` follows the terminal, `NO_COLOR`, and `CLICOLOR_FORCE`.
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto, value_name = "WHEN")]
+    color: ColorChoice,
+    /// Print one JSON document instead of status lines.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Print the outcome's last line and errors only.
+    #[arg(short, long, global = true, conflicts_with = "verbose")]
+    quiet: bool,
+    /// Print detail lines, and debug records on stderr unless `RUST_LOG` is set.
+    #[arg(short, long, global = true)]
+    verbose: bool,
     #[command(subcommand)]
     command: Option<CliCommand>,
 }
@@ -93,6 +109,40 @@ enum CliCommand {
 }
 
 impl Cli {
+    /// The answer format the flags select.
+    const fn format(&self) -> Format {
+        if self.json {
+            Format::Json
+        } else {
+            Format::Human
+        }
+    }
+
+    /// The verbosity the flags select.
+    const fn verbosity(&self) -> Verbosity {
+        if self.quiet {
+            Verbosity::Quiet
+        } else if self.verbose {
+            Verbosity::Verbose
+        } else {
+            Verbosity::Normal
+        }
+    }
+
+    /// Whether this command reads the `rift-tracing` instruments it records while it runs: a
+    /// foreground sync shows its counts, and a prune reads its store sizes.
+    const fn reads_counters(&self) -> bool {
+        matches!(
+            &self.command,
+            Some(CliCommand::Index {
+                command: index::IndexCommand::Sync {
+                    background: false,
+                    ..
+                } | index::IndexCommand::Prune { .. }
+            })
+        )
+    }
+
     /// Whether this command owns the workspace server's log drain.
     const fn records_logs(&self) -> bool {
         matches!(
@@ -142,7 +192,51 @@ fn logs_root(cli: &Cli, start: &Path) -> PathBuf {
 
 #[cfg(test)]
 fn cli_command() -> Command {
-    Cli::command()
+    command()
+}
+
+/// The command tree as `rift` parses and prints it: help styled by role, and each top-level
+/// command's description led by its help glyph.
+fn command() -> Command {
+    let command = Cli::command().styles(style::help_styles());
+    style::HELP_GLYPHS
+        .iter()
+        .fold(command, |command, (name, glyph)| {
+            command.mut_subcommand(name, |subcommand| {
+                let about = subcommand
+                    .get_about()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                subcommand.about(format!("{glyph} {about}"))
+            })
+        })
+}
+
+/// The command path below `rift` the matches name, such as `server status`; empty for
+/// `rift` alone.
+fn command_path(matches: &ArgMatches) -> String {
+    let mut path = Vec::new();
+    let mut current = matches;
+    while let Some((name, next)) = current.subcommand() {
+        path.push(name);
+        current = next;
+    }
+    path.join(" ")
+}
+
+/// Parses the process arguments; clap prints a refusal and exits 2.
+fn parse() -> (Cli, String) {
+    let matches = command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    if cli.json && matches!(cli.command, Some(CliCommand::Mcp { .. })) {
+        command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "`--json` does not apply to `rift mcp`; `--output` selects its answer format",
+            )
+            .exit();
+    }
+    (cli, command_path(&matches))
 }
 
 /// The process status a foreground server leaves with when its serving ended cleanly.
@@ -152,10 +246,16 @@ const FAILED_EXIT_STATUS: i32 = 1;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let (cli, path) = parse();
+    let output = Output::of_process(cli.color, cli.format(), cli.verbosity());
     let serves = cli.records_logs();
     let logs = serves.then(|| rift_mcp::logs_configuration(&logs_root(&cli, Path::new("."))));
-    let tracing_builder = tracing_builder(serves, logs.as_ref());
+    let mut tracing_builder = tracing_builder(serves, logs.as_ref())
+        .stderr_color(output.stderr.color)
+        .stderr_verbose(cli.verbose);
+    if cli.reads_counters() {
+        tracing_builder = tracing_builder.readings();
+    }
     // `main` installs once; a refusal means something installed tracing before it, and
     // that installation stays in place while the process reports the refusal and leaves.
     let (tracing_runtime, drain) = match tracing_builder.install() {
@@ -167,15 +267,16 @@ async fn main() -> ExitCode {
     };
     let retention_records = logs.map_or(0, |logs| logs.retention_records);
     let export = tracing_runtime.export();
-    let succeeded = match run(cli, drain, retention_records, export).await {
+    let readings = tracing_runtime.readings();
+    let succeeded = match run(cli, output, drain, retention_records, export, readings).await {
         Ok(outcome) => {
             if let Some(outcome) = outcome {
-                println!("{outcome}");
+                report(&output, &path, &outcome);
             }
             true
         }
         Err(error) => {
-            eprint!("{}", error.rendered());
+            report_error(&output, &path, &error);
             false
         }
     };
@@ -243,20 +344,180 @@ impl CliError {
         }
     }
 
+    /// The registry slug the failure carries.
+    fn slug(&self) -> String {
+        match self {
+            Self::Mcp(error) => error.slug().as_str().to_owned(),
+            Self::Config(error)
+            | Self::Index(error)
+            | Self::Update(error)
+            | Self::Server(error)
+            | Self::Install(error) => error.slug().as_str().to_owned(),
+        }
+    }
+
     /// The failure as the operator reads it: the registry line, then each
     /// cause below it on its own line.
     ///
     /// The outer line names what was refused; the causes name why, down to
     /// the store's or the provider's own words. The walk is bounded by
-    /// [`rift_error::CAUSE_DEPTH_MAX`].
-    fn rendered(&self) -> String {
-        use std::fmt::Write as _;
-
-        let mut rendered = format!("rift: error[{code}]: {self}\n", code = self.code());
+    /// [`rift_error::CAUSE_DEPTH_MAX`]. A pipe reads the plain form, `rift:
+    /// error[<code>]: <message>`; a terminal, or `--color always`, reads it led by
+    /// the error glyph, with the code in the failure role and the causes muted.
+    fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
+        let code = self.code();
+        let terminal = style.color || style.terminal;
+        let mut lines = vec![if terminal {
+            StatusLine::new(Glyph::Error)
+                .plain("rift: ")
+                .styled(Role::Failure, format!("error[{code}]"))
+                .plain(format!(": {self}"))
+        } else {
+            StatusLine::bare().plain(format!("rift: error[{code}]: {self}"))
+        }];
         for cause in rift_error::causes(self) {
-            let _ = writeln!(rendered, "  caused by: {cause}");
+            lines.push(StatusLine::bare().styled(Role::Muted, format!("  caused by: {cause}")));
         }
-        rendered
+        if style.verbosity == Verbosity::Verbose {
+            lines.push(StatusLine::bare().styled(Role::Muted, format!("  slug: {}", self.slug())));
+        }
+        if terminal && let Some(hint) = error_hint(&code) {
+            lines.push(hint);
+        }
+        lines
+    }
+
+    /// The plain form a pipe reads, with its line endings.
+    #[cfg(test)]
+    fn rendered(&self) -> String {
+        style::rendered(&self.lines(OutputStyle::plain()), OutputStyle::plain())
+    }
+
+    /// The failure as the one JSON document `--json` writes to stderr.
+    fn document(&self, path: &str) -> ErrorDocument {
+        ErrorDocument {
+            command: path.to_owned(),
+            error: ErrorFields {
+                code: self.code(),
+                slug: self.slug(),
+                message: self.to_string(),
+                causes: rift_error::causes(self),
+            },
+        }
+    }
+}
+
+/// The document `--json` writes to stderr when a command fails.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ErrorDocument {
+    /// The command path below `rift`, such as `server stop`.
+    command: String,
+    error: ErrorFields,
+}
+
+/// What failed, as the error registry names it.
+#[derive(Debug, serde::Serialize)]
+struct ErrorFields {
+    /// The short command code `error[..]` prints.
+    code: String,
+    /// The registry slug.
+    slug: String,
+    /// The registry message with its evidence.
+    message: String,
+    /// Each cause below the failure, outermost first.
+    causes: Vec<String>,
+}
+
+/// The help `rift` prints with no command, and the line that says where to start.
+#[derive(Debug)]
+struct HelpOutcome {
+    /// The help with clap's styles as ANSI bytes; the writer strips them when color is off.
+    help: String,
+}
+
+impl HelpOutcome {
+    fn new() -> Self {
+        Self {
+            help: command().render_help().ansi().to_string(),
+        }
+    }
+}
+
+impl style::Report for HelpOutcome {
+    fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
+        let mut lines: Vec<StatusLine> = self
+            .help
+            .trim_end()
+            .lines()
+            .map(|line| StatusLine::bare().plain(line))
+            .collect();
+        lines.push(StatusLine::bare());
+        lines.push(
+            StatusLine::new(Glyph::Hint)
+                .text("Start with ")
+                .command("rift index sync --initial")
+                .text(", then point your agent at ")
+                .command("rift mcp")
+                .text("."),
+        );
+        lines
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::to_value(HelpDocument::Help { help: plain_help() }).unwrap_or_default()
+    }
+}
+
+/// The help as `--json` carries it: the command tree's own text, with no glyph and no
+/// escape byte.
+fn plain_help() -> String {
+    Cli::command().render_help().to_string()
+}
+
+/// `rift --json` with no command.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(crate) enum HelpDocument {
+    /// The help text.
+    Help { help: String },
+}
+
+/// The follow-up command a terminal reads after a failure with `code`, when one helps.
+fn error_hint(code: &str) -> Option<StatusLine> {
+    match code {
+        "server_start_failed" | "server_start_timed_out" | "server_stop_failed" => {
+            Some(StatusLine::new(Glyph::Hint).command("rift server logs --level error --tail 20"))
+        }
+        _ => None,
+    }
+}
+
+/// Writes a completed command's outcome on stdout in the selected format.
+fn report(output: &Output, path: &str, outcome: &CliOutcome) {
+    match outcome {
+        // The hook contract owns stdout in every format.
+        CliOutcome::Steer(steer) => output.write_text(Stream::Stdout, &format!("{steer}\n")),
+        // `rift` with no command answers as `help` names it.
+        CliOutcome::Help(outcome) => output.report("help", outcome),
+        CliOutcome::Config(outcome) => output.report(path, outcome),
+        CliOutcome::Index(outcome) => output.report(path, outcome),
+        CliOutcome::Server(outcome) => output.report(path, outcome),
+        CliOutcome::Update(outcome) => output.report(path, outcome),
+        CliOutcome::Install(outcome) => output.report(path, outcome),
+    }
+}
+
+/// Writes a failed command's error on stderr in the selected format.
+fn report_error(output: &Output, path: &str, error: &CliError) {
+    match output.stderr.format {
+        Format::Json => output.write_text(
+            Stream::Stderr,
+            &format!(
+                "{}\n",
+                serde_json::to_string(&error.document(path)).unwrap_or_default()
+            ),
+        ),
+        Format::Human => output.write(Stream::Stderr, &error.lines(output.stderr)),
     }
 }
 
@@ -340,25 +601,14 @@ impl std::error::Error for CliError {
 /// What a completed command prints.
 #[derive(Debug)]
 enum CliOutcome {
+    /// `rift` with no command: the help and where to start.
+    Help(HelpOutcome),
     Config(config::ConfigOutcome),
     Index(index::IndexOutcome),
     Server(server::ServerOutcome),
     Update(update::UpdateOutcome),
     Install(install::InstallOutcome),
     Steer(steer::SteerOutcome),
-}
-
-impl fmt::Display for CliOutcome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Config(outcome) => outcome.fmt(formatter),
-            Self::Index(outcome) => outcome.fmt(formatter),
-            Self::Server(outcome) => outcome.fmt(formatter),
-            Self::Update(outcome) => outcome.fmt(formatter),
-            Self::Install(outcome) => outcome.fmt(formatter),
-            Self::Steer(outcome) => outcome.fmt(formatter),
-        }
-    }
 }
 
 /// Applies the accepted process-wide log table before any startup record is emitted.
@@ -387,12 +637,14 @@ fn tracing_builder(
 
 async fn run(
     cli: Cli,
+    output: Output,
     drain: Option<rift_tracing::LogDrain>,
     retention_records: u64,
     export: rift_tracing::OtlpExport,
+    readings: Option<rift_tracing::Readings>,
 ) -> Result<Option<CliOutcome>, CliError> {
     match cli.command {
-        None => Ok(None),
+        None => Ok(Some(CliOutcome::Help(HelpOutcome::new()))),
         Some(CliCommand::Config { command }) => {
             let home = std::env::home_dir();
             let result = update::run_blocking(move || {
@@ -416,18 +668,18 @@ async fn run(
             .map_err(|error| CliError::Mcp(error.mcp()))?;
             Ok(None)
         }
-        Some(CliCommand::Index { command }) => index::run(command)
+        Some(CliCommand::Index { command }) => index::run(command, &output, readings)
             .await
             .map(CliOutcome::Index)
             .map(Some)
             .map_err(CliError::Index),
         Some(CliCommand::Server { command }) => {
-            server::run(command, drain, retention_records, export)
+            server::run(command, drain, retention_records, export, &output)
                 .await
                 .map(|outcome| outcome.map(CliOutcome::Server))
                 .map_err(CliError::Server)
         }
-        Some(CliCommand::Update) => update::update()
+        Some(CliCommand::Update) => update::update(&output)
             .await
             .map(CliOutcome::Update)
             .map(Some)
@@ -571,17 +823,87 @@ mod tests {
     }
 
     #[test]
+    fn the_help_document_carries_no_glyph_and_no_escape() {
+        use super::style::Report as _;
+
+        let document = super::HelpOutcome::new().json();
+        assert_eq!(document["outcome"], "help");
+        let help = document["help"].as_str().expect("help text");
+        assert!(help.contains("Usage: rift"), "{help}");
+        assert!(help.is_ascii(), "{help}");
+    }
+
+    #[test]
+    fn help_keeps_its_text_with_color_off() {
+        let help = super::cli_command().render_help().to_string();
+        assert_eq!(help.trim_end(), HELP);
+    }
+
+    /// `rift --help` with color off.
+    const HELP: &str = concat!(
+        "agentic development toolkit\n",
+        "\n",
+        "Usage: rift [OPTIONS] [COMMAND]\n",
+        "\n",
+        "Commands:\n",
+        "  config   🔧 Set this project's or the user's configuration\n",
+        "  mcp      🔌 Serve agents over stdio MCP by proxying this workspace's rift server\n",
+        "  index    📚 Build and inspect the local workspace index\n",
+        "  server   🌐 Manage this workspace's HTTP MCP server\n",
+        "  update   🆕 Replace current Rift binary with latest official release\n",
+        "  install  🧩 Generate or remove a coding agent's Rift skill, hook and MCP server entry\n",
+        "  steer    🧭 Answer one Claude Code `PreToolUse` hook call from stdin\n",
+        "  help     Print this message or the help of the given subcommand(s)\n",
+        "\n",
+        "Options:\n",
+        "      --color <WHEN>  When to color output: `auto` follows the terminal, `NO_COLOR`, and `CLICOLOR_FORCE` [default: auto] [possible values: auto, always, never]\n",
+        "      --json          Print one JSON document instead of status lines\n",
+        "  -q, --quiet         Print the outcome's last line and errors only\n",
+        "  -v, --verbose       Print detail lines, and debug records on stderr unless `RUST_LOG` is set\n",
+        "  -h, --help          Print help\n",
+        "  -V, --version       Print version",
+    );
+
+    #[test]
     fn empty_invocation_remains_valid() {
         assert!(Cli::try_parse_from(["rift"]).is_ok());
     }
 
     #[tokio::test]
-    async fn empty_invocation_runs_no_command() {
+    async fn empty_invocation_prints_the_help_and_where_to_start() {
         let cli = Cli::try_parse_from(["rift"]).expect("empty invocation must parse");
-        let outcome = super::run(cli, None, 1_000, rift_tracing::OtlpExport::default())
-            .await
-            .expect("empty invocation must succeed");
-        assert!(outcome.is_none());
+        let outcome = super::run(
+            cli,
+            super::Output::plain(),
+            None,
+            1_000,
+            rift_tracing::OtlpExport::default(),
+            None,
+        )
+        .await
+        .expect("empty invocation must succeed");
+        let Some(super::CliOutcome::Help(help)) = outcome else {
+            panic!("an empty invocation prints the help: {outcome:?}");
+        };
+        // The help carries clap's styles; the writer strips them when color is off.
+        let printed: Vec<String> = super::style::Report::lines(&help, super::OutputStyle::plain())
+            .iter()
+            .map(|line| {
+                anstream::adapter::strip_str(&line.render(super::OutputStyle::plain())).to_string()
+            })
+            .collect();
+        assert!(
+            printed[0].contains("agentic development toolkit"),
+            "{printed:?}"
+        );
+        assert!(
+            printed.iter().any(|line| line.starts_with("Usage: rift")),
+            "{printed:?}"
+        );
+        assert_eq!(
+            printed.last().map(String::as_str),
+            Some("💡 Start with rift index sync --initial, then point your agent at rift mcp.")
+        );
     }
 
     #[test]
@@ -649,10 +971,11 @@ mod tests {
 
     #[test]
     fn update_outcome_prints_through_the_cli_outcome() {
-        let outcome = super::CliOutcome::Update(super::update::UpdateOutcome::Current(
-            semver::Version::new(0, 0, 11),
-        ));
-        let rendered = outcome.to_string();
+        use super::style::Report as _;
+
+        let outcome = super::update::UpdateOutcome::Current(semver::Version::new(0, 0, 11));
+        let lines = outcome.lines(super::OutputStyle::plain());
+        let rendered = lines[0].words();
         assert!(rendered.contains("latest version"), "{rendered}");
     }
 
@@ -1005,6 +1328,130 @@ mod tests {
         let rendered = error.rendered();
         assert_eq!(rendered.lines().count(), 1, "{rendered}");
         assert!(rendered.ends_with('\n'));
+    }
+
+    #[test]
+    fn a_terminal_reads_the_error_glyph_the_failure_role_and_muted_causes() {
+        let error = CliError::Server(
+            rift_error::errors::mcp::election_storage_failed()
+                .operation("publish lock document")
+                .path("/workspace/.rift/server.json")
+                .source(std::io::Error::other("the disk is full"))
+                .error(),
+        );
+        let terminal = super::OutputStyle {
+            color: true,
+            terminal: true,
+            ..super::OutputStyle::plain()
+        };
+        let lines: Vec<String> = error
+            .lines(terminal)
+            .iter()
+            .map(|line| line.render(terminal))
+            .collect();
+        assert!(
+            lines[0].starts_with("❌ rift: \u{1b}[1m\u{1b}[31merror[storage_failure]\u{1b}[0m: "),
+            "{lines:?}"
+        );
+        assert_eq!(lines[1], "\u{1b}[2m  caused by: the disk is full\u{1b}[0m");
+        let watched_without_color = super::OutputStyle {
+            terminal: true,
+            ..super::OutputStyle::plain()
+        };
+        assert!(
+            error.lines(watched_without_color)[0]
+                .render(watched_without_color)
+                .starts_with("❌ rift: error[storage_failure]: ")
+        );
+    }
+
+    #[test]
+    fn a_verbose_error_adds_its_registry_slug() {
+        let error = CliError::Server(
+            rift_error::errors::cli::server_stop_timed_out()
+                .waited(std::time::Duration::ZERO)
+                .error(),
+        );
+        let verbose = super::OutputStyle {
+            verbosity: super::Verbosity::Verbose,
+            ..super::OutputStyle::plain()
+        };
+        let lines = error.lines(verbose);
+        assert_eq!(
+            lines.last().map(|line| line.render(verbose)).as_deref(),
+            Some("  slug: rift.cli.server_stop_timed_out")
+        );
+        assert_eq!(error.lines(super::OutputStyle::plain()).len(), 1);
+    }
+
+    #[test]
+    fn a_server_failure_hints_at_its_error_records_on_a_terminal_alone() {
+        let error = CliError::Server(
+            rift_error::errors::cli::server_stop_timed_out()
+                .waited(std::time::Duration::ZERO)
+                .error(),
+        );
+        let terminal = super::OutputStyle {
+            terminal: true,
+            ..super::OutputStyle::plain()
+        };
+        let lines = error.lines(terminal);
+        assert_eq!(
+            lines.last().map(|line| line.render(terminal)).as_deref(),
+            Some("💡 rift server logs --level error --tail 20")
+        );
+        assert_eq!(error.lines(super::OutputStyle::plain()).len(), 1);
+    }
+
+    #[test]
+    fn a_json_error_names_the_command_code_slug_message_and_causes() {
+        let error = CliError::Server(
+            rift_error::errors::mcp::election_storage_failed()
+                .operation("publish lock document")
+                .path("/workspace/.rift/server.json")
+                .source(std::io::Error::other("the disk is full"))
+                .error(),
+        );
+        let document = serde_json::to_value(error.document("server stop")).expect("a document");
+        assert_eq!(document["command"], "server stop");
+        assert_eq!(document["error"]["code"], "storage_failure");
+        assert_eq!(document["error"]["slug"], error.slug());
+        assert_eq!(document["error"]["message"], error.to_string());
+        assert_eq!(
+            document["error"]["causes"],
+            serde_json::json!(["the disk is full"])
+        );
+    }
+
+    #[test]
+    fn global_flags_parse_before_and_after_the_command() {
+        let parsed = Cli::try_parse_from(["rift", "--json", "server", "status", "--color=never"])
+            .expect("global flags parse anywhere");
+        assert!(parsed.json);
+        assert_eq!(parsed.color, super::ColorChoice::Never);
+        assert_eq!(parsed.format(), super::Format::Json);
+        let quiet = Cli::try_parse_from(["rift", "index", "info", "-q"]).expect("quiet parses");
+        assert_eq!(quiet.verbosity(), super::Verbosity::Quiet);
+        let verbose = Cli::try_parse_from(["rift", "-v", "index", "info"]).expect("verbose parses");
+        assert_eq!(verbose.verbosity(), super::Verbosity::Verbose);
+        for arguments in [
+            ["rift", "-q", "-v", "index", "info"].as_slice(),
+            ["rift", "--color=sometimes", "index", "info"].as_slice(),
+        ] {
+            assert!(Cli::try_parse_from(arguments).is_err(), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn the_command_path_names_each_subcommand() {
+        let matches = super::cli_command()
+            .try_get_matches_from(["rift", "--json", "server", "status"])
+            .expect("matches");
+        assert_eq!(super::command_path(&matches), "server status");
+        let matches = super::cli_command()
+            .try_get_matches_from(["rift"])
+            .expect("matches");
+        assert_eq!(super::command_path(&matches), "");
     }
 
     #[test]

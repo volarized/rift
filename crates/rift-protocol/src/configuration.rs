@@ -628,8 +628,8 @@ pub const GLOBAL_SOURCE_BYTES_MAX: u64 = 64 << 20;
 pub const GLOBAL_SYMBOLS_DEFAULT: u16 = 10_000;
 /// Default original source units in one global edge page.
 pub const GLOBAL_SOURCES_DEFAULT: u16 = 10_000;
-/// Default subjects in one global edge request.
-pub const GLOBAL_SEEDS_DEFAULT: u16 = 64;
+/// Default symbol IDs one global edge request's `id` names.
+pub const GLOBAL_IDS_DEFAULT: u16 = 64;
 /// Default selected kinds in one global edge request.
 pub const GLOBAL_KINDS_DEFAULT: u16 = 16;
 /// Default edge projections in one global edge group.
@@ -709,9 +709,9 @@ pub struct GlobalConfiguration {
     /// Most original source units in one global edge page.
     #[schemars(range(min = 1))]
     pub max_sources: u64,
-    /// Most subjects in one global edge request.
+    /// Most symbol IDs one global edge request's `id` names.
     #[schemars(range(min = 1))]
-    pub max_seeds: u64,
+    pub max_ids: u64,
     /// Most selected kinds in one global edge request.
     #[schemars(range(min = 1))]
     pub max_kinds: u64,
@@ -744,7 +744,7 @@ impl Default for GlobalConfiguration {
             max_source: ByteSize::from_bytes(GLOBAL_SOURCE_BYTES_DEFAULT),
             max_symbols: u64::from(GLOBAL_SYMBOLS_DEFAULT),
             max_sources: u64::from(GLOBAL_SOURCES_DEFAULT),
-            max_seeds: u64::from(GLOBAL_SEEDS_DEFAULT),
+            max_ids: u64::from(GLOBAL_IDS_DEFAULT),
             max_kinds: u64::from(GLOBAL_KINDS_DEFAULT),
             max_edges: u64::from(GLOBAL_EDGES_DEFAULT),
             max_occurrences: u64::from(GLOBAL_OCCURRENCES_DEFAULT),
@@ -802,7 +802,7 @@ impl GlobalConfiguration {
             ),
             ("global.max_symbols", self.max_symbols, 1, u64::MAX),
             ("global.max_sources", self.max_sources, 1, u64::MAX),
-            ("global.max_seeds", self.max_seeds, 1, u64::MAX),
+            ("global.max_ids", self.max_ids, 1, u64::MAX),
             ("global.max_kinds", self.max_kinds, 1, u64::MAX),
             ("global.max_edges", self.max_edges, 1, u64::MAX),
             ("global.max_occurrences", self.max_occurrences, 1, u64::MAX),

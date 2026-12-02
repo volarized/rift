@@ -147,7 +147,7 @@ fn singleton_facets_match_the_full_declaration_directory() -> TestResult {
     );
     assert!(reads.index.exact_relative_singleton(&property).is_none());
     let mut params = rift_protocol::read::FacetsParams {
-        symbol: id,
+        symbol: rift_protocol::symbol_read::SymbolIds::one(id),
         registry: None,
         revision: None,
         page: 1,

@@ -650,7 +650,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     let source = &local_json["declarations"][0]["source"];
     assert!(source.is_object(), "{local}");
     assert_eq!(
-        source, &queries["symbol-facets"]["json"]["declarations"][0]["source"],
+        source, &queries["symbol-facets"]["json"]["symbols"][0]["declarations"][0]["source"],
         "{local}"
     );
     assert_eq!(
@@ -712,7 +712,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     );
     assert!(!facet.contains("visibility_modifier"), "{facets}");
     assert!(
-        facets["json"]["declarations"][0]["syntax"].is_array(),
+        facets["json"]["symbols"][0]["declarations"][0]["syntax"].is_array(),
         "{facets}"
     );
     let invalid = &queries["malformed-symbol"];

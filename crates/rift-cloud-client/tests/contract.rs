@@ -186,9 +186,9 @@ fn bound_and_shared_schema_changes_fail_validation() -> TestResult {
     assert_invalid(&document, "ExactSymbolResult/found/declarations/maxItems")?;
 
     let mut document = contract();
-    document["components"]["schemas"]["ExactSymbolParams"]["properties"]["max_results"]["maximum"] =
+    document["components"]["schemas"]["ExactSymbolsParams"]["properties"]["max_results"]["maximum"] =
         json!(200);
-    assert_invalid(&document, "ExactSymbolParams/max_results/maximum")?;
+    assert_invalid(&document, "ExactSymbolsParams/max_results/maximum")?;
 
     let mut document = contract();
     document["components"]["schemas"]["PackagePatternRequest"]["properties"]["pattern"]["maxLength"] =
@@ -263,7 +263,7 @@ fn the_facets_page_bounds_are_the_ones_the_client_enforces() -> TestResult {
 
     let mut document = contract();
     document["paths"]["/v1/facets"]["post"]["requestBody"]["content"]["application/json"]["schema"] =
-        json!({"$ref": "#/components/schemas/ExactSymbolParams"});
+        json!({"$ref": "#/components/schemas/ExactSymbolsParams"});
     assert_invalid(&document, "POST /v1/facets request must use FacetsParams")?;
 
     let mut document = contract();
@@ -319,7 +319,7 @@ fn every_contract_example_validates_against_its_schema() -> TestResult {
     let mut checked = 0_usize;
     validate_examples(&document, components, &mut checked)?;
     assert_eq!(
-        checked, 23,
+        checked, 25,
         "each request and success response carries an example"
     );
     Ok(())
@@ -331,7 +331,7 @@ fn every_contract_response_example_decodes_through_generated_types() -> TestResu
     let mut checked = 0_usize;
     decode_examples(&document, &mut checked)?;
     assert_eq!(
-        checked, 13,
+        checked, 14,
         "each success response carries a generated response type"
     );
     Ok(())
@@ -445,12 +445,17 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
                 PackageSearchCandidate::try_from(item)?;
             }
         }
-        "#/components/schemas/ExactSymbolResult" => {
+        "#/components/schemas/ExactSymbolsResult" => {
             let result =
-                serde_json::from_value::<rift_protocol::symbol_read::ExactSymbolResult>(value)?;
+                serde_json::from_value::<rift_protocol::symbol_read::ExactSymbolsResult>(value)?;
             let identity =
                 rift_protocol::read::SymbolId::parse("rift://symbol/cargo/itoa/rust/itoa#Buffer")?;
-            assert!(result.is_valid_for(&identity));
+            assert!(
+                result
+                    .symbols
+                    .iter()
+                    .all(|entry| entry.is_valid_for(&identity))
+            );
         }
         "#/components/schemas/EdgeSearchPage" => {
             let page: rift_protocol::edge_read::EdgeSearchPage = serde_json::from_value(value)?;
@@ -474,11 +479,18 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
             serde_json::from_value::<PackagePatternPage>(value)?;
         }
         "#/components/schemas/FacetsResult" => {
+            use rift_protocol::read::FacetsEntry;
+
             let result = serde_json::from_value::<rift_protocol::read::FacetsResult>(value)?;
             assert!(
                 result
-                    .declarations
+                    .symbols
                     .iter()
+                    .filter_map(|entry| match entry {
+                        FacetsEntry::Read(facets) => Some(facets),
+                        FacetsEntry::Unavailable(_) => None,
+                    })
+                    .flat_map(|symbol| &symbol.declarations)
                     .flat_map(|declaration| &declaration.syntax)
                     .all(|syntax_element| !syntax_element.unit.is_project())
             );
@@ -491,7 +503,7 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
         | "#/components/schemas/EdgeSearchRequest"
         | "#/components/schemas/FlowsParams"
         | "#/components/schemas/PackagePatternRequest"
-        | "#/components/schemas/ExactSymbolParams"
+        | "#/components/schemas/ExactSymbolsParams"
         | "#/components/schemas/FacetsParams"
         | "#/components/schemas/FindDeclarationsParams" => return Ok(false),
         other => return Err(format!("contract example names no generated type: {other}").into()),
@@ -606,44 +618,30 @@ fn exact_symbol_contract_rejects_name_selectors_and_legacy_pages() -> TestResult
     let mut document = contract();
     document["paths"]["/v1/symbols"]["post"]["requestBody"]["content"]["application/json"]["schema"] =
         json!({"$ref": "#/components/schemas/PackageSymbolRequest"});
-    assert_invalid(&document, "request must use ExactSymbolParams")?;
+    assert_invalid(&document, "request must use ExactSymbolsParams")?;
 
     let mut document = contract();
     document["paths"]["/v1/symbols"]["post"]["parameters"] =
         json!([{"$ref": "#/components/parameters/Limit"}]);
     assert_invalid(&document, "must not declare query selectors")?;
 
-    for status in ["200", "404", "503"] {
-        let mut document = contract();
-        document["paths"]["/v1/symbols"]["post"]["responses"][status]["content"]["application/json"]
-            ["schema"] = json!({"$ref": "#/components/schemas/PackageSymbolPage"});
-        assert_invalid(
-            &document,
-            &format!("{status} response must use ExactSymbolResult"),
-        )?;
-    }
+    let mut document = contract();
+    document["paths"]["/v1/symbols"]["post"]["responses"]["200"]["content"]["application/json"]["schema"] =
+        json!({"$ref": "#/components/schemas/PackageSymbolPage"});
+    assert_invalid(&document, "200 response must use ExactSymbolsResult")?;
     Ok(())
 }
 
 #[test]
-fn exact_symbol_contract_requires_typed_miss_and_unavailability() -> TestResult {
+fn exact_symbol_contract_answers_each_outcome_in_the_list() -> TestResult {
     let mut document = contract();
-    document["paths"]["/v1/symbols"]["post"]["responses"]
-        .as_object_mut()
-        .ok_or("responses must be an object")?
-        .remove("404");
+    document["paths"]["/v1/symbols"]["post"]["responses"]["404"] =
+        document["paths"]["/v1/symbols"]["post"]["responses"]["503"].clone();
     assert_invalid(&document, "response statuses differ")?;
 
     let mut document = contract();
-    document["paths"]["/v1/symbols"]["post"]["responses"]["503"]["content"]
-        .as_object_mut()
-        .ok_or("response content must be an object")?
-        .remove("application/json");
-    assert_invalid(&document, "must declare typed outcomes and problem details")?;
-
-    let mut document = contract();
-    document["components"]["schemas"]["ExactSymbolParams"]["required"] = json!([]);
-    assert_invalid(&document, "shared schema `ExactSymbolParams` differs")?;
+    document["components"]["schemas"]["ExactSymbolsParams"]["required"] = json!([]);
+    assert_invalid(&document, "shared schema `ExactSymbolsParams` differs")?;
 
     let mut document = contract();
     document["components"]["schemas"]["ExactSymbolResult"]["oneOf"]

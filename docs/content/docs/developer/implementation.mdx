@@ -45,7 +45,7 @@ implemented as `rift mcp` and `rift server`.
 agent over the stdio transport and forwards each request to the workspace's `rift server` over
 Streamable HTTP. The process holds no state of its own - state lives in the `rift server`. To
 reach the workspace's server it checks the server lock file -
-[`ServerLock`](/docs/developer/protocol/reference#ServerLock) at `.rift/server.json` - and starts a
+`ServerLock` at `.rift/server.json` - and starts a
 server when no live one stands behind it.
 
 A server that `rift mcp` or `rift server start` starts exits when its claim on `.rift/server.lock`
@@ -349,7 +349,8 @@ The watcher can report that `.gitignore` write after the read's capture already 
 report asks for the whole workspace, so it supersedes the rebuild the read asked for, and the
 read captures again: a capture that matches its previous one waits for the next rebuild, and only
 a capture that differs answers from the published index. The server logs `stale_index` for that
-read.
+read. When the warning names the same revision for the index and the captured tree, only the
+configuration file moved.
 
 A rebuild that is still running asks the same question publication asks, between files and at
 each phase boundary: whether a later observation asks for the whole workspace, or names a path
@@ -478,7 +479,7 @@ each larger part of the files would build them again for the files already publi
 publication owns its map, source catalog, configuration, and preparation counts.
 
 `search` and `symbols` use the declarations already prepared. The server logs
-[`local_index_preparing`](/docs/developer/protocol/mcp#reads) until the selected local scope is
+[`local_index_preparing`](/docs/mcp#reads) until the selected local scope is
 complete, including for an exact read that already found a declaration. A `facets` read refuses
 while source preparation is incomplete.
 
@@ -492,7 +493,7 @@ the path-independent syntax facts, and the index releases them when it takes the
 read parses the captured bytes again under the same provider and syntax bounds, once per file per
 answer, and groups the syntax structure by declaration.
 
-The [`rift://map`](/docs/developer/protocol/mcp#resource-map) resource reads the published map.
+The [`rift://map`](/docs/mcp#resource-map) resource reads the published map.
 It carries the index revision and the effective language settings and counts from that publication.
 
 The process-owned content cache holds weak references to captured bytes and path-independent
@@ -611,8 +612,8 @@ its stamp names what else derived them: the analyzer manifest, the corpus shape,
 index-owned configuration. Every write compares before it writes. A rebuild that named the files it read
 deletes those paths' rows and inserts their new ones. A rebuild that read the whole workspace,
 startup included, compares every file it holds with the recorded keys and writes only the files
-whose key moved or that one side lacks, so a restart over an unchanged tree writes the stamp and
-nothing else. A store stamped by another analyzer revision or configuration keeps
+whose key moved or that one side lacks. When every file key matches, a restart writes only the
+stamp. A store stamped by another analyzer revision or configuration keeps
 nothing: the write clears it first. An unrelated binary change keeps compatible rows.
 
 The write runs behind the publication: the rebuilt index becomes current first, and the lexical
@@ -1094,12 +1095,18 @@ nothing. The process readings go through `sysinfo`:
 A value the platform does not report stays absent and is never recorded as zero.
 
 Retained cache entries report `cache.entry.count` by `cache.name`: `WorkspaceContentCache`,
-`symbol_documents`, and `prepared_resolution`, plus the global client's `CachedCapabilities`,
+`symbol_documents`, and `prepared_resolution`, plus the global client's `CachedContext`,
 `CachedResolution`, and `CachedFailure`. Each observation follows its owner, so clones share
 one reading and the last owner removes it. A global client slot retains at most one entry.
 
 Independent owners with identical labels contribute to one sum per collection. Expiry stops
 reuse but leaves the retained entry counted until replacement, clearing, or drop.
+
+`rift index sync` counts what it publishes: `index.symbols` and `index.edges` once the source
+analysis is ready, `index.pages` once the documentation pages are written, and
+`history.revisions` for each Git revision it analyzes and writes. The command reads these
+counters in its own process every 100 ms and shows them on its stage lines, so the terminal and
+an OTLP collector read one instrument.
 
 The Tokio readings load the counters of Tokio's stable `RuntimeMetrics` for the runtime that
 installed the subscriber: `tokio.runtime.worker.count`, `tokio.runtime.task.count`,

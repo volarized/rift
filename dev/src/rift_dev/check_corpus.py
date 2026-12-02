@@ -1251,7 +1251,7 @@ class Corpus:
         """Require the symbol read of `identity` to list the sampled declaration's item."""
         arguments: JsonObject = {"symbol": identity}
         for _ in range(FACET_PAGES_MAX):
-            answer = await client.call("facets", arguments)
+            answer = only_symbol(await client.call("facets", arguments))
             require(
                 answer.get("symbol") == identity,
                 f"a symbol read named another symbol: {identity}",

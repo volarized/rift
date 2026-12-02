@@ -152,6 +152,87 @@ pub struct ExactSymbolParams {
     pub page: u64,
 }
 
+/// Reads one exact logical symbol, or each of a list, by canonical address at one revision:
+/// the request `/v1/symbols` answers.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("rift:since" = "v0.0.109"))]
+#[schemars(extend("examples" = [
+    {
+        "id": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+        "registry": "crates.io",
+        "revision": "rift://revision/cargo/crates.io/itoa@1.0.18"
+    },
+    {
+        "id": [
+            "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+            "rift://symbol/cargo/itoa/rust/itoa#Integer"
+        ],
+        "registry": "crates.io",
+        "revision": "rift://revision/cargo/crates.io/itoa@1.0.18"
+    }
+]))]
+pub struct ExactSymbolsParams {
+    /// Canonical symbol address, or a list of distinct addresses. The answer holds one entry
+    /// per address, in request order.
+    pub id: SymbolIds,
+    /// Selects the defining registry of each package symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<Registry>,
+    /// Requested projections. Omitted requests none.
+    #[serde(default, skip_serializing_if = "SymbolInclude::is_empty")]
+    pub include: SymbolInclude,
+    /// The release to read, of the owner of every `id`. Omitted reads each symbol at the newest
+    /// collected release of its owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+    /// Declarations per page of each entry, at most 10,000.
+    #[serde(default = "default_max_results")]
+    #[schemars(range(min = 1_u64, max = SYMBOL_MAX_RESULTS))]
+    pub max_results: u64,
+    /// The 1-based page of each entry's declarations.
+    #[serde(default = "default_page")]
+    #[schemars(range(min = 1_u64))]
+    pub page: u64,
+}
+
+impl ExactSymbolsParams {
+    /// The read of the one symbol `id` of this request.
+    #[must_use]
+    pub fn exact(&self, id: &SymbolId) -> ExactSymbolParams {
+        ExactSymbolParams {
+            id: id.clone(),
+            registry: self.registry.clone(),
+            include: self.include,
+            revision: self.revision.clone(),
+            max_results: self.max_results,
+            page: self.page,
+        }
+    }
+}
+
+impl From<ExactSymbolParams> for ExactSymbolsParams {
+    fn from(request: ExactSymbolParams) -> Self {
+        Self {
+            id: SymbolIds::one(request.id),
+            registry: request.registry,
+            include: request.include,
+            revision: request.revision,
+            max_results: request.max_results,
+            page: request.page,
+        }
+    }
+}
+
+/// One exact answer per requested address, in request order.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExactSymbolsResult {
+    /// The answer for each requested address, in request order.
+    #[schemars(length(min = 1, max = SYMBOL_IDS_MAX))]
+    pub symbols: Vec<ExactSymbolResult>,
+}
+
 pub(crate) fn deserialize_symbol_id<'de, D>(deserializer: D) -> Result<SymbolId, D::Error>
 where
     D: serde::Deserializer<'de>,

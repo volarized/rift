@@ -414,13 +414,10 @@ fn operation_response(
     }
     if path.ends_with("/symbols") {
         if let OperationFixture::ExactSymbol(value) = mode {
-            let mut response = json_response(&declaration_page(value.clone(), request_body), None);
-            *response.status_mut() = match value["outcome"].as_str() {
-                Some("missing") => StatusCode::NOT_FOUND,
-                Some("unavailable") => StatusCode::SERVICE_UNAVAILABLE,
-                _ => StatusCode::OK,
-            };
-            return response;
+            return json_response(
+                &facets_list(declaration_page(value.clone(), request_body)),
+                None,
+            );
         }
         return operation_symbol_response(mode, request_body);
     }
@@ -438,20 +435,25 @@ fn operation_response(
                 problem_response(StatusCode::NOT_FOUND)
             }
             OperationFixture::Facets(value, status) => {
-                let mut response =
-                    json_response(&declaration_page(value.clone(), request_body), None);
+                let mut response = json_response(
+                    &facets_list(declaration_page(value.clone(), request_body)),
+                    None,
+                );
                 *response.status_mut() = *status;
                 response
             }
             OperationFixture::CollectionBounds { source_bytes, .. } => json_response(
-                &declaration_page(
+                &facets_list(declaration_page(
                     facets::single_syntax_element_response_json(*source_bytes),
                     request_body,
-                ),
+                )),
                 None,
             ),
             _ => json_response(
-                &declaration_page(facets::facets_response_json(), request_body),
+                &facets_list(declaration_page(
+                    facets::facets_response_json(),
+                    request_body,
+                )),
                 None,
             ),
         };
@@ -486,6 +488,11 @@ fn operation_pattern_response(
 
 /// The `page_limit_max` the pattern fixture advertises, below the client's own bound.
 const PATTERN_PAGE_LIMIT_ADVERTISED: i64 = 200;
+
+/// A `/v1/facets` or `/v1/symbols` answer holding the entry of the one requested symbol.
+fn facets_list(symbol: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "symbols": serde_json::Value::Array(vec![symbol]) })
+}
 
 /// Whether a request body names `field`: a pattern request on `/v1/search`, a positions
 /// request on `/v1/facets`.
@@ -633,11 +640,11 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
 fn operation_edge_capabilities(mode: &OperationFixture) -> serde_json::Value {
     let mut operations = serde_json::json!([
         {"direction":"out","kinds":["calls"],"bounds":{
-            "max_seeds":64,"max_kinds":16,"max_edges":1000,
+            "max_ids":64,"max_kinds":16,"max_edges":1000,
             "max_occurrences":1000,"max_symbols":10000,"max_sources":10000
         }},
         {"direction":"in","kinds":["references"],"bounds":{
-            "max_seeds":64,"max_kinds":16,"max_edges":1000,
+            "max_ids":64,"max_kinds":16,"max_edges":1000,
             "max_occurrences":1000,"max_symbols":10000,"max_sources":10000
         }}
     ]);
@@ -825,7 +832,7 @@ fn operation_symbol_response(mode: &OperationFixture, request_body: &[u8]) -> Re
         | OperationFixture::DocumentationBounds { symbols, .. } => symbols.clone(),
         _ => symbol_result_json("demo", "first"),
     };
-    json_response(&declaration_page(value, request_body), None)
+    json_response(&facets_list(declaration_page(value, request_body)), None)
 }
 
 fn query_page(query: Option<&str>) -> Option<&str> {
@@ -1342,7 +1349,7 @@ async fn test_documentation_request_requires_advertised_capability() {
     symbol.include.documentation = true;
     let (server, client) = operation_client(OperationFixture::Valid).await;
     let error = client
-        .symbols(&symbol)
+        .symbol(&symbol)
         .await
         .expect_err("documentation capability");
     assert_registered_field(&error, "rift.client.configuration_invalid", "feature");
@@ -1788,7 +1795,7 @@ async fn operation_failure(
             .search_packages(&search_request(), OPERATION_PAGE_LIMIT, 1)
             .await
             .err(),
-        Endpoint::Symbols => client.symbols(&symbol_request()).await.err(),
+        Endpoint::Symbols => client.symbol(&symbol_request()).await.err(),
         Endpoint::Edges => client
             .edge_page(&edges::request(), OPERATION_PAGE_LIMIT)
             .await
@@ -2450,7 +2457,7 @@ async fn canonical_symbol_response_with_bounds(
     let mut config = server.config();
     config.max_source = configured_source_bytes_max;
     let client = GlobalClient::new(config).expect("canonical client");
-    client.symbols(request).await
+    client.symbol(request).await
 }
 
 async fn operation_client(mode: OperationFixture) -> (FixtureServer, GlobalClient) {
@@ -2603,7 +2610,7 @@ async fn exact_symbol_request_carries_one_immutable_id_and_no_query_selectors() 
     ] {
         let (server, client) = operation_client(OperationFixture::ExactSymbol(answer)).await;
         assert!(matches!(
-            client.symbols(&request).await.expect("typed exact outcome"),
+            client.symbol(&request).await.expect("typed exact outcome"),
             ExactSymbolResult::Found { .. }
                 | ExactSymbolResult::Missing { .. }
                 | ExactSymbolResult::Unavailable { .. }
@@ -2720,7 +2727,7 @@ async fn test_fixture_search_and_symbol_pages() {
             .await
             .is_ok()
     );
-    assert!(client.symbols(&symbol_request()).await.is_ok());
+    assert!(client.symbol(&symbol_request()).await.is_ok());
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
         Some("/rift/rest/v1/symbols")
@@ -2765,7 +2772,7 @@ async fn test_fixture_page_assembly_handles_page_and_revisions() {
 
     let (server, client) = operation_client(OperationFixture::Valid).await;
     let result = client
-        .symbols(&symbol_request())
+        .symbol(&symbol_request())
         .await
         .expect("canonical result");
     assert!(
@@ -2966,7 +2973,7 @@ async fn test_symbol_lookup_keeps_original_names() {
     let mut request = symbol_request();
     request.id.0 = format!(" \t{}\n ", request.id.0);
     let (server, client) = operation_client(OperationFixture::Valid).await;
-    assert!(client.symbols(&request).await.is_err());
+    assert!(client.symbol(&request).await.is_err());
     assert_eq!(server.state.requests.load(Ordering::SeqCst), 0);
 }
 
@@ -3133,7 +3140,7 @@ async fn test_fixture_enforces_active_server_bounds() {
     let mut search_page = search_page_json("demo", None, "analyzer-v2", "first");
     numbered_page(&mut search_page, Some("page=1&max_results=2"), 1);
     let search_page = search_page.to_string();
-    let symbol_page = symbol_result_json("demo", "first").to_string();
+    let symbol_page = facets_list(symbol_result_json("demo", "first")).to_string();
     for (endpoint, page) in [
         (crate::contract::Endpoint::Search, search_page),
         (crate::contract::Endpoint::Symbols, symbol_page),
@@ -3202,15 +3209,16 @@ fn generated_read_warning_preserves_bound_and_source_evidence() {
 
 #[test]
 fn generated_exact_symbol_shapes_keep_shared_requests_and_typed_outcomes() {
-    use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult};
+    use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, ExactSymbolsParams};
     const ID: &str = "rift://symbol/cargo/tokio/rust/tokio#Beacon";
     let request: ExactSymbolParams = serde_json::from_value(json!({
         "id": ID, "include": {"history": true, "documentation": true}, "max_results": 5,
     }))
     .expect("shared request");
-    let wire = serde_json::to_value(&request).expect("shared request encoding");
-    let generated = crate::generated::ExactSymbolParams {
-        id: request.id.as_str().to_owned(),
+    let wire = serde_json::to_value(ExactSymbolsParams::from(request.clone()))
+        .expect("shared request encoding");
+    let generated = crate::generated::ExactSymbolsParams {
+        id: crate::generated::ExactSymbolsParamsId::SymbolIdentity(request.id.as_str().to_owned()),
         include: Some(crate::generated::SymbolInclude {
             documentation: Some(true),
             history: Some(true),
@@ -3224,7 +3232,10 @@ fn generated_exact_symbol_shapes_keep_shared_requests_and_typed_outcomes() {
         serde_json::to_value(&generated).expect("generated request wire"),
         wire
     );
-    assert_eq!(generated.id, request.id.as_str());
+    assert_eq!(
+        generated.id,
+        crate::generated::ExactSymbolsParamsId::SymbolIdentity(request.id.as_str().to_owned())
+    );
     assert_eq!(generated.max_results, Some(5));
     assert_eq!(
         generated.include,

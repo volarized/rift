@@ -126,7 +126,7 @@ pub(super) fn validate_complete(
         .iter()
         .map(|source| (&source.unit, source))
         .collect::<BTreeMap<_, _>>();
-    for seed in &request.edges.seeds {
+    for seed in &request.edges.id {
         require_symbol(seed, &symbols)?;
     }
     for group in &page.groups {

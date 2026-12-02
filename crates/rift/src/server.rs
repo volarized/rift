@@ -9,12 +9,12 @@
 //! [`rift_mcp::probe`] and, when stopping, the original process handle.
 //! The election module itself never polls.
 
-use std::fmt;
 use std::io;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
+use crate::style::{Format, Glyph, Output, OutputStyle, Report, StatusLine, Stream};
 use rift_error::{ErrorContext, RiftError, errors};
 use rift_mcp::{
     PRESENCE_POLL_INTERVAL, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX, ServerPresence,
@@ -91,8 +91,7 @@ const LOG_FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// The form `--tail` accepts, named in every refusal.
 const TAIL_COUNT_EXPECTED: &str = "`all`, or a positive integer such as `20`";
 /// What a workspace holding no recorded diagnostics prints on stderr.
-const NO_RECORDED_LOGS: &str = "💤 no server diagnostics recorded for this workspace yet; \
-                                start one with `rift server start`";
+const NO_RECORDED_LOGS: &str = "no server diagnostics recorded for this workspace yet";
 fn stop_timeout(process: ProcessExit, holder: &ServerLock) -> Result<(), RiftError> {
     let mut builder = errors::cli::server_stop_timed_out()
         .waited(STOP_WAIT_MAX)
@@ -329,7 +328,8 @@ fn start_mode(foreground: bool) -> StartMode {
 }
 
 /// What a completed server command prints.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
 pub(super) enum ServerOutcome {
     /// A server now serves the workspace at the contained address.
     Listening { port: u16, pid: u32 },
@@ -341,8 +341,10 @@ pub(super) enum ServerOutcome {
     Starting { pid: Option<u32> },
     /// The serving server was stopped.
     Stopped,
-    /// No server was serving the workspace.
+    /// A status found no server serving the workspace.
     NotRunning,
+    /// A stop found no server serving the workspace.
+    NothingToStop,
     /// A probe found the workspace's server serving at the contained
     /// address, built at the contained version.
     Serving {
@@ -351,8 +353,101 @@ pub(super) enum ServerOutcome {
         version: String,
     },
     /// Lock state exists but names no live server; the next starter
-    /// replaces it. Carries the probe's reason as one phrase.
-    Stale { reason: String },
+    /// replaces it. Carries why the probe found it stale.
+    Stale { reason: StaleCause },
+    /// A restart: what its stop and its start each reported.
+    Restarted {
+        stopped: Box<ServerOutcome>,
+        started: Box<ServerOutcome>,
+    },
+}
+
+/// The loopback address a listening line names.
+fn address(port: u16) -> String {
+    format!("127.0.0.1:{port}")
+}
+
+/// The sentence of a start that outlasted its window.
+const STARTING_TEXT: &str = ": it is indexing the workspace, and `rift server status` shows it \
+                             listening once the index is built";
+
+impl Report for ServerOutcome {
+    #[expect(
+        clippy::only_used_in_recursion,
+        reason = "the trait hands every outcome the style; server lines read none"
+    )]
+    fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
+        match self {
+            Self::Listening { port, pid } => vec![
+                StatusLine::new(Glyph::Start)
+                    .text("rift server listening on ")
+                    .value(address(*port))
+                    .text(" (pid ")
+                    .value(pid.to_string())
+                    .text(")"),
+            ],
+            Self::AlreadyListening { port, pid } => vec![
+                StatusLine::new(Glyph::Ok)
+                    .text("rift server already listening on ")
+                    .value(address(*port))
+                    .text(" (pid ")
+                    .value(pid.to_string())
+                    .text(")"),
+            ],
+            Self::Starting { pid: Some(pid) } => vec![
+                StatusLine::new(Glyph::Wait)
+                    .text("rift server starting (pid ")
+                    .value(pid.to_string())
+                    .text(")")
+                    .text(STARTING_TEXT),
+            ],
+            Self::Starting { pid: None } => vec![
+                StatusLine::new(Glyph::Wait)
+                    .text("rift server starting")
+                    .text(STARTING_TEXT),
+            ],
+            Self::Stopped => vec![StatusLine::new(Glyph::Stop).text("rift server stopped")],
+            Self::NotRunning => vec![
+                StatusLine::new(Glyph::Idle).text("no rift server is running for this workspace"),
+                StatusLine::new(Glyph::Hint)
+                    .command("rift server start")
+                    .text(" starts one; ")
+                    .command("rift mcp")
+                    .text(" starts one on its first request."),
+            ],
+            Self::NothingToStop => vec![
+                StatusLine::new(Glyph::Idle).text("no rift server is running for this workspace"),
+            ],
+            Self::Serving { port, pid, version } => vec![
+                StatusLine::new(Glyph::Ok)
+                    .text("rift server listening on ")
+                    .value(address(*port))
+                    .text(" (pid ")
+                    .value(pid.to_string())
+                    .text(", ")
+                    .value(format!("v{version}"))
+                    .text(")"),
+            ],
+            Self::Stale { reason } => vec![
+                StatusLine::new(Glyph::Clean)
+                    .text("found a stale ")
+                    .value(".rift/server.json")
+                    .text(format!(
+                        " ({}); the next rift mcp or rift server start replaces it",
+                        reason.phrase()
+                    )),
+            ],
+            Self::Restarted { stopped, started } => {
+                let mut lines = stopped.lines(style);
+                lines.extend(started.lines(style));
+                lines
+            }
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or_default()
+    }
 }
 
 /// Result and elapsed time for one provider shutdown phase.
@@ -360,44 +455,6 @@ pub(super) enum ServerOutcome {
 struct ExportPhaseReport {
     result: Result<(), rift_tracing::ExportShutdownError>,
     elapsed: Duration,
-}
-
-impl fmt::Display for ServerOutcome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Listening { port, pid } => {
-                write!(
-                    formatter,
-                    "🚀 rift server listening on 127.0.0.1:{port} (pid {pid})"
-                )
-            }
-            Self::AlreadyListening { port, pid } => write!(
-                formatter,
-                "✅ rift server already listening on 127.0.0.1:{port} (pid {pid})"
-            ),
-            Self::Starting { pid: Some(pid) } => write!(
-                formatter,
-                "⏳ rift server starting (pid {pid}): it is indexing the workspace, and \
-                 `rift server status` shows it listening once the index is built"
-            ),
-            Self::Starting { pid: None } => formatter.write_str(
-                "⏳ rift server starting: it is indexing the workspace, and `rift server status` \
-                 shows it listening once the index is built",
-            ),
-            Self::Stopped => formatter.write_str("🛑 rift server stopped"),
-            Self::NotRunning => {
-                formatter.write_str("💤 no rift server is running for this workspace")
-            }
-            Self::Serving { port, pid, version } => write!(
-                formatter,
-                "✅ rift server listening on 127.0.0.1:{port} (pid {pid}, v{version})"
-            ),
-            Self::Stale { reason } => write!(
-                formatter,
-                "🧹 found a stale .rift/server.json ({reason}); the next rift mcp or rift server start replaces it"
-            ),
-        }
-    }
 }
 
 /// Runs one `rift server` command against the current directory's
@@ -415,6 +472,7 @@ pub(super) async fn run(
     drain: Option<LogDrain>,
     retention_records: u64,
     export: rift_tracing::OtlpExport,
+    output: &Output,
 ) -> Result<Option<ServerOutcome>, RiftError> {
     let root = Path::new(".");
     match command {
@@ -423,9 +481,12 @@ pub(super) async fn run(
             repository,
             auth,
         } => match start_mode(foreground) {
-            StartMode::Detached => start_detached(root, STOP_POLL_ATTEMPT_COUNT)
-                .await
-                .map(Some),
+            StartMode::Detached => {
+                let _spinner = output.spinner(&starting_line());
+                start_detached(root, STOP_POLL_ATTEMPT_COUNT)
+                    .await
+                    .map(Some)
+            }
             StartMode::Foreground => serve_foreground(
                 root,
                 drain,
@@ -433,6 +494,7 @@ pub(super) async fn run(
                 token_check(auth),
                 repository,
                 export,
+                output,
             )
             .await
             .map(|()| None),
@@ -446,7 +508,7 @@ pub(super) async fn run(
                 stop(root, STOP_POLL_ATTEMPT_COUNT).await.map(Some)
             }
         }
-        ServerCommand::Restart => restart(root).await.map(Some),
+        ServerCommand::Restart => restart(root, output).await.map(Some),
         ServerCommand::Status { repository } => Ok(Some(if repository {
             repository_status(root)
         } else {
@@ -462,7 +524,7 @@ pub(super) async fn run(
         } => {
             let window = LogsWindow { since, until };
             let query = logs_query(tail, window, level, component.as_deref());
-            print_logs(root, &query, tail, &logs_mode(follow))
+            print_logs(root, &query, tail, &logs_mode(follow), output)
                 .await
                 .map(|()| None)
         }
@@ -482,7 +544,7 @@ fn status(root: &Path) -> ServerOutcome {
         },
         ServerPresence::Starting => ServerOutcome::Starting { pid: None },
         ServerPresence::Stale(reason) => ServerOutcome::Stale {
-            reason: stale_reason_phrase(&reason),
+            reason: StaleCause::from(&reason),
         },
         ServerPresence::Absent => ServerOutcome::NotRunning,
     }
@@ -507,7 +569,7 @@ fn repository_status(root: &Path) -> ServerOutcome {
         },
         ServerPresence::Starting => ServerOutcome::Starting { pid: None },
         ServerPresence::Stale(reason) => ServerOutcome::Stale {
-            reason: stale_reason_phrase(&reason),
+            reason: StaleCause::from(&reason),
         },
         ServerPresence::Absent => ServerOutcome::NotRunning,
     }
@@ -515,7 +577,7 @@ fn repository_status(root: &Path) -> ServerOutcome {
 
 async fn stop_repository(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftError> {
     let Some(state_directory) = repository_state_directory(root) else {
-        return Ok(ServerOutcome::NotRunning);
+        return Ok(ServerOutcome::NothingToStop);
     };
     let lock = match rift_mcp::probe_state_directory(&state_directory) {
         ServerPresence::Serving(lock) => *lock,
@@ -524,7 +586,9 @@ async fn stop_repository(root: &Path, attempt_count: u32) -> Result<ServerOutcom
             await_repository_election_released(&state_directory, pid, attempt_count).await?;
             return Ok(ServerOutcome::Stopped);
         }
-        ServerPresence::Stale(_) | ServerPresence::Absent => return Ok(ServerOutcome::NotRunning),
+        ServerPresence::Stale(_) | ServerPresence::Absent => {
+            return Ok(ServerOutcome::NothingToStop);
+        }
     };
     let process = ProcessExit::open(lock.pid);
     request_stop(&lock).await?;
@@ -573,17 +637,54 @@ async fn await_repository_stopped(
 }
 
 /// The probe's stale classification as one operator-facing phrase.
-fn stale_reason_phrase(reason: &StaleReason) -> String {
-    match reason {
-        StaleReason::DocumentUnreadable => "the document could not be read".to_owned(),
-        StaleReason::DocumentMalformed => "the document is malformed".to_owned(),
-        StaleReason::DocumentInvalid(_) => "the document breaks the lock contract".to_owned(),
-        StaleReason::ElectionUnheld => "no process holds the election lock".to_owned(),
-        StaleReason::ElectionUnobservable => {
-            "the election lock state could not be observed".to_owned()
+/// Why a probe found the workspace's lock state stale, as `--json` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub(crate) enum StaleCause {
+    /// `server.json` exists but could not be read.
+    DocumentUnreadable,
+    /// `server.json` is not a JSON document in the lock's shape.
+    DocumentMalformed,
+    /// `server.json` parsed but breaks the lock contract.
+    DocumentInvalid,
+    /// The document validates but no process holds the election lock.
+    ElectionUnheld,
+    /// The election file exists but its lock state could not be observed.
+    ElectionUnobservable,
+    /// The holder no longer answers its port and is shutting down.
+    PortUnreachable {
+        /// The pid the document recorded.
+        pid: u32,
+    },
+}
+
+impl From<&StaleReason> for StaleCause {
+    fn from(reason: &StaleReason) -> Self {
+        match reason {
+            StaleReason::DocumentUnreadable => Self::DocumentUnreadable,
+            StaleReason::DocumentMalformed => Self::DocumentMalformed,
+            StaleReason::DocumentInvalid(_) => Self::DocumentInvalid,
+            StaleReason::ElectionUnheld => Self::ElectionUnheld,
+            StaleReason::ElectionUnobservable => Self::ElectionUnobservable,
+            StaleReason::PortUnreachable { pid } => Self::PortUnreachable { pid: *pid },
         }
-        StaleReason::PortUnreachable { pid } => {
-            format!("the server at pid {pid} no longer answers its port and is shutting down")
+    }
+}
+
+impl StaleCause {
+    /// The cause as one phrase of the status line.
+    fn phrase(self) -> String {
+        match self {
+            Self::DocumentUnreadable => "the document could not be read".to_owned(),
+            Self::DocumentMalformed => "the document is malformed".to_owned(),
+            Self::DocumentInvalid => "the document breaks the lock contract".to_owned(),
+            Self::ElectionUnheld => "no process holds the election lock".to_owned(),
+            Self::ElectionUnobservable => {
+                "the election lock state could not be observed".to_owned()
+            }
+            Self::PortUnreachable { pid } => {
+                format!("the server at pid {pid} no longer answers its port and is shutting down")
+            }
         }
     }
 }
@@ -1008,6 +1109,7 @@ async fn serve_foreground(
     check: TokenCheck,
     repository: bool,
     export: rift_tracing::OtlpExport,
+    output: &Output,
 ) -> Result<(), RiftError> {
     // A detached server's panic reaches its stderr file at best; the hook
     // records it through the same lane every other diagnostic takes.
@@ -1081,12 +1183,12 @@ async fn serve_foreground(
         }
     };
     let stop_signals = cancel_on_stop_signal(shutdown.clone());
-    println!(
-        "{}",
-        ServerOutcome::Listening {
+    output.report(
+        "server start",
+        &ServerOutcome::Listening {
             port: server.port(),
             pid: std::process::id(),
-        }
+        },
     );
     // Serving ends by the reserves of the later stages this mode runs, so they keep theirs.
     let (guard, deadline, stopped, mut database) = server
@@ -1457,9 +1559,9 @@ async fn stop(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftErro
         }
         ServerPresence::Stale(_) => {
             discard_stale_document(root);
-            return Ok(ServerOutcome::NotRunning);
+            return Ok(ServerOutcome::NothingToStop);
         }
-        ServerPresence::Absent => return Ok(ServerOutcome::NotRunning),
+        ServerPresence::Absent => return Ok(ServerOutcome::NothingToStop),
     };
     let process = ProcessExit::open(lock.pid);
     request_stop(&lock).await?;
@@ -1573,9 +1675,21 @@ fn discard_stale_document(root: &Path) {
 }
 
 /// Stops the serving server, then starts a fresh detached one.
-async fn restart(root: &Path) -> Result<ServerOutcome, RiftError> {
-    stop(root, STOP_POLL_ATTEMPT_COUNT).await?;
-    start_detached(root, STOP_POLL_ATTEMPT_COUNT).await
+async fn restart(root: &Path, output: &Output) -> Result<ServerOutcome, RiftError> {
+    let stopped = stop(root, STOP_POLL_ATTEMPT_COUNT).await?;
+    let started = {
+        let _spinner = output.spinner(&starting_line());
+        start_detached(root, STOP_POLL_ATTEMPT_COUNT).await?
+    };
+    Ok(ServerOutcome::Restarted {
+        stopped: Box::new(stopped),
+        started: Box::new(started),
+    })
+}
+
+/// The spinner line a detached start draws while it waits.
+fn starting_line() -> StatusLine {
+    StatusLine::new(Glyph::Wait).text("Starting the rift server for this workspace...")
 }
 
 /// The window one `rift server logs` run selects.
@@ -1641,14 +1755,26 @@ async fn print_logs(
     query: &LogQuery,
     tail: TailCount,
     mode: &LogsMode,
+    output: &Output,
 ) -> Result<(), RiftError> {
     let Some(reader) = WorkspaceStorage::open_logs(root) else {
-        eprintln!("{NO_RECORDED_LOGS}");
+        if output.stderr.format == Format::Human {
+            output.write(
+                Stream::Stderr,
+                &[
+                    StatusLine::new(Glyph::Idle).text(NO_RECORDED_LOGS),
+                    StatusLine::new(Glyph::Hint)
+                        .command("rift server start")
+                        .text(" records them."),
+                ],
+            );
+        }
         return Ok(());
     };
-    let mut lines = match mode {
-        LogsMode::Once => LogLines::stored_page(),
-        LogsMode::Following => LogLines::live_stream(),
+    let mut lines = match (output.stdout.format, mode) {
+        (Format::Json, _) => LogPrinter::Json,
+        (Format::Human, LogsMode::Once) => LogPrinter::Lines(LogLines::stored_page()),
+        (Format::Human, LogsMode::Following) => LogPrinter::Lines(LogLines::live_stream()),
     };
     let printed = match tail {
         TailCount::All => print_records_after(&reader, query, 0, &mut lines).await?,
@@ -1693,7 +1819,7 @@ async fn print_records_after(
     reader: &LogReader,
     query: &LogQuery,
     after: i64,
-    lines: &mut LogLines,
+    lines: &mut LogPrinter,
 ) -> Result<i64, RiftError> {
     let mut newest = after;
     loop {
@@ -1713,7 +1839,7 @@ async fn print_records_after(
 async fn print_newest_records(
     reader: &LogReader,
     query: &LogQuery,
-    lines: &mut LogLines,
+    lines: &mut LogPrinter,
 ) -> Result<i64, RiftError> {
     let mut records = read_records(reader, query.clone(), LogReads::recent).await?;
     records.reverse();
@@ -1721,9 +1847,60 @@ async fn print_newest_records(
     Ok(records.last().map_or(0, StoredLogRecord::identity))
 }
 
+/// How a logs read prints the records it read.
+enum LogPrinter {
+    /// As `rift-tracing` lays out a page or a live stream.
+    Lines(LogLines),
+    /// One JSON object per record, one per line.
+    Json,
+}
+
+/// One record as `rift server logs --json` prints it.
+#[derive(serde::Serialize)]
+struct LogRecordDocument<'record> {
+    /// RFC 3339 instant in UTC, milliseconds kept.
+    recorded_at: String,
+    level: &'record str,
+    target: &'record str,
+    component: &'record str,
+    operation: &'record str,
+    message: &'record str,
+    /// The record's remaining fields as the store holds them: a JSON object.
+    fields: serde_json::Value,
+}
+
+impl<'record> LogRecordDocument<'record> {
+    fn of(record: &'record rift_tracing::LogRecord) -> Self {
+        let recorded_at = jiff::Timestamp::from_millisecond(record.recorded_at_ms())
+            .map_or_else(|_| String::new(), |instant| format!("{instant:.3}"));
+        Self {
+            recorded_at,
+            level: record.level(),
+            target: record.target(),
+            component: record.component(),
+            operation: record.operation(),
+            message: record.message(),
+            fields: serde_json::from_str(record.fields())
+                .unwrap_or_else(|_| serde_json::Value::String(record.fields().to_owned())),
+        }
+    }
+}
+
 /// Prints `page` on stdout as `lines` lays it out.
-fn print_page(page: &[StoredLogRecord], lines: &mut LogLines) {
-    print!("{}", lines.lines(page.iter().map(StoredLogRecord::record)));
+fn print_page(page: &[StoredLogRecord], lines: &mut LogPrinter) {
+    use std::io::Write as _;
+
+    let text = match lines {
+        LogPrinter::Lines(lines) => lines.lines(page.iter().map(StoredLogRecord::record)),
+        LogPrinter::Json => page.iter().fold(String::new(), |mut text, stored| {
+            let document = LogRecordDocument::of(stored.record());
+            text.push_str(&serde_json::to_string(&document).unwrap_or_default());
+            text.push('\n');
+            text
+        }),
+    };
+    // A closed stdout has no reader left to tell.
+    let _ = std::io::stdout().lock().write_all(text.as_bytes());
 }
 
 /// Prints records as the server writes them, until the operator interrupts.
@@ -1731,7 +1908,7 @@ async fn follow_records(
     reader: &LogReader,
     query: &LogQuery,
     printed: i64,
-    lines: &mut LogLines,
+    lines: &mut LogPrinter,
 ) -> Result<(), RiftError> {
     let interrupted = CancellationToken::new();
     let interrupt = tokio::spawn(cancel_on_interrupt(interrupted.clone()));
@@ -1751,7 +1928,7 @@ async fn follow_until_interrupt(
     query: &LogQuery,
     printed: i64,
     interrupted: &CancellationToken,
-    lines: &mut LogLines,
+    lines: &mut LogPrinter,
 ) -> Result<(), RiftError> {
     let mut newest = printed;
     while !interrupted.is_cancelled() {
@@ -1779,8 +1956,8 @@ mod tests {
         await_election_released, await_election_released_with_probe, await_serving,
         await_serving_with_probe, await_stopped, await_stopped_with_probe, discard_stale_document,
         foreground_refused, later_stages_reserve, log_flush_end_reserve, logs_mode, logs_query,
-        print_logs, request_stop, restricted_query, stale_reason_phrase, start_detached,
-        start_mode, status, stop, stop_log_drain, token_check,
+        print_logs, request_stop, restricted_query, start_detached, start_mode, status, stop,
+        stop_log_drain, token_check,
     };
     use rift_error::errors;
     use rift_mcp::{START_SPAWN_COUNT_MAX, StartExit};
@@ -2246,53 +2423,171 @@ mod tests {
         assert_eq!(stored, 1, "the consumer's final flush wrote the record");
     }
 
+    /// Every outcome variant, for the checks that walk them all.
+    fn every_outcome() -> Vec<ServerOutcome> {
+        vec![
+            ServerOutcome::Listening { port: 1, pid: 2 },
+            ServerOutcome::AlreadyListening { port: 1, pid: 2 },
+            ServerOutcome::Starting { pid: Some(2) },
+            ServerOutcome::Starting { pid: None },
+            ServerOutcome::Stopped,
+            ServerOutcome::NotRunning,
+            ServerOutcome::NothingToStop,
+            ServerOutcome::Serving {
+                port: 1,
+                pid: 2,
+                version: "0.0.109".to_owned(),
+            },
+            ServerOutcome::Stale {
+                reason: super::StaleCause::ElectionUnheld,
+            },
+            ServerOutcome::Restarted {
+                stopped: Box::new(ServerOutcome::Stopped),
+                started: Box::new(ServerOutcome::Listening { port: 1, pid: 2 }),
+            },
+        ]
+    }
+
+    #[test]
+    fn json_outcomes_carry_their_snake_case_tag_and_ascii_alone() {
+        use crate::style::Report as _;
+
+        assert_eq!(
+            ServerOutcome::Serving {
+                port: 41_873,
+                pid: 51_234,
+                version: "0.0.109".to_owned(),
+            }
+            .json(),
+            serde_json::json!({
+                "outcome": "serving",
+                "port": 41_873,
+                "pid": 51_234,
+                "version": "0.0.109",
+            })
+        );
+        assert_eq!(
+            ServerOutcome::NothingToStop.json(),
+            serde_json::json!({ "outcome": "nothing_to_stop" })
+        );
+        assert_eq!(
+            ServerOutcome::Stale {
+                reason: super::StaleCause::PortUnreachable { pid: 42 },
+            }
+            .json(),
+            serde_json::json!({
+                "outcome": "stale",
+                "reason": { "cause": "port_unreachable", "pid": 42 },
+            })
+        );
+        for outcome in every_outcome() {
+            let document = outcome.json().to_string();
+            assert!(document.is_ascii(), "{document}");
+            assert!(document.starts_with("{\"outcome\":"), "{document}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_reads_each_outcome_with_its_glyph_and_roles() {
+        use crate::style::{OutputStyle, Report as _};
+
+        let terminal = OutputStyle {
+            color: true,
+            terminal: true,
+            ..OutputStyle::plain()
+        };
+        let serving = ServerOutcome::Serving {
+            port: 41_873,
+            pid: 51_234,
+            version: "0.0.109".to_owned(),
+        }
+        .lines(terminal)[0]
+            .render(terminal);
+        assert_eq!(
+            serving,
+            "✅ \u{1b}[32mrift server listening on \u{1b}[0m\u{1b}[1m127.0.0.1:41873\u{1b}[0m\
+             \u{1b}[32m (pid \u{1b}[0m\u{1b}[1m51234\u{1b}[0m\u{1b}[32m, \u{1b}[0m\
+             \u{1b}[1mv0.0.109\u{1b}[0m\u{1b}[32m)\u{1b}[0m"
+        );
+        for outcome in every_outcome() {
+            for line in outcome.lines(OutputStyle::plain()) {
+                assert!(line.glyph().is_some(), "{outcome:?}");
+                let plain = line.render(OutputStyle::plain());
+                assert!(!plain.contains('\u{1b}'), "{plain}");
+            }
+        }
+    }
+
+    /// The outcome's lines as a pipe reads them.
+    fn printed(outcome: &ServerOutcome) -> String {
+        use crate::style::{OutputStyle, Report as _};
+
+        outcome
+            .lines(OutputStyle::plain())
+            .iter()
+            .map(|line| line.render(OutputStyle::plain()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     fn outcomes_print_the_operator_lines() {
         assert_eq!(
-            ServerOutcome::Listening {
+            printed(&ServerOutcome::Listening {
                 port: 12_345,
                 pid: 42
-            }
-            .to_string(),
+            }),
             "🚀 rift server listening on 127.0.0.1:12345 (pid 42)"
         );
         assert_eq!(
-            ServerOutcome::AlreadyListening {
+            printed(&ServerOutcome::AlreadyListening {
                 port: 12_345,
                 pid: 42
-            }
-            .to_string(),
+            }),
             "✅ rift server already listening on 127.0.0.1:12345 (pid 42)"
         );
         assert_eq!(
-            ServerOutcome::Starting { pid: Some(42) }.to_string(),
+            printed(&ServerOutcome::Starting { pid: Some(42) }),
             "⏳ rift server starting (pid 42): it is indexing the workspace, and `rift server \
              status` shows it listening once the index is built"
         );
         assert_eq!(
-            ServerOutcome::Starting { pid: None }.to_string(),
+            printed(&ServerOutcome::Starting { pid: None }),
             "⏳ rift server starting: it is indexing the workspace, and `rift server status` \
              shows it listening once the index is built"
         );
-        assert_eq!(ServerOutcome::Stopped.to_string(), "🛑 rift server stopped");
+        assert_eq!(printed(&ServerOutcome::Stopped), "🛑 rift server stopped");
         assert_eq!(
-            ServerOutcome::NotRunning.to_string(),
+            printed(&ServerOutcome::NotRunning),
+            "💤 no rift server is running for this workspace\n\
+             💡 rift server start starts one; rift mcp starts one on its first request."
+        );
+        assert_eq!(
+            printed(&ServerOutcome::NothingToStop),
             "💤 no rift server is running for this workspace"
         );
         assert_eq!(
-            ServerOutcome::Serving {
+            printed(&ServerOutcome::Restarted {
+                stopped: Box::new(ServerOutcome::Stopped),
+                started: Box::new(ServerOutcome::Listening {
+                    port: 12_346,
+                    pid: 43
+                }),
+            }),
+            "🛑 rift server stopped\n🚀 rift server listening on 127.0.0.1:12346 (pid 43)"
+        );
+        assert_eq!(
+            printed(&ServerOutcome::Serving {
                 port: 12_345,
                 pid: 42,
                 version: "0.0.11".to_owned(),
-            }
-            .to_string(),
+            }),
             "✅ rift server listening on 127.0.0.1:12345 (pid 42, v0.0.11)"
         );
         assert_eq!(
-            ServerOutcome::Stale {
-                reason: "no process holds the election lock".to_owned()
-            }
-            .to_string(),
+            printed(&ServerOutcome::Stale {
+                reason: super::StaleCause::ElectionUnheld
+            }),
             "🧹 found a stale .rift/server.json (no process holds the election lock); \
              the next rift mcp or rift server start replaces it"
         );
@@ -2324,7 +2619,11 @@ mod tests {
             ),
         ];
         for (reason, phrase) in cases {
-            assert_eq!(stale_reason_phrase(&reason), phrase, "{reason:?}");
+            assert_eq!(
+                super::StaleCause::from(&reason).phrase(),
+                phrase,
+                "{reason:?}"
+            );
         }
     }
 
@@ -2364,8 +2663,7 @@ mod tests {
         assert_eq!(
             status(directory.path()),
             ServerOutcome::Stale {
-                reason: "the server at pid 4242 no longer answers its port and is shutting down"
-                    .to_owned()
+                reason: super::StaleCause::PortUnreachable { pid: 4_242 }
             }
         );
         Ok(())
@@ -2383,7 +2681,7 @@ mod tests {
         assert_eq!(
             status(directory.path()),
             ServerOutcome::Stale {
-                reason: "no process holds the election lock".to_owned()
+                reason: super::StaleCause::ElectionUnheld
             }
         );
         assert!(
@@ -3667,7 +3965,14 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let query = logs_query(TailCount::All, LogsWindow::default(), None, None);
 
-        print_logs(directory.path(), &query, TailCount::All, &LogsMode::Once).await?;
+        print_logs(
+            directory.path(),
+            &query,
+            TailCount::All,
+            &LogsMode::Once,
+            &crate::style::Output::plain(),
+        )
+        .await?;
 
         assert!(
             !directory.path().join(".rift").exists(),
@@ -3703,12 +4008,20 @@ mod tests {
             .await?;
         let query = logs_query(TailCount::All, LogsWindow::default(), None, None);
 
-        print_logs(directory.path(), &query, TailCount::All, &LogsMode::Once).await?;
+        print_logs(
+            directory.path(),
+            &query,
+            TailCount::All,
+            &LogsMode::Once,
+            &crate::style::Output::plain(),
+        )
+        .await?;
         print_logs(
             directory.path(),
             &query,
             TailCount::Newest(5),
             &LogsMode::Once,
+            &crate::style::Output::plain(),
         )
         .await?;
 
@@ -3752,7 +4065,7 @@ mod tests {
             &reader,
             &LogQuery::newest(2),
             0,
-            &mut rift_tracing::LogLines::stored_page(),
+            &mut super::LogPrinter::Lines(rift_tracing::LogLines::stored_page()),
         )
         .await?;
 
@@ -3798,9 +4111,15 @@ mod tests {
         let query = logs_query(TailCount::All, LogsWindow::default(), None, None);
 
         for tail in [TailCount::All, TailCount::Newest(5)] {
-            let refused = print_logs(directory.path(), &query, tail, &LogsMode::Once)
-                .await
-                .expect_err("a file that is not a database cannot be read");
+            let refused = print_logs(
+                directory.path(),
+                &query,
+                tail,
+                &LogsMode::Once,
+                &crate::style::Output::plain(),
+            )
+            .await
+            .expect_err("a file that is not a database cannot be read");
 
             assert_eq!(refused.slug(), errors::cli::server_logs_unavailable::SLUG);
             let rendered = refused.to_string();
@@ -3855,7 +4174,7 @@ mod tests {
             &query,
             0,
             &interrupted,
-            &mut LogLines::live_stream(),
+            &mut super::LogPrinter::Lines(LogLines::live_stream()),
         )
         .await
         .expect_err("a file that is not a database cannot be followed");
@@ -3879,7 +4198,7 @@ mod tests {
         let reader = store.reader();
         let query = logs_query(TailCount::All, LogsWindow::default(), None, None);
         let interrupted = tokio_util::sync::CancellationToken::new();
-        let mut lines = LogLines::live_stream();
+        let mut lines = super::LogPrinter::Lines(LogLines::live_stream());
         let mut follow = Box::pin(follow_until_interrupt(
             &reader,
             &query,
@@ -3913,11 +4232,13 @@ mod tests {
         let kept = LogRecord::new(0, "info", "rift", "index", "index.build", "kept", "{}");
         store.append([kept], 1_000).await?;
         let query = logs_query(TailCount::All, LogsWindow::default(), None, None);
+        let output = crate::style::Output::plain();
         let following = print_logs(
             directory.path(),
             &query,
             TailCount::Newest(5),
             &LogsMode::Following,
+            &output,
         );
 
         let followed = tokio::time::timeout(std::time::Duration::from_secs(2), following).await;

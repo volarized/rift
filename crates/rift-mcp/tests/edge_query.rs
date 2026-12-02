@@ -947,6 +947,7 @@ async fn test_python_rebindings_share_the_existing_symbol_facets() -> TestResult
         ));
         let request = workspace_client::tool_request("facets", &serde_json::to_value(params)?);
         let facets = workspace_client::call_retrying_acceptance(&client, request).await?;
+        let facets = &facets["symbols"][0];
         assert_eq!(facets["pagination"]["total"], json!(2), "{facets}");
     }
     let params = QueryParams {
@@ -1073,6 +1074,7 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
     let params = rift_protocol::read::FacetsParams::of(symbol);
     let request = workspace_client::tool_request("facets", &serde_json::to_value(params)?);
     let facets = workspace_client::call_retrying_acceptance(&client, request).await?;
+    let facets = &facets["symbols"][0];
     assert_eq!(facets["pagination"]["total"], json!(1), "{facets}");
     assert_eq!(facets["declarations"][0]["source"]["text"], json!(""));
     assert_eq!(
