@@ -9423,7 +9423,7 @@ done
     }
 
     #[tokio::test]
-    async fn complete_startup_capture_is_offered_to_one_current_symbol_read() -> TestResult {
+    async fn complete_startup_capture_is_offered_to_the_first_symbols_read() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         captured_rust_traversal_metadata(directory.path())?;
@@ -9463,12 +9463,13 @@ done
         let offered = offered.ok_or("the complete startup capture is offered")?;
 
         let id = captured_traversal_seed(&current.reads, "beacon")?;
-        let params: rift_protocol::mcp_symbol::GetSymbolParams =
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
             serde_json::from_value(json!({"id": id}))?;
-        let read = || server.get_symbol(Parameters(params.clone()), rmcp::model::Extensions::new());
+        let read = || server.symbols(Parameters(params.clone()), rmcp::model::Extensions::new());
         let first = read().await?.0;
-        let rift_protocol::mcp_symbol::GetSymbolResult::Found(found) = &first else {
-            return Err(format!("canonical beacon must be found: {first:?}").into());
+        let [rift_protocol::mcp_symbol::SymbolResult::Found(found)] = first.symbols.as_slice()
+        else {
+            return Err(format!("one canonical beacon must be found: {first:?}").into());
         };
         let rift_protocol::mcp_symbol::FoundSymbol {
             symbol,
