@@ -68,14 +68,14 @@ enum CliCommand {
     },
     /// Replace current Rift binary with latest official release.
     Update,
-    /// Generate or remove a coding agent's Rift skill.
+    /// Generate or remove a coding agent's Rift skill, hook and MCP server entry.
     Install {
         /// Which agent's skill to generate.
         target: install::InstallTarget,
         /// Install under the operator's home directory instead of this workspace.
         #[arg(long)]
         user: bool,
-        /// Delete the generated skill instead of writing it.
+        /// Delete what the command wrote instead of writing it.
         #[arg(long)]
         remove: bool,
     },

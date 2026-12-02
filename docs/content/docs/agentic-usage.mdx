@@ -20,14 +20,19 @@ The command writes `SKILL.md` and a `references/tools.md` sidecar under `.claude
 in the current workspace. Claude Code reads `SKILL.md`'s frontmatter to decide when to load the
 skill, and loads the sidecar on demand for each tool's parameters.
 
+The command also adds the `rift` server entry to `.mcp.json` in the workspace root, keeping the
+servers already listed there, so Claude Code can launch `rift mcp`. A `rift` entry that is already
+there stays as written.
+
 Pass `--user` to write under the operator's home directory instead of the workspace, so every
-project the operator opens with Claude Code picks up the skill:
+project the operator opens with Claude Code picks up the skill. The `.mcp.json` entry belongs to
+the workspace and is not written in this scope:
 
 ```sh
 rift install claude --user
 ```
 
-Pass `--remove` to delete the generated skill from either scope:
+Pass `--remove` to delete what the command wrote from either scope:
 
 ```sh
 rift install claude --remove
@@ -192,8 +197,8 @@ rewrites the steering hook's matcher to `Grep|Glob|Bash` and reports that it wro
 steering hook sharing its group with other hooks moves to a group of its own, so none of them
 starts running on `Bash`.
 
-`rift install claude --remove` strips the hook entry from `.claude/settings.json`, leaving every
-other entry in the file untouched.
+`rift install claude --remove` strips the hook entry from `.claude/settings.json` and the `rift`
+entry from `.mcp.json`, leaving every other entry in both files untouched.
 
 ## Regeneration
 
