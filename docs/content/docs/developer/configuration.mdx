@@ -549,7 +549,7 @@ max_response = "32mb"
 max_source = "1mb"
 max_symbols = 10000
 max_sources = 10000
-max_seeds = 64
+max_ids = 64
 max_kinds = 16
 max_edges = 1000
 max_occurrences = 1000
@@ -574,10 +574,11 @@ failure_ttl = "30s"
   default `1mb`. The client applies the smaller of this value and the source bound the global
   API advertises. Documentation excerpts also keep their separate response bound
 - `max_symbols` and `max_sources` cap original symbol and source records per edge page
-- `max_seeds` and `max_kinds` cap selected subjects and kinds per edge request
+- `max_ids` and `max_kinds` cap the symbol IDs and kinds one edge request names
 - `max_edges` and `max_occurrences` cap edge and occurrence projections per group.
   The client applies the smaller of each positive count and the bound the global API returns
-- `resolution_ttl` defaults to `"15m"` and accepts `1m` to `24h`
+- `resolution_ttl` defaults to `"15m"` and accepts `1m` to `24h`. It bounds how long the client
+  keeps the global API's read bounds and package resolutions
 - `failure_ttl` defaults to `"30s"` and accepts `1s` to `1h`
 
 When `token_env` names a non-empty valid value, the client sends it as the `Authorization: Bearer`

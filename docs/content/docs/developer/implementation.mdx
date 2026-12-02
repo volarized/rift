@@ -1066,7 +1066,7 @@ nothing. The process readings go through `sysinfo`:
 A value the platform does not report stays absent and is never recorded as zero.
 
 Retained cache entries report `cache.entry.count` by `cache.name`: `WorkspaceContentCache`,
-`symbol_documents`, and `prepared_resolution`, plus the global client's `CachedCapabilities`,
+`symbol_documents`, and `prepared_resolution`, plus the global client's `CachedContext`,
 `CachedResolution`, and `CachedFailure`. Each observation follows its owner, so clones share
 one reading and the last owner removes it. A global client slot retains at most one entry.
 
