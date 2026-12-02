@@ -59,7 +59,7 @@ impl WorkspaceIndex {
                 .iter()
                 .filter_map(|(path, file)| {
                     self.frameworks
-                        .for_source(path, &file.digest())
+                        .for_source(path, file.syntax().source_digest()?)
                         .map(|context| (path.clone(), context.clone()))
                 })
                 .collect(),

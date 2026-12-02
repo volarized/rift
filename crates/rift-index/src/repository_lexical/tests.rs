@@ -37,7 +37,7 @@ fn lexical_projection<'a>(
         path,
         file: Some(GenerationFile {
             source,
-            source_digest: None,
+            source_digest: rift_core::FileDigest::of(source.as_bytes()),
             executable: false,
             lexical: Some(bytes),
             lexical_context: None,
@@ -362,7 +362,7 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
             path: &path,
             file: Some(GenerationFile {
                 source: text,
-                source_digest: None,
+                source_digest: rift_core::FileDigest::of(text.as_bytes()),
                 executable: false,
                 lexical: Some(&bytes),
                 lexical_context: None,
@@ -440,7 +440,7 @@ fn each_generation_keeps_its_exact_document_range_through_compaction() -> TestRe
             path: &path,
             file: Some(GenerationFile {
                 source: revision,
-                source_digest: None,
+                source_digest: rift_core::FileDigest::of(revision.as_bytes()),
                 executable: false,
                 lexical: Some(&bytes),
                 lexical_context: None,

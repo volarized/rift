@@ -1102,7 +1102,7 @@ mod tests {
         use rift_protocol::read::SearchScope;
         use rift_protocol::revision::Revision;
         let limits = GraphLimits::default();
-        let revision = Revision::tree(&"a".repeat(64))?;
+        let revision = Revision::tree("aaaaaaaaaaaaaaaa.1")?;
         let statement = "SELECT ?hit { SERVICE :search { ?hit :query 'beacon' } }";
         let original =
             GraphQuery::parse(statement, &limits)?.with_default_scope(&SearchScope::Local);
@@ -1122,7 +1122,7 @@ mod tests {
             key,
             query_key(&original, QueryLanguage::Sparql, &revision, 2)?
         );
-        let moved = Revision::tree(&"b".repeat(64))?;
+        let moved = Revision::tree("bbbbbbbbbbbbbbbb.1")?;
         assert_ne!(key, query_key(&original, QueryLanguage::Sparql, &moved, 1)?);
         let package = |name| {
             GraphQuery::parse(

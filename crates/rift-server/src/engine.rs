@@ -2291,7 +2291,7 @@ done
         slot.request_exchange(open_lib, counted_references(&attempts), close_lib)
             .await
             .expect("the engine registers its watcher and answers before it stops reading");
-        let changed = rift_index::FileRecord::Digest(rift_core::FileDigest::of(b"changed"));
+        let changed = rift_index::FileRecord::Identity(rift_core::FileDigest::of(b"changed"));
         let many = PathChanges::resolve(
             (0..4_096).map(|index| {
                 let path = ProjectPath::new(format!("f{index}.rs")).expect("path");
@@ -3501,12 +3501,12 @@ done
         PathChanges::resolve(
             [(
                 ProjectPath::new("other.rs").expect("path"),
-                Some(rift_index::FileRecord::Digest(rift_core::FileDigest::of(
+                Some(rift_index::FileRecord::Identity(rift_core::FileDigest::of(
                     b"edited",
                 ))),
             )],
             |_path| {
-                Some(rift_index::FileRecord::Digest(rift_core::FileDigest::of(
+                Some(rift_index::FileRecord::Identity(rift_core::FileDigest::of(
                     b"held",
                 )))
             },
@@ -3661,7 +3661,7 @@ done
         let first_ask = Arc::clone(&asked);
         let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut references = counted_references(&attempts);
-        let held = rift_index::FileRecord::Digest(rift_core::FileDigest::of(b"held"));
+        let held = rift_index::FileRecord::Identity(rift_core::FileDigest::of(b"held"));
         let beyond_the_bound = PathChanges::resolve(
             (0..=OWED_CHANGES_MAX).map(|index| {
                 let path = ProjectPath::new(format!("f{index}.rs")).expect("path");
@@ -3836,7 +3836,7 @@ done
     fn owed_changes_classify_merge_and_mark_the_bound_spent() {
         let path = |name: &str| ProjectPath::new(name).expect("path");
         let record =
-            |bytes: &[u8]| rift_index::FileRecord::Digest(rift_core::FileDigest::of(bytes));
+            |bytes: &[u8]| rift_index::FileRecord::Identity(rift_core::FileDigest::of(bytes));
         let held = record(b"held");
         let first = PathChanges::resolve(
             [

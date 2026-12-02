@@ -47,7 +47,6 @@ fn answer(uri: &str, text: String, json: String) -> ReadResourceResult {
 mod tests {
     use super::{MAP_URI, map_answer};
     use rift_protocol::map::WorkspaceMap;
-    use rift_protocol::read::Digest;
     use rmcp::model::{ReadResourceResult, ResourceContents};
 
     /// The two contents one rendered answer carries, as compact text and as JSON.
@@ -80,7 +79,7 @@ mod tests {
     /// Empty map under one revision, computed by nothing this test builds.
     fn empty_map() -> WorkspaceMap {
         WorkspaceMap {
-            revision: Digest("3f9a1c2e".to_owned()),
+            revision: rift_protocol::read::TreeRevision("3f9a1c2e00000000.1".to_owned()),
             configuration_revision: None,
             languages: Vec::new(),
             modules: Vec::new(),

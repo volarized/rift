@@ -51,6 +51,19 @@ impl TreeFile {
     pub fn blob_id(&self) -> String {
         self.blob.to_string()
     }
+
+    /// The blob's object id, as a file identity names it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the repository uses an object format other than SHA-1, which the
+    /// workspace's Git access does not enable.
+    #[must_use]
+    pub fn blob(&self) -> rift_core::GitBlobId {
+        rift_core::GitBlobId::from_bytes(
+            <[u8; 20]>::try_from(self.blob.as_bytes()).expect("the enabled object format is SHA-1"),
+        )
+    }
 }
 
 /// One first-parent commit that changed a path's tree entry: the commit's
