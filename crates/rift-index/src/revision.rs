@@ -584,12 +584,7 @@ mod tests {
             };
             assert_eq!(
                 cache
-                    .restore(
-                        identity.digest(None),
-                        source,
-                        (limits.syntax(), 0),
-                        provider
-                    )
+                    .restore(identity.digest(), source, (limits.syntax(), 0), provider)
                     .is_some(),
                 saved,
                 "{source}",

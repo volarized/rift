@@ -21,7 +21,7 @@ fn committed_digest(file: &TreeFile, text: &str) -> FileDigest {
         id: file.blob(),
         length: u64::try_from(text.len()).unwrap_or(u64::MAX),
     }
-    .digest(None)
+    .digest()
 }
 
 impl WorkspaceIndex {
@@ -122,12 +122,9 @@ impl WorkspaceIndex {
                 .iter()
                 .map(|(path, file)| GenerationChange {
                     path,
-                    file: file
-                        .as_ref()
-                        .map(|(text, executable, digest)| GenerationFile {
-                            source_digest: Some(*digest),
-                            ..GenerationFile::source(text, *executable)
-                        }),
+                    file: file.as_ref().map(|(text, executable, digest)| {
+                        GenerationFile::source(text, *digest, *executable)
+                    }),
                 })
                 .collect::<Vec<_>>();
             check_cancelled(cancelled)?;

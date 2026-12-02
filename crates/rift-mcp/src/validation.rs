@@ -2483,7 +2483,7 @@ pub(crate) fn capture_prepared_workspace(
 ) -> Result<(TreeCapture, LastCapture), RiftError> {
     if !captured_build_paths_match(root, &published.reads, cancelled)? {
         return errors::server::read_unavailable()
-            .operation("workspace fingerprint")
+            .operation("workspace capture")
             .detail("captured build paths changed during validation")
             .fail();
     }

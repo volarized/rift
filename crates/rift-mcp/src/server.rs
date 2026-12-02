@@ -4030,7 +4030,7 @@ impl RiftMcp {
             .run("project environment", move || {
                 Ok(rift_tracing::traced!(
                     component = "index",
-                    operation = "fingerprint.environment",
+                    operation = "capture.environment",
                     { reads.project_environment_moved() }
                 ))
             })
@@ -4190,11 +4190,11 @@ impl RiftMcp {
         rift_tracing::debug_span!(
             "index.reconcile",
             component = "index",
-            operation = "fingerprint.capture",
+            operation = "capture.tree",
             epoch = current.epoch
         )
         .instrument(self.blocking.run_with_cancellation(
-            "workspace fingerprint",
+            "workspace capture",
             cancellation,
             move |cancellation| {
                 let observed_epoch = validation.discovery_epoch();
@@ -4227,7 +4227,7 @@ impl RiftMcp {
                     cancellation.is_cancelled()
                 })? {
                     return errors::server::read_unavailable()
-                        .operation("workspace fingerprint")
+                        .operation("workspace capture")
                         .detail("captured build paths changed during validation")
                         .fail();
                 }
@@ -4259,7 +4259,7 @@ impl RiftMcp {
         let last_capture = Arc::clone(&self.last_capture);
         self.blocking
             .run_with_cancellation(
-                "prepared workspace fingerprint",
+                "prepared workspace capture",
                 self.validation.cancellation.clone(),
                 move |cancellation| {
                     let last = Arc::clone(

@@ -6,9 +6,9 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rift_core::constants::RIFT_STATE_DIRECTORY;
@@ -20,6 +20,14 @@ use crate::capture::{CaptureBoundary, RootIdentity, StatusChangeTime, root_ident
 
 /// The file below the state directory that records a store's revision origin.
 const ORIGIN_FILE: &str = "tree-origin";
+
+/// The file below the state directory that records the serial no lineage of the store
+/// has reached yet.
+const SERIAL_FILE: &str = "tree-serial";
+
+/// How many serials one write of [`SERIAL_FILE`] reserves, so a publication writes the
+/// file once in this many.
+const SERIAL_RESERVE: u64 = 1 << 16;
 
 /// The tree revision one publication answers for: `<origin>.<serial>`, the origin as 16
 /// lowercase hex characters and the serial in decimal.
@@ -64,13 +72,18 @@ impl std::fmt::Display for WorkspaceRevision {
 /// The revisions one store hands out: one origin, and one serial counter every build
 /// from that store takes its next serial from.
 ///
-/// The counter starts at the lineage's start time in microseconds, so a restart that reads
-/// the same persisted origin never hands out a serial an earlier process handed out, and a
-/// build that is superseded before publication never shares its serial with another build.
+/// The counter starts at the later of the lineage's start time in microseconds and the
+/// serial the store recorded as not reached, so a restart that reads the same persisted
+/// origin never hands out a serial an earlier process handed out, also after the clock
+/// moved back. A build that is superseded before publication never shares its serial with
+/// another build.
 #[derive(Debug)]
 pub(crate) struct RevisionLineage {
     origin: u64,
     serial: AtomicU64,
+    /// The recorded serial no lineage has reached, and where it is recorded. A detached
+    /// lineage records none.
+    reserved: Mutex<(u64, Option<PathBuf>)>,
 }
 
 impl RevisionLineage {
@@ -89,30 +102,65 @@ impl RevisionLineage {
                 }
                 origin
             });
+        let recorded = fs::read_to_string(directory.join(SERIAL_FILE))
+            .ok()
+            .and_then(|recorded| recorded.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let start = now_micros().max(recorded);
         Arc::new(Self {
             origin,
-            serial: AtomicU64::new(now_micros()),
+            serial: AtomicU64::new(start),
+            reserved: Mutex::new((start, directory.is_dir().then_some(directory))),
         })
     }
 
     /// A lineage no store records, for an index built from Git objects or a test.
     pub(crate) fn detached() -> Arc<Self> {
+        let start = now_micros();
         Arc::new(Self {
             origin: random_u64(),
-            serial: AtomicU64::new(now_micros()),
+            serial: AtomicU64::new(start),
+            reserved: Mutex::new((start, None)),
         })
     }
 
     /// The next revision this lineage hands out.
     pub(crate) fn next(&self) -> WorkspaceRevision {
+        let serial = self
+            .serial
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        self.reserve(serial);
         WorkspaceRevision {
             origin: self.origin,
-            serial: self
-                .serial
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1),
+            serial,
         }
     }
+
+    /// Records a serial above `serial` once `serial` reaches the recorded one, so the
+    /// store always names a serial no lineage has handed out.
+    fn reserve(&self, serial: u64) {
+        let mut reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
+        let (limit, directory) = &mut *reserved;
+        if serial < *limit {
+            return;
+        }
+        let Some(directory) = directory.as_deref() else {
+            return;
+        };
+        let next = serial.saturating_add(SERIAL_RESERVE);
+        if record_serial(directory, next).is_ok() {
+            *limit = next;
+        }
+    }
+}
+
+fn record_serial(directory: &Path, serial: u64) -> std::io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    writeln!(file, "{serial}")?;
+    file.persist(directory.join(SERIAL_FILE))
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn record_origin(directory: &Path, path: &Path, origin: u64) -> std::io::Result<()> {
@@ -150,12 +198,6 @@ const fn splitmix(mut value: u64) -> u64 {
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     value ^ (value >> 31)
-}
-
-/// A value unique to one read whose stat no boundary proved, so the stat key of a
-/// same-tick rewrite never equals the key of the bytes read before it.
-pub(crate) fn unproven_read_key() -> u64 {
-    random_u64()
 }
 
 /// What a capture needs to trust the records one publication holds: the boundary its
@@ -328,5 +370,32 @@ mod tests {
         let second = RevisionLineage::open(directory.path()).next();
         assert_eq!(first.origin, second.origin, "the origin is persisted");
         assert_ne!(first, second, "a restart never repeats a revision");
+    }
+
+    #[test]
+    fn a_store_never_repeats_a_serial_after_the_clock_moved_back() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let state = directory.path().join(".rift");
+        std::fs::create_dir(&state).expect("state directory");
+        let first = RevisionLineage::open(directory.path()).next();
+        let recorded = |state: &std::path::Path| {
+            std::fs::read_to_string(state.join(super::SERIAL_FILE))
+                .expect("recorded serial")
+                .trim()
+                .parse::<u64>()
+                .expect("decimal serial")
+        };
+        assert!(recorded(&state) > first.serial);
+
+        // An earlier process ran while the clock was a day ahead of this one.
+        let ahead = first.serial + 86_400_000_000;
+        std::fs::write(state.join(super::SERIAL_FILE), format!("{ahead}\n"))
+            .expect("serial ahead of the clock");
+        let lineage = RevisionLineage::open(directory.path());
+        let second = lineage.next();
+        assert_eq!(second.origin, first.origin);
+        assert!(second.serial > ahead);
+        assert!(recorded(&state) > second.serial);
+        assert!(lineage.next().serial > second.serial);
     }
 }

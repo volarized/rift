@@ -11,12 +11,6 @@ impl FileDigest {
         Self(Sha256::digest(bytes).into())
     }
 
-    /// Digests file bytes and executable metadata for workspace observation.
-    #[must_use]
-    pub fn of_file_state(bytes: &[u8], executable: bool) -> Self {
-        Self::of(bytes).file_state(executable)
-    }
-
     /// The file-state digest of the content this digest names. It folds the 32 digest
     /// bytes and the executable bit, so a caller holding the content digest never reads
     /// the file bytes again.
@@ -26,15 +20,6 @@ impl FileDigest {
         hasher.update(self.0);
         hasher.update([u8::from(executable)]);
         Self(hasher.finalize().into())
-    }
-
-    /// Digests one file's bytes once and returns both forms: the content digest
-    /// [`Self::of`] computes, then the file-state digest [`Self::of_file_state`] computes.
-    /// A capture that needs both pays one pass over the bytes.
-    #[must_use]
-    pub fn of_content_and_file_state(bytes: &[u8], executable: bool) -> (Self, Self) {
-        let content = Self::of(bytes);
-        (content, content.file_state(executable))
     }
 
     /// The digest's bytes, as workspace identity material absorbs them.
@@ -55,19 +40,12 @@ mod tests {
     use super::FileDigest;
 
     #[test]
-    fn content_and_file_state_keep_bytes_and_executable_state_distinct() {
+    fn a_file_state_keeps_bytes_and_executable_state_distinct() {
         for bytes in [b"".as_slice(), b"abc", "café\n".as_bytes()] {
             let content = FileDigest::of(bytes);
-            let mut states = Vec::new();
-            for executable in [false, true] {
-                let (combined_content, combined_state) =
-                    FileDigest::of_content_and_file_state(bytes, executable);
-                assert_eq!(combined_content, content);
-                assert_eq!(combined_state, FileDigest::of_file_state(bytes, executable));
-                assert_eq!(combined_state, content.file_state(executable));
-                assert_ne!(combined_state.as_bytes(), content.as_bytes());
-                states.push(combined_state);
-            }
+            let states = [false, true].map(|executable| content.file_state(executable));
+            assert_ne!(states[0].as_bytes(), content.as_bytes());
+            assert_ne!(states[1].as_bytes(), content.as_bytes());
             assert_ne!(states[0], states[1]);
         }
     }

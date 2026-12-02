@@ -96,10 +96,10 @@ def test_stage_table_keeps_parent_child_and_identical_capture_scopes_separate() 
         span("collect_documentation_incremental", 0.25, 0.7),
         span("index.symbol_documents", 0.001, 0.81),
         span("index.visible_digests", 0.002, 0.82),
-        span("fingerprint.capture", 0.4, 0.5, "request"),
-        span("fingerprint.capture", 0.02, 1.2, "request"),
-        span("fingerprint.discover", 0.2, 1.4, "background"),
-        span("fingerprint.visible_paths", 0.3, 1.7, "background"),
+        span("capture.tree", 0.4, 0.5, "request"),
+        span("capture.tree", 0.02, 1.2, "request"),
+        span("capture.discover", 0.2, 1.4, "background"),
+        span("capture.visible_paths", 0.3, 1.7, "background"),
     ]
     rows = stage_table(stages, WRITTEN, WRITTEN + timedelta(seconds=1))
     assert [row.number for row in rows] == list(range(1, 20))
@@ -191,7 +191,7 @@ def test_request_capture_straddling_publication_reports_only_the_post_publicatio
     None
 ):
     rows = stage_table(
-        [span("fingerprint.capture", 0.5, 1.1, "request")],
+        [span("capture.tree", 0.5, 1.1, "request")],
         WRITTEN,
         WRITTEN + timedelta(seconds=1),
     )

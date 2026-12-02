@@ -2,7 +2,7 @@ mod revision;
 mod symbol_view;
 mod walk;
 pub use revision::WorkspaceRevision;
-pub(crate) use revision::{BuildRead, IndexLineage, ReadProof, unproven_read_key};
+pub(crate) use revision::{BuildRead, IndexLineage, ReadProof};
 pub use symbol_view::WorkspaceSymbolView;
 
 use std::borrow::Cow;
@@ -489,6 +489,12 @@ impl TextSourceFile {
 
     /// One catalog file keyed by `identity`, which names its content without a read:
     /// a committed blob, or the stat a build read under.
+    ///
+    /// A read no boundary proved has neither: its file is no clean tracked blob, and its
+    /// stat may be the stat of other bytes written in the same clock tick, as on every
+    /// filesystem whose status change time is not verified. Nothing but the bytes names
+    /// such a file, so it is keyed by a digest of its content, the last resort: a start
+    /// then keys the unchanged file as the earlier one did and does not index it again.
     pub(crate) fn from_identity(
         path: ProjectPath,
         content: String,
@@ -496,10 +502,12 @@ impl TextSourceFile {
         executable: bool,
         read: Option<ReadRecord>,
     ) -> Self {
-        let unproven = read
-            .filter(|read| !read.proven)
-            .map(|_| unproven_read_key());
-        Self::keyed(path, content, identity.digest(unproven), executable, read)
+        let digest = if read.is_some_and(|read| !read.proven) {
+            FileDigest::of(content.as_bytes())
+        } else {
+            identity.digest()
+        };
+        Self::keyed(path, content, digest, executable, read)
     }
 
     fn keyed(
@@ -4348,7 +4356,7 @@ impl WorkspaceIndex {
         Some((
             crate::repository_generation::GenerationFile {
                 source,
-                source_digest: Some(digest),
+                source_digest: digest,
                 executable,
                 lexical: None,
                 lexical_context: Some(self.lexical_context(path)),
@@ -7015,7 +7023,7 @@ impl TreeCapture {
 /// The stat identity key of one file read from its metadata alone, with its executable
 /// bit when `with_mode` asks for it.
 fn stat_key(stat: FileStat, with_mode: bool) -> FileDigest {
-    let key = FileIdentity::Stat(stat).digest(None);
+    let key = FileIdentity::Stat(stat).digest();
     if with_mode {
         key.file_state(stat.executable())
     } else {
@@ -7383,7 +7391,7 @@ fn recorded_capture_path_lists(
         }
         rift_tracing::debug!(
             component = "index",
-            operation = "fingerprint.bytes",
+            operation = "capture.bytes",
             bytes = workspace_bytes,
             source = source_count,
             text = text_count,
@@ -7634,10 +7642,8 @@ fn recorded_capture_visible_attempt(
     let next = recorded.last;
     let answer = (|| {
         let indexed = recorded.answer?;
-        let policy = rift_tracing::traced!(
-            component = "index",
-            operation = "fingerprint.source_policy",
-            {
+        let policy =
+            rift_tracing::traced!(component = "index", operation = "capture.source_policy", {
                 WorkspaceSourcePolicy::build_with_languages_cancellable(
                     &root,
                     limits,
@@ -7646,17 +7652,15 @@ fn recorded_capture_visible_attempt(
                     languages,
                     cancelled,
                 )
-            }
-        )?;
-        let paths = rift_tracing::traced!(
-            component = "index",
-            operation = "fingerprint.visible_paths",
-            { policy.visible_paths_cancellable(cancelled) }
-        )?;
+            })?;
+        let paths =
+            rift_tracing::traced!(component = "index", operation = "capture.visible_paths", {
+                policy.visible_paths_cancellable(cancelled)
+            })?;
         let mut visible = Vec::with_capacity(paths.len());
         rift_tracing::traced!(
             component = "index",
-            operation = "fingerprint.visible_read",
+            operation = "capture.visible_read",
             paths = paths.len(),
             {
                 for batch in paths.chunks(SOURCE_BATCH_FILES) {
@@ -7831,19 +7835,18 @@ fn recorded_capture_attempt(
     let root_identity = root_identity(&root);
     let language = rift_tracing::traced!(
         component = "index",
-        operation = "fingerprint.language_policy",
+        operation = "capture.language_policy",
         { WorkspaceLanguagePolicy::build(&root, languages, text_inclusion) }
     )?;
-    let classified =
-        rift_tracing::traced!(component = "index", operation = "fingerprint.discover", {
-            discover_cancellable(&root, limits, visibility, &language, cancelled)
-        })?;
+    let classified = rift_tracing::traced!(component = "index", operation = "capture.discover", {
+        discover_cancellable(&root, limits, visibility, &language, cancelled)
+    })?;
     let source = classified.source.len();
     let text = classified.text.len() + classified.lockfiles.len();
     let next;
     let answer = rift_tracing::traced!(
         component = "index",
-        operation = "fingerprint.read",
+        operation = "capture.read",
         source = source,
         text = text,
         {
@@ -8165,14 +8168,7 @@ fn read_file(
     })?;
     let bytes = read_file_bytes(handle, path, limits)?;
     let project_path = project_path_below(root, path)?;
-    let mut file = included_file(
-        project_path,
-        bytes,
-        path,
-        provider,
-        limits,
-        (workspace_bytes, FileIdentity::Stat(FileStat::of(&metadata))),
-    )?;
+    let mut file = included_file(project_path, bytes, path, provider, limits, workspace_bytes)?;
     file.set_executable(metadata_is_executable(&metadata));
     Ok(file)
 }
@@ -8233,15 +8229,15 @@ fn analyze_source(
 
 /// Includes one provider-backed file under the workspace bounds.
 ///
-/// The file is keyed by `identity` with a value unique to this read: an on-demand read is
-/// never published, so its key matches no other read.
+/// An on-demand read has no boundary to prove its stat, so the file is keyed by a digest
+/// of the bytes it read.
 pub(crate) fn included_file(
     project_path: ProjectPath,
     bytes: Vec<u8>,
     context_path: &Path,
     provider: &dyn SyntaxProvider,
     limits: WorkspaceIndexLimits,
-    (workspace_bytes, identity): (&mut usize, FileIdentity),
+    workspace_bytes: &mut usize,
 ) -> Result<IndexedFile, RiftError> {
     if bytes.len() > limits.file_bytes_max {
         return errors::index::workspace_file_too_large()
@@ -8275,10 +8271,11 @@ pub(crate) fn included_file(
         provider,
         limits.syntax(),
     )?;
+    let digest = FileDigest::of(source.as_bytes());
     Ok(IndexedFile::new(
         project_path,
         Arc::new(source),
-        identity.digest(Some(unproven_read_key())),
+        digest,
         false,
         syntax,
     ))
@@ -12863,7 +12860,7 @@ mod tests {
         let records = drain.queued_records();
         let refused = records
             .iter()
-            .find(|record| record.message() == "fingerprint.read")
+            .find(|record| record.message() == "capture.read")
             .expect("the refused read records its outcome");
         let fields: serde_json::Value =
             serde_json::from_str(refused.fields()).expect("record fields");
@@ -14751,13 +14748,7 @@ mod tests {
             Path::new("big.rs"),
             &RustSyntaxProvider::default(),
             limits,
-            (
-                &mut workspace_bytes,
-                FileIdentity::Blob {
-                    id: rift_core::GitBlobId::from_bytes([0; 20]),
-                    length: 5,
-                },
-            ),
+            &mut workspace_bytes,
         )
         .expect_err(
             "6 already-counted bytes plus 5 more must cross a ten-byte bound without overflowing",
@@ -18569,6 +18560,47 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_no_proven_record_is_keyed_by_its_content() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let root = directory.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("manifest");
+        fs::write(root.join("racy.rs"), "pub fn racy() {}\n").expect("racy file");
+        fs::File::options()
+            .write(true)
+            .open(root.join("racy.rs"))
+            .expect("racy handle")
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .expect("a modification time past the build boundary");
+        let published = indexed(root, &TextFileInclusion::default());
+        let key = |index: &WorkspaceIndex| {
+            index
+                .text_file(&project("racy.rs"))
+                .map(TextSourceFile::digest)
+        };
+        assert!(key(&published).is_some());
+        // No blob id and no proven stat name the racy file, so its content does, and
+        // another start keys it the same.
+        assert_eq!(key(&published), Some(FileDigest::of(b"pub fn racy() {}\n")));
+        let restarted = indexed(root, &TextFileInclusion::default());
+        assert_eq!(key(&restarted), key(&published));
+        // A file a boundary proved keeps the key of its record, where the filesystem
+        // gives a boundary.
+        let manifest = published
+            .text_file(&project("Cargo.toml"))
+            .expect("manifest");
+        if manifest.read_record().is_some_and(|read| read.proven) {
+            assert_ne!(
+                manifest.digest(),
+                FileDigest::of(manifest.content().as_bytes())
+            );
+        }
+    }
+
+    #[test]
     fn test_a_capture_names_what_moved_and_a_publication_moves_the_revision() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let root = directory.path();
@@ -18647,10 +18679,9 @@ mod framework_cache_tests {
             let changes = PathChanges::resolve(
                 [(
                     source.clone(),
-                    Some(FileRecord::Identity(FileDigest::of_file_state(
-                        text.as_bytes(),
-                        false,
-                    ))),
+                    Some(FileRecord::Identity(
+                        FileDigest::of(text.as_bytes()).file_state(false),
+                    )),
                 )],
                 |path| previous.record(path),
             );
@@ -18724,10 +18755,9 @@ mod framework_cache_tests {
         let changes = PathChanges::resolve(
             [(
                 notes,
-                Some(FileRecord::Identity(FileDigest::of_file_state(
-                    source.as_bytes(),
-                    false,
-                ))),
+                Some(FileRecord::Identity(
+                    FileDigest::of(source.as_bytes()).file_state(false),
+                )),
             )],
             |path| first.record(path),
         );

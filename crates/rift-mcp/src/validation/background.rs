@@ -872,9 +872,9 @@ mod tests {
             .map(|record| record.message().to_owned())
             .collect();
         for stage in [
-            "fingerprint.source_policy",
-            "fingerprint.visible_paths",
-            "fingerprint.visible_read",
+            "capture.source_policy",
+            "capture.visible_paths",
+            "capture.visible_read",
         ] {
             let count = closed.iter().filter(|name| *name == stage).count();
             assert_eq!(

@@ -172,8 +172,6 @@ pub enum FileIdentity {
 const BLOB_TAG: u8 = 1;
 /// Leads the stat-digest material of a stat identity.
 const STAT_TAG: u8 = 2;
-/// Leads the stat-digest material of a stat identity no boundary proved old.
-const UNPROVEN_TAG: u8 = 3;
 
 impl FileIdentity {
     /// The working-tree length this identity records.
@@ -189,10 +187,11 @@ impl FileIdentity {
     ///
     /// A blob identity lays its id and length out directly, so the same tracked content
     /// keys the same in every worktree. A stat identity digests its stat record, never the
-    /// file bytes; `unproven` carries a value unique to one read when no boundary proved the
-    /// stat older than that read, so a same-tick rewrite never shares the key.
+    /// file bytes. The key of a stat names the bytes only when a boundary proved the stat
+    /// older than the read that saw them; a caller holding an unproven stat keys the file
+    /// by its content instead.
     #[must_use]
-    pub fn digest(&self, unproven: Option<u64>) -> FileDigest {
+    pub fn digest(&self) -> FileDigest {
         match self {
             Self::Blob { id, length } => {
                 let mut bytes = [0_u8; 32];
@@ -203,13 +202,7 @@ impl FileIdentity {
             }
             Self::Stat(stat) => {
                 let mut hasher = Sha256::new();
-                match unproven {
-                    None => hasher.update([STAT_TAG]),
-                    Some(read) => {
-                        hasher.update([UNPROVEN_TAG]);
-                        hasher.update(read.to_le_bytes());
-                    }
-                }
+                hasher.update([STAT_TAG]);
                 stat.absorb(&mut hasher);
                 FileDigest::from_bytes(hasher.finalize().into())
             }
@@ -247,12 +240,11 @@ mod tests {
     fn a_blob_digest_lays_out_its_id_and_length() {
         let id = GitBlobId::from_bytes([7; 20]);
         let identity = FileIdentity::Blob { id, length: 12 };
-        let digest = identity.digest(None);
+        let digest = identity.digest();
         assert_eq!(digest.as_bytes()[0], 1);
         assert_eq!(&digest.as_bytes()[1..21], id.as_bytes());
-        assert_eq!(identity.digest(Some(3)), digest, "a blob is never unproven");
         assert_ne!(
-            FileIdentity::Blob { id, length: 13 }.digest(None),
+            FileIdentity::Blob { id, length: 13 }.digest(),
             digest,
             "a working length that differs keys differently"
         );
@@ -260,18 +252,13 @@ mod tests {
     }
 
     #[test]
-    fn a_stat_digest_moves_with_the_stat_and_with_each_unproven_read() {
+    fn a_stat_digest_moves_with_the_stat() {
         let stat = stat_of(b"one");
         let identity = FileIdentity::Stat(stat);
-        assert_eq!(identity.digest(None), identity.digest(None));
-        assert_ne!(identity.digest(Some(1)), identity.digest(None));
-        assert_ne!(identity.digest(Some(1)), identity.digest(Some(2)));
+        assert_eq!(identity.digest(), identity.digest());
         let mut grown = stat;
         grown.length += 1;
-        assert_ne!(
-            FileIdentity::Stat(grown).digest(None),
-            identity.digest(None)
-        );
+        assert_ne!(FileIdentity::Stat(grown).digest(), identity.digest());
         assert_eq!(identity.length(), 3);
     }
 }
