@@ -2064,23 +2064,6 @@ impl WorkspaceIndexPreparation {
         Ok((source, other))
     }
 
-    /// Whether current source, text, and lockfile paths match this preparation's discovery.
-    ///
-    /// Source providers are compared by language identity. Discovery uses the retained
-    /// language policy and bounds, and the caller supplies the accepted source visibility.
-    /// Returns `false` before discovery has completed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] for discovery, configured bounds, or cancellation.
-    pub fn discovered_paths_unchanged(
-        &self,
-        visibility: &SourceVisibility,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<bool, RiftError> {
-        Ok(self.matching_discovery(visibility, cancelled)?.is_some())
-    }
-
     /// Verifies the complete preparation's selected paths and retains its discovery inputs.
     /// The first request still checks current root, policy inputs and every selected path.
     ///
@@ -2117,6 +2100,11 @@ impl WorkspaceIndexPreparation {
         Ok(true)
     }
 
+    /// The current discovery when its source, text, and lockfile paths match this
+    /// preparation's discovery; `None` when they moved or before discovery has completed.
+    ///
+    /// Source providers are compared by language identity. Discovery uses the retained
+    /// language policy and bounds, and the caller supplies the accepted source visibility.
     fn matching_discovery(
         &self,
         visibility: &SourceVisibility,
@@ -9446,25 +9434,28 @@ mod tests {
             let (directory, preparation) = two_text_preparation();
             assert!(
                 preparation
-                    .discovered_paths_unchanged(&visibility, &|| false)
+                    .matching_discovery(&visibility, &|| false)
                     .expect("unchanged discovery")
+                    .is_some()
             );
             let added = directory.path().join(name);
             fs::write(&added, contents).expect("add selected path");
             assert!(
-                !preparation
-                    .discovered_paths_unchanged(&visibility, &|| false)
-                    .expect("changed discovery"),
+                preparation
+                    .matching_discovery(&visibility, &|| false)
+                    .expect("changed discovery")
+                    .is_none(),
                 "new selected path {name} invalidates completed discovery",
             );
             fs::remove_file(added).expect("remove added selected path");
             assert!(
                 preparation
-                    .discovered_paths_unchanged(&visibility, &|| false)
+                    .matching_discovery(&visibility, &|| false)
                     .expect("restored discovery")
+                    .is_some()
             );
             let cancelled = preparation
-                .discovered_paths_unchanged(&visibility, &|| true)
+                .matching_discovery(&visibility, &|| true)
                 .expect_err("cancelled discovery");
             assert_eq!(cancelled.slug(), errors::index::workspace_cancelled::SLUG);
         }
@@ -9478,9 +9469,10 @@ mod tests {
         )
         .expect("preparation configuration");
         assert!(
-            !preparation
-                .discovered_paths_unchanged(&visibility, &|| false)
+            preparation
+                .matching_discovery(&visibility, &|| false)
                 .expect("discovery has not run")
+                .is_none()
         );
     }
 
@@ -16425,7 +16417,8 @@ mod tests {
     }
 
     /// Whether `root` lacks a verified status change time, after checking that the retained
-    /// selection then asks for discovery: such a selection test has nothing further to prove.
+    /// selection then asks for discovery: such a selection test has nothing further to prove,
+    /// and says so before it returns.
     fn selection_needs_discovery(root: &Path, last: &LastCapture) -> bool {
         if crate::capture::supports_stat_reuse(root) {
             return false;
@@ -16435,6 +16428,10 @@ mod tests {
                 .expect("metadata capture")
                 .is_none(),
             "selection reuse needs a verified status change time"
+        );
+        eprintln!(
+            "skipped: {} has no verified status change time, so the selection always asks for discovery",
+            root.display()
         );
         true
     }
