@@ -1,6 +1,6 @@
 use super::{valid_result, validate_request};
 use rift_error::{ErrorValue, RiftError};
-use rift_protocol::symbol_read::{GetSymbolParams, GetSymbolResult};
+use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult};
 use serde_json::{Value, json};
 
 const ID: &str = "rift://symbol/cargo/tokio/rust/tokio#Beacon";
@@ -28,11 +28,11 @@ fn revision(value: &str) -> rift_protocol::revision::Revision {
     rift_protocol::revision::Revision::parse(value).expect("revision fixture")
 }
 
-fn request() -> GetSymbolParams {
+fn request() -> ExactSymbolParams {
     serde_json::from_value(json!({"id": ID})).expect("request")
 }
 
-fn found(declarations: Vec<Value>) -> GetSymbolResult {
+fn found(declarations: Vec<Value>) -> ExactSymbolResult {
     serde_json::from_value(json!({
         "outcome": "found",
         "symbol": {"id": ID, "registry": "crates.io", "language": "rust", "name": "Beacon", "kind": "struct", "origin": {
@@ -67,7 +67,7 @@ fn source_less_found_and_typed_absence_remain_distinct() {
     assert!(valid_result(&request, &found(Vec::new()), 100));
     let mut intrinsic = serde_json::to_value(found(Vec::new())).expect("source-less symbol");
     intrinsic["symbol"]["origin"] = json!({"source_kind": "synthetic"});
-    let intrinsic: GetSymbolResult =
+    let intrinsic: ExactSymbolResult =
         serde_json::from_value(intrinsic).expect("synthetic source-less symbol");
     assert!(valid_result(&request, &intrinsic, 100));
     let missing = serde_json::from_value(json!({
@@ -89,7 +89,7 @@ fn source_less_found_and_typed_absence_remain_distinct() {
 fn exact_answer_rejects_a_different_release_or_captured_view() {
     let mut request = request();
     let mut result = found(Vec::new());
-    if let GetSymbolResult::Found { symbol, .. } = &mut result {
+    if let ExactSymbolResult::Found { symbol, .. } = &mut result {
         symbol.id = Some(rift_protocol::read::SymbolId::parse(OTHER_ID).expect("identity"));
     }
     assert!(!valid_result(&request, &result, 100));
@@ -102,7 +102,7 @@ fn exact_answer_rejects_a_different_release_or_captured_view() {
     assert!(valid_result(&request, &found(Vec::new()), 100));
     let mut stale = serde_json::to_value(found(Vec::new())).expect("found");
     stale["symbol"]["origin"]["package"]["version"] = json!("1.49.0");
-    let stale: GetSymbolResult = serde_json::from_value(stale).expect("stale origin");
+    let stale: ExactSymbolResult = serde_json::from_value(stale).expect("stale origin");
     assert!(
         !valid_result(&request, &stale, 100),
         "the symbol's origin names the answered release"
@@ -132,7 +132,7 @@ fn requested_history_names_releases_of_the_symbol_owner() {
     let with_history = |edges: Value| {
         let mut value = serde_json::to_value(found(Vec::new())).expect("found");
         value["history"] = json!({"symbol": ID, "edges": edges, "complete": false});
-        serde_json::from_value::<GetSymbolResult>(value).expect("found with history")
+        serde_json::from_value::<ExactSymbolResult>(value).expect("found with history")
     };
     let releases = json!([
         {"edge": "changed_in_release", "revision": RELEASE, "change": "body_changed"},
@@ -156,7 +156,7 @@ fn requested_history_names_releases_of_the_symbol_owner() {
 
 #[test]
 fn request_rejects_local_owners_revision_and_malformed_continuation() {
-    let local: GetSymbolParams = serde_json::from_value(json!({
+    let local: ExactSymbolParams = serde_json::from_value(json!({
         "id": "rift://symbol/local/rust/Beacon"
     }))
     .expect("local request");
@@ -322,7 +322,7 @@ fn canonical_documentation_keeps_original_associations_and_refuses_tampered_fact
     let mut request = request();
     request.include.documentation = true;
     let original = documented_result();
-    let result: GetSymbolResult =
+    let result: ExactSymbolResult =
         serde_json::from_value(original.clone()).expect("documented result");
     assert!(valid_result(&request, &result, 100));
     let mut source_less = original.clone();

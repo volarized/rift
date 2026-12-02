@@ -6,7 +6,9 @@ use std::fs;
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
-use rift_protocol::read::{GetSymbolParams, GetSymbolResult, ReadWarning, SYMBOL_ALTERNATIVES_MAX};
+use rift_protocol::read::{
+    ReadWarning, SYMBOL_ALTERNATIVES_MAX, SymbolLookupParams, SymbolLookupResult,
+};
 use rift_server::ReadService;
 use serde_json::{Value, json};
 
@@ -49,12 +51,12 @@ fn fixture(source: &str) -> TestResult<(tempfile::TempDir, ReadService)> {
     Ok((directory, service))
 }
 
-fn lookup(service: &ReadService, request: Value) -> TestResult<GetSymbolResult> {
-    let params: GetSymbolParams = serde_json::from_value(request)?;
-    Ok(service.get_symbol(&params)?)
+fn lookup(service: &ReadService, request: Value) -> TestResult<SymbolLookupResult> {
+    let params: SymbolLookupParams = serde_json::from_value(request)?;
+    Ok(service.lookup_symbol(&params)?)
 }
 
-fn alternatives(result: &GetSymbolResult) -> TestResult<Vec<&str>> {
+fn alternatives(result: &SymbolLookupResult) -> TestResult<Vec<&str>> {
     let alternatives = result
         .warnings
         .iter()
@@ -215,9 +217,9 @@ fn lookup_name_enforces_its_advertised_character_bound() -> TestResult {
         json!({"name": "é".repeat(maximum), "language": "rust"}),
     )?;
     for name in [String::new(), "é".repeat(maximum + 1)] {
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": name}))?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": name}))?;
         let error = service
-            .get_symbol(&params)
+            .lookup_symbol(&params)
             .expect_err("a name outside its bound must refuse");
         assert_eq!(error.slug(), rift_error::errors::server::read_invalid::SLUG);
         assert!(

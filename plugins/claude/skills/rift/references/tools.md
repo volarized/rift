@@ -2,6 +2,20 @@
 
 Generated from the served tool surface.
 
+## edges
+
+Reads the known edges of one symbol by its canonical `id`, or of each symbol of a list
+of IDs, and reports the `revision` each was read at. The answer holds one entry per ID,
+in request order; each edge names its `direction` (`in` or `out`), its `kind`, and the
+symbol at its other end. Use `symbols` to read a symbol's declarations and `search` for
+walks over several edges.
+
+Parameters:
+
+- `id` (required) - Canonical symbol address, or a list of distinct addresses.
+- `registry` - Selects the defining registry of a package symbol.
+- `revision` - Selects a commit, release, or served tree.
+
 ## facets
 
 Reads every declaration of `symbol` with its location, source, and syntax structure.
@@ -30,23 +44,20 @@ Parameters:
 - `text` (required) - Report text sent verbatim.
 - `include` - Diagnostic fields to send alongside `text`.
 
-## get_symbol
+## flows
 
-Reads one logical symbol by its canonical `id` and reports the selected `revision`.
-`page` selects declarations at that revision. Documentation and declaration source are
-selected by default. `include` adds sections and `exclude` removes them. A complete miss
-returns no content. An unavailable selection returns its typed cause. Use `search` to
-discover identities and `facets` to read syntax structure.
+Reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
+lead from one to the other, shortest first, each listing its steps in call order. The
+walk is the one `SERVICE :flows` runs, seeded with the pair. Both symbols belong to one
+owner. Use `edges` for the direct edges of one symbol.
 
 Parameters:
 
-- `id` (required) - Canonical symbol address.
-- `registry` - Selects the defining registry of a package symbol.
-- `include` - Sections to add to the default `documentation`, `source`, and `edges` selections.
-- `exclude` - Sections to remove after applying the defaults and `include`.
+- `from` (required) - The symbol each flow starts at: the first caller.
+- `to` (required) - The symbol each flow ends at: the last callee.
+- `registry` - Selects the defining registry of a package pair.
 - `revision` - Selects a commit, release, or served tree.
-- `page` - The 1-based declaration page.
-- `max_results` - Declarations per page, at most 10,000.
+- `max_results` - Flows to return, at most 32.
 
 ## search
 
@@ -65,4 +76,23 @@ Parameters:
 - `page` - The 1-based page to read.
 - `max_results` - Answer rows per page, at most 1000.
 - `revision` - The indexed revision to read.
+
+## symbols
+
+Reads one logical symbol by its canonical `id`, or each symbol of a list of IDs, and
+reports the selected `revision`. The answer holds one entry per ID, in request order.
+`page` selects declarations at that revision. Documentation and declaration source are
+selected by default. `include` adds sections and `exclude` removes them. A complete miss
+returns no content. An unavailable selection returns its typed cause. Use `search` to
+discover identities and `facets` to read syntax structure.
+
+Parameters:
+
+- `id` (required) - Canonical symbol address, or a list of distinct addresses.
+- `registry` - Selects the defining registry of a package symbol.
+- `include` - Sections to add to the default `documentation` and `source` selections.
+- `exclude` - Sections to remove after applying the defaults and `include`.
+- `revision` - Selects a commit, release, or served tree.
+- `page` - The 1-based declaration page.
+- `max_results` - Declarations per page, at most 10,000.
 

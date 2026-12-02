@@ -14,12 +14,9 @@ async fn test_fixture_paged_reads_ask_for_the_advertised_page_limit() {
             .await;
         assert!(pages.is_ok(), "{pages:?}");
         assert_eq!(server.state.last_query.lock().await.as_deref(), Some(asked));
-        let result = client
-            .get_symbol(&symbol_request())
-            .await
-            .expect("exact read");
+        let result = client.symbols(&symbol_request()).await.expect("exact read");
         assert!(
-            matches!(result, GetSymbolResult::Found { ref declarations, .. } if declarations.len() == 1)
+            matches!(result, ExactSymbolResult::Found { ref declarations, .. } if declarations.len() == 1)
         );
         assert_eq!(server.state.last_query.lock().await.as_deref(), None);
         let requests = server.state.request_log.lock().await;
@@ -134,7 +131,7 @@ async fn exact_declaration_page_keeps_its_bounds() {
     request.page = 1;
     request.max_results = 1;
     let (server, client) = operation_client(OperationFixture::Valid).await;
-    client.get_symbol(&request).await.expect("exact page");
+    client.symbols(&request).await.expect("exact page");
     let requests = server.state.request_log.lock().await;
     let body: serde_json::Value =
         serde_json::from_slice(&requests.last().expect("request").body).expect("body");

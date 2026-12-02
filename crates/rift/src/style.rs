@@ -84,8 +84,8 @@ impl OutputStyle {
         }
     }
 
-    /// Decides one stream's style from the flags, whether the stream is a terminal, and
-    /// the environment `lookup` answers.
+    /// Decides one stream's style from the flags, whether the stream is a terminal, the
+    /// platform, and the environment `lookup` answers.
     ///
     /// Color under `auto`: off when `NO_COLOR` is set and not empty, on when
     /// `CLICOLOR_FORCE` is set and not empty, off when `CI` is set, otherwise on only on a
@@ -97,6 +97,7 @@ impl OutputStyle {
         format: Format,
         verbosity: Verbosity,
         terminal: bool,
+        platform: Platform,
         lookup: impl Fn(&str) -> Option<OsString>,
     ) -> Self {
         let set = |name: &str| lookup(name).is_some_and(|value| !value.is_empty());
@@ -114,7 +115,7 @@ impl OutputStyle {
         let redraw = watched && lookup("TERM").is_none_or(|term| term != "dumb");
         Self {
             color,
-            glyphs: human && draws_emoji(&lookup),
+            glyphs: human && platform.draws_emoji(&lookup),
             terminal: watched,
             redraw,
             format,
@@ -133,26 +134,49 @@ impl OutputStyle {
             Stream::Stdout => io::stdout().is_terminal(),
             Stream::Stderr => io::stderr().is_terminal(),
         };
-        Self::decide(choice, format, verbosity, terminal, |name| {
-            std::env::var_os(name)
-        })
+        Self::decide(
+            choice,
+            format,
+            verbosity,
+            terminal,
+            Platform::CURRENT,
+            |name| std::env::var_os(name),
+        )
     }
 }
 
-/// Whether the terminal draws emoji: always on macOS, under Windows Terminal on Windows,
-/// and with a UTF-8 `LANG` elsewhere, the rule `console` 0.16 applies.
-fn draws_emoji(lookup: &impl Fn(&str) -> Option<OsString>) -> bool {
-    if cfg!(target_os = "macos") {
-        return true;
+/// The operating system whose terminal rule decides whether emoji draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Platform {
+    MacOs,
+    Windows,
+    Other,
+}
+
+impl Platform {
+    /// The platform this process was built for.
+    pub(crate) const CURRENT: Self = if cfg!(target_os = "macos") {
+        Self::MacOs
+    } else if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Other
+    };
+
+    /// Whether the terminal draws emoji: always on macOS, under Windows Terminal
+    /// (`WT_SESSION`) on Windows, and with a UTF-8 `LANG` elsewhere, the rule `console`
+    /// 0.16 applies.
+    fn draws_emoji(self, lookup: &impl Fn(&str) -> Option<OsString>) -> bool {
+        match self {
+            Self::MacOs => true,
+            Self::Windows => lookup("WT_SESSION").is_some(),
+            Self::Other => lookup("LANG").is_some_and(|lang| {
+                lang.to_string_lossy()
+                    .to_ascii_uppercase()
+                    .ends_with("UTF-8")
+            }),
+        }
     }
-    if cfg!(windows) {
-        return lookup("WT_SESSION").is_some();
-    }
-    lookup("LANG").is_some_and(|lang| {
-        lang.to_string_lossy()
-            .to_ascii_uppercase()
-            .ends_with("UTF-8")
-    })
 }
 
 /// The glyph a status line starts with, naming the kind of step.
@@ -740,7 +764,9 @@ mod tests {
 
     use unicode_width::UnicodeWidthChar as _;
 
-    use super::{ColorChoice, Format, Glyph, OutputStyle, Role, StatusLine, Verbosity, thousands};
+    use super::{
+        ColorChoice, Format, Glyph, OutputStyle, Platform, Role, StatusLine, Verbosity, thousands,
+    };
 
     /// The environment of one decision, as name and value pairs.
     fn environment(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
@@ -751,12 +777,23 @@ mod tests {
         move |name| map.get(name).cloned()
     }
 
+    /// One decision on a platform whose glyph rule reads `LANG`, whatever this test runs on.
     fn decide(choice: ColorChoice, terminal: bool, pairs: &[(&str, &str)]) -> OutputStyle {
+        decide_on(Platform::Other, choice, terminal, pairs)
+    }
+
+    fn decide_on(
+        platform: Platform,
+        choice: ColorChoice,
+        terminal: bool,
+        pairs: &[(&str, &str)],
+    ) -> OutputStyle {
         OutputStyle::decide(
             choice,
             Format::Human,
             Verbosity::Normal,
             terminal,
+            platform,
             environment(pairs),
         )
     }
@@ -906,17 +943,23 @@ mod tests {
             Format::Json,
             Verbosity::Normal,
             true,
+            Platform::Other,
             environment(&[("LANG", "en_US.UTF-8")]),
         );
         assert!(!style.color && !style.glyphs && !style.redraw);
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
-    fn glyphs_fall_back_to_plain_tags_without_a_utf8_locale() {
-        assert!(!decide(ColorChoice::Auto, true, &[]).glyphs);
-        assert!(!decide(ColorChoice::Auto, true, &[("LANG", "C")]).glyphs);
-        assert!(decide(ColorChoice::Auto, true, &[("LANG", "C.utf-8")]).glyphs);
+    fn glyphs_follow_the_terminal_rule_of_each_platform() {
+        let glyphs = |platform, pairs: &[(&str, &str)]| {
+            decide_on(platform, ColorChoice::Auto, true, pairs).glyphs
+        };
+        assert!(!glyphs(Platform::Other, &[]));
+        assert!(!glyphs(Platform::Other, &[("LANG", "C")]));
+        assert!(glyphs(Platform::Other, &[("LANG", "C.utf-8")]));
+        assert!(glyphs(Platform::MacOs, &[]));
+        assert!(!glyphs(Platform::Windows, &[("LANG", "en_US.UTF-8")]));
+        assert!(glyphs(Platform::Windows, &[("WT_SESSION", "1")]));
     }
 
     #[test]

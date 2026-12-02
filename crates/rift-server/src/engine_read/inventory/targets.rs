@@ -37,8 +37,8 @@ impl PackageEdge {
     pub fn named(&self, identity: SymbolId) -> rift_protocol::index::StoredEdge {
         let seed = SymbolId(self.target.caller().as_str().to_owned());
         let (from, to) = match self.direction {
-            TraversalDirection::Outgoing => (seed, identity),
-            TraversalDirection::Incoming => (identity, seed),
+            TraversalDirection::Out => (seed, identity),
+            TraversalDirection::In => (identity, seed),
         };
         super::super::graph_edge(
             &from,
@@ -333,7 +333,7 @@ impl Mapping<'_> {
                 if self.target(
                     &seed,
                     &location,
-                    (EdgeKind::HasType, TraversalDirection::Outgoing),
+                    (EdgeKind::HasType, TraversalDirection::Out),
                     ("", None),
                     &mut edges,
                     &mut missing,
@@ -361,7 +361,7 @@ impl Mapping<'_> {
                     if self.target(
                         &answer.site.caller,
                         &location,
-                        (kind, TraversalDirection::Outgoing),
+                        (kind, TraversalDirection::Out),
                         (&answer.site.name, Some(&answer.site.source)),
                         &mut edges,
                         &mut missing,

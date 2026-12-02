@@ -17,8 +17,8 @@ use rift_protocol::{
     configuration::HistoryConfiguration,
     map::WorkspaceMap,
     read::{
-        GetSymbolInclude, GetSymbolParams, GetSymbolResult, ReadWarning, SYMBOL_ALTERNATIVES_MAX,
-        SearchScope,
+        ReadWarning, SYMBOL_ALTERNATIVES_MAX, SearchScope, SymbolInclude, SymbolLookupParams,
+        SymbolLookupResult,
     },
 };
 use rift_server::ReadService;
@@ -155,12 +155,12 @@ fn symbol_pages(
     let mut pages = Vec::new();
     let mut page = 1;
     loop {
-        let result = service.get_symbol(&GetSymbolParams {
+        let result = service.lookup_symbol(&SymbolLookupParams {
             name: name.to_owned(),
             language: None,
             scope: SearchScope::Local,
             packages: Vec::new(),
-            include: GetSymbolInclude::default(),
+            include: SymbolInclude::default(),
             max_results: 1,
             page,
             revision: None,
@@ -181,7 +181,7 @@ fn symbol_pages(
 /// A complete empty lookup carries only its named miss and current declaration identities.
 /// Oracle requests use extracted short names: a name still declared must match exactly.
 fn validate_symbol_page(
-    result: &GetSymbolResult,
+    result: &SymbolLookupResult,
     name: &str,
     current_ids: &BTreeSet<SymbolId>,
     current_names: &BTreeSet<String>,
@@ -233,12 +233,12 @@ fn symbol_page_validation_rejects_incomplete_or_invalid_misses() -> TestResult {
     write_tree_a(directory.path())?;
     let service = build(directory.path())?;
     let (current_ids, current_names) = symbol_facts(directory.path())?;
-    let request = |name: &str| -> TestResult<GetSymbolParams> {
+    let request = |name: &str| -> TestResult<SymbolLookupParams> {
         Ok(serde_json::from_value(
             serde_json::json!({"name": name, "include": {}}),
         )?)
     };
-    let miss = service.get_symbol(&request("Absent")?)?;
+    let miss = service.lookup_symbol(&request("Absent")?)?;
     validate_symbol_page(&miss, "Absent", &current_ids, &current_names)?;
     let wire = serde_json::to_value(&miss)?;
     let preparing = serde_json::json!({
@@ -290,18 +290,18 @@ fn symbol_page_validation_rejects_incomplete_or_invalid_misses() -> TestResult {
     ] {
         let mut invalid = wire.clone();
         invalid["warnings"] = warnings;
-        let result: GetSymbolResult = serde_json::from_value(invalid)?;
+        let result: SymbolLookupResult = serde_json::from_value(invalid)?;
         assert!(
             validate_symbol_page(&result, "Absent", &current_ids, &current_names).is_err(),
             "{result:?}"
         );
     }
     let mut nonempty = miss.clone();
-    nonempty.hits = service.get_symbol(&request("Beacon")?)?.hits;
+    nonempty.hits = service.lookup_symbol(&request("Beacon")?)?.hits;
     assert!(validate_symbol_page(&nonempty, "Absent", &current_ids, &current_names).is_err());
     let mut existing = wire;
     existing["warnings"][0]["name"] = serde_json::json!("Beacon");
-    let existing: GetSymbolResult = serde_json::from_value(existing)?;
+    let existing: SymbolLookupResult = serde_json::from_value(existing)?;
     assert!(validate_symbol_page(&existing, "Beacon", &current_ids, &current_names).is_err());
     let mut continuation = miss;
     continuation.pagination.page = 2;

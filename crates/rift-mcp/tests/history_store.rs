@@ -1,4 +1,4 @@
-//! Drives `get_symbol`'s history through a live rmcp client over a committed fixture
+//! Drives `symbols`'s history through a live rmcp client over a committed fixture
 //! workspace: a timeline the history store answers once the background fill holds the
 //! served commit, with each version's author and the file's move followed, and a second
 //! worktree's server reading the store the first one filled.
@@ -84,19 +84,21 @@ async fn travelled_history(
     assert_eq!(identity.wire_identity(), id);
     let structured = call_retrying_acceptance(
         client,
-        tool_request("get_symbol", &json!({"id": id, "include": ["history"]})),
+        tool_request("symbols", &json!({"id": id, "include": ["history"]})),
     )
     .await?;
+    let structured = structured["symbols"][0].clone();
     assert!(structured.get("outcome").is_none(), "{structured}");
     assert_eq!(structured["symbol"]["id"], id);
     let repeated = call_retrying_acceptance(
         client,
         tool_request(
-            "get_symbol",
+            "symbols",
             &json!({"id": id, "include": ["history"], "revision": structured["revision"]}),
         ),
     )
     .await?;
+    let repeated = repeated["symbols"][0].clone();
     assert!(repeated.get("outcome").is_none(), "{repeated}");
     assert_eq!(repeated["symbol"]["id"], id);
     assert_eq!(repeated["revision"], structured["revision"]);
@@ -142,7 +144,7 @@ fn store_files(folder: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// #751: search exposes the same commit timeline as `get_symbol`.
+/// #751: search exposes the same commit timeline as `symbols`.
 async fn assert_history_queries(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     history: &Value,

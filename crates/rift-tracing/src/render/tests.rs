@@ -143,7 +143,7 @@ fn an_event_in_nested_spans_prints_the_root_the_nearest_span_and_its_own_fields(
         &json!({
             "code.function.name": "rift_index::workspace::walk",
             "files": "12",
-            "root_span": request_span(18, "get_symbol"),
+            "root_span": request_span(18, "symbols"),
             "nearest_span": {
                 "name": "fingerprint.discover",
                 "fields": {"component": "index", "operation": "fingerprint.discover"},
@@ -154,7 +154,7 @@ fn an_event_in_nested_spans_prints_the_root_the_nearest_span_and_its_own_fields(
     assert_eq!(
         page(&[event]),
         "2026-10-04 20:42:58.787Z DEBUG rift_mcp::server::Server::facets   component=mcp \
-         operation=tools/call req=18 tool=get_symbol  ↳ fingerprint.discover component=index \
+         operation=tools/call req=18 tool=symbols  ↳ fingerprint.discover component=index \
          operation=fingerprint.discover walked the workspace component=search files=12\n"
     );
 }

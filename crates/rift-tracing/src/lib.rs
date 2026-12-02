@@ -72,6 +72,7 @@ mod traced;
 
 pub use capture::{
     LOG_QUEUE_RECORDS, LogSink, PANIC_PAYLOAD_BYTES_MAX, install_panic_hook, log_capture,
+    panic_payload,
 };
 pub use drain::{LogDrain, LogLane, RunningLogDrain};
 pub use flight::{OPERATIONS_IN_FLIGHT_MAX, publish_in_flight, warn_in_flight};

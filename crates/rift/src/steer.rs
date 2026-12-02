@@ -317,7 +317,7 @@ fn decide(input: &KernelInput<'_>, environment: EnvironmentFacts) -> Decision {
 /// Renders the deny reason for one qualifying call: what ran, the rift
 /// search tool call that answers the same question, and the once-per-session
 /// promise. Names only tools and resources the served MCP surface has
-/// (`search`, `get_symbol`, `rift://map`) - proven in this module's tests
+/// (`search`, `symbols`, `rift://map`) - proven in this module's tests
 /// against [`rift_mcp::schema::tool_listing`].
 fn deny_reason(tool: &QualifyingTool, suggestion: &str) -> String {
     let clause = if tool.searches_text() {
@@ -328,7 +328,7 @@ fn deny_reason(tool: &QualifyingTool, suggestion: &str) -> String {
     let name = tool.name();
     format!(
         "Rift serves this workspace over MCP. Instead of {name}, call the rift search tool: \
-         {clause} get_symbol answers a known name, and rift://map orients in an unfamiliar \
+         {clause} symbols answers a known name, and rift://map orients in an unfamiliar \
          tree. This redirect happens once per session: the same {name} call passes if retried."
     )
 }
@@ -803,7 +803,7 @@ mod tests {
     #[test]
     fn deny_reason_names_only_tools_the_served_surface_has() {
         let tools = rift_mcp::schema::tool_listing();
-        for name in ["search", "get_symbol"] {
+        for name in ["search", "symbols"] {
             assert!(
                 tools.iter().any(|tool| tool.name.as_ref() == name),
                 "the served surface must carry {name}"
@@ -819,7 +819,7 @@ mod tests {
         let glob_reason = deny_reason(&QualifyingTool::Glob, &listing);
         for reason in [&grep_reason, &glob_reason] {
             assert!(reason.contains("search"), "{reason}");
-            assert!(reason.contains("get_symbol"), "{reason}");
+            assert!(reason.contains("symbols"), "{reason}");
             assert!(reason.contains("rift://map"), "{reason}");
         }
         assert!(

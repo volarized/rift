@@ -4898,6 +4898,7 @@ name = "rift-core"
 version = "0.0.107"
 dependencies = [
  "get-size2",
+ "jsonschema",
  "percent-encoding",
  "rift-error",
  "rift-protocol",

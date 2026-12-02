@@ -1030,7 +1030,7 @@ fn selectors() -> [(&'static str, Value); 9] {
                     },
                 },
                 "required": ["manager", "name"],
-                "description": "One package a `get_symbol` or `search` request names beside the dependency context.",
+                "description": "One package a `symbols` or `search` request names beside the dependency context.",
                 "examples": [
                     {
                         "manager": "cargo",

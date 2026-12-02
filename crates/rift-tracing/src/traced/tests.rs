@@ -615,6 +615,52 @@ fn span_instruments_a_future_and_keeps_the_caller_target() {
     );
 }
 
+#[test]
+fn an_instrumented_future_completes_or_cancels_under_the_dispatch_that_opened_its_span() {
+    const RESUMED: &str = "rift_tracing::traced::tests::resumed";
+    const RESTORED: &str = "rift_tracing::traced::tests::restored";
+
+    let events = |recorder: &Recorder| {
+        let targets = recorder.targets.lock().expect("not poisoned");
+        [RESUMED, RESTORED].map(|marker| {
+            targets
+                .iter()
+                .filter(|target| target.as_str() == marker)
+                .count()
+        })
+    };
+
+    for complete in [true, false] {
+        let (origin, _origin_guard) = recording();
+        // The index supervisor's shape: a build span around a worker span, both opened
+        // under one recorder, resumed after the thread's default changed.
+        let mut work = Box::pin(crate::info_span!("index.build").instrument(async {
+            crate::debug_span!("worker.run")
+                .instrument(async {
+                    YieldOnce::default().await;
+                    tracing::info!(target: RESUMED, "resumed");
+                })
+                .await;
+        }));
+        assert!(poll_once(work.as_mut()).is_pending());
+
+        let (ambient, _ambient_guard) = recording();
+        if complete {
+            assert!(poll_once(work.as_mut()).is_ready());
+        }
+        drop(work);
+        assert!(ambient.named("index.build").is_none());
+        assert!(ambient.named("worker.run").is_none());
+        tracing::info!(target: RESTORED, "restored");
+        assert_eq!(events(&ambient), [0, 1]);
+
+        let build = origin.named("index.build").expect("the build span opened");
+        let worker = origin.named("worker.run").expect("the worker span opened");
+        assert!(build.closed && worker.closed, "{build:?} {worker:?}");
+        assert_eq!(events(&origin), [usize::from(complete), 0]);
+    }
+}
+
 /// The number of calls the operation `operation` recorded under `status.code` `Error` and
 /// `error_type`.
 fn failed_calls(

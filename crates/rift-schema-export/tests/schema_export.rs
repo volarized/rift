@@ -194,7 +194,7 @@ fn package_index_schema_document_is_deterministic() -> TestResult {
         rift_protocol::schema::package_index_schema_document()
     );
     let document: Value = serde_json::from_str(&first)?;
-    assert_eq!(document["title"], "PackagePublication");
+    assert_eq!(document["title"], "PackageRecordFile");
     Ok(())
 }
 
