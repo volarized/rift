@@ -309,8 +309,8 @@ files become the declarations the global index answers from.
 When global access is disabled or the global API cannot answer, the server logs why package facts
 are missing. It logs `package_absent` or `package_requirement_absent` when the publication holds
 no matching release, `package_substituted` when the nearest release answers, and
-`package_unavailable` for an entry no public registry serves. The
-[Reading results](/docs/mcp#reads) lists these records.
+`package_unavailable` for an entry no public registry serves. Run `rift server logs` to inspect
+these records.
 
 ## Providers
 

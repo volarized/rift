@@ -294,17 +294,27 @@ A malformed symbol ID fails validation before lookup.
 
 <ReadExample name="malformed-symbol" />
 
-An incomplete exact selection returns the requested `id` and a typed `reason`. In a list, an
-entry the server cannot read answers this way while the other entries still answer.
+An unavailable entry carries the requested `id` and a typed `reason`. When a server reads several
+IDs, a failed global request gives each affected ID the reason `read_failed`. The server refuses
+the request when a project read fails. It also refuses a request for one ID when its global read
+fails.
+
+For a list spanning several projects, the proxy keeps the entries from projects that answer.
+Each symbol from a project that refuses its read carries the reason `read_failed`.
 
 <McpTool name="symbols" />
 
 ## Facets [#tool-facets]
 
 Pass a symbol ID from `search` or `symbols` to `facets`, or a list of them, when you need a
-declaration's byte range and edges. The answer holds one entry per symbol, in request order. An
-entry the server cannot read carries its `symbol` and a typed `reason`, and the other entries
-still answer.
+declaration's byte range and edges. A successful answer holds one entry per symbol, in request
+order. Each unavailable entry carries its `symbol` and a typed `reason`.
+
+When a server reads several symbols, a failed global request gives each affected symbol the
+reason `read_failed`. The server uses the same reason for a project symbol with no declaration.
+The server refuses the request for other project read failures, or when it reads one symbol
+and that read fails. The proxy handles lists spanning projects as it does for
+[`symbols`](#tool-symbols).
 
 <ReadExample name="symbol-facets" />
 
