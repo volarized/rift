@@ -69,7 +69,7 @@ fn assert_validates(validator: &Validator, instance: &Value, context: &str) {
 /// Verifies source-unit resolvers and client-visible result fields.
 fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
     let context = format!("{name} result");
-    let structured = if name == "symbols" {
+    let structured = if matches!(name, "symbols" | "edges") {
         &structured["symbols"][0]
     } else {
         structured
@@ -143,7 +143,7 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
 /// Exact retrieval reaches the released owner its canonical identity names.
 fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
     use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
-    if name == "symbols" {
+    if matches!(name, "symbols" | "edges") {
         let identity = SymbolIdentity::parse(request["id"].as_str()?).ok()?;
         return Some(matches!(
             identity.owner(),
@@ -471,8 +471,9 @@ async fn symbols_proved_miss_reports_matches_and_schema_validates() -> TestResul
     let (input, output) = validators.get("symbols").ok_or("symbols advertised")?;
     let request = absent_request(&client, "beacon_ane", "rust", None).await?;
     assert_validates(input, &request, "symbols request");
-    assert!(input.is_valid(&json!({"id": request["id"], "include":["history","edges"]})));
+    assert!(input.is_valid(&json!({"id": request["id"], "include":["history"]})));
     for invalid in [
+        json!({"id":request["id"], "include":["history","edges"]}),
         json!({"id":request["id"], "include":{"history":true}}),
         json!({"id":request["id"], "include":["source","source"]}),
         json!({"id":request["id"], "exclude":["other"]}),
@@ -872,7 +873,7 @@ async fn every_tool_result_validates_against_served_output_schema() -> TestResul
                 .ok_or("structured corpus result")?;
             assert_validates(output, &structured, &format!("{name} result"));
             assert_wire_hygiene(name, &request, &structured);
-            let structured = if name == "symbols" {
+            let structured = if matches!(name, "symbols" | "edges") {
                 structured["symbols"][0].clone()
             } else {
                 structured
@@ -1013,7 +1014,7 @@ fn traversal_refusal_corpus(target: &str, seed: &str) -> Vec<(Value, InputSchema
             ErrorCode::InvalidRequest,
         ),
         (
-            json!({"query":"ASK {}", "traversal":{"seed":seed,"direction":"outgoing"}}),
+            json!({"query":"ASK {}", "traversal":{"seed":seed,"direction":"out"}}),
             InputSchema::Refuses,
             ErrorCode::InvalidRequest,
         ),

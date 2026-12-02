@@ -44,11 +44,12 @@ const ERROR_STATUSES: [StatusCode; 10] = [
     StatusCode::SERVICE_UNAVAILABLE,
 ];
 
-const ENDPOINTS: [Endpoint; 7] = [
+const ENDPOINTS: [Endpoint; 8] = [
     Endpoint::Capabilities,
     Endpoint::Resolutions,
     Endpoint::Search,
     Endpoint::Symbols,
+    Endpoint::Edges,
     Endpoint::Facets,
     Endpoint::Patterns,
     Endpoint::Declarations,
@@ -60,6 +61,7 @@ pub(crate) enum Endpoint {
     Resolutions,
     Search,
     Symbols,
+    Edges,
     Facets,
     Patterns,
     Declarations,
@@ -72,6 +74,7 @@ impl Endpoint {
             Self::Resolutions => "/v1/resolutions",
             Self::Search => "/v1/search",
             Self::Symbols => "/v1/symbols",
+            Self::Edges => "/v1/edges",
             Self::Facets => "/v1/facets",
             Self::Patterns => "/v1/patterns",
             Self::Declarations => "/v1/declarations",
@@ -84,6 +87,7 @@ impl Endpoint {
             Self::Resolutions
             | Self::Search
             | Self::Symbols
+            | Self::Edges
             | Self::Facets
             | Self::Patterns
             | Self::Declarations => Method::POST,
@@ -96,6 +100,7 @@ impl Endpoint {
             Self::Resolutions => "resolvePackageContext",
             Self::Search => "searchPackages",
             Self::Symbols => "symbols",
+            Self::Edges => "edges",
             Self::Facets => "facets",
             Self::Patterns => "searchPackagePatterns",
             Self::Declarations => "findDeclarations",
@@ -220,6 +225,7 @@ pub fn validate(path: &Path) -> Result<(), ContractError> {
     validate_symbol_contract(&document).map_err(&invalid)?;
     validate_facets_contract(&document).map_err(&invalid)?;
     validate_search_contract(&document).map_err(&invalid)?;
+    validate_edges_contract(&document).map_err(&invalid)?;
     validate_bounds(&spec).map_err(&invalid)?;
     validate_optional_properties_omit_null(&document).map_err(&invalid)?;
     validate_patterns(&document).map_err(&invalid)?;
@@ -343,8 +349,10 @@ fn validate_response_media(
             }
             continue;
         }
-        if matches!(endpoint, Endpoint::Symbols | Endpoint::Search)
-            && *status == StatusCode::SERVICE_UNAVAILABLE
+        if matches!(
+            endpoint,
+            Endpoint::Symbols | Endpoint::Search | Endpoint::Edges
+        ) && *status == StatusCode::SERVICE_UNAVAILABLE
         {
             if response.content.len() != 2
                 || !response.content.contains_key("application/json")
@@ -401,17 +409,11 @@ fn validate_search_contract(document: &Value) -> Result<(), String> {
     for (schema, expected) in [
         (
             &operation["requestBody"]["content"]["application/json"]["schema"],
-            json!({"oneOf": [
-                {"$ref": "#/components/schemas/PackageSearchRequest"},
-                {"$ref": "#/components/schemas/EdgeSearchRequest"}
-            ]}),
+            json!({"$ref": "#/components/schemas/PackageSearchRequest"}),
         ),
         (
             &operation["responses"]["200"]["content"]["application/json"]["schema"],
-            json!({"oneOf": [
-                {"$ref": "#/components/schemas/PackageSearchPage"},
-                {"$ref": "#/components/schemas/EdgeSearchPage"}
-            ]}),
+            json!({"$ref": "#/components/schemas/PackageSearchPage"}),
         ),
         (
             &operation["responses"]["503"]["content"]["application/json"]["schema"],
@@ -419,7 +421,31 @@ fn validate_search_contract(document: &Value) -> Result<(), String> {
         ),
     ] {
         if schema != &expected {
-            return Err("POST /v1/search must declare ranked and raw edge reads".to_owned());
+            return Err("POST /v1/search must declare ranked package reads".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Pins `/v1/edges` to the raw edge request, its page, and the typed unavailable outcome.
+fn validate_edges_contract(document: &Value) -> Result<(), String> {
+    let operation = &document["paths"]["/v1/edges"]["post"];
+    for (schema, expected) in [
+        (
+            &operation["requestBody"]["content"]["application/json"]["schema"],
+            json!({"$ref": "#/components/schemas/EdgeSearchRequest"}),
+        ),
+        (
+            &operation["responses"]["200"]["content"]["application/json"]["schema"],
+            json!({"$ref": "#/components/schemas/EdgeSearchPage"}),
+        ),
+        (
+            &operation["responses"]["503"]["content"]["application/json"]["schema"],
+            json!({"$ref": "#/components/schemas/SearchUnavailable"}),
+        ),
+    ] {
+        if schema != &expected {
+            return Err("POST /v1/edges must declare raw edge reads".to_owned());
         }
     }
     Ok(())

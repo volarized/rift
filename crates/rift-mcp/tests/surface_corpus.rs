@@ -17,6 +17,12 @@ retry = { attempts = 2, delay = \"1ms\", delay_limit = \"1ms\" }\n";
 pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
     let mut requests = vec![
         ("symbols", json!({ "name": "beacon_one" })),
+        ("edges", json!({ "name": "beacon_one" })),
+        // The fixture global API answers the edges of a collected package symbol.
+        (
+            "edges",
+            json!({ "name": "helper_beacon", "scope": "global" }),
+        ),
         ("search", json!({ "query": "beacon", "max_results": 1 })),
         ("search", json!({ "query": "beacon", "include": {} })),
         // The fixture global API's collected package answers these: a package hit
@@ -122,7 +128,7 @@ pub(crate) async fn prepared_corpus(
 ) -> Result<Vec<(&'static str, Value)>, Box<dyn std::error::Error>> {
     let mut requests = corpus();
     for (tool, request) in &mut requests {
-        if *tool == "symbols" {
+        if matches!(*tool, "symbols" | "edges") {
             let name = request["name"]
                 .as_str()
                 .ok_or("corpus declaration name")?

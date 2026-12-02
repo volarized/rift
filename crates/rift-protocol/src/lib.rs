@@ -25,6 +25,7 @@ pub mod identity;
 pub mod index;
 pub mod lock;
 pub mod map;
+pub mod mcp_edges;
 pub mod mcp_facets;
 mod mcp_projection;
 pub mod mcp_symbol;

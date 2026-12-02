@@ -206,7 +206,7 @@ async fn package_calls_spend_inventory_records_before_naming()
         &engines,
         &roots,
         &seed,
-        TraversalDirection::Outgoing,
+        TraversalDirection::Out,
         deadline.at(),
     ))
     .await?;

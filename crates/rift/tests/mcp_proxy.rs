@@ -83,7 +83,7 @@ use surface_corpus::SurfaceFixture;
 use tokio::sync::Notify;
 
 /// The tools the workspace server advertises, in served order.
-const SERVED_TOOL_NAMES: [&str; 4] = ["facets", "feedback", "search", "symbols"];
+const SERVED_TOOL_NAMES: [&str; 5] = ["edges", "facets", "feedback", "search", "symbols"];
 
 #[test]
 fn proxied_engine_bound_covers_two_retry_sequences_and_election() {

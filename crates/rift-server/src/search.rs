@@ -5044,7 +5044,7 @@ impl Tower {
     /// leaves the walk nowhere to start.
     #[test]
     fn validate_search_refuses_a_traversal_that_names_no_seed() {
-        let arguments = json!({"traversal": {"direction": "incoming"}});
+        let arguments = json!({"traversal": {"direction": "in"}});
         let params: SearchParams =
             serde_json::from_value(arguments.clone()).expect("the request parses");
 

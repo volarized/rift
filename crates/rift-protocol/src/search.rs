@@ -31,9 +31,9 @@ pub struct GraphHop {
 #[serde(rename_all = "snake_case")]
 pub enum HopDirection {
     /// The walk followed the edge from source to target.
-    Outgoing,
+    Out,
     /// The walk followed the edge against its direction, from target to source.
-    Incoming,
+    In,
 }
 
 /// Which indexed field produced a search hit.
@@ -472,7 +472,7 @@ impl SearchInclude {
         "target": "symbol",
         "traversal": {
             "seed": "rift://symbol/local/rust/rift_server/read#ReadService",
-            "direction": "incoming",
+            "direction": "in",
             "depth": 2,
             "kinds": [
                 "references"
@@ -484,7 +484,7 @@ impl SearchInclude {
         "target": "symbol",
         "traversal": {
             "seed": "rift://symbol/local/rust/rift_server/engine_read#resolve_symbol_callees",
-            "direction": "outgoing",
+            "direction": "out",
             "kinds": [
                 "calls"
             ]
@@ -885,7 +885,7 @@ pub const SEARCH_TRAVERSAL_KINDS_MAX: usize = EdgeKind::VARIANTS.len();
 #[schemars(extend("examples" = [
     {
         "seed": "rift://symbol/local/rust/rift_server/read#ReadService",
-        "direction": "incoming",
+        "direction": "in",
         "depth": 1
     }
 ]))]
@@ -893,11 +893,14 @@ pub struct SearchTraversal {
     /// The declaration the walk starts at. The seed itself is never a hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<SymbolId>,
-    /// The direction the walk follows from each visited symbol. Omitted, `incoming`.
+    /// Which edges the walk follows from each visited symbol: `in` reaches the
+    /// declarations referencing it, `out` the declarations it calls. Omitted, `in`.
     #[serde(default = "default_search_traversal_direction")]
     pub direction: TraversalDirection,
     /// Portable edge kinds eligible for the walk. Omitted or empty, every kind is
-    /// eligible.
+    /// eligible. A language engine supplies the edges of both directions: its references
+    /// for `in`, each hop carrying the `references` kind, and its call hierarchy for `out`,
+    /// each hop carrying the `calls` kind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 29))]
     pub kinds: Vec<EdgeKind>,
@@ -913,27 +916,25 @@ pub struct SearchTraversal {
 }
 
 fn default_search_traversal_direction() -> TraversalDirection {
-    TraversalDirection::Incoming
+    TraversalDirection::In
 }
 
 fn default_search_traversal_depth() -> u64 {
     SEARCH_TRAVERSAL_DEPTH_DEFAULT
 }
 
-/// The direction a traversal follows from each visited symbol. All stored edge kinds are
-/// eligible when `kinds` is empty or omitted.
+/// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
+/// for edges leaving it.
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum TraversalDirection {
-    /// Follows edges ending at each visited symbol. A language engine can add `references`
-    /// edges.
+    /// Edges arriving at the symbol.
     #[default]
-    Incoming,
-    /// Follows edges starting at each visited symbol. A language engine can add `calls`
-    /// edges from its call hierarchy.
-    Outgoing,
+    In,
+    /// Edges leaving the symbol.
+    Out,
 }
 
 #[cfg(test)]
@@ -1096,7 +1097,7 @@ mod tests {
     fn search_traversal_schema_defaults_equal_the_enforced_constants() {
         let schema = serde_json::to_value(schemars::schema_for!(SearchTraversal)).expect("schema");
         let properties = &schema["properties"];
-        assert_eq!(properties["direction"]["default"], json!("incoming"));
+        assert_eq!(properties["direction"]["default"], json!("in"));
         assert_eq!(
             properties["depth"]["default"],
             json!(SEARCH_TRAVERSAL_DEPTH_DEFAULT)
@@ -1311,7 +1312,7 @@ mod tests {
         }))
         .expect("a traversal-only request must parse");
         let traversal = params.traversal.expect("traversal must be present");
-        assert_eq!(traversal.direction, TraversalDirection::Incoming);
+        assert_eq!(traversal.direction, TraversalDirection::In);
         assert_eq!(traversal.depth, SEARCH_TRAVERSAL_DEPTH_DEFAULT);
         assert!(traversal.kinds.is_empty());
         assert!(traversal.to.is_none());

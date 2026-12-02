@@ -301,25 +301,6 @@ fn found_symbol(
         declaration_section(&mut Lines::new(out, 0, 1), found, declaration)?;
     }
 
-    if let Some(edges) = &found.edges {
-        out.raw_line(0, "edges:")?;
-        let mut previous = None;
-        for edge in edges {
-            if previous != Some(edge.direction) {
-                let title = match edge.direction {
-                    rift_protocol::read::TraversalDirection::Incoming => "incoming:",
-                    rift_protocol::read::TraversalDirection::Outgoing => "outgoing:",
-                };
-                layout::entry(out, 0, title)?;
-                previous = Some(edge.direction);
-            }
-            layout::entry(
-                out,
-                1,
-                &format!("{}: {}", edge.kind.0, edge.symbol.as_str()),
-            )?;
-        }
-    }
     let mut lines = Lines::new(out, 0, 1);
     if total == 0 {
         for block in &found.symbol.documentation {
@@ -377,4 +358,45 @@ fn declaration_section(
         lines.verbatim(1, &documentation.text)?;
     }
     Ok(())
+}
+
+/// Writes the edges of one symbol: its identity, the edges grouped under `in:` and `out:`,
+/// then the release or commit they were read at.
+pub(super) fn edges(
+    out: &mut crate::output::text::TextWriter,
+    symbol: &rift_protocol::mcp_edges::SymbolEdges,
+) -> Result<(), TextError> {
+    use rift_protocol::mcp_edges::SymbolEdges;
+
+    match symbol {
+        SymbolEdges::Found { .. } => out.raw_line(0, symbol.id().as_str())?,
+        SymbolEdges::Missing { id, .. } => {
+            out.raw_line(0, &format!("symbol not found: {}", id.as_str()))?;
+        }
+        SymbolEdges::Unavailable { id, reason, .. } => {
+            out.raw_line(0, &super::unavailable::line(*reason))?;
+            out.raw_line(0, id.as_str())?;
+        }
+    }
+    let edges = symbol.edges();
+    if !edges.is_empty() {
+        out.raw_line(0, "edges:")?;
+    }
+    let mut previous = None;
+    for edge in edges {
+        if previous != Some(edge.direction) {
+            let title = match edge.direction {
+                rift_protocol::read::TraversalDirection::In => "in:",
+                rift_protocol::read::TraversalDirection::Out => "out:",
+            };
+            layout::entry(out, 0, title)?;
+            previous = Some(edge.direction);
+        }
+        layout::entry(
+            out,
+            1,
+            &format!("{}: {}", edge.kind.0, edge.symbol.as_str()),
+        )?;
+    }
+    layout::selected_revision(out, symbol.revision())
 }

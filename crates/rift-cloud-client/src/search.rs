@@ -116,7 +116,7 @@ mod tests {
         let mut value = runtime_hit();
         value["distance"] = json!(1);
         value["traversal_path"] = json!([{
-            "direction": "outgoing",
+            "direction": "out",
             "edge": {
                 "from": "rift://symbol/stdlib/node/javascript/fs/open",
                 "to": "rift://symbol/stdlib/node/javascript/fs/readFile",

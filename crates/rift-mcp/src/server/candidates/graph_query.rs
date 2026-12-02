@@ -1597,10 +1597,10 @@ mod tests {
             .route("/rift/v1/capabilities", get(|| async {
                 json_response(&graph_capabilities(
                     &["cargo"],
-                    &[graph_adjacency_capability("outgoing", &["calls", "references"])],
+                    &[graph_adjacency_capability("out", &["calls", "references"])],
                 ))
             }))
-            .route("/rift/v1/search", post(move |bytes: axum::body::Bytes| {
+            .route("/rift/v1/edges", post(move |bytes: axum::body::Bytes| {
                 let requests = Arc::clone(&requests);
                 let expires = endpoint_expiry.clone();
                 async move {
@@ -1650,12 +1650,12 @@ mod tests {
             .route("/rift/v1/capabilities", get(|| async {
                 json_response(&graph_capabilities(
                     &["pypi"],
-                    &[graph_adjacency_capability("incoming", &["calls"])],
+                    &[graph_adjacency_capability("in", &["calls"])],
                 ))
             }))
-            .route("/rift/v1/search", post(|bytes: axum::body::Bytes| async move {
+            .route("/rift/v1/edges", post(|bytes: axum::body::Bytes| async move {
                 let request: Value = serde_json::from_slice(&bytes).expect("valid reverse request");
-                assert_eq!(request["edges"]["direction"], "incoming");
+                assert_eq!(request["edges"]["direction"], "in");
                 assert_eq!(request["edges"]["kinds"], json!(["calls"]));
                 assert_eq!(request["packages"].as_array().expect("exact domain").len(), 2);
                 let (seed, caller, id) = match request["edges"]["seeds"][0].as_str() {

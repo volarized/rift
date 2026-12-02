@@ -17,6 +17,8 @@ const SEARCH_TOOL: &str = "search";
 const SYMBOLS_TOOL: &str = "symbols";
 /// Name of the tool whose answer the layout check handles third.
 const FACETS_TOOL: &str = "facets";
+/// Name of the tool whose answer the layout check handles fourth.
+const EDGES_TOOL: &str = "edges";
 
 /// Panics unless the text of a successful `tool` result states what its form promises.
 ///
@@ -55,6 +57,7 @@ fn text_states(tool: &str, result: &CallToolResult) -> Result<(), String> {
         }
         SEARCH_TOOL => layout::text_states(Tool::Search, text, structured),
         SYMBOLS_TOOL => symbols_text_states(text, structured),
+        EDGES_TOOL => edges_text_states(text, structured),
         FACETS_TOOL if structured.get("declarations").is_some() => {
             syntax_elements_summary_text_states(text, structured)
         }
@@ -108,7 +111,46 @@ fn syntax_elements_summary_text_states(
     Ok(())
 }
 
-/// Checks the exact symbol and its original declaration projections in canonical text.
+/// Checks an `edges` answer: each entry opens with its identity, a missing one names it as not
+/// found, and each edge of a found one sits under the `in:` or `out:` group of its direction
+/// as `kind: symbol`.
+fn edges_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
+    let entries = structured["symbols"].as_array().ok_or("$.symbols")?;
+    let mut lines = text.lines();
+    for entry in entries {
+        let id = entry["id"].as_str().ok_or("$.symbols[].id")?;
+        let missing = format!("symbol not found: {id}");
+        if !lines.any(|line| line == id || line == missing) {
+            return Err(format!("missing the block of {id}"));
+        }
+        let edges = match entry["outcome"].as_str() {
+            Some("found") => entry["edges"].as_array().ok_or("$.symbols[].edges")?,
+            Some("missing" | "unavailable") => continue,
+            _ => return Err("$.symbols[].outcome".to_owned()),
+        };
+        let mut group = None;
+        for edge in edges {
+            let direction = edge["direction"].as_str().ok_or("$.edges[].direction")?;
+            let line = format!(
+                "{}: {}",
+                edge["kind"].as_str().ok_or("$.edges[].kind")?,
+                edge["symbol"].as_str().ok_or("$.edges[].symbol")?
+            );
+            if group != Some(direction) {
+                let title = format!("{direction}:");
+                if !lines.any(|text| text.trim() == title) {
+                    return Err(format!("missing the `{title}` group of {id}"));
+                }
+                group = Some(direction);
+            }
+            if !lines.any(|text| text.trim() == line) {
+                return Err(format!("missing the edge `{line}` of {id}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Checks a `symbols` answer: one entry states what an exact read promises, and several
 /// entries each open their own block with their identity, in request order.
 fn symbols_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
@@ -130,6 +172,7 @@ fn symbols_text_states(text: &str, structured: &serde_json::Value) -> Result<(),
     Ok(())
 }
 
+/// Checks the exact symbol and its original declaration projections in canonical text.
 fn canonical_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     if structured.get("outcome").is_some() || structured.get("warnings").is_some() {
         return Err("symbol diagnostics or outcome tag in the response".to_owned());

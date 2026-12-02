@@ -316,7 +316,7 @@ async fn await_local_caller(
     fixture: &GlobalFixture,
 ) -> TestResult {
     let incoming = json!({
-        "traversal": { "seed": "rift://symbol/local/rust/walk#beacon", "direction": "incoming" }
+        "traversal": { "seed": "rift://symbol/local/rust/walk#beacon", "direction": "in" }
     });
     let (answer, logged_warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         client,
@@ -406,7 +406,7 @@ async fn outgoing_walk_past_a_held_global_answer(hold: Hold) -> TestResult {
         .await?;
     await_local_caller(&client, &fixture).await?;
     let walk = json!({
-        "traversal": { "seed": "rift://symbol/local/rust/walk#caller", "direction": "outgoing" }
+        "traversal": { "seed": "rift://symbol/local/rust/walk#caller", "direction": "out" }
     });
     let started = tokio::time::Instant::now();
     let (answer, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
@@ -508,7 +508,7 @@ async fn unversioned_python_runtime_positions_remain_unasked() -> TestResult {
     files.push((".python-version", "3.12.3\n"));
     let (_directory, client, server_task) = served_workspace(&files, Some(configuration)).await?;
     let walk = json!({
-        "traversal": {"seed": "rift://symbol/local/python/app#counted", "direction": "outgoing"}
+        "traversal": {"seed": "rift://symbol/local/python/app#counted", "direction": "out"}
     });
     let (answer, logged_warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         &client,
@@ -875,6 +875,42 @@ async fn a_package_symbol_history_names_the_releases_the_global_api_answers() ->
     Ok(())
 }
 
+/// A package edge read the global API cannot answer is that symbol's typed unavailable entry,
+/// never an empty edge list, and a symbol the release lacks is its missing entry.
+#[tokio::test]
+async fn package_symbol_edges_name_their_outcome() -> TestResult {
+    let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint,
+    );
+    let (directory, client, server_task) = served_probe_workspace(configuration).await?;
+    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+    let absent = global_api::collected_identity(SymbolFixture::Valid, "absent_beacon");
+    let answer = call_tool(&client, "edges", json!({"id": [id, absent]})).await?;
+    assert_eq!(
+        answer,
+        json!({"symbols": [
+            {
+                "outcome": "unavailable",
+                "id": id,
+                "revision": "rift://revision/cargo/crates.io/demo@1.0.0",
+                "reason": "read_failed"
+            },
+            {
+                "outcome": "missing",
+                "id": absent,
+                "revision": "rift://revision/cargo/crates.io/demo@1.0.0"
+            }
+        ]}),
+        "{answer:#}"
+    );
+    drop(directory);
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
     let fixture = GlobalFixture::start_with(FixtureOptions {
@@ -889,26 +925,15 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
     let (directory, client, server_task) = served_probe_workspace(configuration).await?;
     let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
     let target = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
-    let answer = call_tool(
-        &client,
-        "symbols",
-        json!({
-            "id":id, "include":["edges"], "exclude":["source", "documentation"]
-        }),
-    )
-    .await?;
+    let answer = call_tool(&client, "edges", json!({"id": id})).await?;
     assert_eq!(
-        answer["revision"],
-        "rift://revision/cargo/crates.io/demo@1.0.0"
-    );
-    assert_eq!(
-        answer["edges"],
-        json!([{"direction":"outgoing", "kind":"contains", "symbol": target}]),
-        "{answer:#}"
-    );
-    assert!(answer.get("documentation").is_none(), "{answer:#}");
-    assert!(
-        answer["declarations"][0].get("source").is_none(),
+        answer,
+        json!({"symbols": [{
+            "outcome": "found",
+            "id": id,
+            "revision": "rift://revision/cargo/crates.io/demo@1.0.0",
+            "edges": [{"direction":"out", "kind":"contains", "symbol": target}]
+        }]}),
         "{answer:#}"
     );
     let requests = fixture.requests().await;
@@ -917,13 +942,20 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
             .iter()
             .any(|request| request.uri.ends_with("/v1/facets"))
     );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.uri.contains("/v1/search")),
+        "an edge read posts to /v1/edges alone: {requests:#?}"
+    );
     let edges = requests
         .iter()
+        .filter(|request| request.uri.contains("/v1/edges"))
         .filter_map(|request| request.body.as_ref())
         .find(|body| body.get("edges").is_some())
         .ok_or("expected raw edge request")?;
     assert_eq!(edges["edges"]["seeds"], json!([id]));
-    assert_eq!(edges["edges"]["direction"], "outgoing");
+    assert_eq!(edges["edges"]["direction"], "out");
     assert_eq!(
         edges["packages"],
         json!([{"manager":"cargo", "registry":"crates.io", "name":"demo", "version":"1.0.0"}])
@@ -2514,7 +2546,7 @@ async fn an_unadvertised_feature_answers_project_hits_with_capability_unavailabl
         );
     }
     let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    let answer = call_tool(&client, "symbols", json!({"id": id, "include":["edges"]})).await?;
+    let answer = call_tool(&client, "symbols", json!({"id": id})).await?;
     assert_eq!(answer["symbol"]["id"], id, "{answer:#}");
     assert!(answer.get("documentation").is_none(), "{answer:#}");
     assert!(

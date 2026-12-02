@@ -49,7 +49,7 @@ impl<'request> FlowAcquisition<'request> {
         deadline: RequestDeadline,
     ) -> Self {
         let step = AdjacencyStep {
-            direction: TraversalDirection::Incoming,
+            direction: TraversalDirection::In,
             kind: EdgeKind::Calls,
         };
         Self {
@@ -120,8 +120,8 @@ impl<'request> FlowAcquisition<'request> {
         }
         self.walk.acquired.incomplete = false;
         self.walk.step.direction = match request.direction {
-            HopDirection::Incoming => TraversalDirection::Incoming,
-            HopDirection::Outgoing => TraversalDirection::Outgoing,
+            HopDirection::In => TraversalDirection::In,
+            HopDirection::Out => TraversalDirection::Out,
         };
         let mut reached = BTreeSet::new();
         let step = Box::pin(self.walk.local_step(&request.subject, &mut reached)).await;
@@ -148,8 +148,8 @@ impl<'request> FlowAcquisition<'request> {
         }
         for occurrence in std::mem::take(&mut self.walk.acquired.local) {
             let neighbor = match request.direction {
-                HopDirection::Incoming => occurrence.enclosing.ok_or_else(coverage_failure)?,
-                HopDirection::Outgoing => occurrence.target,
+                HopDirection::In => occurrence.enclosing.ok_or_else(coverage_failure)?,
+                HopDirection::Out => occurrence.target,
             };
             let span = Some((
                 occurrence.source.unit,

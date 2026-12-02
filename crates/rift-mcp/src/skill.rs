@@ -119,6 +119,12 @@ const DECISION_TABLE: &[DecisionRow] = &[
         ),
     },
     DecisionRow {
+        situation: "The symbols that one known symbol calls, references, or is referenced by \
+                    are needed.",
+        tools: &["edges"],
+        note: Some("with `id`; each edge names its direction, `in` or `out`"),
+    },
+    DecisionRow {
         situation: "The source and syntax structure of a symbol's declarations are needed.",
         tools: &["facets"],
         note: Some("with `symbol`; send `page` with the same symbol and revision to continue"),

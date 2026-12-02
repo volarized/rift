@@ -226,3 +226,23 @@ impl Render for rift_protocol::mcp_symbol::SymbolsResult {
         Ok(())
     }
 }
+
+impl Render for rift_protocol::mcp_edges::EdgesResult {
+    fn log_warnings(&mut self) {
+        for symbol in &mut self.symbols {
+            record_warnings(symbol.warnings_mut());
+        }
+    }
+
+    /// Writes the edges of each requested symbol in request order, a blank line between two
+    /// symbols.
+    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
+        for (index, symbol) in self.symbols.iter().enumerate() {
+            if index > 0 {
+                out.blank_line()?;
+            }
+            symbol::edges(out, symbol)?;
+        }
+        Ok(())
+    }
+}

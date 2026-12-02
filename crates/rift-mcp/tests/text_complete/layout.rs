@@ -793,7 +793,7 @@ mod tests {
                     "distance": 2,
                     "traversal_path": [
                         {
-                            "direction": "outgoing",
+                            "direction": "out",
                             "edge": {
                                 "from": "rift://symbol/rust/src/m.rs/main",
                                 "to": "rift://symbol/rust/src/b.rs/b",
@@ -802,7 +802,7 @@ mod tests {
                             }
                         },
                         {
-                            "direction": "outgoing",
+                            "direction": "out",
                             "edge": {
                                 "from": "rift://symbol/rust/src/b.rs/b",
                                 "to": "rift://symbol/rust/src/d.rs/d",
@@ -1140,14 +1140,7 @@ mod tests {
             "line": 3,
             "source": "Readme line"
         });
-        let to_run = || {
-            hop(
-                "incoming",
-                ("run", "load_config"),
-                &["references"],
-                "resolution",
-            )
-        };
+        let to_run = || hop("in", ("run", "load_config"), &["references"], "resolution");
         page_of(&[
             file,
             named_hit("load_config", 10, &["name"], Vec::new()),
@@ -1157,10 +1150,7 @@ mod tests {
                     "main",
                     9,
                     &["edge", "name"],
-                    vec![
-                        to_run(),
-                        hop("incoming", ("main", "run"), &["calls"], "syntax"),
-                    ],
+                    vec![to_run(), hop("in", ("main", "run"), &["calls"], "syntax")],
                 ),
                 0.5,
             ),
@@ -1169,7 +1159,7 @@ mod tests {
                 41,
                 &["edge"],
                 vec![hop(
-                    "incoming",
+                    "in",
                     ("reload_config", "load_config"),
                     &["calls"],
                     "resolution",
@@ -1180,9 +1170,9 @@ mod tests {
                 4,
                 &["edge"],
                 vec![
-                    hop("outgoing", ("serve", "handler"), &["calls"], "resolution"),
+                    hop("out", ("serve", "handler"), &["calls"], "resolution"),
                     hop(
-                        "outgoing",
+                        "out",
                         ("handler", "parse"),
                         &["calls", "reads"],
                         "heuristic",
@@ -1551,7 +1541,7 @@ mod tests {
                 "x",
                 line,
                 &["edge"],
-                vec![hop("incoming", ("x", "root"), &["calls"], "resolution")],
+                vec![hop("in", ("x", "root"), &["calls"], "resolution")],
             )
         };
         let answer = page_of(&[reach(1), reach(2)]);
@@ -1666,7 +1656,7 @@ mod tests {
             "path": "a.rs",
             "line": 2
         });
-        file["traversal_path"] = json!([hop("outgoing", ("a", "b"), &["calls"], "resolution")]);
+        file["traversal_path"] = json!([hop("out", ("a", "b"), &["calls"], "resolution")]);
         let answer = page_of(&[file]);
         assert_eq!(
             text_states(Tool::Search, "1 result\n\ta.rs:2 | content\n", &answer),
@@ -1722,15 +1712,15 @@ mod tests {
     fn a_hop_reads_a_kind_by_its_direction() {
         // Direction, kind, head line words, and whether the declaration line starts with `by `.
         let cases = [
-            ("incoming", "has_type", "type of", false),
-            ("incoming", "annotated_by", "annotates", false),
-            ("incoming", "mixes_in", "mixed in", true),
-            ("incoming", "depends_on", "dependency of", false),
-            ("incoming", "calls", "called", true),
-            ("outgoing", "has_type", "has type", false),
-            ("outgoing", "annotated_by", "annotated", true),
-            ("outgoing", "mixes_in", "mixes in", false),
-            ("outgoing", "calls", "calls", false),
+            ("in", "has_type", "type of", false),
+            ("in", "annotated_by", "annotates", false),
+            ("in", "mixes_in", "mixed in", true),
+            ("in", "depends_on", "dependency of", false),
+            ("in", "calls", "called", true),
+            ("out", "has_type", "has type", false),
+            ("out", "annotated_by", "annotated", true),
+            ("out", "mixes_in", "mixes in", false),
+            ("out", "calls", "calls", false),
         ];
         for (direction, kind, words, by) in cases {
             let answer = page_of(&[named_hit(
@@ -1759,7 +1749,7 @@ mod tests {
                 "x",
                 1,
                 &["edge"],
-                vec![hop("incoming", ("x", "root"), kinds, "resolution")],
+                vec![hop("in", ("x", "root"), kinds, "resolution")],
             )])
         };
         let all = "1 result\n\tat rift://symbol/rust/src/root.rs/root\n\n\t\t↳ called, referenced (providers: static)\n\t\t\tby fn x()\n\t\t\tin src/x.rs:1\n\t\t\tat rift://symbol/rust/src/x.rs/x\n";

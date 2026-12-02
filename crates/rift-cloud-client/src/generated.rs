@@ -2415,18 +2415,18 @@ pub type ProducerRevision = String;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
 pub enum HopDirection {
     /// The walk followed the edge from source to target.
-    #[serde(rename = "outgoing")]
+    #[serde(rename = "out")]
     #[default]
-    Outgoing,
+    Out,
     /// The walk followed the edge against its direction, from target to source.
-    #[serde(rename = "incoming")]
-    Incoming,
+    #[serde(rename = "in")]
+    In,
 }
 impl core::fmt::Display for HopDirection {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Outgoing => write!(f, "outgoing"),
-            Self::Incoming => write!(f, "incoming"),
+            Self::Out => write!(f, "out"),
+            Self::In => write!(f, "in"),
         }
     }
 }
@@ -2437,9 +2437,9 @@ impl<'de> serde::Deserialize<'de> for HopDirection {
     {
         let s = String::deserialize(deserializer)?;
         match s.to_ascii_lowercase().as_str() {
-            "outgoing" => Ok(HopDirection::Outgoing),
-            "incoming" => Ok(HopDirection::Incoming),
-            _ => Err(serde::de::Error::unknown_variant(&s, &["outgoing", "incoming"])),
+            "out" => Ok(HopDirection::Out),
+            "in" => Ok(HopDirection::In),
+            _ => Err(serde::de::Error::unknown_variant(&s, &["out", "in"])),
         }
     }
 }
@@ -2567,11 +2567,13 @@ pub struct SearchTraversal {
     /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_ID"))]
     pub seed: Option<String>,
-    /// The direction a traversal follows from each visited symbol. All stored edge kinds are
-    /// eligible when `kinds` is empty or omitted.
+    /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
+    /// for edges leaving it.
     pub direction: Option<TraversalDirection>,
     /// Portable edge kinds eligible for the walk. Omitted or empty, every kind is
-    /// eligible.
+    /// eligible. A language engine supplies the edges of both directions: its references
+    /// for `in`, each hop carrying the `references` kind, and its call hierarchy for `out`,
+    /// each hop carrying the `calls` kind.
     #[validate(length(max = 29u64))]
     pub kinds: Option<Vec<EdgeKind>>,
     /// Hops the walk may take from `seed`. The server accepts 1 or 2. Omitted, 1.
@@ -2582,25 +2584,23 @@ pub struct SearchTraversal {
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_ID"))]
     pub to: Option<String>,
 }
-/// The direction a traversal follows from each visited symbol. All stored edge kinds are
-/// eligible when `kinds` is empty or omitted.
+/// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
+/// for edges leaving it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
 pub enum TraversalDirection {
-    /// Follows edges ending at each visited symbol. A language engine can add `references`
-    /// edges.
-    #[serde(rename = "incoming")]
+    /// Edges arriving at the symbol.
+    #[serde(rename = "in")]
     #[default]
-    Incoming,
-    /// Follows edges starting at each visited symbol. A language engine can add `calls`
-    /// edges from its call hierarchy.
-    #[serde(rename = "outgoing")]
-    Outgoing,
+    In,
+    /// Edges leaving the symbol.
+    #[serde(rename = "out")]
+    Out,
 }
 impl core::fmt::Display for TraversalDirection {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Incoming => write!(f, "incoming"),
-            Self::Outgoing => write!(f, "outgoing"),
+            Self::In => write!(f, "in"),
+            Self::Out => write!(f, "out"),
         }
     }
 }
@@ -2611,9 +2611,9 @@ impl<'de> serde::Deserialize<'de> for TraversalDirection {
     {
         let s = String::deserialize(deserializer)?;
         match s.to_ascii_lowercase().as_str() {
-            "incoming" => Ok(TraversalDirection::Incoming),
-            "outgoing" => Ok(TraversalDirection::Outgoing),
-            _ => Err(serde::de::Error::unknown_variant(&s, &["incoming", "outgoing"])),
+            "in" => Ok(TraversalDirection::In),
+            "out" => Ok(TraversalDirection::Out),
+            _ => Err(serde::de::Error::unknown_variant(&s, &["in", "out"])),
         }
     }
 }
@@ -3742,7 +3742,7 @@ impl DeclarationPositionResult {
         })
     }
 }
-/// The exclusive raw edge request on the existing search endpoint.
+/// The raw edge request `/v1/edges` answers.
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
@@ -3754,7 +3754,7 @@ impl DeclarationPositionResult {
 )]
 #[serde(deny_unknown_fields)]
 pub struct EdgeSearchRequest {
-    /// One incoming or outgoing adjacency selection, without ranking or path projection.
+    /// One `in` or `out` adjacency selection, without ranking or path projection.
     #[validate(nested)]
     pub edges: EdgeSelection,
     /// Exact eligible package domain. Required unless `view` retains that domain.
@@ -3772,7 +3772,7 @@ pub struct EdgeSearchRequest {
     )]
     pub view: Option<String>,
 }
-/// One incoming or outgoing adjacency selection, without ranking or path projection.
+/// One `in` or `out` adjacency selection, without ranking or path projection.
 #[derive(
     Debug,
     Clone,
@@ -3786,8 +3786,8 @@ pub struct EdgeSelection {
     /// Established subjects whose complete adjacency is required.
     #[validate(length(min = 1u64))]
     pub seeds: Vec<String>,
-    /// The direction a traversal follows from each visited symbol. All stored edge kinds are
-    /// eligible when `kinds` is empty or omitted.
+    /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
+    /// for edges leaving it.
     pub direction: TraversalDirection,
     /// Portable edge kinds. Empty selects every available kind.
     pub kinds: Vec<EdgeKind>,
@@ -3915,8 +3915,8 @@ pub struct CapturedView {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeCapability {
-    /// The direction a traversal follows from each visited symbol. All stored edge kinds are
-    /// eligible when `kinds` is empty or omitted.
+    /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
+    /// for edges leaving it.
     pub direction: TraversalDirection,
     /// Kinds whose complete selected-domain reads the reader supports.
     pub kinds: Vec<EdgeKind>,
@@ -4675,28 +4675,6 @@ pub enum ResolvePackageContextResponse {
     ///default: Unknown response
     Unknown,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
-#[serde(untagged)]
-pub enum SearchRequestBody {
-    /// A lexical package declaration search or a bounded edge walk.
-    #[default]
-    Package(PackageSearchRequest),
-    /// The exclusive raw edge request on the existing search endpoint.
-    Edge(EdgeSearchRequest),
-}
-impl SearchRequestBody {
-    /// A lexical package declaration search or a bounded edge walk.
-    pub fn package() -> Self {
-        Self::Package(PackageSearchRequest::default())
-    }
-    /// The exclusive raw edge request on the existing search endpoint.
-    pub fn edge(edges: EdgeSelection) -> Self {
-        Self::Edge(EdgeSearchRequest {
-            edges,
-            ..Default::default()
-        })
-    }
-}
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
@@ -4722,7 +4700,8 @@ pub struct SearchPackagesRequest {
     #[validate(nested)]
     pub query: SearchPackagesRequestQuery,
     /// Structured package search query.
-    pub body: SearchRequestBody,
+    #[validate(nested)]
+    pub body: PackageSearchRequest,
 }
 impl SearchPackagesRequest {
     /// Parse the HTTP response into the response enum.
@@ -4732,7 +4711,7 @@ impl SearchPackagesRequest {
         let status = req.status();
         if status == http::StatusCode::OK {
             let data = oas3_gen_support::Diagnostics::<
-                Search200Response,
+                PackageSearchPage,
             >::json_with_diagnostics(req)
                 .await?;
             return Ok(SearchPackagesResponse::Ok(data));
@@ -4839,8 +4818,8 @@ impl SearchPackagesRequest {
 /// Response types for searchPackages
 #[derive(Debug, Clone)]
 pub enum SearchPackagesResponse {
-    ///200: One ranked package declaration page or one complete edge page.
-    Ok(Search200Response),
+    ///200: One ranked package declaration page.
+    Ok(PackageSearchPage),
     ///400: Request JSON, query parameters, or field edges are invalid.
     BadRequest(ProblemDetails),
     ///401: Authentication is required or credentials are invalid.
@@ -5019,6 +4998,174 @@ pub enum SymbolsResponse {
     ServiceUnavailableProblemDetails(ProblemDetails),
     ///503: Typed selection unavailability or service failure.
     ServiceUnavailableExactSymbolResult(ExactSymbolResult),
+    ///504: The upstream request timed out.
+    GatewayTimeout(ProblemDetails),
+    ///default: Unknown response
+    Unknown,
+}
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+pub struct EdgesRequestQuery {
+    /// The 1-based page to read.
+    #[validate(range(min = 1))]
+    #[default(Some(1u64))]
+    pub page: Option<u64>,
+    /// Results per page. The server refuses a value above the advertised maximum.
+    #[validate(range(min = 1i64, max = 1_000i64))]
+    #[default(Some(10i64))]
+    pub max_results: Option<i64>,
+}
+/// Returns one complete page of the raw edges of the selected seed symbols in the selected exact package versions, in one direction and of the selected kinds. The caller pins a later read to the same view with the returned `view`.
+#[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
+pub struct EdgesRequest {
+    #[validate(nested)]
+    pub query: EdgesRequestQuery,
+    /// Exact edge request.
+    #[validate(nested)]
+    pub body: EdgeSearchRequest,
+}
+impl EdgesRequest {
+    /// Parse the HTTP response into the response enum.
+    pub async fn parse_response(
+        req: reqwest::Response,
+    ) -> anyhow::Result<EdgesResponse> {
+        let status = req.status();
+        if status == http::StatusCode::OK {
+            let data = oas3_gen_support::Diagnostics::<
+                EdgeSearchPage,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(EdgesResponse::Ok(data));
+        }
+        if status == http::StatusCode::BAD_REQUEST {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(EdgesResponse::BadRequest(data));
+        }
+        if status == http::StatusCode::UNAUTHORIZED {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(EdgesResponse::Unauthorized(data));
+        }
+        if status == http::StatusCode::FORBIDDEN {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(EdgesResponse::Forbidden(data));
+        }
+        if status == http::StatusCode::NOT_ACCEPTABLE {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(EdgesResponse::NotAcceptable(data));
+        }
+        if status == http::StatusCode::PAYLOAD_TOO_LARGE {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(EdgesResponse::ContentTooLarge(data));
+        }
+        if status == http::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(EdgesResponse::UnsupportedMediaType(data));
+        }
+        if status == http::StatusCode::TOO_MANY_REQUESTS {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(EdgesResponse::TooManyRequests(data));
+        }
+        if status == http::StatusCode::INTERNAL_SERVER_ERROR {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(EdgesResponse::InternalServerError(data));
+        }
+        if status == http::StatusCode::BAD_GATEWAY {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(EdgesResponse::BadGateway(data));
+        }
+        if status == http::StatusCode::SERVICE_UNAVAILABLE {
+            let content_type_str = req
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json");
+            if content_type_str.contains("json") {
+                let data = oas3_gen_support::Diagnostics::<
+                    ProblemDetails,
+                >::json_with_diagnostics(req)
+                    .await?;
+                return Ok(EdgesResponse::ServiceUnavailableProblemDetails(data));
+            }
+            if content_type_str.contains("json") {
+                let data = oas3_gen_support::Diagnostics::<
+                    SearchUnavailable,
+                >::json_with_diagnostics(req)
+                    .await?;
+                return Ok(EdgesResponse::ServiceUnavailableSearchUnavailable(data));
+            }
+        }
+        if status == http::StatusCode::GATEWAY_TIMEOUT {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(EdgesResponse::GatewayTimeout(data));
+        }
+        let _ = req.bytes().await?;
+        return Ok(EdgesResponse::Unknown);
+    }
+}
+/// Response types for edges
+#[derive(Debug, Clone)]
+pub enum EdgesResponse {
+    ///200: One complete edge page.
+    Ok(EdgeSearchPage),
+    ///400: Request JSON, query parameters, or field edges are invalid.
+    BadRequest(ProblemDetails),
+    ///401: Authentication is required or credentials are invalid.
+    Unauthorized(ProblemDetails),
+    ///403: Credentials do not permit this operation.
+    Forbidden(ProblemDetails),
+    ///406: The server cannot produce an accepted media type.
+    NotAcceptable(ProblemDetails),
+    ///413: The request body exceeds the request body bound.
+    ContentTooLarge(ProblemDetails),
+    ///415: The request media type is unsupported.
+    UnsupportedMediaType(ProblemDetails),
+    ///429: The request rate limit is exhausted.
+    TooManyRequests(ProblemDetails),
+    ///500: The server encountered an unexpected failure.
+    InternalServerError(ProblemDetails),
+    ///502: The server received an invalid upstream response.
+    BadGateway(ProblemDetails),
+    ///503: The service is temporarily unavailable.
+    ServiceUnavailableProblemDetails(ProblemDetails),
+    ///503: The service is temporarily unavailable.
+    ServiceUnavailableSearchUnavailable(SearchUnavailable),
     ///504: The upstream request timed out.
     GatewayTimeout(ProblemDetails),
     ///default: Unknown response
@@ -6101,14 +6248,5 @@ pub struct PackageSearchItemVariant2 {
 pub struct PackagePatternRequestInclude {
     /// Attaches the line where each match begins and the source of its enclosing declaration.
     pub source: Option<bool>,
-}
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(untagged)]
-pub enum Search200Response {
-    /// One page of package declarations. The response carries pagination for the selected declarations. A page above response_body_bytes_max is refused.
-    #[default]
-    Package(PackageSearchPage),
-    /// One raw edge page from an immutable selected publication.
-    Edge(EdgeSearchPage),
 }
 

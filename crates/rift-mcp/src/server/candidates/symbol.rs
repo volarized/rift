@@ -3,8 +3,11 @@ use super::read_failure;
 use crate::output::Json;
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::mcp_edges::{EdgesParams, EdgesResult, SymbolEdges};
 use rift_protocol::mcp_symbol::{SymbolResult, SymbolSections, SymbolsParams, SymbolsResult};
-use rift_protocol::symbol_read::ExactSymbolParams;
+use rift_protocol::read::SymbolId;
+use rift_protocol::read::SymbolInclude;
+use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult};
 
 mod projections;
 
@@ -25,6 +28,123 @@ impl RiftMcp {
             symbols.push(answer);
         }
         Ok(Json(SymbolsResult { symbols }))
+    }
+
+    /// Reads the edges of each requested symbol from one selected revision, in request order.
+    /// The first refused read refuses the request.
+    pub(in crate::server) async fn read_edges(
+        &self,
+        params: EdgesParams,
+    ) -> Result<Json<EdgesResult>, super::ToolFailure> {
+        let mut symbols = Vec::with_capacity(params.id.as_slice().len());
+        for id in &params.id {
+            symbols.push(Box::pin(self.symbol_edges(&params, id)).await?);
+        }
+        Ok(Json(EdgesResult { symbols }))
+    }
+
+    /// Reads the edges of one symbol: a project symbol from the tree the request selects, a
+    /// package or runtime symbol from the global API at its selected release.
+    async fn symbol_edges(
+        &self,
+        params: &EdgesParams,
+        id: &SymbolId,
+    ) -> Result<SymbolEdges, super::ToolFailure> {
+        let identity = SymbolIdentity::parse(id.as_str()).map_err(read_failure)?;
+        if matches!(
+            identity.owner(),
+            SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+        ) {
+            return self.global_symbol_edges(identity.owner(), params, id).await;
+        }
+        let revision = params.revision.clone();
+        let git = revision
+            .as_ref()
+            .and_then(rift_protocol::revision::Revision::git_revision);
+        let id = id.clone();
+        let Json(edges) = self
+            .read_at(git, move |reads| {
+                projections::project_symbol_edges(reads, &id, revision.as_ref())
+            })
+            .await?;
+        Ok(edges)
+    }
+
+    /// Reads the edges of a package or runtime symbol at the release the request names, the
+    /// workspace pins, or the global API reads by default.
+    async fn global_symbol_edges(
+        &self,
+        owner: &rift_protocol::identity::SymbolAddressOwner,
+        params: &EdgesParams,
+        id: &SymbolId,
+    ) -> Result<SymbolEdges, super::ToolFailure> {
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_workspace(super::wire::ErrorPhase::Read, deadline)
+            .await?;
+        resolved
+            .published
+            .configuration
+            .accepted_for_tool(super::wire::ErrorPhase::Read)?;
+        let configuration = resolved.published.configuration.global_configuration();
+        let mut registry = params.registry.clone();
+        let mut revision = params.revision.clone();
+        select_package_release(
+            &configuration.registries,
+            resolved.published.reads.dependency_context(),
+            owner,
+            &mut registry,
+            &mut revision,
+        );
+        let client = within_deadline(deadline, "edges", self.global.client(&configuration)).await?;
+        // The exact read establishes the release and whether it holds the symbol, so a
+        // failed edge read is never mistaken for a symbol without edges.
+        let exact = ExactSymbolParams {
+            id: id.clone(),
+            registry,
+            include: SymbolInclude::default(),
+            revision,
+            page: 1,
+            max_results: 1,
+        };
+        let revision = match within_deadline(deadline, "edges", client.symbols(&exact)).await? {
+            ExactSymbolResult::Found { revision, .. } => revision,
+            ExactSymbolResult::Missing { revision, .. } => {
+                return Ok(SymbolEdges::Missing {
+                    id: id.clone(),
+                    revision,
+                    warnings: Vec::new(),
+                });
+            }
+            ExactSymbolResult::Unavailable {
+                revision, reason, ..
+            } => {
+                return Ok(SymbolEdges::Unavailable {
+                    id: id.clone(),
+                    revision,
+                    reason,
+                    warnings: Vec::new(),
+                });
+            }
+        };
+        let edges = Box::pin(projections::release_symbol_edges(
+            &client, deadline, id, &revision,
+        ))
+        .await;
+        Ok(match edges {
+            Some(edges) => SymbolEdges::Found {
+                id: id.clone(),
+                revision,
+                edges,
+                warnings: Vec::new(),
+            },
+            None => SymbolEdges::Unavailable {
+                id: id.clone(),
+                revision: Some(revision),
+                reason: rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed,
+                warnings: Vec::new(),
+            },
+        })
     }
 
     /// Reads one symbol and its requested sections from one selected revision.
@@ -168,6 +288,12 @@ fn select_package_release(
             *registry = defaults.for_manager(manager);
         }
         *revision = crate::global::workspace_release(context, owner, registry.as_ref());
+    }
+}
+
+impl super::ReadAnswer for SymbolEdges {
+    fn warnings_mut(&mut self) -> &mut Vec<super::ReadWarning> {
+        SymbolEdges::warnings_mut(self)
     }
 }
 
@@ -319,7 +445,6 @@ mod tests {
         assert_eq!(source.span.range, declaration.binding.range);
         assert_eq!(source.span.range.start, "export ".len() as u64);
         assert_eq!(source.text, "function known(x: number) { return x; }");
-        assert!(found.edges.is_some());
         assert_eq!(accepted, read_one(&server, params.clone()).await?);
 
         let publication = Arc::clone(&current.published);
@@ -348,8 +473,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exact_symbol_adds_unique_edges_in_both_directions_and_honors_exclusions() -> TestResult
-    {
+    async fn symbol_edges_are_unique_in_both_directions_and_leave_the_symbol_read() -> TestResult {
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), "")?;
         std::fs::write(
@@ -358,17 +482,24 @@ mod tests {
         )?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        let params = serde_json::from_value(json!({
-            "id": request()?.id,
-            "include": ["edges", "source"],
-            "exclude": ["documentation", "source"]
-        }))?;
-        let SymbolResult::Found(found) = read_one(&server, params).await? else {
-            return Err("the captured function is found".into());
-        };
-        assert!(found.documentation.is_none());
-        assert!(found.declarations[0].source.is_none());
-        let edges = found.edges.ok_or("edges are selected")?;
+        let refused = serde_json::from_value::<SymbolsParams>(json!({
+            "id": request()?.id, "include": ["edges"]
+        }));
+        assert!(refused.is_err(), "the symbol read names no edges section");
+        let params: EdgesParams = serde_json::from_value(json!({"id": request()?.id}))?;
+        let Json(mut answer) = server.read_edges(params).await?;
+        let entry = answer.symbols.remove(0);
+        assert!(answer.symbols.is_empty());
+        assert_eq!(entry.id(), &request()?.id.as_slice()[0]);
+        assert!(matches!(entry, SymbolEdges::Found { .. }), "{entry:#?}");
+        let edges = entry.edges();
+        let absent = format!("{}_absent", request()?.id.as_slice()[0].as_str());
+        let params: EdgesParams = serde_json::from_value(json!({"id": absent}))?;
+        let Json(missing) = server.read_edges(params).await?;
+        assert!(
+            matches!(missing.symbols.as_slice(), [SymbolEdges::Missing { .. }]),
+            "{missing:#?}"
+        );
         assert_eq!(
             edges
                 .iter()
@@ -379,7 +510,7 @@ mod tests {
         );
         assert!(
             edges.iter().any(|edge| edge.kind.0 == "calls"
-                && edge.direction == rift_protocol::read::TraversalDirection::Incoming
+                && edge.direction == rift_protocol::read::TraversalDirection::In
                 && edge.symbol.as_str().ends_with("#caller")),
             "{edges:#?}"
         );
@@ -393,7 +524,7 @@ mod tests {
         let edges = &facets.declarations[0].edges;
         assert!(
             edges.iter().any(|edge| edge.kind.0 == "calls"
-                && edge.direction == rift_protocol::read::TraversalDirection::Outgoing
+                && edge.direction == rift_protocol::read::TraversalDirection::Out
                 && edge.symbol.as_str().ends_with("#helper")),
             "{edges:#?}"
         );

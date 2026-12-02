@@ -117,7 +117,7 @@ pub(crate) fn unsupported_operation(
     meta: &ResponseMeta,
     problem: Option<&ProblemDetails>,
 ) -> bool {
-    operation == crate::contract::Endpoint::Search.operation_id()
+    operation == crate::contract::Endpoint::Edges.operation_id()
         && meta.status == 503
         && problem.is_some_and(|problem| {
             problem

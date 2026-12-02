@@ -62,7 +62,7 @@ const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
     ":symbol ?symbol; :index ?index . ?symbol :id ?id; :registry ?registry; :name ?name } } ORDER BY ?index LIMIT 5"
 );
 
-/// Replaces the examples of `search`, `symbols`, and `facets` with ones that read a package
+/// Replaces the examples of `search`, `symbols`, `edges`, and `facets` with ones that read a package
 /// release, for a server whose `[search] default_scope` is `global`.
 ///
 /// The declared examples name a project's own symbols and files, which a server holding no
@@ -76,6 +76,10 @@ pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
                 { "id": GLOBAL_EXAMPLE_SYMBOL },
                 { "id": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
                 { "id": GLOBAL_EXAMPLE_SYMBOL, "include": ["history"] },
+            ]),
+            "edges" => json!([
+                { "id": GLOBAL_EXAMPLE_SYMBOL },
+                { "id": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
             ]),
             "facets" => json!([
                 { "symbol": GLOBAL_EXAMPLE_SYMBOL },
@@ -145,7 +149,10 @@ mod tests {
             let examples = served.input_schema["examples"]
                 .as_array()
                 .expect("every tool lists examples");
-            if !matches!(served.name.as_ref(), "search" | "symbols" | "facets") {
+            if !matches!(
+                served.name.as_ref(),
+                "search" | "symbols" | "edges" | "facets"
+            ) {
                 assert_eq!(served, declared, "{} keeps its examples", served.name);
                 continue;
             }

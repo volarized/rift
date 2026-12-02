@@ -287,8 +287,8 @@ impl<'a> Walk<'a> {
 fn ends_of(hop: &GraphHop) -> (&SymbolId, &SymbolId) {
     let GraphHop { edge, direction } = hop;
     match direction {
-        HopDirection::Outgoing => (&edge.from, &edge.to),
-        HopDirection::Incoming => (&edge.to, &edge.from),
+        HopDirection::Out => (&edge.from, &edge.to),
+        HopDirection::In => (&edge.to, &edge.from),
     }
 }
 
@@ -311,8 +311,8 @@ fn lead_of(hop: &GraphHop) -> Result<Lead, TextError> {
     let mut phrases = Vec::with_capacity(kinds.len());
     for kind in kinds {
         phrases.push(match direction {
-            HopDirection::Outgoing => spaced_name(kind)?,
-            HopDirection::Incoming => reversed(*kind).to_owned(),
+            HopDirection::Out => spaced_name(kind)?,
+            HopDirection::In => reversed(*kind).to_owned(),
         });
     }
     let guess = if *derivation == EdgeDerivation::Heuristic {

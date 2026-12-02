@@ -415,7 +415,7 @@ fn operation_response(
     if path.ends_with("/resolutions") {
         return operation_resolution_response(mode, request_body);
     }
-    if path.ends_with("/search") {
+    if path.ends_with("/search") || path.ends_with("/edges") {
         return operation_search_response(mode, query, request_number);
     }
     if path.ends_with("/symbols") {
@@ -589,11 +589,11 @@ fn operation_capabilities_response(mode: &OperationFixture) -> Response {
 
 fn operation_edge_capabilities(mode: &OperationFixture) -> serde_json::Value {
     let mut operations = serde_json::json!([
-        {"direction":"outgoing","kinds":["calls"],"bounds":{
+        {"direction":"out","kinds":["calls"],"bounds":{
             "max_seeds":64,"max_kinds":16,"max_edges":1000,
             "max_occurrences":1000,"max_symbols":10000,"max_sources":10000
         }},
-        {"direction":"incoming","kinds":["references"],"bounds":{
+        {"direction":"in","kinds":["references"],"bounds":{
             "max_seeds":64,"max_kinds":16,"max_edges":1000,
             "max_occurrences":1000,"max_symbols":10000,"max_sources":10000
         }}
@@ -1763,6 +1763,10 @@ async fn operation_failure(
             .await
             .err(),
         Endpoint::Symbols => client.symbols(&symbol_request()).await.err(),
+        Endpoint::Edges => client
+            .edge_page(&edges::request(), OPERATION_PAGE_LIMIT)
+            .await
+            .err(),
         Endpoint::Facets => client.facets(&facets::facets_request()).await.err(),
         Endpoint::Patterns => client
             .search_package_patterns(&pattern::pattern_request(), OPERATION_PAGE_LIMIT, 1)

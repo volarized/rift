@@ -8,9 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::documentation::DocumentationContext;
 use crate::identity::{Registry, SymbolIdentity};
 use crate::read::{
-    ExactKind, MAX_RESULTS_DEFAULT, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination, ReadWarning,
-    SourceExcerpt, SourceUnitId, Symbol, SymbolHistory, SymbolId, SymbolInclude,
-    TraversalDirection,
+    MAX_RESULTS_DEFAULT, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination, ReadWarning, SourceExcerpt,
+    SourceUnitId, Symbol, SymbolHistory, SymbolId, SymbolInclude,
 };
 use crate::revision::Revision;
 use crate::symbol_read::{
@@ -30,8 +29,6 @@ pub enum SymbolSection {
     Source,
     /// Commit or release history for the selected symbol.
     History,
-    /// Captured incoming and outgoing edges of the selected symbol.
-    Edges,
 }
 
 /// Reads one exact logical symbol, or each of a list, at a selected revision.
@@ -50,7 +47,8 @@ pub struct SymbolsParams {
     /// Selects the defining registry of a package symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<Registry>,
-    /// Sections to add to the default `documentation`, `source`, and `edges` selections.
+    /// Sections to add to the default `documentation` and `source` selections. The `edges`
+    /// tool reads a symbol's edges.
     #[serde(
         default,
         deserialize_with = "crate::mcp_projection::deserialize_set",
@@ -93,15 +91,11 @@ impl SymbolsParams {
     /// Applies the default sections, additions, and exclusions.
     #[must_use]
     pub fn selection(&self) -> SymbolSections {
-        [
-            SymbolSection::Documentation,
-            SymbolSection::Source,
-            SymbolSection::Edges,
-        ]
-        .into_iter()
-        .chain(self.include.iter().copied())
-        .filter(|section| !self.exclude.contains(section))
-        .collect()
+        [SymbolSection::Documentation, SymbolSection::Source]
+            .into_iter()
+            .chain(self.include.iter().copied())
+            .filter(|section| !self.exclude.contains(section))
+            .collect()
     }
 
     /// Selects the existing exact-symbol read of `id` that supplies the base facts.
@@ -154,20 +148,6 @@ impl SymbolDeclaration {
     }
 }
 
-/// One known edge of an exact symbol.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SymbolEdge {
-    /// Whether the edge arrives at or leaves the selected symbol.
-    pub direction: TraversalDirection,
-    /// The edge kind from its provider.
-    pub kind: ExactKind,
-    /// The symbol ID at the other end of the edge.
-    #[serde(deserialize_with = "deserialize_symbol_id")]
-    #[schemars(with = "SymbolIdentity")]
-    pub symbol: SymbolId,
-}
-
 /// The exact symbol and its selected sections, even when it has no declarations.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -187,9 +167,6 @@ pub struct FoundSymbol {
     /// The selected documentation that refers to the exact symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documentation: Option<DocumentationContext>,
-    /// Known incoming and outgoing edges when selected and available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edges: Option<Vec<SymbolEdge>>,
     /// Read conditions sent to the server log.
     #[serde(skip)]
     pub warnings: Vec<ReadWarning>,
@@ -317,7 +294,6 @@ impl SymbolResult {
                     history: history.filter(|_| sections.contains(&SymbolSection::History)),
                     documentation: documentation
                         .filter(|_| sections.contains(&SymbolSection::Documentation)),
-                    edges: None,
                     warnings,
                 }))
             }
@@ -379,10 +355,6 @@ impl SymbolResult {
                         .declarations
                         .iter()
                         .all(|declaration| declaration.is_valid_for(&found.symbol))
-                    && found.edges.as_ref().is_none_or(|edges| {
-                        edges.iter().all(|edge| edge.kind.is_valid())
-                            && edges.windows(2).all(|pair| pair[0] < pair[1])
-                    })
             }
             Self::Unavailable { id, revision, .. } => {
                 id == requested
@@ -418,19 +390,15 @@ mod tests {
         let defaults: SymbolsParams = serde_json::from_value(json!({"id":ID})).expect("defaults");
         assert_eq!(
             defaults.selection(),
-            SymbolSections::from([
-                SymbolSection::Documentation,
-                SymbolSection::Source,
-                SymbolSection::Edges
-            ])
+            SymbolSections::from([SymbolSection::Documentation, SymbolSection::Source])
         );
         let scoped: SymbolsParams = serde_json::from_value(json!({
-            "id": ID, "include": ["source", "history", "edges"], "exclude": ["source", "history"]
+            "id": ID, "include": ["source", "history"], "exclude": ["source", "history"]
         }))
         .expect("typed sets");
         assert_eq!(
             scoped.selection(),
-            SymbolSections::from([SymbolSection::Documentation, SymbolSection::Edges])
+            SymbolSections::from([SymbolSection::Documentation])
         );
         let schema = serde_json::to_value(schemars::schema_for!(SymbolsParams)).expect("schema");
         let validator = jsonschema::validator_for(&schema).expect("validator");
@@ -439,6 +407,7 @@ mod tests {
             json!({"id":ID, "include":["history","history"]}),
             json!({"id":ID, "exclude":["other"]}),
             json!({"id":ID, "exclude":["source","source"]}),
+            json!({"id":ID, "include":["edges"]}),
         ] {
             assert!(!validator.is_valid(&rejected), "{rejected}");
             assert!(serde_json::from_value::<SymbolsParams>(rejected).is_err());

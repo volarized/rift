@@ -366,7 +366,7 @@ pub async fn resolve_engine_references(
     })?;
     let mut references = EngineReferences {
         revision: Some(reads.engine_revision().to_owned()),
-        registry_unresolved: matches!(traversal.direction, TraversalDirection::Outgoing)
+        registry_unresolved: matches!(traversal.direction, TraversalDirection::Out)
             && roots.registry_unresolved(),
         ..EngineReferences::default()
     };
@@ -374,7 +374,7 @@ pub async fn resolve_engine_references(
     let mut requested = BTreeSet::new();
     for depth in 0..traversal.depth {
         let extended = match traversal.direction {
-            TraversalDirection::Incoming => {
+            TraversalDirection::In => {
                 Box::pin(extend_references(
                     reads,
                     engines,
@@ -385,7 +385,7 @@ pub async fn resolve_engine_references(
                 ))
                 .await?
             }
-            TraversalDirection::Outgoing => {
+            TraversalDirection::Out => {
                 let walk = OutgoingWalk {
                     seed: &seed,
                     deadline,
@@ -602,7 +602,7 @@ fn callee_hops(
 fn call_hop(from: &SymbolId, to: SymbolId, provider: EdgeProvider) -> GraphHop {
     GraphHop {
         edge: graph_edge(from, to, EdgeKind::Calls, None, provider).into(),
-        direction: HopDirection::Outgoing,
+        direction: HopDirection::Out,
     }
 }
 
@@ -752,7 +752,7 @@ async fn resolve_symbol_callees(
     let answered = Box::pin(calls_on_engine(
         slot,
         &target,
-        TraversalDirection::Outgoing,
+        TraversalDirection::Out,
         false,
         walk.deadline,
     ))
@@ -856,10 +856,10 @@ async fn calls_on_engine(
                     }
                     exact_caller &= selected;
                     match direction {
-                        TraversalDirection::Outgoing => {
+                        TraversalDirection::Out => {
                             calls.extend(session.outgoing_calls(item).await?);
                         }
-                        TraversalDirection::Incoming => {
+                        TraversalDirection::In => {
                             calls.extend(edge_incoming_calls(session, item).await?);
                         }
                     }
@@ -1189,7 +1189,7 @@ impl GraphCalls {
             &seed,
             target,
             occurrences,
-            TraversalDirection::Outgoing,
+            TraversalDirection::Out,
             callee.edge_provider(),
         );
     }
@@ -1203,8 +1203,8 @@ impl GraphCalls {
         provider: EdgeProvider,
     ) {
         let (from, to) = match direction {
-            TraversalDirection::Outgoing => (seed, &neighbor),
-            TraversalDirection::Incoming => (&neighbor, seed),
+            TraversalDirection::Out => (seed, &neighbor),
+            TraversalDirection::In => (&neighbor, seed),
         };
         if occurrences.is_empty() {
             self.edges.push(graph_edge(
@@ -1307,7 +1307,7 @@ pub async fn graph_calls(
     if declarations.is_empty() {
         return Err(unavailable());
     }
-    if direction == TraversalDirection::Outgoing
+    if direction == TraversalDirection::Out
         && declarations.iter().any(|declaration| {
             engines
                 .engine_for(declaration.file.syntax().language())
@@ -1357,7 +1357,7 @@ pub async fn graph_calls(
     } else {
         static_calls.answer().ok_or_else(unavailable)?
     };
-    if direction == TraversalDirection::Outgoing {
+    if direction == TraversalDirection::Out {
         Ok(Box::pin(call_evidence::confirm_reference_sites(
             reads,
             engines,
@@ -1488,7 +1488,7 @@ fn map_graph_calls(
         .map(ProjectPath::new)
         .transpose()?
         .and_then(|path| reads.index().file(&path));
-    let outgoing = if held.direction == TraversalDirection::Outgoing {
+    let outgoing = if held.direction == TraversalDirection::Out {
         captured.map(|file| (file, identity))
     } else {
         None
@@ -1504,8 +1504,8 @@ fn map_graph_calls(
         };
         let neighbor = callee_file(roots, &held.trees, identity, at)?;
         let (source, unit, incoming_file) = match (&neighbor, held.direction) {
-            (_, TraversalDirection::Outgoing) => (held.source, held.unit.clone(), None),
-            (CalleeFile::Project(path), TraversalDirection::Incoming) => {
+            (_, TraversalDirection::Out) => (held.source, held.unit.clone(), None),
+            (CalleeFile::Project(path), TraversalDirection::In) => {
                 let Some(file) = reads.index().file(path) else {
                     result.complete = false;
                     continue;
@@ -1578,8 +1578,8 @@ fn push_reported_graph_call(
     match neighbor {
         CalleeFile::Project(path) => {
             let target = match held.direction {
-                TraversalDirection::Outgoing => project_definition(reads, &path, selection, false)?,
-                TraversalDirection::Incoming => {
+                TraversalDirection::Out => project_definition(reads, &path, selection, false)?,
+                TraversalDirection::In => {
                     project_declaration(reads, &path, selection, "graph calls")?
                 }
             };
@@ -1640,7 +1640,7 @@ fn place_incoming_call_sites(
     occurrences: Vec<SourceUnitSpan>,
     result: &mut GraphCalls,
 ) -> Result<(), RiftError> {
-    let direction = TraversalDirection::Incoming;
+    let direction = TraversalDirection::In;
     let Some(reported) = file.enclosing_symbol(selection_start, selection_end) else {
         result.complete = false;
         return Ok(());
@@ -1797,7 +1797,7 @@ pub async fn installed_graph_calls(
             trees: [slot.workspace_root(), reads.index().root()],
             source: text,
             unit: unit.clone(),
-            direction: TraversalDirection::Outgoing,
+            direction: TraversalDirection::Out,
         },
     )
 }
@@ -2887,7 +2887,7 @@ fn map_references(
                 provider,
             )
             .into(),
-            direction: HopDirection::Incoming,
+            direction: HopDirection::In,
         })
         .collect())
 }
@@ -3082,7 +3082,7 @@ mod tests {
             .collect();
         assert_eq!(reached, ["join", "max", "maximum"]);
         for hop in &hops {
-            assert_eq!(hop.direction, rift_protocol::read::HopDirection::Outgoing);
+            assert_eq!(hop.direction, rift_protocol::read::HopDirection::Out);
             assert_eq!(hop.edge.from, id("seed"));
             assert_eq!(hop.edge.kinds, [rift_protocol::read::EdgeKind::Calls]);
         }
@@ -3130,7 +3130,7 @@ mod tests {
             utf16_call_range(&line, first)?,
         );
         let traversal: SearchTraversal = serde_json::from_value(json!({
-            "seed": caller, "direction": TraversalDirection::Outgoing, "kinds": ["calls"], "depth": 1
+            "seed": caller, "direction": TraversalDirection::Out, "kinds": ["calls"], "depth": 1
         }))?;
         let roots = CalleeRoots::default();
         for (label, calls, lsp) in [
@@ -3337,7 +3337,7 @@ mod tests {
             trees: [directory.path(), directory.path()],
             source,
             unit: crate::read::source_unit_id(&ProjectPath::new("lib.rs")?),
-            direction: rift_protocol::read::TraversalDirection::Outgoing,
+            direction: rift_protocol::read::TraversalDirection::Out,
         };
         let graph = super::map_graph_calls(&reads, &roots, &caller, report, &held)?;
         assert!(!graph.complete);
@@ -3375,7 +3375,7 @@ mod tests {
             trees: [directory.path(), directory.path()],
             source,
             unit: crate::read::source_unit_id(&ProjectPath::new("lib.rs")?),
-            direction: rift_protocol::read::TraversalDirection::Outgoing,
+            direction: rift_protocol::read::TraversalDirection::Out,
         };
         let expected = u64::try_from(source.rfind("leaf()").ok_or("direct call")?)?;
         for (name, ranges, start) in [
@@ -3488,7 +3488,7 @@ pub fn unlocated() {}
             trees: [root, root],
             source,
             unit: unit.clone(),
-            direction: TraversalDirection::Incoming,
+            direction: TraversalDirection::In,
             provider: EdgeProvider::Lsp,
         };
         let index = rift_lsp::LineIndex::new(source);
@@ -3854,7 +3854,7 @@ pub fn unlocated() {}
                 "the edge graph serves the project alone",
             ),
         ] {
-            for direction in ["incoming", "outgoing"] {
+            for direction in ["in", "out"] {
                 let mut request = json!({"traversal": {"seed": seed, "direction": direction}});
                 for (key, value) in extra.as_object().expect("an object") {
                     request[key] = value.clone();
@@ -3915,7 +3915,7 @@ pub fn unlocated() {}
     }
 
     fn request(seed: &SymbolId) -> SearchParams {
-        serde_json::from_value(json!({"target":"symbol","traversal":{"seed":seed,"direction":"incoming","kinds":["references"]}})).expect("traversal request")
+        serde_json::from_value(json!({"target":"symbol","traversal":{"seed":seed,"direction":"in","kinds":["references"]}})).expect("traversal request")
     }
 
     fn location(root: &std::path::Path, path: &str, line: u32, start: u32, end: u32) -> Location {
@@ -4961,7 +4961,7 @@ done
                 &engines,
                 &CalleeRoots::default(),
                 &symbol(&reads, "root"),
-                rift_protocol::read::TraversalDirection::Outgoing,
+                rift_protocol::read::TraversalDirection::Out,
                 far(),
             ))
             .await;
@@ -5047,7 +5047,7 @@ done
 
     #[cfg(unix)]
     fn outgoing_request(seed: &SymbolId) -> SearchParams {
-        serde_json::from_value(json!({"target":"symbol","traversal":{"seed":seed,"direction":"outgoing","kinds":["calls"]}})).expect("traversal request")
+        serde_json::from_value(json!({"target":"symbol","traversal":{"seed":seed,"direction":"out","kinds":["calls"]}})).expect("traversal request")
     }
 
     /// An outgoing walk skips a declaration it already asked about and one no engine

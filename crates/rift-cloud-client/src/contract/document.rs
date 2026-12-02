@@ -124,6 +124,7 @@ fn operation(endpoint: Endpoint) -> Value {
         Endpoint::Resolutions => resolutions(),
         Endpoint::Search => search(),
         Endpoint::Symbols => symbols(),
+        Endpoint::Edges => edges(),
         Endpoint::Facets => facets(),
         Endpoint::Patterns => patterns(),
         Endpoint::Declarations => declarations(),
@@ -411,12 +412,7 @@ fn search() -> Value {
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": {
-                        "oneOf": [
-                            { "$ref": "#/components/schemas/PackageSearchRequest" },
-                            { "$ref": "#/components/schemas/EdgeSearchRequest" },
-                        ],
-                    },
+                    "schema": { "$ref": "#/components/schemas/PackageSearchRequest" },
                     "examples": {
                         "valid": {
                             "summary": "Valid request",
@@ -465,12 +461,73 @@ fn search() -> Value {
                                 "target": "documentation",
                             },
                         },
+                    },
+                },
+            },
+        },
+        "responses": {
+            "200": {
+                "description": "One ranked package declaration page.",
+                "content": {
+                    "application/json": {
+                        "schema": { "$ref": "#/components/schemas/PackageSearchPage" },
+                        "examples": {
+                            "valid": search_200_valid(),
+                            "documentation": search_200_documentation(),
+                        },
+                    },
+                },
+            },
+            "503": {
+                "description": "The service is temporarily unavailable.",
+                "content": {
+                    "application/problem+json": {
+                        "schema": { "$ref": "#/components/schemas/ProblemDetails" },
+                    },
+                    "application/json": {
+                        "schema": { "$ref": "#/components/schemas/SearchUnavailable" },
+                        "examples": {
+                            "insufficient_coverage": {
+                                "summary": "Required edge coverage is unavailable",
+                                "value": {
+                                    "outcome": "unavailable",
+                                    "reason": "insufficient_coverage",
+                                },
+                            },
+                        },
+                    },
+                },
+                "headers": {
+                    "Retry-After": {
+                        "schema": { "$ref": "#/components/schemas/RetryAfter" },
+                    },
+                },
+            },
+        },
+    })
+}
+
+fn edges() -> Value {
+    json!({
+        "summary": "Read the edges of package symbols.",
+        "description": "Returns one complete page of the raw edges of the selected seed symbols in the selected exact package versions, in one direction and of the selected kinds. The caller pins a later read to the same view with the returned `view`.",
+        "parameters": [
+            { "$ref": "#/components/parameters/Page" },
+            { "$ref": "#/components/parameters/MaxResults" },
+        ],
+        "requestBody": {
+            "description": "Exact edge request.",
+            "required": true,
+            "content": {
+                "application/json": {
+                    "schema": { "$ref": "#/components/schemas/EdgeSearchRequest" },
+                    "examples": {
                         "edges": {
                             "summary": "Exact edge request",
                             "value": {
                                 "edges": {
                                     "seeds": ["rift://symbol/pypi/idna/python/idna/codec#Codec"],
-                                    "direction": "outgoing",
+                                    "direction": "out",
                                     "kinds": ["contains"],
                                 },
                                 "packages": [
@@ -489,19 +546,12 @@ fn search() -> Value {
         },
         "responses": {
             "200": {
-                "description": "One ranked package declaration page or one complete edge page.",
+                "description": "One complete edge page.",
                 "content": {
                     "application/json": {
-                        "schema": {
-                            "oneOf": [
-                                { "$ref": "#/components/schemas/PackageSearchPage" },
-                                { "$ref": "#/components/schemas/EdgeSearchPage" },
-                            ],
-                        },
+                        "schema": { "$ref": "#/components/schemas/EdgeSearchPage" },
                         "examples": {
-                            "valid": search_200_valid(),
-                            "documentation": search_200_documentation(),
-                            "edges": search_200_edges(),
+                            "edges": edges_200(),
                         },
                     },
                 },
@@ -825,7 +875,7 @@ fn capabilities_200_valid_value() -> Value {
         "documentation_revision": "8f3371e3",
         "edge_capabilities": [
             {
-                "direction": "incoming",
+                "direction": "in",
                 "kinds": ["contains"],
                 "bounds": {
                     "max_seeds": 64,
@@ -837,7 +887,7 @@ fn capabilities_200_valid_value() -> Value {
                 },
             },
             {
-                "direction": "outgoing",
+                "direction": "out",
                 "kinds": ["contains"],
                 "bounds": {
                     "max_seeds": 64,
@@ -1474,7 +1524,7 @@ fn search_200_documentation() -> Value {
     })
 }
 
-fn search_200_edges_value_symbols_1() -> Value {
+fn edges_200_value_symbols_1() -> Value {
     json!({
         "symbol": {
             "id": "rift://symbol/pypi/idna/python/idna/codec#Codec",
@@ -1520,7 +1570,7 @@ fn search_200_edges_value_symbols_1() -> Value {
     })
 }
 
-fn search_200_edges_value_symbols_2() -> Value {
+fn edges_200_value_symbols_2() -> Value {
     json!({
         "symbol": {
             "id": "rift://symbol/pypi/idna/python/idna/codec#Codec/decode",
@@ -1573,7 +1623,7 @@ fn search_200_edges_value_symbols_2() -> Value {
     })
 }
 
-fn search_200_edges_value_symbols_3() -> Value {
+fn edges_200_value_symbols_3() -> Value {
     json!({
         "symbol": {
             "id": "rift://symbol/pypi/idna/python/idna/codec#Codec/encode",
@@ -1626,15 +1676,15 @@ fn search_200_edges_value_symbols_3() -> Value {
     })
 }
 
-fn search_200_edges_value_symbols() -> Value {
+fn edges_200_value_symbols() -> Value {
     json!([
-        search_200_edges_value_symbols_1(),
-        search_200_edges_value_symbols_2(),
-        search_200_edges_value_symbols_3(),
+        edges_200_value_symbols_1(),
+        edges_200_value_symbols_2(),
+        edges_200_value_symbols_3(),
     ])
 }
 
-fn search_200_edges_value() -> Value {
+fn edges_200_value() -> Value {
     json!({
         "groups": [
             {
@@ -1672,7 +1722,7 @@ fn search_200_edges_value() -> Value {
                 "complete": true,
             },
         ],
-        "symbols": search_200_edges_value_symbols(),
+        "symbols": edges_200_value_symbols(),
         "sources": [
             {
                 "unit": "rift://source/pypi/pypi.org/idna/idna/codec.py",
@@ -1688,10 +1738,10 @@ fn search_200_edges_value() -> Value {
     })
 }
 
-fn search_200_edges() -> Value {
+fn edges_200() -> Value {
     json!({
         "summary": "Edge page",
-        "value": search_200_edges_value(),
+        "value": edges_200_value(),
     })
 }
 

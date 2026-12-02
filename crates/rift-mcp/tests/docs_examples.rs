@@ -613,6 +613,7 @@ async fn capture_local_symbol_examples(
     let symbol = captured_seed(client, "load_config", "src/config.rs").await?;
     for (name, tool, arguments, expected_error) in [
         ("local-symbol", "symbols", json!({"id": symbol}), false),
+        ("local-edges", "edges", json!({"id": symbol}), false),
         (
             "local-symbol-selection",
             "symbols",
@@ -636,67 +637,61 @@ async fn capture_local_symbol_examples(
 fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> TestResult<()> {
     let local = &queries["local-symbol"];
     let local_text = local["text"].as_str().ok_or("local symbol text")?;
+    let local_json = &local["json"]["symbols"][0];
     assert_eq!(local_text.lines().next(), Some(symbol), "{local}");
     assert!(
         local_text.contains("facets 1/1:\n")
             && local_text.contains("source:")
             && local_text.contains("doc:")
-            && local_text.lines().any(|line| line == "edges:")
-            && local_text.lines().any(|line| line.trim() == "incoming:")
-            && local_text.lines().any(|line| line.trim() == "outgoing:"),
+            && !local_text.lines().any(|line| line == "edges:"),
         "{local}"
     );
-    let source = &local["json"]["symbols"][0]["declarations"][0]["source"];
+    assert!(local_json.get("edges").is_none(), "{local}");
+    let source = &local_json["declarations"][0]["source"];
     assert!(source.is_object(), "{local}");
     assert_eq!(
         source, &queries["symbol-facets"]["json"]["declarations"][0]["source"],
         "{local}"
     );
     assert_eq!(
-        local["json"]["symbols"][0]["symbol"]["documentation"][0]["text"],
+        local_json["symbol"]["documentation"][0]["text"],
         "Loads the workspace configuration from `rift.toml`.",
         "{local}"
     );
-    let edges = local["json"]["symbols"][0]["edges"]
+    let edges_example = &queries["local-edges"];
+    let listing = edges_example["text"].as_str().ok_or("local edges text")?;
+    assert_eq!(listing.lines().next(), Some(symbol), "{edges_example}");
+    assert!(
+        listing.lines().any(|line| line == "edges:")
+            && listing.lines().any(|line| line.trim() == "in:")
+            && listing.lines().any(|line| line.trim() == "out:"),
+        "{edges_example}"
+    );
+    let edges = edges_example["json"]["symbols"][0]["edges"]
         .as_array()
-        .ok_or("default symbol edges")?;
-    for (direction, endpoint) in [
-        ("incoming", "load_default_config"),
-        ("outgoing", "parse_config"),
-    ] {
+        .ok_or("local symbol edges")?;
+    for (direction, endpoint) in [("in", "load_default_config"), ("out", "parse_config")] {
         let id = format!("rift://symbol/local/rust/example_project/config#{endpoint}");
         assert!(
             edges.iter().any(|edge| {
                 edge["direction"] == direction && edge["kind"] == "calls" && edge["symbol"] == id
             }),
-            "{local}"
+            "{edges_example}"
         );
         let edge_text = format!("calls: {id}");
         assert!(
-            local_text.lines().any(|line| line.trim() == edge_text),
-            "{local}"
+            listing.lines().any(|line| line.trim() == edge_text),
+            "{edges_example}"
         );
     }
     let projected = &queries["local-symbol-selection"];
+    let projected_json = &projected["json"]["symbols"][0];
     assert!(
-        projected["json"]["symbols"][0]["declarations"][0]
-            .get("source")
-            .is_none(),
+        projected_json["declarations"][0].get("source").is_none(),
         "{projected}"
     );
     assert_eq!(
-        projected["json"]["symbols"][0]["symbol"]["documentation"],
-        local["json"]["symbols"][0]["symbol"]["documentation"],
-        "{projected}"
-    );
-    assert_eq!(
-        projected["json"]["symbols"][0]["edges"], local["json"]["symbols"][0]["edges"],
-        "{projected}"
-    );
-    assert!(
-        projected["text"]
-            .as_str()
-            .is_some_and(|text| text.lines().any(|line| line == "edges:")),
+        projected_json["symbol"]["documentation"], local_json["symbol"]["documentation"],
         "{projected}"
     );
     let facets = &queries["symbol-facets"];

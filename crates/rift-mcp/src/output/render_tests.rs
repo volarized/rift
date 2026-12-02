@@ -311,7 +311,7 @@ fn hop(direction: &str, derivation: &str, confidence: Option<f64>) -> GraphHop {
 }
 
 fn graph_hop() -> GraphHop {
-    hop("outgoing", "resolution", None)
+    hop("out", "resolution", None)
 }
 
 fn symbol_hit() -> SymbolLookupHit {
@@ -971,7 +971,7 @@ fn edge(direction: &str, (from, to): (&str, &str), kinds: &[&str], derivation: &
 
 /// A resolved hop against the edge `from` to `to`, which has the kind `kind`.
 fn against(from: &str, to: &str, kind: &str) -> GraphHop {
-    edge("incoming", (from, to), &[kind], "resolution")
+    edge("in", (from, to), &[kind], "resolution")
 }
 
 /// A symbol hit at `file/name` declared as `display`, placed at `line` of its file and matched
@@ -1125,7 +1125,7 @@ fn walk_hits_from_two_starting_symbols_make_two_trees_with_a_blank_line_between(
         "fn handle()",
         5,
         vec![edge(
-            "outgoing",
+            "out",
             ("src/serve.rs/serve", "src/serve.rs/handle"),
             &["calls"],
             "resolution",
@@ -1338,7 +1338,7 @@ fn two_walk_hits_that_reach_one_symbol_under_one_parent_each_get_a_symbol() {
 #[test]
 fn an_outgoing_hop_writes_each_kind_as_its_wire_name_with_spaces() {
     let hop = edge(
-        "outgoing",
+        "out",
         (MAIN, RUN),
         &["calls", "has_type", "depends_on"],
         "resolution",
@@ -1360,7 +1360,7 @@ fn an_outgoing_hop_writes_each_kind_as_its_wire_name_with_spaces() {
 #[test]
 fn an_incoming_hop_writes_each_kind_read_from_its_target_back_and_the_distance_is_not_written() {
     let hop = edge(
-        "incoming",
+        "in",
         (RUN, LOAD_CONFIG),
         &["calls", "references", "has_type"],
         "resolution",
@@ -1385,8 +1385,8 @@ fn an_incoming_hop_writes_each_kind_read_from_its_target_back_and_the_distance_i
 
 #[test]
 fn a_heuristic_hop_starts_with_probably_whatever_its_confidence_and_direction() {
-    let outgoing = edge("outgoing", (MAIN, RUN), &["implements"], "heuristic");
-    let incoming = edge("incoming", (RUN, LOAD_CONFIG), &["implements"], "heuristic");
+    let outgoing = edge("out", (MAIN, RUN), &["implements"], "heuristic");
+    let incoming = edge("in", (RUN, LOAD_CONFIG), &["implements"], "heuristic");
     let mut surer = incoming.clone();
     surer.edge.confidence = Some(0.9);
     golden(
@@ -1421,7 +1421,7 @@ fn a_heuristic_hop_starts_with_probably_whatever_its_confidence_and_direction() 
 
 #[test]
 fn a_hop_an_external_producer_emitted_names_that_producer_after_its_edge() {
-    let mut hop = edge("incoming", (RUN, LOAD_CONFIG), &["calls"], "resolution");
+    let mut hop = edge("in", (RUN, LOAD_CONFIG), &["calls"], "resolution");
     hop.edge.producer = Some(
         serde_json::from_value(serde_json::json!({"name": "demo-indexer", "revision": "0.6.1"}))
             .expect("producer"),
@@ -1480,7 +1480,7 @@ fn the_by_word_moves_to_the_declaration_line_only_when_every_kind_phrase_ends_in
             RUN,
             "fn run()",
             20,
-            vec![edge("incoming", (RUN, LOAD_CONFIG), kinds, derivation)],
+            vec![edge("in", (RUN, LOAD_CONFIG), kinds, derivation)],
         )
     };
     let root = "\tat rift://symbol/local/rust/app/config#load_config";
@@ -1522,7 +1522,7 @@ fn an_outgoing_hop_moves_by_for_annotated_by_and_writes_calls_whole() {
             RUN,
             "fn run()",
             20,
-            vec![edge("outgoing", (MAIN, RUN), &[kind], "resolution")],
+            vec![edge("out", (MAIN, RUN), &[kind], "resolution")],
         )
     };
     let tail = [
@@ -1708,7 +1708,7 @@ fn a_symbol_writes_every_line_of_a_symbol_hit_at_its_further_line_indent() {
             head_path: Some(project_path("new/lib.rs")),
         }),
         traversal_path: Some(vec![edge(
-            "outgoing",
+            "out",
             (RUN, "src/lib.rs/Config"),
             &["constructs"],
             "resolution",
@@ -3534,7 +3534,6 @@ fn canonical_symbol_render_keeps_source_less_object_without_physical_bindings() 
         pagination: Pagination::new(1, 10, 0),
         history: None,
         documentation: None,
-        edges: None,
         warnings: Vec::new(),
     }));
     assert_eq!(rendered(&answer), format!("{}\n", id.as_str()));
@@ -3542,8 +3541,8 @@ fn canonical_symbol_render_keeps_source_less_object_without_physical_bindings() 
 
 #[test]
 fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation() {
-    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolDeclaration, SymbolEdge, SymbolResult};
-    use rift_protocol::read::{SourceExcerpt, SourceUnitSpan, TraversalDirection};
+    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolDeclaration, SymbolResult};
+    use rift_protocol::read::{SourceExcerpt, SourceUnitSpan};
     let id = "rift://symbol/local/rust/app/a#A";
     let mut logical = symbol(Some(id), "A");
     logical.documentation.push(Documentation {
@@ -3552,8 +3551,6 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
     });
     let source = "// original\nstruct A;";
     let span = range(0, source.len() as u64);
-    let first = "rift://symbol/local/rust/app/b#B";
-    let second = "rift://symbol/local/rust/app/c#C";
     let answer = SymbolResult::Found(Box::new(FoundSymbol {
         declarations: vec![SymbolDeclaration {
             binding: rift_protocol::symbol_read::SymbolDeclaration {
@@ -3579,30 +3576,65 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
         pagination: Pagination::new(2, 1, 2),
         history: None,
         documentation: None,
-        edges: Some(vec![
-            SymbolEdge {
-                direction: TraversalDirection::Incoming,
-                kind: ExactKind("references".to_owned()),
-                symbol: SymbolId(second.to_owned()),
-            },
-            SymbolEdge {
-                direction: TraversalDirection::Outgoing,
-                kind: ExactKind("calls".to_owned()),
-                symbol: SymbolId(first.to_owned()),
-            },
-            SymbolEdge {
-                direction: TraversalDirection::Outgoing,
-                kind: ExactKind("calls".to_owned()),
-                symbol: SymbolId(second.to_owned()),
-            },
-        ]),
         warnings: Vec::new(),
     }));
     assert_eq!(
         rendered(&answer),
         format!(
-            "{id}\npage 2/2, total 2 results\nfacets 2/2:\n\ta.rs:1 | bytes 0..{}\n\tsource:\n\t\t// original\n\t\tstruct A;\n\tdoc:\n\t\tA declaration.\nedges:\n\tincoming:\n\t\treferences: {second}\n\toutgoing:\n\t\tcalls: {first}\n\t\tcalls: {second}\n",
+            "{id}\npage 2/2, total 2 results\nfacets 2/2:\n\ta.rs:1 | bytes 0..{}\n\tsource:\n\t\t// original\n\t\tstruct A;\n\tdoc:\n\t\tA declaration.\n",
             source.len()
+        )
+    );
+}
+
+#[test]
+fn edges_render_groups_each_symbol_under_in_and_out() {
+    use rift_protocol::mcp_edges::{EdgesResult, SymbolEdge, SymbolEdges};
+    use rift_protocol::read::TraversalDirection;
+    let id = "rift://symbol/local/rust/app/a#A";
+    let other = "rift://symbol/local/rust/app/d#D";
+    let first = "rift://symbol/local/rust/app/b#B";
+    let second = "rift://symbol/local/rust/app/c#C";
+    let missing = "rift://symbol/local/rust/app/e#E";
+    let unread = "rift://symbol/local/rust/app/f#F";
+    let edge = |direction, kind: &str, symbol: &str| SymbolEdge {
+        direction,
+        kind: ExactKind(kind.to_owned()),
+        symbol: SymbolId(symbol.to_owned()),
+    };
+    let answer = EdgesResult {
+        symbols: vec![
+            SymbolEdges::Found {
+                id: SymbolId(id.to_owned()),
+                revision: tree_revision(),
+                edges: vec![
+                    edge(TraversalDirection::In, "references", second),
+                    edge(TraversalDirection::Out, "calls", first),
+                    edge(TraversalDirection::Out, "calls", second),
+                ],
+                warnings: Vec::new(),
+            },
+            SymbolEdges::Found {
+                id: SymbolId(other.to_owned()),
+                revision: tree_revision(),
+                edges: Vec::new(),
+                warnings: Vec::new(),
+            },
+            SymbolEdges::Missing {
+                id: SymbolId(missing.to_owned()),
+                revision: tree_revision(),
+                warnings: Vec::new(),
+            },
+            SymbolEdges::unavailable(
+                SymbolId(unread.to_owned()),
+                rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed,
+            ),
+        ],
+    };
+    assert_eq!(
+        rendered(&answer),
+        format!(
+            "{id}\nedges:\n\tin:\n\t\treferences: {second}\n\tout:\n\t\tcalls: {first}\n\t\tcalls: {second}\n\n{other}\n\nsymbol not found: {missing}\n\nunavailable | ReadFailed\n{unread}\n"
         )
     );
 }

@@ -329,7 +329,7 @@ fn every_contract_example_validates_against_its_schema() -> TestResult {
     let mut checked = 0_usize;
     validate_examples(&document, components, &mut checked)?;
     assert_eq!(
-        checked, 20,
+        checked, 21,
         "each request and success response carries an example"
     );
     Ok(())
@@ -341,7 +341,7 @@ fn every_contract_response_example_decodes_through_generated_types() -> TestResu
     let mut checked = 0_usize;
     decode_examples(&document, &mut checked)?;
     assert_eq!(
-        checked, 11,
+        checked, 12,
         "each success response carries a generated response type"
     );
     Ok(())
@@ -397,28 +397,6 @@ fn decode_examples(syntax_element: &Value, checked: &mut usize) -> TestResult {
                     let decoded =
                         if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
                             decode_generated_response_example(reference, value.clone())?
-                        } else if schema
-                            == &json!({"oneOf":[
-                                {"$ref":"#/components/schemas/PackageSearchPage"},
-                                {"$ref":"#/components/schemas/EdgeSearchPage"}
-                            ]})
-                        {
-                            let generated: rift_cloud_client::Search200Response =
-                                serde_json::from_value(value.clone())?;
-                            match generated {
-                                rift_cloud_client::Search200Response::Package(_) => {
-                                    decode_generated_response_example(
-                                        "#/components/schemas/PackageSearchPage",
-                                        value.clone(),
-                                    )?;
-                                }
-                                rift_cloud_client::Search200Response::Edge(_) => {
-                                    let page: rift_protocol::edge_read::EdgeSearchPage =
-                                        serde_json::from_value(value.clone())?;
-                                    assert!(page.groups.iter().all(|group| group.complete));
-                                }
-                            }
-                            true
                         } else {
                             false
                         };
@@ -462,6 +440,10 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
                 rift_protocol::read::SymbolId::parse("rift://symbol/cargo/itoa/rust/itoa#Buffer")?;
             assert!(result.is_valid_for(&identity));
         }
+        "#/components/schemas/EdgeSearchPage" => {
+            let page: rift_protocol::edge_read::EdgeSearchPage = serde_json::from_value(value)?;
+            assert!(page.groups.iter().all(|group| group.complete));
+        }
         "#/components/schemas/SearchUnavailable" => {
             serde_json::from_value::<rift_cloud_client::SearchUnavailable>(value)?;
         }
@@ -483,6 +465,7 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
         }
         "#/components/schemas/PackageResolutionRequest"
         | "#/components/schemas/PackageSearchRequest"
+        | "#/components/schemas/EdgeSearchRequest"
         | "#/components/schemas/PackagePatternRequest"
         | "#/components/schemas/ExactSymbolParams"
         | "#/components/schemas/FacetsParams"
@@ -673,14 +656,11 @@ fn merged_edges_validate_with_optional_provider_sets() -> TestResult {
         assert_eq!(edges.len(), 1);
         let mut edge = serde_json::to_value(&edges[0])?;
         assert!(validator.is_valid(&edge), "{edge}");
-        let decoded: rift_cloud_client::Search200Response = serde_json::from_value(json!({
+        let page: rift_cloud_client::EdgeSearchPage = serde_json::from_value(json!({
             "groups": [{"seed":edge["from"], "complete":true, "edges":[{"id":"a".repeat(64), "edge":edge}]}],
             "analyzer_revision":"fixture", "corpus_revision":"fixture",
             "view":{"id":"fixture.view", "expires_at":"2099-01-01T00:00:00Z"}
         }))?;
-        let rift_cloud_client::Search200Response::Edge(page) = decoded else {
-            panic!("edge page")
-        };
         assert_eq!(
             serde_json::to_value(&page.groups[0].edges[0].edge)?.get("providers"),
             included

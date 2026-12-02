@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 const SEED: &str = "rift://symbol/cargo/demo/rust/demo#entry";
 const TARGET: &str = "rift://symbol/cargo/demo/rust/demo#helper";
 
-fn request() -> EdgeSearchRequest {
-    serde_json::from_value(json!({"edges":{"seeds":[SEED],"direction":"outgoing","kinds":["calls"]},"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]})).expect("strict request")
+pub(crate) fn request() -> EdgeSearchRequest {
+    serde_json::from_value(json!({"edges":{"seeds":[SEED],"direction":"out","kinds":["calls"]},"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]})).expect("strict request")
 }
 
 #[tokio::test]
@@ -33,7 +33,7 @@ async fn cached_edge_capability_does_not_retry_an_unsupported_operation() {
     assert_eq!(
         requests
             .iter()
-            .filter(|request| request.path.ends_with("/search"))
+            .filter(|request| request.path.ends_with("/edges"))
             .count(),
         1
     );
@@ -56,7 +56,7 @@ async fn missing_edge_coverage_keeps_its_typed_reason() {
     assert_eq!(
         requests
             .iter()
-            .filter(|request| request.path.ends_with("/search"))
+            .filter(|request| request.path.ends_with("/edges"))
             .count(),
         1
     );
@@ -107,7 +107,7 @@ async fn raw_edge_pages_preserve_parallel_records_and_original_selection() {
     let requests = server.state.request_log.lock().await;
     let pages = requests
         .iter()
-        .filter(|request| request.path.ends_with("/search"))
+        .filter(|request| request.path.ends_with("/edges"))
         .collect::<Vec<_>>();
     assert_eq!(pages.len(), 1);
     assert!(
@@ -247,7 +247,7 @@ async fn raw_edge_bound_and_capability_refusals_are_explicit() {
             .lock()
             .await
             .iter()
-            .any(|request| request.path.ends_with("/search"))
+            .any(|request| request.path.ends_with("/edges"))
     );
     for bound in [
         crate::edges::EdgeReadLimits {
@@ -303,7 +303,7 @@ async fn complete_empty_subject_is_authoritative_and_file_level_occurrence_survi
     occurrence["groups"][0]["edges"] = json!([]);
     occurrence["groups"][0]["occurrences"] = json!([{"id":"1".repeat(64),"occurrence":{"target":SEED,"source":{"unit":"rift://source/cargo/crates.io/demo/src/lib.rs","range":{"start":0,"end":1}},"kind":"references"}}]);
     let mut incoming = request();
-    incoming.edges.direction = rift_protocol::read::TraversalDirection::Incoming;
+    incoming.edges.direction = rift_protocol::read::TraversalDirection::In;
     incoming.edges.kinds = vec![rift_protocol::read::EdgeKind::References];
     let (_server, client) = operation_client(OperationFixture::Edges {
         pages: vec![occurrence],
@@ -396,7 +396,7 @@ async fn assert_edge_page_window(local: usize, remote: u64, expected: i64, occur
     let requests = server.state.request_log.lock().await;
     let pages = requests
         .iter()
-        .filter(|request| request.path.ends_with("/search"))
+        .filter(|request| request.path.ends_with("/edges"))
         .collect::<Vec<_>>();
     assert_eq!(pages.len(), 1);
     for page in &pages {
@@ -456,7 +456,7 @@ async fn merged_edge_providers_are_requested_and_default_edges_omit_them() {
         let requests = server.state.request_log.lock().await;
         let sent = requests
             .iter()
-            .find(|request| request.path.ends_with("/search"))
+            .find(|request| request.path.ends_with("/edges"))
             .expect("search request");
         let body: Value = serde_json::from_slice(&sent.body).expect("request body");
         assert_eq!(

@@ -63,21 +63,22 @@ pub use generated::{
     DocumentationLicense, DocumentationReferenceEvidence, DocumentationSelectionReason,
     DocumentationSource, DocumentationSourceFormat, DocumentationSourceIdentity,
     DocumentationStage, DocumentationWarningKind, EdgeInclude as PackageSearchRequestInclude,
-    EdgeKind, ExactKind, Extensions, GetCapabilitiesRequest, GetCapabilitiesResponse,
-    IdentifierMatchClass, Language, NotebookCellIdentity, NotebookCellKind, PackageAvailability,
-    PackageContextEntry, PackageDocumentationHit, PackageDocumentationHitContributingField,
-    PackageIdentity, PackagePatternDeclaration, PackagePatternHit, PackagePatternPage,
-    PackagePatternRequest, PackagePatternRequestInclude, PackageResolutionRequest,
-    PackageResolutionResponse, PackageSearchHit, PackageSearchHitContributingField,
-    PackageSearchRequest, PackageSearchRequestPhase, PackageSearchRequestTarget, Parameter,
+    EdgeKind, EdgeSearchPage, ExactKind, Extensions, GetCapabilitiesRequest,
+    GetCapabilitiesResponse, IdentifierMatchClass, Language, NotebookCellIdentity,
+    NotebookCellKind, PackageAvailability, PackageContextEntry, PackageDocumentationHit,
+    PackageDocumentationHitContributingField, PackageIdentity, PackagePatternDeclaration,
+    PackagePatternHit, PackagePatternPage, PackagePatternRequest, PackagePatternRequestInclude,
+    PackageResolutionRequest, PackageResolutionResponse, PackageSearchHit,
+    PackageSearchHitContributingField, PackageSearchRequest, PackageSearchRequestPhase,
+    PackageSearchRequestTarget, Parameter,
     PositionEncoding as PackageDeclarationRequestPositionEncoding, ProblemDetails,
     PublicationFormat, QueryTerm, ResolvePackageContextRequest, ResolvePackageContextResponse,
-    ResolvedRequirement, Search200Response, SearchPackagePatternsRequest,
-    SearchPackagePatternsRequestQuery, SearchPackagePatternsResponse, SearchPackagesRequest,
-    SearchPackagesRequestQuery, SearchPackagesResponse, SearchTraversal, SearchUnavailable,
-    Signature, SignatureLink, SourceKind, SourceLocationKind, SourceUnitId, Symbol, SymbolId,
-    SymbolKind, SymbolOrigin, TextRange, TraversalDirection, TypeBinding, TypeBindingOrigin,
-    TypeBindingRole, TypeExpression, Warning, WarningCode,
+    ResolvedRequirement, SearchPackagePatternsRequest, SearchPackagePatternsRequestQuery,
+    SearchPackagePatternsResponse, SearchPackagesRequest, SearchPackagesRequestQuery,
+    SearchPackagesResponse, SearchTraversal, SearchUnavailable, Signature, SignatureLink,
+    SourceKind, SourceLocationKind, SourceUnitId, Symbol, SymbolId, SymbolKind, SymbolOrigin,
+    TextRange, TraversalDirection, TypeBinding, TypeBindingOrigin, TypeBindingRole, TypeExpression,
+    Warning, WarningCode,
 };
 pub mod domain;
 pub use domain::{PackagePatternMatch, PackageSearchCandidate};
@@ -2947,7 +2948,10 @@ fn is_media(meta: &ResponseMeta, expected: &str) -> bool {
         .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
 }
 fn terminal_search_outcome(operation: contract::Endpoint, response: &RawResponse) -> bool {
-    if operation != contract::Endpoint::Search || response.status != StatusCode::SERVICE_UNAVAILABLE
+    if !matches!(
+        operation,
+        contract::Endpoint::Search | contract::Endpoint::Edges
+    ) || response.status != StatusCode::SERVICE_UNAVAILABLE
     {
         return false;
     }

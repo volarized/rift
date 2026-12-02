@@ -2516,6 +2516,19 @@ impl RiftMcp {
         result
     }
 
+    /// Reads the known edges of one symbol by its canonical `id`, or of each symbol of a list
+    /// of IDs, and reports the `revision` each was read at. The answer holds one entry per ID,
+    /// in request order; each edge names its `direction` (`in` or `out`), its `kind`, and the
+    /// symbol at its other end. Use `symbols` to read a symbol's declarations and `search` for
+    /// walks over several edges.
+    #[tool]
+    async fn edges(
+        &self,
+        Parameters(params): Parameters<rift_protocol::mcp_edges::EdgesParams>,
+    ) -> Result<Json<rift_protocol::mcp_edges::EdgesResult>, ToolFailure> {
+        Box::pin(self.read_edges(params)).await
+    }
+
     /// Performs search across the index using a query language. `language` names the query
     /// language and defaults to `sparql`.
     ///
@@ -3117,7 +3130,7 @@ impl RiftMcp {
         let outgoing = params
             .traversal
             .as_ref()
-            .is_some_and(|traversal| traversal.direction == TraversalDirection::Outgoing);
+            .is_some_and(|traversal| traversal.direction == TraversalDirection::Out);
         if !outgoing {
             return Ok(CalleeRoots::default());
         }
@@ -7286,7 +7299,7 @@ done
                 .iter()
                 .map(|tool| tool.name.as_ref())
                 .collect::<Vec<_>>(),
-            ["facets", "feedback", "search", "symbols"]
+            ["edges", "facets", "feedback", "search", "symbols"]
         );
         assert!(tools.iter().all(|tool| tool.output_schema.is_some()));
 
@@ -7952,7 +7965,7 @@ done
         for facets in [json!(["calls"]), json!(["implements"])] {
             let mut request = json!({"traversal": {
                 "seed": seed,
-                "direction": "incoming", "depth": 1
+                "direction": "in", "depth": 1
             }});
             request["traversal"]["kinds"] = facets;
             let indexed = serde_json::from_value(request)?;
@@ -7988,7 +8001,7 @@ done
         fs::write(directory.path().join("lib.rs"), "pub fn later() {}\n")?;
         let params = serde_json::from_value(json!({"traversal": {
             "seed": seed,
-            "direction": "incoming", "kinds": ["references"], "depth": 1
+            "direction": "in", "kinds": ["references"], "depth": 1
         }}))?;
         let resolved = super::ResolvedWorkspace::current(published, Duration::ZERO);
         assert!(
@@ -8488,7 +8501,7 @@ done
         let seed = captured_traversal_seed(&resolved.published.reads, "serve")?;
         let params = serde_json::from_value(json!({"target": "symbol", "traversal": {
             "seed": seed,
-            "direction": "incoming", "kinds": ["references"], "depth": 1
+            "direction": "in", "kinds": ["references"], "depth": 1
         }}))?;
         let references = server
             .engine_references(&resolved, &params, deadline)
@@ -8529,7 +8542,7 @@ done
         let seed = captured_traversal_seed(&resolved.published.reads, "serve")?;
         let params = serde_json::from_value(json!({"target": "symbol", "traversal": {
             "seed": seed,
-            "direction": "incoming", "kinds": ["references"], "depth": 1
+            "direction": "in", "kinds": ["references"], "depth": 1
         }}))?;
         fs::write(
             directory.path().join("main.py"),

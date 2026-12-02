@@ -2,6 +2,20 @@
 
 Generated from the served tool surface.
 
+## edges
+
+Reads the known edges of one symbol by its canonical `id`, or of each symbol of a list
+of IDs, and reports the `revision` each was read at. The answer holds one entry per ID,
+in request order; each edge names its `direction` (`in` or `out`), its `kind`, and the
+symbol at its other end. Use `symbols` to read a symbol's declarations and `search` for
+walks over several edges.
+
+Parameters:
+
+- `id` (required) - Canonical symbol address, or a list of distinct addresses.
+- `registry` - Selects the defining registry of a package symbol.
+- `revision` - Selects a commit, release, or served tree.
+
 ## facets
 
 Reads every declaration of `symbol` with its location, source, and syntax structure.
@@ -61,7 +75,7 @@ Parameters:
 
 - `id` (required) - Canonical symbol address, or a list of distinct addresses.
 - `registry` - Selects the defining registry of a package symbol.
-- `include` - Sections to add to the default `documentation`, `source`, and `edges` selections.
+- `include` - Sections to add to the default `documentation` and `source` selections.
 - `exclude` - Sections to remove after applying the defaults and `include`.
 - `revision` - Selects a commit, release, or served tree.
 - `page` - The 1-based declaration page.
