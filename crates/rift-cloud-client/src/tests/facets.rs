@@ -70,10 +70,7 @@ type AnswerMutation = (&'static str, fn(&mut Value));
 
 async fn facets_answer(value: Value) -> Result<SymbolFacets, RiftError> {
     let (_server, client) = operation_client(OperationFixture::Facets(value, StatusCode::OK)).await;
-    client
-        .facets(&facets_request())
-        .await
-        .map(|mut answer| answer.symbols.remove(0))
+    client.symbol_facets(&facets_request()).await
 }
 
 #[tokio::test]
@@ -84,11 +81,9 @@ async fn test_fixture_facets_list_a_package_symbol_from_its_symbol_alone() {
     ))
     .await;
     let answer = client
-        .facets(&facets_request())
+        .symbol_facets(&facets_request())
         .await
-        .unwrap_or_else(|error| panic!("facets: {error:?}"))
-        .symbols
-        .remove(0);
+        .unwrap_or_else(|error| panic!("facets: {error:?}"));
     let expected: SymbolFacets =
         serde_json::from_value(facets_response_json()).expect("facets response fixture");
     assert_eq!(answer, expected);
@@ -177,6 +172,24 @@ async fn a_symbol_the_release_does_not_declare_refuses_symbol_not_found() {
         rift_error::errors::server::read_symbol_not_found::SLUG
     );
     assert_eq!(error_text_field(&error, "id"), SYMBOL);
+}
+
+#[tokio::test]
+async fn unavailable_facets_name_the_requested_symbol_and_refuse_a_single_read() {
+    let another = "rift://symbol/cargo/demo/rust/demo#helper_beacon";
+    for (symbol, expected) in [
+        (SYMBOL, rift_error::errors::server::read_unavailable::SLUG),
+        (another, rift_error::errors::client::response_invalid::SLUG),
+    ] {
+        let value = json!({"symbol": symbol, "reason": "insufficient_coverage"});
+        let (_server, client) =
+            operation_client(OperationFixture::Facets(value, StatusCode::OK)).await;
+        let error = client
+            .facets(&facets_request())
+            .await
+            .expect_err("unavailable facets cannot answer a single read");
+        assert_eq!(error.slug(), expected);
+    }
 }
 
 /// A result count past the advertised bound refuses after the capability read alone, and a

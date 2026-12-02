@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::facets_read::FacetDeclaration;
 use crate::mcp_edges::SymbolEdge;
-use crate::read::{Pagination, ReadWarning, SymbolId};
+use crate::read::{Pagination, ReadWarning, SymbolId, UnavailableFacets};
 use crate::revision::Revision;
 use crate::symbol_read::SymbolUnavailableReason;
 
@@ -37,16 +37,6 @@ pub struct SymbolFacets {
     /// Read conditions recorded in the server log.
     #[serde(skip)]
     pub warnings: Vec<ReadWarning>,
-}
-
-/// A symbol whose declarations could not be read; the other entries of the answer stand.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct UnavailableFacets {
-    /// The requested symbol ID.
-    pub symbol: SymbolId,
-    /// The cause of unavailability.
-    pub reason: SymbolUnavailableReason,
 }
 
 /// The declarations of one requested symbol, or a typed cause of unavailability.
@@ -92,7 +82,14 @@ impl From<crate::read::FacetsResult> for FacetsResult {
             symbols: result
                 .symbols
                 .into_iter()
-                .map(|symbol| FacetsEntry::Read(SymbolFacets::from(symbol)))
+                .map(|entry| match entry {
+                    crate::read::FacetsEntry::Read(facets) => {
+                        FacetsEntry::Read(SymbolFacets::from(facets))
+                    }
+                    crate::read::FacetsEntry::Unavailable(unavailable) => {
+                        FacetsEntry::Unavailable(unavailable)
+                    }
+                })
                 .collect(),
         }
     }

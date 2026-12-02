@@ -1102,6 +1102,49 @@ async fn a_package_history_query_reads_release_edges() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_package_facets_list_keeps_read_entries_beside_an_unavailable_symbol() -> TestResult {
+    let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint,
+    );
+    let (directory, client, server_task) = served_probe_workspace(configuration).await?;
+    let ids = ["helper_beacon", "absent", "beacon"]
+        .map(|name| global_api::collected_identity(SymbolFixture::Valid, name));
+    let answer =
+        call_retrying_acceptance(&client, tool_request("facets", &json!({"symbol": ids}))).await?;
+    let Some([first, missing, last]) = answer["symbols"].as_array().map(Vec::as_slice) else {
+        return Err(format!("one entry per symbol: {answer:#}").into());
+    };
+    assert_eq!(first["symbol"], json!(ids[0]));
+    assert_eq!(
+        first["declarations"][0]["source"]["text"],
+        "pub fn helper_beacon() {}"
+    );
+    assert_eq!(missing, &json!({"symbol": ids[1], "reason": "read_failed"}));
+    assert_eq!(last["symbol"], json!(ids[2]));
+    assert_eq!(
+        last["declarations"][0]["source"]["text"],
+        "pub fn beacon() {}"
+    );
+    let requests = fixture
+        .requests()
+        .await
+        .into_iter()
+        .filter(|request| request.uri.ends_with("/v1/facets"))
+        .filter_map(|request| request.body)
+        .collect::<Vec<_>>();
+    let [request] = requests.as_slice() else {
+        return Err(format!("one request per release: {requests:#?}").into());
+    };
+    assert_eq!(request["symbol"], json!(ids));
+    drop(directory);
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
 /// Package and project facets use the same shape. Their syntax elements share declaration
 /// ordinals, indexes, kinds, and source, and differ in the unit and offsets that locate them.
 #[tokio::test]

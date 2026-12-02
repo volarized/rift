@@ -105,11 +105,9 @@ async fn runtime_syntax_element_continuation_accepts_the_pinned_typeshed_stub() 
     ))
     .await;
     let answer = client
-        .facets(&request)
+        .symbol_facets(&request)
         .await
-        .expect("Typeshed syntax element page")
-        .symbols
-        .remove(0);
+        .expect("Typeshed syntax element page");
     assert_eq!(answer.declarations[0].syntax[0].unit.as_str(), STUB);
     assert_eq!(answer.declarations[0].syntax[0].source, "dumps");
 

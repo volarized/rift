@@ -50,22 +50,18 @@ pub(crate) fn exact_symbols(
     )
 }
 
-/// The facets pages a `/v1/facets` answer carries, one per requested symbol. A problem
-/// answering 404 states that the global API holds no declaration of a requested symbol, which
-/// the local read refuses the same way; it names the first symbol of `symbols`.
+/// The facet entries a `/v1/facets` answer carries. A problem answering 404 for one symbol
+/// states that the global API holds no declaration of that symbol.
 pub(crate) fn facets(
     response: RawResponse,
     symbols: &rift_protocol::symbol_read::SymbolIds,
 ) -> Result<Parsed<rift_protocol::read::FacetsResult>, RiftError> {
     if response.status == reqwest::StatusCode::NOT_FOUND
         && crate::is_media(&response.meta, "application/problem+json")
+        && let [symbol] = symbols.as_slice()
     {
-        let symbol = symbols
-            .as_slice()
-            .first()
-            .map_or("", |symbol| symbol.as_str());
         return Err(rift_error::errors::server::read_symbol_not_found()
-            .id(symbol)
+            .id(symbol.as_str())
             .error());
     }
     exact_response(

@@ -54,7 +54,11 @@ build-backend='setuptools.build_meta'
 py-modules=['service']
 """
 STANDARD_INT = "rift://symbol/stdlib/cpython/python/builtins#int"
+# Resolve runtime declarations from the embedded engine's stubs in this fixture.
 PYTHON_CONFIGURATION = """
+[global]
+enabled = false
+
 [languages.python.lsp]
 embedded = "ty"
 startup_timeout = "2m"
@@ -219,12 +223,8 @@ async def declaration_facet(client: Client, name: str) -> str:
         f"symbol source disagrees with the selected declaration: {answer}",
     )
     revision = string_value(answer.get("revision"), "symbol.revision")
-    listing = await client.call(
-        "facets",
-        {
-            "symbol": identity,
-            "revision": revision,
-        },
+    listing = only_symbol(
+        await client.call("facets", {"symbol": identity, "revision": revision})
     )
     require(
         listing.get("revision") == revision,

@@ -19,6 +19,7 @@ from rift_dev.rift_test_client import (
     JsonObject,
     array_value,
     object_value,
+    only_symbol,
     require,
     string_value,
 )
@@ -702,6 +703,7 @@ def churn_answer(
     probe_path: str = PROBE_PATH,
 ) -> tuple[str, str]:
     """Require one probe declaration with source from a complete authored revision."""
+    answer = only_symbol(answer) if tool == "facets" else answer
     warnings(answer)
     if tool == "facets":
         elements = facet_syntax(answer)

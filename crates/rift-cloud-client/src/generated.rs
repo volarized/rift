@@ -3343,12 +3343,22 @@ pub struct FacetsParams {
     )]
     pub revision: Option<String>,
 }
-/// The declarations of each requested symbol, one entry per symbol in request order.
+/// The declarations or cause of unavailability of each symbol, in request order.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct FacetsResult {
-    /// The declarations of each requested symbol, in request order.
-    pub symbols: Vec<SymbolFacets>,
+    /// One entry per requested symbol, in request order.
+    pub symbols: Vec<FacetsEntry>,
+}
+/// The declarations of one requested symbol, or the cause of unavailability.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum FacetsEntry {
+    /// Declarations of one symbol, each with its location, source, and syntax structure.
+    #[default]
+    Symbol(SymbolFacets),
+    /// A symbol whose declarations could not be read; the other entries of the answer stand.
+    Unavailable(UnavailableFacets),
 }
 /// Declarations of one symbol, each with its location, source, and syntax structure.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -3646,6 +3656,15 @@ impl<'de> serde::Deserialize<'de> for SyntaxKind {
             }
         }
     }
+}
+/// A symbol whose declarations could not be read; the other entries of the answer stand.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct UnavailableFacets {
+    /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    pub symbol: String,
+    /// Why an exact selection cannot establish presence or definite absence.
+    pub reason: SymbolUnavailableReason,
 }
 /// Finds the declarations holding source positions at the releases the positions name.
 #[derive(
@@ -5394,10 +5413,10 @@ impl FacetRequestBody {
         })
     }
 }
-/// Reads every declaration of one package or runtime symbol with its location, exact source, and syntax structure. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`. A request naming `positions` instead finds the declarations holding source positions at the releases the positions name. It answers each position once, retaining request order. A position in a type stub may name a declaration with a proved runtime or package owner. Complete facts of a position's release with no declaration there return missing; unavailable coverage returns unavailable. The server MUST NOT answer from another version, and MUST NOT move a position past its line or the text, or one inside a character, to a neighboring one.
+/// For each requested symbol, the server lists its declarations with their location, exact source, and syntax structure, or gives the cause of unavailability. Entries follow request order. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`. A request naming `positions` instead finds the declarations holding source positions at the releases the positions name. It answers each position once, retaining request order. A position in a type stub may name a declaration with a proved runtime or package owner. Complete facts of a position's release with no declaration there return missing; unavailable coverage returns unavailable. The server MUST NOT answer from another version, and MUST NOT move a position past its line or the text, or one inside a character, to a neighboring one.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct FacetsRequest {
-    /// The package or runtime symbol whose facets the request reads, or source positions to answer, each at the release it names.
+    /// One package or runtime symbol or a list of symbols, or source positions to answer, each at the release it names.
     pub body: FacetRequestBody,
 }
 impl FacetsRequest {
@@ -5504,7 +5523,7 @@ impl FacetsRequest {
 /// Response types for facets
 #[derive(Debug, Clone)]
 pub enum FacetsResponse {
-    ///200: The symbol's declarations with exact source and syntax structure, or ordered outcomes for every submitted position.
+    ///200: Ordered entries for the requested symbols or submitted positions.
     Ok(Facet200Response),
     ///400: Request JSON, query parameters, or field edges are invalid.
     BadRequest(ProblemDetails),
@@ -5512,7 +5531,7 @@ pub enum FacetsResponse {
     Unauthorized(ProblemDetails),
     ///403: Credentials do not permit this operation.
     Forbidden(ProblemDetails),
-    ///404: The release the symbol names declares no such symbol.
+    ///404: A request names one symbol whose release declares no such symbol.
     NotFound(ProblemDetails),
     ///406: The server cannot produce an accepted media type.
     NotAcceptable(ProblemDetails),
@@ -6231,15 +6250,15 @@ pub enum Search200Response {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum Facet200Response {
-    /// The declarations of each requested symbol, one entry per symbol in request order.
+    /// The declarations or cause of unavailability of each symbol, in request order.
     #[default]
     Facets(FacetsResult),
     /// One answer per submitted position, in request order.
     FindDeclarations(FindDeclarationsResult),
 }
 impl Facet200Response {
-    /// The declarations of each requested symbol, one entry per symbol in request order.
-    pub fn facets(symbols: Vec<SymbolFacets>) -> Self {
+    /// The declarations or cause of unavailability of each symbol, in request order.
+    pub fn facets(symbols: Vec<FacetsEntry>) -> Self {
         Self::Facets(FacetsResult {
             symbols,
             ..Default::default()
