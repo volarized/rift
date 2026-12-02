@@ -373,7 +373,7 @@ async fn release_sources(
     offset: usize,
     declarations: &mut [SymbolDeclaration],
 ) -> Result<(), ToolFailure> {
-    let capabilities = within_deadline(deadline, "symbols", client.get_capabilities()).await?;
+    let capabilities = within_deadline(deadline, "symbols", client.capabilities()).await?;
     let per_page = usize::try_from(capabilities.bounds.page_limit_max)
         .unwrap_or(FACETS_DECLARATIONS_MAX)
         .clamp(1, FACETS_DECLARATIONS_MAX);

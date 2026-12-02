@@ -279,7 +279,7 @@ async fn a_page_over_the_advertised_declaration_bound_refuses() {
     let (_server, client) =
         operation_client(OperationFixture::Facets(Value::Null, StatusCode::OK)).await;
     let advertised = client
-        .get_capabilities()
+        .capabilities()
         .await
         .expect("fixture capabilities")
         .bounds

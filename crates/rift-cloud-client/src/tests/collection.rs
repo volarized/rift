@@ -8,7 +8,7 @@ use rift_protocol::configuration::{
 #[tokio::test]
 async fn test_collection_documentation_source_uses_smaller_configured_and_advertised_bound() {
     use serde_json::json;
-    let mut capabilities: Capabilities =
+    let mut capabilities: ContextBounds =
         serde_json::from_str(&capabilities_json()).expect("capabilities");
     capabilities
         .supported_features
@@ -125,7 +125,7 @@ fn test_collection_config_accepts_edges_and_refuses_outside_supported_bounds() {
         }
     }
 
-    let mut capabilities: Capabilities =
+    let mut capabilities: ContextBounds =
         serde_json::from_str(&capabilities_json()).expect("capabilities fixture");
     capabilities.bounds.request_body_bytes_max =
         i64::try_from(GLOBAL_REQUEST_BYTES_MAX).expect("request bound");

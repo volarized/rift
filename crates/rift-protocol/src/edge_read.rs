@@ -10,8 +10,6 @@ use serde::{Deserialize, Serialize};
 
 /// Default canonical subjects in one raw adjacency batch, before accepted policy applies.
 pub const EDGE_SEEDS_MAX: usize = 64;
-/// Capability advertised for the raw edge reads of `/v1/edges`.
-pub const EDGES_FEATURE: &str = "edges";
 
 /// Positive count bounds for one raw edge operation.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -40,7 +38,7 @@ pub struct EdgeBounds {
 /// One edge operation the reader establishes from its existing collected facts.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct EdgeCapability {
+pub struct EdgeFeature {
     /// Supported direction relative to each selected subject.
     pub direction: TraversalDirection,
     /// Kinds whose complete selected-domain reads the reader supports.

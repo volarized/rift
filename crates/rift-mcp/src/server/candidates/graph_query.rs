@@ -1582,10 +1582,14 @@ mod tests {
         ([("content-type", "application/json")], value.to_string())
     }
 
-    fn graph_capabilities(managers: &[&str], edges: &[Value]) -> Value {
+    /// The `/v1/context` answer to an empty dependency context: the capabilities alone.
+    fn graph_context(managers: &[&str], edges: &[Value]) -> Value {
         json!({
+            "available_exact": [], "resolved_requirements": [],
+            "missing_exact": [], "missing_requirements": [],
+            "bounds": {
             "supported_package_managers": managers,
-                    "supported_features": ["resolutions", "search", "symbols", "edges", "facets"],
+                    "supported_features": ["context", "search", "symbols", "edges", "facets"],
                     "publication_format": "rift-package-index-v2",
                     "analyzer_revision": "analyzer-v1",
                     "corpus_revision": "corpus-v1",
@@ -1598,7 +1602,8 @@ mod tests {
                         "page_limit_default": 10, "candidate_pool_max": 100,
                         "warnings_max": 32, "source_bytes_max": 1_048_576
                     },
-                    "edge_capabilities": edges
+                    "edge_features": edges
+            }
         })
     }
 
@@ -1657,11 +1662,11 @@ mod tests {
         endpoint_expiry: String,
         complete: bool,
     ) -> axum::Router {
-        use axum::routing::{get, post};
+        use axum::routing::post;
 
         axum::Router::new()
-            .route("/rift/v1/capabilities", get(|| async {
-                json_response(&graph_capabilities(
+            .route("/rift/v1/context", post(|| async {
+                json_response(&graph_context(
                     &["cargo"],
                     &[graph_adjacency_capability("out", &["calls", "references"])],
                 ))
@@ -1710,11 +1715,11 @@ mod tests {
     const PACKAGE_OUTER: &str = "rift://symbol/pypi/otherpkg/python/otherpkg#outer";
 
     fn reverse_graph_routes() -> axum::Router {
-        use axum::routing::{get, post};
+        use axum::routing::post;
 
         axum::Router::new()
-            .route("/rift/v1/capabilities", get(|| async {
-                json_response(&graph_capabilities(
+            .route("/rift/v1/context", post(|| async {
+                json_response(&graph_context(
                     &["pypi"],
                     &[graph_adjacency_capability("in", &["calls"])],
                 ))
