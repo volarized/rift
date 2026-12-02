@@ -5,8 +5,8 @@
 
 use rift_protocol::error::ErrorData;
 use rift_protocol::read::{
-    Diagnostic, DiagnosticReliability, FacetsResult, ResultOrder, SearchParams, SearchParamsTarget,
-    Severity, SymbolInclude, SymbolLookupParams, SymbolLookupResult,
+    Diagnostic, DiagnosticReliability, ResultOrder, SearchParams, SearchParamsTarget, Severity,
+    SymbolFacets, SymbolInclude, SymbolLookupParams, SymbolLookupResult,
 };
 use rift_protocol::search::SearchResult;
 use schemars::schema_for;
@@ -65,15 +65,15 @@ fn response_model_examples_carry_no_null_or_empty_collection() {
     assert_examples_carry_no_null_or_empty(&symbol_lookup_result, "SymbolLookupResult");
 
     let facets_result =
-        serde_json::to_value(schema_for!(FacetsResult)).expect("facets_result schema");
-    assert_examples_carry_no_null_or_empty(&facets_result, "FacetsResult");
+        serde_json::to_value(schema_for!(SymbolFacets)).expect("facets_result schema");
+    assert_examples_carry_no_null_or_empty(&facets_result, "SymbolFacets");
 
     let search_result =
         serde_json::to_value(schema_for!(SearchResult)).expect("search_result schema");
     assert_examples_carry_no_null_or_empty(&search_result, "SearchResult");
 }
 
-/// A `SymbolLookupResult`, `FacetsResult`, and `SearchResult` each deserialize from a minimal
+/// A `SymbolLookupResult`, `SymbolFacets`, and `SearchResult` each deserialize from a minimal
 /// JSON that omits `warnings` entirely, filling the field with its empty default -
 /// proving the serde side of the schema's `default: []` for a reader who never sends it.
 #[test]
@@ -84,7 +84,7 @@ fn paginated_read_results_deserialize_with_warnings_absent() -> TestResult {
     }))?;
     assert!(symbols.warnings.is_empty());
 
-    let facets: FacetsResult = serde_json::from_value(json!({
+    let facets: SymbolFacets = serde_json::from_value(json!({
         "symbol": "rift://symbol/local/rust/app/config/load_config",
         "declarations": [], "pagination":{"page":1,"pages":0,"max_results":10,"total":0},
         "revision": "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1",

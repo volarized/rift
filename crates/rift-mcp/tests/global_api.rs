@@ -430,12 +430,12 @@ async fn global_handler(
         return symbol_kinds(options.symbol, &body).map_or_else(
             || problem_response(StatusCode::NOT_FOUND),
             |syntax_elements| {
-                state.response(numbered_result(
+                state.response(json!({"symbols": [numbered_result(
                     syntax_elements,
                     "declarations",
                     body["page"].as_u64().unwrap_or(1),
                     body["max_results"].as_u64().unwrap_or(10),
-                ))
+                )]}))
             },
         );
     }
@@ -524,7 +524,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
         advertised["edge_features"] = json!([{
             "direction": "out", "kinds": ["contains"],
             "bounds": {
-                "max_seeds": 16, "max_kinds": 16, "max_edges": 100,
+                "max_ids": 16, "max_kinds": 16, "max_edges": 100,
                 "max_occurrences": 100, "max_symbols": 100, "max_sources": 100
             }
         }]);
@@ -532,8 +532,17 @@ fn capabilities(options: &FixtureOptions) -> Value {
     advertised
 }
 
+/// The IDs `selection` names, one or a list.
+fn requested_ids(selection: &Value) -> Vec<Value> {
+    selection
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| vec![selection.clone()])
+}
+
+/// One group per requested subject, each with one `contains` edge to `helper_beacon`.
 fn symbol_edges(request: &Value) -> Value {
-    let seed = &request["edges"]["seeds"][0];
+    let seeds = requested_ids(&request["edges"]["id"]);
     let target = collected_identity(SymbolFixture::Valid, "helper_beacon");
     let symbol = |id: &Value, name: &str| {
         json!({
@@ -542,12 +551,32 @@ fn symbol_edges(request: &Value) -> Value {
             "declarations": []
         })
     };
+    let groups = seeds
+        .iter()
+        .enumerate()
+        .map(|(index, seed)| {
+            json!({"seed": seed, "complete": true, "edges": [{
+                "id": index.to_string().repeat(64), "edge": {"from": seed, "to": target,
+                    "kind": "contains", "kinds": ["contains"], "derivation": "resolution"}
+            }]})
+        })
+        .collect::<Vec<_>>();
+    let mut symbols = seeds
+        .iter()
+        .map(|seed| {
+            let name = seed
+                .as_str()
+                .and_then(|id| id.rsplit('#').next())
+                .unwrap_or_default();
+            symbol(seed, name)
+        })
+        .collect::<Vec<_>>();
+    if !seeds.contains(&json!(target)) {
+        symbols.push(symbol(&json!(target), "helper_beacon"));
+    }
     json!({
-        "groups": [{"seed": seed, "complete": true, "edges": [{
-            "id": "1".repeat(64), "edge": {"from": seed, "to": target,
-                "kind": "contains", "kinds": ["contains"], "derivation": "resolution"}
-        }]}],
-        "symbols": [symbol(seed, "beacon"), symbol(&json!(target), "helper_beacon")],
+        "groups": groups,
+        "symbols": symbols,
         "analyzer_revision": "analyzer-v1", "corpus_revision": "corpus-v1",
         "view": {"id": "a".repeat(64), "expires_at": "2099-10-10T10:05:00Z"}
     })
@@ -714,21 +743,23 @@ fn page(items: &[Value], warnings: &Value) -> Value {
     })
 }
 
-/// The `/v1/symbols` answer to `body`: a found symbol's page of declarations, or a definite
-/// miss with the 404 the contract answers it with.
+/// The `/v1/symbols` answer to `body`: one entry per requested symbol, in request order, a
+/// found symbol with its page of declarations.
 fn symbols_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) -> Response {
-    let answer = symbols(fixture, body);
-    if answer["outcome"] == "missing" {
-        let mut response = json_response(&answer);
-        *response.status_mut() = StatusCode::NOT_FOUND;
-        return response;
-    }
-    state.response(numbered_result(
-        answer,
-        "declarations",
-        body["page"].as_u64().unwrap_or(1),
-        body["max_results"].as_u64().unwrap_or(10),
-    ))
+    let entries = requested_ids(&body["id"])
+        .into_iter()
+        .map(|id| {
+            let mut single = body.clone();
+            single["id"] = id;
+            numbered_result(
+                symbols(fixture, &single),
+                "declarations",
+                body["page"].as_u64().unwrap_or(1),
+                body["max_results"].as_u64().unwrap_or(10),
+            )
+        })
+        .collect::<Vec<_>>();
+    state.response(json!({ "symbols": entries }))
 }
 
 /// The exact result for the canonical object named by `request`, retaining its original

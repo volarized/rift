@@ -106,7 +106,7 @@ impl Endpoint {
         let mut statuses = ERROR_STATUSES.into_iter().collect::<BTreeSet<_>>();
         statuses.insert(StatusCode::OK);
         statuses.insert(StatusCode::GATEWAY_TIMEOUT);
-        if matches!(self, Self::Symbols | Self::Facets) {
+        if self == Self::Facets {
             statuses.insert(StatusCode::NOT_FOUND);
         }
         if self == Self::Stats {
@@ -343,10 +343,8 @@ fn validate_response_media(
             }
             continue;
         }
-        if matches!(
-            endpoint,
-            Endpoint::Symbols | Endpoint::Search | Endpoint::Edges
-        ) && *status == StatusCode::SERVICE_UNAVAILABLE
+        if matches!(endpoint, Endpoint::Search | Endpoint::Edges)
+            && *status == StatusCode::SERVICE_UNAVAILABLE
         {
             if response.content.len() != 2
                 || !response.content.contains_key("application/json")
@@ -358,9 +356,7 @@ fn validate_response_media(
             }
             continue;
         }
-        let expected = if *status == StatusCode::OK
-            || (endpoint == Endpoint::Symbols && *status == StatusCode::NOT_FOUND)
-        {
+        let expected = if *status == StatusCode::OK {
             "application/json"
         } else {
             "application/problem+json"
@@ -461,16 +457,12 @@ fn validate_symbol_contract(document: &Value) -> Result<(), String> {
         return Err("POST /v1/symbols must not declare query selectors".to_owned());
     }
     let request = &operation["requestBody"]["content"]["application/json"]["schema"];
-    if request != &json!({"$ref": "#/components/schemas/ExactSymbolParams"}) {
-        return Err("POST /v1/symbols request must use ExactSymbolParams".to_owned());
+    if request != &json!({"$ref": "#/components/schemas/ExactSymbolsParams"}) {
+        return Err("POST /v1/symbols request must use ExactSymbolsParams".to_owned());
     }
-    for status in ["200", "404", "503"] {
-        let response = &operation["responses"][status]["content"]["application/json"]["schema"];
-        if response != &json!({"$ref": "#/components/schemas/ExactSymbolResult"}) {
-            return Err(format!(
-                "POST /v1/symbols {status} response must use ExactSymbolResult"
-            ));
-        }
+    let response = &operation["responses"]["200"]["content"]["application/json"]["schema"];
+    if response != &json!({"$ref": "#/components/schemas/ExactSymbolsResult"}) {
+        return Err("POST /v1/symbols 200 response must use ExactSymbolsResult".to_owned());
     }
     let schemas = &document["components"]["schemas"];
     let max_results_max = rift_protocol::read::PAGE_LIMIT_MAX;
@@ -482,8 +474,8 @@ fn validate_symbol_contract(document: &Value) -> Result<(), String> {
             max_results_max,
         ),
         (
-            "ExactSymbolParams/max_results/maximum",
-            schemas["ExactSymbolParams"]["properties"]["max_results"]["maximum"].as_u64(),
+            "ExactSymbolsParams/max_results/maximum",
+            schemas["ExactSymbolsParams"]["properties"]["max_results"]["maximum"].as_u64(),
             max_results_max,
         ),
     ] {
@@ -892,8 +884,8 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<DocumentationContext>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchHit>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchTraversal>();
-    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolParams>();
-    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolResult>();
+    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolsParams>();
+    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolsResult>();
     let _ = generator.subschema_for::<rift_protocol::read::FacetsParams>();
     let _ = generator.subschema_for::<rift_protocol::read::FacetsResult>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsParams>();

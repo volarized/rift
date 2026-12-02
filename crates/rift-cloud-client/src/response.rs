@@ -39,36 +39,33 @@ pub(crate) fn search(response: RawResponse) -> Result<Parsed<PackageSearchPage>,
     )
 }
 
-pub(crate) fn exact_symbol(
+pub(crate) fn exact_symbols(
     response: RawResponse,
-) -> Result<Parsed<rift_protocol::symbol_read::ExactSymbolResult>, RiftError> {
-    use rift_protocol::symbol_read::ExactSymbolResult;
+) -> Result<Parsed<rift_protocol::symbol_read::ExactSymbolsResult>, RiftError> {
     exact_response(
         response,
         contract::Endpoint::Symbols.operation_id(),
-        &[200, 404, 503],
-        |status, value| {
-            matches!(
-                (status, value),
-                (200, ExactSymbolResult::Found { .. })
-                    | (404, ExactSymbolResult::Missing { .. })
-                    | (503, ExactSymbolResult::Unavailable { .. })
-            )
-        },
+        &[200],
+        |_, _| true,
     )
 }
 
-/// The facets page a `/v1/facets` answer carries. A problem answering 404 states that the
-/// global API holds no declaration of `symbol`, which the local read refuses the same way.
+/// The facets pages a `/v1/facets` answer carries, one per requested symbol. A problem
+/// answering 404 states that the global API holds no declaration of a requested symbol, which
+/// the local read refuses the same way; it names the first symbol of `symbols`.
 pub(crate) fn facets(
     response: RawResponse,
-    symbol: &rift_protocol::read::SymbolId,
+    symbols: &rift_protocol::symbol_read::SymbolIds,
 ) -> Result<Parsed<rift_protocol::read::FacetsResult>, RiftError> {
     if response.status == reqwest::StatusCode::NOT_FOUND
         && crate::is_media(&response.meta, "application/problem+json")
     {
+        let symbol = symbols
+            .as_slice()
+            .first()
+            .map_or("", |symbol| symbol.as_str());
         return Err(rift_error::errors::server::read_symbol_not_found()
-            .id(symbol.as_str())
+            .id(symbol)
             .error());
     }
     exact_response(

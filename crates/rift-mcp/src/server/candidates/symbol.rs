@@ -8,7 +8,9 @@ use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsParams, FlowsResult};
 use rift_protocol::mcp_symbol::{SymbolResult, SymbolSections, SymbolsParams, SymbolsResult};
 use rift_protocol::read::SymbolId;
 use rift_protocol::read::SymbolInclude;
-use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult};
+use rift_protocol::symbol_read::{
+    ExactSymbolParams, ExactSymbolResult, ExactSymbolsParams, SymbolUnavailableReason,
+};
 
 mod projections;
 
@@ -16,48 +18,202 @@ pub(in crate::server) use projections::project_facets;
 
 impl RiftMcp {
     /// Reads each requested symbol and its requested sections from one selected revision, in
-    /// request order. The first refused read refuses the request.
+    /// request order, under one request deadline. The package and runtime symbols that read
+    /// one release go to the global API in one request. In a list of several, a failed global
+    /// read is the unavailable answer of each of its symbols; a refused project read, or the
+    /// failed read of a list of one, refuses the request.
     pub(in crate::server) async fn read_symbols(
         &self,
         params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
         let sections = params.selection();
-        let mut symbols = Vec::with_capacity(params.id.as_slice().len());
-        for id in &params.id {
-            let Json(answer) =
-                Box::pin(self.read_mcp_symbol(params.exact(id, &sections), &sections)).await?;
-            symbols.push(answer);
-        }
-        Ok(Json(SymbolsResult { symbols }))
+        let several = params.id.as_slice().len() > 1;
+        self.under_one_deadline(Box::pin(async {
+            let mut symbols: Vec<Option<SymbolResult>> = vec![None; params.id.as_slice().len()];
+            let lists = self
+                .release_lists(
+                    "symbols",
+                    &params.id,
+                    params.registry.as_ref(),
+                    params.revision.as_ref(),
+                )
+                .await?;
+            for group in lists.iter().flat_map(|lists| &lists.groups) {
+                let Some(lists) = &lists else { break };
+                let mut request =
+                    ExactSymbolsParams::from(params.exact(&group.ids[0].1, &sections));
+                request.id = group.symbol_ids()?;
+                request.registry.clone_from(&group.registry);
+                request.revision.clone_from(&group.revision);
+                // The history section cannot refuse an already established symbol.
+                request.include.history = false;
+                let read = lists.client.symbols_with_available_documentation(&request);
+                match within_deadline(lists.deadline, "symbols", read).await {
+                    Ok(answer) => {
+                        for ((position, id), exact) in group.ids.iter().zip(answer.symbols) {
+                            let mut answer = SymbolResult::from_exact(exact, &sections);
+                            if let SymbolResult::Found(found) = &mut answer {
+                                Box::pin(projections::release_sections(
+                                    &lists.client,
+                                    lists.deadline,
+                                    &sections,
+                                    id,
+                                    found,
+                                ))
+                                .await;
+                            }
+                            symbols[*position] = Some(answer);
+                        }
+                    }
+                    Err(_) if several => {
+                        for (position, id) in &group.ids {
+                            symbols[*position] = Some(SymbolResult::Unavailable {
+                                id: id.clone(),
+                                revision: None,
+                                reason: SymbolUnavailableReason::ReadFailed,
+                                warnings: Vec::new(),
+                            });
+                        }
+                    }
+                    Err(failure) => return Err(failure),
+                }
+            }
+            for (slot, id) in symbols.iter_mut().zip(&params.id) {
+                if slot.is_none() {
+                    let read =
+                        Box::pin(self.read_mcp_symbol(params.exact(id, &sections), &sections));
+                    *slot = Some(read.await?.0);
+                }
+            }
+            Ok(Json(SymbolsResult {
+                symbols: symbols.into_iter().flatten().collect(),
+            }))
+        }))
+        .await
     }
 
-    /// Reads the edges of each requested symbol from one selected revision, in request order.
-    /// The first refused read refuses the request.
+    /// Reads the edges of each requested symbol from one selected revision, in request order,
+    /// under one request deadline. The package and runtime symbols that read one release go
+    /// to the global API together: one exact read establishes each symbol's release and
+    /// presence, then one edge read per direction lists the edges of every found symbol. In a
+    /// list of several, a failed global read is the unavailable entry of each of its symbols;
+    /// a refused project read, or the failed read of a list of one, refuses the request.
     pub(in crate::server) async fn read_edges(
         &self,
         params: EdgesParams,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
-        let mut symbols = Vec::with_capacity(params.id.as_slice().len());
-        for id in &params.id {
-            symbols.push(Box::pin(self.symbol_edges(&params, id)).await?);
-        }
-        Ok(Json(EdgesResult { symbols }))
+        let several = params.id.as_slice().len() > 1;
+        self.under_one_deadline(Box::pin(async {
+            let mut symbols: Vec<Option<SymbolEdges>> = vec![None; params.id.as_slice().len()];
+            let lists = self
+                .release_lists(
+                    "edges",
+                    &params.id,
+                    params.registry.as_ref(),
+                    params.revision.as_ref(),
+                )
+                .await?;
+            for group in lists.iter().flat_map(|lists| &lists.groups) {
+                let Some(lists) = &lists else { break };
+                match Box::pin(release_group_edges(lists, group)).await {
+                    Ok(entries) => {
+                        for ((position, _), entry) in group.ids.iter().zip(entries) {
+                            symbols[*position] = Some(entry);
+                        }
+                    }
+                    Err(_) if several => {
+                        for (position, id) in &group.ids {
+                            symbols[*position] = Some(SymbolEdges::unavailable(
+                                id.clone(),
+                                SymbolUnavailableReason::ReadFailed,
+                            ));
+                        }
+                    }
+                    Err(failure) => return Err(failure),
+                }
+            }
+            for (slot, id) in symbols.iter_mut().zip(&params.id) {
+                if slot.is_none() {
+                    *slot = Some(Box::pin(self.symbol_edges(&params, id)).await?);
+                }
+            }
+            Ok(Json(EdgesResult {
+                symbols: symbols.into_iter().flatten().collect(),
+            }))
+        }))
+        .await
     }
 
-    /// Reads the edges of one symbol: a project symbol from the tree the request selects, a
-    /// package or runtime symbol from the global API at its selected release.
+    /// Groups the package and runtime symbols of `ids` by the release each reads: the
+    /// registry and revision the request names, else those the workspace pins. `None` when
+    /// `ids` names no package or runtime symbol.
+    pub(in crate::server) async fn release_lists(
+        &self,
+        operation: &'static str,
+        ids: &rift_protocol::symbol_read::SymbolIds,
+        registry: Option<&rift_protocol::identity::Registry>,
+        revision: Option<&rift_protocol::revision::Revision>,
+    ) -> Result<Option<ReleaseLists>, super::ToolFailure> {
+        let mut owners = Vec::new();
+        for (position, id) in ids.iter().enumerate() {
+            let identity = SymbolIdentity::parse(id.as_str()).map_err(read_failure)?;
+            if matches!(
+                identity.owner(),
+                SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+            ) {
+                owners.push((position, id.clone(), identity.owner().clone()));
+            }
+        }
+        if owners.is_empty() {
+            return Ok(None);
+        }
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_workspace(super::wire::ErrorPhase::Read, deadline)
+            .await?;
+        resolved
+            .published
+            .configuration
+            .accepted_for_tool(super::wire::ErrorPhase::Read)?;
+        let configuration = resolved.published.configuration.global_configuration();
+        let mut groups: Vec<ReleaseGroup> = Vec::new();
+        for (position, id, owner) in owners {
+            let mut registry = registry.cloned();
+            let mut revision = revision.cloned();
+            select_package_release(
+                &configuration.registries,
+                resolved.published.reads.dependency_context(),
+                &owner,
+                &mut registry,
+                &mut revision,
+            );
+            match groups
+                .iter_mut()
+                .find(|group| group.registry == registry && group.revision == revision)
+            {
+                Some(group) => group.ids.push((position, id)),
+                None => groups.push(ReleaseGroup {
+                    registry,
+                    revision,
+                    ids: vec![(position, id)],
+                }),
+            }
+        }
+        let client =
+            within_deadline(deadline, operation, self.global.client(&configuration)).await?;
+        Ok(Some(ReleaseLists {
+            client,
+            deadline,
+            groups,
+        }))
+    }
+
+    /// Reads the edges of one project symbol from the tree the request selects.
     async fn symbol_edges(
         &self,
         params: &EdgesParams,
         id: &SymbolId,
     ) -> Result<SymbolEdges, super::ToolFailure> {
-        let identity = SymbolIdentity::parse(id.as_str()).map_err(read_failure)?;
-        if matches!(
-            identity.owner(),
-            SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
-        ) {
-            return self.global_symbol_edges(identity.owner(), params, id).await;
-        }
         let revision = params.revision.clone();
         let git = revision
             .as_ref()
@@ -69,83 +225,6 @@ impl RiftMcp {
             })
             .await?;
         Ok(edges)
-    }
-
-    /// Reads the edges of a package or runtime symbol at the release the request names, the
-    /// workspace pins, or the global API reads by default.
-    async fn global_symbol_edges(
-        &self,
-        owner: &rift_protocol::identity::SymbolAddressOwner,
-        params: &EdgesParams,
-        id: &SymbolId,
-    ) -> Result<SymbolEdges, super::ToolFailure> {
-        let deadline = self.request_deadline().await;
-        let resolved = self
-            .published_workspace(super::wire::ErrorPhase::Read, deadline)
-            .await?;
-        resolved
-            .published
-            .configuration
-            .accepted_for_tool(super::wire::ErrorPhase::Read)?;
-        let configuration = resolved.published.configuration.global_configuration();
-        let mut registry = params.registry.clone();
-        let mut revision = params.revision.clone();
-        select_package_release(
-            &configuration.registries,
-            resolved.published.reads.dependency_context(),
-            owner,
-            &mut registry,
-            &mut revision,
-        );
-        let client = within_deadline(deadline, "edges", self.global.client(&configuration)).await?;
-        // The exact read establishes the release and whether it holds the symbol, so a
-        // failed edge read is never mistaken for a symbol without edges.
-        let exact = ExactSymbolParams {
-            id: id.clone(),
-            registry,
-            include: SymbolInclude::default(),
-            revision,
-            page: 1,
-            max_results: 1,
-        };
-        let revision = match within_deadline(deadline, "edges", client.symbols(&exact)).await? {
-            ExactSymbolResult::Found { revision, .. } => revision,
-            ExactSymbolResult::Missing { revision, .. } => {
-                return Ok(SymbolEdges::Missing {
-                    id: id.clone(),
-                    revision,
-                    warnings: Vec::new(),
-                });
-            }
-            ExactSymbolResult::Unavailable {
-                revision, reason, ..
-            } => {
-                return Ok(SymbolEdges::Unavailable {
-                    id: id.clone(),
-                    revision,
-                    reason,
-                    warnings: Vec::new(),
-                });
-            }
-        };
-        let edges = Box::pin(projections::release_symbol_edges(
-            &client, deadline, id, &revision,
-        ))
-        .await;
-        Ok(match edges {
-            Some(edges) => SymbolEdges::Found {
-                id: id.clone(),
-                revision,
-                edges,
-                warnings: Vec::new(),
-            },
-            None => SymbolEdges::Unavailable {
-                id: id.clone(),
-                revision: Some(revision),
-                reason: rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed,
-                warnings: Vec::new(),
-            },
-        })
     }
 
     /// Reads the flows from `params.from` to `params.to`: a project pair from the served tree,
@@ -199,7 +278,7 @@ impl RiftMcp {
         Ok(Json(flows))
     }
 
-    /// Reads one symbol and its requested sections from one selected revision.
+    /// Reads one project symbol and its requested sections from one selected revision.
     pub(in crate::server) async fn read_mcp_symbol(
         &self,
         mut exact: ExactSymbolParams,
@@ -208,15 +287,6 @@ impl RiftMcp {
         let sections = sections.clone();
         // The history section cannot refuse an already established symbol.
         exact.include.history = false;
-        let owner = SymbolIdentity::parse(exact.id.as_str()).map_err(read_failure)?;
-        if matches!(
-            owner.owner(),
-            SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
-        ) {
-            return self
-                .global_mcp_symbol(owner.owner(), exact, &sections)
-                .await;
-        }
         let git = exact
             .revision
             .as_ref()
@@ -256,74 +326,183 @@ impl RiftMcp {
     pub(in crate::server) async fn global_facets(
         &self,
         params: &rift_protocol::read::FacetsParams,
-    ) -> Result<Json<rift_protocol::mcp_facets::FacetsResult>, super::ToolFailure> {
-        let deadline = self.request_deadline().await;
-        let resolved = self
-            .published_workspace(super::wire::ErrorPhase::Read, deadline)
+    ) -> Result<Json<rift_protocol::mcp_facets::SymbolFacets>, super::ToolFailure> {
+        let lists = self
+            .release_lists(
+                "facets",
+                &params.symbol,
+                params.registry.as_ref(),
+                params.revision.as_ref(),
+            )
             .await?;
-        resolved
-            .published
-            .configuration
-            .accepted_for_tool(super::wire::ErrorPhase::Read)?;
-        let configuration = resolved.published.configuration.global_configuration();
-        let mut selected = params.clone();
-        let identity = SymbolIdentity::parse(selected.symbol.as_str()).map_err(read_failure)?;
-        select_package_release(
-            &configuration.registries,
-            resolved.published.reads.dependency_context(),
-            identity.owner(),
-            &mut selected.registry,
-            &mut selected.revision,
-        );
-        let client =
-            within_deadline(deadline, "facets", self.global.client(&configuration)).await?;
-        let facets =
-            within_deadline(deadline, "facets", Box::pin(client.facets(&selected))).await?;
-        let mut facets = rift_protocol::mcp_facets::FacetsResult::from(facets);
-        projections::attach_release_facet_edges(&client, deadline, &mut facets).await;
-        Ok(Json(facets))
+        let (Some(lists), [_]) = (lists, params.symbol.as_slice()) else {
+            return Err(read_failure(
+                errors::server::read_invalid()
+                    .field("symbol")
+                    .violation("one read names one package or runtime symbol")
+                    .error(),
+            ));
+        };
+        let mut facets = Box::pin(release_group_facets(&lists, &lists.groups[0], params)).await?;
+        facets.pop().map(Json).ok_or_else(|| {
+            read_failure(
+                errors::client::response_invalid()
+                    .operation("facets")
+                    .field("symbols")
+                    .violation("the answer names no entry for the requested symbol")
+                    .error(),
+            )
+        })
     }
+}
 
-    async fn global_mcp_symbol(
+/// The global client of one list read and its package and runtime symbols grouped by
+/// release, under the list's one deadline.
+pub(in crate::server) struct ReleaseLists {
+    pub(in crate::server) client: rift_cloud_client::GlobalClient,
+    pub(in crate::server) deadline: crate::server::RequestDeadline,
+    pub(in crate::server) groups: Vec<ReleaseGroup>,
+}
+
+/// The package and runtime symbols of one list that read one release, each with its position
+/// in the list.
+pub(in crate::server) struct ReleaseGroup {
+    pub(in crate::server) registry: Option<rift_protocol::identity::Registry>,
+    pub(in crate::server) revision: Option<rift_protocol::revision::Revision>,
+    pub(in crate::server) ids: Vec<(usize, SymbolId)>,
+}
+
+impl ReleaseGroup {
+    /// The symbols of this group as one request's selector.
+    pub(in crate::server) fn symbol_ids(
         &self,
-        owner: &rift_protocol::identity::SymbolAddressOwner,
-        mut exact: ExactSymbolParams,
-        sections: &SymbolSections,
-    ) -> Result<Json<SymbolResult>, super::ToolFailure> {
-        let deadline = self.request_deadline().await;
-        let resolved = self
-            .published_workspace(super::wire::ErrorPhase::Read, deadline)
-            .await?;
-        resolved
-            .published
-            .configuration
-            .accepted_for_tool(super::wire::ErrorPhase::Read)?;
-        let configuration = resolved.published.configuration.global_configuration();
-        select_package_release(
-            &configuration.registries,
-            resolved.published.reads.dependency_context(),
-            owner,
-            &mut exact.registry,
-            &mut exact.revision,
-        );
-
-        let client =
-            within_deadline(deadline, "symbols", self.global.client(&configuration)).await?;
-        let answer = within_deadline(
-            deadline,
-            "symbols",
-            client.symbols_with_available_documentation(&exact),
+    ) -> Result<rift_protocol::symbol_read::SymbolIds, super::ToolFailure> {
+        rift_protocol::symbol_read::SymbolIds::new(
+            self.ids.iter().map(|(_, id)| id.clone()).collect(),
         )
-        .await?;
-        let mut answer = SymbolResult::from_exact(answer, sections);
-        if let SymbolResult::Found(found) = &mut answer {
-            Box::pin(projections::release_sections(
-                &client, deadline, sections, &exact.id, found,
-            ))
-            .await;
-        }
-        Ok(Json(answer))
+        .map_err(|violation| {
+            read_failure(
+                errors::server::read_invalid()
+                    .field("id")
+                    .violation(violation.to_string())
+                    .error(),
+            )
+        })
     }
+}
+
+/// The edges entry of each symbol of `group`, in group order: one exact read establishes
+/// each symbol's release and presence, then one edge read per direction and release lists
+/// the edges of every found symbol.
+async fn release_group_edges(
+    lists: &ReleaseLists,
+    group: &ReleaseGroup,
+) -> Result<Vec<SymbolEdges>, super::ToolFailure> {
+    let exact = ExactSymbolsParams {
+        id: group.symbol_ids()?,
+        registry: group.registry.clone(),
+        include: SymbolInclude::default(),
+        revision: group.revision.clone(),
+        page: 1,
+        max_results: 1,
+    };
+    let answer = within_deadline(lists.deadline, "edges", lists.client.symbols(&exact)).await?;
+    let mut entries: Vec<Option<SymbolEdges>> = vec![None; group.ids.len()];
+    let mut found: Vec<(rift_protocol::revision::Revision, Vec<usize>)> = Vec::new();
+    for (index, ((_, id), exact)) in group.ids.iter().zip(answer.symbols).enumerate() {
+        match exact {
+            ExactSymbolResult::Found { revision, .. } => {
+                match found.iter_mut().find(|(release, _)| *release == revision) {
+                    Some((_, members)) => members.push(index),
+                    None => found.push((revision, vec![index])),
+                }
+            }
+            ExactSymbolResult::Missing { revision, .. } => {
+                entries[index] = Some(SymbolEdges::Missing {
+                    id: id.clone(),
+                    revision,
+                    warnings: Vec::new(),
+                });
+            }
+            ExactSymbolResult::Unavailable {
+                revision, reason, ..
+            } => {
+                entries[index] = Some(SymbolEdges::Unavailable {
+                    id: id.clone(),
+                    revision,
+                    reason,
+                    warnings: Vec::new(),
+                });
+            }
+        }
+    }
+    for (revision, members) in found {
+        let ids = rift_protocol::symbol_read::SymbolIds::new(
+            members
+                .iter()
+                .map(|index| group.ids[*index].1.clone())
+                .collect(),
+        )
+        .map_err(|violation| {
+            read_failure(
+                errors::server::read_invalid()
+                    .field("id")
+                    .violation(violation.to_string())
+                    .error(),
+            )
+        })?;
+        let edges = Box::pin(projections::release_symbol_edges(
+            &lists.client,
+            lists.deadline,
+            &ids,
+            &revision,
+        ))
+        .await;
+        for (position, index) in members.into_iter().enumerate() {
+            let id = group.ids[index].1.clone();
+            entries[index] = Some(match &edges {
+                Some(edges) => SymbolEdges::Found {
+                    id,
+                    revision: revision.clone(),
+                    edges: edges[position].clone(),
+                    warnings: Vec::new(),
+                },
+                None => SymbolEdges::Unavailable {
+                    id,
+                    revision: Some(revision.clone()),
+                    reason: SymbolUnavailableReason::ReadFailed,
+                    warnings: Vec::new(),
+                },
+            });
+        }
+    }
+    Ok(entries.into_iter().flatten().collect())
+}
+
+/// The facets of each symbol of `group`, in group order, with one `/v1/facets` request for
+/// the group and one edge read per direction and release for the edges of every symbol.
+pub(in crate::server) async fn release_group_facets(
+    lists: &ReleaseLists,
+    group: &ReleaseGroup,
+    params: &rift_protocol::read::FacetsParams,
+) -> Result<Vec<rift_protocol::mcp_facets::SymbolFacets>, super::ToolFailure> {
+    let mut request = params.clone();
+    request.symbol = group.symbol_ids()?;
+    request.registry.clone_from(&group.registry);
+    request.revision.clone_from(&group.revision);
+    let answer = within_deadline(
+        lists.deadline,
+        "facets",
+        Box::pin(lists.client.facets(&request)),
+    )
+    .await?;
+    let mut facets = answer
+        .symbols
+        .into_iter()
+        .map(rift_protocol::mcp_facets::SymbolFacets::from)
+        .collect::<Vec<_>>();
+    projections::attach_release_facet_edges(&lists.client, lists.deadline, &mut facets).await;
+    Ok(facets)
 }
 
 fn select_package_release(
@@ -574,7 +753,7 @@ mod tests {
         );
 
         let facets = server
-            .read_facets(rift_protocol::read::FacetsParams::of(
+            .read_symbol_facets(rift_protocol::read::FacetsParams::of(
                 request()?.id.as_slice()[0].clone(),
             ))
             .await?
@@ -592,6 +771,41 @@ mod tests {
                 .any(|edge| edge.symbol.as_str().ends_with("#caller")),
             "{edges:#?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn facets_answer_one_entry_per_symbol_in_request_order() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(
+            directory.path().join("index.ts"),
+            "export function parse() { return 1; }\nexport function load() { return parse(); }\n",
+        )?;
+        let server =
+            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let id = |name: &str| format!("rift://symbol/local/typescript/@file/index.ts#{name}");
+        let one: rift_protocol::read::FacetsParams =
+            serde_json::from_value(json!({"symbol": id("load")}))?;
+        let listed: rift_protocol::read::FacetsParams =
+            serde_json::from_value(json!({"symbol": [id("load")]}))?;
+        assert_eq!(one, listed);
+        let params: rift_protocol::read::FacetsParams =
+            serde_json::from_value(json!({"symbol": [id("load"), id("parse")]}))?;
+        let Json(answer) = server
+            .facets(crate::parameters::Parameters(params))
+            .await
+            .map_err(|failure| format!("{failure:?}"))?;
+        let symbols = answer
+            .symbols
+            .iter()
+            .map(|entry| entry.symbol().as_str().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(symbols, [id("load"), id("parse")]);
+        assert!(answer.symbols.iter().all(|entry| matches!(
+            entry,
+            rift_protocol::mcp_facets::FacetsEntry::Read(facets) if facets.declarations.len() == 1
+        )));
         Ok(())
     }
 

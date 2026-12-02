@@ -555,7 +555,7 @@ fn edges() -> Value {
                             "summary": "Exact edge request",
                             "value": {
                                 "edges": {
-                                    "seeds": ["rift://symbol/pypi/idna/python/idna/codec#Codec"],
+                                    "id": "rift://symbol/pypi/idna/python/idna/codec#Codec",
                                     "direction": "out",
                                     "kinds": ["contains"],
                                 },
@@ -667,14 +667,14 @@ fn flows() -> Value {
 
 fn symbols() -> Value {
     json!({
-        "summary": "Read one logical symbol.",
-        "description": "Reads one exact logical symbol obtained from discovery or another read. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `insufficient_coverage` when it cannot establish that history.",
+        "summary": "Read one logical symbol or a list.",
+        "description": "Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `insufficient_coverage` when it cannot establish that history.",
         "requestBody": {
-            "description": "Reads one exact logical symbol obtained from discovery or another read.",
+            "description": "Reads one exact logical symbol, or each of a list, obtained from discovery or another read.",
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": { "$ref": "#/components/schemas/ExactSymbolParams" },
+                    "schema": { "$ref": "#/components/schemas/ExactSymbolsParams" },
                     "examples": {
                         "exact": {
                             "value": {
@@ -690,10 +690,10 @@ fn symbols() -> Value {
         },
         "responses": {
             "200": {
-                "description": "One exact logical symbol.",
+                "description": "One entry per requested address, in request order.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/ExactSymbolResult" },
+                        "schema": { "$ref": "#/components/schemas/ExactSymbolsResult" },
                         "examples": {
                             "exact": symbols_200_exact(),
                         },
@@ -701,26 +701,15 @@ fn symbols() -> Value {
                 },
             },
             "503": {
-                "description": "Typed selection unavailability or service failure.",
+                "description": "The service is temporarily unavailable.",
                 "content": {
                     "application/problem+json": {
                         "schema": { "$ref": "#/components/schemas/ProblemDetails" },
-                    },
-                    "application/json": {
-                        "schema": { "$ref": "#/components/schemas/ExactSymbolResult" },
                     },
                 },
                 "headers": {
                     "Retry-After": {
                         "schema": { "$ref": "#/components/schemas/RetryAfter" },
-                    },
-                },
-            },
-            "404": {
-                "description": "The valid identity is absent from the completely searched exact selection.",
-                "content": {
-                    "application/json": {
-                        "schema": { "$ref": "#/components/schemas/ExactSymbolResult" },
                     },
                 },
             },
@@ -890,7 +879,7 @@ fn bounds_value() -> Value {
                 "direction": "in",
                 "kinds": ["contains"],
                 "bounds": {
-                    "max_seeds": 64,
+                    "max_ids": 64,
                     "max_kinds": 16,
                     "max_edges": 1000,
                     "max_occurrences": 1000,
@@ -902,7 +891,7 @@ fn bounds_value() -> Value {
                 "direction": "out",
                 "kinds": ["contains"],
                 "bounds": {
-                    "max_seeds": 64,
+                    "max_ids": 64,
                     "max_kinds": 16,
                     "max_edges": 1000,
                     "max_occurrences": 1000,
@@ -1813,7 +1802,7 @@ fn symbols_200_exact_value() -> Value {
 
 fn symbols_200_exact() -> Value {
     json!({
-        "value": symbols_200_exact_value(),
+        "value": {"symbols": [symbols_200_exact_value()]},
     })
 }
 
@@ -2079,7 +2068,7 @@ fn facets_200_symbol_value() -> Value {
 
 fn facets_200_symbol() -> Value {
     json!({
-        "value": facets_200_symbol_value(),
+        "value": { "symbols": [facets_200_symbol_value()] },
     })
 }
 

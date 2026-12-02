@@ -1922,11 +1922,11 @@ pub fn declare_symbol_lookup_result_empty_defaults(schema: &mut Schema) {
     declare_empty_array_defaults(schema, &[property!(SymbolLookupResult, warnings)]);
 }
 
-/// A [`FacetsResult`](crate::read::FacetsResult) states `default: []` on `warnings`. `facets`
+/// A [`SymbolFacets`](crate::read::SymbolFacets) states `default: []` on `warnings`. `facets`
 /// and `source` are the tool's own answer and stay required.
 pub fn declare_facets_result_empty_defaults(schema: &mut Schema) {
-    use crate::read::FacetsResult;
-    declare_empty_array_defaults(schema, &[property!(FacetsResult, warnings)]);
+    use crate::read::SymbolFacets;
+    declare_empty_array_defaults(schema, &[property!(SymbolFacets, warnings)]);
 }
 
 /// A [`SearchHit`] states `default: []` on `matched_by`.
@@ -2015,6 +2015,19 @@ pub fn declare_workspace_map_empty_defaults(schema: &mut Schema) {
 pub fn declare_map_module_empty_defaults(schema: &mut Schema) {
     use crate::map::MapModule;
     declare_empty_array_defaults(schema, &[property!(MapModule, children)]);
+}
+
+/// Carries the examples of one symbol's facets as the examples of a facets answer holding that
+/// one entry.
+pub fn wrap_symbol_facets_examples(schema: &mut Schema) {
+    let single = schemars::schema_for!(crate::read::SymbolFacets);
+    if let Some(examples) = single.get("examples").and_then(serde_json::Value::as_array) {
+        let wrapped = examples
+            .iter()
+            .map(|example| serde_json::json!({"symbols": [example]}))
+            .collect::<Vec<_>>();
+        schema.insert("examples".to_owned(), serde_json::Value::Array(wrapped));
+    }
 }
 
 #[cfg(test)]
@@ -2946,8 +2959,8 @@ mod tests {
                 vec![("warnings", array.clone())],
             ),
             (
-                "FacetsResult",
-                serde_json::to_value(schema_for!(crate::read::FacetsResult)).expect("schema"),
+                "SymbolFacets",
+                serde_json::to_value(schema_for!(crate::read::SymbolFacets)).expect("schema"),
                 vec![("warnings", array)],
             ),
         ]);

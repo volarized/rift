@@ -1,5 +1,5 @@
 use super::*;
-use rift_protocol::read::{FACETS_SOURCE_BYTES_MAX, FacetsParams, FacetsResult, SymbolId};
+use rift_protocol::read::{FACETS_SOURCE_BYTES_MAX, FacetsParams, SymbolFacets, SymbolId};
 use serde_json::{Value, json};
 
 const SYMBOL: &str = "rift://symbol/cargo/demo/rust/demo#beacon";
@@ -68,9 +68,12 @@ fn set_ordinal(declaration: &mut Value, ordinal: u64) {
 /// One named change to a valid facets answer.
 type AnswerMutation = (&'static str, fn(&mut Value));
 
-async fn facets_answer(value: Value) -> Result<FacetsResult, RiftError> {
+async fn facets_answer(value: Value) -> Result<SymbolFacets, RiftError> {
     let (_server, client) = operation_client(OperationFixture::Facets(value, StatusCode::OK)).await;
-    client.facets(&facets_request()).await
+    client
+        .facets(&facets_request())
+        .await
+        .map(|mut answer| answer.symbols.remove(0))
 }
 
 #[tokio::test]
@@ -83,8 +86,10 @@ async fn test_fixture_facets_list_a_package_symbol_from_its_symbol_alone() {
     let answer = client
         .facets(&facets_request())
         .await
-        .unwrap_or_else(|error| panic!("facets: {error:?}"));
-    let expected: FacetsResult =
+        .unwrap_or_else(|error| panic!("facets: {error:?}"))
+        .symbols
+        .remove(0);
+    let expected: SymbolFacets =
         serde_json::from_value(facets_response_json()).expect("facets response fixture");
     assert_eq!(answer, expected);
     assert!(

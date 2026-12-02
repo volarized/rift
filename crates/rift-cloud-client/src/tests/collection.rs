@@ -222,7 +222,9 @@ async fn test_collection_config_and_environment_deliver_source_past_default_boun
     let facets = client
         .facets(&super::facets::facets_request())
         .await
-        .expect("configured syntax element source");
+        .expect("configured syntax element source")
+        .symbols
+        .remove(0);
     assert_eq!(
         facets
             .declarations

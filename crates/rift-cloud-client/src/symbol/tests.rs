@@ -160,25 +160,31 @@ fn request_rejects_local_owners_revision_and_malformed_continuation() {
         "id": "rift://symbol/local/rust/Beacon"
     }))
     .expect("local request");
-    assert_request_field(&validate_request(&local).expect_err("local owner"), "id");
+    assert_request_field(
+        &validate_request(&local.clone().into()).expect_err("local owner"),
+        "id",
+    );
     let mut request = request();
     request.page = 0;
-    assert_request_field(&validate_request(&request).expect_err("page bound"), "page");
+    assert_request_field(
+        &validate_request(&request.clone().into()).expect_err("page bound"),
+        "page",
+    );
     request.page = 1;
     request.max_results = 0;
     assert_request_field(
-        &validate_request(&request).expect_err("declaration bound"),
+        &validate_request(&request.clone().into()).expect_err("declaration bound"),
         "max_results",
     );
     request.max_results = 5;
     request.revision = Some(revision("rift://revision/git/main"));
     assert_request_field(
-        &validate_request(&request).expect_err("revision"),
+        &validate_request(&request.clone().into()).expect_err("revision"),
         "revision",
     );
     request.revision = Some(revision("rift://revision/cargo/crates.io/serde@1.0.228"));
     assert_request_field(
-        &validate_request(&request).expect_err("release of another package"),
+        &validate_request(&request.clone().into()).expect_err("release of another package"),
         "revision",
     );
     for release in [
@@ -186,7 +192,10 @@ fn request_rejects_local_owners_revision_and_malformed_continuation() {
         "rift://revision/cargo/crates.io/tokio@1.50.0",
     ] {
         request.revision = Some(revision(release));
-        assert!(validate_request(&request).is_ok(), "{release}");
+        assert!(
+            validate_request(&request.clone().into()).is_ok(),
+            "{release}"
+        );
     }
 }
 
@@ -208,7 +217,7 @@ fn exact_response_refuses_legacy_hit_pages() {
         body: serde_json::to_vec(&json!({"items": [], "warnings": []})).expect("body"),
         meta,
     };
-    let error = crate::response::exact_symbol(response)
+    let error = crate::response::exact_symbols(response)
         .err()
         .expect("legacy page");
     assert_eq!(error.slug().as_str(), "rift.client.response_invalid");
@@ -218,45 +227,27 @@ fn exact_response_refuses_legacy_hit_pages() {
 }
 
 #[test]
-fn exact_response_requires_status_to_match_outcome() {
-    let outcomes = [
-        (200, serde_json::to_value(found(Vec::new())).expect("found")),
-        (
-            404,
-            json!({"outcome":"missing","symbol_not_found":{"id":ID,"alternatives":[]},"revision":RELEASE}),
-        ),
-        (
-            503,
-            json!({"outcome":"unavailable","id":ID,"reason":"exact_release"}),
-        ),
-    ];
-    for (expected, value) in outcomes {
-        for status in [200, 404, 503] {
-            let status_code = reqwest::StatusCode::from_u16(status).expect("status");
-            let headers = [(
-                reqwest::header::CONTENT_TYPE,
-                reqwest::header::HeaderValue::from_static("application/json"),
-            )]
-            .into_iter()
-            .collect();
-            let response = crate::RawResponse {
-                status: status_code,
-                body: serde_json::to_vec(&value).expect("body"),
-                meta: crate::ResponseMeta::from_headers(status_code, &headers).expect("headers"),
-            };
-            let result = crate::response::exact_symbol(response);
-            if status == expected {
-                assert!(result.is_ok(), "accepted status {status}");
-            } else {
-                let error = result.err().expect("outcome status mismatch");
-                assert_eq!(error.slug().as_str(), "rift.client.response_invalid");
-                assert_eq!(
-                    error_field(&error, "status"),
-                    Some(status.to_string().as_str())
-                );
-                assert_eq!(error_field(&error, "field"), Some("status"));
-            }
-        }
+fn exact_response_answers_every_outcome_in_one_list() {
+    let listed = json!({"symbols": [
+        serde_json::to_value(found(Vec::new())).expect("found"),
+        {"outcome":"missing","symbol_not_found":{"id":ID,"alternatives":[]},"revision":RELEASE},
+        {"outcome":"unavailable","id":ID,"reason":"exact_release"}
+    ]});
+    for status in [200, 404, 503] {
+        let status_code = reqwest::StatusCode::from_u16(status).expect("status");
+        let headers = [(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        )]
+        .into_iter()
+        .collect();
+        let response = crate::RawResponse {
+            status: status_code,
+            body: serde_json::to_vec(&listed).expect("body"),
+            meta: crate::ResponseMeta::from_headers(status_code, &headers).expect("headers"),
+        };
+        let result = crate::response::exact_symbols(response);
+        assert_eq!(result.is_ok(), status == 200, "status {status}");
     }
 }
 
@@ -278,7 +269,7 @@ fn exact_response_keeps_service_problem_separate_from_unavailable() {
             .expect("problem"),
             meta: crate::ResponseMeta::from_headers(status, &headers).expect("headers"),
         };
-        let error = crate::response::exact_symbol(response)
+        let error = crate::response::exact_symbols(response)
             .err()
             .expect("remote failure");
         assert_eq!(error.slug().as_str(), "rift.client.remote_unavailable");

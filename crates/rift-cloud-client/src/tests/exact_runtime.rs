@@ -40,7 +40,7 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
         serde_json::from_value(json!({"id":ID,"revision":RELEASE})).expect("exact runtime request");
     let expected = symbol_response();
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(expected.clone())).await;
-    let answer = client.symbols(&request).await.expect("paired declarations");
+    let answer = client.symbol(&request).await.expect("paired declarations");
     assert_eq!(serde_json::to_value(answer).expect("answer"), expected);
 
     for (field, value) in [
@@ -60,7 +60,7 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
         let mut invalid = expected.clone();
         *invalid.pointer_mut(field).expect("fixture field") = value;
         let (_server, client) = operation_client(OperationFixture::ExactSymbol(invalid)).await;
-        let error = client.symbols(&request).await.expect_err(field);
+        let error = client.symbol(&request).await.expect_err(field);
         assert_registered_field(&error, "rift.client.response_invalid", "body");
     }
 
@@ -77,7 +77,7 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
     other["declarations"][0]["unit"] = json!("rift://source/stdlib/pypy/json/__init__.py");
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(other)).await;
     let error = client
-        .symbols(&other_request)
+        .symbol(&other_request)
         .await
         .expect_err("unrelated runtime with stub");
     assert_registered_field(&error, "rift.client.response_invalid", "body");
@@ -107,7 +107,9 @@ async fn runtime_syntax_element_continuation_accepts_the_pinned_typeshed_stub() 
     let answer = client
         .facets(&request)
         .await
-        .expect("Typeshed syntax element page");
+        .expect("Typeshed syntax element page")
+        .symbols
+        .remove(0);
     assert_eq!(answer.declarations[0].syntax[0].unit.as_str(), STUB);
     assert_eq!(answer.declarations[0].syntax[0].source, "dumps");
 

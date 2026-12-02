@@ -803,12 +803,19 @@ pub struct FacetRegion {
 #[schemars(extend("examples" = [
     {
         "symbol": "rift://symbol/local/rust/app/config#load_config"
+    },
+    {
+        "symbol": [
+            "rift://symbol/local/rust/app/config#load_config",
+            "rift://symbol/local/rust/app/config#parse_config"
+        ]
     }
 ]))]
 pub struct FacetsParams {
-    /// The symbol whose declarations the server reads. A package or runtime symbol is read
-    /// through the global API.
-    pub symbol: SymbolId,
+    /// The symbol whose declarations the server reads, or a list of distinct symbols. The
+    /// answer holds one entry per symbol, in request order. A package or runtime symbol is
+    /// read through the global API.
+    pub symbol: crate::symbol_read::SymbolIds,
     /// Defining registry of a package symbol. A release revision can also select it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<crate::identity::Registry>,
@@ -831,7 +838,7 @@ impl FacetsParams {
     #[must_use]
     pub fn of(symbol: SymbolId) -> Self {
         Self {
-            symbol,
+            symbol: crate::symbol_read::SymbolIds::one(symbol),
             registry: None,
             page: PAGE_DEFAULT,
             max_results: MAX_RESULTS_DEFAULT,
@@ -1055,7 +1062,7 @@ fn default_page() -> u64 {
         }
     }
 ]))]
-pub struct FacetsResult {
+pub struct SymbolFacets {
     /// The symbol whose declarations this answer carries.
     pub symbol: SymbolId,
     /// Declarations in symbol order, with each declaration's syntax elements in pre-order.
@@ -1067,6 +1074,16 @@ pub struct FacetsResult {
     /// Conditions affecting this answer. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReadWarning>,
+}
+
+/// The declarations of each requested symbol, one entry per symbol in request order.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = schema::wrap_symbol_facets_examples)]
+pub struct FacetsResult {
+    /// The declarations of each requested symbol, in request order.
+    #[schemars(length(min = 1, max = crate::symbol_read::SYMBOL_IDS_MAX))]
+    pub symbols: Vec<SymbolFacets>,
 }
 
 /// One package as its package manager identifies it.
