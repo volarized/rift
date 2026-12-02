@@ -82,9 +82,11 @@ impl std::fmt::Display for WorkspaceRevision {
 ///
 /// A lineage hands out serials from a block it reserved in the store's record, which
 /// names a serial ahead of every block. A lineage starts at the later of its start time
-/// in microseconds and that record, so no restart and no second lineage of the store
-/// hands out a serial another handed out, also after the clock moved back. A build that
-/// is superseded before publication never shares its serial with another build.
+/// in microseconds and that record, so no restart hands out a serial an earlier process
+/// handed out, also after the clock moved back. Within one process no two lineages of
+/// the store reserve the same block; across processes nothing locks the record, and one
+/// server per workspace keeps a second writer away. A build that is superseded before
+/// publication never shares its serial with another build.
 #[derive(Debug)]
 pub(crate) struct RevisionLineage {
     origin: u64,
@@ -540,7 +542,7 @@ mod tests {
             serials: Mutex::new(Serials {
                 last: 7,
                 limit: 7,
-                directory: Some(missing),
+                directory: Some(missing.clone()),
             }),
         };
         for _ in 0..2 {
@@ -549,6 +551,11 @@ mod tests {
                 rift_error::errors::index::workspace_filesystem::SLUG
             );
         }
+        // Once the record can be written, the lineage hands out the serial the refused
+        // calls kept.
+        std::fs::create_dir(&missing).expect("state directory");
+        assert_eq!(lineage.next().expect("serial").serial, 8);
+        assert_eq!(lineage.next().expect("serial").serial, 9);
     }
 
     #[test]

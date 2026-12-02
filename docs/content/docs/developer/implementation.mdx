@@ -393,12 +393,12 @@ store and recorded in `.rift/tree-origin`. The serial moves on each publication 
 file, and a publication that changes none keeps it. A lineage takes its serials
 from a block it reserves in `.rift/tree-serial`, which records a serial ahead of every block. A
 block starts at the later of the lineage's serial and that record, and the record moves to the
-block's end: the record only rises and no two blocks overlap, so two lineages of one store hand
-out no serial twice. A start takes the later of the clock and the record, so a store never
+block's end: the record only rises, and within one process no two blocks overlap, so two
+lineages of one store hand out no serial twice. A start takes the later of the clock and the record, so a store never
 repeats a serial after the clock moves back. A record more than 366 days ahead of the clock is
 read as absent and written again. A serial never wraps: a store that cannot advance or record
-it refuses the publication. The reservation is exclusive within one process; across processes
-it relies on one server per workspace. No revision is folded over the files.
+it refuses the publication. No lock covers the record across processes: one server
+per workspace keeps a second writer away. No revision is folded over the files.
 
 Every complete pass still walks the source policy to discover new and removed paths. The
 watcher's loss flag requests this recovery before path filtering, including a loss event with
