@@ -169,11 +169,25 @@ pub fn spawn_sync(root: &Path, mode: SyncMode, max_revisions: u64) -> Result<u32
     state::spawn(root, &directory, mode.argument(), max_revisions)
 }
 
+/// What a prune removed, and the size of the history stores it visited before and after.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// Git revisions removed.
+    pub revisions: usize,
+    /// Bytes of the visited history store files before the prune.
+    pub bytes_before: u64,
+    /// Bytes of the same files after it.
+    pub bytes_after: u64,
+    /// Bytes the visited history stores keep on their freelists after the prune: space a
+    /// compaction returns to the file system.
+    pub free_bytes: u64,
+}
+
 /// Removes stored Git revisions outside the requested windows.
 ///
 /// # Errors
 /// Reports a refused repository or configuration, a held history writer, or a failed trim.
-pub fn prune(root: &Path, only_worktrees: bool, revisions: u64) -> Result<usize, RiftError> {
+pub fn prune(root: &Path, only_worktrees: bool, revisions: u64) -> Result<Pruned, RiftError> {
     accept_revisions(revisions)?;
     history::prune(root, only_worktrees, revisions)
 }

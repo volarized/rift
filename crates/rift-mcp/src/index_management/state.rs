@@ -123,7 +123,7 @@ fn file_bytes(path: &Path) -> Result<Option<u64>, RiftError> {
     }
 }
 
-fn database_bytes(database: &Path) -> Result<u64, RiftError> {
+pub(super) fn database_bytes(database: &Path) -> Result<u64, RiftError> {
     ["", WRITE_AHEAD_LOG_SUFFIX, "-shm"]
         .into_iter()
         .try_fold(0_u64, |total, suffix| {

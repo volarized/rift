@@ -14,7 +14,10 @@ use rift_core::constants::WORKSPACE_CONFIGURATION_FILE;
 use rift_core::line::{LineEnding, lines_inclusive};
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::CONFIGURATION_FILE_BYTES_MAX;
+use rift_server::{LspRecommendation, LspRecommendationStatus};
 use toml_edit::{Document, Item, Value};
+
+use crate::style::{Glyph, OutputStyle, Report, Role, StatusLine, Table};
 
 #[derive(Debug, Subcommand)]
 pub(super) enum ConfigCommand {
@@ -33,19 +36,154 @@ pub(super) enum ConfigCommand {
     Recommend,
 }
 
+/// What a completed `rift config` command prints.
 #[derive(Debug)]
 pub(super) enum ConfigOutcome {
     Written(PathBuf),
-    Recommendations(String),
+    Recommendations(recommendations::Recommendations),
 }
 
-impl std::fmt::Display for ConfigOutcome {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Report for ConfigOutcome {
+    fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
         match self {
-            Self::Written(path) => write!(formatter, "configuration written: {}", path.display()),
-            Self::Recommendations(recommendations) => formatter.write_str(recommendations),
+            Self::Written(path) => vec![
+                StatusLine::new(Glyph::Write)
+                    .text("configuration written: ")
+                    .value(path.display().to_string()),
+            ],
+            Self::Recommendations(recommendations) => {
+                if style.terminal || style.color {
+                    recommendation_lines(recommendations)
+                } else {
+                    recommendations
+                        .blocks
+                        .lines()
+                        .map(|line| StatusLine::bare().plain(line))
+                        .collect()
+                }
+            }
         }
     }
+
+    fn json(&self) -> serde_json::Value {
+        match self {
+            Self::Written(path) => serde_json::json!({ "outcome": "written", "path": path }),
+            Self::Recommendations(recommendations) => serde_json::json!({
+                "outcome": "recommendations",
+                "root": recommendations.root,
+                "recommendations": recommendations
+                    .items
+                    .iter()
+                    .map(recommendation_json)
+                    .collect::<Vec<_>>(),
+            }),
+        }
+    }
+}
+
+/// The state column and the server column of one recommendation.
+fn recommendation_state(status: &LspRecommendationStatus) -> (&'static str, String) {
+    match status {
+        LspRecommendationStatus::Configured => ("configured", String::new()),
+        LspRecommendationStatus::Overlapping => ("overlapping", String::new()),
+        LspRecommendationStatus::Unavailable { program } => ("unavailable", program.clone()),
+        LspRecommendationStatus::Available { program, .. } => ("available", program.clone()),
+        LspRecommendationStatus::Embedded { engine, .. } => (
+            "embedded",
+            match engine {
+                rift_protocol::configuration::EmbeddedEngine::Ty => "ty".to_owned(),
+            },
+        ),
+    }
+}
+
+fn recommendation_json(recommendation: &LspRecommendation) -> serde_json::Value {
+    let (state, server) = recommendation_state(&recommendation.status);
+    let command = match &recommendation.status {
+        LspRecommendationStatus::Available { command, .. }
+        | LspRecommendationStatus::Embedded { command, .. } => Some(command.as_str()),
+        _ => None,
+    };
+    serde_json::json!({
+        "language": recommendation.language,
+        "root": recommendation.root,
+        "origin": recommendation.origin,
+        "state": state,
+        "server": server,
+        "command": command,
+    })
+}
+
+/// The heading, the table, and one line per language a terminal reads.
+fn recommendation_lines(recommendations: &recommendations::Recommendations) -> Vec<StatusLine> {
+    let root = recommendations.root.display().to_string();
+    if recommendations.items.is_empty() {
+        return vec![
+            StatusLine::new(Glyph::Idle)
+                .text("no supported language server recommendations for visible project files"),
+        ];
+    }
+    let mut lines = vec![
+        StatusLine::new(Glyph::Info)
+            .value(recommendations.items.len().to_string())
+            .text(if recommendations.items.len() == 1 {
+                " language server recommended for "
+            } else {
+                " language servers recommended for "
+            })
+            .value(root),
+        StatusLine::bare(),
+    ];
+    let mut table = Table::new(&[
+        ("LANGUAGE", false),
+        ("ROOT", false),
+        ("ORIGIN", false),
+        ("SERVER", false),
+        ("STATE", false),
+    ]);
+    for recommendation in &recommendations.items {
+        let (state, server) = recommendation_state(&recommendation.status);
+        let role = match &recommendation.status {
+            LspRecommendationStatus::Available { .. }
+            | LspRecommendationStatus::Embedded { .. } => Some(Role::Success),
+            LspRecommendationStatus::Unavailable { .. } | LspRecommendationStatus::Overlapping => {
+                Some(Role::Warning)
+            }
+            LspRecommendationStatus::Configured => None,
+        };
+        table.row(vec![
+            (recommendation.language.clone(), None),
+            (recommendation.root.clone(), None),
+            (recommendation.origin.clone(), None),
+            (server, None),
+            (state.to_owned(), role),
+        ]);
+    }
+    lines.extend(table.lines());
+    lines.push(StatusLine::bare());
+    for recommendation in &recommendations.items {
+        let language = format!("{}: ", recommendation.language);
+        match &recommendation.status {
+            LspRecommendationStatus::Available { command, .. }
+            | LspRecommendationStatus::Embedded { command, .. } => {
+                lines.push(StatusLine::new(Glyph::Hint).text(language).command(command));
+            }
+            LspRecommendationStatus::Unavailable { program } => {
+                lines.push(StatusLine::new(Glyph::Warn).text(format!(
+                    "{language}executable unavailable: {program}; install it for this project and \
+                     rerun rift config recommend"
+                )));
+            }
+            LspRecommendationStatus::Overlapping => {
+                lines.push(StatusLine::new(Glyph::Warn).text(format!(
+                    "{language}profile roots overlap; use separate project folders before \
+                     applying a recommendation"
+                )));
+            }
+            LspRecommendationStatus::Configured => {}
+        }
+    }
+    lines
 }
 
 pub(super) fn run(

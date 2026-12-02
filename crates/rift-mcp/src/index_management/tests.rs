@@ -95,6 +95,10 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
 
 #[test]
 fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestResult {
+    // A prune reads its sizes from the process's readings, which `rift index prune` installs.
+    let (_runtime, _drain) = rift_tracing::TracingRuntime::builder()
+        .readings()
+        .install()?;
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("project");
     let worktree = directory.path().join("linked");
@@ -156,7 +160,7 @@ fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestR
     copy(&local.database())?;
     fs::write(worktree_state.join("operator-file"), b"keep")?;
 
-    assert_eq!(prune(&root, true, 1)?, 2);
+    assert_eq!(prune(&root, true, 1)?.revisions, 2);
     let retained = held(&local)?;
     assert_eq!(retained.len(), 2);
     assert!(retained.contains_key(&default));
@@ -164,8 +168,25 @@ fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestR
     assert_eq!(held(&shared)?.len(), 4);
     assert_eq!(held(&main)?.len(), 4);
     assert_eq!(fs::read(worktree_state.join("operator-file"))?, b"keep");
-    assert_eq!(info(&root)?.workspaces.len(), 2);
-    assert_eq!(prune(&root, false, 1)?, 4);
+    let workspaces = info(&root)?.workspaces;
+    assert_eq!(workspaces.len(), 2);
+    for workspace in &workspaces {
+        let text = workspace.root.to_string_lossy();
+        assert!(
+            !text.ends_with(std::path::MAIN_SEPARATOR),
+            "a worktree root reads without a trailing separator: {text}"
+        );
+    }
+    let pruned = prune(&root, false, 1)?;
+    assert_eq!(pruned.revisions, 4);
+    assert!(
+        pruned.bytes_after <= pruned.bytes_before,
+        "a prune measures after the checkpoint, so removing rows never reads as growth: {pruned:?}"
+    );
+    assert!(
+        pruned.bytes_before > 0 && pruned.bytes_after > 0,
+        "{pruned:?}"
+    );
     assert_eq!(held(&shared)?, retained);
     Ok(())
 }

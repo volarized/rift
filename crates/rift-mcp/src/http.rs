@@ -996,7 +996,9 @@ pub enum StopRequestFailure {
 /// Dropping this future abandons the request; a request the server already received still
 /// stops it.
 pub async fn request_stop(lock: &ServerLock) -> Result<(), StopRequestFailure> {
+    // The server listens on the loopback; a proxy variable must not route the request away.
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(STOP_REQUEST_TIMEOUT)
         .build()
         .map_err(StopRequestFailure::Failed)?;

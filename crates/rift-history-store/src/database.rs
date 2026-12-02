@@ -308,6 +308,24 @@ impl StoreFiller {
         )
     }
 
+    /// Moves the write-ahead log's pages into the database file and truncates the log,
+    /// so the file sizes read afterwards count what the store holds. A reader that still
+    /// holds the log keeps it, which `SQLite` reports as busy, not as a failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when `SQLite` refuses the checkpoint.
+    pub fn checkpoint(&mut self) -> Result<(), RiftError> {
+        self.connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .map_err(|source| {
+                errors::history_store::database()
+                    .operation("checkpoint the write-ahead log")
+                    .detail(source)
+                    .error()
+            })
+    }
+
     /// Deletes every commit outside `keep`, index entries first. Returns how
     /// many commits went.
     ///

@@ -1,0 +1,101 @@
+//! Real-binary checks of the global output flags: the `--json` failure document, the
+//! plain error a pipe reads, and the exit codes.
+
+use crate::test_case;
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// A proxy address nothing listens on, so `rift update` fails fast with no network.
+const DEAD_PROXY: &str = "http://127.0.0.1:9";
+
+/// Runs `rift` with every input the output decision reads set here, never taken from the
+/// runner: a UTF-8 locale and a Windows Terminal session, so glyphs draw on every platform,
+/// and no `NO_COLOR`, `CLICOLOR_FORCE`, or `CI`.
+/// Release requests use a dead proxy. The test collector stays reachable on loopback.
+fn rift(root: &Path, arguments: &[&str]) -> std::io::Result<Output> {
+    let binary = std::env::var_os("CARGO_BIN_EXE_rift").expect("test runner provides rift binary");
+    let mut command = Command::new(binary);
+    test_case::with_test_case_name(&mut command);
+    command
+        .args(arguments)
+        .current_dir(root)
+        .env("HTTP_PROXY", DEAD_PROXY)
+        .env("HTTPS_PROXY", DEAD_PROXY)
+        .env_remove("no_proxy")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("LANG", "C.UTF-8")
+        .env("WT_SESSION", "rift-output-cli")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("CI")
+        .output()
+}
+
+#[test]
+fn a_json_failure_is_one_document_on_stderr_and_exits_one() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let output = rift(root.path(), &["update", "--json"])?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        output.stdout.is_empty(),
+        "a failure prints nothing on stdout"
+    );
+    let stderr = String::from_utf8(output.stderr)?;
+    let document: serde_json::Value = serde_json::from_str(stderr.trim_end())?;
+    assert_eq!(document["command"], "update", "{stderr}");
+    let code = document["error"]["code"].as_str().unwrap_or_default();
+    assert!(code.starts_with("update_"), "{stderr}");
+    let slug = document["error"]["slug"].as_str().unwrap_or_default();
+    assert!(slug.starts_with("rift.cli.update_"), "{stderr}");
+    assert!(document["error"]["message"].is_string(), "{stderr}");
+    assert!(document["error"]["causes"].is_array(), "{stderr}");
+    assert!(
+        stderr.is_ascii(),
+        "no glyph and no escape byte in JSON: {stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_piped_failure_keeps_the_plain_error_line() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let output = rift(root.path(), &["update"])?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.starts_with("rift: error[update_"), "{stderr}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr}");
+    let forced = rift(root.path(), &["update", "--color", "always"])?;
+    let stderr = String::from_utf8(forced.stderr)?;
+    assert!(stderr.starts_with("❌ rift: \u{1b}["), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn refused_arguments_exit_two() -> TestResult {
+    let root = tempfile::tempdir()?;
+    for arguments in [
+        ["--color", "sometimes", "index", "info"].as_slice(),
+        ["-q", "-v", "index", "info"].as_slice(),
+        ["mcp", "--json"].as_slice(),
+    ] {
+        let output = rift(root.path(), arguments)?;
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_json_outcome_names_its_command() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let output = rift(root.path(), &["--json", "config", "recommend"])?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8(output.stdout)?;
+    let document: serde_json::Value = serde_json::from_str(stdout.trim_end())?;
+    assert_eq!(document["command"], "config recommend", "{stdout}");
+    assert!(document["outcome"].is_string(), "{stdout}");
+    Ok(())
+}

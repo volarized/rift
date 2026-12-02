@@ -1622,7 +1622,10 @@ async fn connect_recorded_with_root(
     }
     let transport = StreamableHttpClientTransport::with_client(
         http_client::HttpClient::new(
+            // The workspace server listens on the loopback; a proxy variable must not
+            // route the forwarded requests away.
             reqwest::Client::builder()
+                .no_proxy()
                 .pool_max_idle_per_host(0)
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
