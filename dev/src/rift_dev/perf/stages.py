@@ -83,7 +83,6 @@ STAGES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("index.parse", "E", ("index.parse",)),
     ("index.frameworks", "F", ("index.frameworks",)),
     ("capture_build_paths", "F", ("IndexContents::capture_build_paths",)),
-    ("fingerprint.fold (index)", "F", ("fingerprint.fold",)),
     (
         "prepare_captured_project_facts",
         "W",
@@ -138,7 +137,7 @@ def stage_table(
     rows = []
     for number, (name, scale, operations) in enumerate(STAGES, 1):
         selected_scope = (
-            "background" if number == 16 else "request" if number >= 17 else "index"
+            "background" if number == 15 else "request" if number >= 16 else "index"
         )
         selected = [
             stage
@@ -146,11 +145,11 @@ def stage_table(
             if stage.scope == selected_scope
             and stage.operation in operations
             and stage.ended >= written
-            and (number != 17 or stage.ended >= published)
+            and (number != 16 or stage.ended >= published)
         ]
         seconds = sum(stage.seconds for stage in selected) if selected else None
         evidence = "span busy + idle" if selected else "untraced or absent"
-        if number == 17 and selected:
+        if number == 16 and selected:
             seconds = sum(
                 (
                     stage.ended
@@ -176,7 +175,7 @@ def stage_table(
             for stage in stages
             if stage.scope == "index" and stage.operation == "index.lexical_write"
         ]
-        if number == 14 and selected:
+        if number == 13 and selected:
             evidence = "dependency.probe only; recommendations untraced"
             maps = [
                 stage
@@ -190,12 +189,12 @@ def stage_table(
                     - lexical[0].seconds,
                 )
                 evidence = "map end to lexical start (includes scheduling)"
-        if number == 15 and lexical:
+        if number == 14 and lexical:
             seconds = max(
                 0.0, (published - lexical[0].ended).total_seconds() + lexical[0].seconds
             )
             evidence = "lexical start to publication (includes scheduling)"
-        if number in (18, 19) and not selected:
+        if number in (17, 18) and not selected:
             evidence = "frame only; inspect sample"
         rows.append(StageRow(number, name, scale, seconds, evidence))
     return rows

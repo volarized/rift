@@ -61,7 +61,7 @@ def test_span_parser_separates_index_request_background_and_keeps_idle(
             [
                 "not a log record",
                 *[
-                    f"2026-11-19 10:00:00.500Z INFO  rift::test   {context}  ↳ fingerprint.fold component=index operation=fingerprint.fold close ✓ busy=12ms idle=3ms"
+                    f"2026-11-19 10:00:00.500Z INFO  rift::test   {context}  ↳ capture.read component=index operation=capture.read close ✓ busy=12ms idle=3ms"
                     for context in contexts
                 ],
                 "2026-11-19 10:00:00.600Z INFO  rift::test   component=index epoch=4 trigger=filesystem  index snapshot published operation=index.publish",
@@ -70,7 +70,7 @@ def test_span_parser_separates_index_request_background_and_keeps_idle(
         if ending
         else "\n".join(
             [
-                f"2026-11-19 10:00:00.500Z INFO  rift::test   {context}  ↳ fingerprint.fold component=index operation=fingerprint.fold close ✓ busy=12ms idle=3ms"
+                f"2026-11-19 10:00:00.500Z INFO  rift::test   {context}  ↳ capture.read component=index operation=capture.read close ✓ busy=12ms idle=3ms"
                 for context in contexts
             ]
         )
@@ -90,8 +90,6 @@ def span(operation: str, seconds: float, ended: float, scope: Scope = "index") -
 def test_stage_table_keeps_parent_child_and_identical_capture_scopes_separate() -> None:
     stages = [
         span("RebuildRequest::change_set_with_records", 0.01, 0.10),
-        span("fingerprint.fold", 0.002, 0.2),
-        span("fingerprint.fold", 9, 0.2, "request"),
         span("documentation.collect", 0.3, 0.8),
         span("collect_documentation_incremental", 0.25, 0.7),
         span("index.symbol_documents", 0.001, 0.81),
@@ -102,18 +100,17 @@ def test_stage_table_keeps_parent_child_and_identical_capture_scopes_separate() 
         span("capture.visible_paths", 0.3, 1.7, "background"),
     ]
     rows = stage_table(stages, WRITTEN, WRITTEN + timedelta(seconds=1))
-    assert [row.number for row in rows] == list(range(1, 20))
+    assert [row.number for row in rows] == list(range(1, 19))
     assert rows[0].seconds == pytest.approx(0.09)
-    assert rows[6].seconds == 0.002
-    assert rows[10].seconds == 0.3
-    assert rows[11].seconds == 0.003
-    assert rows[15].seconds == 0.5
-    assert rows[16].seconds == 0.02
+    assert rows[9].seconds == 0.3
+    assert rows[10].seconds == 0.003
+    assert rows[14].seconds == 0.5
+    assert rows[15].seconds == 0.02
+    assert rows[16].seconds is None
     assert rows[17].seconds is None
-    assert rows[18].seconds is None
-    assert "frame only" in rows[18].evidence
+    assert "frame only" in rows[17].evidence
     table = render_table(rows)
-    assert "| 7 | fingerprint.fold (index) | 0.002000 | F |" in table
+    assert "| 16 | request capture after publication | 0.020000 | F |" in table
     assert "n/a" in table
     assert "publication drop" in table
 
@@ -121,7 +118,7 @@ def test_stage_table_keeps_parent_child_and_identical_capture_scopes_separate() 
 def test_absent_spans_are_unknown_including_a_lazy_map() -> None:
     rows = stage_table([], WRITTEN, WRITTEN)
     assert all(row.seconds is None for row in rows)
-    assert rows[12].stage == "index.map"
+    assert rows[11].stage == "index.map"
     assert "untraced or absent" in render_table(rows)
 
 
@@ -182,9 +179,9 @@ def test_table_excludes_later_noop_epochs_from_the_publication_path() -> None:
         WRITTEN + timedelta(seconds=1),
     )
     assert rows[1].seconds == 0.01
-    assert rows[12].seconds == 0.2
-    assert rows[13].seconds == pytest.approx(0.18)
-    assert rows[14].seconds == pytest.approx(0.02)
+    assert rows[11].seconds == 0.2
+    assert rows[12].seconds == pytest.approx(0.18)
+    assert rows[13].seconds == pytest.approx(0.02)
 
 
 def test_request_capture_straddling_publication_reports_only_the_post_publication_part() -> (
@@ -195,8 +192,8 @@ def test_request_capture_straddling_publication_reports_only_the_post_publicatio
         WRITTEN,
         WRITTEN + timedelta(seconds=1),
     )
-    assert rows[16].seconds == pytest.approx(0.1)
-    assert rows[16].evidence == "span overlap after publication (busy + idle)"
+    assert rows[15].seconds == pytest.approx(0.1)
+    assert rows[15].evidence == "span overlap after publication (busy + idle)"
 
 
 def test_active_rust_poll_frame_is_not_classified_as_a_native_idle_wait() -> None:
