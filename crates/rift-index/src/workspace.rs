@@ -17374,12 +17374,12 @@ mod tests {
             rewrite(&opaque, b"unclassified edits", modified);
             let (_, edited, _) = capture(&reused);
             let path = ProjectPath::new("opaque.bin").expect("path");
-            let stat = policy.visible_stat(&opaque).expect("stat").expect("file");
+            let opaque_record = policy.visible_stat(&opaque).expect("stat").expect("file");
             assert_ne!(edited.get(&path), changed.get(&path));
             assert_eq!(
                 edited.get(&path),
                 policy
-                    .unheld_key(&opaque, stat, true, StatusChangeTime::Unverified)
+                    .unheld_key(&opaque, opaque_record, true, StatusChangeTime::Unverified)
                     .expect("key")
             );
         }
