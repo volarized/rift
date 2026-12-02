@@ -33,7 +33,7 @@ pub struct GenerationHead {
 /// Content identities of one admitted path. Inventory reads load these columns alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerationEntry {
-    /// Digest of the exact UTF-8 source bytes.
+    /// The key that names the source: the file identity its read or its commit recorded.
     pub digest: FileDigest,
     /// Length of the original source, in bytes.
     pub bytes: usize,
@@ -61,8 +61,8 @@ pub struct RepositoryLexicalBounds {
 pub struct GenerationFile<'a> {
     /// Original UTF-8 text.
     pub source: &'a str,
-    /// Content digest of `source` when the caller already holds it.
-    pub source_digest: Option<FileDigest>,
+    /// The key that names `source`: the file identity its read or its commit recorded.
+    pub source_digest: FileDigest,
     /// Executable state at capture.
     pub executable: bool,
     /// Encoded lexical facts under this view's policy.
@@ -74,12 +74,12 @@ pub struct GenerationFile<'a> {
 }
 
 impl<'a> GenerationFile<'a> {
-    /// Source text and executable state with no derived facts.
+    /// Source text under its key and executable state, with no derived facts.
     #[must_use]
-    pub const fn source(source: &'a str, executable: bool) -> Self {
+    pub const fn source(source: &'a str, source_digest: FileDigest, executable: bool) -> Self {
         Self {
             source,
-            source_digest: None,
+            source_digest,
             executable,
             lexical: None,
             lexical_context: None,

@@ -10,23 +10,24 @@ use std::collections::btree_map::Entry;
 
 pub use rift_analysis::FileDigest;
 use rift_core::ProjectPath;
-use sha2::{Digest as _, Sha256};
 
 use crate::WorkspaceIndexWarning;
 
 /// What one path holds, as a change set compares an observation with a publication: the
-/// digest of the bytes read there, or the warning naming a file left out before its bytes
-/// were digested.
+/// identity key of the file there, or the warning naming a file left out before it was
+/// keyed.
 ///
-/// A file past the per-file byte bound, not UTF-8, or holding a NUL byte has no digest, and
-/// neither has a path that holds no file. The warning is what tells the two apart, so a
-/// left-out file that is deleted is a removal and one still on disk is not.
+/// An identity key names the content without hashing it: a committed blob, a stat the
+/// build proved, or a key unique to one observation whose bytes differ from the
+/// publication's. A file past the per-file byte bound has no key, and neither has a path
+/// that holds no file. The warning is what tells the two apart, so a left-out file that is
+/// deleted is a removal and one still on disk is not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileRecord {
-    /// The bytes read at the path, as their digest.
-    Digest(FileDigest),
-    /// A file at the path left out of the index before its bytes were digested, and the
-    /// warning naming why.
+    /// The file at the path, as its identity key with its executable bit.
+    Identity(FileDigest),
+    /// A file at the path left out of the index before it was keyed, and the warning
+    /// naming why.
     LeftOut(WorkspaceIndexWarning),
 }
 
@@ -55,6 +56,12 @@ impl PathChanges {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// How `path` is classified, or nothing when no observation moved it.
+    #[must_use]
+    pub fn get(&self, path: &ProjectPath) -> Option<PathChange> {
+        self.0.get(path).copied()
     }
 
     /// How many paths this rebuild replaces.
@@ -130,14 +137,26 @@ impl PathChanges {
     pub fn between(published: &WorkspaceDigests, captured: &WorkspaceDigests) -> Self {
         let observed = captured
             .iter()
-            .map(|(path, digest)| (path.clone(), Some(FileRecord::Digest(digest))))
+            .map(|(path, digest)| (path.clone(), Some(FileRecord::Identity(digest))))
             .chain(
                 published
                     .iter()
                     .filter(|(path, _)| captured.get(path).is_none())
                     .map(|(path, _)| (path.clone(), None)),
             );
-        Self::resolve(observed, |path| published.get(path).map(FileRecord::Digest))
+        Self::resolve(observed, |path| {
+            published.get(path).map(FileRecord::Identity)
+        })
+    }
+
+    /// Keeps only the classifications `keep` accepts.
+    pub fn retain(&mut self, mut keep: impl FnMut(&ProjectPath, PathChange) -> bool) {
+        self.0.retain(|path, change| keep(path, *change));
+    }
+
+    /// Records one classification a capture found, keeping the first one a path received.
+    pub(crate) fn record(&mut self, path: ProjectPath, change: PathChange) {
+        self.classify(path, change);
     }
 
     /// Records one classification, keeping the first one a path received.
@@ -148,59 +167,24 @@ impl PathChanges {
     }
 }
 
-/// Every visible file's digest at one moment, in project-path order.
+/// Every visible file's identity key at one moment, in project-path order.
 ///
-/// A request-time capture reads the whole tree anyway to decide whether the publication
-/// still answers for it. Keeping what it read as digests rather than folding them away
-/// lets the same capture name the files that moved, so a request that finds the tree ahead
-/// of the publication asks for those files rather than for the whole workspace.
+/// A publication records the keys an observation compares against, and a capture of the
+/// visible files that an index does not hold keys each one by its stat.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceDigests {
     files: BTreeMap<ProjectPath, FileDigest>,
-    /// The tree revision the syntax-indexed files fold to, known only to a capture that
-    /// classified what it read; a set collected without classes carries none.
-    tree_revision: Option<String>,
 }
 
 impl WorkspaceDigests {
-    /// Collects one digest set from path and digest pairs, without a tree revision.
+    /// Collects one key set from path and key pairs.
     pub fn new(digests: impl IntoIterator<Item = (ProjectPath, FileDigest)>) -> Self {
         Self {
             files: digests.into_iter().collect(),
-            tree_revision: None,
         }
     }
 
-    /// Collects one classified digest set: `source` is the syntax-indexed class, each file
-    /// with its file-state digest and its content digest, and `others` is every other
-    /// recorded file. The content digests fold into the set's tree revision.
-    pub fn classified(
-        source: impl IntoIterator<Item = (ProjectPath, FileDigest, FileDigest)>,
-        others: impl IntoIterator<Item = (ProjectPath, FileDigest)>,
-    ) -> Self {
-        let mut contents = BTreeMap::new();
-        let mut files = BTreeMap::new();
-        for (path, state, content) in source {
-            contents.insert(path.clone(), content);
-            files.insert(path, state);
-        }
-        files.extend(others);
-        Self {
-            files,
-            tree_revision: Some(tree_revision_of(
-                contents.iter().map(|(path, digest)| (path, *digest)),
-            )),
-        }
-    }
-
-    /// The tree revision the syntax-indexed files fold to, or nothing when this set was
-    /// collected without classes.
-    #[must_use]
-    pub fn tree_revision(&self) -> Option<&str> {
-        self.tree_revision.as_deref()
-    }
-
-    /// The digest recorded at `path`, or nothing when no file was recorded there.
+    /// The key recorded at `path`, or nothing when no file was recorded there.
     #[must_use]
     pub fn get(&self, path: &ProjectPath) -> Option<FileDigest> {
         self.files.get(path).copied()
@@ -218,34 +202,10 @@ impl WorkspaceDigests {
         self.files.is_empty()
     }
 
-    /// Every recorded path with its digest, in project-path order.
+    /// Every recorded path with its key, in project-path order.
     pub fn iter(&self) -> impl Iterator<Item = (&ProjectPath, FileDigest)> {
         self.files.iter().map(|(path, digest)| (path, *digest))
     }
-}
-
-/// Separates one path from its content digest in tree-revision material.
-const TREE_REVISION_PATH_SEPARATOR: u8 = 0;
-/// Separates adjacent files in tree-revision material.
-const TREE_REVISION_FILE_SEPARATOR: u8 = 0xff;
-
-/// The tree revision `files` fold to: the full SHA-256 hex over each syntax-indexed file's
-/// path and content digest, absorbed in the order given, which every caller keeps as
-/// project-path order.
-///
-/// A build and a request-time capture of one tree both fold here, so the revision a
-/// build stamps and the one a capture names cannot disagree over an unchanged tree.
-pub(crate) fn tree_revision_of<'a>(
-    files: impl IntoIterator<Item = (&'a ProjectPath, FileDigest)>,
-) -> String {
-    let mut hasher = Sha256::new();
-    for (path, digest) in files {
-        hasher.update(path.as_str().as_bytes());
-        hasher.update([TREE_REVISION_PATH_SEPARATOR]);
-        hasher.update(digest.as_bytes());
-        hasher.update([TREE_REVISION_FILE_SEPARATOR]);
-    }
-    data_encoding::HEXLOWER.encode(&hasher.finalize())
 }
 
 /// What one rebuild covers.
@@ -289,7 +249,7 @@ mod tests {
 
     use rift_core::ProjectPath;
 
-    use super::{ChangeSet, FileDigest, FileRecord, PathChange, PathChanges, WorkspaceDigests};
+    use super::{ChangeSet, FileDigest, FileRecord, PathChange, PathChanges};
     use crate::WorkspaceIndexWarning;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -305,9 +265,9 @@ mod tests {
             .collect()
     }
 
-    /// The record of a file read with `bytes`.
+    /// The record of a file whose identity key stands for `bytes`.
     fn record(bytes: &[u8]) -> FileRecord {
-        FileRecord::Digest(FileDigest::of(bytes))
+        FileRecord::Identity(FileDigest::of(bytes))
     }
 
     fn classified(changes: &PathChanges) -> Vec<(String, PathChange)> {
@@ -446,58 +406,5 @@ mod tests {
             !ChangeSet::Full.is_empty(),
             "a full rebuild always has work"
         );
-    }
-
-    #[test]
-    fn test_file_digest_separates_different_bytes() {
-        assert_eq!(FileDigest::of(b"same"), FileDigest::of(b"same"));
-        assert_ne!(FileDigest::of(b"one"), FileDigest::of(b"two"));
-        assert_eq!(FileDigest::of(b"").as_bytes().len(), 32);
-    }
-
-    #[test]
-    fn test_one_pass_digests_agree_with_the_two_single_forms() {
-        for executable in [false, true] {
-            let (content, state) = FileDigest::of_content_and_file_state(b"bytes", executable);
-            assert_eq!(content, FileDigest::of(b"bytes"));
-            assert_eq!(state, FileDigest::of_file_state(b"bytes", executable));
-        }
-    }
-
-    #[test]
-    fn test_a_classified_set_folds_its_tree_revision_over_the_source_class_alone() -> TestResult {
-        let source = [
-            (
-                path("src/lib.rs")?,
-                FileDigest::of(b"state"),
-                FileDigest::of(b"lib"),
-            ),
-            (
-                path("src/main.rs")?,
-                FileDigest::of(b"state"),
-                FileDigest::of(b"main"),
-            ),
-        ];
-        let text = [(path("README.md")?, FileDigest::of(b"readme"))];
-        let classified = WorkspaceDigests::classified(source.clone(), text.clone());
-        let expected =
-            super::tree_revision_of([(&source[0].0, source[0].2), (&source[1].0, source[1].2)]);
-        assert_eq!(classified.tree_revision(), Some(expected.as_str()));
-        assert_eq!(expected.len(), 64, "the fold keeps the full hash");
-        assert_eq!(classified.len(), 3, "every class is recorded");
-        assert_eq!(classified.get(&source[0].0), Some(source[0].1));
-
-        let other_text = [(path("README.md")?, FileDigest::of(b"edited"))];
-        let text_moved = WorkspaceDigests::classified(source.clone(), other_text);
-        assert_eq!(
-            text_moved.tree_revision(),
-            classified.tree_revision(),
-            "a text file's bytes never enter the tree revision"
-        );
-        assert_ne!(text_moved.fingerprint(), classified.fingerprint());
-
-        let unclassified = WorkspaceDigests::new(text);
-        assert_eq!(unclassified.tree_revision(), None);
-        Ok(())
     }
 }

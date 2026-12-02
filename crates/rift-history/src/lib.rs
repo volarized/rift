@@ -11,11 +11,13 @@ mod commits;
 mod contribution;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixture;
+mod git_index;
 mod repository;
 mod working;
 
 pub use commits::{ChangedBlob, ChangedBlobs, CommitFacts, TaggedCommit, WindowCommit};
 pub use contribution::HistoryContributionAdapter;
+pub use git_index::{GitIndexSnapshot, GitIndexSource};
 pub use repository::{
     ChangedFiles, PathHistory, PathRevision, REVISION_TREE_ENTRIES_MAX, Repository,
     ResolvedRevision, TreeFile,

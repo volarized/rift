@@ -2292,7 +2292,7 @@ fn captured_references(
         let Some(file) = reads
             .index()
             .file(&path)
-            .filter(|file| file.digest() == digest)
+            .filter(|file| file.syntax().source_digest() == Some(&digest))
         else {
             complete = false;
             continue;

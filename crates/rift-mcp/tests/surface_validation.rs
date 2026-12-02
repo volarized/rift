@@ -1442,7 +1442,7 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
         "a reference answers at the commit it resolves to: {committed:#}"
     );
     let moved =
-        json!({ "symbol": id, "revision": format!("rift://revision/tree/{}", "0".repeat(64)) });
+        json!({ "symbol": id, "revision": "rift://revision/tree/0000000000000000.1".to_owned() });
     let refused = workspace_client::failed_call(
         client
             .call_tool(tools_call_request("facets", &moved)?)

@@ -190,7 +190,11 @@ impl WorkspaceIndex {
             (_, tracker) = arc(declarations, tracker);
         }
         for (path, file) in &self.files {
-            if let Some(framework) = self.frameworks.for_source(path, &file.digest()) {
+            if let Some(framework) = file
+                .syntax()
+                .source_digest()
+                .and_then(|digest| self.frameworks.for_source(path, digest))
+            {
                 (_, tracker) = framework.get_heap_size_with_tracker(tracker);
             }
         }

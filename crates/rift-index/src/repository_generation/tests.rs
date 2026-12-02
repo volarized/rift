@@ -21,7 +21,7 @@ fn put<'a>(path: &'a ProjectPath, text: &'a str) -> GenerationChange<'a> {
         path,
         file: Some(GenerationFile {
             source: text,
-            source_digest: None,
+            source_digest: rift_core::FileDigest::of(text.as_bytes()),
             executable: false,
             lexical: Some(b"[]"),
             lexical_context: Some(rift_core::FileDigest::of(text.as_bytes())),
@@ -160,7 +160,7 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     };
     let publish =
         |index: &crate::WorkspaceIndex,
-         changed: Option<(&crate::WorkspaceFingerprint, &BTreeSet<ProjectPath>)>| {
+         changed: Option<(&crate::WorkspaceRevision, &BTreeSet<ProjectPath>)>| {
             index.publish_repository_generation(
                 "changed",
                 bounds,
@@ -182,8 +182,11 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     let original = store.inventory(before.id, 32)?;
     let lockfile = ProjectPath::new("package-lock.json")?;
     assert_eq!(
-        original[&lockfile].digest,
-        rift_core::FileDigest::of(lock.as_bytes())
+        store
+            .file(before.id, &lockfile)?
+            .map(|stored| stored.source)
+            .as_deref(),
+        Some(lock)
     );
 
     let edited = "export function open(): number { return 1; }\n";
@@ -191,16 +194,13 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     let second = build(&root)?;
     let opened = ProjectPath::new("open.ts")?;
     let changed = BTreeSet::from([opened.clone()]);
-    assert!(publish(&second, Some((first.fingerprint(), &changed)))?);
+    assert!(publish(&second, Some((first.revision(), &changed)))?);
     let after = store.head()?.expect("edited checkout");
     assert_ne!(after.id, before.id);
     assert_eq!(after.commit, before.commit);
     assert_ne!(after.revision, before.revision);
     let current = store.inventory(after.id, 32)?;
-    assert_eq!(
-        current[&opened].digest,
-        rift_core::FileDigest::of(edited.as_bytes())
-    );
+    assert_ne!(current[&opened].digest, original[&opened].digest);
     let close = ProjectPath::new("close.ts")?;
     assert_eq!(current[&close], original[&close]);
 
@@ -210,7 +210,19 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     assert!(publish(&build(&cold_root)?, None)?);
     let cold = view(&cold_root, "changed")?;
     let cold_head = cold.head()?.expect("cold checkout");
-    assert_eq!(current, cold.inventory(cold_head.id, 32)?);
+    // A file identity names one checkout's file, so the two roots agree on the paths
+    // and on everything each stores for them, not on the keys.
+    let cold_inventory = cold.inventory(cold_head.id, 32)?;
+    assert!(current.keys().eq(cold_inventory.keys()));
+    for (path, entry) in &current {
+        assert_eq!(
+            entry.lexical_context, cold_inventory[path].lexical_context,
+            "{path}"
+        );
+        let stored = store.file(after.id, path)?;
+        assert!(stored.is_some(), "{path}");
+        assert_eq!(stored, cold.file(cold_head.id, path)?, "{path}");
+    }
     Ok(())
 }
 
@@ -249,6 +261,121 @@ fn a_checkout_past_the_lexical_unit_bound_publishes_no_generation() -> TestResul
         rift_error::errors::index::lexical_unit_limit::SLUG
     );
     assert_eq!(view(root, "bounded")?.head()?, None);
+    Ok(())
+}
+
+#[test]
+fn a_path_the_build_projected_again_keeps_the_rows_its_parent_holds() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    std::fs::write(root.join("kept.rs"), "pub fn kept() {}\n")?;
+    std::fs::write(root.join("back.rs"), "pub fn back() {}\n")?;
+    commit_all(root, "base");
+    let visibility = SourceVisibility::default();
+    let bounds = super::RepositoryLexicalBounds {
+        unit_bytes_max: 65_536,
+        units_max: u32::MAX,
+    };
+    let first = crate::WorkspaceIndex::build(
+        root,
+        crate::WorkspaceIndexLimits::default(),
+        &visibility,
+        &TextFileInclusion::default(),
+    )?;
+    first.publish_repository_generation("p", bounds, false, None, (&visibility, 1), &|| false)?;
+    let store = view(root, "p")?;
+    let before = store.head()?.expect("first checkout");
+
+    // The file leaves the build and comes back untouched, as every file does for the
+    // first build after a start: the build projects it again, and the parent already
+    // holds its rows under the same content and context.
+    let without = SourceVisibility::new(Vec::new(), vec!["back.rs".to_owned()], true);
+    let back = ProjectPath::new("back.rs")?;
+    let again = first.rescanned(&without)?.rescanned(&visibility)?;
+    assert!(again.lexical_projection_changes().contains(&back));
+    let db = Connection::open(&store.store.path)?;
+    let stored = [rows(&db, "repo_generations")?, rows(&db, "repo_paths")?];
+    let inventory = store.inventory(before.id, 32)?;
+    again.publish_repository_generation("p", bounds, false, None, (&visibility, 1), &|| false)?;
+    // The publication changes nothing over this checkout's own head, so the head takes
+    // the new revision and the store gains no generation and no path row.
+    let after = store.head()?.expect("second checkout");
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.commit, before.commit);
+    assert_eq!(after.revision, again.revision().to_string());
+    assert_ne!(after.revision, before.revision);
+    assert_eq!(
+        [rows(&db, "repo_generations")?, rows(&db, "repo_paths")?],
+        stored
+    );
+    assert_eq!(store.inventory(after.id, 32)?, inventory);
+
+    // The next edit names that revision as its base and writes its own path alone.
+    std::fs::write(root.join("kept.rs"), "pub fn kept() -> u8 { 1 }\n")?;
+    let kept = ProjectPath::new("kept.rs")?;
+    let edited = again.rescanned(&visibility)?;
+    let changed = BTreeSet::from([kept]);
+    edited.publish_repository_generation(
+        "p",
+        bounds,
+        false,
+        Some((again.revision(), &changed)),
+        (&visibility, 1),
+        &|| false,
+    )?;
+    let next = store.head()?.expect("edited checkout");
+    assert_ne!(next.id, after.id);
+    assert_eq!(
+        [rows(&db, "repo_generations")?, rows(&db, "repo_paths")?],
+        [stored[0] + 1, stored[1] + 1]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_seeded_commit_names_each_file_by_its_blob_id() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    let source = "pub fn seeded() {}\n";
+    std::fs::write(root.join("seeded.rs"), source)?;
+    commit_all(root, "base");
+    let visibility = SourceVisibility::default();
+    crate::WorkspaceIndex::build(
+        root,
+        crate::WorkspaceIndexLimits::default(),
+        &visibility,
+        &TextFileInclusion::default(),
+    )?
+    .publish_repository_generation(
+        "p",
+        super::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+            units_max: u32::MAX,
+        },
+        false,
+        None,
+        (&visibility, 1),
+        &|| false,
+    )?;
+    let store = view(root, "p")?;
+    let head = rift_history::Repository::open(root)?.resolve("HEAD")?;
+    let seeded = store.commit(&head.commit_id())?.expect("seeded commit");
+    let id = rift_history::fixture::hash_object(root, "seeded.rs");
+    let mut bytes = [0_u8; 20];
+    for (position, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&id[position * 2..position * 2 + 2], 16)?;
+    }
+    let identity = rift_core::FileIdentity::Blob {
+        id: rift_core::GitBlobId::from_bytes(bytes),
+        length: u64::try_from(source.len())?,
+    };
+    let path = ProjectPath::new("seeded.rs")?;
+    assert_eq!(
+        store.inventory(seeded.id, 32)?[&path].digest,
+        identity.digest()
+    );
     Ok(())
 }
 
@@ -621,7 +748,11 @@ impl Revisions {
                 path,
                 file: Some(GenerationFile {
                     semantic: Some(facts.as_bytes()),
-                    ..GenerationFile::source(source, false)
+                    ..GenerationFile::source(
+                        source,
+                        rift_core::FileDigest::of(source.as_bytes()),
+                        false,
+                    )
                 }),
             })
             .collect::<Vec<_>>();
@@ -958,7 +1089,7 @@ fn semantic_lookup_shares_committed_candidates_only_within_the_same_project_and_
         path: &file,
         file: Some(GenerationFile {
             source: "source",
-            source_digest: None,
+            source_digest: rift_core::FileDigest::of("source".as_bytes()),
             executable: false,
             lexical: None,
             lexical_context: None,
@@ -1079,7 +1210,7 @@ fn matching_checkout_inherits_staged_rows_and_tombstones_and_reports_a_compacted
         path,
         file: Some(GenerationFile {
             source: "text",
-            source_digest: None,
+            source_digest: rift_core::FileDigest::of("text".as_bytes()),
             executable: true,
             lexical: Some(b"[]"),
             lexical_context: None,
@@ -1131,12 +1262,13 @@ fn matching_checkout_inherits_staged_rows_and_tombstones_and_reports_a_compacted
     })?;
     assert_eq!(count, 0);
     let chosen = main.matching_checkout("edited")?.expect("linked head");
+    // A publication with a change adds a generation; one with none would rename the head.
     let new = published(side.publish_with(
         Some(child.id),
         Some(child.id),
         "advanced",
         None,
-        &[],
+        &[entry(&keep)],
         crate::repository_lexical::mark_ready,
     )?);
     assert!(WorkspaceContentCache::compact_repository(&root)?);

@@ -160,7 +160,7 @@ impl SymbolEdges {
     {"symbols": [{
         "outcome": "found",
         "id": "rift://symbol/local/rust/app/parser#parse",
-        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11",
+        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
         "edges": [
             {"direction": "in", "kind": "calls", "symbol": "rift://symbol/local/rust/app#main"},
             {"direction": "out", "kind": "calls", "symbol": "rift://symbol/local/rust/app/lexer#next"}
@@ -209,7 +209,7 @@ mod tests {
         let answer: EdgesResult = serde_json::from_value(json!({"symbols": [{
             "outcome": "found",
             "id": ID,
-            "revision": "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11",
+            "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
             "edges": [
                 {"direction": "in", "kind": "calls", "symbol": "rift://symbol/local/rust/app#main"},
                 {"direction": "out", "kind": "calls", "symbol": "rift://symbol/local/rust/app/lexer#next"}
@@ -233,8 +233,7 @@ mod tests {
 
     #[test]
     fn each_entry_names_its_outcome() -> Result<(), Box<dyn std::error::Error>> {
-        const TREE: &str =
-            "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11";
+        const TREE: &str = "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123";
         let request: EdgesParams =
             serde_json::from_value(json!({"id": [ID, "rift://symbol/local/rust/app#main"]}))?;
         let answer: EdgesResult = serde_json::from_value(json!({"symbols": [

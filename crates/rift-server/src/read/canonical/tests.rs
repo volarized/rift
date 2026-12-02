@@ -456,7 +456,8 @@ fn distinct_text_generations() -> (tempfile::TempDir, Vec<rift_index::WorkspaceI
 
 fn text_generation_input(index: &rift_index::WorkspaceIndex) -> LocalSymbolViewInput {
     let metadata = serde_json::to_vec(&CapturedMetadata {
-        revision: rift_protocol::revision::Revision::tree(&"0".repeat(64)).expect("tree revision"),
+        revision: rift_protocol::revision::Revision::tree("0000000000000000.1")
+            .expect("tree revision"),
         warnings: Vec::new(),
     })
     .expect("captured metadata");
