@@ -180,28 +180,46 @@ impl<'input> PackageDependency<'input> {
     }
 
     /// Follows `aliases` edges of the admitted publication from `identity` to the identity
-    /// that declares it. A cycle or an exceeded bound answers the last identity reached.
+    /// that declares it. Of several `aliases` edges from one identity, the walk takes one
+    /// Rift's own analysis wrote over one a producer wrote, then static analysis over an
+    /// engine or a language server, then the first in the publication's edge order. A
+    /// cycle or an exceeded bound answers the last identity reached.
+    ///
+    /// The publication keeps its edges in [`StoredEdge::stored_order`], so the edges from
+    /// one identity form one run that a binary search finds.
+    ///
+    /// [`StoredEdge::stored_order`]: rift_protocol::index::StoredEdge::stored_order
     pub(crate) fn defining(
         self,
         mut identity: rift_core::SymbolId,
         work: &mut usize,
         work_max: usize,
     ) -> rift_core::SymbolId {
+        let rank = |edge: &rift_protocol::index::StoredEdge| {
+            (
+                edge.producer.is_some(),
+                edge.provider != rift_protocol::read::EdgeProvider::Static,
+            )
+        };
+        let edges = &self.publication.edges;
         let mut visited = std::collections::BTreeSet::new();
         while visited.insert(identity.clone()) {
+            let start = edges.partition_point(|edge| edge.from.as_str() < identity.as_str());
             let mut next = None;
-            for edge in &self.publication.edges {
+            for edge in edges[start..]
+                .iter()
+                .take_while(|edge| edge.from.as_str() == identity.as_str())
+            {
                 if charge(work, 1, work_max).is_none() {
                     return identity;
                 }
-                if edge.from.0 == identity.as_str()
-                    && edge.kinds.contains(&rift_protocol::read::EdgeKind::Aliases)
+                if edge.kinds.contains(&rift_protocol::read::EdgeKind::Aliases)
+                    && next.is_none_or(|chosen| rank(edge) < rank(chosen))
                 {
-                    next = rift_core::SymbolId::new(edge.to.0.as_str()).ok();
-                    break;
+                    next = Some(edge);
                 }
             }
-            match next {
+            match next.and_then(|edge| rift_core::SymbolId::new(edge.to.as_str()).ok()) {
                 Some(next) => identity = next,
                 None => break,
             }

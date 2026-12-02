@@ -6,18 +6,24 @@
 //!
 //! Every collection is in stable identity order and every stored record carries a digest
 //! over its own canonical content, so two publications are comparable record by record.
-//! The whole publication renders as RFC 8785 canonical JSON through
-//! [`canonical_json`](crate::canonical::canonical_json), and carries no host-absolute
-//! path: a unit is addressed by its package-relative path and its
-//! [`SourceUnitId`].
+//! A package index stores a publication as a [`PackageRecordFile`]: an RFC 8785 canonical
+//! artifact that groups records by source unit and addresses each unit by its
+//! package-relative path. `rift_core::package_records` writes and reads it.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 mod artifact;
+mod record_form;
 pub use artifact::{
     PACKAGE_ARTIFACT_BYTES_MAX, PACKAGE_ARTIFACT_TAGS_MAX, PackageArtifact, WheelTag,
     python_identifier_is_valid,
+};
+pub use record_form::{
+    OwnerSymbolPath, PackageDeclarationRecord, PackageDocumentRecord, PackageEdgeRecord,
+    PackageObjectRecord, PackageOccurrenceRecord, PackageRecordCounts, PackageRecordFile,
+    PackageRecordHeader, PackageRecordLists, PackageUnitRecord, RecordRange, RecordSymbol,
+    UnitRecordSymbol, UnitSourceContent, UnitSymbolSuffix,
 };
 
 pub use crate::stored_edge::StoredEdge;
@@ -33,13 +39,11 @@ use crate::revision::Revision;
 
 /// The publication shape this revision of the analyzer emits.
 ///
-/// The schema advertises a minimum of one, and this constant is the value every
-/// publication carries.
-///
-/// It changes only when the publication shape or a record identity changes in a way a
-/// consumer cannot read past: a consumer that meets a higher revision than it knows
-/// refuses the publication rather than reading fields it cannot place.
-pub const PACKAGE_PUBLICATION_FORMAT_REVISION: u32 = 6;
+/// Every publication carries it, and the header of a [`PackageRecordFile`] states it. It
+/// changes whenever the publication shape, the stored record form, or a record identity
+/// changes. A reader refuses any other value, so a publication stored under another
+/// revision is analyzed again rather than migrated.
+pub const PACKAGE_PUBLICATION_FORMAT_REVISION: u32 = 7;
 
 /// Source units one publication may carry.
 pub const PACKAGE_UNITS_MAX: u32 = 100_000;
@@ -107,8 +111,9 @@ pub struct PackagePublication {
     /// Established source bindings, in symbol, unit and range order.
     #[schemars(length(max = 50_000_000))]
     pub declarations: Vec<PackageSymbol>,
-    /// Normalized edges, preserving their source occurrences and derivation. An
-    /// edge an external producer wrote names it in `producer`.
+    /// Normalized edges, preserving their source occurrences and derivation, in
+    /// [`StoredEdge::stored_order`]. An edge an external producer wrote names it in
+    /// `producer`.
     pub edges: Vec<StoredEdge>,
     /// Places a unit's source names a symbol, in unit, range, symbol, and producer order. Absent when
     /// no producer covered occurrences.

@@ -6,7 +6,6 @@
 //! publication under that producer's name. [`FactExtractor`] is the interface an external
 //! extractor implements, and [`accept_extracted_facts`] runs one and imports its output.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::{RiftError, errors};
@@ -189,8 +188,7 @@ impl<'publication> PublicationSyntax<'publication> {
 /// analysis wrote them: an imported kind states who emitted its facts, never that they are
 /// complete.
 ///
-/// The added edges follow the built-in ones, sorted by `from`, `to`, `kind`,
-/// occurrence unit and range, `derivation`, `kinds`, then `confidence`, so the order the
+/// The added edges join the built-in ones in [`StoredEdge::stored_order`], so the order the
 /// producer emitted them in does not reach the publication's bytes. Occurrences are kept in
 /// unit, range, symbol, and producer order. The publication is checked whole with
 /// [`PackagePublication::validate_facts`] before it is returned.
@@ -220,7 +218,7 @@ pub fn accept_producer_facts(
     }
     let (coverage, kinds) = admitted_kinds(&publication, &producer, &language, kinds)?;
     admit_counts(&kinds, edges.len(), occurrences.len())?;
-    let (edges, occurrences) = {
+    let (mut edges, occurrences) = {
         let mut syntax_elements = PublicationSyntax::new(&publication, limits);
         let edges = edges
             .into_iter()
@@ -232,9 +230,8 @@ pub fn accept_producer_facts(
             .collect::<Result<Vec<_>, _>>()?;
         (edges, occurrences)
     };
-    let built_in = publication.edges.len();
-    publication.edges.extend(edges);
-    publication.edges[built_in..].sort_by(canonical_order);
+    edges.sort_by(StoredEdge::stored_order);
+    publication.edges = merge_edges(std::mem::take(&mut publication.edges), edges);
     publication.occurrences.extend(occurrences);
     publication.occurrences.sort_by(|left, right| {
         (
@@ -371,34 +368,19 @@ fn resolve_occurrence(
     })
 }
 
-/// The order of one producer's imported edges. Two edges equal under it differ only
-/// in their extensions and keep the order the producer wrote them.
-fn canonical_order(left: &StoredEdge, right: &StoredEdge) -> Ordering {
-    fn span(edge: &StoredEdge) -> Option<(&SourceUnitId, u64, u64)> {
-        edge.occurrence
-            .as_ref()
-            .map(|span| (&span.unit, span.range.start, span.range.end))
+/// Merges the publication's edges with imported ones, both in [`StoredEdge::stored_order`],
+/// in one pass. An imported edge equal to a built-in one under the order follows it.
+fn merge_edges(built_in: Vec<StoredEdge>, imported: Vec<StoredEdge>) -> Vec<StoredEdge> {
+    let mut merged = Vec::with_capacity(built_in.len() + imported.len());
+    let mut imported = imported.into_iter().peekable();
+    for edge in built_in {
+        while let Some(next) = imported.next_if(|next| next.stored_order(&edge).is_lt()) {
+            merged.push(next);
+        }
+        merged.push(edge);
     }
-    (&left.from, &left.to, &left.kind)
-        .cmp(&(&right.from, &right.to, &right.kind))
-        .then_with(|| span(left).cmp(&span(right)))
-        .then_with(|| provider_order(left.provider).cmp(&provider_order(right.provider)))
-        .then_with(|| left.derivation.cmp(&right.derivation))
-        .then_with(|| left.kinds.cmp(&right.kinds))
-        .then_with(|| match (left.confidence, right.confidence) {
-            (Some(left), Some(right)) => left.total_cmp(&right),
-            (left, right) => left.is_some().cmp(&right.is_some()),
-        })
-}
-
-// Publication rows place static analysis before embedded engines and language servers.
-fn provider_order(provider: rift_protocol::read::EdgeProvider) -> u8 {
-    use rift_protocol::read::EdgeProvider;
-    match provider {
-        EdgeProvider::Static => 0,
-        EdgeProvider::Engine => 1,
-        EdgeProvider::Lsp => 2,
-    }
+    merged.extend(imported);
+    merged
 }
 
 fn byte_range(span: &SourceUnitSpan) -> ByteRange {

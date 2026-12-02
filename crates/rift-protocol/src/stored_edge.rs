@@ -46,6 +46,14 @@ pub struct StoredEdge {
     pub extensions: Extensions,
 }
 
+const fn provider_rank(provider: EdgeProvider) -> u8 {
+    match provider {
+        EdgeProvider::Static => 0,
+        EdgeProvider::Engine => 1,
+        EdgeProvider::Lsp => 2,
+    }
+}
+
 impl From<StoredEdge> for crate::read::Edge {
     fn from(edge: StoredEdge) -> Self {
         Self {
@@ -64,6 +72,31 @@ impl From<StoredEdge> for crate::read::Edge {
 }
 
 impl StoredEdge {
+    /// The one order a publication keeps its edges in: `from`, `to`, `kind`, occurrence unit
+    /// and range (an edge with no occurrence first), `provider` (static analysis, then an
+    /// embedded engine, then a language server), `derivation`, `kinds`, `confidence` (absent
+    /// first), then `producer` (absent first). Two edges equal under it differ in their
+    /// `extensions` alone.
+    #[must_use]
+    pub fn stored_order(&self, other: &Self) -> std::cmp::Ordering {
+        fn span(edge: &StoredEdge) -> Option<(&str, u64, u64)> {
+            edge.occurrence
+                .as_ref()
+                .map(|span| (span.unit.0.as_str(), span.range.start, span.range.end))
+        }
+        (&self.from, &self.to, &self.kind)
+            .cmp(&(&other.from, &other.to, &other.kind))
+            .then_with(|| span(self).cmp(&span(other)))
+            .then_with(|| provider_rank(self.provider).cmp(&provider_rank(other.provider)))
+            .then_with(|| self.derivation.cmp(&other.derivation))
+            .then_with(|| self.kinds.cmp(&other.kinds))
+            .then_with(|| match (self.confidence, other.confidence) {
+                (Some(left), Some(right)) => left.total_cmp(&right),
+                (left, right) => left.is_some().cmp(&right.is_some()),
+            })
+            .then_with(|| self.producer.cmp(&other.producer))
+    }
+
     /// Projects bounded producer rows into merged read edges before paging.
     /// `include.providers` attaches each edge's sorted producer set.
     #[must_use]
