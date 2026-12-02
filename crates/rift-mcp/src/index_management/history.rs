@@ -61,6 +61,7 @@ pub(super) fn sync(
             .into_record();
         writer.write_batch(&[record])?;
         written += 1;
+        crate::metrics::HISTORY_REVISIONS.add(1);
     }
     if !cancellation.is_cancelled() && (mode == SyncMode::Full || plan.needs_trim()) {
         writer.trim(plan.keep())?;
@@ -68,11 +69,15 @@ pub(super) fn sync(
     Ok(written)
 }
 
-pub(super) fn prune(root: &Path, only_worktrees: bool, revisions: u64) -> Result<usize, RiftError> {
+pub(super) fn prune(
+    root: &Path,
+    only_worktrees: bool,
+    revisions: u64,
+) -> Result<super::Pruned, RiftError> {
     let repository = Repository::open(root)?;
     let roots = workspace_roots(&repository, !only_worktrees)?;
     let mut selected = BTreeSet::new();
-    let mut removed = 0_usize;
+    let mut pruned = super::Pruned::default();
     for root in roots {
         let configuration = ConfigurationState::accept(&root);
         if let Err(error) = &configuration.accepted {
@@ -103,12 +108,41 @@ pub(super) fn prune(root: &Path, only_worktrees: bool, revisions: u64) -> Result
             let analysis = analysis(&root, &configuration, &history)?;
             let store = HistoryStore::open(&location)?;
             let mut writer = filler(&store, "prune index history")?;
+            let before = store_bytes();
             let plan = analysis.plan(&HashMap::new())?;
-            removed = removed.saturating_add(writer.trim(plan.keep())?);
+            let removed = writer.trim(plan.keep())?;
+            writer.checkpoint()?;
+            let after = store_bytes();
+            drop(writer);
+            drop(store);
+            pruned.revisions = pruned.revisions.saturating_add(removed);
+            pruned.bytes_before = pruned.bytes_before.saturating_add(before);
+            pruned.bytes_after = pruned.bytes_after.saturating_add(after);
+            pruned.free_bytes = pruned.free_bytes.saturating_add(
+                rift_tracing::PageCounts::read(&database)
+                    .map_or(0, rift_tracing::PageCounts::free_bytes),
+            );
         }
     }
-    Ok(removed)
+    Ok(pruned)
 }
+
+/// The bytes of the history store's database file and write-ahead log while its filler is
+/// open: the filler's `sqlite.file.size` reading through the process's in-process readings,
+/// so the CLI line and an OTLP collector read one instrument. `rift index prune` installs
+/// the readings; a process that installed none reads no size.
+fn store_bytes() -> u64 {
+    rift_tracing::process_readings()
+        .and_then(|readings| {
+            readings
+                .collect()
+                .sum("sqlite.file.size", &[("db.namespace", HISTORY_NAMESPACE)])
+        })
+        .unwrap_or(0)
+}
+
+/// The `db.namespace` the history store's instruments carry.
+const HISTORY_NAMESPACE: &str = "history";
 
 pub(super) fn workspace_roots(
     repository: &Repository,
@@ -125,7 +159,13 @@ pub(super) fn workspace_roots(
         .worktree_roots()?
         .into_iter()
         .filter(|worktree| main.as_ref() != Some(worktree))
-        .map(|worktree| worktree.join(relative))
+        .map(|worktree| {
+            if relative.as_os_str().is_empty() {
+                worktree
+            } else {
+                worktree.join(relative)
+            }
+        })
         .filter(|workspace| workspace.is_dir())
         .collect())
 }

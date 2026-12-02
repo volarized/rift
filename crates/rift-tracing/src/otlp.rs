@@ -36,6 +36,7 @@ use tracing_subscriber::filter::{FilterExt as _, LevelFilter, Targets};
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 
+use crate::readings::SharedReader;
 use crate::record::LogRecord;
 
 /// The `service.name` resource attribute every exported span and metric carries.
@@ -619,11 +620,12 @@ fn instance_id() -> Option<String> {
 pub(crate) fn layer<S>(
     log_filter: tracing_subscriber::EnvFilter,
     cardinality_limit: u32,
+    readings: Option<SharedReader>,
 ) -> (impl Layer<S> + Send + Sync, OtlpExport)
 where
     S: tracing::Subscriber + for<'span> LookupSpan<'span> + Send + Sync,
 {
-    layer_inner(log_filter, true, false, cardinality_limit)
+    layer_inner(log_filter, true, false, cardinality_limit, readings)
 }
 
 /// The test process uses the same SDK processors and periodic reader as the application.
@@ -639,6 +641,7 @@ where
         true,
         true,
         crate::metrics::LOGS_CARDINALITY_LIMIT_DEFAULT,
+        None,
     )
 }
 
@@ -655,6 +658,7 @@ where
         false,
         false,
         crate::metrics::LOGS_CARDINALITY_LIMIT_DEFAULT,
+        None,
     )
 }
 
@@ -663,6 +667,7 @@ fn layer_inner<S>(
     include_metrics: bool,
     retain_metric_reader: bool,
     cardinality_limit: u32,
+    readings: Option<SharedReader>,
 ) -> (impl Layer<S> + Send + Sync, OtlpExport)
 where
     S: tracing::Subscriber + for<'span> LookupSpan<'span> + Send + Sync,
@@ -690,7 +695,7 @@ where
     } else {
         None
     };
-    let (meters, reader) = if include_metrics
+    let exporter = if include_metrics
         && METRIC_ENDPOINT_VARS
             .iter()
             .any(|variable| configured(variable))
@@ -700,18 +705,32 @@ where
             .with_protocol(Protocol::HttpBinary)
             .build()
         {
-            Ok(exporter) => {
-                let (provider, reader) =
-                    meter_provider_with_reader(exporter, resource.clone(), cardinality_limit);
-                (Some(provider), retain_metric_reader.then_some(reader))
-            }
+            Ok(exporter) => Some(exporter),
             Err(error) => {
                 eprintln!("rift: warning: otlp metric exporter did not build: {error}");
-                (None, None)
+                None
             }
         }
     } else {
-        (None, None)
+        None
+    };
+    let (meters, reader) = match exporter {
+        Some(exporter) => {
+            let (provider, reader) =
+                meter_provider_with_reader(exporter, resource.clone(), cardinality_limit, readings);
+            (Some(provider), retain_metric_reader.then_some(reader))
+        }
+        // In-process readings alone: a provider with no exporter, read on demand.
+        None => (
+            readings.map(|readings| {
+                SdkMeterProvider::builder()
+                    .with_resource(resource.clone())
+                    .with_reader(readings)
+                    .with_view(crate::metrics::cardinality_view(cardinality_limit as usize))
+                    .build()
+            }),
+            None,
+        ),
     };
     let tracer = if configured("OTEL_EXPORTER_OTLP_ENDPOINT") {
         match SpanExporter::builder()
@@ -977,6 +996,7 @@ where
         exporter,
         resource,
         crate::metrics::LOGS_CARDINALITY_LIMIT_DEFAULT,
+        None,
     )
     .0
 }
@@ -985,6 +1005,7 @@ fn meter_provider_with_reader<E>(
     exporter: E,
     resource: Resource,
     cardinality_limit: u32,
+    readings: Option<SharedReader>,
 ) -> (SdkMeterProvider, Arc<dyn MetricReader>)
 where
     E: opentelemetry_sdk::metrics::exporter::PushMetricExporter + 'static,
@@ -999,7 +1020,12 @@ where
     let handle: Arc<dyn MetricReader> = Arc::new(reader.clone());
     let provider = SdkMeterProvider::builder()
         .with_resource(resource)
-        .with_reader(reader)
+        .with_reader(reader);
+    let provider = match readings {
+        Some(readings) => provider.with_reader(readings),
+        None => provider,
+    };
+    let provider = provider
         .with_view(crate::metrics::cardinality_view(cardinality_limit as usize))
         .build();
     (provider, handle)
@@ -1412,7 +1438,8 @@ mod tests {
         let runtime = runtime();
         let _entered = runtime.enter();
         let exporter = InMemoryMetricExporter::default();
-        let (provider, _) = super::meter_provider_with_reader(exporter.clone(), resource(), 2);
+        let (provider, _) =
+            super::meter_provider_with_reader(exporter.clone(), resource(), 2, None);
         let counter = provider
             .meter("cardinality test")
             .u64_counter("test.view")
@@ -2164,6 +2191,7 @@ mod tests {
         let (_, export) = super::layer::<tracing_subscriber::Registry>(
             EnvFilter::new("rift=info"),
             crate::metrics::LOGS_CARDINALITY_LIMIT_DEFAULT,
+            None,
         );
         let holds_logs = export
             .providers

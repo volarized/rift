@@ -11,6 +11,7 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+#[cfg(windows)]
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -20,6 +21,7 @@ use std::process::{Command, Stdio};
 use tokio::io::AsyncWriteExt as _;
 
 use crate::progress::TerminalProgress;
+use crate::style::{Glyph, Output, OutputStyle, Report, StatusLine};
 
 /// File name for the staged latest-release metadata response.
 const RELEASE_METADATA_FILE_NAME: &str = "latest.json";
@@ -126,31 +128,75 @@ pub(super) trait UpdateProgress {
     fn report(&self, stage: UpdateStage);
 }
 
-impl fmt::Display for UpdateOutcome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Report for UpdateOutcome {
+    fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
         match self {
-            Self::Current(version) => write!(
-                formatter,
-                "You're already using the latest version of rift {version} 🎉"
-            ),
-            Self::Unreleased { current, latest } => write!(
-                formatter,
-                "🧪 You're running a rift version that has never been released. That's a spirit for innovation! (current v{current}, latest release v{latest})"
-            ),
+            Self::Current(version) => vec![
+                StatusLine::new(Glyph::Ok)
+                    .text("You're already using the latest version of rift ")
+                    .value(version.to_string()),
+            ],
+            Self::Unreleased { current, latest } => vec![
+                StatusLine::new(Glyph::Idle)
+                    .text("rift ")
+                    .value(format!("v{current}"))
+                    .text(" is newer than the latest release ")
+                    .value(format!("v{latest}"))
+                    .text("; nothing was replaced."),
+            ],
             Self::Updated { from, to, cleanup } => {
-                write!(formatter, "✅ Updated Rift from v{from} to v{to}.")?;
+                let mut lines = Vec::new();
                 match cleanup {
-                    OldBinaryCleanup::Unnecessary => Ok(()),
-                    OldBinaryCleanup::Scheduled { .. } => formatter.write_str(
-                        " Rift will automatically clean up the old binary after the update.",
+                    OldBinaryCleanup::Unnecessary => {}
+                    OldBinaryCleanup::Scheduled { pid } => lines.push(
+                        StatusLine::new(Glyph::Clean)
+                            .text("process ")
+                            .value(pid.to_string())
+                            .text(" removes the old binary once this one exits"),
                     ),
-                    OldBinaryCleanup::Remaining(path) => write!(
-                        formatter,
-                        " We were not able to clean up the old binary, please check {}.",
-                        path.display()
+                    OldBinaryCleanup::Remaining(path) => lines.push(
+                        StatusLine::new(Glyph::Warn)
+                            .text("the old binary could not be removed; delete ")
+                            .value(path.display().to_string()),
                     ),
                 }
+                lines.push(
+                    StatusLine::new(Glyph::Ok)
+                        .text("Updated Rift from ")
+                        .value(format!("v{from}"))
+                        .text(" to ")
+                        .value(format!("v{to}"))
+                        .text("."),
+                );
+                lines
             }
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        match self {
+            Self::Current(version) => {
+                serde_json::json!({ "outcome": "current", "version": version.to_string() })
+            }
+            Self::Unreleased { current, latest } => serde_json::json!({
+                "outcome": "unreleased",
+                "current": current.to_string(),
+                "latest": latest.to_string(),
+            }),
+            Self::Updated { from, to, cleanup } => serde_json::json!({
+                "outcome": "updated",
+                "from": from.to_string(),
+                "to": to.to_string(),
+                "cleanup": match cleanup {
+                    OldBinaryCleanup::Unnecessary => serde_json::json!({ "outcome": "unnecessary" }),
+                    OldBinaryCleanup::Scheduled { pid } => {
+                        serde_json::json!({ "outcome": "scheduled", "pid": pid })
+                    }
+                    OldBinaryCleanup::Remaining(path) => {
+                        serde_json::json!({ "outcome": "remaining", "path": path })
+                    }
+                },
+            }),
         }
     }
 }
@@ -262,7 +308,7 @@ struct AtomicPublisher;
 /// Windows replacement may leave sibling files that the next `rift update`
 /// run removes or reports. The stage line the drop interrupts stays on
 /// stderr as it was last drawn.
-pub(super) async fn update() -> Result<UpdateOutcome, RiftError> {
+pub(super) async fn update(output: &Output) -> Result<UpdateOutcome, RiftError> {
     let current = std::env::current_exe().map_err(|source| {
         let invoked_as = std::env::args_os().next().map_or_else(
             || "rift".to_owned(),
@@ -287,7 +333,7 @@ pub(super) async fn update() -> Result<UpdateOutcome, RiftError> {
         &AtomicPublisher,
         &current,
         current_version,
-        &TerminalProgress::new(),
+        &TerminalProgress::new(*output),
     )
     .await
 }
@@ -1328,27 +1374,40 @@ mod tests {
 
     #[test]
     fn outcomes_and_errors_expose_stable_user_messages() {
+        use crate::style::{OutputStyle, Report as _};
+
+        let printed = |outcome: &UpdateOutcome| {
+            outcome
+                .lines(OutputStyle::plain())
+                .iter()
+                .map(|line| line.render(OutputStyle::plain()))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            UpdateOutcome::Current(version("0.0.2")).to_string(),
-            "You're already using the latest version of rift 0.0.2 🎉"
+            printed(&UpdateOutcome::Current(version("0.0.2"))),
+            ["✅ You're already using the latest version of rift 0.0.2"]
         );
         assert_eq!(
-            UpdateOutcome::Unreleased {
+            printed(&UpdateOutcome::Unreleased {
                 current: version("0.0.3"),
                 latest: version("0.0.2"),
-            }
-            .to_string(),
-            "🧪 You're running a rift version that has never been released. That's a spirit for innovation! (current v0.0.3, latest release v0.0.2)"
+            }),
+            ["💤 rift v0.0.3 is newer than the latest release v0.0.2; nothing was replaced."]
         );
-        for (cleanup, suffix) in [
-            (OldBinaryCleanup::Unnecessary, String::new()),
+        for (cleanup, before) in [
+            (OldBinaryCleanup::Unnecessary, Vec::new()),
             (
                 OldBinaryCleanup::Scheduled { pid: 7 },
-                " Rift will automatically clean up the old binary after the update.".to_owned(),
+                vec!["🧹 process 7 removes the old binary once this one exits".to_owned()],
             ),
             (
-                OldBinaryCleanup::Remaining(std::path::PathBuf::from("/opt/rift/.rift-update-old.exe")),
-                " We were not able to clean up the old binary, please check /opt/rift/.rift-update-old.exe.".to_owned(),
+                OldBinaryCleanup::Remaining(std::path::PathBuf::from(
+                    "/opt/rift/.rift-update-old.exe",
+                )),
+                vec![
+                    "🚨 the old binary could not be removed; delete /opt/rift/.rift-update-old.exe"
+                        .to_owned(),
+                ],
             ),
         ] {
             let outcome = UpdateOutcome::Updated {
@@ -1356,11 +1415,15 @@ mod tests {
                 to: version("0.0.2"),
                 cleanup,
             };
-            assert_eq!(
-                outcome.to_string(),
-                format!("✅ Updated Rift from v0.0.1 to v0.0.2.{suffix}")
-            );
+            let mut expected = before;
+            expected.push("✅ Updated Rift from v0.0.1 to v0.0.2.".to_owned());
+            assert_eq!(printed(&outcome), expected);
+            assert!(outcome.json().to_string().is_ascii());
         }
+        assert_eq!(
+            UpdateOutcome::Current(version("0.0.2")).json(),
+            serde_json::json!({ "outcome": "current", "version": "0.0.2" })
+        );
         assert!(super::error_for_test().source().is_some());
     }
 

@@ -17,6 +17,8 @@ autotests = false
 workspace = true
 
 [dependencies]
+anstream.workspace = true
+anstyle.workspace = true
 digest-io.workspace = true
 data-encoding.workspace = true
 clap.workspace = true
@@ -45,6 +47,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tokio-util.workspace = true
 toml_edit.workspace = true
+unicode-width.workspace = true
 waitpid-any.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -70,7 +73,6 @@ rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 rusqlite.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "test-util"] }
-unicode-width.workspace = true
 ty_vendored = { git = "https://github.com/astral-sh/ruff", rev = "fde7c6debc8ab1507d1e2bd74e5d8d8c394acef1" }
 
 [[test]]

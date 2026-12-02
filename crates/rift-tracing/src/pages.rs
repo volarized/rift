@@ -6,6 +6,8 @@ use std::path::Path;
 
 /// Bytes of the header at the start of every `SQLite` database file.
 const FILE_HEADER_BYTES: usize = 100;
+/// Header offset of the page size in bytes, 2 bytes; the value 1 stands for 65,536.
+const HEADER_PAGE_SIZE: usize = 16;
 /// Header offset of the file change counter, 4 bytes.
 const HEADER_CHANGE_COUNTER: usize = 24;
 /// Header offset of the database size in pages, 4 bytes.
@@ -33,6 +35,8 @@ pub struct PageCounts {
     pages: u32,
     /// The pages on the freelist.
     free: u32,
+    /// Bytes of one page.
+    page_size: u32,
 }
 
 impl PageCounts {
@@ -55,9 +59,15 @@ impl PageCounts {
         let pages = header_integer(header, HEADER_PAGE_COUNT);
         let validated = header_integer(header, HEADER_CHANGE_COUNTER)
             == header_integer(header, HEADER_VALID_FOR);
+        let page_size =
+            match u16::from_be_bytes([header[HEADER_PAGE_SIZE], header[HEADER_PAGE_SIZE + 1]]) {
+                1 => 65_536,
+                size => u32::from(size),
+            };
         (pages != 0 && validated).then(|| Self {
             pages,
             free: header_integer(header, HEADER_FREELIST_COUNT),
+            page_size,
         })
     }
 
@@ -71,6 +81,13 @@ impl PageCounts {
     #[must_use]
     pub const fn free(self) -> u32 {
         self.free
+    }
+
+    /// Bytes the freelist pages hold: space the file keeps without data in it, which a
+    /// vacuum returns to the file system.
+    #[must_use]
+    pub fn free_bytes(self) -> u64 {
+        u64::from(self.free) * u64::from(self.page_size)
     }
 }
 
@@ -99,11 +116,13 @@ mod tests {
             header[28..32].copy_from_slice(&pages.to_be_bytes());
             header[36..40].copy_from_slice(&free.to_be_bytes());
             header[92..96].copy_from_slice(&valid_for.to_be_bytes());
+            header[16..18].copy_from_slice(&4_096_u16.to_be_bytes());
             header
         };
         let counts =
             PageCounts::from_header(&header(9, 2, 5, 5)).expect("a validated header answers");
         assert_eq!((counts.used(), counts.free()), (7, 2));
+        assert_eq!(counts.free_bytes(), 8_192);
         assert_eq!(PageCounts::from_header(&header(9, 2, 5, 4)), None);
         assert_eq!(PageCounts::from_header(&header(0, 0, 5, 5)), None);
     }

@@ -5,9 +5,11 @@
 mod config_cli;
 mod end_to_end;
 mod feedback_manifest;
+mod index_cli;
 mod install_cli;
 mod logs_cli;
 mod mcp_proxy;
+mod output_cli;
 mod server_cli;
 mod steer_cli;
 mod update_cli;

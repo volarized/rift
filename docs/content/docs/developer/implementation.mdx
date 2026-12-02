@@ -1073,6 +1073,12 @@ one reading and the last owner removes it. A global client slot retains at most 
 Independent owners with identical labels contribute to one sum per collection. Expiry stops
 reuse but leaves the retained entry counted until replacement, clearing, or drop.
 
+`rift index sync` counts what it publishes: `index.symbols` and `index.edges` once the source
+analysis is ready, `index.pages` once the documentation pages are written, and
+`history.revisions` for each Git revision it analyzes and writes. The command reads these
+counters in its own process every 100 ms and shows them on its stage lines, so the terminal and
+an OTLP collector read one instrument.
+
 The Tokio readings load the counters of Tokio's stable `RuntimeMetrics` for the runtime that
 installed the subscriber: `tokio.runtime.worker.count`, `tokio.runtime.task.count`,
 `tokio.runtime.global_queue.length`, and the cumulative `tokio.runtime.worker.busy.time` and

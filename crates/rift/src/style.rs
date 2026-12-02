@@ -1,0 +1,1040 @@
+//! The one output layer every status line of the CLI goes through.
+//!
+//! A line is data: a [`Glyph`] naming the kind of step, then spans of text that each carry
+//! an optional color [`Role`]. [`OutputStyle`] decides, per stream, whether color, glyphs,
+//! and in-place redraws apply, and [`Output`] writes the rendered bytes through `anstream`.
+//! The glyph set and the roles are closed: a command adds lines, never a glyph or a style.
+
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io::{self, IsTerminal as _, Write as _};
+
+use anstyle::{AnsiColor, Style};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+
+/// Redraw interval of a spinner standing for a running stage.
+pub(crate) const SPINNER_TICK: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// When color applies, as `--color` spells it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum ColorChoice {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+/// What shape a command's answer takes on stdout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Format {
+    /// Status lines for an operator.
+    #[default]
+    Human,
+    /// Exactly one JSON document.
+    Json,
+}
+
+/// How much a command prints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Verbosity {
+    /// The outcome's last line and errors only.
+    Quiet,
+    #[default]
+    Normal,
+    /// Detail lines the outcome carries.
+    Verbose,
+}
+
+/// One of the two process streams a line goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// What one stream shows: color, glyphs, redraws, format, and verbosity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent switches one stream decides once"
+)]
+pub(crate) struct OutputStyle {
+    /// Whether spans carry ANSI styles.
+    pub(crate) color: bool,
+    /// Whether a line starts with its emoji; otherwise its plain tag.
+    pub(crate) glyphs: bool,
+    /// Whether an operator watches the stream: a terminal outside `CI`.
+    pub(crate) terminal: bool,
+    /// Whether running stages update their line in place.
+    pub(crate) redraw: bool,
+    pub(crate) format: Format,
+    pub(crate) verbosity: Verbosity,
+}
+
+impl OutputStyle {
+    /// A style with no color, emoji glyphs, and no redraws, as a pipe reads it.
+    #[cfg(test)]
+    pub(crate) const fn plain() -> Self {
+        Self {
+            color: false,
+            glyphs: true,
+            terminal: false,
+            redraw: false,
+            format: Format::Human,
+            verbosity: Verbosity::Normal,
+        }
+    }
+
+    /// Decides one stream's style from the flags, whether the stream is a terminal, the
+    /// platform, and the environment `lookup` answers.
+    ///
+    /// Color under `auto`: off when `NO_COLOR` is set and not empty, on when
+    /// `CLICOLOR_FORCE` is set and not empty, off when `CI` is set, otherwise on only on a
+    /// terminal. Glyphs stay on in a pipe and drop to their plain tag only where the
+    /// terminal cannot draw emoji (the rule `console` applies). Redraws need a terminal,
+    /// no `CI`, and a `TERM` other than `dumb`. `--json` turns all three off.
+    pub(crate) fn decide(
+        choice: ColorChoice,
+        format: Format,
+        verbosity: Verbosity,
+        terminal: bool,
+        platform: Platform,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Self {
+        let set = |name: &str| lookup(name).is_some_and(|value| !value.is_empty());
+        let ci = lookup("CI").is_some();
+        let human = format == Format::Human;
+        let color = human
+            && match choice {
+                ColorChoice::Always => true,
+                ColorChoice::Never => false,
+                ColorChoice::Auto => {
+                    !set("NO_COLOR") && (set("CLICOLOR_FORCE") || (!ci && terminal))
+                }
+            };
+        let watched = human && terminal && !ci;
+        let redraw = watched && lookup("TERM").is_none_or(|term| term != "dumb");
+        Self {
+            color,
+            glyphs: human && platform.draws_emoji(&lookup),
+            terminal: watched,
+            redraw,
+            format,
+            verbosity,
+        }
+    }
+
+    /// Decides the style of `stream` in this process.
+    pub(crate) fn of_process(
+        choice: ColorChoice,
+        format: Format,
+        verbosity: Verbosity,
+        stream: Stream,
+    ) -> Self {
+        let terminal = match stream {
+            Stream::Stdout => io::stdout().is_terminal(),
+            Stream::Stderr => io::stderr().is_terminal(),
+        };
+        Self::decide(
+            choice,
+            format,
+            verbosity,
+            terminal,
+            Platform::CURRENT,
+            |name| std::env::var_os(name),
+        )
+    }
+}
+
+/// The operating system whose terminal rule decides whether emoji draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Platform {
+    MacOs,
+    Windows,
+    Other,
+}
+
+impl Platform {
+    /// The platform this process was built for.
+    pub(crate) const CURRENT: Self = if cfg!(target_os = "macos") {
+        Self::MacOs
+    } else if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Other
+    };
+
+    /// Whether the terminal draws emoji: always on macOS, under Windows Terminal
+    /// (`WT_SESSION`) on Windows, and with a UTF-8 `LANG` elsewhere, the rule `console`
+    /// 0.16 applies.
+    fn draws_emoji(self, lookup: &impl Fn(&str) -> Option<OsString>) -> bool {
+        match self {
+            Self::MacOs => true,
+            Self::Windows => lookup("WT_SESSION").is_some(),
+            Self::Other => lookup("LANG").is_some_and(|lang| {
+                lang.to_string_lossy()
+                    .to_ascii_uppercase()
+                    .ends_with("UTF-8")
+            }),
+        }
+    }
+}
+
+/// The glyph a status line starts with, naming the kind of step.
+///
+/// Every glyph is one code point two columns wide: a glyph built with U+FE0F measures one
+/// column short on a line `indicatif` pads, and the redraw leaves a stale line behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Glyph {
+    Wait,
+    Info,
+    Data,
+    Get,
+    Check,
+    Write,
+    Clean,
+    Start,
+    Stop,
+    Idle,
+    Ok,
+    Warn,
+    Error,
+    Hint,
+}
+
+impl Glyph {
+    /// Every glyph, in the order of the vocabulary.
+    pub(crate) const ALL: [Self; 14] = [
+        Self::Wait,
+        Self::Info,
+        Self::Data,
+        Self::Get,
+        Self::Check,
+        Self::Write,
+        Self::Clean,
+        Self::Start,
+        Self::Stop,
+        Self::Idle,
+        Self::Ok,
+        Self::Warn,
+        Self::Error,
+        Self::Hint,
+    ];
+
+    /// The emoji drawn at the start of the line.
+    pub(crate) const fn emoji(self) -> char {
+        match self {
+            Self::Wait => '⏳',
+            Self::Info => '🔍',
+            Self::Data => '📦',
+            Self::Get => '📥',
+            Self::Check => '🔐',
+            Self::Write => '✨',
+            Self::Clean => '🧹',
+            Self::Start => '🚀',
+            Self::Stop => '🛑',
+            Self::Idle => '💤',
+            Self::Ok => '✅',
+            Self::Warn => '🚨',
+            Self::Error => '❌',
+            Self::Hint => '💡',
+        }
+    }
+
+    /// The glyph's name, also its plain tag between brackets.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Wait => "wait",
+            Self::Info => "info",
+            Self::Data => "data",
+            Self::Get => "get",
+            Self::Check => "check",
+            Self::Write => "write",
+            Self::Clean => "clean",
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Idle => "idle",
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Hint => "hint",
+        }
+    }
+
+    /// What a line starting with this glyph reports.
+    pub(crate) const fn meaning(self) -> &'static str {
+        match self {
+            Self::Wait => "waiting on work in progress",
+            Self::Info => "read-only inspection",
+            Self::Data => "index or archive content being built or unpacked",
+            Self::Get => "bytes arriving over the network",
+            Self::Check => "verification",
+            Self::Write => "a file was created or rewritten",
+            Self::Clean => "something was removed or folded away",
+            Self::Start => "a process was started and now runs",
+            Self::Stop => "a process was stopped",
+            Self::Idle => "nothing to do, nothing running",
+            Self::Ok => "the command reached the state it was asked for",
+            Self::Warn => "warning: the command continues",
+            Self::Error => "the command failed",
+            Self::Hint => "a next step the operator can run",
+        }
+    }
+
+    /// The role text after this glyph takes when a span names none.
+    const fn text_role(self) -> Option<Role> {
+        match self {
+            Self::Ok => Some(Role::Success),
+            Self::Warn => Some(Role::Warning),
+            Self::Hint => Some(Role::Muted),
+            _ => None,
+        }
+    }
+}
+
+/// The glyph leading each top-level command's description in `--help`, a vocabulary of its
+/// own: one glyph per command, each one code point two columns wide.
+pub(crate) const HELP_GLYPHS: [(&str, char); 7] = [
+    ("config", '🔧'),
+    ("mcp", '🔌'),
+    ("index", '📚'),
+    ("server", '🌐'),
+    ("update", '🆕'),
+    ("install", '🧩'),
+    ("steer", '🧭'),
+];
+
+/// The styles of `--help`: section headings bold, literals in the command role, and
+/// placeholders muted.
+pub(crate) const fn help_styles() -> clap::builder::Styles {
+    clap::builder::Styles::styled()
+        .header(Style::new().bold())
+        .usage(Style::new().bold())
+        .literal(Role::Command.style())
+        .placeholder(Role::Muted.style())
+}
+
+/// The color role of a span. The layer maps a role to one ANSI style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Success,
+    Failure,
+    Warning,
+    Value,
+    Command,
+    Muted,
+}
+
+impl Role {
+    /// Every role, in the order of the vocabulary.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Success,
+        Self::Failure,
+        Self::Warning,
+        Self::Value,
+        Self::Command,
+        Self::Muted,
+    ];
+
+    /// The role's name.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Warning => "warning",
+            Self::Value => "value",
+            Self::Command => "command",
+            Self::Muted => "muted",
+        }
+    }
+
+    /// The ANSI style a span with this role carries.
+    pub(crate) const fn style(self) -> Style {
+        match self {
+            Self::Success => AnsiColor::Green.on_default(),
+            Self::Failure => AnsiColor::Red.on_default().bold(),
+            Self::Warning => AnsiColor::Yellow.on_default(),
+            Self::Value => Style::new().bold(),
+            Self::Command => AnsiColor::Cyan.on_default(),
+            Self::Muted => Style::new().dimmed(),
+        }
+    }
+}
+
+/// One run of text with an optional color role.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub(crate) text: String,
+    pub(crate) role: Option<Role>,
+}
+
+/// One status line: an optional glyph, then spans.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StatusLine {
+    glyph: Option<Glyph>,
+    spans: Vec<Span>,
+}
+
+impl StatusLine {
+    /// A line led by `glyph`.
+    pub(crate) fn new(glyph: Glyph) -> Self {
+        Self {
+            glyph: Some(glyph),
+            spans: Vec::new(),
+        }
+    }
+
+    /// A line with no glyph, such as a table row or a detail line.
+    pub(crate) fn bare() -> Self {
+        Self::default()
+    }
+
+    /// Appends text in the role the glyph gives its text.
+    #[must_use]
+    pub(crate) fn text(self, text: impl Into<String>) -> Self {
+        let role = self.glyph.and_then(Glyph::text_role);
+        self.span(text, role)
+    }
+
+    /// Appends one value the line reports: an address, pid, path, count, or version.
+    #[must_use]
+    pub(crate) fn value(self, text: impl Into<String>) -> Self {
+        self.span(text, Some(Role::Value))
+    }
+
+    /// Appends a command the operator can copy.
+    #[must_use]
+    pub(crate) fn command(self, text: impl Into<String>) -> Self {
+        self.span(text, Some(Role::Command))
+    }
+
+    /// Appends text in `role`.
+    #[must_use]
+    pub(crate) fn styled(self, role: Role, text: impl Into<String>) -> Self {
+        self.span(text, Some(role))
+    }
+
+    /// Appends text with no role.
+    #[must_use]
+    pub(crate) fn plain(self, text: impl Into<String>) -> Self {
+        self.span(text, None)
+    }
+
+    fn span(mut self, text: impl Into<String>, role: Option<Role>) -> Self {
+        let text = text.into();
+        if !text.is_empty() {
+            self.spans.push(Span { text, role });
+        }
+        self
+    }
+
+    /// The glyph leading the line, if any.
+    pub(crate) const fn glyph(&self) -> Option<Glyph> {
+        self.glyph
+    }
+
+    /// The line's spans, without the glyph.
+    pub(crate) fn spans(&self) -> &[Span] {
+        &self.spans
+    }
+
+    /// The line's text without glyph or style.
+    pub(crate) fn words(&self) -> String {
+        self.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    /// The line as `style` shows it, without a line ending.
+    pub(crate) fn render(&self, style: OutputStyle) -> String {
+        let mut rendered = String::new();
+        if let Some(glyph) = self.glyph {
+            if style.glyphs {
+                rendered.push(glyph.emoji());
+            } else {
+                let _ = write!(rendered, "[{}]", glyph.name());
+            }
+            rendered.push(' ');
+        }
+        for span in &self.spans {
+            match span.role.filter(|_| style.color) {
+                Some(role) => {
+                    let ansi = role.style();
+                    let _ = write!(rendered, "{ansi}{}{ansi:#}", span.text);
+                }
+                None => rendered.push_str(&span.text),
+            }
+        }
+        rendered
+    }
+}
+
+/// A completed command's outcome, as status lines and as the `--json` document.
+pub(crate) trait Report {
+    /// The outcome's stdout lines as `style` shows them. `--quiet` prints the last one led
+    /// by a glyph other than the hint glyph.
+    fn lines(&self, style: OutputStyle) -> Vec<StatusLine>;
+
+    /// Lines `--verbose` adds after the outcome: facts the outcome carries that its lines
+    /// leave out.
+    fn details(&self) -> Vec<StatusLine> {
+        Vec::new()
+    }
+
+    /// The outcome as the `--json` document, without its `command` field: an object
+    /// whose `outcome` member names the variant in snake case.
+    fn json(&self) -> serde_json::Value;
+}
+
+/// Writes rendered lines to stdout and stderr, each with its own style.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Output {
+    pub(crate) stdout: OutputStyle,
+    pub(crate) stderr: OutputStyle,
+}
+
+impl Output {
+    /// The output of this process for the given flags.
+    pub(crate) fn of_process(choice: ColorChoice, format: Format, verbosity: Verbosity) -> Self {
+        Self {
+            stdout: OutputStyle::of_process(choice, format, verbosity, Stream::Stdout),
+            stderr: OutputStyle::of_process(choice, format, verbosity, Stream::Stderr),
+        }
+    }
+
+    /// An output with no color and no redraws on either stream, as a pipe reads it.
+    #[cfg(test)]
+    pub(crate) const fn plain() -> Self {
+        Self {
+            stdout: OutputStyle::plain(),
+            stderr: OutputStyle::plain(),
+        }
+    }
+
+    /// The style of `stream`.
+    pub(crate) const fn style(&self, stream: Stream) -> OutputStyle {
+        match stream {
+            Stream::Stdout => self.stdout,
+            Stream::Stderr => self.stderr,
+        }
+    }
+
+    /// Writes `lines` to `stream`, each rendered in that stream's style.
+    pub(crate) fn write(&self, stream: Stream, lines: &[StatusLine]) {
+        self.write_text(stream, &rendered(lines, self.style(stream)));
+    }
+
+    /// Writes a completed command's outcome on stdout: one JSON document whose first
+    /// member is `command`, or the outcome's lines, only the last one under `--quiet`.
+    pub(crate) fn report(&self, command: &str, outcome: &dyn Report) {
+        match self.stdout.format {
+            Format::Json => {
+                let mut document = serde_json::Map::new();
+                document.insert("command".to_owned(), command.into());
+                if let serde_json::Value::Object(fields) = outcome.json() {
+                    document.extend(fields);
+                }
+                let document = serde_json::Value::Object(document);
+                self.write_text(Stream::Stdout, &format!("{document}\n"));
+            }
+            Format::Human => {
+                let mut lines = outcome.lines(self.stdout);
+                match self.stdout.verbosity {
+                    Verbosity::Quiet => lines = quiet(lines),
+                    Verbosity::Verbose => lines.extend(outcome.details()),
+                    Verbosity::Normal => {}
+                }
+                self.write(Stream::Stdout, &lines);
+            }
+        }
+    }
+
+    /// Draws `line` with a spinner after it on stderr until the returned [`Spinner`] drops,
+    /// which clears it. Draws nothing where stderr cannot redraw, under `--quiet`, or under
+    /// `--json`.
+    pub(crate) fn spinner(&self, line: &StatusLine) -> Spinner {
+        if !self.stderr.redraw || self.stderr.verbosity == Verbosity::Quiet {
+            return Spinner { drawn: None };
+        }
+        let drawn = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr())
+            .with_style(
+                ProgressStyle::with_template("{msg} {spinner}")
+                    .unwrap_or_else(|_| ProgressStyle::default_spinner()),
+            )
+            .with_message(line.render(self.stderr));
+        drawn.enable_steady_tick(SPINNER_TICK);
+        Spinner { drawn: Some(drawn) }
+    }
+
+    /// Writes `text` to `stream` as is; ANSI bytes are stripped when color is off.
+    pub(crate) fn write_text(&self, stream: Stream, text: &str) {
+        let choice = if self.style(stream).color {
+            anstream::ColorChoice::Always
+        } else {
+            anstream::ColorChoice::Never
+        };
+        // A closed stream has no reader left to tell.
+        let _ = match stream {
+            Stream::Stdout => {
+                let mut writer = anstream::AutoStream::new(io::stdout().lock(), choice);
+                writer
+                    .write_all(text.as_bytes())
+                    .and_then(|()| writer.flush())
+            }
+            Stream::Stderr => {
+                let mut writer = anstream::AutoStream::new(io::stderr().lock(), choice);
+                writer
+                    .write_all(text.as_bytes())
+                    .and_then(|()| writer.flush())
+            }
+        };
+    }
+}
+
+/// A spinner line on stderr, cleared when dropped.
+#[derive(Debug)]
+pub(crate) struct Spinner {
+    drawn: Option<ProgressBar>,
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        if let Some(drawn) = self.drawn.take() {
+            drawn.finish_and_clear();
+        }
+    }
+}
+
+/// A size on disk or in memory: megabytes with two decimals below one megabyte, then
+/// decimal units with one decimal, as `rift index info` has always shown sizes.
+pub(crate) fn size(bytes: u64) -> String {
+    const BYTES_PER_MB: u64 = 1_000_000;
+    if bytes >= BYTES_PER_MB {
+        return crate::progress::rendered_bytes(bytes);
+    }
+    let hundredths = bytes / (BYTES_PER_MB / 100);
+    format!("0.{hundredths:02} MB")
+}
+
+/// Rows of padded columns under a muted header, with no box drawing.
+#[derive(Debug, Default)]
+pub(crate) struct Table {
+    header: Vec<&'static str>,
+    right: Vec<bool>,
+    rows: Vec<Vec<Span>>,
+}
+
+impl Table {
+    /// A table with one column per `(name, right_aligned)` pair.
+    pub(crate) fn new(columns: &[(&'static str, bool)]) -> Self {
+        Self {
+            header: columns.iter().map(|(name, _)| *name).collect(),
+            right: columns.iter().map(|(_, right)| *right).collect(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// Appends one row; a cell is text with an optional role.
+    pub(crate) fn row(&mut self, cells: Vec<(String, Option<Role>)>) {
+        self.rows.push(
+            cells
+                .into_iter()
+                .map(|(text, role)| Span { text, role })
+                .collect(),
+        );
+    }
+
+    /// The header line, then one line per row, each column padded to its widest cell.
+    pub(crate) fn lines(&self) -> Vec<StatusLine> {
+        use unicode_width::UnicodeWidthStr as _;
+
+        // A row may hold more cells than the header names; its extra columns have no
+        // header and align left.
+        let columns = self
+            .rows
+            .iter()
+            .map(Vec::len)
+            .chain([self.header.len()])
+            .max()
+            .unwrap_or(0);
+        let mut widths = vec![0; columns];
+        for (column, name) in self.header.iter().enumerate() {
+            widths[column] = name.width();
+        }
+        for row in &self.rows {
+            for (column, cell) in row.iter().enumerate() {
+                widths[column] = widths[column].max(cell.text.width());
+            }
+        }
+        // A line's last cell carries no trailing fill.
+        let pad = |column: usize, text: &str, last: usize| {
+            let fill = " ".repeat(widths[column].saturating_sub(text.width()));
+            let right = self.right.get(column).copied().unwrap_or(false);
+            match (right, column == last) {
+                (true, _) => format!("{fill}{text}"),
+                (false, true) => text.to_owned(),
+                (false, false) => format!("{text}{fill}"),
+            }
+        };
+        let mut header = StatusLine::bare();
+        for (column, name) in self.header.iter().enumerate() {
+            if column > 0 {
+                header = header.plain("  ");
+            }
+            header = header.styled(Role::Muted, pad(column, name, self.header.len() - 1));
+        }
+        let mut lines = vec![header];
+        for row in &self.rows {
+            let mut line = StatusLine::bare();
+            for (column, cell) in row.iter().enumerate() {
+                if column > 0 {
+                    line = line.plain("  ");
+                }
+                line = line.span(pad(column, &cell.text, row.len() - 1), cell.role);
+            }
+            lines.push(line);
+        }
+        lines
+    }
+}
+
+/// The prefix of a stage line written where spinners cannot run, so a log of the run reads
+/// in order: `[rift][12:04:31] `.
+pub(crate) fn log_prefix() -> String {
+    let now = jiff::Zoned::now();
+    format!("[rift][{}] ", now.strftime("%H:%M:%S"))
+}
+
+/// `lines` as `style` shows them, each ended by a newline.
+pub(crate) fn rendered(lines: &[StatusLine], style: OutputStyle) -> String {
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&line.render(style));
+        text.push('\n');
+    }
+    text
+}
+
+/// The one line `--quiet` keeps: the last line led by a glyph other than the hint glyph, or
+/// the last line with text when no line carries a glyph.
+fn quiet(lines: Vec<StatusLine>) -> Vec<StatusLine> {
+    let outcome = lines
+        .iter()
+        .rposition(|line| line.glyph().is_some_and(|glyph| glyph != Glyph::Hint))
+        .or_else(|| lines.iter().rposition(|line| !line.spans.is_empty()));
+    outcome
+        .and_then(|index| lines.into_iter().nth(index))
+        .into_iter()
+        .collect()
+}
+
+/// A count with a comma between each group of three digits, as a terminal shows it.
+pub(crate) fn thousands(count: u64) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    use unicode_width::UnicodeWidthChar as _;
+
+    use super::{
+        ColorChoice, Format, Glyph, OutputStyle, Platform, Role, StatusLine, Verbosity, thousands,
+    };
+
+    /// The environment of one decision, as name and value pairs.
+    fn environment(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let map: HashMap<String, OsString> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
+    /// One decision on a platform whose glyph rule reads `LANG`, whatever this test runs on.
+    fn decide(choice: ColorChoice, terminal: bool, pairs: &[(&str, &str)]) -> OutputStyle {
+        decide_on(Platform::Other, choice, terminal, pairs)
+    }
+
+    fn decide_on(
+        platform: Platform,
+        choice: ColorChoice,
+        terminal: bool,
+        pairs: &[(&str, &str)],
+    ) -> OutputStyle {
+        OutputStyle::decide(
+            choice,
+            Format::Human,
+            Verbosity::Normal,
+            terminal,
+            platform,
+            environment(pairs),
+        )
+    }
+
+    #[test]
+    fn every_glyph_is_one_code_point_two_columns_wide() {
+        for glyph in Glyph::ALL {
+            let emoji = glyph.emoji();
+            assert_eq!(emoji.len_utf8(), emoji.to_string().len());
+            assert_eq!(emoji.width(), Some(2), "{glyph:?}");
+            assert_ne!(emoji, '\u{FE0F}');
+        }
+        let names: std::collections::BTreeSet<_> = Glyph::ALL.map(Glyph::name).into();
+        assert_eq!(names.len(), Glyph::ALL.len(), "one name per glyph");
+    }
+
+    #[test]
+    fn each_role_maps_to_its_ansi_bytes() {
+        let rendered: Vec<(&str, String)> = Role::ALL
+            .iter()
+            .map(|role| (role.name(), role.style().render().to_string()))
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                ("success", "\u{1b}[32m".to_owned()),
+                ("failure", "\u{1b}[1m\u{1b}[31m".to_owned()),
+                ("warning", "\u{1b}[33m".to_owned()),
+                ("value", "\u{1b}[1m".to_owned()),
+                ("command", "\u{1b}[36m".to_owned()),
+                ("muted", "\u{1b}[2m".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_renders_its_glyph_roles_and_plain_form() {
+        let line = StatusLine::new(Glyph::Ok)
+            .text("rift server listening on ")
+            .value("127.0.0.1:41873");
+        let colored = OutputStyle {
+            color: true,
+            ..OutputStyle::plain()
+        };
+        assert_eq!(
+            line.render(colored),
+            "✅ \u{1b}[32mrift server listening on \u{1b}[0m\u{1b}[1m127.0.0.1:41873\u{1b}[0m"
+        );
+        assert_eq!(
+            line.render(OutputStyle::plain()),
+            "✅ rift server listening on 127.0.0.1:41873"
+        );
+        let tagged = OutputStyle {
+            glyphs: false,
+            ..OutputStyle::plain()
+        };
+        assert_eq!(
+            line.render(tagged),
+            "[ok] rift server listening on 127.0.0.1:41873"
+        );
+        assert_eq!(line.words(), "rift server listening on 127.0.0.1:41873");
+    }
+
+    /// One row of the decision table: the choice, whether the stream is a terminal, the
+    /// environment, then the expected color and redraw.
+    type Case<'pair> = (ColorChoice, bool, Vec<(&'pair str, &'pair str)>, bool, bool);
+
+    #[test]
+    fn the_decision_table_follows_the_stream_and_the_environment() {
+        let utf8 = ("LANG", "en_US.UTF-8");
+        // (choice, terminal, environment) -> (color, redraw)
+        let cases: [Case<'_>; 10] = [
+            (ColorChoice::Auto, true, vec![utf8], true, true),
+            (ColorChoice::Auto, false, vec![utf8], false, false),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![utf8, ("NO_COLOR", "1")],
+                false,
+                true,
+            ),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![utf8, ("NO_COLOR", "")],
+                true,
+                true,
+            ),
+            (
+                ColorChoice::Auto,
+                false,
+                vec![utf8, ("CLICOLOR_FORCE", "1")],
+                true,
+                false,
+            ),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![utf8, ("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")],
+                false,
+                true,
+            ),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![utf8, ("CI", "true")],
+                false,
+                false,
+            ),
+            (
+                ColorChoice::Always,
+                false,
+                vec![utf8, ("NO_COLOR", "1")],
+                true,
+                false,
+            ),
+            (
+                ColorChoice::Never,
+                true,
+                vec![utf8, ("CLICOLOR_FORCE", "1")],
+                false,
+                true,
+            ),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![utf8, ("TERM", "dumb")],
+                true,
+                false,
+            ),
+        ];
+        for (choice, terminal, pairs, color, redraw) in cases {
+            let style = decide(choice, terminal, &pairs);
+            assert_eq!(
+                (style.color, style.redraw),
+                (color, redraw),
+                "{choice:?} terminal={terminal} {pairs:?}"
+            );
+            assert!(style.glyphs, "glyphs stay in every human output: {pairs:?}");
+        }
+    }
+
+    #[test]
+    fn json_turns_color_glyphs_and_redraws_off() {
+        let style = OutputStyle::decide(
+            ColorChoice::Always,
+            Format::Json,
+            Verbosity::Normal,
+            true,
+            Platform::Other,
+            environment(&[("LANG", "en_US.UTF-8")]),
+        );
+        assert!(!style.color && !style.glyphs && !style.redraw);
+    }
+
+    #[test]
+    fn glyphs_follow_the_terminal_rule_of_each_platform() {
+        let glyphs = |platform, pairs: &[(&str, &str)]| {
+            decide_on(platform, ColorChoice::Auto, true, pairs).glyphs
+        };
+        assert!(!glyphs(Platform::Other, &[]));
+        assert!(!glyphs(Platform::Other, &[("LANG", "C")]));
+        assert!(glyphs(Platform::Other, &[("LANG", "C.utf-8")]));
+        assert!(glyphs(Platform::MacOs, &[]));
+        assert!(!glyphs(Platform::Windows, &[("LANG", "en_US.UTF-8")]));
+        assert!(glyphs(Platform::Windows, &[("WT_SESSION", "1")]));
+    }
+
+    #[test]
+    fn quiet_keeps_the_last_outcome_line_and_never_the_hint() {
+        let lines = vec![
+            StatusLine::new(Glyph::Idle).text("no rift server is running for this workspace"),
+            StatusLine::new(Glyph::Hint).command("rift server start"),
+            StatusLine::bare(),
+        ];
+        let kept = super::quiet(lines);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].glyph(), Some(Glyph::Idle));
+        let bare = super::quiet(vec![
+            StatusLine::bare().plain("first"),
+            StatusLine::bare().plain("last"),
+            StatusLine::bare(),
+        ]);
+        assert_eq!(bare[0].words(), "last");
+        assert!(super::quiet(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_table_pads_columns_under_a_muted_header() {
+        let mut table = super::Table::new(&[("WORKTREE", false), ("SIZE", true), ("SYNC", false)]);
+        table.row(vec![
+            ("/home/dev/project".to_owned(), None),
+            ("9.8 MB".to_owned(), None),
+            ("idle".to_owned(), None),
+        ]);
+        table.row(vec![
+            ("/a".to_owned(), None),
+            ("412.6 MB".to_owned(), None),
+            ("syncing".to_owned(), Some(Role::Warning)),
+        ]);
+        let plain: Vec<String> = table
+            .lines()
+            .iter()
+            .map(|line| line.render(OutputStyle::plain()))
+            .collect();
+        assert_eq!(
+            plain,
+            [
+                "WORKTREE               SIZE  SYNC",
+                "/home/dev/project    9.8 MB  idle",
+                "/a                 412.6 MB  syncing",
+            ]
+        );
+        assert_eq!(table.lines()[0].spans()[0].role, Some(Role::Muted));
+    }
+
+    #[test]
+    fn a_row_longer_than_the_header_keeps_its_extra_cells() {
+        let mut table = super::Table::new(&[("NAME", false)]);
+        table.row(vec![
+            ("a".to_owned(), None),
+            ("extra".to_owned(), None),
+            ("tail".to_owned(), Some(Role::Muted)),
+        ]);
+        table.row(vec![("longer name".to_owned(), None)]);
+        let plain: Vec<String> = table
+            .lines()
+            .iter()
+            .map(|line| line.render(OutputStyle::plain()))
+            .collect();
+        assert_eq!(plain, ["NAME", "a            extra  tail", "longer name"]);
+    }
+
+    #[test]
+    fn sizes_use_megabytes_or_larger_units() {
+        assert_eq!(super::size(0), "0.00 MB");
+        assert_eq!(super::size(123_456), "0.12 MB");
+        assert_eq!(super::size(12_000_000), "12 MB");
+        assert_eq!(super::size(412_600_000), "412.6 MB");
+        assert_eq!(super::size(3_100_000_000), "3.1 GB");
+    }
+
+    #[test]
+    fn help_glyphs_are_one_code_point_two_columns_wide_and_distinct() {
+        let glyphs: std::collections::BTreeSet<char> =
+            super::HELP_GLYPHS.iter().map(|(_, glyph)| *glyph).collect();
+        assert_eq!(glyphs.len(), super::HELP_GLYPHS.len());
+        for glyph in glyphs {
+            assert_eq!(glyph.width(), Some(2), "{glyph}");
+            assert!(Glyph::ALL.iter().all(|status| status.emoji() != glyph));
+        }
+    }
+
+    #[test]
+    fn counts_group_thousands() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000), "1,000");
+        assert_eq!(thousands(18_234), "18,234");
+        assert_eq!(thousands(1_234_567), "1,234,567");
+    }
+}
