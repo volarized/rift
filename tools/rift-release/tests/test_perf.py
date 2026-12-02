@@ -91,6 +91,7 @@ def test_stage_table_keeps_parent_child_and_identical_capture_scopes_separate() 
     stages = [
         span("RebuildRequest::change_set_with_records", 0.01, 0.10),
         span("documentation.collect", 0.3, 0.8),
+        span("documentation.collect", 9, 0.8, "request"),
         span("collect_documentation_incremental", 0.25, 0.7),
         span("index.symbol_documents", 0.001, 0.81),
         span("index.visible_digests", 0.002, 0.82),

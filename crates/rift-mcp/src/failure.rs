@@ -546,6 +546,11 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
         ),
         (
             Code::StorageFailure,
+            Retry::OperatorAction,
+            &["rift.index.workspace_revision_exhausted"],
+        ),
+        (
+            Code::StorageFailure,
             Retry::SameRequest,
             &[
                 "rift.core.configuration_unreadable",
@@ -555,7 +560,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.index.database_failed",
                 "rift.index.lexical_storage",
                 "rift.index.workspace_filesystem",
-                "rift.index.workspace_revision_exhausted",
                 "rift.mcp.election_storage_failed",
                 "rift.ranking.reader_failed",
                 "rift.server.read_storage",
@@ -855,6 +859,11 @@ mod tests {
             (
                 "rift.core.configuration_unreadable",
                 (Code::StorageFailure, Retry::SameRequest),
+            ),
+            // Repeating the request cannot move a serial that is at its end.
+            (
+                "rift.index.workspace_revision_exhausted",
+                (Code::StorageFailure, Retry::OperatorAction),
             ),
             (
                 "rift.syntax.source_too_large",

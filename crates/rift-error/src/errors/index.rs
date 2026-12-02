@@ -228,7 +228,7 @@ error_namespace! {
 
     workspace_revision_exhausted {
         message = "tree revision serial cannot advance",
-        action = "remove `.rift/tree-serial` from the workspace and retry",
+        action = "check the system clock, remove the serial record the error names when it names one, and restart the server",
         fields = {
             path: optional(path),
         },
