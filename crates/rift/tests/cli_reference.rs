@@ -188,12 +188,12 @@ fn the_docs_page_documents_every_visible_leaf_and_names_no_other() -> TestResult
 }
 
 #[test]
-fn leaves_carry_an_outcome_schema_except_mcp_and_steer() {
+fn public_leaves_carry_an_outcome_schema_except_mcp_and_steer() {
     let reference = rift::reference::reference();
     for command in &reference.commands {
-        let leaf = !command.group && !command.path.is_empty();
+        let public_leaf = !command.group && !command.path.is_empty() && !command.hidden;
         let path = command.path.join(" ");
-        let expected = leaf && !matches!(path.as_str(), "mcp" | "steer");
+        let expected = public_leaf && !matches!(path.as_str(), "mcp" | "steer");
         assert_eq!(command.outcome_schema.is_some(), expected, "{path}");
     }
 }
