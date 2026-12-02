@@ -16,6 +16,60 @@ use crate::validation::{
 use crate::{BuildCheckout, WorkspaceStorage};
 
 const SYNC_WRITE_TIMEOUT: Duration = Duration::from_secs(3_600);
+/// How often a sync reads the published snapshot to advance its symbol and edge counters
+/// while the preparation runs.
+const COUNT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The symbols and edges a sync has added to its counters so far.
+#[derive(Debug, Default)]
+struct Counted {
+    symbols: u64,
+    edges: u64,
+}
+
+/// Adds what `published` holds beyond what `counted` already added to `index.symbols` and
+/// `index.edges`, so the counters follow each snapshot the preparation publishes.
+fn count_published(
+    published: &crate::validation::PublishedWorkspace,
+    counted: &std::sync::Mutex<Counted>,
+) {
+    let symbols = u64::try_from(published.reads.symbol_count()).unwrap_or(u64::MAX);
+    let edges = u64::try_from(published.reads.edges().edges().count()).unwrap_or(u64::MAX);
+    let mut counted = counted
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::metrics::INDEX_SYMBOLS.add(symbols.saturating_sub(counted.symbols));
+    crate::metrics::INDEX_EDGES.add(edges.saturating_sub(counted.edges));
+    counted.symbols = counted.symbols.max(symbols);
+    counted.edges = counted.edges.max(edges);
+}
+
+/// Reads the published snapshot every [`COUNT_INTERVAL`] and advances the counters by what
+/// it adds, until the returned guard drops.
+fn watch_published(
+    state: &Arc<tokio::sync::RwLock<crate::validation::IndexState>>,
+    counted: &Arc<std::sync::Mutex<Counted>>,
+) -> AbortOnDrop {
+    let state = Arc::clone(state);
+    let counted = Arc::clone(counted);
+    AbortOnDrop(tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(COUNT_INTERVAL);
+        loop {
+            ticks.tick().await;
+            let (current, _) = state.read().await.snapshot();
+            count_published(&current, &counted);
+        }
+    }))
+}
+
+/// Aborts the task it holds when dropped, whichever way the sync leaves.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 pub(crate) async fn sync_workspace(
     root: &Path,
@@ -45,7 +99,10 @@ pub(crate) async fn sync_workspace(
         .lexical
         .take()
         .ok_or_else(|| unavailable("sync index", "the index database did not open"))?;
+    let counted = Arc::new(std::sync::Mutex::new(Counted::default()));
+    let watch = watch_published(&assembled.server.published, &counted);
     prepare_initial_workspace(&assembled.context).await?;
+    drop(watch);
     let (published, _) = assembled.server.published.read().await.snapshot();
     if published.preparation.is_some() {
         return Err(unavailable(
@@ -53,6 +110,7 @@ pub(crate) async fn sync_workspace(
             "workspace preparation did not finish",
         ));
     }
+    count_published(&published, &counted);
     progress(IndexProgress::SourcePrepared);
     let content_cache = assembled.context.blocking.content_cache();
     let commits_max = usize::try_from(max_revisions).unwrap_or(usize::MAX);
@@ -89,6 +147,13 @@ pub(crate) async fn sync_workspace(
     let revision = published.reads.tree_revision().to_owned();
     lane.request(write, Arc::clone(&published));
     wait_for_publication(&lane, &revision).await?;
+    let pages = published
+        .reads
+        .documentation_snapshot()
+        .index()
+        .sources
+        .len();
+    crate::metrics::INDEX_PAGES.add(u64::try_from(pages).unwrap_or(u64::MAX));
     progress(IndexProgress::DocumentationWritten);
     let index = assembled
         .server

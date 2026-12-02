@@ -1,28 +1,16 @@
 //! Terminal drawing for the stages of `rift update`.
 
-use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
 
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use semver::Version;
 
+use crate::style::{
+    Format, Glyph, Output, SPINNER_TICK, StatusLine, Stream, Verbosity, log_prefix,
+};
 use crate::update::{UpdateProgress, UpdateStage};
 
-/// Redraw interval of the spinner standing for a running stage.
-const SPINNER_TICK: Duration = Duration::from_millis(80);
-/// Message drawn while the latest release is being looked up.
-///
-/// Named so the terminal-width regression test in this module's `tests`
-/// draws the exact production text, which carries a double-width emoji.
-///
-/// Every stage glyph is a single-codepoint emoji: indicatif measures a drawn
-/// line one `char` at a time, so an emoji built with a variation selector
-/// (U+FE0F) measures one column short of what a terminal renders, and the
-/// line indicatif pads to the terminal width then wraps onto a second row,
-/// leaving one stale line behind per redraw.
-const CHECKING_RELEASE_MESSAGE: &str = "🔍 Checking the latest rift release...";
 /// Download line drawn when the response declared the archive's size.
 const SIZED_DOWNLOAD_TEMPLATE: &str = "{msg}  [{bar}]  {bytes} / {total_bytes}";
 /// Download line drawn when the response declared no size.
@@ -56,18 +44,33 @@ pub(crate) fn rendered_bytes(bytes: u64) -> String {
     }
 }
 
+/// Where an update writes a finished stage line when spinners cannot run.
+type StageSink = Box<dyn Fn(&str) + Send + Sync>;
+
 /// Draws one update stage at a time on stderr.
 ///
-/// Every line goes to `ProgressDrawTarget::stderr`, which hides itself when
-/// stderr is not a terminal, so piped output and test transcripts stay clean.
+/// On a terminal that redraws, a running stage is a spinner and its finished line stays.
+/// Where spinners cannot run, each finished stage prints once with the `[rift][HH:MM:SS]`
+/// prefix; `--quiet` and `--json` print none.
 pub(crate) struct TerminalProgress {
+    output: Output,
+    sink: StageSink,
     line: Mutex<StageLine>,
 }
 
 impl TerminalProgress {
-    /// Starts with no line drawn.
-    pub(crate) fn new() -> Self {
+    /// Starts with no line drawn, writing through `output`'s stderr.
+    pub(crate) fn new(output: Output) -> Self {
+        Self::with_sink(
+            output,
+            Box::new(move |text| output.write_text(Stream::Stderr, text)),
+        )
+    }
+
+    fn with_sink(output: Output, sink: StageSink) -> Self {
         Self {
+            output,
+            sink,
             line: Mutex::new(StageLine {
                 drawn: ProgressBar::hidden(),
                 latest: None,
@@ -75,11 +78,33 @@ impl TerminalProgress {
             }),
         }
     }
-}
 
-impl Default for TerminalProgress {
-    fn default() -> Self {
-        Self::new()
+    /// Whether stage lines print at all.
+    fn shows(&self) -> bool {
+        self.output.stderr.format == Format::Human
+            && self.output.stderr.verbosity != Verbosity::Quiet
+    }
+
+    /// Whether a running stage draws a spinner that its finished line replaces.
+    fn redraws(&self) -> bool {
+        self.shows() && self.output.stderr.redraw
+    }
+
+    /// Shows `line` as the running stage.
+    fn start(&self, stage: &mut StageLine, line: &StatusLine) {
+        if self.redraws() {
+            stage.start(line.render(self.output.stderr));
+        }
+    }
+
+    /// Leaves `line` as the finished stage.
+    fn finish(&self, stage: &StageLine, line: &StatusLine) {
+        let rendered = line.render(self.output.stderr);
+        if self.redraws() {
+            stage.finish(rendered);
+        } else if self.shows() {
+            (self.sink)(&format!("{}{rendered}\n", log_prefix()));
+        }
     }
 }
 
@@ -87,31 +112,69 @@ impl UpdateProgress for TerminalProgress {
     fn report(&self, stage: UpdateStage) {
         let mut line = self.line.lock().unwrap_or_else(PoisonError::into_inner);
         match stage {
-            UpdateStage::CheckingRelease => line.start(CHECKING_RELEASE_MESSAGE),
+            UpdateStage::CheckingRelease => self.start(&mut line, &checking_release()),
             UpdateStage::ReleaseFound { latest } => {
-                line.finish(format!("🔍 Latest release: v{latest}"));
+                self.finish(
+                    &line,
+                    &StatusLine::new(Glyph::Info)
+                        .text("Latest release: ")
+                        .value(format!("v{latest}")),
+                );
                 line.latest = Some(latest);
             }
             UpdateStage::Downloading {
                 received_bytes,
                 total_bytes,
-            } => line.download(received_bytes, total_bytes),
+            } => {
+                if self.redraws() {
+                    line.download(&self.output, received_bytes, total_bytes);
+                } else {
+                    line.received_bytes = Some(received_bytes);
+                }
+            }
             UpdateStage::Verifying => {
                 let downloaded = rendered_bytes(line.received_bytes.unwrap_or(0));
-                line.finish(format!("📥 Downloaded {downloaded}"));
-                line.start("🔐 Verifying the checksum...");
+                self.finish(
+                    &line,
+                    &StatusLine::new(Glyph::Get)
+                        .text("Downloaded ")
+                        .value(downloaded),
+                );
+                self.start(
+                    &mut line,
+                    &StatusLine::new(Glyph::Check).text("Verifying the checksum..."),
+                );
             }
             UpdateStage::Extracting => {
-                line.finish("🔐 Checksum verified");
-                line.start("📦 Extracting the binary...");
+                self.finish(
+                    &line,
+                    &StatusLine::new(Glyph::Check).text("Checksum verified"),
+                );
+                self.start(
+                    &mut line,
+                    &StatusLine::new(Glyph::Data).text("Extracting the binary..."),
+                );
             }
             UpdateStage::Installing => {
-                line.finish("📦 Binary extracted");
-                line.start("🚀 Installing...");
+                self.finish(
+                    &line,
+                    &StatusLine::new(Glyph::Data).text("Binary extracted"),
+                );
+                self.start(
+                    &mut line,
+                    &StatusLine::new(Glyph::Start).text("Installing..."),
+                );
             }
-            UpdateStage::Installed => line.finish("🚀 Installed"),
+            UpdateStage::Installed => {
+                self.finish(&line, &StatusLine::new(Glyph::Start).text("Installed"));
+            }
         }
     }
+}
+
+/// The line drawn while the latest release is being looked up.
+fn checking_release() -> StatusLine {
+    StatusLine::new(Glyph::Info).text("Checking the latest rift release...")
 }
 
 /// The stderr line an update draws on, and what labels it.
@@ -123,21 +186,21 @@ struct StageLine {
 
 impl StageLine {
     /// Replaces the drawn line with a spinner carrying `message`.
-    fn start(&mut self, message: impl Into<Cow<'static, str>>) {
+    fn start(&mut self, message: String) {
         let spinner = ProgressBar::new_spinner().with_message(message);
         spinner.enable_steady_tick(SPINNER_TICK);
         self.drawn = spinner;
     }
 
     /// Closes the drawn line with the text the finished stage leaves behind.
-    fn finish(&self, message: impl Into<Cow<'static, str>>) {
+    fn finish(&self, message: String) {
         self.drawn.finish_with_message(message);
     }
 
     /// Opens the byte bar on the first report, then advances it.
-    fn download(&mut self, received_bytes: u64, total_bytes: Option<u64>) {
+    fn download(&mut self, output: &Output, received_bytes: u64, total_bytes: Option<u64>) {
         if self.received_bytes.is_none() {
-            self.drawn = download_bar(self.latest.as_ref(), total_bytes);
+            self.drawn = download_bar(output, self.latest.as_ref(), total_bytes);
         }
         self.received_bytes = Some(received_bytes);
         self.drawn.set_position(received_bytes);
@@ -145,15 +208,21 @@ impl StageLine {
 }
 
 /// One byte bar for the archive download, sized when the total is known.
-fn download_bar(latest: Option<&Version>, total_bytes: Option<u64>) -> ProgressBar {
+fn download_bar(
+    output: &Output,
+    latest: Option<&Version>,
+    total_bytes: Option<u64>,
+) -> ProgressBar {
     let bar = match total_bytes {
         Some(total) => ProgressBar::new(total).with_style(stage_style(SIZED_DOWNLOAD_TEMPLATE)),
         None => ProgressBar::no_length().with_style(stage_style(UNSIZED_DOWNLOAD_TEMPLATE)),
     };
-    bar.set_message(match latest {
-        Some(version) => format!("📥 Downloading rift v{version}"),
-        None => "📥 Downloading rift".to_owned(),
-    });
+    let line = StatusLine::new(Glyph::Get).text("Downloading rift");
+    let line = match latest {
+        Some(version) => line.text(" ").value(format!("v{version}")),
+        None => line,
+    };
+    bar.set_message(line.render(output.stderr));
     bar
 }
 
@@ -188,9 +257,8 @@ mod tests {
     use semver::Version;
     use unicode_width::UnicodeWidthStr as _;
 
-    use super::{
-        CHECKING_RELEASE_MESSAGE, TerminalProgress, download_bar, rendered_bytes, stage_style,
-    };
+    use super::{TerminalProgress, checking_release, download_bar, rendered_bytes, stage_style};
+    use crate::style::{Output, OutputStyle, Verbosity};
     use crate::update::{UpdateProgress, UpdateStage};
 
     /// A terminal keeping every frame a progress bar drew on it.
@@ -308,7 +376,11 @@ mod tests {
 
     #[test]
     fn a_sized_download_draws_received_and_total_bytes() {
-        let bar = download_bar(Some(&Version::new(0, 0, 26)), Some(45_100_000));
+        let bar = download_bar(
+            &Output::plain(),
+            Some(&Version::new(0, 0, 26)),
+            Some(45_100_000),
+        );
         let drawn = drawn_line(&bar, 12_300_000);
         assert!(drawn.contains("📥 Downloading rift v0.0.26"), "{drawn}");
         assert!(drawn.contains("12.3 MB / 45.1 MB"), "{drawn}");
@@ -316,7 +388,7 @@ mod tests {
 
     #[test]
     fn an_unsized_download_draws_a_byte_counter() {
-        let bar = download_bar(None, None);
+        let bar = download_bar(&Output::plain(), None, None);
         let drawn = drawn_line(&bar, 640_000);
         assert!(drawn.contains("📥 Downloading rift"), "{drawn}");
         assert!(drawn.contains("640 KB"), "{drawn}");
@@ -329,9 +401,100 @@ mod tests {
         assert!(drawn.contains("5/10"), "{drawn}");
     }
 
+    /// Every stage of an update that downloads `v0.0.26` in two reports.
+    fn every_stage() -> Vec<UpdateStage> {
+        vec![
+            UpdateStage::CheckingRelease,
+            UpdateStage::ReleaseFound {
+                latest: Version::new(0, 0, 26),
+            },
+            UpdateStage::Downloading {
+                received_bytes: 1,
+                total_bytes: Some(2_000_000),
+            },
+            UpdateStage::Downloading {
+                received_bytes: 2_000_000,
+                total_bytes: Some(2_000_000),
+            },
+            UpdateStage::Verifying,
+            UpdateStage::Extracting,
+            UpdateStage::Installing,
+            UpdateStage::Installed,
+        ]
+    }
+
+    /// A progress writing its stage lines into the returned list.
+    fn recorded(output: Output) -> (TerminalProgress, Arc<Mutex<Vec<String>>>) {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&written);
+        let progress = TerminalProgress::with_sink(
+            output,
+            Box::new(move |text| {
+                sink.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(text.to_owned());
+            }),
+        );
+        (progress, written)
+    }
+
+    #[test]
+    fn a_pipe_reads_each_finished_stage_once_with_its_timestamp() {
+        let (progress, written) = recorded(Output::plain());
+        for stage in every_stage() {
+            progress.report(stage);
+        }
+        let written = written.lock().unwrap_or_else(PoisonError::into_inner);
+        let stages: Vec<&str> = written
+            .iter()
+            .map(|line| {
+                assert!(line.starts_with("[rift]["), "{line}");
+                line.split_once("] ").map_or("", |(_, stage)| stage)
+            })
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                "🔍 Latest release: v0.0.26\n",
+                "📥 Downloaded 2 MB\n",
+                "🔐 Checksum verified\n",
+                "📦 Binary extracted\n",
+                "🚀 Installed\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn quiet_and_json_print_no_stage_line() {
+        for stderr in [
+            OutputStyle {
+                verbosity: Verbosity::Quiet,
+                ..OutputStyle::plain()
+            },
+            OutputStyle {
+                format: crate::style::Format::Json,
+                ..OutputStyle::plain()
+            },
+        ] {
+            let (progress, written) = recorded(Output {
+                stderr,
+                ..Output::plain()
+            });
+            for stage in every_stage() {
+                progress.report(stage);
+            }
+            assert!(
+                written
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_empty()
+            );
+        }
+    }
+
     #[test]
     fn every_stage_draws_off_a_terminal_without_output() {
-        let progress = TerminalProgress::default();
+        let (progress, _) = recorded(Output::plain());
         for stage in [
             UpdateStage::CheckingRelease,
             UpdateStage::ReleaseFound {
@@ -365,7 +528,11 @@ mod tests {
 
     #[test]
     fn a_download_frame_never_pads_past_the_terminal_width() {
-        let bar = download_bar(Some(&Version::new(0, 0, 30)), Some(14_100_000));
+        let bar = download_bar(
+            &Output::plain(),
+            Some(&Version::new(0, 0, 30)),
+            Some(14_100_000),
+        );
         let terminal = RecordingTerminal::new(WIDE_TERMINAL_WIDTH);
         bar.set_draw_target(ProgressDrawTarget::term_like(Box::new(terminal.clone())));
         bar.set_position(1_365);
@@ -390,7 +557,8 @@ mod tests {
 
     #[test]
     fn a_double_width_stage_message_never_overflows_a_narrow_terminal() {
-        let spinner = ProgressBar::new_spinner().with_message(CHECKING_RELEASE_MESSAGE);
+        let spinner = ProgressBar::new_spinner()
+            .with_message(checking_release().render(OutputStyle::plain()));
         let terminal = RecordingTerminal::new(NARROW_TERMINAL_WIDTH);
         spinner.set_draw_target(ProgressDrawTarget::term_like(Box::new(terminal.clone())));
         spinner.force_draw();
