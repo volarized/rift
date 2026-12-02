@@ -239,7 +239,7 @@ edges that fit and counts the omitted edges. `directory_depth` bounds the direct
 below the workspace root, 1 to 4096. A deeper directory refuses the rebuild naming this key.
 
 `source` shapes what the index walks: a file it excludes stops reaching `search` and
-[`get_symbol`](/docs/mcp#tool-get_symbol) results. A single `search` request can still
+[`symbols`](/docs/mcp#tool-symbols) results. A single `search` request can still
 reach one such file on demand, through the request-side `force_include` override on `search`'s
 `paths` selector. The two differ in reach and lifetime: the request field pulls at most 256 files
 into one answer, while this table's `force_include` puts them in the index every read serves from.
@@ -250,7 +250,7 @@ into one answer, while this table's `force_include` puts them in the index every
 
 `documentation` describes which documentation files the index collects for
 [`search`](/docs/mcp#tool-search) with `target: "documentation"` and for the `documentation`
-field of a [`get_symbol`](/docs/mcp#tool-get_symbol) hit. By default the index collects every
+field of a [`symbols`](/docs/mcp#tool-symbols) hit. By default the index collects every
 visible Markdown, MDX, reStructuredText, and notebook file, and the `.txt` files
 `[search.text].include` selects, except:
 
@@ -1077,7 +1077,7 @@ cpu_share = 0.25
 ```
 
 `enabled = false` turns the history provider off: the server refuses a revision-addressed read -
-a git `revision` on [`get_symbol`](/docs/mcp#tool-get_symbol) or `facets`, or a git revision selected by `SERVICE :search` - a
+a git `revision` on [`symbols`](/docs/mcp#tool-symbols) or `facets`, or a git revision selected by `SERVICE :search` - a
 [change comparison](/docs/mcp#search-change), and a [commit search](/docs/mcp#search-commits)
 with `capability_unavailable`. A workspace without version control cannot serve those reads
 whatever this table says.
@@ -1280,7 +1280,7 @@ default_scope = "global"
 - the server refuses `global` and `all` beside `:rev`, `:change`, and a
   [commit search](/docs/developer/protocol/mcp#search-commits), so under either value such a
   service selects `:scope "local"` itself
-- under `global`, `tools/list` serves `search`, `get_symbol`, and `facets` examples that read a
+- under `global`, `tools/list` serves `search`, `symbols`, and `facets` examples that read a
   crates.io release in place of the project examples, so a server that holds no project lists
   examples it answers
 

@@ -3,7 +3,7 @@ use std::{error::Error, fs};
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::{LexicalIndexLimits, WorkspaceIndexLimits};
 use rift_protocol::configuration::{HistoryConfiguration, RankingConfiguration};
-use rift_protocol::read::{GetSymbolParams, ReadWarning, SearchHit, SearchParams, SearchResult};
+use rift_protocol::read::{ReadWarning, SearchHit, SearchParams, SearchResult, SymbolLookupParams};
 use rift_ranking::{ParsedQuery, QueryPhase, RankingInput, RankingWeights};
 use rift_search::{RevisionScoped, SearchIndex, SearchIndexLimits};
 use serde_json::json;
@@ -320,16 +320,16 @@ fn documentation_include_reads_exact_reverse_references_and_is_optional() -> Tes
         "Use `Compass` for navigation.\n",
     )?;
     let service = service(directory.path())?;
-    let params: GetSymbolParams = serde_json::from_value(json!({"name":"Compass"}))?;
-    let baseline = service.get_symbol(&params)?;
+    let params: SymbolLookupParams = serde_json::from_value(json!({"name":"Compass"}))?;
+    let baseline = service.lookup_symbol(&params)?;
     assert!(
         serde_json::to_value(&baseline)?["hits"][0]
             .get("documentation")
             .is_none()
     );
-    let params: GetSymbolParams =
+    let params: SymbolLookupParams =
         serde_json::from_value(json!({"name":"Compass","include":{"documentation": true}}))?;
-    let result = service.get_symbol(&params)?;
+    let result = service.lookup_symbol(&params)?;
     let context = result.hits[0]
         .documentation
         .as_ref()
@@ -715,7 +715,7 @@ async fn documentation_scope_answers_workspace_sources_and_no_package_source() -
 }
 
 #[tokio::test]
-async fn get_symbol_documentation_keeps_project_hits_and_exact_source_context() -> TestResult {
+async fn symbol_lookup_documentation_keeps_project_hits_and_exact_source_context() -> TestResult {
     let directory = tempfile::tempdir()?;
     fs::create_dir(directory.path().join("src"))?;
     fs::write(directory.path().join("src/lib.rs"), "pub struct Beacon;\n")?;
@@ -725,17 +725,17 @@ async fn get_symbol_documentation_keeps_project_hits_and_exact_source_context() 
     )?;
     let service = service(directory.path())?;
 
-    let local_without: GetSymbolParams = serde_json::from_value(json!({
+    let local_without: SymbolLookupParams = serde_json::from_value(json!({
         "name": "Beacon",
         "scope": "local"
     }))?;
-    let local_with: GetSymbolParams = serde_json::from_value(json!({
+    let local_with: SymbolLookupParams = serde_json::from_value(json!({
         "name": "Beacon",
         "scope": "local",
         "include": {"documentation": true}
     }))?;
-    let without = service.get_symbol(&local_without)?;
-    let local = service.get_symbol(&local_with)?;
+    let without = service.lookup_symbol(&local_without)?;
+    let local = service.lookup_symbol(&local_with)?;
     assert_eq!(local.hits.len(), without.hits.len());
     assert_eq!(local.hits.len(), 1);
     assert!(local.hits[0].unit.is_none());
@@ -752,19 +752,19 @@ async fn get_symbol_documentation_keeps_project_hits_and_exact_source_context() 
             .is_none()
     );
 
-    let global_params: GetSymbolParams = serde_json::from_value(json!({
+    let global_params: SymbolLookupParams = serde_json::from_value(json!({
         "name": "Beacon",
         "scope": "global",
         "include": {"documentation": true}
     }))?;
-    assert!(service.get_symbol(&global_params)?.hits.is_empty());
+    assert!(service.lookup_symbol(&global_params)?.hits.is_empty());
 
-    let all_params: GetSymbolParams = serde_json::from_value(json!({
+    let all_params: SymbolLookupParams = serde_json::from_value(json!({
         "name": "Beacon",
         "scope": "all",
         "include": {"documentation": true}
     }))?;
-    let all = service.get_symbol(&all_params)?;
+    let all = service.lookup_symbol(&all_params)?;
     assert_eq!(all.hits, local.hits);
     Ok(())
 }

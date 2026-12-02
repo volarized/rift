@@ -32,6 +32,7 @@ from rift_dev.rift_test_client import (
     collector_line,
     gate_deadline,
     object_value,
+    only_symbol,
     require,
     retain_collector,
     retained_directory,
@@ -41,7 +42,7 @@ from rift_dev.rift_test_client import (
 from rift_dev.trace import TEST_CASE_KEY, Collector, resource_attribute
 
 AGENT_SECONDS = 300.0
-READ_TOOLS = {"search", "get_symbol", "facets"}
+READ_TOOLS = {"search", "symbols", "facets"}
 RESOURCE_URIS = {"rift://map"}
 
 
@@ -187,10 +188,10 @@ async def check_resources(client: Client) -> None:
 
 
 async def declaration_facet(client: Client, name: str) -> str:
-    """Prove get_symbol and elements answer the searched declaration at one revision."""
+    """Prove symbols and elements answer the searched declaration at one revision."""
     hit = await symbol_hit(client, name)
     identity = symbol_id(hit)
-    answer = await client.call("get_symbol", {"id": identity})
+    answer = only_symbol(await client.call("symbols", {"id": identity}))
     require(
         object_value(answer.get("symbol"), "symbol").get("id") == identity,
         f"symbol identity changed: {answer}",

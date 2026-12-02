@@ -3759,7 +3759,7 @@ mod tests {
         .expect("a canonical named fixture identity")
         .wire_identity();
         for (tool, arguments) in [
-            ("get_symbol", json!({"id": identity})),
+            ("symbols", json!({"id": identity})),
             (
                 "search",
                 json!({"query": "SELECT ?symbol { SERVICE :search { ?hit :query 'beacon'; :scope 'local@cloud'; :symbol ?symbol } }"}),
@@ -3814,7 +3814,7 @@ mod tests {
             .map(|record| serde_json::from_str::<serde_json::Value>(record.fields()))
             .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(completed.len(), 3);
-        for (fields, tool) in completed[..2].iter().zip(["get_symbol", "search"]) {
+        for (fields, tool) in completed[..2].iter().zip(["symbols", "search"]) {
             let operation = &fields["root_span"];
             assert_eq!(operation["name"], "mcp.forward");
             assert_eq!(operation["fields"]["operation"], "tools/call");
@@ -4166,7 +4166,7 @@ mod tests {
             ),
         )?
         .wire_identity();
-        let by_identity = CallToolRequestParams::new("get_symbol")
+        let by_identity = CallToolRequestParams::new("symbols")
             .with_arguments(serde_json::from_value(json!({"id": id}))?);
         assert!(std::ptr::eq(proxy.call_backend(&by_identity)?, backend));
         let dispatched =
@@ -4322,6 +4322,13 @@ mod tests {
         arguments: &serde_json::Value,
         proxy: &RiftProxy,
     ) {
+        let [first_value] = first_value["symbols"]
+            .as_array()
+            .map(Vec::as_slice)
+            .expect("a symbols answer")
+        else {
+            panic!("one requested id answers one entry: {first_value}");
+        };
         assert_eq!(first_value["symbol"]["id"], arguments["id"]);
         assert!(first_value["declarations"][0].get("source").is_none());
         assert_eq!(first_value["declarations"][0]["path"], "lib.rs");
@@ -4390,11 +4397,11 @@ mod tests {
                 );
                 assert_eq!(request["params"]["arguments"]["revision"], HEAD);
                 assert_eq!(request["params"]["arguments"]["exclude"], json!(["source"]));
-                let answer = json!({"content":[],"structuredContent":{
+                let answer = json!({"content":[],"structuredContent":{"symbols":[{
                     "symbol":{"id":"rift://symbol/local/rust/app#load", "language":"rust", "name":"load", "kind":"function"},
                     "revision":COMMIT_REVISION,"pagination":{"page":1,"pages":1,"max_results":10,"total":1},
                     "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
-                }});
+                }]}});
                 let response = json!({"jsonrpc":"2.0","id":request["id"],"result":answer});
                 writing
                     .write_all(format!("{response}\n").as_bytes())
@@ -4404,7 +4411,7 @@ mod tests {
             Ok::<_, std::io::Error>(count)
         });
         let arguments = json!({"id":"rift://symbol/local@cloud/rust/app#load","revision":HEAD,"exclude":["source"]});
-        let request = CallToolRequestParams::new("get_symbol")
+        let request = CallToolRequestParams::new("symbols")
             .with_arguments(serde_json::from_value(arguments.clone())?);
         let first_response = proxy
             .routed_read(&request)
@@ -4415,10 +4422,10 @@ mod tests {
         };
         let first_value = first_response.structured_content.ok_or("typed result")?;
         assert_named_get(&first_value, &arguments, &proxy);
-        assert_eq!(first_value["revision"], COMMIT_REVISION);
+        assert_eq!(first_value["symbols"][0]["revision"], COMMIT_REVISION);
         std::fs::remove_file(&registration_path)?;
         symlink(second.path(), &registration_path)?;
-        let repeated = CallToolRequestParams::new("get_symbol")
+        let repeated = CallToolRequestParams::new("symbols")
             .with_arguments(serde_json::from_value(arguments.clone())?);
         // Keep the same accepted startup root even after the configured symlink changes.
         assert_eq!(

@@ -121,13 +121,13 @@ fn external_types_and_heritage_never_reenter_the_local_mapper() -> TestResult {
                     seed: child.clone(),
                     location: location.clone(),
                     kind: EdgeKind::Extends,
-                    direction: TraversalDirection::Outgoing,
+                    direction: TraversalDirection::Out,
                 },
                 InventoryHeritage {
                     seed: child.clone(),
                     location: location.clone(),
                     kind: EdgeKind::Implements,
-                    direction: TraversalDirection::Incoming,
+                    direction: TraversalDirection::In,
                 },
             ],
             Vec::new(),
@@ -151,8 +151,8 @@ fn external_types_and_heritage_never_reenter_the_local_mapper() -> TestResult {
             assert_eq!(
                 (&edge.from, &edge.to),
                 match target.direction {
-                    TraversalDirection::Outgoing => (&child, &id),
-                    TraversalDirection::Incoming => (&id, &child),
+                    TraversalDirection::Out => (&child, &id),
+                    TraversalDirection::In => (&id, &child),
                 }
             );
         }

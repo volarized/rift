@@ -128,8 +128,8 @@ impl InventoryRead {
         direction: TraversalDirection,
     ) -> impl Iterator<Item = &(SymbolId, SymbolRelation, SymbolId)> {
         let positions = match direction {
-            TraversalDirection::Outgoing => self.outgoing_edges.get(seed),
-            TraversalDirection::Incoming => self.incoming_edges.get(seed),
+            TraversalDirection::Out => self.outgoing_edges.get(seed),
+            TraversalDirection::In => self.incoming_edges.get(seed),
         };
         positions
             .into_iter()
@@ -228,8 +228,7 @@ fn captured_inventory(
             }
         }
         if inventory.facts.calls {
-            let calls =
-                rift_server::captured_graph_calls(reads, seed, TraversalDirection::Outgoing)?;
+            let calls = rift_server::captured_graph_calls(reads, seed, TraversalDirection::Out)?;
             if !calls.complete {
                 read.missing.calls.insert(seed.clone());
             }
@@ -558,7 +557,7 @@ impl RiftMcp {
             None,
             rift_search::sparql::AdjacencyStep {
                 kind: EdgeKind::Calls,
-                direction: TraversalDirection::Outgoing,
+                direction: TraversalDirection::Out,
             },
             GraphLimits::default(),
             RequestDeadline {

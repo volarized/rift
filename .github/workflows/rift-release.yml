@@ -75,7 +75,7 @@ jobs:
             registry: native-aarch64-pc-windows-msvc
             rustflags: -C link-arg=/Brepro
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 70
     env:
       RIFT_TARGET: ${{ matrix.target }}
       # Release tooling uses x86-64 Python on Windows ARM; Rift stays native.
@@ -113,7 +113,8 @@ jobs:
           rustc --print host-tuple | grep -Fx "${{ matrix.target }}"
       # The same R2 build cache CI compiles through, started the same way; see
       # `dev/src/rift_dev/build_cache.py`. The release profile shares no object
-      # with CI's builds, so a tag reuses what earlier tags compiled.
+      # with CI's builds, so a tag reuses what earlier tags and `release-cache`
+      # compiled.
       - name: Start the build cache
         env:
           R2_BUILD_CACHE_ENDPOINT: ${{ secrets.R2_BUILD_CACHE_ENDPOINT }}
@@ -122,8 +123,13 @@ jobs:
           R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
         run: uv run --locked --project dev rift-dev build-cache
+      # `release-cache` compiles the dependencies ahead of a tag, and a tag then
+      # misses 17 to 20 crates and builds in 385 to 900 s (`v0.0.106`). The bound
+      # is for a tag that arrives before that: `v0.0.107` missed 211 crates on
+      # x86-64 macOS at 15.7 s each and had about 40 compiles left at 1809 s,
+      # the workspace crates among them at 37 s each.
       - name: Build release binary
-        timeout-minutes: 30
+        timeout-minutes: 60
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: uv run --locked --project dev rift-dev build --release --locked --package rift

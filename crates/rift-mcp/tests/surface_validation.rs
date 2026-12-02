@@ -5,7 +5,7 @@ use crate::fake_engine;
 use crate::global_api;
 use crate::python_runtime_environment;
 use crate::workspace_client;
-// The text checks of `facets`, `search`, and `get_symbol` results, and their own tests; this
+// The text checks of `facets`, `search`, and `symbols` results, and their own tests; this
 // suite alone declares it.
 #[path = "text_complete/mod.rs"]
 mod text_complete;
@@ -69,6 +69,11 @@ fn assert_validates(validator: &Validator, instance: &Value, context: &str) {
 /// Verifies source-unit resolvers and client-visible result fields.
 fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
     let context = format!("{name} result");
+    let structured = if matches!(name, "symbols" | "edges") {
+        &structured["symbols"][0]
+    } else {
+        structured
+    };
     let reaches_dependencies = request_reaches_dependencies(name, request)
         .expect("a validated exact request carries a canonical symbol identity");
     assert_source_unit_ids_use_served_resolvers(structured, &context, reaches_dependencies);
@@ -80,7 +85,7 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
         structured["documentation"].get("warnings").is_none(),
         "{context}: {structured:#}"
     );
-    if name == "get_symbol" {
+    if name == "symbols" {
         let expects_history = request["include"]
             .as_array()
             .is_some_and(|selected| selected.iter().any(|section| section == "history"))
@@ -138,7 +143,7 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
 /// Exact retrieval reaches the released owner its canonical identity names.
 fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
     use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
-    if name == "get_symbol" {
+    if matches!(name, "symbols" | "edges") {
         let identity = SymbolIdentity::parse(request["id"].as_str()?).ok()?;
         return Some(matches!(
             identity.owner(),
@@ -178,7 +183,7 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
     .wire_identity();
     for (identity, reaches_dependencies) in [(package, true), (runtime, true), (local, false)] {
         assert_eq!(
-            request_reaches_dependencies("get_symbol", &json!({"id": identity})),
+            request_reaches_dependencies("symbols", &json!({"id": identity})),
             Some(reaches_dependencies)
         );
     }
@@ -191,9 +196,9 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
         .is_err()
     );
     for request in [json!({"id": "beacon"}), json!({})] {
-        assert_eq!(request_reaches_dependencies("get_symbol", &request), None);
+        assert_eq!(request_reaches_dependencies("symbols", &request), None);
         assert!(
-            std::panic::catch_unwind(|| assert_wire_hygiene("get_symbol", &request, &json!({})))
+            std::panic::catch_unwind(|| assert_wire_hygiene("symbols", &request, &json!({})))
                 .is_err()
         );
     }
@@ -403,7 +408,7 @@ async fn absent_request(
     Ok(request)
 }
 
-/// A workspace whose `[search] default_scope` is `global` lists `search`, `get_symbol`, and
+/// A workspace whose `[search] default_scope` is `global` lists `search`, `symbols`, and
 /// `facets` examples that read a package release, each one valid against its input schema; a
 /// workspace reading `local` lists the declared project examples.
 #[tokio::test]
@@ -431,7 +436,7 @@ async fn tools_list_examples_follow_the_default_scope() -> TestResult {
         let client = ().serve(client_transport).await?;
         workspace_client::await_workspace_ready(&client).await?;
         let tools = client.list_all_tools().await?;
-        for name in ["search", "get_symbol", "facets"] {
+        for name in ["search", "symbols", "facets"] {
             let tool = tools
                 .iter()
                 .find(|tool| tool.name == name)
@@ -460,16 +465,15 @@ async fn tools_list_examples_follow_the_default_scope() -> TestResult {
 
 /// A complete miss reports its requested ID and available, bounded alternatives.
 #[tokio::test]
-async fn get_symbol_proved_miss_reports_matches_and_schema_validates() -> TestResult {
+async fn symbols_proved_miss_reports_matches_and_schema_validates() -> TestResult {
     let (_fixture, client, server_task) = served_canonical_miss_fixture(None, None).await?;
     let validators = tool_validators(&client.list_all_tools().await?)?;
-    let (input, output) = validators
-        .get("get_symbol")
-        .ok_or("get_symbol advertised")?;
+    let (input, output) = validators.get("symbols").ok_or("symbols advertised")?;
     let request = absent_request(&client, "beacon_ane", "rust", None).await?;
-    assert_validates(input, &request, "get_symbol request");
-    assert!(input.is_valid(&json!({"id": request["id"], "include":["history","edges"]})));
+    assert_validates(input, &request, "symbols request");
+    assert!(input.is_valid(&json!({"id": request["id"], "include":["history"]})));
     for invalid in [
+        json!({"id":request["id"], "include":["history","edges"]}),
         json!({"id":request["id"], "include":{"history":true}}),
         json!({"id":request["id"], "include":["source","source"]}),
         json!({"id":request["id"], "exclude":["other"]}),
@@ -477,7 +481,7 @@ async fn get_symbol_proved_miss_reports_matches_and_schema_validates() -> TestRe
         assert!(!input.is_valid(&invalid), "{invalid}");
     }
     let result = client
-        .call_tool(tools_call_request("get_symbol", &request)?)
+        .call_tool(tools_call_request("symbols", &request)?)
         .await?;
     assert_definite_miss(output, &result)?;
     assert!(!output.is_valid(&json!({"outcome":"missing"})));
@@ -496,8 +500,8 @@ fn assert_definite_miss(output: &Validator, result: &CallToolResult) -> TestResu
         .structured_content
         .as_ref()
         .ok_or("structured answer absent")?;
-    assert_validates(output, answer, "get_symbol miss");
-    let miss = &answer["symbol_not_found"];
+    assert_validates(output, answer, "symbols miss");
+    let miss = &answer["symbols"][0]["symbol_not_found"];
     let id = miss["id"].as_str().ok_or("the missing ID")?;
     let message = format!("Symbol {id} not found.");
     assert_eq!(miss["message"], message);
@@ -513,7 +517,7 @@ fn assert_definite_miss(output: &Validator, result: &CallToolResult) -> TestResu
 }
 
 #[tokio::test]
-async fn get_symbol_exact_reads_honor_alternatives_work_limits() -> TestResult {
+async fn symbols_exact_reads_honor_alternatives_work_limits() -> TestResult {
     let search = rift_protocol::configuration::SearchConfiguration {
         symbol_alternatives_work: 1,
         symbol_alternatives_lowercase_work: 24,
@@ -522,16 +526,14 @@ async fn get_symbol_exact_reads_honor_alternatives_work_limits() -> TestResult {
     let (_fixture, client, server_task) =
         served_canonical_miss_fixture(None, Some(&search)).await?;
     let validators = tool_validators(&client.list_all_tools().await?)?;
-    let (_, output) = validators
-        .get("get_symbol")
-        .ok_or("get_symbol advertised")?;
+    let (_, output) = validators.get("symbols").ok_or("symbols advertised")?;
     for request in [
         absent_request(&client, "İ", "rust", None).await?,
         absent_request(&client, "İ", "python", None).await?,
         absent_request(&client, "İ", "rust", Some("baseline")).await?,
     ] {
         let result = client
-            .call_tool(tools_call_request("get_symbol", &request)?)
+            .call_tool(tools_call_request("symbols", &request)?)
             .await?;
         assert_definite_miss(output, &result)?;
     }
@@ -544,18 +546,16 @@ async fn get_symbol_exact_reads_honor_alternatives_work_limits() -> TestResult {
         ),
     ] {
         let result = client
-            .call_tool(tools_call_request("get_symbol", &request)?)
+            .call_tool(tools_call_request("symbols", &request)?)
             .await?;
         assert_eq!(result.is_error, Some(false), "{result:?}");
-        text_complete::assert_text_states("get_symbol", &result);
+        text_complete::assert_text_states("symbols", &result);
         let answer = result.structured_content.ok_or("exact answer absent")?;
-        assert_validates(output, &answer, "get_symbol found");
-        assert_eq!(answer["symbol"]["id"], id);
-        assert_eq!(
-            answer["declarations"][0].get("source").is_some(),
-            has_source
-        );
-        assert!(answer.get("outcome").is_none());
+        assert_validates(output, &answer, "symbols found");
+        let entry = &answer["symbols"][0];
+        assert_eq!(entry["symbol"]["id"], id);
+        assert_eq!(entry["declarations"][0].get("source").is_some(), has_source);
+        assert!(entry.get("outcome").is_none());
     }
     client.cancel().await?;
     server_task.await?;
@@ -563,7 +563,7 @@ async fn get_symbol_exact_reads_honor_alternatives_work_limits() -> TestResult {
 }
 
 #[tokio::test]
-async fn get_symbol_miss_bounds_matches_with_many_similar_declarations() -> TestResult {
+async fn symbols_miss_bounds_matches_with_many_similar_declarations() -> TestResult {
     use std::fmt::Write as _;
 
     let source = (0..160).fold(String::new(), |mut source, index| {
@@ -574,13 +574,11 @@ async fn get_symbol_miss_bounds_matches_with_many_similar_declarations() -> Test
     let (_fixture, client, server_task) =
         served_canonical_miss_fixture(Some(&source), None).await?;
     let validators = tool_validators(&client.list_all_tools().await?)?;
-    let (_, output) = validators
-        .get("get_symbol")
-        .ok_or("get_symbol advertised")?;
+    let (_, output) = validators.get("symbols").ok_or("symbols advertised")?;
     let name = "x".repeat(rift_protocol::read::SYMBOL_NAME_CHARACTERS_MAX);
     let request = absent_request(&client, &name, "rust", None).await?;
     let result = client
-        .call_tool(tools_call_request("get_symbol", &request)?)
+        .call_tool(tools_call_request("symbols", &request)?)
         .await?;
     assert_definite_miss(output, &result)?;
     client.cancel().await?;
@@ -589,16 +587,14 @@ async fn get_symbol_miss_bounds_matches_with_many_similar_declarations() -> Test
 }
 
 #[tokio::test]
-async fn get_symbol_captures_requested_revision_and_keeps_remote_matches() -> TestResult {
+async fn symbols_captures_requested_revision_and_keeps_remote_matches() -> TestResult {
     let (_fixture, client, server_task) = served_canonical_miss_fixture(None, None).await?;
     let validators = tool_validators(&client.list_all_tools().await?)?;
-    let (_, output) = validators
-        .get("get_symbol")
-        .ok_or("get_symbol advertised")?;
+    let (_, output) = validators.get("symbols").ok_or("symbols advertised")?;
     for revision in [None, Some("baseline")] {
         let request = absent_request(&client, "change_witnesz", "rust", revision).await?;
         let result = client
-            .call_tool(tools_call_request("get_symbol", &request)?)
+            .call_tool(tools_call_request("symbols", &request)?)
             .await?;
         assert_definite_miss(output, &result)?;
     }
@@ -607,7 +603,7 @@ async fn get_symbol_captures_requested_revision_and_keeps_remote_matches() -> Te
         .await?
         .into_iter()
         .find(|(tool, request)| {
-            *tool == "get_symbol"
+            *tool == "symbols"
                 && request["id"]
                     .as_str()
                     .is_some_and(|id| id.contains("/cargo/"))
@@ -615,10 +611,11 @@ async fn get_symbol_captures_requested_revision_and_keeps_remote_matches() -> Te
         .ok_or("observed remote exact request")?
         .1;
     let answer = client
-        .call_tool(tools_call_request("get_symbol", &remote)?)
+        .call_tool(tools_call_request("symbols", &remote)?)
         .await?
         .structured_content
         .ok_or("remote answer")?;
+    let answer = &answer["symbols"][0];
     assert_eq!(answer["symbol"]["id"], remote["id"]);
     assert!(answer.get("outcome").is_none());
     for request in [
@@ -876,6 +873,11 @@ async fn every_tool_result_validates_against_served_output_schema() -> TestResul
                 .ok_or("structured corpus result")?;
             assert_validates(output, &structured, &format!("{name} result"));
             assert_wire_hygiene(name, &request, &structured);
+            let structured = if matches!(name, "symbols" | "edges") {
+                structured["symbols"][0].clone()
+            } else {
+                structured
+            };
             arms.observe(&structured);
             let Some(page) = structured.get("pagination") else {
                 break;
@@ -1012,7 +1014,7 @@ fn traversal_refusal_corpus(target: &str, seed: &str) -> Vec<(Value, InputSchema
             ErrorCode::InvalidRequest,
         ),
         (
-            json!({"query":"ASK {}", "traversal":{"seed":seed,"direction":"outgoing"}}),
+            json!({"query":"ASK {}", "traversal":{"seed":seed,"direction":"out"}}),
             InputSchema::Refuses,
             ErrorCode::InvalidRequest,
         ),
@@ -1235,9 +1237,9 @@ async fn packages_beside_the_local_scope_or_rev_refuse_naming_packages() -> Test
     let packages = json!([{ "manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0" }]);
     let id = workspace_client::captured_seed(&client, "beacon_one", "lib.rs").await?;
     let requests = [
-        ("get_symbol", json!({ "id": id, "packages": packages })),
+        ("symbols", json!({ "id": id, "packages": packages })),
         (
-            "get_symbol",
+            "symbols",
             json!({ "id": id, "scope": "all", "revision": "rift://revision/git/main", "packages": packages }),
         ),
         (
@@ -1260,7 +1262,7 @@ async fn packages_beside_the_local_scope_or_rev_refuse_naming_packages() -> Test
         let (input_validator, _) = validators
             .get(name)
             .ok_or_else(|| format!("{name} is advertised"))?;
-        if name == "get_symbol" {
+        if name == "symbols" {
             assert!(
                 !input_validator.is_valid(&request),
                 "removed exact selection fields refuse in schema"
@@ -1277,9 +1279,9 @@ async fn packages_beside_the_local_scope_or_rev_refuse_naming_packages() -> Test
             "{request}: {}",
             failure.text
         );
-        if name == "get_symbol" {
+        if name == "symbols" {
             assert!(
-                failure.message.contains("tool get_symbol")
+                failure.message.contains("tool symbols")
                     && failure.message.contains("accepted exclude, id, include")
                     && !failure.message.contains("accepted packages"),
                 "the schema refusal lists exact retrieval fields: {request}: {}",
@@ -1413,8 +1415,8 @@ async fn a_commit_search_hit_validates_against_the_served_output_schema() -> Tes
 async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
     let (_directory, client, server_task) = served_fixture().await?;
     let id = workspace_client::captured_seed(&client, "beacon_one", "lib.rs").await?;
-    let current = structured_answer(&client, "get_symbol", &json!({ "id": id })).await?;
-    let tree = current["revision"]
+    let current = structured_answer(&client, "symbols", &json!({ "id": id })).await?;
+    let tree = current["symbols"][0]["revision"]
         .as_str()
         .ok_or("tree revision")?
         .to_owned();
@@ -1427,8 +1429,10 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
         "{syntax_elements:#}"
     );
     let at_main = json!({ "id": id, "revision": "rift://revision/git/main" });
-    let committed = structured_answer(&client, "get_symbol", &at_main).await?;
-    let commit = committed["revision"].as_str().ok_or("commit revision")?;
+    let committed = structured_answer(&client, "symbols", &at_main).await?;
+    let commit = committed["symbols"][0]["revision"]
+        .as_str()
+        .ok_or("commit revision")?;
     let commit_id = commit
         .strip_prefix("rift://revision/git/")
         .unwrap_or_default();
@@ -1477,7 +1481,7 @@ async fn a_revision_spelling_past_the_advertised_form_refuses_naming_the_field()
     let id = workspace_client::captured_seed(&client, "beacon_one", "lib.rs").await?;
     let refused = [
         (
-            "get_symbol",
+            "symbols",
             json!({ "id": id, "revision": "rift://revision/git/HEAD@{1}" }),
             "field revision",
         ),
@@ -1681,10 +1685,10 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
             rift_protocol::query::QUERY_MAX_RESULTS,
         ),
         (
-            "get_symbol",
+            "symbols",
             json!({"id": id}),
             1,
-            rift_protocol::symbol_read::GET_SYMBOL_MAX_RESULTS,
+            rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
         ),
         (
             "facets",
@@ -1700,6 +1704,11 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
             assert_validates(input, &request, "paged request");
             let answer = structured_answer(&client, name, &request).await?;
             assert_validates(output, &answer, "paged answer");
+            let answer = if name == "symbols" {
+                answer["symbols"][0].clone()
+            } else {
+                answer
+            };
             assert_eq!(
                 answer["pagination"],
                 json!({"page":page,"pages":total,"max_results":1,"total":total})

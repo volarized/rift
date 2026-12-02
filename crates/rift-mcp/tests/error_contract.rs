@@ -49,14 +49,14 @@ async fn served_tool_failures_are_completed_error_results() -> TestResult {
                 "query": "beacon", "paths": { "include": ["[unclosed"] }
             }))?)?)?,
         ),
-        ("get_symbol", json!({ "name": "beacon", "max_results": 0 })),
+        ("symbols", json!({ "name": "beacon", "max_results": 0 })),
         ("facets", json!({ "path": "missing.rs", "position": 0 })),
         (
-            "get_symbol",
+            "symbols",
             json!({ "name": "beacon", "include": {"history": true} }),
         ),
         (
-            "get_symbol",
+            "symbols",
             json!({ "name": "beacon", "revision": "rift://revision/git/main" }),
         ),
         (
@@ -134,7 +134,7 @@ async fn observed_symbol_call(
     let id = workspace_client::captured_seed(&client, "beacon", "lib.rs").await?;
     request["id"] = id.into();
     let outcome = client
-        .call_tool(workspace_client::tool_request("get_symbol", &request))
+        .call_tool(workspace_client::tool_request("symbols", &request))
         .await;
     client.cancel().await?;
     server_task.await?;
@@ -153,6 +153,7 @@ async fn assert_symbol_without_history(root: &std::path::Path) -> TestResult {
     let result = observed_symbol_call(root, json!({"include": ["history"]})).await?;
     assert_eq!(result.is_error, Some(false), "{result:?}");
     let answer = result.structured_content.ok_or("found symbol absent")?;
+    let answer = &answer["symbols"][0];
     assert!(answer["symbol"]["id"].is_string(), "{answer}");
     assert!(answer.get("history").is_none(), "{answer}");
     assert!(answer.get("warnings").is_none(), "{answer}");

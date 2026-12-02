@@ -124,6 +124,8 @@ fn operation(endpoint: Endpoint) -> Value {
         Endpoint::Resolutions => resolutions(),
         Endpoint::Search => search(),
         Endpoint::Symbols => symbols(),
+        Endpoint::Edges => edges(),
+        Endpoint::Flows => flows(),
         Endpoint::Facets => facets(),
         Endpoint::Patterns => patterns(),
         Endpoint::Declarations => declarations(),
@@ -411,12 +413,7 @@ fn search() -> Value {
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": {
-                        "oneOf": [
-                            { "$ref": "#/components/schemas/PackageSearchRequest" },
-                            { "$ref": "#/components/schemas/EdgeSearchRequest" },
-                        ],
-                    },
+                    "schema": { "$ref": "#/components/schemas/PackageSearchRequest" },
                     "examples": {
                         "valid": {
                             "summary": "Valid request",
@@ -465,43 +462,19 @@ fn search() -> Value {
                                 "target": "documentation",
                             },
                         },
-                        "edges": {
-                            "summary": "Exact edge request",
-                            "value": {
-                                "edges": {
-                                    "seeds": ["rift://symbol/pypi/idna/python/idna/codec#Codec"],
-                                    "direction": "outgoing",
-                                    "kinds": ["contains"],
-                                },
-                                "packages": [
-                                    {
-                                        "manager": "pypi",
-                                        "name": "idna",
-                                        "version": "3.12",
-                                        "registry": "pypi.org",
-                                    },
-                                ],
-                            },
-                        },
                     },
                 },
             },
         },
         "responses": {
             "200": {
-                "description": "One ranked package declaration page or one complete edge page.",
+                "description": "One ranked package declaration page.",
                 "content": {
                     "application/json": {
-                        "schema": {
-                            "oneOf": [
-                                { "$ref": "#/components/schemas/PackageSearchPage" },
-                                { "$ref": "#/components/schemas/EdgeSearchPage" },
-                            ],
-                        },
+                        "schema": { "$ref": "#/components/schemas/PackageSearchPage" },
                         "examples": {
                             "valid": search_200_valid(),
                             "documentation": search_200_documentation(),
-                            "edges": search_200_edges(),
                         },
                     },
                 },
@@ -535,6 +508,135 @@ fn search() -> Value {
     })
 }
 
+fn edges() -> Value {
+    json!({
+        "summary": "Read the edges of package symbols.",
+        "description": "Returns one complete page of the raw edges of the selected seed symbols in the selected exact package versions, in one direction and of the selected kinds. The caller pins a later read to the same view with the returned `view`.",
+        "parameters": [
+            { "$ref": "#/components/parameters/Page" },
+            { "$ref": "#/components/parameters/MaxResults" },
+        ],
+        "requestBody": {
+            "description": "Exact edge request.",
+            "required": true,
+            "content": {
+                "application/json": {
+                    "schema": { "$ref": "#/components/schemas/EdgeSearchRequest" },
+                    "examples": {
+                        "edges": {
+                            "summary": "Exact edge request",
+                            "value": {
+                                "edges": {
+                                    "seeds": ["rift://symbol/pypi/idna/python/idna/codec#Codec"],
+                                    "direction": "out",
+                                    "kinds": ["contains"],
+                                },
+                                "packages": [
+                                    {
+                                        "manager": "pypi",
+                                        "name": "idna",
+                                        "version": "3.12",
+                                        "registry": "pypi.org",
+                                    },
+                                ],
+                            },
+                        },
+                    },
+                },
+            },
+        },
+        "responses": {
+            "200": {
+                "description": "One complete edge page.",
+                "content": {
+                    "application/json": {
+                        "schema": { "$ref": "#/components/schemas/EdgeSearchPage" },
+                        "examples": {
+                            "edges": edges_200(),
+                        },
+                    },
+                },
+            },
+            "503": {
+                "description": "The service is temporarily unavailable.",
+                "content": {
+                    "application/problem+json": {
+                        "schema": { "$ref": "#/components/schemas/ProblemDetails" },
+                    },
+                    "application/json": {
+                        "schema": { "$ref": "#/components/schemas/SearchUnavailable" },
+                        "examples": {
+                            "insufficient_coverage": {
+                                "summary": "Required edge coverage is unavailable",
+                                "value": {
+                                    "outcome": "unavailable",
+                                    "reason": "insufficient_coverage",
+                                },
+                            },
+                        },
+                    },
+                },
+                "headers": {
+                    "Retry-After": {
+                        "schema": { "$ref": "#/components/schemas/RetryAfter" },
+                    },
+                },
+            },
+        },
+    })
+}
+
+fn flows() -> Value {
+    json!({
+        "summary": "Read the flows between two package symbols.",
+        "description": "Returns the paths of call edges that lead from `from` to `to`, two symbols of one package or runtime owner, in the release `revision` names. Each flow lists its steps in call order, `from` first and `to` last; flows come shortest first.",
+        "requestBody": {
+            "description": "The pair of symbols and the release to read.",
+            "required": true,
+            "content": {
+                "application/json": {
+                    "schema": { "$ref": "#/components/schemas/FlowsParams" },
+                    "examples": {
+                        "pair": {
+                            "summary": "Flows between two package symbols",
+                            "value": {
+                                "from": "rift://symbol/pypi/idna/python/idna/codec#Codec/encode",
+                                "to": "rift://symbol/pypi/idna/python/idna/core#encode",
+                                "registry": "pypi.org",
+                                "revision": "rift://revision/pypi/pypi.org/idna@3.12",
+                            },
+                        },
+                    },
+                },
+            },
+        },
+        "responses": {
+            "200": {
+                "description": "The flows between the pair.",
+                "content": {
+                    "application/json": {
+                        "schema": { "$ref": "#/components/schemas/FlowsResult" },
+                        "examples": {
+                            "pair": {
+                                "summary": "One flow",
+                                "value": {
+                                    "from": "rift://symbol/pypi/idna/python/idna/codec#Codec/encode",
+                                    "to": "rift://symbol/pypi/idna/python/idna/core#encode",
+                                    "revision": "rift://revision/pypi/pypi.org/idna@3.12",
+                                    "flows": [{"steps": [
+                                        "rift://symbol/pypi/idna/python/idna/codec#Codec/encode",
+                                        "rift://symbol/pypi/idna/python/idna/core#encode",
+                                    ]}],
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    })
+}
+
 fn symbols() -> Value {
     json!({
         "summary": "Read one logical symbol.",
@@ -544,7 +646,7 @@ fn symbols() -> Value {
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": { "$ref": "#/components/schemas/GetSymbolParams" },
+                    "schema": { "$ref": "#/components/schemas/ExactSymbolParams" },
                     "examples": {
                         "exact": {
                             "value": {
@@ -563,7 +665,7 @@ fn symbols() -> Value {
                 "description": "One exact logical symbol.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/GetSymbolResult" },
+                        "schema": { "$ref": "#/components/schemas/ExactSymbolResult" },
                         "examples": {
                             "exact": symbols_200_exact(),
                         },
@@ -577,7 +679,7 @@ fn symbols() -> Value {
                         "schema": { "$ref": "#/components/schemas/ProblemDetails" },
                     },
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/GetSymbolResult" },
+                        "schema": { "$ref": "#/components/schemas/ExactSymbolResult" },
                     },
                 },
                 "headers": {
@@ -590,7 +692,7 @@ fn symbols() -> Value {
                 "description": "The valid identity is absent from the completely searched exact selection.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/GetSymbolResult" },
+                        "schema": { "$ref": "#/components/schemas/ExactSymbolResult" },
                     },
                 },
             },
@@ -825,7 +927,7 @@ fn capabilities_200_valid_value() -> Value {
         "documentation_revision": "8f3371e3",
         "edge_capabilities": [
             {
-                "direction": "incoming",
+                "direction": "in",
                 "kinds": ["contains"],
                 "bounds": {
                     "max_seeds": 64,
@@ -837,7 +939,7 @@ fn capabilities_200_valid_value() -> Value {
                 },
             },
             {
-                "direction": "outgoing",
+                "direction": "out",
                 "kinds": ["contains"],
                 "bounds": {
                     "max_seeds": 64,
@@ -1474,7 +1576,7 @@ fn search_200_documentation() -> Value {
     })
 }
 
-fn search_200_edges_value_symbols_1() -> Value {
+fn edges_200_value_symbols_1() -> Value {
     json!({
         "symbol": {
             "id": "rift://symbol/pypi/idna/python/idna/codec#Codec",
@@ -1520,7 +1622,7 @@ fn search_200_edges_value_symbols_1() -> Value {
     })
 }
 
-fn search_200_edges_value_symbols_2() -> Value {
+fn edges_200_value_symbols_2() -> Value {
     json!({
         "symbol": {
             "id": "rift://symbol/pypi/idna/python/idna/codec#Codec/decode",
@@ -1573,7 +1675,7 @@ fn search_200_edges_value_symbols_2() -> Value {
     })
 }
 
-fn search_200_edges_value_symbols_3() -> Value {
+fn edges_200_value_symbols_3() -> Value {
     json!({
         "symbol": {
             "id": "rift://symbol/pypi/idna/python/idna/codec#Codec/encode",
@@ -1626,15 +1728,15 @@ fn search_200_edges_value_symbols_3() -> Value {
     })
 }
 
-fn search_200_edges_value_symbols() -> Value {
+fn edges_200_value_symbols() -> Value {
     json!([
-        search_200_edges_value_symbols_1(),
-        search_200_edges_value_symbols_2(),
-        search_200_edges_value_symbols_3(),
+        edges_200_value_symbols_1(),
+        edges_200_value_symbols_2(),
+        edges_200_value_symbols_3(),
     ])
 }
 
-fn search_200_edges_value() -> Value {
+fn edges_200_value() -> Value {
     json!({
         "groups": [
             {
@@ -1672,7 +1774,7 @@ fn search_200_edges_value() -> Value {
                 "complete": true,
             },
         ],
-        "symbols": search_200_edges_value_symbols(),
+        "symbols": edges_200_value_symbols(),
         "sources": [
             {
                 "unit": "rift://source/pypi/pypi.org/idna/idna/codec.py",
@@ -1688,10 +1790,10 @@ fn search_200_edges_value() -> Value {
     })
 }
 
-fn search_200_edges() -> Value {
+fn edges_200() -> Value {
     json!({
         "summary": "Edge page",
-        "value": search_200_edges_value(),
+        "value": edges_200_value(),
     })
 }
 

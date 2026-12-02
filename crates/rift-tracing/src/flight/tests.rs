@@ -208,7 +208,7 @@ fn a_warned_table_is_a_warning_and_lists_the_work_of_an_entry() -> TestResult {
         "worker.run",
         component = "worker",
         operation = "worker.run",
-        work = "get_symbol"
+        work = "symbols"
     );
     worker.in_scope(|| warn_in_flight("stop deadline"));
     drop(worker);
@@ -222,7 +222,7 @@ fn a_warned_table_is_a_warning_and_lists_the_work_of_an_entry() -> TestResult {
     assert_eq!(fields["reason"], "stop deadline");
     let listed = operations(published[0])?;
     assert_eq!(listed[0]["operation"], "worker.run");
-    assert_eq!(listed[0]["work"], "get_symbol");
+    assert_eq!(listed[0]["work"], "symbols");
     Ok(())
 }
 

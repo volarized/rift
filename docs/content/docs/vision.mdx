@@ -239,7 +239,7 @@ read answers from what the store already holds.
   languages={["Rust", "JavaScript", "TypeScript", "Markdown", "JSON", "YAML", "TOML", "Python"]}
 />
 
-A [symbol lookup with history](/docs/mcp#tool-get_symbol) follows a declaration through the
+A [symbol lookup with history](/docs/mcp#tool-symbols) follows a declaration through the
 revisions the history store holds, newest first. It shows changes to the declaration's body,
 signature, or decorators, as well as its introduction, removal, or move, and each version names
 the commit's author. A file renamed without a changed byte keeps its timeline, and so does a
@@ -263,7 +263,7 @@ several projects or languages. The [local and global indexes](#index) use the sa
 
 Rift connects a declaration to the source that defines it, the references that use it, the
 declarations it calls, and its committed history. An agent reaches those facts through
-[search](/docs/mcp#tool-search) and [symbol lookup](/docs/mcp#tool-get_symbol), whether they come
+[search](/docs/mcp#tool-search) and [symbol lookup](/docs/mcp#tool-symbols), whether they come
 from the local or global index.
 
 <CodebaseIntelligence />

@@ -46,7 +46,7 @@ async fn incoming_references(configuration: &str, provider: &str) -> TestResult 
         tool_request(
             "search_retrieval",
             &json!({"target":"symbol", "traversal":{
-                "seed":seed, "direction":"incoming", "kinds":["references"]
+                "seed":seed, "direction":"in", "kinds":["references"]
             }, "include": {"providers": true}}),
         ),
     )
@@ -63,7 +63,7 @@ async fn incoming_references(configuration: &str, provider: &str) -> TestResult 
         .as_array()
         .ok_or("caller must carry its traversal path")?;
     assert_eq!(path.len(), 1, "{answer:#}");
-    assert_eq!(path[0]["direction"], json!("incoming"), "{answer:#}");
+    assert_eq!(path[0]["direction"], json!("in"), "{answer:#}");
     let edge = &path[0]["edge"];
     assert_eq!(edge["from"], hit["hit"]["symbol"]["id"], "{answer:#}");
     assert_eq!(edge["to"], json!(seed), "{answer:#}");

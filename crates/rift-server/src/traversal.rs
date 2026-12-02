@@ -95,8 +95,8 @@ pub(crate) fn collect_traversal_hits(
     // A dropped engine contribution answers with its warning: no resend of the same
     // request clears the condition, so a refusal would only hide what the warning names.
     let adjacent = match traversal.direction {
-        TraversalDirection::Incoming => store.incoming(&walked_seed),
-        TraversalDirection::Outgoing => store.outgoing(&walked_seed),
+        TraversalDirection::In => store.incoming(&walked_seed),
+        TraversalDirection::Out => store.outgoing(&walked_seed),
     };
     let indexed = adjacent
         .iter()
@@ -203,8 +203,8 @@ pub(crate) fn edge_coverage_missing(traversal: &SearchTraversal) -> Option<ReadW
 /// reference the engine resolved, and an outgoing hop is a call its call hierarchy names.
 pub(crate) fn engine_kind(direction: TraversalDirection) -> EdgeKind {
     match direction {
-        TraversalDirection::Incoming => EdgeKind::References,
-        TraversalDirection::Outgoing => EdgeKind::Calls,
+        TraversalDirection::In => EdgeKind::References,
+        TraversalDirection::Out => EdgeKind::Calls,
     }
 }
 
@@ -358,17 +358,17 @@ impl TraversalEdge<'_> {
 
     fn next(&self) -> Option<CoreSymbolId> {
         match self {
-            Self::Indexed(edge, HopDirection::Outgoing) => Some(edge.to().clone()),
-            Self::Indexed(edge, HopDirection::Incoming) => Some(edge.from().clone()),
+            Self::Indexed(edge, HopDirection::Out) => Some(edge.to().clone()),
+            Self::Indexed(edge, HopDirection::In) => Some(edge.from().clone()),
             Self::Confirmed(edge, resolved) => match resolved[0].direction {
-                HopDirection::Outgoing => Some(edge.to().clone()),
-                HopDirection::Incoming => Some(edge.from().clone()),
+                HopDirection::Out => Some(edge.to().clone()),
+                HopDirection::In => Some(edge.from().clone()),
             },
             Self::Resolved(hops) => {
                 let hop = hops[0];
                 let next = match hop.direction {
-                    HopDirection::Outgoing => &hop.edge.to,
-                    HopDirection::Incoming => &hop.edge.from,
+                    HopDirection::Out => &hop.edge.to,
+                    HopDirection::In => &hop.edge.from,
                 };
                 CoreSymbolId::new(next.0.clone()).ok()
             }
@@ -406,20 +406,20 @@ fn combined_edges<'edge>(
     direction: TraversalDirection,
 ) -> Vec<TraversalEdge<'edge>> {
     let (engine_hops, stored, hop_direction) = match direction {
-        TraversalDirection::Incoming => (
+        TraversalDirection::In => (
             references.incoming(current),
             store.incoming(current),
-            HopDirection::Incoming,
+            HopDirection::In,
         ),
-        TraversalDirection::Outgoing => (
+        TraversalDirection::Out => (
             references.outgoing(current),
             store.outgoing(current),
-            HopDirection::Outgoing,
+            HopDirection::Out,
         ),
     };
     let neighbor = |edge: &'edge Edge| match hop_direction {
-        HopDirection::Incoming => edge.from.0.as_str(),
-        HopDirection::Outgoing => edge.to.0.as_str(),
+        HopDirection::In => edge.from.0.as_str(),
+        HopDirection::Out => edge.to.0.as_str(),
     };
     let mut resolved = BTreeMap::<_, Vec<_>>::new();
     for hop in engine_hops {
@@ -429,8 +429,8 @@ fn combined_edges<'edge>(
     let mut edges = Vec::new();
     for edge in stored {
         let stored_neighbor = match hop_direction {
-            HopDirection::Incoming => edge.from(),
-            HopDirection::Outgoing => edge.to(),
+            HopDirection::In => edge.from(),
+            HopDirection::Out => edge.to(),
         };
         let confirmed = (edge.kind() == kind)
             .then(|| resolved.remove(stored_neighbor.as_str()))
@@ -779,7 +779,7 @@ pub(crate) mod tests {
     fn traversal_request(seed: &CoreSymbolId, depth: u64, kinds: Vec<EdgeKind>) -> SearchTraversal {
         SearchTraversal {
             seed: Some(rift_protocol::read::SymbolId(seed.as_str().to_owned())),
-            direction: TraversalDirection::Incoming,
+            direction: TraversalDirection::In,
             kinds,
             depth,
             to: None,
@@ -803,7 +803,7 @@ pub(crate) mod tests {
         );
         for (reached_id, path) in &discovered {
             assert_eq!(path.len(), 1);
-            assert_eq!(path[0].direction, super::HopDirection::Incoming);
+            assert_eq!(path[0].direction, super::HopDirection::In);
             // The edge's own `from`/`to` stay in their stored orientation: walking backward
             // never swaps them.
             assert_eq!(path[0].edge.from.0, reached_id.as_str());
@@ -930,10 +930,9 @@ pub(crate) mod tests {
     /// the engine lane populates names no gap.
     #[test]
     fn unproducible_kinds_names_nothing_for_an_empty_or_fully_produced_list() {
-        assert!(super::unproducible_kinds(&[], TraversalDirection::Incoming).is_empty());
+        assert!(super::unproducible_kinds(&[], TraversalDirection::In).is_empty());
         assert!(
-            super::unproducible_kinds(&[EdgeKind::References], TraversalDirection::Incoming)
-                .is_empty()
+            super::unproducible_kinds(&[EdgeKind::References], TraversalDirection::In).is_empty()
         );
     }
 
@@ -942,17 +941,17 @@ pub(crate) mod tests {
     #[test]
     fn produced_edge_kinds_hold_the_engine_kind_of_the_direction() {
         assert_eq!(
-            super::produced_edge_kinds(TraversalDirection::Incoming),
+            super::produced_edge_kinds(TraversalDirection::In),
             std::collections::BTreeSet::from([EdgeKind::References])
         );
         assert_eq!(
-            super::produced_edge_kinds(TraversalDirection::Outgoing),
+            super::produced_edge_kinds(TraversalDirection::Out),
             std::collections::BTreeSet::from([EdgeKind::Calls])
         );
         assert_eq!(
             super::unproducible_kinds(
                 &[EdgeKind::References, EdgeKind::Calls],
-                TraversalDirection::Outgoing
+                TraversalDirection::Out
             ),
             [EdgeKind::References]
         );
@@ -969,14 +968,14 @@ pub(crate) mod tests {
                     EdgeKind::References,
                     EdgeKind::Extends,
                 ],
-                TraversalDirection::Incoming
+                TraversalDirection::In
             ),
             [EdgeKind::Implements, EdgeKind::Extends]
         );
         assert_eq!(
             super::unproducible_kinds(
                 &[EdgeKind::Extends, EdgeKind::Implements,],
-                TraversalDirection::Incoming
+                TraversalDirection::In
             ),
             [EdgeKind::Extends, EdgeKind::Implements]
         );
@@ -994,7 +993,7 @@ pub(crate) mod tests {
                     EdgeKind::Extends,
                     EdgeKind::Implements,
                 ],
-                TraversalDirection::Incoming
+                TraversalDirection::In
             ),
             [EdgeKind::Implements, EdgeKind::Extends]
         );
@@ -1068,7 +1067,7 @@ pub(crate) mod tests {
                 confidence: None,
                 extensions: Extensions::default(),
             },
-            direction: super::HopDirection::Incoming,
+            direction: super::HopDirection::In,
         }
     }
 
@@ -1505,7 +1504,7 @@ pub(crate) mod tests {
             ),
         ]));
         let edge = &store.incoming(&target)[0];
-        let prior = super::graph_hop(edge, rift_protocol::read::HopDirection::Incoming);
+        let prior = super::graph_hop(edge, rift_protocol::read::HopDirection::In);
         let mut confirmed = prior.clone();
         confirmed.edge.occurrence = None;
         let references = crate::EngineReferences::from_incoming(std::collections::BTreeMap::from(
@@ -1545,7 +1544,7 @@ pub(crate) mod tests {
             ),
         ]));
         let edge = &store.outgoing(&caller)[0];
-        let prior = super::graph_hop(edge, rift_protocol::read::HopDirection::Outgoing);
+        let prior = super::graph_hop(edge, rift_protocol::read::HopDirection::Out);
         let mut confirmed = prior.clone();
         confirmed.edge.occurrence = None;
         let references = crate::EngineReferences::from_outgoing(BTreeMap::from([(
@@ -1553,7 +1552,7 @@ pub(crate) mod tests {
             vec![confirmed],
         )]));
         let mut request = traversal_request(&caller, 1, vec![EdgeKind::Calls]);
-        request.direction = TraversalDirection::Outgoing;
+        request.direction = TraversalDirection::Out;
         let walk = super::walk_traversal_with_references(
             &store,
             &caller,

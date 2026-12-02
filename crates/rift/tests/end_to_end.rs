@@ -281,7 +281,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         let id = format!("rift://symbol/local/{path}");
         let answer = proxied_call(
             &client,
-            "get_symbol",
+            "symbols",
             &json!({"id":id, "page":1, "max_results":10}),
         )
         .await?;
@@ -315,7 +315,7 @@ async fn declaration_pages(
 ) -> TestResult {
     let id = "rift://symbol/local/rust/rift_live_fixture#Point/x";
     let request = json!({"id":id, "page":1, "max_results":1});
-    let symbol = proxied_call(client, "get_symbol", &request).await?;
+    let symbol = proxied_call(client, "symbols", &request).await?;
     let revision = symbol["revision"].as_str().ok_or("symbol revision")?;
     assert_eq!(
         symbol["pagination"],
@@ -332,7 +332,7 @@ async fn declaration_pages(
     assert_eq!(facets["pagination"], symbol["pagination"]);
     assert_eq!(facets["revision"], revision);
     assert_eq!(facets["declarations"][0]["kind"], "field_declaration");
-    for (tool, selector) in [("get_symbol", "id"), ("facets", "symbol")] {
+    for (tool, selector) in [("symbols", "id"), ("facets", "symbol")] {
         let request = json!({selector:id,"revision":revision,"page":2,"max_results":1});
         let answer = proxied_call(client, tool, &request).await?;
         assert_eq!(answer["declarations"], json!([]), "{answer}");

@@ -520,7 +520,7 @@ async fn static_edge_provider_filters_captured_calls() -> TestResult {
         &client,
         crate::workspace_client::tool_request(
             "search_retrieval",
-            &json!({"traversal": {"seed": seed, "direction": "outgoing", "kinds": ["calls"]}}),
+            &json!({"traversal": {"seed": seed, "direction": "out", "kinds": ["calls"]}}),
         ),
     )
     .await?;

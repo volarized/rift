@@ -37,8 +37,8 @@ const steps = [
   },
   {
     title: "Symbols",
-    address: "get_symbol",
-    href: "#tool-get_symbol",
+    address: "symbols",
+    href: "#tool-symbols",
     description: "Read the declaration, source, and documentation.",
     owner: "Rift",
     icon: BracketsCurlyIcon,
@@ -106,7 +106,7 @@ export function AgentWorkflow() {
         >
           <IconCard
             title="Global index"
-            href="/docs/developer/protocol/mcp#get_symbol-scope"
+            href="/docs/developer/protocol/mcp#symbols-scope"
             icon={GlobeHemisphereWestIcon}
             className="border-dashed"
           >

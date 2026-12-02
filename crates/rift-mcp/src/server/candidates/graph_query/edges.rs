@@ -28,7 +28,7 @@ use super::installed::{InstalledAnalyses, InstalledTarget};
 mod flows;
 mod inventory;
 mod targets;
-pub(super) use flows::{AcquiredFlows, FlowAcquisition};
+pub(super) use flows::{AcquiredFlows, FlowAcquisition, stored_flows};
 pub(crate) use inventory::EngineInventoryCache;
 use inventory::InventoryRead;
 
@@ -590,7 +590,7 @@ impl RiftMcp {
                     continue;
                 }
                 if SymbolIdentity::parse(seed.as_str())?.owner().is_local()
-                    || (walk.step.direction == TraversalDirection::Outgoing
+                    || (walk.step.direction == TraversalDirection::Out
                         && walk.acquired.installed.contains_key(&seed))
                 {
                     let mut reached = BTreeSet::new();
@@ -746,10 +746,10 @@ impl<'request> AdjacencyWalk<'request> {
         self.captured_readiness_only &= self.step.kind == EdgeKind::Calls;
         let direction = self.step.direction;
         match (direction, self.step.kind) {
-            (TraversalDirection::Incoming, EdgeKind::References) => {
+            (TraversalDirection::In, EdgeKind::References) => {
                 self.incoming_references(seed, frontier).await?;
             }
-            (TraversalDirection::Outgoing, EdgeKind::References) => {
+            (TraversalDirection::Out, EdgeKind::References) => {
                 self.outgoing_references(seed, frontier).await?;
             }
             (_, EdgeKind::HasType) => self.type_step(seed, frontier).await?,
@@ -769,7 +769,7 @@ impl<'request> AdjacencyWalk<'request> {
         frontier: &mut BTreeSet<SymbolId>,
     ) -> Result<(), RiftError> {
         let direction = self.step.direction;
-        let selected = (direction == TraversalDirection::Outgoing).then_some(seed);
+        let selected = (direction == TraversalDirection::Out).then_some(seed);
         let inventory = Box::pin(self.server.inventory_for_kind(
             self.resolved,
             kind,
@@ -790,8 +790,8 @@ impl<'request> AdjacencyWalk<'request> {
                 .filter(|edge| {
                     edge.kinds.contains(&kind)
                         && match direction {
-                            TraversalDirection::Outgoing => &edge.from == seed,
-                            TraversalDirection::Incoming => &edge.to == seed,
+                            TraversalDirection::Out => &edge.from == seed,
+                            TraversalDirection::In => &edge.to == seed,
                         }
                 })
                 .cloned(),
@@ -800,8 +800,8 @@ impl<'request> AdjacencyWalk<'request> {
         for (from, relation, to) in inventory.edges(seed, relation(kind)?, direction) {
             charge_records(&mut self.remaining, &mut self.reached, 1)?;
             frontier.insert(match direction {
-                TraversalDirection::Outgoing => to.clone(),
-                TraversalDirection::Incoming => from.clone(),
+                TraversalDirection::Out => to.clone(),
+                TraversalDirection::In => from.clone(),
             });
             self.acquired
                 .local_edges
@@ -816,7 +816,7 @@ impl<'request> AdjacencyWalk<'request> {
         frontier: &mut BTreeSet<SymbolId>,
     ) -> Result<(), RiftError> {
         let direction = self.step.direction;
-        let selected = (direction == TraversalDirection::Outgoing).then_some(seed);
+        let selected = (direction == TraversalDirection::Out).then_some(seed);
         let deadline = self.deadline.graph_walk_end(self.resolved.capture_elapsed);
         let inventory = Box::pin(self.server.inventory_for_kind(
             self.resolved,
@@ -840,8 +840,8 @@ impl<'request> AdjacencyWalk<'request> {
                     edge.kinds.contains(&EdgeKind::HasType)
                         && endpoint((&edge.from, &edge.to), direction) != seed
                         && match direction {
-                            TraversalDirection::Outgoing => &edge.from == seed,
-                            TraversalDirection::Incoming => &edge.to == seed,
+                            TraversalDirection::Out => &edge.from == seed,
+                            TraversalDirection::In => &edge.to == seed,
                         }
                 })
                 .cloned(),
@@ -849,8 +849,8 @@ impl<'request> AdjacencyWalk<'request> {
         for (from, kind, to) in inventory.edges(seed, SymbolRelation::HasType, direction) {
             charge_records(&mut self.remaining, &mut self.reached, 1)?;
             frontier.insert(match direction {
-                TraversalDirection::Outgoing => to.clone(),
-                TraversalDirection::Incoming => from.clone(),
+                TraversalDirection::Out => to.clone(),
+                TraversalDirection::In => from.clone(),
             });
             self.acquired
                 .local_edges
@@ -953,7 +953,7 @@ impl<'request> AdjacencyWalk<'request> {
         let deadline = self.deadline.graph_walk_end(self.resolved.capture_elapsed);
         let answer = if let Some(target) = self.acquired.installed.get(seed) {
             self.captured_readiness_only = false;
-            if direction != TraversalDirection::Outgoing {
+            if direction != TraversalDirection::Out {
                 return Err(coverage_failure());
             }
             Box::pin(rift_server::installed_graph_calls(
@@ -970,7 +970,7 @@ impl<'request> AdjacencyWalk<'request> {
                 deadline,
             ))
             .await
-        } else if direction == TraversalDirection::Outgoing
+        } else if direction == TraversalDirection::Out
             && !self.configuration.enabled
             && self.selected.is_some()
         {
@@ -1031,8 +1031,8 @@ impl<'request> AdjacencyWalk<'request> {
         self.acquired.incomplete |= !store.is_complete();
         let identity = rift_core::SymbolId::new(seed.as_str())?;
         let adjacent = match self.step.direction {
-            TraversalDirection::Incoming => store.incoming(&identity),
-            TraversalDirection::Outgoing => store.outgoing(&identity),
+            TraversalDirection::In => store.incoming(&identity),
+            TraversalDirection::Out => store.outgoing(&identity),
         };
         let relation = relation(kind)?;
         for edge in adjacent.iter().filter(|edge| edge.kind() == kind) {
@@ -1040,8 +1040,8 @@ impl<'request> AdjacencyWalk<'request> {
             let from = SymbolId(edge.from().as_str().to_owned());
             let to = SymbolId(edge.to().as_str().to_owned());
             frontier.insert(match self.step.direction {
-                TraversalDirection::Incoming => from.clone(),
-                TraversalDirection::Outgoing => to.clone(),
+                TraversalDirection::In => from.clone(),
+                TraversalDirection::Out => to.clone(),
             });
             self.acquired.local_edges.push((from, relation, to));
             self.acquired.edge_facts.push(edge.to_protocol());
@@ -1083,8 +1083,8 @@ impl<'request> AdjacencyWalk<'request> {
                     .filter(|record| record.agrees)
                     .map(|record| {
                         let (caller, target) = match self.step.direction {
-                            TraversalDirection::Outgoing => (seed, &record.static_target),
-                            TraversalDirection::Incoming => (&record.static_target, seed),
+                            TraversalDirection::Out => (seed, &record.static_target),
+                            TraversalDirection::In => (&record.static_target, seed),
                         };
                         QueryOccurrence {
                             target: target.clone(),
@@ -1100,8 +1100,8 @@ impl<'request> AdjacencyWalk<'request> {
         for (neighbor, ranges) in calls.local {
             charge_records(&mut self.remaining, &mut self.reached, ranges.len())?;
             let (caller, target) = match self.step.direction {
-                TraversalDirection::Outgoing => (seed, &neighbor),
-                TraversalDirection::Incoming => (&neighbor, seed),
+                TraversalDirection::Out => (seed, &neighbor),
+                TraversalDirection::In => (&neighbor, seed),
             };
             self.acquired
                 .local_edges
@@ -1171,7 +1171,7 @@ impl<'request> AdjacencyWalk<'request> {
                 engines,
                 roots,
                 &seed,
-                TraversalDirection::Outgoing,
+                TraversalDirection::Out,
                 deadline,
             ))
             .await?;
@@ -1236,7 +1236,7 @@ impl<'request> AdjacencyWalk<'request> {
     }
 
     fn remember_remote_neighbors(&mut self, step: AdjacencyStep) -> Result<(), RiftError> {
-        let incoming = step.direction == TraversalDirection::Incoming;
+        let incoming = step.direction == TraversalDirection::In;
         let (page, _) = self.acquired.pages.last().ok_or_else(coverage_failure)?;
         for group in &page.groups {
             let local = self
@@ -1265,7 +1265,7 @@ impl<'request> AdjacencyWalk<'request> {
     ) -> Result<Option<SearchUnavailable>, RiftError> {
         let selected = self.selected.ok_or_else(coverage_failure)?;
         let step = self.step;
-        let incoming = step.direction == TraversalDirection::Incoming;
+        let incoming = step.direction == TraversalDirection::In;
         if !self.configuration.enabled
             || (incoming && step.kind != EdgeKind::Calls)
             || selected
@@ -1389,8 +1389,8 @@ fn endpoint<'edge>(
     direction: TraversalDirection,
 ) -> &'edge SymbolId {
     match direction {
-        TraversalDirection::Outgoing => to,
-        TraversalDirection::Incoming => from,
+        TraversalDirection::Out => to,
+        TraversalDirection::In => from,
     }
 }
 

@@ -2,7 +2,7 @@ use super::{OperationFixture, StatusCode, assert_registered_field, operation_cli
 use rift_protocol::{
     read::{FacetsParams, SymbolId},
     revision::Revision,
-    symbol_read::GetSymbolParams,
+    symbol_read::ExactSymbolParams,
 };
 use serde_json::{Value, json};
 
@@ -36,14 +36,11 @@ fn symbol_response() -> Value {
 
 #[tokio::test]
 async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
-    let request: GetSymbolParams =
+    let request: ExactSymbolParams =
         serde_json::from_value(json!({"id":ID,"revision":RELEASE})).expect("exact runtime request");
     let expected = symbol_response();
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(expected.clone())).await;
-    let answer = client
-        .get_symbol(&request)
-        .await
-        .expect("paired declarations");
+    let answer = client.symbols(&request).await.expect("paired declarations");
     assert_eq!(serde_json::to_value(answer).expect("answer"), expected);
 
     for (field, value) in [
@@ -63,13 +60,13 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
         let mut invalid = expected.clone();
         *invalid.pointer_mut(field).expect("fixture field") = value;
         let (_server, client) = operation_client(OperationFixture::ExactSymbol(invalid)).await;
-        let error = client.get_symbol(&request).await.expect_err(field);
+        let error = client.symbols(&request).await.expect_err(field);
         assert_registered_field(&error, "rift.client.response_invalid", "body");
     }
 
     let other_id = "rift://symbol/stdlib/pypy/python/json/dumps";
     let other_release = "rift://revision/stdlib/pypy@3.13.0";
-    let other_request: GetSymbolParams =
+    let other_request: ExactSymbolParams =
         serde_json::from_value(json!({"id":other_id,"revision":other_release}))
             .expect("different runtime request");
     let mut other = expected;
@@ -80,7 +77,7 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
     other["declarations"][0]["unit"] = json!("rift://source/stdlib/pypy/json/__init__.py");
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(other)).await;
     let error = client
-        .get_symbol(&other_request)
+        .symbols(&other_request)
         .await
         .expect_err("unrelated runtime with stub");
     assert_registered_field(&error, "rift.client.response_invalid", "body");

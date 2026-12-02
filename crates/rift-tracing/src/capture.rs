@@ -1012,7 +1012,13 @@ pub fn install_panic_hook() {
 ///
 /// `panic!` with a literal carries a `&str`; a formatted message carries a `String`; any
 /// other payload is named by its absence.
-fn panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+///
+/// ```
+/// let payload = std::panic::catch_unwind(|| panic!("index {}", 7)).expect_err("it panics");
+/// assert_eq!(rift_tracing::panic_payload(payload.as_ref()), "index 7");
+/// ```
+#[must_use]
+pub fn panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
     let text = payload
         .downcast_ref::<&str>()
         .map(|text| (*text).to_owned())

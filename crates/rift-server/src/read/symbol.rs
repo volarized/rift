@@ -1,10 +1,10 @@
-//! The exact `get_symbol` read of one project symbol at the revision a service serves.
+//! The exact `symbols` read of one project symbol at the revision a service serves.
 
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::SymbolIdentity;
 use rift_protocol::read::{ReadWarning, SymbolHistory, SymbolId};
 use rift_protocol::symbol_read::{
-    GetSymbolParams, GetSymbolResult, SymbolAlternative, SymbolDeclaration, SymbolMatchContext,
+    ExactSymbolParams, ExactSymbolResult, SymbolAlternative, SymbolDeclaration, SymbolMatchContext,
     SymbolNotFound, SymbolUnavailableReason,
 };
 
@@ -25,9 +25,9 @@ impl ReadService {
     /// `read_invalid` for a malformed identity, page or `max_results`, and the index or history read failure.
     pub fn exact_symbol(
         &self,
-        request: &GetSymbolParams,
+        request: &ExactSymbolParams,
         ready: bool,
-    ) -> Result<GetSymbolResult, RiftError> {
+    ) -> Result<ExactSymbolResult, RiftError> {
         self.read_exact_symbol(request, ready, false)
     }
 
@@ -38,8 +38,8 @@ impl ReadService {
     /// Returns the same errors as [`Self::exact_symbol`].
     pub fn exact_current_symbol(
         &self,
-        request: &GetSymbolParams,
-    ) -> Result<GetSymbolResult, RiftError> {
+        request: &ExactSymbolParams,
+    ) -> Result<ExactSymbolResult, RiftError> {
         self.read_exact_symbol(
             request,
             true,
@@ -53,10 +53,10 @@ impl ReadService {
     /// Returns the same errors as [`Self::exact_symbol`].
     pub fn exact_symbol_in_publication(
         &self,
-        request: &GetSymbolParams,
+        request: &ExactSymbolParams,
         ready: bool,
         verified_current: bool,
-    ) -> Result<GetSymbolResult, RiftError> {
+    ) -> Result<ExactSymbolResult, RiftError> {
         self.read_exact_symbol(
             request,
             ready,
@@ -83,10 +83,10 @@ impl ReadService {
 
     fn read_exact_symbol(
         &self,
-        request: &GetSymbolParams,
+        request: &ExactSymbolParams,
         ready: bool,
         allow_direct: bool,
-    ) -> Result<GetSymbolResult, RiftError> {
+    ) -> Result<ExactSymbolResult, RiftError> {
         if request.registry.is_some() {
             return errors::server::read_invalid()
                 .field("registry")
@@ -96,7 +96,7 @@ impl ReadService {
         let identity = SymbolIdentity::parse(request.id.as_str())?;
         let limit = super::accepted_max_results(
             request.max_results,
-            rift_protocol::symbol_read::GET_SYMBOL_MAX_RESULTS,
+            rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
         )?;
         self.accept_revision(request.revision.as_ref())?;
         let revision = self.served_revision()?;
@@ -136,7 +136,7 @@ impl ReadService {
                 ));
             }
             let (alternatives, detail) = symbol_alternatives(&index, &identity)?;
-            return Ok(GetSymbolResult::Missing {
+            return Ok(ExactSymbolResult::Missing {
                 symbol_not_found: SymbolNotFound {
                     id: request.id.clone(),
                     alternatives,
@@ -159,13 +159,13 @@ impl ReadService {
     /// the projections the request names.
     fn found_symbol(
         &self,
-        request: &GetSymbolParams,
+        request: &ExactSymbolParams,
         readable: &rift_index::ReadableSymbol,
         key: &rift_core::SymbolId,
         page: DeclarationPage,
         mut warnings: Vec<ReadWarning>,
         direct_declaration: Option<SymbolDeclaration>,
-    ) -> Result<GetSymbolResult, RiftError> {
+    ) -> Result<ExactSymbolResult, RiftError> {
         let symbol = readable.to_protocol_symbol();
         if !symbol.name_is_public() {
             let (bindings, _) = self.index.symbols_by_identity_page(key, 0, 1)?;
@@ -200,7 +200,7 @@ impl ReadService {
             .documentation
             .then(|| exact_documentation(&self.index, request));
         warnings.extend(super::symbol_disagreement_warning(readable.assembled()));
-        Ok(GetSymbolResult::Found {
+        Ok(ExactSymbolResult::Found {
             symbol: Box::new(symbol),
             declarations,
             pagination: rift_protocol::read::Pagination::new(
@@ -258,7 +258,7 @@ fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolIdentity)
 /// The bounded documentation that refers to the requested symbol.
 fn exact_documentation(
     index: &WorkspaceIndex,
-    request: &GetSymbolParams,
+    request: &ExactSymbolParams,
 ) -> rift_protocol::documentation::DocumentationContext {
     let mut bytes_left = rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize;
     rift_index::documentation_context_with_budget(
@@ -318,11 +318,11 @@ struct DeclarationPage {
 }
 
 fn unavailable(
-    request: &GetSymbolParams,
+    request: &ExactSymbolParams,
     reason: SymbolUnavailableReason,
     warnings: Vec<ReadWarning>,
-) -> GetSymbolResult {
-    GetSymbolResult::Unavailable {
+) -> ExactSymbolResult {
+    ExactSymbolResult::Unavailable {
         id: request.id.clone(),
         revision: None,
         reason,

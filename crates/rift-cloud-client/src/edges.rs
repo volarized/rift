@@ -1,4 +1,4 @@
-//! Raw adjacency through the existing bounded global search transport.
+//! Raw adjacency through the bounded global edge transport.
 
 use std::collections::HashSet;
 
@@ -181,7 +181,7 @@ impl GlobalClient {
         };
         let raw = match self
             .request_with_query(
-                contract::Endpoint::Search,
+                contract::Endpoint::Edges,
                 body,
                 &query,
                 crate::active_response_body_bytes_max(
@@ -196,7 +196,7 @@ impl GlobalClient {
         };
         let parsed = match response::exact_response(
             raw,
-            contract::Endpoint::Search.operation_id(),
+            contract::Endpoint::Edges.operation_id(),
             &[200, 503],
             |status, value| {
                 matches!(
@@ -522,8 +522,8 @@ fn validate_group(
         }
         rift_core::SourceUnitId::parse(occurrence.source.unit.as_str())?;
         let matches = match selection.direction {
-            rift_protocol::read::TraversalDirection::Incoming => &occurrence.target == seed,
-            rift_protocol::read::TraversalDirection::Outgoing => {
+            rift_protocol::read::TraversalDirection::In => &occurrence.target == seed,
+            rift_protocol::read::TraversalDirection::Out => {
                 occurrence.enclosing.as_ref() == Some(seed)
             }
         };
@@ -553,8 +553,8 @@ fn validate_group(
         SymbolIdentity::parse(edge.to.as_str())
             .map_err(|_| invalid("edge endpoint is not canonical"))?;
         let matches = match selection.direction {
-            rift_protocol::read::TraversalDirection::Incoming => &edge.to == seed,
-            rift_protocol::read::TraversalDirection::Outgoing => &edge.from == seed,
+            rift_protocol::read::TraversalDirection::In => &edge.to == seed,
+            rift_protocol::read::TraversalDirection::Out => &edge.from == seed,
         };
         if !matches
             || edge.kinds.is_empty()

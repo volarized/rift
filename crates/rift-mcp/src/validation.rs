@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, OnceLock, RwLock as SyncRwLock, Weak};
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind, RecursiveMode, Watcher as _};
 use rift_core::ProjectPath;
@@ -838,6 +839,8 @@ pub(crate) struct IndexValidation {
     /// makes that a named refusal on the first request rather than a timeout on
     /// every one.
     pub(crate) supervisor_running: Arc<AtomicBool>,
+    /// The payload of the panic that ended the index supervisor, when one did.
+    pub(crate) supervisor_panic: OnceLock<String>,
     /// The engine hold each publication hands its changed files to, set once the server
     /// holds one. Absent in a test that builds no server.
     engines: std::sync::OnceLock<Arc<EngineHold>>,
@@ -1175,6 +1178,7 @@ impl IndexValidation {
                 discovery_epoch: AtomicU64::new(0),
                 watch_failed: Arc::new(AtomicBool::new(false)),
                 supervisor_running: Arc::new(AtomicBool::new(true)),
+                supervisor_panic: OnceLock::new(),
                 invalidations,
                 changed: Arc::new(Notify::new()),
                 read_capture: Notify::new(),
@@ -3199,7 +3203,7 @@ impl LexicalWrite {
 /// The store refuses a whole batch over one oversized unit, and a publication cannot wait
 /// on an operator raising a bound the configuration does not expose. The unit is left out
 /// of the lexical index instead: its file stays in the syntax index and keeps answering
-/// `get_symbol` and symbol search, and only its text ranking is absent. The change keeps
+/// `symbols` and symbol search, and only its text ranking is absent. The change keeps
 /// every replaced path and recorded digest, so the stored units of a file whose one unit
 /// grew past the bound are still deleted, and the file is not derived again until its
 /// bytes change.
@@ -3228,7 +3232,7 @@ fn record_units_left_out(left_out: &[IndexDocument], unit_bytes_max: usize) {
             observed = unit.content().len(),
             maximum = unit_bytes_max,
             "lexical unit left out of the search index: its content exceeds the unit byte \
-             bound; the file still answers get_symbol and symbol search"
+             bound; the file still answers symbols and symbol search"
         );
     }
 }
@@ -5046,12 +5050,11 @@ pub(crate) async fn run_index_supervisor_with(
 
 /// Reconciles observations until cancellation, before the native watcher releases.
 async fn run_index_supervisor_loop(
-    mut invalidations: mpsc::Receiver<()>,
+    invalidations: mpsc::Receiver<()>,
     context: IndexSupervisorContext,
     capture: impl CaptureWorkspace + Clone + Send + 'static,
 ) {
     let validation = Arc::clone(&context.validation);
-    let published = Arc::clone(&context.published);
     // The guard reports the supervisor's end however it comes: a return, a cancellation, or
     // a panic unwinding this task. A reader that meets the readiness deadline needs to know
     // which of those happened, and the process that panicked cannot tell them afterwards.
@@ -5059,6 +5062,29 @@ async fn run_index_supervisor_loop(
         Arc::clone(&validation.supervisor_running),
         Arc::clone(&validation.changed),
     );
+    // A panic keeps its payload for the refusal every later read answers with, before the
+    // guard clears the running flag and the panic goes on to end the task.
+    let supervised =
+        std::panic::AssertUnwindSafe(Box::pin(supervise(invalidations, context, capture)))
+            .catch_unwind()
+            .await;
+    if let Err(payload) = supervised {
+        let _ = validation
+            .supervisor_panic
+            .set(rift_tracing::panic_payload(payload.as_ref()));
+        std::panic::resume_unwind(payload);
+    }
+}
+
+/// The supervisor's work: background preparation, the initial publication, then one
+/// rebuild per coalesced batch of invalidations until cancellation.
+async fn supervise(
+    mut invalidations: mpsc::Receiver<()>,
+    context: IndexSupervisorContext,
+    capture: impl CaptureWorkspace + Clone + Send + 'static,
+) {
+    let validation = Arc::clone(&context.validation);
+    let published = Arc::clone(&context.published);
     let (mut background, mut version_control) = match background::start(&context).await {
         Ok(Some(scheduling)) => scheduling,
         Ok(None) => return,
@@ -7115,7 +7141,7 @@ pub(crate) mod tests {
         let (published, _) = state.blocking_read().snapshot();
         assert_eq!(published.epoch, late_epoch);
         let params = serde_json::from_value(serde_json::json!({"name": "beacon"}))?;
-        let answer = published.reads.get_symbol(&params)?;
+        let answer = published.reads.lookup_symbol(&params)?;
         assert!(answer.hits.is_empty());
         // D37: a file a bound left out is outside the indexed set, so the answer carries
         // nothing for it while the publication keeps the omission it captured.
@@ -8736,7 +8762,7 @@ pub(crate) mod tests {
         let large = rift_core::ProjectPath::new("large.rs")?;
         // D37: the publication keeps the omission a bound made; the answer carries nothing
         // for it, as for a file the source policy excludes.
-        let answer = published.reads.get_symbol(&params)?;
+        let answer = published.reads.lookup_symbol(&params)?;
         assert!(
             published
                 .reads
@@ -8759,7 +8785,7 @@ pub(crate) mod tests {
         };
         assert!(!published.visible_refused.is_empty());
         assert!(published.reads.file_warning(&large).is_some());
-        assert!(published.reads.get_symbol(&params)?.warnings.is_empty());
+        assert!(published.reads.lookup_symbol(&params)?.warnings.is_empty());
         fs::remove_file(directory.path().join("large.rs"))?;
         let repaired = RebuildRequest {
             previous: Some(published),
@@ -8775,7 +8801,7 @@ pub(crate) mod tests {
         };
         assert!(published.visible_refused.is_empty());
         assert!(published.reads.file_warning(&large).is_none());
-        assert!(published.reads.get_symbol(&params)?.warnings.is_empty());
+        assert!(published.reads.lookup_symbol(&params)?.warnings.is_empty());
         Ok(())
     }
 
@@ -8821,7 +8847,7 @@ pub(crate) mod tests {
             "the rescan answers for the tree a full build answers for"
         );
         let params = serde_json::from_value(serde_json::json!({"name": "fresh"}))?;
-        assert_eq!(rescanned.reads.get_symbol(&params)?.hits.len(), 1);
+        assert_eq!(rescanned.reads.lookup_symbol(&params)?.hits.len(), 1);
 
         fs::write(
             directory.path().join("rift.toml"),
@@ -9966,7 +9992,7 @@ pub(crate) mod tests {
     /// How many declarations named `name` one snapshot answers.
     fn declarations_named(published: &PublishedWorkspace, name: &str) -> TestResult<usize> {
         let params = serde_json::from_value(serde_json::json!({ "name": name }))?;
-        Ok(published.reads.get_symbol(&params)?.hits.len())
+        Ok(published.reads.lookup_symbol(&params)?.hits.len())
     }
 
     /// The startup record names the installed epoch after every selected file is prepared.
@@ -13182,6 +13208,59 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A panic on the supervisor's task keeps its payload for the refusal and still ends
+    /// the task as a panic.
+    #[tokio::test]
+    async fn a_supervisor_panic_keeps_its_payload() -> TestResult {
+        /// Panics when the supervisor clones the capture that holds it.
+        struct PanicsOnClone;
+
+        impl Clone for PanicsOnClone {
+            fn clone(&self) -> Self {
+                panic!("the capture refused to clone")
+            }
+        }
+
+        const WAIT_MAX: Duration = Duration::from_secs(3);
+        let directory = pinned_workspace()?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        let (validation, invalidations) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        let _cancel = validation.cancellation.clone().drop_guard();
+        let published = Arc::new(RwLock::new(IndexState {
+            current: stable_candidate(directory.path(), 0)?,
+            failure: None,
+        }));
+        let watcher = unwatched(directory.path(), &validation)?;
+        let blocking = BlockingExecutor::isolated(1, 60_000);
+        let context = cancellation_context(directory.path(), &validation, &published, &blocking);
+        let marker = PanicsOnClone;
+        let capture = move |_: &std::path::Path, _: WorkspaceIndexLimits, _: &RebuildRequest| {
+            // The closure holds the marker, so cloning the closure clones it.
+            let PanicsOnClone = &marker;
+            errors::index::workspace_cancelled().fail()
+        };
+        let task = tokio::spawn(super::run_index_supervisor_with(
+            watcher,
+            invalidations,
+            context,
+            capture,
+        ));
+        validation.observe_whole_workspace()?;
+
+        let ended = tokio::time::timeout(WAIT_MAX, task).await?;
+        assert!(
+            ended.as_ref().is_err_and(tokio::task::JoinError::is_panic),
+            "{ended:?}"
+        );
+        assert_eq!(
+            validation.supervisor_panic.get().map(String::as_str),
+            Some("the capture refused to clone")
+        );
+        assert!(!validation.supervisor_running.load(Ordering::Acquire));
+        Ok(())
+    }
+
     /// Shutdown cancellation reaches the capture already running on the worker pool.
     #[tokio::test]
     async fn shutdown_cancels_the_running_capture() -> TestResult {
@@ -13382,7 +13461,7 @@ pub(crate) mod tests {
                     "max_results": 64,
                     "page": page,
                 }))?;
-                let result = reads.get_symbol(&params)?;
+                let result = reads.lookup_symbol(&params)?;
                 if !result.warnings.is_empty() {
                     return Err(format!(
                         "symbol read is incomplete for {name}: {:?}",
