@@ -1819,13 +1819,13 @@ pub fn pair_identity_unresolved_source(schema: &mut Schema) {
     }
 }
 
-/// A [`GetSymbolHit`](crate::read::GetSymbolHit) addresses its declaration through
+/// A [`SymbolLookupHit`](crate::read::SymbolLookupHit) addresses its declaration through
 /// exactly one of `path` (a project declaration) or `unit` (a dependency or standard
 /// library declaration).
-pub fn get_symbol_hit_addresses_one_location(schema: &mut Schema) {
-    use crate::read::GetSymbolHit;
-    let path = property!(GetSymbolHit, path);
-    let unit = property!(GetSymbolHit, unit);
+pub fn symbol_lookup_hit_addresses_one_location(schema: &mut Schema) {
+    use crate::read::SymbolLookupHit;
+    let path = property!(SymbolLookupHit, path);
+    let unit = property!(SymbolLookupHit, unit);
     append(schema, one_of(vec![requires(&[path]), requires(&[unit])]));
 }
 
@@ -1916,10 +1916,10 @@ pub fn declare_type_expression_empty_defaults(schema: &mut Schema) {
     declare_empty_object_defaults(schema, &[property!(TypeExpression, extensions)]);
 }
 
-/// A [`GetSymbolResult`](crate::read::GetSymbolResult) states `default: []` on `warnings`.
-pub fn declare_get_symbol_result_empty_defaults(schema: &mut Schema) {
-    use crate::read::GetSymbolResult;
-    declare_empty_array_defaults(schema, &[property!(GetSymbolResult, warnings)]);
+/// A [`SymbolLookupResult`](crate::read::SymbolLookupResult) states `default: []` on `warnings`.
+pub fn declare_symbol_lookup_result_empty_defaults(schema: &mut Schema) {
+    use crate::read::SymbolLookupResult;
+    declare_empty_array_defaults(schema, &[property!(SymbolLookupResult, warnings)]);
 }
 
 /// A [`FacetsResult`](crate::read::FacetsResult) states `default: []` on `warnings`. `facets`
@@ -2759,9 +2759,9 @@ mod tests {
     }
 
     #[test]
-    fn get_symbol_hit_addresses_one_location_states_exclusive_composition() {
+    fn symbol_lookup_hit_addresses_one_location_states_exclusive_composition() {
         let mut schema = schema_from(json!({}));
-        get_symbol_hit_addresses_one_location(&mut schema);
+        symbol_lookup_hit_addresses_one_location(&mut schema);
         assert_eq!(
             schema.as_value(),
             &json!({
@@ -2941,8 +2941,8 @@ mod tests {
                 vec![("extensions", object)],
             ),
             (
-                "GetSymbolResult",
-                serde_json::to_value(schema_for!(crate::read::GetSymbolResult)).expect("schema"),
+                "SymbolLookupResult",
+                serde_json::to_value(schema_for!(crate::read::SymbolLookupResult)).expect("schema"),
                 vec![("warnings", array.clone())],
             ),
             (
@@ -3021,8 +3021,8 @@ mod tests {
                 &["startup_timeout", "request_timeout", "output_limit"],
             ),
             (
-                "GetSymbolParams",
-                serde_json::to_value(schema_for!(crate::read::GetSymbolParams)).expect("schema"),
+                "SymbolLookupParams",
+                serde_json::to_value(schema_for!(crate::read::SymbolLookupParams)).expect("schema"),
                 &["revision"],
             ),
             (

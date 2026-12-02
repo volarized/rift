@@ -105,6 +105,14 @@ def array_value(value: Json, context: str) -> list[Json]:
     return value
 
 
+def only_symbol(answer: JsonObject) -> JsonObject:
+    """Return the one entry a `symbols` answer holds for one requested id."""
+    entries = array_value(answer.get("symbols"), "symbols answer")
+    if len(entries) != 1:
+        raise AssertionError(f"one requested id answers one entry: {answer!r}")
+    return object_value(entries[0], "symbols entry")
+
+
 def string_value(value: Json, context: str) -> str:
     """Require a nonempty string before using an emitted address."""
     if not isinstance(value, str) or not value:

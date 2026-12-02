@@ -44,11 +44,13 @@ const ERROR_STATUSES: [StatusCode; 10] = [
     StatusCode::SERVICE_UNAVAILABLE,
 ];
 
-const ENDPOINTS: [Endpoint; 7] = [
+const ENDPOINTS: [Endpoint; 9] = [
     Endpoint::Capabilities,
     Endpoint::Resolutions,
     Endpoint::Search,
     Endpoint::Symbols,
+    Endpoint::Edges,
+    Endpoint::Flows,
     Endpoint::Facets,
     Endpoint::Patterns,
     Endpoint::Declarations,
@@ -60,6 +62,8 @@ pub(crate) enum Endpoint {
     Resolutions,
     Search,
     Symbols,
+    Edges,
+    Flows,
     Facets,
     Patterns,
     Declarations,
@@ -72,6 +76,8 @@ impl Endpoint {
             Self::Resolutions => "/v1/resolutions",
             Self::Search => "/v1/search",
             Self::Symbols => "/v1/symbols",
+            Self::Edges => "/v1/edges",
+            Self::Flows => "/v1/flows",
             Self::Facets => "/v1/facets",
             Self::Patterns => "/v1/patterns",
             Self::Declarations => "/v1/declarations",
@@ -84,6 +90,8 @@ impl Endpoint {
             Self::Resolutions
             | Self::Search
             | Self::Symbols
+            | Self::Edges
+            | Self::Flows
             | Self::Facets
             | Self::Patterns
             | Self::Declarations => Method::POST,
@@ -95,7 +103,9 @@ impl Endpoint {
             Self::Capabilities => "getCapabilities",
             Self::Resolutions => "resolvePackageContext",
             Self::Search => "searchPackages",
-            Self::Symbols => "get_symbol",
+            Self::Symbols => "symbols",
+            Self::Edges => "edges",
+            Self::Flows => "flows",
             Self::Facets => "facets",
             Self::Patterns => "searchPackagePatterns",
             Self::Declarations => "findDeclarations",
@@ -220,6 +230,7 @@ pub fn validate(path: &Path) -> Result<(), ContractError> {
     validate_symbol_contract(&document).map_err(&invalid)?;
     validate_facets_contract(&document).map_err(&invalid)?;
     validate_search_contract(&document).map_err(&invalid)?;
+    validate_edges_contract(&document).map_err(&invalid)?;
     validate_bounds(&spec).map_err(&invalid)?;
     validate_optional_properties_omit_null(&document).map_err(&invalid)?;
     validate_patterns(&document).map_err(&invalid)?;
@@ -343,8 +354,10 @@ fn validate_response_media(
             }
             continue;
         }
-        if matches!(endpoint, Endpoint::Symbols | Endpoint::Search)
-            && *status == StatusCode::SERVICE_UNAVAILABLE
+        if matches!(
+            endpoint,
+            Endpoint::Symbols | Endpoint::Search | Endpoint::Edges
+        ) && *status == StatusCode::SERVICE_UNAVAILABLE
         {
             if response.content.len() != 2
                 || !response.content.contains_key("application/json")
@@ -401,17 +414,11 @@ fn validate_search_contract(document: &Value) -> Result<(), String> {
     for (schema, expected) in [
         (
             &operation["requestBody"]["content"]["application/json"]["schema"],
-            json!({"oneOf": [
-                {"$ref": "#/components/schemas/PackageSearchRequest"},
-                {"$ref": "#/components/schemas/EdgeSearchRequest"}
-            ]}),
+            json!({"$ref": "#/components/schemas/PackageSearchRequest"}),
         ),
         (
             &operation["responses"]["200"]["content"]["application/json"]["schema"],
-            json!({"oneOf": [
-                {"$ref": "#/components/schemas/PackageSearchPage"},
-                {"$ref": "#/components/schemas/EdgeSearchPage"}
-            ]}),
+            json!({"$ref": "#/components/schemas/PackageSearchPage"}),
         ),
         (
             &operation["responses"]["503"]["content"]["application/json"]["schema"],
@@ -419,7 +426,31 @@ fn validate_search_contract(document: &Value) -> Result<(), String> {
         ),
     ] {
         if schema != &expected {
-            return Err("POST /v1/search must declare ranked and raw edge reads".to_owned());
+            return Err("POST /v1/search must declare ranked package reads".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Pins `/v1/edges` to the raw edge request, its page, and the typed unavailable outcome.
+fn validate_edges_contract(document: &Value) -> Result<(), String> {
+    let operation = &document["paths"]["/v1/edges"]["post"];
+    for (schema, expected) in [
+        (
+            &operation["requestBody"]["content"]["application/json"]["schema"],
+            json!({"$ref": "#/components/schemas/EdgeSearchRequest"}),
+        ),
+        (
+            &operation["responses"]["200"]["content"]["application/json"]["schema"],
+            json!({"$ref": "#/components/schemas/EdgeSearchPage"}),
+        ),
+        (
+            &operation["responses"]["503"]["content"]["application/json"]["schema"],
+            json!({"$ref": "#/components/schemas/SearchUnavailable"}),
+        ),
+    ] {
+        if schema != &expected {
+            return Err("POST /v1/edges must declare raw edge reads".to_owned());
         }
     }
     Ok(())
@@ -435,14 +466,14 @@ fn validate_symbol_contract(document: &Value) -> Result<(), String> {
         return Err("POST /v1/symbols must not declare query selectors".to_owned());
     }
     let request = &operation["requestBody"]["content"]["application/json"]["schema"];
-    if request != &json!({"$ref": "#/components/schemas/GetSymbolParams"}) {
-        return Err("POST /v1/symbols request must use GetSymbolParams".to_owned());
+    if request != &json!({"$ref": "#/components/schemas/ExactSymbolParams"}) {
+        return Err("POST /v1/symbols request must use ExactSymbolParams".to_owned());
     }
     for status in ["200", "404", "503"] {
         let response = &operation["responses"][status]["content"]["application/json"]["schema"];
-        if response != &json!({"$ref": "#/components/schemas/GetSymbolResult"}) {
+        if response != &json!({"$ref": "#/components/schemas/ExactSymbolResult"}) {
             return Err(format!(
-                "POST /v1/symbols {status} response must use GetSymbolResult"
+                "POST /v1/symbols {status} response must use ExactSymbolResult"
             ));
         }
     }
@@ -450,14 +481,14 @@ fn validate_symbol_contract(document: &Value) -> Result<(), String> {
     let max_results_max = rift_protocol::read::PAGE_LIMIT_MAX;
     for (path, actual, expected) in [
         (
-            "GetSymbolResult/found/declarations/maxItems",
-            schemas["GetSymbolResult"]["oneOf"][0]["properties"]["declarations"]["maxItems"]
+            "ExactSymbolResult/found/declarations/maxItems",
+            schemas["ExactSymbolResult"]["oneOf"][0]["properties"]["declarations"]["maxItems"]
                 .as_u64(),
             max_results_max,
         ),
         (
-            "GetSymbolParams/max_results/maximum",
-            schemas["GetSymbolParams"]["properties"]["max_results"]["maximum"].as_u64(),
+            "ExactSymbolParams/max_results/maximum",
+            schemas["ExactSymbolParams"]["properties"]["max_results"]["maximum"].as_u64(),
             max_results_max,
         ),
     ] {
@@ -858,13 +889,15 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<DocumentationContext>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchHit>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchTraversal>();
-    let _ = generator.subschema_for::<rift_protocol::symbol_read::GetSymbolParams>();
-    let _ = generator.subschema_for::<rift_protocol::symbol_read::GetSymbolResult>();
+    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolParams>();
+    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolResult>();
     let _ = generator.subschema_for::<rift_protocol::read::FacetsParams>();
     let _ = generator.subschema_for::<rift_protocol::read::FacetsResult>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsParams>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsResult>();
 
+    let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsParams>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsResult>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeSearchRequest>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeSearchPage>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeCapability>();

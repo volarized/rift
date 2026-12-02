@@ -242,7 +242,7 @@ fn a_definite_symbol_miss_has_text_and_a_typed_body() {
         "symbol_not_found": {"id": id, "message": message, "alternatives": []},
         "revision": "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11",
     });
-    let answer: rift_protocol::mcp_symbol::GetSymbolResult =
+    let answer: rift_protocol::mcp_symbol::SymbolResult =
         serde_json::from_value(structured.clone()).expect("a typed miss");
     let Ok(CallToolResponse::Complete(result)) = Json(answer).into_call_tool_result() else {
         panic!("a definite miss completes successfully");

@@ -159,14 +159,14 @@ mod tests {
             &caller,
             local.clone(),
             vec![span(10, 30)],
-            rift_protocol::read::TraversalDirection::Outgoing,
+            rift_protocol::read::TraversalDirection::Out,
             rift_protocol::read::EdgeProvider::Lsp,
         );
         hierarchy.push_local(
             &caller,
             helper,
             vec![span(10, 15)],
-            rift_protocol::read::TraversalDirection::Outgoing,
+            rift_protocol::read::TraversalDirection::Out,
             rift_protocol::read::EdgeProvider::Lsp,
         );
         let merged = merge_calls(

@@ -449,7 +449,7 @@ declaration inventory are built over every prepared file of a publication, so a 
 each larger part of the files would build them again for the files already published. Each
 publication owns its map, source catalog, configuration, and preparation counts.
 
-`search` and `get_symbol` use the declarations already prepared. The server logs
+`search` and `symbols` use the declarations already prepared. The server logs
 [`local_index_preparing`](/docs/developer/protocol/mcp#reads) until the selected local scope is
 complete, including for an exact read that already found a declaration. A `facets` read refuses
 while source preparation is incomplete.
@@ -479,7 +479,7 @@ counter, and the causes. The next observation retries the rebuild.
 <VersionBadge version="v0.0.34" />
 
 With debug capture enabled, `index.build` records its start and epoch before reading a candidate
-tree. A `get_symbol` history read records its start and retains a span until the history request
+tree. A `symbols` history read records its start and retains a span until the history request
 ends. The corpus shutdown tests use these records to observe work in progress before issuing
 `rift server stop`. Starting a client request alone does not prove that work has started.
 
@@ -988,7 +988,7 @@ boundaries the MCP semantic conventions advise, from 10 ms to 300 s. A series na
 `mcp.method.name`: `tools/call`, `tools/list`, `resources/list`, `resources/templates/list`, or
 `resources/read`, and on the server also `initialize` and `ping`. A request the server answers
 also names `mcp.protocol.version`, the version rmcp knows or `_OTHER`, and `network.transport`
-`tcp`. A tool call also names `gen_ai.tool.name`, when the tool is `get_symbol`,
+`tcp`. A tool call also names `gen_ai.tool.name`, when the tool is `symbols`,
 `facets`, or `search`. A tool answered with `isError` records `error.type` `tool_error`. A
 JSON-RPC error records its code as both `error.type` and `rpc.response.status_code`, such as
 `-32602`, or `error.type` `_OTHER` for a code outside the JSON-RPC, MCP, and Rift codes.
@@ -1405,7 +1405,7 @@ identity, and configured parsing bounds.
 The JavaScript and TypeScript providers publish a declaration's attached JSDoc as its
 `documentation`. The walk starts at the statement carrying the declaration - an `export`, or the
 `const`, `let`, or `var` statement it is the first declarator of - and the declaration's `range`
-starts there too, so the JSDoc sits inside the range `get_symbol` answers. Several blocks join
+starts there too, so the JSDoc sits inside the range `symbols` answers. Several blocks join
 with a line break, `@` tags stay as written, and the `/**`, `*/`, and leading `*` markers are
 stripped. A `//` or `/* */` comment or a blank line ends the walk.
 

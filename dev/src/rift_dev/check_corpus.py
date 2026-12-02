@@ -84,6 +84,7 @@ from rift_dev.rift_test_client import (
     collector_counts,
     gate_deadline,
     object_value,
+    only_symbol,
     require,
     string_value,
     utc_now,
@@ -785,8 +786,10 @@ class Corpus:
             else None
         )
         if anchor is not None:
-            detail = await client.call(
-                "get_symbol", {"id": anchor, "exclude": ["documentation", "source"]}
+            detail = only_symbol(
+                await client.call(
+                    "symbols", {"id": anchor, "exclude": ["documentation", "source"]}
+                )
             )
             require(
                 object_value(detail.get("symbol"), "anchor symbol").get("id") == anchor,
@@ -1601,8 +1604,10 @@ class Corpus:
         }
         if self.pin.name in anchors:
             anchor, path = anchors[self.pin.name]
-            exact = await client.call(
-                "get_symbol", {"id": anchor, "exclude": ["documentation", "source"]}
+            exact = only_symbol(
+                await client.call(
+                    "symbols", {"id": anchor, "exclude": ["documentation", "source"]}
+                )
             )
             require(
                 object_value(exact.get("symbol"), "linked symbol").get("id") == anchor,
@@ -1675,14 +1680,16 @@ class Corpus:
                 )
                 hit = selected[0]
                 identity = iri(hit, "symbol")
-                answer = await settled_local(
-                    client,
-                    "get_symbol",
-                    {
-                        "id": identity,
-                        "include": ["history"],
-                        "exclude": ["documentation", "source"],
-                    },
+                answer = only_symbol(
+                    await settled_local(
+                        client,
+                        "symbols",
+                        {
+                            "id": identity,
+                            "include": ["history"],
+                            "exclude": ["documentation", "source"],
+                        },
+                    )
                 )
                 require(
                     object_value(answer.get("symbol"), "shallow symbol").get("id")
@@ -1813,8 +1820,11 @@ class Corpus:
                     [literal(row, "name") for row in bindings(captured)] == ["TEST"],
                     "Bun lost its established Rust TEST identity",
                 )
-                exact = await client.call(
-                    "get_symbol", {"id": anchor, "exclude": ["documentation", "source"]}
+                exact = only_symbol(
+                    await client.call(
+                        "symbols",
+                        {"id": anchor, "exclude": ["documentation", "source"]},
+                    )
                 )
                 require(
                     object_value(exact.get("symbol"), "symbol").get("id") == anchor

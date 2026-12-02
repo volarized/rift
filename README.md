@@ -38,7 +38,7 @@ installer resolves the latest release.
 
 ## MCP
 
-Run `rift mcp` from a codebase. Rift exposes structured reads through `search`, `get_symbol`, and
+Run `rift mcp` from a codebase. Rift exposes structured reads through `search`, `symbols`, and
 `facets` over stdio MCP. Later reads include filesystem changes made by a formatter or another
 process.
 

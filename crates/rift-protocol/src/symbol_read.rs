@@ -7,8 +7,8 @@ use crate::{
     documentation::DocumentationContext,
     identity::{Registry, SymbolIdentity},
     read::{
-        GetSymbolInclude, PAGE_LIMIT_MAX, ProjectPath, ReadWarning, SourceUnitId, Symbol,
-        SymbolHistory, SymbolId, SymbolOrigin, TextRange,
+        PAGE_LIMIT_MAX, ProjectPath, ReadWarning, SourceUnitId, Symbol, SymbolHistory, SymbolId,
+        SymbolInclude, SymbolOrigin, TextRange,
     },
     revision::Revision,
 };
@@ -123,7 +123,7 @@ pub struct CapturedView {
         }
     }
 ]))]
-pub struct GetSymbolParams {
+pub struct ExactSymbolParams {
     /// Canonical symbol address.
     #[serde(deserialize_with = "deserialize_symbol_id")]
     #[schemars(with = "crate::identity::SymbolIdentity")]
@@ -133,8 +133,8 @@ pub struct GetSymbolParams {
     pub registry: Option<Registry>,
     /// Requested projections. Omitted requests none. A declaration's source is read by
     /// `facets` with `symbol`.
-    #[serde(default, skip_serializing_if = "GetSymbolInclude::is_empty")]
-    pub include: GetSymbolInclude,
+    #[serde(default, skip_serializing_if = "SymbolInclude::is_empty")]
+    pub include: SymbolInclude,
     /// The revision to read. A git revision reads that commit of a project, a tree
     /// revision reads the served working tree, and a release revision selects the release
     /// of a package or runtime `id`'s owner. Omitted reads the served working tree, or for
@@ -144,7 +144,7 @@ pub struct GetSymbolParams {
     pub revision: Option<Revision>,
     /// Results per page, at most 10,000.
     #[serde(default = "default_max_results")]
-    #[schemars(range(min = 1_u64, max = GET_SYMBOL_MAX_RESULTS))]
+    #[schemars(range(min = 1_u64, max = SYMBOL_MAX_RESULTS))]
     pub max_results: u64,
     /// The 1-based page to read.
     #[serde(default = "default_page")]
@@ -160,8 +160,177 @@ where
     SymbolId::parse(&value).map_err(serde::de::Error::custom)
 }
 
+/// Most symbol IDs one request names.
+pub const SYMBOL_IDS_MAX: usize = 100;
+
+/// Why a list of symbol IDs is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SymbolIdsViolation {
+    /// The list names no symbol ID.
+    Empty,
+    /// The list names more than [`SYMBOL_IDS_MAX`] symbol IDs.
+    TooMany,
+    /// The list names one symbol ID twice.
+    Repeated,
+}
+
+impl std::fmt::Display for SymbolIdsViolation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("a symbol list names at least one symbol ID"),
+            Self::TooMany => write!(
+                formatter,
+                "a symbol list names at most {SYMBOL_IDS_MAX} symbol IDs"
+            ),
+            Self::Repeated => formatter.write_str("a symbol list names each symbol ID once"),
+        }
+    }
+}
+
+impl std::error::Error for SymbolIdsViolation {}
+
+/// One symbol ID or a list of distinct symbol IDs, at most [`SYMBOL_IDS_MAX`]. A single ID
+/// and a one-element list name the same request; it serializes as the single ID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SymbolIds(Vec<SymbolId>);
+
+impl SymbolIds {
+    /// Selects one symbol.
+    #[must_use]
+    pub fn one(id: SymbolId) -> Self {
+        Self(vec![id])
+    }
+
+    /// Selects every ID of `ids`, in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`SymbolIdsViolation`] `ids` breaks.
+    pub fn new(ids: Vec<SymbolId>) -> Result<Self, SymbolIdsViolation> {
+        if ids.is_empty() {
+            return Err(SymbolIdsViolation::Empty);
+        }
+        if ids.len() > SYMBOL_IDS_MAX {
+            return Err(SymbolIdsViolation::TooMany);
+        }
+        let distinct = ids.iter().collect::<std::collections::BTreeSet<_>>();
+        if distinct.len() != ids.len() {
+            return Err(SymbolIdsViolation::Repeated);
+        }
+        Ok(Self(ids))
+    }
+
+    /// The selected IDs in request order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[SymbolId] {
+        &self.0
+    }
+
+    /// The selected IDs in request order.
+    pub fn iter(&self) -> std::slice::Iter<'_, SymbolId> {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a SymbolIds {
+    type Item = &'a SymbolId;
+    type IntoIter = std::slice::Iter<'a, SymbolId>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl Serialize for SymbolIds {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0.as_slice() {
+            [one] => one.serialize(serializer),
+            many => many.serialize(serializer),
+        }
+    }
+}
+
+/// One canonical symbol ID inside a list.
+struct ListedSymbolId(SymbolId);
+
+impl<'de> Deserialize<'de> for ListedSymbolId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ListedSymbolId;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a symbol ID")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, id: &str) -> Result<ListedSymbolId, E> {
+                SymbolId::parse(id).map(ListedSymbolId).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for SymbolIds {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = SymbolIds;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a symbol ID or a list of distinct symbol IDs")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, id: &str) -> Result<SymbolIds, E> {
+                SymbolId::parse(id).map(SymbolIds::one).map_err(E::custom)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut listed: A,
+            ) -> Result<SymbolIds, A::Error> {
+                let mut ids = Vec::new();
+                while let Some(ListedSymbolId(id)) = listed.next_element()? {
+                    if ids.len() == SYMBOL_IDS_MAX {
+                        return Err(serde::de::Error::custom(SymbolIdsViolation::TooMany));
+                    }
+                    ids.push(id);
+                }
+                SymbolIds::new(ids).map_err(serde::de::Error::custom)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl JsonSchema for SymbolIds {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SymbolIds".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let id = generator.subschema_for::<SymbolIdentity>();
+        schemars::json_schema!({
+            "oneOf": [
+                id,
+                {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": SYMBOL_IDS_MAX,
+                    "uniqueItems": true,
+                    "items": id
+                }
+            ]
+        })
+    }
+}
+
 /// Most declarations returned in one exact symbol page.
-pub const GET_SYMBOL_MAX_RESULTS: u64 = 10_000;
+pub const SYMBOL_MAX_RESULTS: u64 = 10_000;
 fn default_max_results() -> u64 {
     crate::read::MAX_RESULTS_DEFAULT
 }
@@ -299,7 +468,7 @@ pub enum SymbolUnavailableReason {
         "reason": "insufficient_coverage"
     }
 ]))]
-pub enum GetSymbolResult {
+pub enum ExactSymbolResult {
     /// The exact identity was established, even when it has no source declarations.
     Found {
         /// One logical symbol. Its established `id` is required by read validation.
@@ -348,7 +517,7 @@ pub enum GetSymbolResult {
     },
 }
 
-impl GetSymbolResult {
+impl ExactSymbolResult {
     /// The revision this answer reports, absent only from an unavailable read that
     /// established none.
     #[must_use]
@@ -368,7 +537,7 @@ impl GetSymbolResult {
 
     /// Checks an exact answer against its requested address and defining registry.
     #[must_use]
-    pub fn is_valid_for_request(&self, request: &GetSymbolParams) -> bool {
+    pub fn is_valid_for_request(&self, request: &ExactSymbolParams) -> bool {
         self.is_valid_for_selection(&request.id, request.registry.as_ref())
     }
 

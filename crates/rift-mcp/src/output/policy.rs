@@ -145,12 +145,12 @@ mod tests {
         let page = listing(vec![
             described_tool("search"),
             described_tool("facets"),
-            bare_tool("get_symbol"),
+            bare_tool("symbols"),
         ]);
         let expected = listing(vec![
             bare_tool("search"),
             bare_tool("facets"),
-            bare_tool("get_symbol"),
+            bare_tool("symbols"),
         ]);
         let selected = OutputPolicy::Text.select_listing(page);
         assert_eq!(selected, expected);
