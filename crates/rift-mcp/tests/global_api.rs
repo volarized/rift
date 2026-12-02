@@ -173,6 +173,8 @@ pub(crate) enum Hold {
 pub(crate) struct FixtureOptions {
     /// What the symbol and search endpoints answer.
     pub(crate) symbol: SymbolFixture,
+    /// The named symbol whose exact read the fixture refuses.
+    pub(crate) refused_symbol: Option<&'static NamedPosition>,
     /// The answer the fixture holds before it sends it, and for how long.
     pub(crate) hold: Option<Hold>,
     /// The `page_limit_max` the capabilities advertise.
@@ -199,6 +201,7 @@ impl Default for FixtureOptions {
     fn default() -> Self {
         Self {
             symbol: SymbolFixture::Valid,
+            refused_symbol: None,
             hold: None,
             page_limit_max: PAGE_LIMIT_ADVERTISED,
             dependency_entries_max: DEPENDENCY_ENTRIES_ADVERTISED,
@@ -423,6 +426,12 @@ async fn global_handler(
     }
     if path.ends_with("/symbols") {
         state.hold_read().await;
+        if options.refused_symbol.is_some_and(|named| {
+            let id = json!(named_identity(named));
+            requested_ids(&body["id"]).contains(&id)
+        }) {
+            return problem_response(StatusCode::BAD_REQUEST);
+        }
         return symbols_response(&state, options.symbol, &body);
     }
     if path.ends_with("/facets") {

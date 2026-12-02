@@ -1,5 +1,6 @@
 use super::*;
 use rift_protocol::read::{FACETS_SOURCE_BYTES_MAX, FacetsParams, SymbolFacets, SymbolId};
+use rift_protocol::symbol_read::SymbolIds;
 use serde_json::{Value, json};
 
 const SYMBOL: &str = "rift://symbol/cargo/demo/rust/demo#beacon";
@@ -156,6 +157,29 @@ async fn facets_requests_outside_the_served_form_refuse_before_any_request() {
         let error = client.facets(&request).await.expect_err("refused request");
         assert_registered_field(&error, "rift.client.request_invalid", field);
     }
+    assert_eq!(server.state.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_single_facet_read_refuses_a_symbol_list_before_any_request() {
+    let (server, client) = operation_client(OperationFixture::Facets(
+        facets_response_json(),
+        StatusCode::OK,
+    ))
+    .await;
+    let request = FacetsParams {
+        symbol: SymbolIds::new(vec![
+            SymbolId(SYMBOL.to_owned()),
+            SymbolId("rift://symbol/cargo/demo/rust/demo#helper_beacon".to_owned()),
+        ])
+        .expect("two distinct symbols"),
+        ..facets_request()
+    };
+    let error = client
+        .symbol_facets(&request)
+        .await
+        .expect_err("a single facet read names one symbol");
+    assert_registered_field(&error, "rift.client.request_invalid", "symbol");
     assert_eq!(server.state.requests.load(Ordering::SeqCst), 0);
 }
 
