@@ -33,6 +33,21 @@ impl FileDigest {
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
+
+    /// The wire form of this digest: its first
+    /// [`DIGEST_WIRE_CHARS`](crate::constants::DIGEST_WIRE_CHARS) lowercase hex characters.
+    #[must_use]
+    pub fn wire(&self) -> rift_protocol::read::Digest {
+        use std::fmt::Write as _;
+
+        let wire_chars = crate::constants::DIGEST_WIRE_CHARS;
+        let mut rendered = String::with_capacity(wire_chars);
+        for byte in self.0.iter().take(wire_chars.div_ceil(2)) {
+            write!(&mut rendered, "{byte:02x}").expect("String accepts formatted bytes");
+        }
+        rendered.truncate(wire_chars);
+        rift_protocol::read::Digest(rendered)
+    }
 }
 
 #[cfg(test)]

@@ -24,7 +24,7 @@ use rift_protocol::lock::ProductIdentity;
 use rift_protocol::map::LspState;
 use rift_protocol::mcp_facets::FacetsResult;
 use rift_protocol::read::{
-    FacetsParams, GetSymbolResult, ReadWarning, SearchParams, SearchResult, SearchScope,
+    FacetsParams, ReadWarning, SearchParams, SearchResult, SearchScope, SymbolLookupResult,
     TraversalDirection, TreeRevision,
 };
 use rift_protocol::revision::Revision;
@@ -967,7 +967,7 @@ pub(crate) trait ReadAnswer {
     fn warnings_mut(&mut self) -> &mut Vec<ReadWarning>;
 }
 
-impl ReadAnswer for GetSymbolResult {
+impl ReadAnswer for SymbolLookupResult {
     fn warnings_mut(&mut self) -> &mut Vec<ReadWarning> {
         &mut self.warnings
     }
@@ -2491,24 +2491,50 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Submit))
     }
 
-    /// Reads one logical symbol by its canonical `id` and reports the selected `revision`.
+    /// Reads one logical symbol by its canonical `id`, or each symbol of a list of IDs, and
+    /// reports the selected `revision`. The answer holds one entry per ID, in request order.
     /// `page` selects declarations at that revision. Documentation and declaration source are
     /// selected by default. `include` adds sections and `exclude` removes them. A complete miss
     /// returns no content. An unavailable selection returns its typed cause. Use `search` to
     /// discover identities and `facets` to read syntax structure.
     #[tool]
-    async fn get_symbol(
+    async fn symbols(
         &self,
-        Parameters(params): Parameters<rift_protocol::mcp_symbol::GetSymbolParams>,
+        Parameters(params): Parameters<rift_protocol::mcp_symbol::SymbolsParams>,
         extensions: rmcp::model::Extensions,
-    ) -> Result<Json<rift_protocol::mcp_symbol::GetSymbolResult>, ToolFailure> {
-        let result = Box::pin(self.read_mcp_symbol(params)).await;
+    ) -> Result<Json<rift_protocol::mcp_symbol::SymbolsResult>, ToolFailure> {
+        let result = Box::pin(self.read_symbols(params)).await;
         if let Err(ToolFailure::Registered(failure, _)) = &result
             && let Some(operation) = extensions.get::<rift_tracing::Span>()
         {
             operation.record("error.type", failure.registered().slug().as_str());
         }
         result
+    }
+
+    /// Reads the known edges of one symbol by its canonical `id`, or of each symbol of a list
+    /// of IDs, and reports the `revision` each was read at. The answer holds one entry per ID,
+    /// in request order; each edge names its `direction` (`in` or `out`), its `kind`, and the
+    /// symbol at its other end. Use `symbols` to read a symbol's declarations and `search` for
+    /// walks over several edges.
+    #[tool]
+    async fn edges(
+        &self,
+        Parameters(params): Parameters<rift_protocol::mcp_edges::EdgesParams>,
+    ) -> Result<Json<rift_protocol::mcp_edges::EdgesResult>, ToolFailure> {
+        Box::pin(self.read_edges(params)).await
+    }
+
+    /// Reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
+    /// lead from one to the other, shortest first, each listing its steps in call order. The
+    /// walk is the one `SERVICE :flows` runs, seeded with the pair. Both symbols belong to one
+    /// owner. Use `edges` for the direct edges of one symbol.
+    #[tool]
+    async fn flows(
+        &self,
+        Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsParams>,
+    ) -> Result<Json<rift_protocol::mcp_flows::FlowsResult>, ToolFailure> {
+        Box::pin(self.read_flows(params)).await
     }
 
     /// Performs search across the index using a query language. `language` names the query
@@ -3112,7 +3138,7 @@ impl RiftMcp {
         let outgoing = params
             .traversal
             .as_ref()
-            .is_some_and(|traversal| traversal.direction == TraversalDirection::Outgoing);
+            .is_some_and(|traversal| traversal.direction == TraversalDirection::Out);
         if !outgoing {
             return Ok(CalleeRoots::default());
         }
@@ -4505,7 +4531,7 @@ impl ServerHandler for RiftMcp {
             answered = span
                 .instrument(async {
                     rift_tracing::debug!("tool request started");
-                    if request.name == "get_symbol" {
+                    if request.name == "symbols" {
                         let (published, _) = read_published(&self.published).await.snapshot();
                         let limit = 2.min(self.limits.results_max());
                         let examples = match published.reads.canonical_examples(limit) {
@@ -4744,7 +4770,7 @@ impl ServerHandler for RiftMcp {
 }
 
 /// The `initialize` instructions of a server reading its workspace.
-const WORKSPACE_INSTRUCTIONS: &str = "Read the current workspace: get_symbol and search find \
+const WORKSPACE_INSTRUCTIONS: &str = "Read the current workspace: symbols and search find \
      declarations, facets reads every declaration of a symbol with its source and syntax structure. \
      The rift://map resource reports effective language settings \
      and project layout. `rift server logs` reads the server's recorded diagnostics, \
@@ -4754,7 +4780,7 @@ const WORKSPACE_INSTRUCTIONS: &str = "Read the current workspace: get_symbol and
 /// reads the global index of package and runtime releases, not a workspace.
 const GLOBAL_INSTRUCTIONS: &str = "Read the global index of package and runtime releases: \
      search finds their declarations, naming releases with `:packages` in `SERVICE :search`; \
-     get_symbol reads one symbol at a release `revision`; facets reads its declarations with source and syntax structure.";
+     symbols reads one symbol at a release `revision`; facets reads its declarations with source and syntax structure.";
 
 /// The engine pool held across requests, replaced when accepted LSP configuration changes.
 ///
@@ -6067,9 +6093,11 @@ done
         let (published, _) = crate::validation::read_published(&server.published)
             .await
             .snapshot();
-        let answer = published.reads.get_symbol(&serde_json::from_value(json!({
-            "name": "beacon", "language": "rust"
-        }))?)?;
+        let answer = published
+            .reads
+            .lookup_symbol(&serde_json::from_value(json!({
+                "name": "beacon", "language": "rust"
+            }))?)?;
         let id = answer.hits[0]
             .symbol
             .id
@@ -7082,7 +7110,7 @@ done
         let client = ().serve(client_transport).await?;
         client
             .call_tool(
-                CallToolRequestParams::new("get_symbol")
+                CallToolRequestParams::new("symbols")
                     .with_arguments(arguments(&json!({"name": "beacon"}))?),
             )
             .await?;
@@ -7102,10 +7130,7 @@ done
             request["fields"]["mcp.method.name"], "tools/call",
             "{fields}"
         );
-        assert_eq!(
-            request["fields"]["gen_ai.tool.name"], "get_symbol",
-            "{fields}"
-        );
+        assert_eq!(request["fields"]["gen_ai.tool.name"], "symbols", "{fields}");
         assert_eq!(
             request["fields"]["workspace"],
             root.display().to_string(),
@@ -7148,7 +7173,7 @@ done
         client.list_all_resource_templates().await?;
         client
             .call_tool(
-                CallToolRequestParams::new("get_symbol")
+                CallToolRequestParams::new("symbols")
                     .with_arguments(arguments(&json!({"id": id}))?),
             )
             .await?;
@@ -7215,7 +7240,7 @@ done
                 name,
                 &[
                     ("mcp.method.name", "tools/call"),
-                    ("gen_ai.tool.name", "get_symbol"),
+                    ("gen_ai.tool.name", "symbols"),
                     version,
                     transport,
                 ],
@@ -7275,19 +7300,20 @@ done
                 .iter()
                 .map(|tool| tool.name.as_ref())
                 .collect::<Vec<_>>(),
-            ["facets", "feedback", "get_symbol", "search"]
+            ["edges", "facets", "feedback", "flows", "search", "symbols"]
         );
         assert!(tools.iter().all(|tool| tool.output_schema.is_some()));
 
         let symbol = client
             .call_tool(
-                CallToolRequestParams::new("get_symbol")
+                CallToolRequestParams::new("symbols")
                     .with_arguments(arguments(&json!({"id": id}))?),
             )
             .await?;
         let structured = symbol
             .structured_content
-            .ok_or("get_symbol must return structured content")?;
+            .ok_or("symbols must return structured content")?;
+        let structured = &structured["symbols"][0];
         assert!(structured.get("outcome").is_none());
         assert_eq!(structured["symbol"]["name"], "beacon");
         assert_eq!(structured["symbol"]["id"], serde_json::to_value(&id)?);
@@ -7709,7 +7735,7 @@ done
         let client = ().serve(client_transport).await?;
         let result = client
             .call_tool(
-                CallToolRequestParams::new("get_symbol")
+                CallToolRequestParams::new("symbols")
                     .with_arguments(arguments(&json!({"id": id, "max_results": 0}))?),
             )
             .await?;
@@ -7869,7 +7895,7 @@ done
 
     fn captured_traversal_seed(reads: &rift_server::ReadService, name: &str) -> TestResult<String> {
         let params = serde_json::from_value(json!({"name": name, "scope": "local"}))?;
-        let answer = reads.get_symbol(&params)?;
+        let answer = reads.lookup_symbol(&params)?;
         let mut exact = answer.hits.iter().filter(|hit| hit.symbol.name == name);
         let hit = exact.next().ok_or("captured seed declaration")?;
         assert!(exact.next().is_none(), "one exact fixture seed");
@@ -7940,7 +7966,7 @@ done
         for facets in [json!(["calls"]), json!(["implements"])] {
             let mut request = json!({"traversal": {
                 "seed": seed,
-                "direction": "incoming", "depth": 1
+                "direction": "in", "depth": 1
             }});
             request["traversal"]["kinds"] = facets;
             let indexed = serde_json::from_value(request)?;
@@ -7976,7 +8002,7 @@ done
         fs::write(directory.path().join("lib.rs"), "pub fn later() {}\n")?;
         let params = serde_json::from_value(json!({"traversal": {
             "seed": seed,
-            "direction": "incoming", "kinds": ["references"], "depth": 1
+            "direction": "in", "kinds": ["references"], "depth": 1
         }}))?;
         let resolved = super::ResolvedWorkspace::current(published, Duration::ZERO);
         assert!(
@@ -8476,7 +8502,7 @@ done
         let seed = captured_traversal_seed(&resolved.published.reads, "serve")?;
         let params = serde_json::from_value(json!({"target": "symbol", "traversal": {
             "seed": seed,
-            "direction": "incoming", "kinds": ["references"], "depth": 1
+            "direction": "in", "kinds": ["references"], "depth": 1
         }}))?;
         let references = server
             .engine_references(&resolved, &params, deadline)
@@ -8517,7 +8543,7 @@ done
         let seed = captured_traversal_seed(&resolved.published.reads, "serve")?;
         let params = serde_json::from_value(json!({"target": "symbol", "traversal": {
             "seed": seed,
-            "direction": "incoming", "kinds": ["references"], "depth": 1
+            "direction": "in", "kinds": ["references"], "depth": 1
         }}))?;
         fs::write(
             directory.path().join("main.py"),
@@ -8804,7 +8830,7 @@ done
         }
     }
 
-    /// One complete `get_symbol` for `beacon` with its history.
+    /// One complete `symbols` for `beacon` with its history.
     async fn beacon_history(server: &RiftMcp) -> TestResult<rift_protocol::read::SymbolHistory> {
         let published = current_publication(server).await;
         let id = captured_traversal_seed(&published.reads, "beacon")?;
@@ -8813,12 +8839,14 @@ done
         }))?;
         let answer = tokio::time::timeout(
             UNWAITED_READ_MAX,
-            server.get_symbol(Parameters(params), rmcp::model::Extensions::new()),
+            server.symbols(Parameters(params), rmcp::model::Extensions::new()),
         )
         .await
         .map_err(|_| "a history read waits on no fill")??
-        .0;
-        let rift_protocol::mcp_symbol::GetSymbolResult::Found(found) = answer else {
+        .0
+        .symbols
+        .remove(0);
+        let rift_protocol::mcp_symbol::SymbolResult::Found(found) = answer else {
             return Err(format!("canonical beacon must be found: {answer:?}").into());
         };
         let rift_protocol::mcp_symbol::FoundSymbol {
@@ -11189,7 +11217,7 @@ done
     /// Under `[search.text] large_files = "split"`, the default, a whole-file row as large
     /// as a `max_chunk` above the old 1mb unit bound lands in the lexical index: the store
     /// takes every row a `max_chunk` the configuration accepts can derive, so the file's
-    /// text answers `search`, its declaration answers `search` by name and `get_symbol`, and
+    /// text answers `search`, its declaration answers `search` by name and `symbols`, and
     /// no unit is recorded as left out. The lexical commit runs on the building task, so
     /// the thread-local subscriber sees every record it raises.
     #[tokio::test]
@@ -11269,7 +11297,7 @@ done
     }
 
     /// Under `[search.text] large_files = "split"`, the default, a file past `max_chunk`
-    /// answers search from its chunk rows and its declaration answers `get_symbol`, and a
+    /// answers search from its chunk rows and its declaration answers `symbols`, and a
     /// file past `[providers.syntax] max_file` is held as text the provider does not parse:
     /// its text answers a `pattern`, and no answer names it (D37): the index build records it
     /// in the log, as a file the source policy excludes is outside every answer.
@@ -11327,7 +11355,7 @@ done
 
     /// Under `large_files = "skip"`, a file past `max_chunk` leaves text search and an
     /// answer whose `paths` reach it counts it in `large_file_skipped`, while its
-    /// declaration still answers `get_symbol`; a file past `max_file` leaves the index.
+    /// declaration still answers `symbols`; a file past `max_file` leaves the index.
     #[tokio::test]
     async fn skip_answers_with_the_count_of_the_files_it_leaves_out() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -11354,9 +11382,11 @@ done
         let (published, _) = crate::validation::read_published(&server.published)
             .await
             .snapshot();
-        let answer = published.reads.get_symbol(&serde_json::from_value(json!({
-            "name": "BLOB", "language": "rust"
-        }))?)?;
+        let answer = published
+            .reads
+            .lookup_symbol(&serde_json::from_value(json!({
+                "name": "BLOB", "language": "rust"
+            }))?)?;
         let id = answer.hits[0]
             .symbol
             .id
@@ -11365,11 +11395,12 @@ done
         let id = rift_protocol::read::SymbolId::parse(&id.0)?;
         let request = serde_json::from_value(json!({"id": id}))?;
         drop(published);
-        let super::Json(symbol) = server
-            .get_symbol(Parameters(request), rmcp::model::Extensions::default())
+        let super::Json(mut symbols) = server
+            .symbols(Parameters(request), rmcp::model::Extensions::default())
             .await
             .map_err(rmcp::ErrorData::from)?;
-        let rift_protocol::mcp_symbol::GetSymbolResult::Found(found) = symbol else {
+        let rift_protocol::mcp_symbol::SymbolResult::Found(found) = symbols.symbols.remove(0)
+        else {
             return Err("the parsed BLOB declaration remains retrievable".into());
         };
         assert_eq!(found.symbol.name, "BLOB");
@@ -11431,7 +11462,7 @@ done
     }
 
     #[tokio::test]
-    async fn get_symbol_records_final_registered_failure_on_the_request_span() -> TestResult {
+    async fn symbols_records_final_registered_failure_on_the_request_span() -> TestResult {
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
             .capture("debug")
             .install()?;
@@ -11450,7 +11481,7 @@ done
             .clone();
         let response = client
             .call_tool(
-                CallToolRequestParams::new("get_symbol")
+                CallToolRequestParams::new("symbols")
                     .with_arguments(arguments(&json!({"id": id}))?),
             )
             .await?;
@@ -11461,8 +11492,7 @@ done
         ] {
             let refused = client
                 .call_tool(
-                    CallToolRequestParams::new("get_symbol")
-                        .with_arguments(arguments(&parameters)?),
+                    CallToolRequestParams::new("symbols").with_arguments(arguments(&parameters)?),
                 )
                 .await?;
             assert_error_result(&refused, "invalid_request")?;
@@ -11490,7 +11520,7 @@ done
             assert_eq!(fields["component"], "mcp");
             assert_eq!(fields["operation"], "tools/call");
             assert!(fields["request_id"].as_str().is_some());
-            assert_eq!(fields["gen_ai.tool.name"], "get_symbol");
+            assert_eq!(fields["gen_ai.tool.name"], "symbols");
         }
         for identity in ["rift.server.read_invalid", "rift.mcp.parameter_invalid"] {
             assert_eq!(
@@ -11515,7 +11545,7 @@ done
                 &metrics,
                 "mcp.server.operation.duration",
                 &[
-                    ("gen_ai.tool.name", "get_symbol"),
+                    ("gen_ai.tool.name", "symbols"),
                     ("error.type", "tool_error"),
                     ("mcp.method.name", "tools/call"),
                     ("mcp.protocol.version", negotiated_version.as_str()),

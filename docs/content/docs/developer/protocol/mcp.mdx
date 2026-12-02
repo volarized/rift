@@ -276,10 +276,10 @@ producers. Send `page` and `max_results` for answer pages.
 
 ## Symbol retrieval
 
-<McpTool name="get_symbol" />
+<McpTool name="symbols" />
 
 `id` is the canonical symbol ID. It names the owner and language. Declaration source addresses
-remain separate. `get_symbol` accepts neither
+remain separate. `symbols` accepts neither
 name discovery nor `scope`, `packages`, or `limit`.
 
 Every declaration of one qualified path binds to that one identity, so `declarations` lists
@@ -365,7 +365,7 @@ the requested history, as invalid and fail the read. `complete: false` means the
 before the oldest collected release of the owner, and a project symbol's history carries no
 release edge.
 
-### Symbol ownership [#get_symbol-scope]
+### Symbol ownership [#symbols-scope]
 
 A `local:name` owner in a symbol identity selects a profile defined in the root configuration.
 For example, `rift://symbol/local:docs/typescript/@file/src/page.ts#beacon` selects the `docs` profile.
@@ -383,7 +383,7 @@ namespace begins with `@file/` and carries the relative filename, as in
 Package IDs carry a manager and package name. A scoped npm export can have the ID
 `rift://symbol/npm/@scope/parser/typescript/@scope/parser/sub#default` and the registry
 `npmjs.org`. Package symbol results carry `registry`. The caller **MAY** send `registry` to
-`get_symbol` or `facets` to select the defining registry. If the caller sends both `registry`
+`symbols` or `facets` to select the defining registry. If the caller sends both `registry`
 and a release `revision`, they **MUST** select the same registry.
 
 Discover package results through `SERVICE :search`. A constant `:registry "npmjs.org"` inside
@@ -417,7 +417,7 @@ The server returns the symbol's declarations in symbol order. A facet is one dec
 its location, exact source, and edges that occur within its byte range.
 
 Structured declarations carry `declaration`, `kind`, `range`, `source`, `syntax`, and available
-`edges`. Edge entries use the same `direction`, `kind`, and `symbol` fields as `get_symbol`.
+`edges`. Edge entries use the same `direction`, `kind`, and `symbol` fields as `symbols`.
 The source span names the returned bytes. `syntax` lists the declaration's item and its
 descendants in pre-order. A nested declaration has its own facet. The item spans the declaration
 without its attached documentation.
@@ -469,7 +469,7 @@ Callers read code through these tools:
 
 | Tool | Result |
 | --- | --- |
-| [`get_symbol`](#tool-get_symbol) | one logical symbol by canonical identity |
+| [`symbols`](#tool-symbols) | one logical symbol by canonical identity |
 | [`search`](#tool-search) | bindings, booleans, or RDF triples from selected facts |
 | [`facets`](#tool-facets) | every declaration of a symbol with its location, source, and syntax structure |
 
@@ -478,7 +478,7 @@ Callers read code through these tools:
 The index never follows or indexes a symlink, so no read returns one. The file a link points
 at answers under its own path.
 
-`search`, `get_symbol`, and `facets` accept `page` and `max_results`. The response names the
+`search`, `symbols`, and `facets` accept `page` and `max_results`. The response names the
 `revision` it read. The caller sends that revision for later pages.
 
 The server writes read diagnostics to its workspace logs. Use `rift server logs` to inspect them.
@@ -562,7 +562,7 @@ Text search can produce these diagnostics:
   declaration such a file holds still answers.
 - `large_file_unparsed` - files past `[providers.syntax] max_file` are held as text the syntax
   provider does not parse: their text answers `search`, and none of their declarations answers a
-  symbol hit or `get_symbol`. A read records at most eight such files in `files`, in project-path
+  symbol hit or `symbols`. A read records at most eight such files in `files`, in project-path
   order, when the request names them in `paths.force_include` or a comparison. The index build
   records every other such file in the log.
 - `lockfile_excluded` - a lockfile the request's `paths.include` selects is left out of search
@@ -625,7 +625,7 @@ degraded resolvers first, in resolver order, then the entries no public registry
 packages and requirements the global publication lacks, then the entries a nearest release
 answers for. The global API failure and source omission diagnostics have separate bounds.
 
-`get_symbol` and `facets` accept an optional `revision`. A local read with no revision
+`symbols` and `facets` accept an optional `revision`. A local read with no revision
 selects the working tree.
 
 ### Result content [#result-content]
@@ -649,7 +649,7 @@ The [tool execution failure](#tool-execution-failures) form applies when `isErro
 
 ### Revision-addressed reads [#revision-reads]
 
-`get_symbol` and `facets` accept `revision`, a [`Revision`](/docs/developer/protocol/reference) IRI
+`symbols` and `facets` accept `revision`, a [`Revision`](/docs/developer/protocol/reference) IRI
 that names one point on the history axis:
 
 - `rift://revision/git/<commit>` - a complete lowercase git commit id
@@ -663,13 +663,13 @@ that names one point on the history axis:
   the index store in 16 lowercase hex characters, and `serial` moves on each publication that
   changes a file
 
-A successful `get_symbol` or `facets` read carries the `revision` it read. The answer names a commit, a
+A successful `symbols` or `facets` read carries the `revision` it read. The answer names a commit, a
 release, or a tree. A caller **MAY** send that revision to pin a later exact read to the same point.
 
 A git revision reads committed bytes. The server resolves it in place from the workspace's git
 objects, with no checkout, and indexes that commit's tree under the same
 [`[source]`](/docs/developer/configuration#source) policy and bounds as the working-tree scan,
-so uncommitted working-tree changes never appear in it. This `get_symbol` request reads a
+so uncommitted working-tree changes never appear in it. This `symbols` request reads a
 declaration as it stands on `main`, whatever the working tree currently holds:
 
 **Request:**
@@ -824,7 +824,7 @@ Empty `include` and `exclude` lists may be omitted.
 The [error registry](/docs/developer/errors) lists registered slugs, messages, and evidence fields.
 
 A failure travels by its class. A **tool execution failure** is a Rift operating failure on a
-`get_symbol`, `search`, or `facets` call, such as invalid input, a crossed limit, or a storage
+`symbols`, `search`, or `facets` call, such as invalid input, a crossed limit, or a storage
 failure. A **protocol failure** is any other failure: an unknown method or tool, a malformed
 request envelope, a transport failure, a resource read failure, or an MCP error forwarded from
 upstream.

@@ -5,8 +5,8 @@
 
 use rift_protocol::error::ErrorData;
 use rift_protocol::read::{
-    Diagnostic, DiagnosticReliability, FacetsResult, GetSymbolInclude, GetSymbolParams,
-    GetSymbolResult, ResultOrder, SearchParams, SearchParamsTarget, Severity,
+    Diagnostic, DiagnosticReliability, FacetsResult, ResultOrder, SearchParams, SearchParamsTarget,
+    Severity, SymbolInclude, SymbolLookupParams, SymbolLookupResult,
 };
 use rift_protocol::search::SearchResult;
 use schemars::schema_for;
@@ -60,9 +60,9 @@ fn assert_examples_carry_no_null_or_empty(schema: &Value, type_name: &str) {
 /// is absent in its example, never present with an empty value.
 #[test]
 fn response_model_examples_carry_no_null_or_empty_collection() {
-    let get_symbol_result =
-        serde_json::to_value(schema_for!(GetSymbolResult)).expect("get_symbol_result schema");
-    assert_examples_carry_no_null_or_empty(&get_symbol_result, "GetSymbolResult");
+    let symbol_lookup_result =
+        serde_json::to_value(schema_for!(SymbolLookupResult)).expect("symbol_lookup_result schema");
+    assert_examples_carry_no_null_or_empty(&symbol_lookup_result, "SymbolLookupResult");
 
     let facets_result =
         serde_json::to_value(schema_for!(FacetsResult)).expect("facets_result schema");
@@ -73,16 +73,16 @@ fn response_model_examples_carry_no_null_or_empty_collection() {
     assert_examples_carry_no_null_or_empty(&search_result, "SearchResult");
 }
 
-/// A `GetSymbolResult`, `FacetsResult`, and `SearchResult` each deserialize from a minimal
+/// A `SymbolLookupResult`, `FacetsResult`, and `SearchResult` each deserialize from a minimal
 /// JSON that omits `warnings` entirely, filling the field with its empty default -
 /// proving the serde side of the schema's `default: []` for a reader who never sends it.
 #[test]
 fn paginated_read_results_deserialize_with_warnings_absent() -> TestResult {
-    let get_symbol: GetSymbolResult = serde_json::from_value(json!({
+    let symbols: SymbolLookupResult = serde_json::from_value(json!({
         "hits": [],
         "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}
     }))?;
-    assert!(get_symbol.warnings.is_empty());
+    assert!(symbols.warnings.is_empty());
 
     let facets: FacetsResult = serde_json::from_value(json!({
         "symbol": "rift://symbol/local/rust/app/config/load_config",
@@ -115,22 +115,22 @@ fn error_data_deserializes_with_diagnostics_and_causes_absent() -> TestResult {
 }
 
 #[test]
-fn get_symbol_params_fill_documented_defaults() -> TestResult {
-    let params: GetSymbolParams = serde_json::from_value(json!({ "name": "ReadService" }))?;
-    assert_eq!(params.include, GetSymbolInclude::default());
+fn symbol_lookup_params_fill_documented_defaults() -> TestResult {
+    let params: SymbolLookupParams = serde_json::from_value(json!({ "name": "ReadService" }))?;
+    assert_eq!(params.include, SymbolInclude::default());
     assert_eq!(params.max_results, 10);
     Ok(())
 }
 
 /// `include: {"history": true, "documentation": true}` decodes to both members.
 #[test]
-fn get_symbol_params_include_explicit_both_carries_both_members() -> TestResult {
-    let params: GetSymbolParams = serde_json::from_value(
+fn symbol_lookup_params_include_explicit_both_carries_both_members() -> TestResult {
+    let params: SymbolLookupParams = serde_json::from_value(
         json!({ "name": "ReadService", "include": {"history": true, "documentation": true} }),
     )?;
     assert_eq!(
         params.include,
-        GetSymbolInclude {
+        SymbolInclude {
             documentation: true,
             history: true,
         }
@@ -173,10 +173,10 @@ fn diagnostic_omits_absent_code_span_and_language() -> TestResult {
 
 #[test]
 fn schema_constraints_land_on_their_models() {
-    let get_symbol_hit =
-        serde_json::to_value(schema_for!(rift_protocol::read::GetSymbolHit)).expect("hit schema");
+    let symbol_lookup_hit = serde_json::to_value(schema_for!(rift_protocol::read::SymbolLookupHit))
+        .expect("hit schema");
     assert_eq!(
-        get_symbol_hit["allOf"][0]["oneOf"],
+        symbol_lookup_hit["allOf"][0]["oneOf"],
         json!([{ "required": ["path"] }, { "required": ["unit"] }])
     );
 
@@ -218,8 +218,8 @@ fn paging_schemas_pin_defaults_and_maximums_to_the_model_constants() {
         );
     }
     check::<rift_protocol::query::QueryParams>(rift_protocol::query::QUERY_MAX_RESULTS);
-    check::<rift_protocol::symbol_read::GetSymbolParams>(
-        rift_protocol::symbol_read::GET_SYMBOL_MAX_RESULTS,
+    check::<rift_protocol::symbol_read::ExactSymbolParams>(
+        rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
     );
     check::<rift_protocol::read::FacetsParams>(rift_protocol::read::FACETS_MAX_RESULTS);
     check::<rift_protocol::read::GlobalPageParams>(rift_protocol::read::GLOBAL_MAX_RESULTS);

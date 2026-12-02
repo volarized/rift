@@ -1,4 +1,4 @@
-//! Optional sections of an exact symbol read.
+//! Optional sections of an exact symbol read, and the edges of one symbol.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,19 +8,19 @@ use rift_protocol::edge_read::{
     EdgeInclude, EdgeRecord, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult, EdgeSelection,
 };
 use rift_protocol::identity::SymbolOwner;
+use rift_protocol::mcp_edges::{SYMBOL_EDGES_MAX, SymbolEdge, SymbolEdges};
 use rift_protocol::mcp_facets::FacetsResult;
 use rift_protocol::mcp_symbol::{
-    FoundSymbol, GetSymbolResult, SymbolDeclaration, SymbolEdge, SymbolSection, SymbolSections,
+    FoundSymbol, SymbolDeclaration, SymbolResult, SymbolSection, SymbolSections,
 };
 use rift_protocol::read::{
-    ExactKind, FACETS_DECLARATIONS_MAX, FACETS_SOURCE_BYTES_MAX, FacetsParams, GetSymbolInclude,
-    PackageIdentity, RuntimeIdentity, SourceExcerpt, SourceUnitId, SourceUnitSpan, SymbolHistory,
-    SymbolId, TextRange, TraversalDirection,
+    ExactKind, FACETS_DECLARATIONS_MAX, FACETS_SOURCE_BYTES_MAX, FacetsParams, PackageIdentity,
+    RuntimeIdentity, SourceExcerpt, SourceUnitId, SourceUnitSpan, SymbolHistory, SymbolId,
+    SymbolInclude, TextRange, TraversalDirection,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_protocol::symbol_read::{
-    CapturedViewId, GET_SYMBOL_MAX_RESULTS, GetSymbolParams as ExactSymbolParams,
-    GetSymbolResult as ExactSymbolResult,
+    CapturedViewId, ExactSymbolParams, ExactSymbolResult, SYMBOL_MAX_RESULTS,
 };
 use rift_server::ReadService;
 
@@ -36,10 +36,10 @@ pub(super) fn project_symbol(
     sections: &SymbolSections,
     publication_ready: bool,
     verified_current: bool,
-) -> Result<GetSymbolResult, RiftError> {
+) -> Result<SymbolResult, RiftError> {
     let exact = reads.exact_symbol_in_publication(params, publication_ready, verified_current)?;
-    let mut answer = GetSymbolResult::from_exact(exact, sections);
-    if let GetSymbolResult::Found(found) = &mut answer {
+    let mut answer = SymbolResult::from_exact(exact, sections);
+    if let SymbolResult::Found(found) = &mut answer {
         if sections.contains(&SymbolSection::Source) {
             project_sources(reads, &mut found.declarations);
         }
@@ -52,11 +52,46 @@ pub(super) fn project_symbol(
                 }
             };
         }
-        if sections.contains(&SymbolSection::Edges) {
-            found.edges = Some(project_edges(reads, &params.id)?);
-        }
     }
     Ok(answer)
+}
+
+/// The edges of `id` in the project tree `reads` serves, at the `revision` the request
+/// names, if any.
+pub(super) fn project_symbol_edges(
+    reads: &ReadService,
+    id: &SymbolId,
+    revision: Option<&Revision>,
+) -> Result<SymbolEdges, RiftError> {
+    let exact = ExactSymbolParams {
+        id: id.clone(),
+        registry: None,
+        include: SymbolInclude::default(),
+        revision: revision.cloned(),
+        page: 1,
+        max_results: 1,
+    };
+    Ok(match reads.exact_symbol(&exact, true)? {
+        ExactSymbolResult::Found { revision, .. } => SymbolEdges::Found {
+            id: id.clone(),
+            revision,
+            edges: project_edges(reads, id)?,
+            warnings: Vec::new(),
+        },
+        ExactSymbolResult::Missing { revision, .. } => SymbolEdges::Missing {
+            id: id.clone(),
+            revision,
+            warnings: Vec::new(),
+        },
+        ExactSymbolResult::Unavailable {
+            revision, reason, ..
+        } => SymbolEdges::Unavailable {
+            id: id.clone(),
+            revision,
+            reason,
+            warnings: Vec::new(),
+        },
+    })
 }
 
 fn project_sources(reads: &ReadService, declarations: &mut [SymbolDeclaration]) {
@@ -110,22 +145,22 @@ fn adjacent_records<'a, T>(
     let mut pending = None;
     std::iter::from_fn(move || {
         if let Some(record) = pending.take() {
-            return Some((TraversalDirection::Outgoing, record));
+            return Some((TraversalDirection::Out, record));
         }
         if let Some(record) = incoming.next() {
             pending = outgoing.next();
-            return Some((TraversalDirection::Incoming, record));
+            return Some((TraversalDirection::In, record));
         }
         outgoing
             .next()
-            .map(|record| (TraversalDirection::Outgoing, record))
+            .map(|record| (TraversalDirection::Out, record))
     })
 }
 
 fn local_endpoint(direction: TraversalDirection, record: &rift_analysis::Edge) -> EdgeEndpoint<'_> {
     let symbol = match direction {
-        TraversalDirection::Incoming => record.from(),
-        TraversalDirection::Outgoing => record.to(),
+        TraversalDirection::In => record.from(),
+        TraversalDirection::Out => record.to(),
     };
     (direction, record.kind().into(), symbol.as_str())
 }
@@ -149,7 +184,7 @@ struct EdgeBudget {
 impl Default for EdgeBudget {
     fn default() -> Self {
         Self {
-            records: GET_SYMBOL_MAX_RESULTS,
+            records: SYMBOL_EDGES_MAX,
             bytes: FACETS_SOURCE_BYTES_MAX,
         }
     }
@@ -291,18 +326,21 @@ pub(super) async fn release_sections(
             None
         }
     };
-    let edges = async {
-        if sections.contains(&SymbolSection::Edges) {
-            release_edge_inventory(client, deadline, id, revision)
-                .await
-                .map(|inventory| bounded_edges(released_edges(&inventory).map(|(edge, _)| edge)))
-        } else {
-            None
-        }
-    };
-    let ((), history, edges) = tokio::join!(sources, history, edges);
+    let ((), history) = tokio::join!(sources, history);
     found.history = history;
-    found.edges = edges;
+}
+
+/// The edges of a package or runtime symbol at one collected `revision`, read from the
+/// global API. `None` when either direction's read failed.
+pub(super) async fn release_symbol_edges(
+    client: &GlobalClient,
+    deadline: RequestDeadline,
+    id: &SymbolId,
+    revision: &Revision,
+) -> Option<Vec<SymbolEdge>> {
+    release_edge_inventory(client, deadline, id, revision)
+        .await
+        .map(|inventory| bounded_edges(released_edges(&inventory).map(|(edge, _)| edge)))
 }
 
 async fn attach_release_sources(
@@ -335,7 +373,7 @@ async fn release_sources(
     offset: usize,
     declarations: &mut [SymbolDeclaration],
 ) -> Result<(), ToolFailure> {
-    let capabilities = within_deadline(deadline, "get_symbol", client.get_capabilities()).await?;
+    let capabilities = within_deadline(deadline, "symbols", client.get_capabilities()).await?;
     let per_page = usize::try_from(capabilities.bounds.page_limit_max)
         .unwrap_or(FACETS_DECLARATIONS_MAX)
         .clamp(1, FACETS_DECLARATIONS_MAX);
@@ -354,7 +392,7 @@ async fn release_sources(
             break;
         }
         request.page = page as u64;
-        let answer = within_deadline(deadline, "get_symbol", client.facets(&request)).await?;
+        let answer = within_deadline(deadline, "symbols", client.facets(&request)).await?;
         crate::output::log_warnings(&answer.warnings);
         for facet in answer.declarations {
             let position = usize::try_from(facet.declaration)
@@ -397,12 +435,12 @@ async fn release_history(
         revision: Some(revision.clone()),
         page: 1,
         max_results: 1,
-        include: GetSymbolInclude {
+        include: SymbolInclude {
             history: true,
             documentation: false,
         },
     };
-    match within_deadline(deadline, "get_symbol", client.get_symbol(&request)).await {
+    match within_deadline(deadline, "symbols", client.symbols(&request)).await {
         Ok(ExactSymbolResult::Found {
             history, warnings, ..
         }) => {
@@ -439,7 +477,7 @@ async fn release_edge_inventory(
         deadline,
         id,
         revision,
-        TraversalDirection::Outgoing,
+        TraversalDirection::Out,
         None,
     ))
     .await;
@@ -449,7 +487,7 @@ async fn release_edge_inventory(
         deadline,
         id,
         revision,
-        TraversalDirection::Incoming,
+        TraversalDirection::In,
         view,
     ))
     .await;
@@ -489,8 +527,8 @@ fn released_edges(
     adjacent_records(&inventory.incoming, &inventory.outgoing).map(|(direction, record)| {
         let edge = &record.edge;
         let symbol = match direction {
-            TraversalDirection::Incoming => &edge.from,
-            TraversalDirection::Outgoing => &edge.to,
+            TraversalDirection::In => &edge.from,
+            TraversalDirection::Out => &edge.to,
         };
         (
             (direction, edge.kind.0.as_str(), symbol.as_str()),
@@ -565,10 +603,10 @@ async fn release_edges(
     };
     let limits = EdgeReadLimits {
         requests_max: 1,
-        records_max: GET_SYMBOL_MAX_RESULTS,
+        records_max: SYMBOL_MAX_RESULTS,
         bytes_max: FACETS_SOURCE_BYTES_MAX,
     };
-    match within_deadline(deadline, "get_symbol", client.edge_pages(&request, limits)).await {
+    match within_deadline(deadline, "edges", client.edge_pages(&request, limits)).await {
         Ok(EdgeSearchResult::Page(page)) => {
             crate::output::log_warnings(&page.warnings);
             Some(page)
@@ -627,7 +665,7 @@ mod tests {
         let store = reads.edges();
         assert!(!store.is_complete());
         let lookup = serde_json::from_value(json!({"name": "helper", "scope": "local"}))?;
-        let answer = reads.get_symbol(&lookup)?;
+        let answer = reads.lookup_symbol(&lookup)?;
         let target = answer
             .hits
             .iter()
@@ -660,8 +698,7 @@ mod tests {
 
     #[test]
     fn default_symbol_budget_admits_both_directions_before_stopping() {
-        let incoming =
-            vec![NEIGHBOR; usize::try_from(GET_SYMBOL_MAX_RESULTS).expect("bounded") + 1];
+        let incoming = vec![NEIGHBOR; usize::try_from(SYMBOL_MAX_RESULTS).expect("bounded") + 1];
         let outgoing = [NEIGHBOR];
         let mut budget = EdgeBudget {
             records: 2,
@@ -675,8 +712,8 @@ mod tests {
         assert_eq!(
             reached,
             BTreeSet::from([
-                (TraversalDirection::Incoming, "calls", NEIGHBOR),
-                (TraversalDirection::Outgoing, "calls", NEIGHBOR),
+                (TraversalDirection::In, "calls", NEIGHBOR),
+                (TraversalDirection::Out, "calls", NEIGHBOR),
             ])
         );
         assert_eq!(budget.records, 0);
@@ -696,16 +733,16 @@ mod tests {
             "revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1"
         }))?;
         let outside = (
-            (TraversalDirection::Incoming, "calls", SYMBOL),
+            (TraversalDirection::In, "calls", SYMBOL),
             &unit,
             TextRange { start: 4, end: 6 },
         );
         let inside = (
-            (TraversalDirection::Outgoing, "calls", NEIGHBOR),
+            (TraversalDirection::Out, "calls", NEIGHBOR),
             &unit,
             TextRange { start: 1, end: 2 },
         );
-        let limit = usize::try_from(GET_SYMBOL_MAX_RESULTS).expect("bounded");
+        let limit = usize::try_from(SYMBOL_MAX_RESULTS).expect("bounded");
         let records = std::iter::repeat_n(outside, limit + 1).chain([inside]);
         attach_facet_edges(&mut facets, records, |unit| Some(unit.clone()));
         let [edge] = facets.declarations[0].edges.as_slice() else {
@@ -714,7 +751,7 @@ mod tests {
                 facets.declarations[0].edges
             );
         };
-        assert_eq!(edge.direction, TraversalDirection::Outgoing);
+        assert_eq!(edge.direction, TraversalDirection::Out);
         assert_eq!(edge.symbol.as_str(), NEIGHBOR);
         Ok(())
     }

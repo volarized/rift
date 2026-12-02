@@ -714,7 +714,7 @@ fn anchored_usage_acquisition_selects_a_single_local_call_kind() {
         let query = GraphQuery::parse(&text, &limits).expect("usage query");
         let selection = query.adjacency_selection().expect("anchored usage plan");
         assert_eq!(selection.step(0).kind, expected, "{text}");
-        assert_eq!(selection.step(0).direction, TraversalDirection::Incoming);
+        assert_eq!(selection.step(0).direction, TraversalDirection::In);
         assert_eq!(selection.depth, Some(1));
         assert_eq!(selection.seed.as_str(), anchor);
         assert!(selection.occurrences.is_some());

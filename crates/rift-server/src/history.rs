@@ -275,14 +275,14 @@ impl SymbolTimelines {
         let revisions_max =
             usize::try_from(history.max_revisions.min(HISTORY_REVISIONS_MAX)).unwrap_or(usize::MAX);
         let span = rift_tracing::debug_span!(
-            "get_symbol",
+            "symbols",
             component = "index",
-            operation = "get_symbol",
+            operation = "symbols",
             phase = "history"
         );
         rift_tracing::debug!(
             component = "index",
-            operation = "get_symbol",
+            operation = "symbols",
             phase = "start",
             "symbol history started"
         );
@@ -1606,7 +1606,7 @@ mod tests {
     /// the edit to the second declaration is a version, and the shared path is walked once.
     #[test]
     fn a_symbol_timeline_covers_every_declaration_of_the_symbol() -> TestResult {
-        use rift_protocol::symbol_read::{GetSymbolParams, GetSymbolResult};
+        use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult};
 
         let directory = tempfile::tempdir()?;
         let root = directory.path();
@@ -1632,18 +1632,18 @@ mod tests {
             HistoryConfiguration::default(),
         )?;
         let matched = service.index().symbols("tick", 1)?[0];
-        let mut request = GetSymbolParams {
+        let mut request = ExactSymbolParams {
             id: timeline_identity(&service, matched)?,
             registry: None,
-            include: rift_protocol::read::GetSymbolInclude {
+            include: rift_protocol::read::SymbolInclude {
                 history: true,
-                ..rift_protocol::read::GetSymbolInclude::default()
+                ..rift_protocol::read::SymbolInclude::default()
             },
             revision: None,
             max_results: 2,
             page: 1,
         };
-        let GetSymbolResult::Found {
+        let ExactSymbolResult::Found {
             history: Some(history),
             ..
         } = service.exact_symbol(&request, true)?
@@ -1659,7 +1659,7 @@ mod tests {
         assert!(
             matches!(
                 service.exact_symbol(&request, true)?,
-                GetSymbolResult::Missing { .. }
+                ExactSymbolResult::Missing { .. }
             ),
             "a symbol no declaration binds reads no timeline"
         );
@@ -1668,7 +1668,7 @@ mod tests {
 
     #[test]
     fn a_stored_history_answers_commit_and_co_change_edges() -> TestResult {
-        use rift_protocol::symbol_read::{GetSymbolParams, GetSymbolResult};
+        use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult};
 
         let (directory, service) = shared_path_fixture()?;
         let folder = tempfile::tempdir()?;
@@ -1677,18 +1677,18 @@ mod tests {
         let (stored, _) = stored(&store, HistoryStrategy::Everything);
         service.attach_history_store(&stored);
         let matched = service.index().symbols("beacon_one", 1)?[0];
-        let request = GetSymbolParams {
+        let request = ExactSymbolParams {
             id: timeline_identity(&service, matched)?,
             registry: None,
-            include: rift_protocol::read::GetSymbolInclude {
+            include: rift_protocol::read::SymbolInclude {
                 history: true,
-                ..rift_protocol::read::GetSymbolInclude::default()
+                ..rift_protocol::read::SymbolInclude::default()
             },
             revision: None,
             max_results: 1,
             page: 1,
         };
-        let GetSymbolResult::Found {
+        let ExactSymbolResult::Found {
             history: Some(history),
             ..
         } = service.exact_symbol(&request, true)?

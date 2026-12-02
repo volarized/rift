@@ -99,14 +99,14 @@ const DECISION_TABLE: &[DecisionRow] = &[
     },
     DecisionRow {
         situation: "The exact symbol ID is known.",
-        tools: &["get_symbol"],
+        tools: &["symbols"],
         note: None,
     },
     DecisionRow {
         situation: "A package or runtime declaration is needed.",
         tools: &["search"],
         note: Some(
-            "with `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol ID with `get_symbol`",
+            "with `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol ID with `symbols`",
         ),
     },
     DecisionRow {
@@ -115,8 +115,14 @@ const DECISION_TABLE: &[DecisionRow] = &[
         tools: &["search"],
         note: Some(
             "with `:packages` and `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol ID with \
-                    `get_symbol`, naming the hit's release as `revision`",
+                    `symbols`, naming the hit's release as `revision`",
         ),
+    },
+    DecisionRow {
+        situation: "The symbols that one known symbol calls, references, or is referenced by \
+                    are needed.",
+        tools: &["edges"],
+        note: Some("with `id`; each edge names its direction, `in` or `out`"),
     },
     DecisionRow {
         situation: "The source and syntax structure of a symbol's declarations are needed.",
@@ -494,7 +500,7 @@ mod tests {
             .iter()
             .find(|row| row.situation == "The exact symbol ID is known.")
             .expect("known identities must have a read route");
-        assert_eq!(known.tools, &["get_symbol"]);
+        assert_eq!(known.tools, &["symbols"]);
         assert!(known.note.is_none());
         for row in DECISION_TABLE
             .iter()
@@ -503,7 +509,7 @@ mod tests {
             assert_eq!(row.tools, &["search"]);
             let note = row.note.expect("discovery must select its search scope");
             assert!(note.contains("scope"));
-            assert!(note.contains("`get_symbol`"));
+            assert!(note.contains("`symbols`"));
             assert!(note.contains("`SERVICE :search`"));
         }
     }

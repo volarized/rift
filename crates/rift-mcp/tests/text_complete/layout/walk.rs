@@ -146,8 +146,8 @@ fn hops_of(hit: &Value, at: &str) -> Result<Vec<Hop>, String> {
         };
         let (from, to) = (text("/edge/from")?, text("/edge/to")?);
         let outgoing = match text("/direction")?.as_str() {
-            "outgoing" => true,
-            "incoming" => false,
+            "out" => true,
+            "in" => false,
             other => return Err(format!("{at}.direction: unknown direction `{other}`")),
         };
         let mut phrases = Vec::new();

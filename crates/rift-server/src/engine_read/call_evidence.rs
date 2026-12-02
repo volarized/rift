@@ -130,7 +130,7 @@ pub(super) async fn confirm_reference_sites(
                 seed,
                 target.clone(),
                 vec![confirmed.authored.clone()],
-                TraversalDirection::Outgoing,
+                TraversalDirection::Out,
                 provider,
             );
             calls.corroboration.push(confirmed);
@@ -171,8 +171,8 @@ impl<'read> CapturedCalls<'read> {
     ) -> Self {
         let store = reads.edges();
         let adjacent = match direction {
-            TraversalDirection::Incoming => store.incoming(seed),
-            TraversalDirection::Outgoing => store.outgoing(seed),
+            TraversalDirection::In => store.incoming(seed),
+            TraversalDirection::Out => store.outgoing(seed),
         };
         let mut calls = adjacent
             .iter()
@@ -181,12 +181,11 @@ impl<'read> CapturedCalls<'read> {
         let edge_complete = super::edge_declarations(reads, seed).is_ok_and(|declarations| {
             !declarations.is_empty()
                 && declarations.iter().all(|declaration| {
-                    let range = (direction == TraversalDirection::Outgoing).then_some(
-                        rift_syntax::ByteRange {
+                    let range =
+                        (direction == TraversalDirection::Out).then_some(rift_syntax::ByteRange {
                             start: declaration.symbol.item_range.start,
                             end: declaration.symbol.item_range.end,
-                        },
-                    );
+                        });
                     reads
                         .index()
                         .static_edge_calls_complete(declaration.file.path(), range)
@@ -220,8 +219,8 @@ impl<'read> CapturedCalls<'read> {
     pub(super) fn combine_external(mut self, engine: GraphCalls) -> GraphCalls {
         self.edges.retain(|edge| {
             let neighbor = match self.direction {
-                TraversalDirection::Incoming => edge.from(),
-                TraversalDirection::Outgoing => edge.to(),
+                TraversalDirection::In => edge.from(),
+                TraversalDirection::Out => edge.to(),
             };
             rift_protocol::identity::SymbolIdentity::parse(neighbor.as_str())
                 .is_ok_and(|identity| !identity.owner().is_local())
@@ -242,8 +241,8 @@ impl<'read> CapturedCalls<'read> {
         engine.complete &= !self.truncated;
         for edge in self.edges {
             let neighbor = match self.direction {
-                TraversalDirection::Incoming => edge.from(),
-                TraversalDirection::Outgoing => edge.to(),
+                TraversalDirection::In => edge.from(),
+                TraversalDirection::Out => edge.to(),
             };
             let neighbor = SymbolId(neighbor.as_str().to_owned());
             let binding = edge.occurrence();
@@ -269,7 +268,7 @@ impl<'read> CapturedCalls<'read> {
                     destinations.iter().any(|(_, destination)| {
                         matches!(destination, CallDestination::Dependency(_))
                     })
-                }) || self.direction == TraversalDirection::Outgoing
+                }) || self.direction == TraversalDirection::Out
                     && comparison.local_at(&span, callee).is_some_and(|method| {
                         rust_trait_method(self.reads, &neighbor, method) == Some(true)
                     }))
@@ -285,7 +284,7 @@ impl<'read> CapturedCalls<'read> {
                 (&mut removed, &mut engine.corroboration),
                 |destination| {
                     matches!(destination, CallDestination::Local(id) if id == &neighbor
-                        || self.direction == TraversalDirection::Incoming
+                        || self.direction == TraversalDirection::In
                             && caller_contains(self.reads, id, &neighbor, &span))
                 },
             );
@@ -587,9 +586,9 @@ mod tests {
         )
         .expect("captured workspace");
         for (name, direction, count) in [
-            ("root", super::TraversalDirection::Outgoing, 1),
-            ("leaf", super::TraversalDirection::Incoming, 1),
-            ("leaf", super::TraversalDirection::Outgoing, 0),
+            ("root", super::TraversalDirection::Out, 1),
+            ("leaf", super::TraversalDirection::In, 1),
+            ("leaf", super::TraversalDirection::Out, 0),
         ] {
             let seed = super::CoreSymbolId::new(format!(
                 "rift://symbol/local/javascript/@file/entry.mjs#{name}"
@@ -621,27 +620,21 @@ mod tests {
             ))
             .expect("identity")
         };
-        let root = super::CapturedCalls::read(
-            &reads,
-            &identity("root"),
-            super::TraversalDirection::Outgoing,
-        )
-        .answer()
-        .expect("captured call");
+        let root =
+            super::CapturedCalls::read(&reads, &identity("root"), super::TraversalDirection::Out)
+                .answer()
+                .expect("captured call");
         assert!(root.complete);
-        let incoming = super::CapturedCalls::read(
-            &reads,
-            &identity("leaf"),
-            super::TraversalDirection::Incoming,
-        )
-        .answer()
-        .expect("captured caller");
+        let incoming =
+            super::CapturedCalls::read(&reads, &identity("leaf"), super::TraversalDirection::In)
+                .answer()
+                .expect("captured caller");
         assert!(!incoming.complete);
         assert!(
             super::CapturedCalls::read(
                 &reads,
                 &identity("unknown"),
-                super::TraversalDirection::Outgoing
+                super::TraversalDirection::Out
             )
             .answer()
             .is_none()
@@ -671,7 +664,7 @@ mod tests {
         .expect("captured workspace");
         let leaf = super::CoreSymbolId::new("rift://symbol/local/javascript/@file/entry.mjs#leaf")
             .expect("identity");
-        let answer = super::CapturedCalls::read(&reads, &leaf, super::TraversalDirection::Incoming)
+        let answer = super::CapturedCalls::read(&reads, &leaf, super::TraversalDirection::In)
             .answer()
             .expect("captured edge");
         assert!(!answer.complete);
@@ -720,7 +713,7 @@ mod tests {
         let outer = SymbolId(identity("outer").as_str().to_owned());
         let other = SymbolId(identity("other").as_str().to_owned());
         let start = u64::try_from(source.find("callee();").expect("call")).expect("byte position");
-        let captured = super::CapturedCalls::read(&reads, &callee, TraversalDirection::Incoming);
+        let captured = super::CapturedCalls::read(&reads, &callee, TraversalDirection::In);
         let [edge] = captured.edges.as_slice() else {
             panic!("expected one static call");
         };
@@ -738,7 +731,7 @@ mod tests {
             },
         };
         for (engine_caller, agrees) in [(outer, true), (other, false)] {
-            let calls = super::CapturedCalls::read(&reads, &callee, TraversalDirection::Incoming)
+            let calls = super::CapturedCalls::read(&reads, &callee, TraversalDirection::In)
                 .combine(super::GraphCalls {
                     local: vec![(engine_caller.clone(), vec![observed.clone()])],
                     complete: true,
@@ -828,8 +821,7 @@ mod tests {
         .expect("captured workspace");
         let caller = SymbolId("rift://symbol/local/rust/fixture#make".to_owned());
         let caller_id = super::CoreSymbolId::new(caller.as_str()).expect("caller identity");
-        let capture =
-            || super::CapturedCalls::read(&reads, &caller_id, TraversalDirection::Outgoing);
+        let capture = || super::CapturedCalls::read(&reads, &caller_id, TraversalDirection::Out);
         let captured = capture();
         let [authored] = captured.edges.as_slice() else {
             panic!("expected one authored trait call");
@@ -852,7 +844,7 @@ mod tests {
                     &caller,
                     target,
                     vec![occurrence.clone()],
-                    TraversalDirection::Outgoing,
+                    TraversalDirection::Out,
                     EdgeProvider::Lsp,
                 );
             }

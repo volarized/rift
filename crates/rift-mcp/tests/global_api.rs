@@ -1,6 +1,6 @@
 //! A fixture global API on a loopback port.
 //!
-//! It answers the capability, resolution, symbol, syntax elements, search, and pattern endpoints
+//! It answers the capability, resolution, symbol, edge, syntax elements, search, and pattern endpoints
 //! `rift-cloud-client` reads, and records every request it receives. Its collection holds
 //! one package, [`COLLECTED`], whose `src/lib.rs` declares [`DECLARATIONS`]; a symbol
 //! request answers the declaration it names, a syntax elements request that declaration's syntax
@@ -328,6 +328,21 @@ impl Drop for GlobalFixture {
     }
 }
 
+/// The `page` and `max_results` a request's query names, `1` and `10` when it names none.
+fn page_selection(query: Option<&str>) -> (u64, u64) {
+    let number = |field: &str, default: u64| {
+        query
+            .and_then(|query| {
+                query
+                    .split('&')
+                    .find_map(|member| member.strip_prefix(field))
+            })
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(default)
+    };
+    (number("page=", 1), number("max_results=", 10))
+}
+
 async fn global_handler(
     State(state): State<FixtureState>,
     request: axum::http::Request<Body>,
@@ -338,20 +353,7 @@ async fn global_handler(
         .is_some_and(|value| value == "1");
     let uri = request.uri().to_string();
     let path = request.uri().path().to_owned();
-    let query = request.uri().query().map(str::to_owned);
-    let number = |field: &str, default: u64| {
-        query
-            .as_deref()
-            .and_then(|query| {
-                query
-                    .split('&')
-                    .find_map(|member| member.strip_prefix(field))
-            })
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(default)
-    };
-    let page_number = number("page=", 1);
-    let max_results = number("max_results=", 10);
+    let (page_number, max_results) = page_selection(request.uri().query());
     let Ok(bytes) = to_bytes(request.into_body(), REQUEST_BODY_BYTES_MAX).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
@@ -384,11 +386,15 @@ async fn global_handler(
         state.hold_declarations().await;
         return state.response(declarations(&body));
     }
-    if path.ends_with("/search") {
+    if path.ends_with("/edges") {
         state.hold_read().await;
-        if options.edges == EdgeFixture::Outgoing && body.get("edges").is_some() {
+        if options.edges == EdgeFixture::Outgoing {
             return state.response(symbol_edges(&body));
         }
+        return problem_response(StatusCode::NOT_FOUND);
+    }
+    if path.ends_with("/search") {
+        state.hold_read().await;
         let mut page = search_page(
             options.symbol,
             &body,
@@ -400,12 +406,7 @@ async fn global_handler(
     }
     if path.ends_with("/symbols") {
         state.hold_read().await;
-        return state.response(numbered_result(
-            symbols(options.symbol, &body),
-            "declarations",
-            body["page"].as_u64().unwrap_or(1),
-            body["max_results"].as_u64().unwrap_or(10),
-        ));
+        return symbols_response(&state, options.symbol, &body);
     }
     if path.ends_with("/facets") {
         state.hold_read().await;
@@ -510,7 +511,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
     }
     if options.edges == EdgeFixture::Outgoing {
         advertised["edge_capabilities"] = json!([{
-            "direction": "outgoing", "kinds": ["contains"],
+            "direction": "out", "kinds": ["contains"],
             "bounds": {
                 "max_seeds": 16, "max_kinds": 16, "max_edges": 100,
                 "max_occurrences": 100, "max_symbols": 100, "max_sources": 100
@@ -700,6 +701,23 @@ fn page(items: &[Value], warnings: &Value) -> Value {
             "expires_at": "2099-10-10T10:05:00Z"
         }
     })
+}
+
+/// The `/v1/symbols` answer to `body`: a found symbol's page of declarations, or a definite
+/// miss with the 404 the contract answers it with.
+fn symbols_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) -> Response {
+    let answer = symbols(fixture, body);
+    if answer["outcome"] == "missing" {
+        let mut response = json_response(&answer);
+        *response.status_mut() = StatusCode::NOT_FOUND;
+        return response;
+    }
+    state.response(numbered_result(
+        answer,
+        "declarations",
+        body["page"].as_u64().unwrap_or(1),
+        body["max_results"].as_u64().unwrap_or(10),
+    ))
 }
 
 /// The exact result for the canonical object named by `request`, retaining its original

@@ -28,7 +28,7 @@ const MARKER_INDENT: usize = 1;
 /// Levels, past the head of a syntax element under the root, that indent its further lines and the heads
 /// of the syntax elements under it.
 const SYNTAX_ELEMENT_INDENT: usize = 1;
-/// Noun counted by the title of the items of `search` and `get_symbol`.
+/// Noun counted by the title of the items of `search` and `symbols`.
 const RESULT_NOUN: &str = "result";
 
 /// Where an answer sits among its pages.
@@ -129,7 +129,7 @@ fn item_indent(count: usize) -> usize {
     }
 }
 
-/// Writes the results section of a `search` or `get_symbol` answer.
+/// Writes the results section of a `search` or `symbols` answer.
 ///
 /// `item` writes one item through the [`Lines`] it is given and starts with [`Lines::head`].
 pub(super) fn answer<T>(

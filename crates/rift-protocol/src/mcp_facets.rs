@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::facets_read::FacetDeclaration;
-use crate::mcp_symbol::SymbolEdge;
+use crate::mcp_edges::SymbolEdge;
 use crate::read::{Pagination, ReadWarning, SymbolId};
 use crate::revision::Revision;
 

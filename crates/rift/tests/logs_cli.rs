@@ -601,7 +601,7 @@ async fn repository_beacon(
     };
     let lookup = proxied_call(
         client,
-        "get_symbol",
+        "symbols",
         &serde_json::json!({"id":identity,"revision":revision}),
     )
     .await?;

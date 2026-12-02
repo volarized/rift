@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::workspace_client::query;
 use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
-use rift_protocol::mcp_symbol::GetSymbolResult;
+use rift_protocol::mcp_symbol::SymbolResult;
 use rift_protocol::query::{QueryLanguage, QueryParams};
 use rift_protocol::read::SymbolId;
 use serde_json::{Value, json};
@@ -150,10 +150,10 @@ async fn symbol_read(
     let arguments = json!({
         "id":id,
     });
-    let answer = proxied_call(client, "get_symbol", &arguments).await?;
-    let result: GetSymbolResult = serde_json::from_value(answer.clone())
+    let answer = proxied_call(client, "symbols", &arguments).await?;
+    let result: SymbolResult = serde_json::from_value(answer.clone())
         .map_err(|error| format!("invalid symbol result: {error}; {answer}"))?;
-    let GetSymbolResult::Found(found) = result else {
+    let SymbolResult::Found(found) = result else {
         return Err(format!("symbol not found: request {arguments}; {answer}").into());
     };
     let symbol = &found.symbol;
@@ -199,7 +199,7 @@ async fn named_missing_read(
         let response = within(
             "named missing symbol",
             client.call_tool(
-                rmcp::model::CallToolRequestParams::new("get_symbol")
+                rmcp::model::CallToolRequestParams::new("symbols")
                     .with_arguments(serde_json::from_value(arguments)?),
             ),
         )
@@ -214,6 +214,7 @@ async fn named_missing_read(
         let value = response
             .structured_content
             .ok_or("typed missing answer absent")?;
+        let value = value["symbols"][0].clone();
         assert_eq!(value["symbol_not_found"]["id"], missing.as_str());
         let message = format!("Symbol {} not found.", missing.as_str());
         assert_eq!(value["symbol_not_found"]["message"], message);
@@ -225,8 +226,8 @@ async fn named_missing_read(
                     .any(|candidate| candidate["id"] == found.as_str())),
             "{value:#}"
         );
-        let result: GetSymbolResult = serde_json::from_value(value)?;
-        assert!(matches!(result, GetSymbolResult::Missing { .. }));
+        let result: SymbolResult = serde_json::from_value(value)?;
+        assert!(matches!(result, SymbolResult::Missing { .. }));
     }
     Ok(())
 }

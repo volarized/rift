@@ -474,7 +474,7 @@ declaration inventory are built over every prepared file of a publication, so a 
 each larger part of the files would build them again for the files already published. Each
 publication owns its map, source catalog, configuration, and preparation counts.
 
-`search` and `get_symbol` use the declarations already prepared. The server logs
+`search` and `symbols` use the declarations already prepared. The server logs
 [`local_index_preparing`](/docs/developer/protocol/mcp#reads) until the selected local scope is
 complete, including for an exact read that already found a declaration. A `facets` read refuses
 while source preparation is incomplete.
@@ -504,7 +504,7 @@ counter, and the causes. The next observation retries the rebuild.
 <VersionBadge version="v0.0.34" />
 
 With debug capture enabled, `index.build` records its start and epoch before reading a candidate
-tree. A `get_symbol` history read records its start and retains a span until the history request
+tree. A `symbols` history read records its start and retains a span until the history request
 ends. The corpus shutdown tests use these records to observe work in progress before issuing
 `rift server stop`. Starting a client request alone does not prove that work has started.
 
@@ -1013,7 +1013,7 @@ boundaries the MCP semantic conventions advise, from 10 ms to 300 s. A series na
 `mcp.method.name`: `tools/call`, `tools/list`, `resources/list`, `resources/templates/list`, or
 `resources/read`, and on the server also `initialize` and `ping`. A request the server answers
 also names `mcp.protocol.version`, the version rmcp knows or `_OTHER`, and `network.transport`
-`tcp`. A tool call also names `gen_ai.tool.name`, when the tool is `get_symbol`,
+`tcp`. A tool call also names `gen_ai.tool.name`, when the tool is `symbols`,
 `facets`, or `search`. A tool answered with `isError` records `error.type` `tool_error`. A
 JSON-RPC error records its code as both `error.type` and `rpc.response.status_code`, such as
 `-32602`, or `error.type` `_OTHER` for a code outside the JSON-RPC, MCP, and Rift codes.
@@ -1430,7 +1430,7 @@ identity, and configured parsing bounds.
 The JavaScript and TypeScript providers publish a declaration's attached JSDoc as its
 `documentation`. The walk starts at the statement carrying the declaration - an `export`, or the
 `const`, `let`, or `var` statement it is the first declarator of - and the declaration's `range`
-starts there too, so the JSDoc sits inside the range `get_symbol` answers. Several blocks join
+starts there too, so the JSDoc sits inside the range `symbols` answers. Several blocks join
 with a line break, `@` tags stay as written, and the `/**`, `*/`, and leading `*` markers are
 stripped. A `//` or `/* */` comment or a blank line ends the walk.
 
@@ -1611,19 +1611,32 @@ only when a named file re-exports it.
 In a paired module the stub defines the public set, and a stub declaration with no implementation
 answers from the stub alone.
 
-Two publications are comparable by their own fields. `format_revision`, which is `6`, states the
-shape. A consumer refuses another value.
+Two publications are comparable by their own fields. `format_revision`, which is `7`, states the
+shape. A consumer refuses another value, and a publication stored under another revision is
+analyzed again.
 `analyzer_revision` is the digest of the analyzer manifest, which names each shipped grammar's
 version and checksum and the content digest of every source file that decides what a
 publication holds: all Rust source in `rift-core`, `rift-analysis`, `rift-index`, `rift-provider`,
 `rift-protocol`, `rift-ranking`, and `rift-syntax`, plus the history repository, MCP server and
 validation, and server read implementations.
 Every record - a source unit, a declaration, a search document - carries a digest over its own
-content, and the whole document renders as
+content, and the stored artifact renders as
 [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON, so two runs over the same
 bytes under the same analyzer revision produce byte-identical output, and an adapter can compute
 added, replaced, and removed records by identity and digest alone. A publication addresses source
 by package-relative path and source unit, so no machine's directory layout reaches a consumer.
+Edges keep one order: `from`, `to`, `kind`, occurrence, `provider` (static analysis first, then
+an embedded engine, then a language server), `derivation`, `kinds`, `confidence`, and `producer`.
+
+The stored artifact opens with a `header`: the owner, the release, coverage, documentation, the
+count of each record kind, and the retained source bytes, which a reader checks before it decodes
+any record. `records` follows. Each source unit holds the
+declarations, edges, occurrences, and search documents read from it, and writes once what its rows
+share: its identity when the owner and path spell it, the origin of its declarations, the source a
+complete unit already holds, and `base`, the module whose declaration spans the unit. Objects and
+edges without an occurrence follow the units. A symbol inside a unit is written relative to `base`
+(`.`, `./path`, `.#fragment`), any other symbol of the owner from its language segment
+(`python/demo#leaf`), and a symbol of another owner whole.
 
 The `rift-analysis` build computes `analyzer_revision` from the same inputs as the manifest. The
 publication's own schema is exported to
@@ -1731,8 +1744,8 @@ encloses that range. The importer refuses with `producer_fact_invalid`, naming t
 A range that resolves to no syntax element - outside its unit, in a unit the publication does not carry,
 or past a source the analyzer cut - is refused with `producer_range_unresolved`.
 
-Imported edges follow the built-in ones, sorted by `from`, `to`, `kind`, occurrence,
-`derivation`, `kinds`, and `confidence`, and occurrences stay in unit, range, symbol, and producer order.
+Imported edges join the built-in ones in the publication's one edge order, and occurrences stay in
+unit, range, symbol, and producer order.
 Two runs of one producer that find the same facts in another order give byte-identical
 publications, unless two of its edges differ in their `extensions` alone.
 

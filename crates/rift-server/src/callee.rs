@@ -573,7 +573,7 @@ pub struct PackageCallee {
 /// The declaration the global API named at one package callee's position.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalleeDeclaration {
-    /// The declaration's identity, the one `get_symbol` reads under `scope: "global"`.
+    /// The declaration's identity, the one `symbols` reads under `scope: "global"`.
     pub id: SymbolId,
     /// What the declaration is in its provider's vocabulary, as package analysis stored
     /// it, such as `function`.

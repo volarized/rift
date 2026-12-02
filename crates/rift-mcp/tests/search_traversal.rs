@@ -115,7 +115,7 @@ async fn search_traversal_impact_incoming_depth_two_reaches_every_caller() -> Te
             &json!({
                 "traversal": {
                     "seed": captured_seed(&client, "leaf", "graph.py").await?,
-                    "direction": "incoming",
+                    "direction": "in",
                     "kinds": ["calls"],
                     "depth": 2
                 }
@@ -308,7 +308,7 @@ async fn search_traversal_without_a_seed_refuses() -> TestResult {
     let (_directory, client, _server_task) =
         served_workspace(CALL_GRAPH_FILES, Some(ENGINE.to_owned())).await?;
 
-    let code = refusal_code(&client, &json!({"traversal": {"direction": "incoming"}})).await?;
+    let code = refusal_code(&client, &json!({"traversal": {"direction": "in"}})).await?;
 
     assert_eq!(code, ErrorCode::InvalidRequest);
 
@@ -739,7 +739,7 @@ fn direct_incoming(hit: &Value, seed: &str) -> TestResult<Value> {
         .ok_or("an incoming neighbor carries its path")?;
     assert_eq!(path.len(), 1, "{hit}");
     let hop = &path[0];
-    assert_eq!(hop["direction"], "incoming", "{hit}");
+    assert_eq!(hop["direction"], "in", "{hit}");
     assert_eq!(
         hop["edge"]["from"], hit["hit"]["symbol"]["id"],
         "the reached declaration holds the reference: {hit}"
@@ -779,7 +779,7 @@ async fn assert_static_incoming(
         tool_request(
             "search_retrieval",
             &json!({
-                "traversal": {"seed": seed, "direction": "incoming"},
+                "traversal": {"seed": seed, "direction": "in"},
                 "include": {"providers": true},
             }),
         ),
@@ -895,15 +895,8 @@ async fn live_rust_analyzer_walks_answer_a_rename_in_an_unopened_file() -> TestR
     .await?;
     let larger = live_seed(&client, "larger", "rust").await?;
     let beacon = live_seed(&client, "beacon", "rust").await?;
-    let (cold, _answer, warnings) = live_walk(
-        &client,
-        "outgoing before",
-        &larger,
-        "outgoing",
-        &[],
-        &["beacon"],
-    )
-    .await?;
+    let (cold, _answer, warnings) =
+        live_walk(&client, "outgoing before", &larger, "out", &[], &["beacon"]).await?;
     assert_eq!(
         cold, 1,
         "the first walk waits out rust-analyzer's load instead of taking the empty prepare \
@@ -914,7 +907,7 @@ async fn live_rust_analyzer_walks_answer_a_rename_in_an_unopened_file() -> TestR
         &client,
         "incoming before",
         &beacon,
-        "incoming",
+        "in",
         LIVE_INCOMING_KINDS,
         &["larger", "total"],
     )
@@ -941,15 +934,8 @@ async fn live_rust_analyzer_walks_answer_a_rename_in_an_unopened_file() -> TestR
         published_holds(&client, name, present, edited).await?;
     }
     eprintln!("live: published after {:?}", edited.elapsed());
-    let (outgoing, _answer, warnings) = live_walk(
-        &client,
-        "outgoing after",
-        &larger,
-        "outgoing",
-        &[],
-        &["beacon2"],
-    )
-    .await?;
+    let (outgoing, _answer, warnings) =
+        live_walk(&client, "outgoing after", &larger, "out", &[], &["beacon2"]).await?;
     assert_standard_callees_dropped(&warnings)?;
     eprintln!("live: outgoing fresh after {:?}", edited.elapsed());
     let beacon2 = live_seed(&client, "beacon2", "rust").await?;
@@ -957,7 +943,7 @@ async fn live_rust_analyzer_walks_answer_a_rename_in_an_unopened_file() -> TestR
         &client,
         "incoming after",
         &beacon2,
-        "incoming",
+        "in",
         LIVE_INCOMING_KINDS,
         &["again", "larger", "total"],
     )
@@ -1071,14 +1057,14 @@ async fn live_typescript_language_server_walks_both_directions() -> TestResult {
         &client,
         "typescript outgoing",
         &larger,
-        "outgoing",
+        "out",
         &[],
         &["beacon"],
     )
     .await?;
     eprintln!("live typescript: outgoing after {:?}", started.elapsed());
     let hop = &results(&answer)[0]["traversal_path"][0];
-    assert_eq!(hop["direction"], json!("outgoing"), "{answer}");
+    assert_eq!(hop["direction"], json!("out"), "{answer}");
     assert_eq!(hop["edge"]["kinds"], json!(["calls"]), "{answer}");
     assert_eq!(warnings.len(), 2, "{answer}");
     assert_eq!(warnings[0]["code"], json!("callees_dropped"), "{answer}");
@@ -1096,7 +1082,7 @@ async fn live_typescript_language_server_walks_both_directions() -> TestResult {
         &client,
         "typescript incoming",
         &beacon,
-        "incoming",
+        "in",
         LIVE_INCOMING_KINDS,
         &["Banner", "larger", "total"],
     )
@@ -1222,7 +1208,7 @@ async fn search_traversal_outgoing_depth_one_reaches_the_direct_callees() -> Tes
         &client,
         tool_request(
             "search_retrieval",
-            &json!({ "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "outgoing" } }),
+            &json!({ "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out" } }),
         ),
     )).await?;
     eprintln!("outgoing depth 1: {:?}", started.elapsed());
@@ -1235,7 +1221,7 @@ async fn search_traversal_outgoing_depth_one_reaches_the_direct_callees() -> Tes
     for hit in results(&structured) {
         assert_eq!(hit["distance"], json!(1), "{hit}");
         let hop = &hit["traversal_path"][0];
-        assert_eq!(hop["direction"], json!("outgoing"), "{hit}");
+        assert_eq!(hop["direction"], json!("out"), "{hit}");
         assert_eq!(
             hop["edge"]["from"],
             json!(captured_seed(&client, "root", "graph.py").await?),
@@ -1259,7 +1245,7 @@ async fn search_traversal_outgoing_depth_two_reaches_the_callees_of_the_callees(
         &client,
         tool_request(
             "search_retrieval",
-            &json!({ "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "outgoing", "depth": 2 } }),
+            &json!({ "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "depth": 2 } }),
         ),
     )
     .await?;
@@ -1286,7 +1272,7 @@ async fn search_traversal_outgoing_depth_two_reaches_the_callees_of_the_callees(
         tool_request(
             "search_retrieval",
             &json!({
-                "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "outgoing", "depth": 2, "to": captured_seed(&client, "leaf", "graph.py").await? }
+                "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "depth": 2, "to": captured_seed(&client, "leaf", "graph.py").await? }
             }),
         ),
     )
@@ -1311,7 +1297,7 @@ async fn search_traversal_outgoing_merges_with_query_and_filters_on_calls() -> T
         &json!({
             "query": "branch_a",
             "target": "symbol",
-            "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "outgoing", "kinds": ["calls"] }
+            "traversal": { "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["calls"] }
         }),
     )
     .await?;
@@ -1329,7 +1315,7 @@ async fn search_traversal_outgoing_merges_with_query_and_filters_on_calls() -> T
         "search_retrieval",
         &json!({
             "traversal": {
-                "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "outgoing", "kinds": ["references", "calls"]
+                "seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["references", "calls"]
             }
         }),
     )
@@ -1340,7 +1326,7 @@ async fn search_traversal_outgoing_merges_with_query_and_filters_on_calls() -> T
 
     let code = refusal_code(
         &client,
-        &json!({"traversal": {"seed": captured_seed(&client, "root", "graph.py").await?, "direction": "outgoing", "kinds": ["references"]}}),
+        &json!({"traversal": {"seed": captured_seed(&client, "root", "graph.py").await?, "direction": "out", "kinds": ["references"]}}),
     )
     .await?;
     assert_eq!(code, ErrorCode::CapabilityUnavailable);
@@ -1366,11 +1352,12 @@ async fn search_traversal_outgoing_drops_a_standard_library_callee_and_walks_a_c
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "outgoing"
+                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "out"
                 }
             }),
         ),
-    )).await?;
+    ))
+    .await?;
     assert_eq!(symbol_names(&counted), ["LIMIT", "leaf"], "{counted}");
 
     let warnings = counted_warnings;
@@ -1389,7 +1376,7 @@ async fn search_traversal_outgoing_drops_a_standard_library_callee_and_walks_a_c
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "Holder", "extra.py").await?, "direction": "outgoing", "kinds": ["calls"]
+                    "seed": captured_seed(&client, "Holder", "extra.py").await?, "direction": "out", "kinds": ["calls"]
                 }
             }),
         ),
@@ -1430,7 +1417,7 @@ async fn search_traversal_outgoing_from_a_seed_without_a_call_hierarchy_item_ref
             .call_tool(tool_request(
                 "search_retrieval",
                 &json!({
-                    "traversal": { "seed": captured_seed(&client, "Beacon", "lib.rs").await?, "direction": "outgoing" }
+                    "traversal": { "seed": captured_seed(&client, "Beacon", "lib.rs").await?, "direction": "out" }
                 }),
             ))
             .await,
@@ -1446,7 +1433,7 @@ async fn search_traversal_outgoing_from_a_seed_without_a_call_hierarchy_item_ref
         &client,
         &json!({
             "change": {"base": "baseline"},
-            "traversal": {"seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "outgoing"}
+            "traversal": {"seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"}
         }),
     )
     .await?;
@@ -1483,12 +1470,12 @@ async fn search_traversal_over_an_engine_that_announces_nothing_warns_readiness_
     for (seed, direction, reached) in [
         (
             captured_seed(&client, "caller", "lib.rs").await?,
-            "outgoing",
+            "out",
             "beacon",
         ),
         (
             captured_seed(&client, "beacon", "lib.rs").await?,
-            "incoming",
+            "in",
             "caller",
         ),
     ] {
@@ -1524,14 +1511,8 @@ async fn search_traversal_over_an_unmappable_engine_answer_warns_in_both_directi
     let (_engine, (_directory, client, _server_task)) =
         fake_engine::scripted_calls_workspace(ANNOUNCED_WORK, UNSERVED_LINES).await?;
     for (seed, direction) in [
-        (
-            captured_seed(&client, "caller", "lib.rs").await?,
-            "outgoing",
-        ),
-        (
-            captured_seed(&client, "beacon", "lib.rs").await?,
-            "incoming",
-        ),
+        (captured_seed(&client, "caller", "lib.rs").await?, "out"),
+        (captured_seed(&client, "beacon", "lib.rs").await?, "in"),
     ] {
         let (structured, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
             &client,
@@ -1541,7 +1522,7 @@ async fn search_traversal_over_an_unmappable_engine_answer_warns_in_both_directi
             ),
         ))
         .await?;
-        let expected = if direction == "outgoing" {
+        let expected = if direction == "out" {
             "beacon"
         } else {
             "caller"
@@ -1555,7 +1536,7 @@ async fn search_traversal_over_an_unmappable_engine_answer_warns_in_both_directi
             "{structured}"
         );
         assert_eq!(warnings[0]["language"], json!("rust"), "{structured}");
-        let operation = if direction == "outgoing" {
+        let operation = if direction == "out" {
             "engine calls"
         } else {
             "engine references"
@@ -1783,7 +1764,7 @@ async fn search_traversal_waiting_on_announced_work_keeps_the_engine() -> TestRe
     .await?;
     let walk = tool_request(
         "search_retrieval",
-        &json!({"traversal": {"seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "outgoing"}}),
+        &json!({"traversal": {"seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"}}),
     );
     let (first, first_warnings) =
         ReadDiagnostics::observe(call_retrying_acceptance(&client, walk.clone())).await?;
@@ -1961,10 +1942,11 @@ async fn search_traversal_outgoing_past_the_readiness_timeout_warns_and_keeps_th
             tool_request(
                 "search_retrieval",
                 &json!({"traversal": {
-                    "seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "outgoing"
+                    "seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"
                 }}),
             ),
-        )).await?;
+        ))
+        .await?;
         let elapsed = started.elapsed();
         eprintln!("outgoing walk: elapsed={elapsed:?} answer={structured}");
         assert_eq!(symbol_names(&structured), ["beacon"], "{structured}");
@@ -2072,9 +2054,10 @@ async fn read_dependency_hit(
 ) -> TestResult {
     let symbol = call_retrying_acceptance(
         client,
-        tool_request("get_symbol", &json!({"id":hit["hit"]["symbol"]["id"]})),
+        tool_request("symbols", &json!({"id":hit["hit"]["symbol"]["id"]})),
     )
     .await?;
+    let symbol = &symbol["symbols"][0];
     assert!(symbol.get("outcome").is_none(), "{symbol}");
     assert_eq!(
         symbol["symbol"]["id"], hit["hit"]["symbol"]["id"],
@@ -2115,11 +2098,12 @@ async fn search_traversal_outgoing_names_a_standard_library_callee_by_its_global
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "outgoing"
+                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "out"
                 }
             }),
         ),
-    )).await?;
+    ))
+    .await?;
     assert_eq!(
         symbol_names(&counted),
         ["LIMIT", "leaf", "len"],
@@ -2238,7 +2222,7 @@ async fn search_traversal_outgoing_names_a_dependency_callee_and_counts_one_answ
         served_workspace(INSTALLED_FILES, Some(configuration)).await?;
 
     let request = json!({"include":{"source": true}, "max_results":1,
-        "traversal": { "seed": captured_seed(&client, "hello", "app.py").await?, "direction": "outgoing" }
+        "traversal": { "seed": captured_seed(&client, "hello", "app.py").await?, "direction": "out" }
     });
     let (hello, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         &client,
@@ -2334,7 +2318,7 @@ async fn search_traversal_outgoing_names_a_callee_installed_after_the_first_walk
     before.push((".venv/lib/python3.12/site-packages/_virtualenv.py", ""));
     let (directory, client, _server_task) = served_workspace(&before, Some(configuration)).await?;
     let walk = json!({
-        "traversal": { "seed": captured_seed(&client, "hello", "app.py").await?, "direction": "outgoing" }
+        "traversal": { "seed": captured_seed(&client, "hello", "app.py").await?, "direction": "out" }
     });
 
     let first = call_retrying_acceptance(&client, tool_request("search_retrieval", &walk)).await?;
@@ -2394,11 +2378,12 @@ async fn search_traversal_outgoing_over_an_unavailable_global_api_drops_package_
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "outgoing"
+                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "out"
                 }
             }),
         ),
-    )).await?;
+    ))
+    .await?;
     assert_eq!(symbol_names(&counted), ["LIMIT", "leaf"], "{counted}");
     let codes: Vec<&Value> = warnings.iter().map(|warning| &warning["code"]).collect();
     assert_eq!(
@@ -2507,11 +2492,12 @@ async fn search_traversal_outgoing_over_a_global_api_without_declarations_drops_
             "search_retrieval",
             &json!({
                 "traversal": {
-                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "outgoing"
+                    "seed": captured_seed(&client, "counted", "extra.py").await?, "direction": "out"
                 }
             }),
         ),
-    )).await?;
+    ))
+    .await?;
     assert_eq!(symbol_names(&counted), ["LIMIT", "leaf"], "{counted}");
 
     assert_eq!(warnings[0]["code"], json!("callees_dropped"), "{counted}");
@@ -2581,7 +2567,7 @@ async fn search_traversal_outgoing_asks_a_utf16_engines_dependency_callee_in_utf
         tool_request(
             "search_retrieval",
             &json!({
-                "traversal": { "seed": captured_seed(&client, "hello", "app.py").await?, "direction": "outgoing" }
+                "traversal": { "seed": captured_seed(&client, "hello", "app.py").await?, "direction": "out" }
             }),
         ),
     )

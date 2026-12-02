@@ -57,7 +57,7 @@ pub fn encode_path(value: &str) -> String {
 /// `language_segment` is the declaring language's address spelling - `name`, or
 /// `name:dialect` - as `Language::identity_segment` mints it. The read service mints this as
 /// a declaration's `SymbolId`, and the lexical index mints the same spelling as a symbol
-/// lexical unit's identity, so a lexical hit's identity equals the id `get_symbol` returns
+/// lexical unit's identity, so a lexical hit's identity equals the id `symbols` returns
 /// for that declaration. The qualified name is one segment: its slashes are escaped
 /// so the final literal slash always separates the project path from the name.
 #[must_use]

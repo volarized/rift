@@ -13,6 +13,7 @@ mod semantic;
 
 pub mod constants;
 pub mod line;
+pub mod package_records;
 
 pub use capture::{CapturedStream, STREAM_READ_BYTES, STREAM_TOTAL_BYTES_MAX};
 pub use configuration::{

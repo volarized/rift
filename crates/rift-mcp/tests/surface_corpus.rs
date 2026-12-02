@@ -16,25 +16,25 @@ retry = { attempts = 2, delay = \"1ms\", delay_limit = \"1ms\" }\n";
 /// advertised tool behavior worth proving.
 pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
     let mut requests = vec![
-        ("get_symbol", json!({ "name": "beacon_one" })),
+        ("symbols", json!({ "name": "beacon_one" })),
         ("search", json!({ "query": "beacon", "max_results": 1 })),
         ("search", json!({ "query": "beacon", "include": {} })),
         // The fixture global API's collected package answers these: a package hit
         // carries `unit` in place of `path`.
         (
-            "get_symbol",
+            "symbols",
             json!({ "name": "helper_beacon", "scope": "global" }),
         ),
         // The fixture global API answers a package symbol's history with release edges.
         (
-            "get_symbol",
+            "symbols",
             json!({ "name": "helper_beacon", "scope": "global", "include": ["history"] }),
         ),
         ("search", json!({ "query": "beacon", "scope": "all" })),
         // The fixture's committed baseline serves the timeline: one
         // `introduced` version from the walk's first commit.
         (
-            "get_symbol",
+            "symbols",
             json!({ "name": "beacon_one", "include": ["history"] }),
         ),
         ("search", json!({ "query": "beacon" })),
@@ -84,6 +84,7 @@ pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
             json!({ "symbol_name": "escaped_source", "symbol_path": "notes for café.rs" }),
         ),
     ];
+    requests.extend(edge_read_corpus());
     requests.extend(dependency_scope_search_corpus());
     requests.extend(package_argument_corpus());
     requests.extend(revision_read_corpus());
@@ -122,7 +123,7 @@ pub(crate) async fn prepared_corpus(
 ) -> Result<Vec<(&'static str, Value)>, Box<dyn std::error::Error>> {
     let mut requests = corpus();
     for (tool, request) in &mut requests {
-        if *tool == "get_symbol" {
+        if matches!(*tool, "symbols" | "edges") {
             let name = request["name"]
                 .as_str()
                 .ok_or("corpus declaration name")?
@@ -159,6 +160,15 @@ pub(crate) async fn prepared_corpus(
             object.remove("symbol_name");
             object.remove("symbol_path");
             object.insert("symbol".to_owned(), json!(id));
+        }
+        if *tool == "flows" {
+            for (field, name, path) in [
+                ("from", "calls_callee", "traversal_caller.py"),
+                ("to", "callee", "traversal_callee.py"),
+            ] {
+                request[field] =
+                    json!(crate::workspace_client::captured_seed(client, name, path).await?);
+            }
         }
         if *tool == "search" {
             let query = request["query"]
@@ -286,7 +296,7 @@ fn pattern_search_corpus() -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// `scope` on `search` reaches the same collected package `get_symbol`'s scoped requests
+/// `scope` on `search` reaches the same collected package `symbols`'s scoped requests
 /// reach: a package hit carries `unit` in place of `path`, `all` merges it with the
 /// project hits, and a `file` target answers empty from the package side since a package
 /// contributes declarations alone.
@@ -374,6 +384,22 @@ pub(crate) const TRAVERSAL_CALLEE: &str = "rift://symbol/local/python/traversal_
 pub(crate) const TRAVERSAL_CALLER: &str =
     "rift://symbol/local/python/traversal_caller#calls_callee";
 
+/// Edge and flow reads: a project symbol, a collected package symbol, and a pair the
+/// traversal fixture joins by one call edge.
+fn edge_read_corpus() -> Vec<(&'static str, Value)> {
+    vec![
+        ("edges", json!({ "name": "beacon_one" })),
+        (
+            "edges",
+            json!({ "name": "helper_beacon", "scope": "global" }),
+        ),
+        (
+            "flows",
+            json!({ "from": TRAVERSAL_CALLER, "to": TRAVERSAL_CALLEE }),
+        ),
+    ]
+}
+
 /// Search requests only the lexical search-index tier can fully answer: a multi-word
 /// prose query merging in hits identifier search alone would not surface, and a query
 /// that only `notes.txt` answers, since identifier search never reaches its content.
@@ -389,12 +415,12 @@ fn lexical_search_corpus() -> Vec<(&'static str, Value)> {
 fn revision_read_corpus() -> Vec<(&'static str, Value)> {
     vec![
         (
-            "get_symbol",
+            "symbols",
             json!({ "name": "beacon_one", "revision": "rift://revision/git/main" }),
         ),
         // An ancestry suffix names the fixture's baseline, one commit below `HEAD`.
         (
-            "get_symbol",
+            "symbols",
             json!({ "name": "beacon_one", "revision": "rift://revision/git/HEAD~1" }),
         ),
         (
@@ -404,6 +430,14 @@ fn revision_read_corpus() -> Vec<(&'static str, Value)> {
         (
             "facets",
             json!({ "symbol_name": "beacon_one", "revision": "rift://revision/git/main" }),
+        ),
+        (
+            "flows",
+            json!({
+                "from": TRAVERSAL_CALLER,
+                "to": TRAVERSAL_CALLEE,
+                "revision": "rift://revision/git/main"
+            }),
         ),
     ]
 }

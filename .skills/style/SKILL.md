@@ -32,9 +32,8 @@ commit hashes to eight characters in text, and show the actual empty-result mess
 examples in code blocks with a 500 ms eased reveal. Use lowercase monospace `request` and
 `response` tabs.
 
-For `get_symbol`, start with the symbol ID and put pagination on the next line when applicable.
-Show the selected source and documentation under each facet. Keep `edges:` and its `incoming:`
-and `outgoing:` groups compact with one `kind: symbol ID` per row. Spell a release line as
+For `symbols`, start with the symbol ID and put pagination on the next line when applicable.
+Show the selected source and documentation under each facet. Spell a release line as
 `release: 3.12.3`.
 
 ```text
@@ -45,10 +44,18 @@ facets 1/2:
         ...
     doc:
         ...
+```
+
+For `edges`, start each entry with the symbol ID. Keep `edges:` and its `in:` and `out:` groups
+compact with one `kind: symbol ID` per row. A missing or unavailable entry says so on its first
+line and lists no edge.
+
+```text
+rift://symbol/local/rust/example_project/config/load_config
 edges:
-    incoming:
+    in:
         calls: rift://symbol/local/rust/example_project/config/load_default_config
-    outgoing:
+    out:
         calls: rift://symbol/local/rust/example_project/config/parse_config
 ```
 
@@ -85,7 +92,7 @@ For an index still preparing, give the lowest reliable wait estimate in seconds.
 
 ```text
 error - invalid request
-Pass a symbol ID to get_symbol.
+Pass a symbol ID to symbols.
 ```
 
 ## Present index operations plainly

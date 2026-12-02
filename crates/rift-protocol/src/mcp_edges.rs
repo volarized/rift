@@ -1,0 +1,257 @@
+//! The MCP request and result of an edge read: the known edges of one symbol or a list.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::identity::{Registry, SymbolIdentity};
+use crate::read::{ExactKind, ReadWarning, SymbolId, TraversalDirection};
+use crate::revision::Revision;
+use crate::symbol_read::{
+    SYMBOL_IDS_MAX, SymbolIds, SymbolUnavailableReason, deserialize_symbol_id,
+};
+
+/// Most edges one symbol's entry lists.
+pub const SYMBOL_EDGES_MAX: u64 = 10_000;
+
+/// Reads the known edges of one symbol, or of each symbol of a list, at a selected revision.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("rift:since" = "v0.0.109"))]
+#[schemars(extend("examples" = [
+    {"id": "rift://symbol/local/rust/app/parser#parse"},
+    {"id": ["rift://symbol/local/rust/app/parser#parse", "rift://symbol/local/rust/app/parser#Parser"]}
+]))]
+pub struct EdgesParams {
+    /// Canonical symbol address, or a list of distinct addresses. The answer holds one
+    /// entry per address, in request order.
+    pub id: SymbolIds,
+    /// Selects the defining registry of a package symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<Registry>,
+    /// Selects a commit, release, or served tree. Omitted reads the current tree or the package
+    /// version pinned by the workspace, when one is pinned. A moved tree revision is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+}
+
+/// One known edge of a symbol.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolEdge {
+    /// Whether the edge arrives at (`in`) or leaves (`out`) the selected symbol.
+    pub direction: TraversalDirection,
+    /// The edge kind from its provider.
+    pub kind: ExactKind,
+    /// The symbol ID at the other end of the edge.
+    #[serde(deserialize_with = "deserialize_symbol_id")]
+    #[schemars(with = "SymbolIdentity")]
+    pub symbol: SymbolId,
+}
+
+/// The known edges of one requested symbol, its definite absence, or a typed cause of
+/// unavailability.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SymbolEdges {
+    /// The symbol was established at the selected revision; its known edges follow.
+    Found {
+        /// The requested symbol ID.
+        #[serde(deserialize_with = "deserialize_symbol_id")]
+        #[schemars(with = "SymbolIdentity")]
+        id: SymbolId,
+        /// The revision the edges were read at.
+        revision: Revision,
+        /// Known edges, `in` before `out`, each once, in deterministic order.
+        #[schemars(length(max = SYMBOL_EDGES_MAX))]
+        edges: Vec<SymbolEdge>,
+        /// Read conditions sent to the server log.
+        #[serde(skip)]
+        warnings: Vec<ReadWarning>,
+    },
+    /// The selected revision proved the symbol absent.
+    Missing {
+        /// The requested symbol ID.
+        #[serde(deserialize_with = "deserialize_symbol_id")]
+        #[schemars(with = "SymbolIdentity")]
+        id: SymbolId,
+        /// The revision searched for the symbol.
+        revision: Revision,
+        /// Read conditions sent to the server log.
+        #[serde(skip)]
+        warnings: Vec<ReadWarning>,
+    },
+    /// The read could not establish the symbol or its edges.
+    Unavailable {
+        /// The requested symbol ID.
+        #[serde(deserialize_with = "deserialize_symbol_id")]
+        #[schemars(with = "SymbolIdentity")]
+        id: SymbolId,
+        /// The selected revision, when established.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<Revision>,
+        /// The cause of unavailability.
+        reason: SymbolUnavailableReason,
+        /// Read conditions sent to the server log.
+        #[serde(skip)]
+        warnings: Vec<ReadWarning>,
+    },
+}
+
+impl SymbolEdges {
+    /// The answer for `id` when its read failed with `reason`.
+    #[must_use]
+    pub const fn unavailable(id: SymbolId, reason: SymbolUnavailableReason) -> Self {
+        Self::Unavailable {
+            id,
+            revision: None,
+            reason,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// The requested symbol ID.
+    #[must_use]
+    pub const fn id(&self) -> &SymbolId {
+        match self {
+            Self::Found { id, .. } | Self::Missing { id, .. } | Self::Unavailable { id, .. } => id,
+        }
+    }
+
+    /// The requested symbol ID, for a boundary that rewrites its owner.
+    pub const fn id_mut(&mut self) -> &mut SymbolId {
+        match self {
+            Self::Found { id, .. } | Self::Missing { id, .. } | Self::Unavailable { id, .. } => id,
+        }
+    }
+
+    /// The revision this entry was read at, absent only from an unavailable read that
+    /// established none.
+    #[must_use]
+    pub const fn revision(&self) -> Option<&Revision> {
+        match self {
+            Self::Found { revision, .. } | Self::Missing { revision, .. } => Some(revision),
+            Self::Unavailable { revision, .. } => revision.as_ref(),
+        }
+    }
+
+    /// The known edges: empty unless the symbol was found.
+    #[must_use]
+    pub fn edges(&self) -> &[SymbolEdge] {
+        match self {
+            Self::Found { edges, .. } => edges,
+            Self::Missing { .. } | Self::Unavailable { .. } => &[],
+        }
+    }
+
+    /// The read conditions sent to the server log.
+    pub const fn warnings_mut(&mut self) -> &mut Vec<ReadWarning> {
+        match self {
+            Self::Found { warnings, .. }
+            | Self::Missing { warnings, .. }
+            | Self::Unavailable { warnings, .. } => warnings,
+        }
+    }
+}
+
+/// One entry per requested symbol ID, in request order.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("examples" = [
+    {"symbols": [{
+        "outcome": "found",
+        "id": "rift://symbol/local/rust/app/parser#parse",
+        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
+        "edges": [
+            {"direction": "in", "kind": "calls", "symbol": "rift://symbol/local/rust/app#main"},
+            {"direction": "out", "kind": "calls", "symbol": "rift://symbol/local/rust/app/lexer#next"}
+        ]
+    }]}
+]))]
+pub struct EdgesResult {
+    /// The edges of each requested symbol ID, in request order.
+    #[schemars(length(min = 1, max = SYMBOL_IDS_MAX))]
+    pub symbols: Vec<SymbolEdges>,
+}
+
+impl EdgesResult {
+    /// Checks that a backend answered each requested address, in request order, with edges
+    /// in deterministic order and each edge once.
+    #[must_use]
+    pub fn is_valid_for_request(&self, request: &EdgesParams) -> bool {
+        self.symbols.len() == request.id.as_slice().len()
+            && self.symbols.iter().zip(&request.id).all(|(entry, id)| {
+                let edges = entry.edges();
+                let answered = SymbolIdentity::parse(id.as_str()).is_ok_and(|identity| {
+                    entry.revision().is_none_or(|revision| {
+                        revision.answers_for_symbol(&identity, request.registry.as_ref())
+                    })
+                });
+                entry.id() == id
+                    && answered
+                    && u64::try_from(edges.len()).is_ok_and(|count| count <= SYMBOL_EDGES_MAX)
+                    && edges.iter().all(|edge| edge.kind.is_valid())
+                    && edges.windows(2).all(|pair| pair[0] < pair[1])
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const ID: &str = "rift://symbol/local/rust/app/parser#parse";
+
+    #[test]
+    fn edges_name_in_and_out_and_refuse_the_former_directions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let request: EdgesParams = serde_json::from_value(json!({"id": [ID]}))?;
+        let answer: EdgesResult = serde_json::from_value(json!({"symbols": [{
+            "outcome": "found",
+            "id": ID,
+            "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
+            "edges": [
+                {"direction": "in", "kind": "calls", "symbol": "rift://symbol/local/rust/app#main"},
+                {"direction": "out", "kind": "calls", "symbol": "rift://symbol/local/rust/app/lexer#next"}
+            ]
+        }]}))?;
+        assert!(answer.is_valid_for_request(&request));
+        for former in ["incoming", "outgoing"] {
+            assert!(
+                serde_json::from_value::<SymbolEdge>(json!({
+                    "direction": former, "kind": "calls", "symbol": ID
+                }))
+                .is_err()
+            );
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(EdgesParams))?;
+        let validator = jsonschema::validator_for(&schema)?;
+        assert!(validator.is_valid(&json!({"id": ID})));
+        assert!(!validator.is_valid(&json!({"id": ID, "include": ["edges"]})));
+        Ok(())
+    }
+
+    #[test]
+    fn each_entry_names_its_outcome() -> Result<(), Box<dyn std::error::Error>> {
+        const TREE: &str = "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123";
+        let request: EdgesParams =
+            serde_json::from_value(json!({"id": [ID, "rift://symbol/local/rust/app#main"]}))?;
+        let answer: EdgesResult = serde_json::from_value(json!({"symbols": [
+            {"outcome": "missing", "id": ID, "revision": TREE},
+            {"outcome": "unavailable", "id": "rift://symbol/local/rust/app#main", "reason": "read_failed"}
+        ]}))?;
+        assert!(answer.is_valid_for_request(&request));
+        assert!(answer.symbols.iter().all(|entry| entry.edges().is_empty()));
+        for refused in [
+            json!({"outcome": "found", "id": ID, "edges": []}),
+            json!({"outcome": "missing", "id": ID, "revision": TREE, "edges": []}),
+            json!({"id": ID, "revision": TREE, "edges": []}),
+        ] {
+            assert!(
+                serde_json::from_value::<SymbolEdges>(refused.clone()).is_err(),
+                "{refused}"
+            );
+        }
+        Ok(())
+    }
+}

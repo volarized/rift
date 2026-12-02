@@ -148,7 +148,7 @@ mod tests {
     fn request(seed: &SymbolId, depth: u64) -> SearchTraversal {
         SearchTraversal {
             seed: Some(WireSymbolId(seed.as_str().to_owned())),
-            direction: TraversalDirection::Outgoing,
+            direction: TraversalDirection::Out,
             kinds: vec![EdgeKind::Calls],
             depth,
             to: None,
@@ -171,7 +171,7 @@ mod tests {
                 confidence: None,
                 extensions: Extensions::default(),
             },
-            direction: HopDirection::Outgoing,
+            direction: HopDirection::Out,
         }
     }
 
@@ -183,7 +183,7 @@ mod tests {
         let last = identity("last");
         let request = request(&seed, 2);
         let walk = walk_traversal_capped(&seed, &request, 3, |current, direction| {
-            assert_eq!(direction, TraversalDirection::Outgoing);
+            assert_eq!(direction, TraversalDirection::Out);
             let neighbors = if current == &seed {
                 vec![first.clone(), second.clone()]
             } else {
@@ -265,7 +265,7 @@ mod tests {
         let second = identity("second");
         let last = identity("last");
         let adjacency = |current: &SymbolId, direction| {
-            assert_eq!(direction, TraversalDirection::Outgoing);
+            assert_eq!(direction, TraversalDirection::Out);
             let neighbors = if current == &seed {
                 vec![first.clone(), second.clone()]
             } else {

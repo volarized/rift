@@ -3215,7 +3215,7 @@ impl LexicalWrite {
 /// The store refuses a whole batch over one oversized unit, and a publication cannot wait
 /// on an operator raising a bound the configuration does not expose. The unit is left out
 /// of the lexical index instead: its file stays in the syntax index and keeps answering
-/// `get_symbol` and symbol search, and only its text ranking is absent. The change keeps
+/// `symbols` and symbol search, and only its text ranking is absent. The change keeps
 /// every replaced path and recorded digest, so the stored units of a file whose one unit
 /// grew past the bound are still deleted, and the file is not derived again until its
 /// bytes change.
@@ -3244,7 +3244,7 @@ fn record_units_left_out(left_out: &[IndexDocument], unit_bytes_max: usize) {
             observed = unit.content().len(),
             maximum = unit_bytes_max,
             "lexical unit left out of the search index: its content exceeds the unit byte \
-             bound; the file still answers get_symbol and symbol search"
+             bound; the file still answers symbols and symbol search"
         );
     }
 }
@@ -7154,7 +7154,7 @@ pub(crate) mod tests {
         let (published, _) = state.blocking_read().snapshot();
         assert_eq!(published.epoch, late_epoch);
         let params = serde_json::from_value(serde_json::json!({"name": "beacon"}))?;
-        let answer = published.reads.get_symbol(&params)?;
+        let answer = published.reads.lookup_symbol(&params)?;
         assert!(answer.hits.is_empty());
         // D37: a file a bound left out is outside the indexed set, so the answer carries
         // nothing for it while the publication keeps the omission it captured.
@@ -8782,7 +8782,7 @@ pub(crate) mod tests {
         let large = rift_core::ProjectPath::new("large.rs")?;
         // D37: the publication keeps the omission a bound made; the answer carries nothing
         // for it, as for a file the source policy excludes.
-        let answer = published.reads.get_symbol(&params)?;
+        let answer = published.reads.lookup_symbol(&params)?;
         assert!(
             published
                 .reads
@@ -8805,7 +8805,7 @@ pub(crate) mod tests {
         };
         assert!(!published.visible_refused.is_empty());
         assert!(published.reads.file_warning(&large).is_some());
-        assert!(published.reads.get_symbol(&params)?.warnings.is_empty());
+        assert!(published.reads.lookup_symbol(&params)?.warnings.is_empty());
         fs::remove_file(directory.path().join("large.rs"))?;
         let repaired = RebuildRequest {
             previous: Some(published),
@@ -8821,7 +8821,7 @@ pub(crate) mod tests {
         };
         assert!(published.visible_refused.is_empty());
         assert!(published.reads.file_warning(&large).is_none());
-        assert!(published.reads.get_symbol(&params)?.warnings.is_empty());
+        assert!(published.reads.lookup_symbol(&params)?.warnings.is_empty());
         Ok(())
     }
 
@@ -8872,7 +8872,7 @@ pub(crate) mod tests {
             "a rescan that read a new file moves the revision"
         );
         let params = serde_json::from_value(serde_json::json!({"name": "fresh"}))?;
-        assert_eq!(rescanned.reads.get_symbol(&params)?.hits.len(), 1);
+        assert_eq!(rescanned.reads.lookup_symbol(&params)?.hits.len(), 1);
 
         fs::write(
             directory.path().join("rift.toml"),
@@ -10017,7 +10017,7 @@ pub(crate) mod tests {
     /// How many declarations named `name` one snapshot answers.
     fn declarations_named(published: &PublishedWorkspace, name: &str) -> TestResult<usize> {
         let params = serde_json::from_value(serde_json::json!({ "name": name }))?;
-        Ok(published.reads.get_symbol(&params)?.hits.len())
+        Ok(published.reads.lookup_symbol(&params)?.hits.len())
     }
 
     /// The startup record names the installed epoch after every selected file is prepared.
@@ -13486,7 +13486,7 @@ pub(crate) mod tests {
                     "max_results": 64,
                     "page": page,
                 }))?;
-                let result = reads.get_symbol(&params)?;
+                let result = reads.lookup_symbol(&params)?;
                 if !result.warnings.is_empty() {
                     return Err(format!(
                         "symbol read is incomplete for {name}: {:?}",

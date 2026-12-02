@@ -1837,9 +1837,17 @@ async fn proxied_call_within(
     if called.is_error == Some(true) {
         return Err(format!("{name} failed: {}", tool_failure(&called)?.text).into());
     }
-    called
+    let structured = called
         .structured_content
-        .ok_or_else(|| format!("{name} must return structured content").into())
+        .ok_or_else(|| format!("{name} must return structured content"))?;
+    if name != "symbols" {
+        return Ok(structured);
+    }
+    // A `symbols` answer holds one entry per requested id; these calls name one id.
+    let Some([entry]) = structured["symbols"].as_array().map(Vec::as_slice) else {
+        return Err(format!("one requested id answers one entry: {structured:#}").into());
+    };
+    Ok(entry.clone())
 }
 
 /// One retrying proxied call returning the whole result under its caller-owned

@@ -74,7 +74,7 @@ fn mixed_search_request() -> PackageSearchRequest {
     request
 }
 
-fn mixed_symbol_request() -> GetSymbolParams {
+fn mixed_symbol_request() -> ExactSymbolParams {
     let mut request = symbol_request();
     request.include.documentation = true;
     request
@@ -104,13 +104,13 @@ async fn native_http_reads_preserve_old_and_current_documentation() {
         value["documentation"]["documentation_revision"] = json!(revision);
         value["documentation"]["references"][0]["documentation"]["documentation_revision"] =
             json!(revision);
-        let expected: GetSymbolResult =
+        let expected: ExactSymbolResult =
             serde_json::from_value(value.clone()).expect("stored symbol");
         let actual = canonical_symbol_response(value, &mixed_symbol_request(), SOURCE_BYTES_MAX)
             .await
             .expect("stored symbol");
         assert_eq!(actual, expected);
-        let GetSymbolResult::Found {
+        let ExactSymbolResult::Found {
             declarations,
             documentation,
             ..
@@ -369,7 +369,7 @@ async fn symbol_context_matches_requested_symbol_and_revision() {
         .await
         .expect("valid context");
     let mut absent = request.clone();
-    absent.include = GetSymbolInclude::default();
+    absent.include = SymbolInclude::default();
     assert!(
         canonical_symbol_response(value.clone(), &absent, SOURCE_BYTES_MAX)
             .await

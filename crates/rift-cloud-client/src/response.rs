@@ -101,8 +101,8 @@ pub(crate) fn search(response: RawResponse) -> Result<Parsed<PackageSearchPage>,
 
 pub(crate) fn exact_symbol(
     response: RawResponse,
-) -> Result<Parsed<rift_protocol::symbol_read::GetSymbolResult>, RiftError> {
-    use rift_protocol::symbol_read::GetSymbolResult;
+) -> Result<Parsed<rift_protocol::symbol_read::ExactSymbolResult>, RiftError> {
+    use rift_protocol::symbol_read::ExactSymbolResult;
     exact_response(
         response,
         contract::Endpoint::Symbols.operation_id(),
@@ -110,9 +110,9 @@ pub(crate) fn exact_symbol(
         |status, value| {
             matches!(
                 (status, value),
-                (200, GetSymbolResult::Found { .. })
-                    | (404, GetSymbolResult::Missing { .. })
-                    | (503, GetSymbolResult::Unavailable { .. })
+                (200, ExactSymbolResult::Found { .. })
+                    | (404, ExactSymbolResult::Missing { .. })
+                    | (503, ExactSymbolResult::Unavailable { .. })
             )
         },
     )

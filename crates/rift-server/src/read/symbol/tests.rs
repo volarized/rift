@@ -2,7 +2,7 @@ use super::*;
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
-use rift_protocol::read::{GetSymbolInclude, SymbolId};
+use rift_protocol::read::{SymbolId, SymbolInclude};
 use rift_protocol::revision::Revision;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -56,13 +56,13 @@ fn open_identity(service: &ReadService) -> TestResult<SymbolId> {
     Ok(SymbolId(identity))
 }
 
-fn request(id: SymbolId) -> GetSymbolParams {
-    GetSymbolParams {
+fn request(id: SymbolId) -> ExactSymbolParams {
+    ExactSymbolParams {
         id,
         registry: None,
-        include: GetSymbolInclude {
+        include: SymbolInclude {
             documentation: true,
-            ..GetSymbolInclude::default()
+            ..SymbolInclude::default()
         },
         revision: None,
         max_results: 1,
@@ -79,10 +79,10 @@ fn current_singleton_reads_its_revision_without_initializing_the_directory() -> 
     let id = SymbolId::parse("rift://symbol/local/typescript/@file/index.ts#known")?;
     let key = rift_core::SymbolId::new(id.as_str())?;
     let mut params = request(id);
-    params.include = GetSymbolInclude::default();
+    params.include = SymbolInclude::default();
 
     let first = held.exact_current_symbol(&params)?;
-    assert!(matches!(first, GetSymbolResult::Found { .. }));
+    assert!(matches!(first, ExactSymbolResult::Found { .. }));
     assert!(held.index.exact_relative_singleton(&key).is_some());
     assert_eq!(first, held.exact_symbol(&params, true)?);
     assert!(held.index.exact_relative_singleton(&key).is_none());
@@ -192,7 +192,7 @@ fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identi
     let with_docs = build(directory.path())?;
     let mut params = request(id.clone());
     let result = with_docs.exact_current_symbol(&params)?;
-    let GetSymbolResult::Found {
+    let ExactSymbolResult::Found {
         documentation: Some(documentation),
         ..
     } = &result
@@ -211,10 +211,10 @@ fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identi
     assert!(mcp.index.exact_relative_singleton(&key).is_some());
 
     let continued = build(directory.path())?;
-    params.include = GetSymbolInclude::default();
+    params.include = SymbolInclude::default();
     params.page = 2;
     let result = continued.exact_current_symbol(&params)?;
-    let GetSymbolResult::Found { declarations, .. } = &result else {
+    let ExactSymbolResult::Found { declarations, .. } = &result else {
         return Err("an established empty continuation is still found".into());
     };
     assert!(declarations.is_empty());
@@ -226,7 +226,7 @@ fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identi
     params.page = 1;
     assert!(matches!(
         unavailable.exact_current_symbol(&params)?,
-        GetSymbolResult::Unavailable {
+        ExactSymbolResult::Unavailable {
             reason: SymbolUnavailableReason::InsufficientCoverage,
             ..
         }
@@ -258,7 +258,7 @@ fn exact_hit_after_edit_matches_cold_pages_without_building_lexical_units() -> T
         params.page = page;
         cold_params.page = page;
         let answer = edited.exact_symbol(&params, true)?;
-        assert!(matches!(answer, GetSymbolResult::Found { .. }));
+        assert!(matches!(answer, ExactSymbolResult::Found { .. }));
         assert_eq!(
             unrevised(&answer),
             unrevised(&cold.exact_symbol(&cold_params, true)?)
@@ -292,7 +292,7 @@ fn declaration_pages_continue_at_the_revision_they_were_read_at() -> TestResult 
     for page in 1..=4 {
         params.page = page;
         params.revision = Some(served.clone());
-        let GetSymbolResult::Found {
+        let ExactSymbolResult::Found {
             symbol,
             revision,
             declarations,
@@ -340,7 +340,7 @@ fn a_tree_revision_the_service_no_longer_serves_refuses() -> TestResult {
     params.revision = Some(service.served_revision()?);
     assert!(matches!(
         service.exact_symbol(&params, true)?,
-        GetSymbolResult::Found { .. }
+        ExactSymbolResult::Found { .. }
     ));
     params.revision = Some(Revision::tree("0000000000000000.1")?);
     let refused = service
@@ -360,11 +360,11 @@ fn a_miss_needs_complete_identity_coverage() -> TestResult {
         )?);
         let result = service.exact_symbol(&params, true)?;
         if metadata {
-            assert!(matches!(result, GetSymbolResult::Missing { .. }));
+            assert!(matches!(result, ExactSymbolResult::Missing { .. }));
         } else {
             assert!(matches!(
                 result,
-                GetSymbolResult::Unavailable {
+                ExactSymbolResult::Unavailable {
                     reason: SymbolUnavailableReason::InsufficientCoverage,
                     ..
                 }
@@ -381,7 +381,7 @@ fn an_unready_publication_answers_index_preparing() -> TestResult {
     let params = request(open_identity(&service)?);
     assert!(matches!(
         service.exact_symbol(&params, false)?,
-        GetSymbolResult::Unavailable {
+        ExactSymbolResult::Unavailable {
             reason: SymbolUnavailableReason::IndexPreparing,
             revision: None,
             ..
@@ -411,7 +411,7 @@ fn a_symbol_past_the_public_name_bound_answers_unavailable_with_its_warning() ->
         .as_str()
         .to_owned();
     let answer = service.exact_symbol(&request(SymbolId(identity)), true)?;
-    let GetSymbolResult::Unavailable {
+    let ExactSymbolResult::Unavailable {
         reason, warnings, ..
     } = answer
     else {
@@ -455,7 +455,7 @@ fn rust_package(directory: &std::path::Path, library: &str) -> TestResult {
     Ok(())
 }
 
-fn rust_miss(service: &ReadService) -> TestResult<GetSymbolResult> {
+fn rust_miss(service: &ReadService) -> TestResult<ExactSymbolResult> {
     let params = request(SymbolId::parse(
         "rift://symbol/local/rust/beacon/config#load_confg",
     )?);
@@ -469,7 +469,7 @@ fn a_rust_miss_beside_binary_targets_answers_missing_with_alternatives() -> Test
     let directory = tempfile::tempdir()?;
     rust_package(directory.path(), "pub mod config;\n")?;
     let service = build(directory.path())?;
-    let GetSymbolResult::Missing {
+    let ExactSymbolResult::Missing {
         symbol_not_found, ..
     } = rust_miss(&service)?
     else {
@@ -493,7 +493,7 @@ fn a_rust_miss_with_a_library_file_that_failed_analysis_stays_unavailable() -> T
     let service = build(directory.path())?;
     assert!(matches!(
         rust_miss(&service)?,
-        GetSymbolResult::Unavailable {
+        ExactSymbolResult::Unavailable {
             reason: SymbolUnavailableReason::InsufficientCoverage,
             ..
         }
@@ -524,7 +524,7 @@ fn a_rust_miss_with_a_module_its_library_parent_hides_stays_unavailable() -> Tes
     let service = build(directory.path())?;
     assert!(matches!(
         rust_miss(&service)?,
-        GetSymbolResult::Unavailable {
+        ExactSymbolResult::Unavailable {
             reason: SymbolUnavailableReason::InsufficientCoverage,
             ..
         }
@@ -543,7 +543,7 @@ fn a_rust_file_no_target_reaches_keeps_a_miss_unavailable() -> TestResult {
     let service = build(directory.path())?;
     assert!(matches!(
         rust_miss(&service)?,
-        GetSymbolResult::Unavailable {
+        ExactSymbolResult::Unavailable {
             reason: SymbolUnavailableReason::InsufficientCoverage,
             ..
         }
@@ -567,11 +567,11 @@ fn a_module_a_library_and_a_binary_share_keeps_its_library_identity() -> TestRes
     )?);
     assert!(matches!(
         service.exact_symbol(&params, true)?,
-        GetSymbolResult::Found { .. }
+        ExactSymbolResult::Found { .. }
     ));
     assert!(matches!(
         rust_miss(&service)?,
-        GetSymbolResult::Missing { .. }
+        ExactSymbolResult::Missing { .. }
     ));
     Ok(())
 }
