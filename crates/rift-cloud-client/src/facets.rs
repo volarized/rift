@@ -4,7 +4,8 @@ use rift_error::RiftError;
 use rift_protocol::{
     identity::{SymbolIdentity, SymbolOwner},
     read::{
-        FACETS_SOURCE_BYTES_MAX, FacetsParams, FacetsResult, Language, SymbolFacets, SyntaxElement,
+        FACETS_SOURCE_BYTES_MAX, FacetsEntry, FacetsParams, FacetsResult, Language, SymbolFacets,
+        SyntaxElement,
     },
     revision::RevisionPoint,
 };
@@ -23,12 +24,13 @@ struct FacetsPageBounds {
 
 impl GlobalClient {
     /// Lists the facets of each requested package or runtime symbol, with their source text, in
-    /// its exact release: one entry per symbol, in request order.
+    /// its exact release, or carries the cause of unavailability. The answer has one entry per
+    /// symbol, in request order.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when the request or answer breaks the contract, the global API
-    /// holds no declaration of the symbol, or the endpoint is unavailable.
+    /// cannot read a request naming one symbol, or the endpoint is unavailable.
     pub async fn facets(&self, request: &FacetsParams) -> Result<FacetsResult, RiftError> {
         rift_tracing::traced!(component = "global", operation = "facets", async {
             if !self.inner.enabled {
@@ -68,7 +70,13 @@ impl GlobalClient {
                     .iter()
                     .zip(request.symbol.iter().zip(&symbols))
                     .all(|(entry, (id, symbol))| {
-                        entry.symbol == *id && valid_result(request, symbol, entry, &bounds)
+                        entry.symbol() == id
+                            && match entry {
+                                FacetsEntry::Read(facets) => {
+                                    valid_result(request, symbol, facets, &bounds)
+                                }
+                                FacetsEntry::Unavailable(_) => true,
+                            }
                     });
             if !entries_valid {
                 return self
@@ -80,9 +88,43 @@ impl GlobalClient {
                     )))
                     .await;
             }
+            if matches!(
+                parsed.value.symbols.as_slice(),
+                [FacetsEntry::Unavailable(_)]
+            ) {
+                return rift_error::errors::server::read_unavailable()
+                    .operation("facets")
+                    .detail("the global API could not read the requested symbol")
+                    .fail();
+            }
             Ok(parsed.value)
         })
         .await
+    }
+
+    /// Reads the facets of exactly one package or runtime symbol.
+    ///
+    /// # Errors
+    ///
+    /// Returns the request, response, and transport failures of [`Self::facets`].
+    pub async fn symbol_facets(&self, request: &FacetsParams) -> Result<SymbolFacets, RiftError> {
+        let [_] = request.symbol.as_slice() else {
+            return Err(failure::request_invalid(
+                "facets",
+                "symbol",
+                "one read names one symbol",
+            ));
+        };
+        let mut answer = self.facets(request).await?;
+        let Some(FacetsEntry::Read(facets)) = answer.symbols.pop() else {
+            return Err(failure::response_invalid(
+                "facets",
+                "symbols",
+                "the answer names no facets for the requested symbol",
+                None,
+            ));
+        };
+        Ok(facets)
     }
 }
 

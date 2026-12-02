@@ -319,7 +319,7 @@ fn every_contract_example_validates_against_its_schema() -> TestResult {
     let mut checked = 0_usize;
     validate_examples(&document, components, &mut checked)?;
     assert_eq!(
-        checked, 23,
+        checked, 25,
         "each request and success response carries an example"
     );
     Ok(())
@@ -331,7 +331,7 @@ fn every_contract_response_example_decodes_through_generated_types() -> TestResu
     let mut checked = 0_usize;
     decode_examples(&document, &mut checked)?;
     assert_eq!(
-        checked, 13,
+        checked, 14,
         "each success response carries a generated response type"
     );
     Ok(())
@@ -479,11 +479,17 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
             serde_json::from_value::<PackagePatternPage>(value)?;
         }
         "#/components/schemas/FacetsResult" => {
+            use rift_protocol::read::FacetsEntry;
+
             let result = serde_json::from_value::<rift_protocol::read::FacetsResult>(value)?;
             assert!(
                 result
                     .symbols
                     .iter()
+                    .filter_map(|entry| match entry {
+                        FacetsEntry::Read(facets) => Some(facets),
+                        FacetsEntry::Unavailable(_) => None,
+                    })
                     .flat_map(|symbol| &symbol.declarations)
                     .flat_map(|declaration| &declaration.syntax)
                     .all(|syntax_element| !syntax_element.unit.is_project())

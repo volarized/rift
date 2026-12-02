@@ -1076,14 +1076,47 @@ pub struct SymbolFacets {
     pub warnings: Vec<ReadWarning>,
 }
 
-/// The declarations of each requested symbol, one entry per symbol in request order.
+/// A symbol whose declarations could not be read; the other entries of the answer stand.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnavailableFacets {
+    /// The requested symbol ID.
+    #[serde(deserialize_with = "crate::symbol_read::deserialize_symbol_id")]
+    #[schemars(with = "crate::identity::SymbolIdentity")]
+    pub symbol: SymbolId,
+    /// The cause of unavailability.
+    pub reason: crate::symbol_read::SymbolUnavailableReason,
+}
+
+/// The declarations of one requested symbol, or the cause of unavailability.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum FacetsEntry {
+    /// The declarations were read.
+    Read(SymbolFacets),
+    /// The read of this symbol failed.
+    Unavailable(UnavailableFacets),
+}
+
+impl FacetsEntry {
+    /// The requested symbol ID.
+    #[must_use]
+    pub const fn symbol(&self) -> &SymbolId {
+        match self {
+            Self::Read(facets) => &facets.symbol,
+            Self::Unavailable(unavailable) => &unavailable.symbol,
+        }
+    }
+}
+
+/// The declarations or cause of unavailability of each symbol, in request order.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = schema::wrap_symbol_facets_examples)]
 pub struct FacetsResult {
-    /// The declarations of each requested symbol, in request order.
+    /// One entry per requested symbol, in request order.
     #[schemars(length(min = 1, max = crate::symbol_read::SYMBOL_IDS_MAX))]
-    pub symbols: Vec<SymbolFacets>,
+    pub symbols: Vec<FacetsEntry>,
 }
 
 /// One package as its package manager identifies it.

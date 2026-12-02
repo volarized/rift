@@ -445,14 +445,10 @@ impl GlobalState {
         configuration: &GlobalConfiguration,
         params: &rift_protocol::read::FacetsParams,
     ) -> Result<rift_protocol::read::SymbolFacets, RiftError> {
-        let answer = self.client(configuration).await?.facets(params).await?;
-        answer.symbols.into_iter().next().ok_or_else(|| {
-            errors::client::response_invalid()
-                .operation("facets")
-                .field("symbols")
-                .violation("the answer names no entry for the requested symbol")
-                .error()
-        })
+        self.client(configuration)
+            .await?
+            .symbol_facets(params)
+            .await
     }
 
     pub(crate) async fn client(
@@ -639,10 +635,9 @@ async fn captured_callee_source(
         if !claim_declaration_request(requests) {
             return Ok(false);
         }
-        let answer = client.facets(&request).await?;
-        let matched = answer.symbols.first().is_some_and(|answer| {
-            answer.revision == release && declared_kinds_match(answer, id, &position.unit, held)
-        });
+        let answer = client.symbol_facets(&request).await?;
+        let matched =
+            answer.revision == release && declared_kinds_match(&answer, id, &position.unit, held);
         verified.insert(verified_key, matched);
         return Ok(matched);
     }

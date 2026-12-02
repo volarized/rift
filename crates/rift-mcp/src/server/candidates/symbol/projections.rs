@@ -396,10 +396,7 @@ async fn release_sources(
             break;
         }
         request.page = page as u64;
-        let answers = within_deadline(deadline, "symbols", client.facets(&request)).await?;
-        let Some(answer) = answers.symbols.into_iter().next() else {
-            break;
-        };
+        let answer = within_deadline(deadline, "symbols", client.symbol_facets(&request)).await?;
         crate::output::log_warnings(&answer.warnings);
         for facet in answer.declarations {
             let position = usize::try_from(facet.declaration)
@@ -563,13 +560,13 @@ fn released_edges(
 
 /// Attaches to each declaration of `facets` the release edges with an occurrence in it: one
 /// edge read per direction for the symbols of each release.
-pub(super) async fn attach_release_facet_edges(
+pub(super) async fn attach_release_facet_edges<'a>(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    facets: &mut [SymbolFacets],
+    facets: impl Iterator<Item = &'a mut SymbolFacets>,
 ) {
-    let mut releases: Vec<(Revision, Vec<usize>)> = Vec::new();
-    for (index, symbol) in facets.iter().enumerate() {
+    let mut releases: Vec<(Revision, Vec<&mut SymbolFacets>)> = Vec::new();
+    for symbol in facets {
         if symbol.declarations.is_empty() {
             continue;
         }
@@ -577,17 +574,13 @@ pub(super) async fn attach_release_facet_edges(
             .iter_mut()
             .find(|(revision, _)| *revision == symbol.revision)
         {
-            Some((_, members)) => members.push(index),
-            None => releases.push((symbol.revision.clone(), vec![index])),
+            Some((_, members)) => members.push(symbol),
+            None => releases.push((symbol.revision.clone(), vec![symbol])),
         }
     }
     for (revision, members) in releases {
-        let Ok(ids) = SymbolIds::new(
-            members
-                .iter()
-                .map(|index| facets[*index].symbol.clone())
-                .collect(),
-        ) else {
+        let Ok(ids) = SymbolIds::new(members.iter().map(|symbol| symbol.symbol.clone()).collect())
+        else {
             section_warning("edges", "the answer names one symbol twice");
             continue;
         };
@@ -595,11 +588,11 @@ pub(super) async fn attach_release_facet_edges(
         else {
             continue;
         };
-        for (index, inventory) in members.into_iter().zip(&inventories) {
+        for (symbol, inventory) in members.into_iter().zip(&inventories) {
             let records = released_edges(inventory).filter_map(|(edge, occurrence)| {
                 occurrence.map(|occurrence| (edge, &occurrence.unit, occurrence.range.clone()))
             });
-            attach_facet_edges(&mut facets[index], records, |unit| Some(unit.clone()));
+            attach_facet_edges(symbol, records, |unit| Some(unit.clone()));
         }
     }
 }

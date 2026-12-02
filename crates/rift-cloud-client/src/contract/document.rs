@@ -723,10 +723,10 @@ fn symbols() -> Value {
 )]
 fn facets() -> Value {
     json!({
-        "summary": "Read the declarations of a package or runtime symbol, or those holding source positions.",
-        "description": "Reads every declaration of one package or runtime symbol with its location, exact source, and syntax structure. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`. A request naming `positions` instead finds the declarations holding source positions at the releases the positions name. It answers each position once, retaining request order. A position in a type stub may name a declaration with a proved runtime or package owner. Complete facts of a position's release with no declaration there return missing; unavailable coverage returns unavailable. The server MUST NOT answer from another version, and MUST NOT move a position past its line or the text, or one inside a character, to a neighboring one.",
+        "summary": "Read package or runtime declarations by symbol or source position.",
+        "description": "For each requested symbol, the server lists its declarations with their location, exact source, and syntax structure, or gives the cause of unavailability. Entries follow request order. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`. A request naming `positions` instead finds the declarations holding source positions at the releases the positions name. It answers each position once, retaining request order. A position in a type stub may name a declaration with a proved runtime or package owner. Complete facts of a position's release with no declaration there return missing; unavailable coverage returns unavailable. The server MUST NOT answer from another version, and MUST NOT move a position past its line or the text, or one inside a character, to a neighboring one.",
         "requestBody": {
-            "description": "The package or runtime symbol whose facets the request reads, or source positions to answer, each at the release it names.",
+            "description": "One package or runtime symbol or a list of symbols, or source positions to answer, each at the release it names.",
             "required": true,
             "content": {
                 "application/json": {
@@ -740,6 +740,16 @@ fn facets() -> Value {
                         "symbol": {
                             "value": {
                                 "symbol": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+                                "registry": "crates.io",
+                                "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
+                            },
+                        },
+                        "symbols": {
+                            "value": {
+                                "symbol": [
+                                    "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+                                    "rift://symbol/cargo/itoa/rust/itoa#absent",
+                                ],
                                 "registry": "crates.io",
                                 "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
                             },
@@ -770,7 +780,7 @@ fn facets() -> Value {
         },
         "responses": {
             "200": {
-                "description": "The symbol's declarations with exact source and syntax structure, or ordered outcomes for every submitted position.",
+                "description": "Ordered entries for the requested symbols or submitted positions.",
                 "content": {
                     "application/json": {
                         "schema": {
@@ -781,6 +791,15 @@ fn facets() -> Value {
                         },
                         "examples": {
                             "symbol": facets_200_symbol(),
+                            "symbols": {
+                                "value": {"symbols": [
+                                    facets_200_symbol_value(),
+                                    {
+                                        "symbol": "rift://symbol/cargo/itoa/rust/itoa#absent",
+                                        "reason": "read_failed",
+                                    },
+                                ]},
+                            },
                             "positions": {
                                 "summary": "Valid response",
                                 "value": {
@@ -827,7 +846,7 @@ fn facets() -> Value {
                 },
             },
             "404": {
-                "description": "The release the symbol names declares no such symbol.",
+                "description": "A request names one symbol whose release declares no such symbol.",
                 "content": {
                     "application/problem+json": {
                         "schema": { "$ref": "#/components/schemas/ProblemDetails" },

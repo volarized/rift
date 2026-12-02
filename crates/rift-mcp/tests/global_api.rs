@@ -427,17 +427,7 @@ async fn global_handler(
     }
     if path.ends_with("/facets") {
         state.hold_read().await;
-        return symbol_kinds(options.symbol, &body).map_or_else(
-            || problem_response(StatusCode::NOT_FOUND),
-            |syntax_elements| {
-                state.response(json!({"symbols": [numbered_result(
-                    syntax_elements,
-                    "declarations",
-                    body["page"].as_u64().unwrap_or(1),
-                    body["max_results"].as_u64().unwrap_or(10),
-                )]}))
-            },
-        );
+        return facets_response(&state, options.symbol, &body);
     }
     StatusCode::NOT_FOUND.into_response()
 }
@@ -838,6 +828,29 @@ fn release_revision(id: &str) -> Value {
             .map(|revision| revision.to_string())
             .unwrap_or_default()
     )
+}
+
+/// The facet pages in request order. One absent symbol refuses a read of that symbol alone.
+fn facets_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) -> Response {
+    let ids = requested_ids(&body["symbol"]);
+    let mut entries = Vec::with_capacity(ids.len());
+    let single = ids.len() == 1;
+    for id in ids {
+        let mut request = body.clone();
+        request["symbol"] = id;
+        let entry = match symbol_kinds(fixture, &request) {
+            Some(facets) => numbered_result(
+                facets,
+                "declarations",
+                body["page"].as_u64().unwrap_or(1),
+                body["max_results"].as_u64().unwrap_or(10),
+            ),
+            None if single => return problem_response(StatusCode::NOT_FOUND),
+            None => json!({"symbol": request["symbol"], "reason": "read_failed"}),
+        };
+        entries.push(entry);
+    }
+    state.response(json!({"symbols": entries}))
 }
 
 /// The syntax elements of the collected declaration `request` names, as a symbol read of

@@ -344,15 +344,16 @@ impl RiftMcp {
             ));
         };
         let mut facets = Box::pin(release_group_facets(&lists, &lists.groups[0], params)).await?;
-        facets.pop().map(Json).ok_or_else(|| {
-            read_failure(
+        let Some(rift_protocol::mcp_facets::FacetsEntry::Read(facets)) = facets.pop() else {
+            return Err(read_failure(
                 errors::client::response_invalid()
                     .operation("facets")
                     .field("symbols")
-                    .violation("the answer names no entry for the requested symbol")
+                    .violation("the answer names no facets for the requested symbol")
                     .error(),
-            )
-        })
+            ));
+        };
+        Ok(Json(facets))
     }
 }
 
@@ -485,7 +486,9 @@ pub(in crate::server) async fn release_group_facets(
     lists: &ReleaseLists,
     group: &ReleaseGroup,
     params: &rift_protocol::read::FacetsParams,
-) -> Result<Vec<rift_protocol::mcp_facets::SymbolFacets>, super::ToolFailure> {
+) -> Result<Vec<rift_protocol::mcp_facets::FacetsEntry>, super::ToolFailure> {
+    use rift_protocol::mcp_facets::{FacetsEntry, FacetsResult};
+
     let mut request = params.clone();
     request.symbol = group.symbol_ids()?;
     request.registry.clone_from(&group.registry);
@@ -496,12 +499,12 @@ pub(in crate::server) async fn release_group_facets(
         Box::pin(lists.client.facets(&request)),
     )
     .await?;
-    let mut facets = answer
-        .symbols
-        .into_iter()
-        .map(rift_protocol::mcp_facets::SymbolFacets::from)
-        .collect::<Vec<_>>();
-    projections::attach_release_facet_edges(&lists.client, lists.deadline, &mut facets).await;
+    let mut facets = FacetsResult::from(answer).symbols;
+    let read = facets.iter_mut().filter_map(|entry| match entry {
+        FacetsEntry::Read(symbol) => Some(symbol),
+        FacetsEntry::Unavailable(_) => None,
+    });
+    projections::attach_release_facet_edges(&lists.client, lists.deadline, read).await;
     Ok(facets)
 }
 
@@ -776,6 +779,8 @@ mod tests {
 
     #[tokio::test]
     async fn facets_answer_one_entry_per_symbol_in_request_order() -> TestResult {
+        use rift_protocol::mcp_facets::FacetsEntry;
+
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), "")?;
         std::fs::write(
@@ -791,7 +796,7 @@ mod tests {
             serde_json::from_value(json!({"symbol": [id("load")]}))?;
         assert_eq!(one, listed);
         let params: rift_protocol::read::FacetsParams =
-            serde_json::from_value(json!({"symbol": [id("load"), id("parse")]}))?;
+            serde_json::from_value(json!({"symbol": [id("load"), id("absent"), id("parse")]}))?;
         let Json(answer) = server
             .facets(crate::parameters::Parameters(params))
             .await
@@ -801,11 +806,13 @@ mod tests {
             .iter()
             .map(|entry| entry.symbol().as_str().to_owned())
             .collect::<Vec<_>>();
-        assert_eq!(symbols, [id("load"), id("parse")]);
-        assert!(answer.symbols.iter().all(|entry| matches!(
-            entry,
-            rift_protocol::mcp_facets::FacetsEntry::Read(facets) if facets.declarations.len() == 1
-        )));
+        assert_eq!(symbols, [id("load"), id("absent"), id("parse")]);
+        assert!(matches!(
+            answer.symbols.as_slice(),
+            [FacetsEntry::Read(first), FacetsEntry::Unavailable(missing), FacetsEntry::Read(last)]
+                if first.declarations.len() == 1 && last.declarations.len() == 1
+                    && missing.reason == SymbolUnavailableReason::ReadFailed
+        ));
         Ok(())
     }
 

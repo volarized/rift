@@ -3656,7 +3656,7 @@ impl RiftMcp {
                 match read.await {
                     Ok(facets) => {
                         for ((position, _), facets) in group.ids.iter().zip(facets) {
-                            symbols[*position] = Some(FacetsEntry::Read(facets));
+                            symbols[*position] = Some(facets);
                         }
                     }
                     // In a list of several, a failed global read is the answer of each of its
@@ -3676,8 +3676,21 @@ impl RiftMcp {
                 if slot.is_none() {
                     let mut single = params.clone();
                     single.symbol = SymbolIds::one(id.clone());
-                    let Json(facets) = Box::pin(self.read_symbol_facets(single)).await?;
-                    *slot = Some(FacetsEntry::Read(facets));
+                    let read = Box::pin(self.read_symbol_facets(single)).await;
+                    *slot = Some(match read {
+                        Ok(Json(facets)) => FacetsEntry::Read(facets),
+                        Err(ToolFailure::Registered(failure, _))
+                            if several
+                                && failure.registered().slug()
+                                    == errors::server::read_symbol_not_found::SLUG =>
+                        {
+                            FacetsEntry::unavailable(
+                                id.clone(),
+                                SymbolUnavailableReason::ReadFailed,
+                            )
+                        }
+                        Err(failure) => return Err(failure),
+                    });
                 }
             }
             Ok(Json(FacetsResult {
