@@ -18,6 +18,7 @@ fn rift(root: &Path, home: &Path, arguments: &[&str]) -> std::io::Result<Output>
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("LANG", "C.UTF-8")
+        .env("WT_SESSION", "rift-index-cli")
         .env_remove("CI")
         .env_remove("CLICOLOR_FORCE")
         .output()
