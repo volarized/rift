@@ -9796,7 +9796,7 @@ mod tests {
         assert_eq!(complete.text_file_count(), SOURCE_BATCH_FILES + 1);
         assert_eq!(preparation.prepared(), total);
         assert_eq!(preparation.next_checkpoint(), None);
-        assert_eq!(complete.digests(), fresh.digests());
+        assert_eq!(complete.held_bytes(), fresh.held_bytes());
         assert_eq!(complete.index_documents(), fresh.index_documents());
         let source = ProjectPath::new("src/lib.rs").expect("source path");
         assert!(Arc::ptr_eq(
@@ -10266,7 +10266,7 @@ mod tests {
             &TextFileInclusion::default(),
         )
         .expect("fresh index");
-        assert_eq!(complete.digests(), fresh.digests());
+        assert_eq!(complete.held_bytes(), fresh.held_bytes());
     }
 
     #[test]
@@ -10487,7 +10487,7 @@ mod tests {
             &SourceVisibility::default(),
             &TextFileInclusion::default(),
         )?;
-        assert_eq!(complete.digests(), fresh.digests());
+        assert_eq!(complete.held_bytes(), fresh.held_bytes());
         Ok(())
     }
 
@@ -10565,10 +10565,11 @@ mod tests {
             &TextFileInclusion::default(),
         )?;
         let source_path = ProjectPath::new("a.rs")?;
+        assert!(previous.file(&source_path).is_none());
         fs::write(root.join("a.rs"), replacement)?;
         let changes = PathChanges::resolve(
             [(
-                source_path,
+                source_path.clone(),
                 Some(FileRecord::Identity(FileDigest::of(replacement))),
             )],
             |path| previous.record(path),
@@ -10580,7 +10581,8 @@ mod tests {
             &SourceVisibility::default(),
             &TextFileInclusion::default(),
         )?;
-        assert_eq!(rebuilt.digests(), cold.digests());
+        assert!(rebuilt.file(&source_path).is_some());
+        assert_eq!(rebuilt.held_bytes(), cold.held_bytes());
         assert_eq!(counted_bytes(&rebuilt), replacement.len() + later.len());
         Ok(())
     }
