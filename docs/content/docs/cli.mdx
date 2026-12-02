@@ -3,9 +3,9 @@ title: CLI
 description: Commands of the rift executable, their arguments, and what they print.
 ---
 
-`rift` is one executable. Each command acts on the workspace in the current directory. The
-reference below is generated from the command tree and from captured runs of each command in
-the documentation fixture.
+`rift` uses the current directory for commands that read or change a workspace. `rift install --user`
+writes to the user scope, and `rift update` replaces the installed executable when a newer release
+is available. The reference comes from the command tree and from runs in the documentation fixture.
 
 ## Commands
 
@@ -13,20 +13,21 @@ the documentation fixture.
 
 ## Output
 
-Four inputs decide how a command writes:
+Four inputs decide how a command writes.
 
-- the stream: a terminal shows color, tables, and spinners that update in place; a pipe reads
-  the same lines and glyphs without color, and each finished stage once;
-- `--color <auto|always|never>`: under `auto`, `NO_COLOR` turns color off, `CLICOLOR_FORCE`
-  turns it on, and `CI` turns color and in-place redraws off;
-- `--json`: exactly one JSON document on stdout, or on stderr for a failure, with no glyph and
-  no ANSI byte; every document names its `command` and its `outcome`;
-- `-q`, `--quiet` prints the outcome's last line and errors only; `-v`, `--verbose` adds debug
-  records on stderr unless `RUST_LOG` is set.
+- A terminal shows color and spinners that update in place. A pipe reads finished stage lines once.
+- `--color` accepts `auto`, `always`, or `never`. In `auto`, `NO_COLOR` turns color off.
+  `CLICOLOR_FORCE` turns it on when `NO_COLOR` is empty or unset. `CI` turns off redraws and
+  unforced color.
+- `--json` writes structured outcomes to stdout without glyphs or ANSI escapes. An outcome
+  names `command` and `outcome`. `rift server logs --json` writes one JSON record per line.
+  A command failure writes a document with `command` and `error` to stderr. Usage errors use text.
+- `-q` or `--quiet` prints the outcome's last line and errors only. `-v` or `--verbose` adds
+  debug records on stderr unless `RUST_LOG` is set.
 
-A command prints its stage lines on stderr and its outcome on stdout. A failure prints nothing
-on stdout. Each status line starts with one glyph naming the kind of step. Where the terminal
-cannot draw emoji, the line carries the glyph's name between brackets instead.
+Stage lines go to stderr and outcomes go to stdout. By default, piped failures start with
+`rift: error[...]`. A status line that carries a glyph prints its name between brackets on a
+terminal that cannot draw emoji.
 
 <CliGlyphs />
 
