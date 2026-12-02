@@ -8,7 +8,7 @@ mod symbol;
 
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
-pub(in crate::server) use symbol::project_facets;
+pub(in crate::server) use symbol::{project_facets, release_group_facets};
 
 use rift_error::{RiftError, errors};
 use rift_protocol::read::{ReadWarning, SearchParams};

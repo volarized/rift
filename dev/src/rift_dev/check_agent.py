@@ -223,12 +223,8 @@ async def declaration_facet(client: Client, name: str) -> str:
         f"symbol source disagrees with the selected declaration: {answer}",
     )
     revision = string_value(answer.get("revision"), "symbol.revision")
-    listing = await client.call(
-        "facets",
-        {
-            "symbol": identity,
-            "revision": revision,
-        },
+    listing = only_symbol(
+        await client.call("facets", {"symbol": identity, "revision": revision})
     )
     require(
         listing.get("revision") == revision,

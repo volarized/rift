@@ -1856,10 +1856,11 @@ async fn proxied_call_within(
     let structured = called
         .structured_content
         .ok_or_else(|| format!("{name} must return structured content"))?;
-    if name != "symbols" {
+    if !matches!(name, "symbols" | "facets") {
         return Ok(structured);
     }
-    // A `symbols` answer holds one entry per requested id; these calls name one id.
+    // A `symbols` or `facets` answer holds one entry per requested symbol; these calls name
+    // one.
     let Some([entry]) = structured["symbols"].as_array().map(Vec::as_slice) else {
         return Err(format!("one requested id answers one entry: {structured:#}").into());
     };

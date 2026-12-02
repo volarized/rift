@@ -436,7 +436,7 @@ impl GlobalState {
         configuration: &GlobalConfiguration,
         params: &rift_protocol::symbol_read::ExactSymbolParams,
     ) -> Result<rift_protocol::symbol_read::ExactSymbolResult, RiftError> {
-        self.client(configuration).await?.symbols(params).await
+        self.client(configuration).await?.symbol(params).await
     }
 
     /// The facets of one package or runtime symbol, read from the global API.
@@ -444,8 +444,11 @@ impl GlobalState {
         &self,
         configuration: &GlobalConfiguration,
         params: &rift_protocol::read::FacetsParams,
-    ) -> Result<rift_protocol::read::FacetsResult, RiftError> {
-        self.client(configuration).await?.facets(params).await
+    ) -> Result<rift_protocol::read::SymbolFacets, RiftError> {
+        self.client(configuration)
+            .await?
+            .symbol_facets(params)
+            .await
     }
 
     pub(crate) async fn client(
@@ -632,7 +635,7 @@ async fn captured_callee_source(
         if !claim_declaration_request(requests) {
             return Ok(false);
         }
-        let answer = client.facets(&request).await?;
+        let answer = client.symbol_facets(&request).await?;
         let matched =
             answer.revision == release && declared_kinds_match(&answer, id, &position.unit, held);
         verified.insert(verified_key, matched);
@@ -652,7 +655,7 @@ fn claim_declaration_request(requests: &mut u64) -> bool {
 /// Whether the first page of `answer` lists the facets of `id` with an item syntax element in `unit`, and
 /// every such item syntax element's source equals `held` at the syntax element's byte range.
 fn declared_kinds_match(
-    answer: &rift_protocol::read::FacetsResult,
+    answer: &rift_protocol::read::SymbolFacets,
     id: &SymbolId,
     unit: &rift_protocol::read::SourceUnitId,
     held: &str,
@@ -3179,7 +3182,7 @@ mod tests {
 #[cfg(test)]
 mod captured_runtime_tests {
     use super::declared_kinds_match;
-    use rift_protocol::read::{FacetsResult, SymbolId};
+    use rift_protocol::read::{SymbolFacets, SymbolId};
 
     const ID: &str = "rift://symbol/stdlib/cpython/python/builtins#len";
     const UNIT: &str = "rift://source/stdlib/cpython/builtins.pyi";
@@ -3199,7 +3202,7 @@ mod captured_runtime_tests {
         syntax_element
     }
 
-    fn answer(symbol: Option<&str>, facets: &[serde_json::Value]) -> FacetsResult {
+    fn answer(symbol: Option<&str>, facets: &[serde_json::Value]) -> SymbolFacets {
         let revision = "rift://revision/stdlib/cpython@3.12.3";
         let root = &facets[0];
         let answer = serde_json::json!({"symbol":symbol.unwrap_or("rift://symbol/stdlib/cpython/python/builtins#other"),"revision":revision,"pagination":{"page":1,"pages":1,"max_results":10,"total":1},"declarations":[{

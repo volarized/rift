@@ -42,7 +42,7 @@ static REGEX_EDGE_SEARCH_REQUEST_VIEW: std::sync::LazyLock<regex::Regex> = std::
     regex::Regex::new("^(?:[0-9a-f]{64}|[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)$")
         .expect("invalid regex")
 });
-static REGEX_EXACT_SYMBOL_PARAMS_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+static REGEX_EXACT_SYMBOLS_PARAMS_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new(
             "^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*|tree/[0-9a-f]{64}|stdlib/[a-z][a-z0-9_-]*@[^/?#]+|[a-z][a-z0-9_-]*/[^/?#]+/(?:@[a-z0-9._-]+/)?[a-z0-9._-]+@[^/?#]+)$",
@@ -2617,7 +2617,8 @@ impl<'de> serde::Deserialize<'de> for TraversalDirection {
         }
     }
 }
-/// Reads one exact logical symbol obtained from discovery or another read.
+/// Reads one exact logical symbol, or each of a list, by canonical address at one revision:
+/// the request `/v1/symbols` answers.
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
@@ -2628,10 +2629,10 @@ impl<'de> serde::Deserialize<'de> for TraversalDirection {
     oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
-pub struct ExactSymbolParams {
-    /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_ID"))]
-    pub id: String,
+pub struct ExactSymbolsParams {
+    /// Canonical symbol address, or a list of distinct addresses. The answer holds one entry
+    /// per address, in request order.
+    pub id: ExactSymbolsParamsId,
     /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
     #[validate(length(min = 1u64, max = 4_096u64))]
     pub registry: Option<String>,
@@ -2640,14 +2641,14 @@ pub struct ExactSymbolParams {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<digest>` one served working tree. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_EXACT_SYMBOL_PARAMS_REVISION")
+        regex(path = "REGEX_EXACT_SYMBOLS_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
-    /// Results per page, at most 10,000.
+    /// Declarations per page of each entry, at most 10,000.
     #[validate(range(min = 1, max = 10000))]
     #[default(Some(10u64))]
     pub max_results: Option<u64>,
-    /// The 1-based page to read.
+    /// The 1-based page of each entry's declarations.
     #[validate(range(min = 1))]
     #[default(Some(1u64))]
     pub page: Option<u64>,
@@ -2667,6 +2668,13 @@ pub struct SymbolInclude {
 }
 /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<digest>` one served working tree. An answer names a commit, a release, or a tree, never a reference.
 pub type Revision = String;
+/// One exact answer per requested address, in request order.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct ExactSymbolsResult {
+    /// The answer for each requested address, in request order.
+    pub symbols: Vec<ExactSymbolResult>,
+}
 /// Exactly one logical object, definite absence, or explicit selection unavailability.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
@@ -3313,9 +3321,10 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct FacetsParams {
-    /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_ID"))]
-    pub symbol: String,
+    /// The symbol whose declarations the server reads, or a list of distinct symbols. The
+    /// answer holds one entry per symbol, in request order. A package or runtime symbol is
+    /// read through the global API.
+    pub symbol: FacetsParamsSymbol,
     /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
     #[validate(length(min = 1u64, max = 4_096u64))]
     pub registry: Option<String>,
@@ -3330,14 +3339,31 @@ pub struct FacetsParams {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<digest>` one served working tree. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_EXACT_SYMBOL_PARAMS_REVISION")
+        regex(path = "REGEX_EXACT_SYMBOLS_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
+}
+/// The declarations or cause of unavailability of each symbol, in request order.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct FacetsResult {
+    /// One entry per requested symbol, in request order.
+    pub symbols: Vec<FacetsEntry>,
+}
+/// The declarations of one requested symbol, or the cause of unavailability.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum FacetsEntry {
+    /// Declarations of one symbol, each with its location, source, and syntax structure.
+    #[default]
+    Symbol(SymbolFacets),
+    /// A symbol whose declarations could not be read; the other entries of the answer stand.
+    Unavailable(UnavailableFacets),
 }
 /// Declarations of one symbol, each with its location, source, and syntax structure.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct FacetsResult {
+pub struct SymbolFacets {
     /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub symbol: String,
     /// Declarations in symbol order, with each declaration's syntax elements in pre-order.
@@ -3631,6 +3657,15 @@ impl<'de> serde::Deserialize<'de> for SyntaxKind {
         }
     }
 }
+/// A symbol whose declarations could not be read; the other entries of the answer stand.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct UnavailableFacets {
+    /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    pub symbol: String,
+    /// Why an exact selection cannot establish presence or definite absence.
+    pub reason: SymbolUnavailableReason,
+}
 /// Finds the declarations holding source positions at the releases the positions name.
 #[derive(
     Debug,
@@ -3702,7 +3737,7 @@ pub struct SourcePosition {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<digest>` one served working tree. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_EXACT_SYMBOL_PARAMS_REVISION")
+        regex(path = "REGEX_EXACT_SYMBOLS_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
     /// Zero-based source line.
@@ -3766,7 +3801,7 @@ pub struct FlowsParams {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<digest>` one served working tree. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_EXACT_SYMBOL_PARAMS_REVISION")
+        regex(path = "REGEX_EXACT_SYMBOLS_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
     /// Flows to return, at most 32.
@@ -3807,7 +3842,6 @@ pub struct Flow {
 #[serde(deny_unknown_fields)]
 pub struct EdgeSearchRequest {
     /// One `in` or `out` adjacency selection, without ranking or path projection.
-    #[validate(nested)]
     pub edges: EdgeSelection,
     /// Exact eligible package domain. Required unless `view` retains that domain.
     #[validate(length(min = 1u64, max = 20_000u64), nested)]
@@ -3825,19 +3859,12 @@ pub struct EdgeSearchRequest {
     pub view: Option<String>,
 }
 /// One `in` or `out` adjacency selection, without ranking or path projection.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeSelection {
-    /// Established subjects whose complete adjacency is required.
-    #[validate(length(min = 1u64))]
-    pub seeds: Vec<String>,
+    /// One established subject or a list of distinct subjects whose complete adjacency is
+    /// required. The answer holds one group per subject, in request order.
+    pub id: EdgeSelectionId,
     /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
     /// for edges leaving it.
     pub direction: TraversalDirection,
@@ -3979,8 +4006,8 @@ pub struct EdgeFeature {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeBounds {
-    /// Most subjects in one request.
-    pub max_seeds: u64,
+    /// Most symbol IDs one request's `id` names.
+    pub max_ids: u64,
     /// Most selected kinds in one request.
     pub max_kinds: u64,
     /// Most edge projections in one group.
@@ -4938,12 +4965,12 @@ pub enum SearchPackagesResponse {
     ///default: Unknown response
     Unknown,
 }
-/// Reads one exact logical symbol obtained from discovery or another read. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `insufficient_coverage` when it cannot establish that history.
+/// Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `insufficient_coverage` when it cannot establish that history.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct SymbolsRequest {
-    /// Reads one exact logical symbol obtained from discovery or another read.
+    /// Reads one exact logical symbol, or each of a list, obtained from discovery or another read.
     #[validate(nested)]
-    pub body: ExactSymbolParams,
+    pub body: ExactSymbolsParams,
 }
 impl SymbolsRequest {
     /// Parse the HTTP response into the response enum.
@@ -4953,7 +4980,7 @@ impl SymbolsRequest {
         let status = req.status();
         if status == http::StatusCode::OK {
             let data = oas3_gen_support::Diagnostics::<
-                ExactSymbolResult,
+                ExactSymbolsResult,
             >::json_with_diagnostics(req)
                 .await?;
             return Ok(SymbolsResponse::Ok(data));
@@ -4978,13 +5005,6 @@ impl SymbolsRequest {
             >::json_with_diagnostics(req)
                 .await?;
             return Ok(SymbolsResponse::Forbidden(data));
-        }
-        if status == http::StatusCode::NOT_FOUND {
-            let data = oas3_gen_support::Diagnostics::<
-                ExactSymbolResult,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(SymbolsResponse::NotFound(data));
         }
         if status == http::StatusCode::NOT_ACCEPTABLE {
             let data = oas3_gen_support::Diagnostics::<
@@ -5029,25 +5049,11 @@ impl SymbolsRequest {
             return Ok(SymbolsResponse::BadGateway(data));
         }
         if status == http::StatusCode::SERVICE_UNAVAILABLE {
-            let content_type_str = req
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/json");
-            if content_type_str.contains("json") {
-                let data = oas3_gen_support::Diagnostics::<
-                    ProblemDetails,
-                >::json_with_diagnostics(req)
-                    .await?;
-                return Ok(SymbolsResponse::ServiceUnavailableProblemDetails(data));
-            }
-            if content_type_str.contains("json") {
-                let data = oas3_gen_support::Diagnostics::<
-                    ExactSymbolResult,
-                >::json_with_diagnostics(req)
-                    .await?;
-                return Ok(SymbolsResponse::ServiceUnavailableExactSymbolResult(data));
-            }
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(SymbolsResponse::ServiceUnavailable(data));
         }
         if status == http::StatusCode::GATEWAY_TIMEOUT {
             let data = oas3_gen_support::Diagnostics::<
@@ -5063,16 +5069,14 @@ impl SymbolsRequest {
 /// Response types for symbols
 #[derive(Debug, Clone)]
 pub enum SymbolsResponse {
-    ///200: One exact logical symbol.
-    Ok(ExactSymbolResult),
+    ///200: One entry per requested address, in request order.
+    Ok(ExactSymbolsResult),
     ///400: Request JSON, query parameters, or field edges are invalid.
     BadRequest(ProblemDetails),
     ///401: Authentication is required or credentials are invalid.
     Unauthorized(ProblemDetails),
     ///403: Credentials do not permit this operation.
     Forbidden(ProblemDetails),
-    ///404: The valid identity is absent from the completely searched exact selection.
-    NotFound(ExactSymbolResult),
     ///406: The server cannot produce an accepted media type.
     NotAcceptable(ProblemDetails),
     ///413: The request body exceeds the request body bound.
@@ -5085,10 +5089,8 @@ pub enum SymbolsResponse {
     InternalServerError(ProblemDetails),
     ///502: The server received an invalid upstream response.
     BadGateway(ProblemDetails),
-    ///503: Typed selection unavailability or service failure.
-    ServiceUnavailableProblemDetails(ProblemDetails),
-    ///503: Typed selection unavailability or service failure.
-    ServiceUnavailableExactSymbolResult(ExactSymbolResult),
+    ///503: The service is temporarily unavailable.
+    ServiceUnavailable(ProblemDetails),
     ///504: The upstream request timed out.
     GatewayTimeout(ProblemDetails),
     ///default: Unknown response
@@ -5404,17 +5406,17 @@ pub enum FacetRequestBody {
 }
 impl FacetRequestBody {
     /// Reads every declaration of one symbol with its location, source, and syntax structure.
-    pub fn facets(symbol: String) -> Self {
+    pub fn facets(symbol: FacetsParamsSymbol) -> Self {
         Self::Facets(FacetsParams {
             symbol,
             ..Default::default()
         })
     }
 }
-/// Reads every declaration of one package or runtime symbol with its location, exact source, and syntax structure. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`. A request naming `positions` instead finds the declarations holding source positions at the releases the positions name. It answers each position once, retaining request order. A position in a type stub may name a declaration with a proved runtime or package owner. Complete facts of a position's release with no declaration there return missing; unavailable coverage returns unavailable. The server MUST NOT answer from another version, and MUST NOT move a position past its line or the text, or one inside a character, to a neighboring one.
+/// For each requested symbol, the server lists its declarations with their location, exact source, and syntax structure, or gives the cause of unavailability. Entries follow request order. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`. A request naming `positions` instead finds the declarations holding source positions at the releases the positions name. It answers each position once, retaining request order. A position in a type stub may name a declaration with a proved runtime or package owner. Complete facts of a position's release with no declaration there return missing; unavailable coverage returns unavailable. The server MUST NOT answer from another version, and MUST NOT move a position past its line or the text, or one inside a character, to a neighboring one.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct FacetsRequest {
-    /// The package or runtime symbol whose facets the request reads, or source positions to answer, each at the release it names.
+    /// One package or runtime symbol or a list of symbols, or source positions to answer, each at the release it names.
     pub body: FacetRequestBody,
 }
 impl FacetsRequest {
@@ -5521,7 +5523,7 @@ impl FacetsRequest {
 /// Response types for facets
 #[derive(Debug, Clone)]
 pub enum FacetsResponse {
-    ///200: The symbol's declarations with exact source and syntax structure, or ordered outcomes for every submitted position.
+    ///200: Ordered entries for the requested symbols or submitted positions.
     Ok(Facet200Response),
     ///400: Request JSON, query parameters, or field edges are invalid.
     BadRequest(ProblemDetails),
@@ -5529,7 +5531,7 @@ pub enum FacetsResponse {
     Unauthorized(ProblemDetails),
     ///403: Credentials do not permit this operation.
     Forbidden(ProblemDetails),
-    ///404: The release the symbol names declares no such symbol.
+    ///404: A request names one symbol whose release declares no such symbol.
     NotFound(ProblemDetails),
     ///406: The server cannot produce an accepted media type.
     NotAcceptable(ProblemDetails),
@@ -5711,6 +5713,16 @@ pub struct SearchHitTargetCommitHit {
     #[validate(nested)]
     pub commit: CommitHit,
 }
+/// Canonical symbol address, or a list of distinct addresses. The answer holds one entry
+/// per address, in request order.
+#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum ExactSymbolsParamsId {
+    /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    #[default]
+    SymbolIdentity(SymbolIdentity),
+    Array(Vec<String>),
+}
 /// The exact identity was established, even when it has no source declarations.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
@@ -5861,6 +5873,17 @@ pub struct HistoryEdgeRevision2 {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<digest>` one served working tree. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
 }
+/// The symbol whose declarations the server reads, or a list of distinct symbols. The
+/// answer holds one entry per symbol, in request order. A package or runtime symbol is
+/// read through the global API.
+#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum FacetsParamsSymbol {
+    /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    #[default]
+    SymbolIdentity(SymbolIdentity),
+    Array(Vec<String>),
+}
 /// An established declaration holds this exact position.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
@@ -5895,6 +5918,16 @@ pub struct DeclarationPositionResultObject2 {
     pub position: SourcePosition,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
+}
+/// One established subject or a list of distinct subjects whose complete adjacency is
+/// required. The answer holds one group per subject, in request order.
+#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum EdgeSelectionId {
+    /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    #[default]
+    SymbolIdentity(SymbolIdentity),
+    Array(Vec<String>),
 }
 /// Presence or absence cannot be established in the requested selection.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -6217,13 +6250,20 @@ pub enum Search200Response {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum Facet200Response {
-    /// Declarations of one symbol, each with its location, source, and syntax structure.
+    /// The declarations or cause of unavailability of each symbol, in request order.
     #[default]
     Facets(FacetsResult),
     /// One answer per submitted position, in request order.
     FindDeclarations(FindDeclarationsResult),
 }
 impl Facet200Response {
+    /// The declarations or cause of unavailability of each symbol, in request order.
+    pub fn facets(symbols: Vec<FacetsEntry>) -> Self {
+        Self::Facets(FacetsResult {
+            symbols,
+            ..Default::default()
+        })
+    }
     /// One answer per submitted position, in request order.
     pub fn find_declarations(results: Vec<DeclarationPositionResult>) -> Self {
         Self::FindDeclarations(FindDeclarationsResult {

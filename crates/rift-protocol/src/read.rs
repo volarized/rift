@@ -803,12 +803,19 @@ pub struct FacetRegion {
 #[schemars(extend("examples" = [
     {
         "symbol": "rift://symbol/local/rust/app/config#load_config"
+    },
+    {
+        "symbol": [
+            "rift://symbol/local/rust/app/config#load_config",
+            "rift://symbol/local/rust/app/config#parse_config"
+        ]
     }
 ]))]
 pub struct FacetsParams {
-    /// The symbol whose declarations the server reads. A package or runtime symbol is read
-    /// through the global API.
-    pub symbol: SymbolId,
+    /// The symbol whose declarations the server reads, or a list of distinct symbols. The
+    /// answer holds one entry per symbol, in request order. A package or runtime symbol is
+    /// read through the global API.
+    pub symbol: crate::symbol_read::SymbolIds,
     /// Defining registry of a package symbol. A release revision can also select it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<crate::identity::Registry>,
@@ -831,7 +838,7 @@ impl FacetsParams {
     #[must_use]
     pub fn of(symbol: SymbolId) -> Self {
         Self {
-            symbol,
+            symbol: crate::symbol_read::SymbolIds::one(symbol),
             registry: None,
             page: PAGE_DEFAULT,
             max_results: MAX_RESULTS_DEFAULT,
@@ -1055,7 +1062,7 @@ fn default_page() -> u64 {
         }
     }
 ]))]
-pub struct FacetsResult {
+pub struct SymbolFacets {
     /// The symbol whose declarations this answer carries.
     pub symbol: SymbolId,
     /// Declarations in symbol order, with each declaration's syntax elements in pre-order.
@@ -1067,6 +1074,49 @@ pub struct FacetsResult {
     /// Conditions affecting this answer. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReadWarning>,
+}
+
+/// A symbol whose declarations could not be read; the other entries of the answer stand.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnavailableFacets {
+    /// The requested symbol ID.
+    #[serde(deserialize_with = "crate::symbol_read::deserialize_symbol_id")]
+    #[schemars(with = "crate::identity::SymbolIdentity")]
+    pub symbol: SymbolId,
+    /// The cause of unavailability.
+    pub reason: crate::symbol_read::SymbolUnavailableReason,
+}
+
+/// The declarations of one requested symbol, or the cause of unavailability.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum FacetsEntry {
+    /// The declarations were read.
+    Read(SymbolFacets),
+    /// The read of this symbol failed.
+    Unavailable(UnavailableFacets),
+}
+
+impl FacetsEntry {
+    /// The requested symbol ID.
+    #[must_use]
+    pub const fn symbol(&self) -> &SymbolId {
+        match self {
+            Self::Read(facets) => &facets.symbol,
+            Self::Unavailable(unavailable) => &unavailable.symbol,
+        }
+    }
+}
+
+/// The declarations or cause of unavailability of each symbol, in request order.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = schema::wrap_symbol_facets_examples)]
+pub struct FacetsResult {
+    /// One entry per requested symbol, in request order.
+    #[schemars(length(min = 1, max = crate::symbol_read::SYMBOL_IDS_MAX))]
+    pub symbols: Vec<FacetsEntry>,
 }
 
 /// One package as its package manager identifies it.
