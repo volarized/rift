@@ -59,7 +59,7 @@ pub(super) enum IndexCommand {
 }
 
 /// What a completed index command prints.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub(super) enum IndexOutcome {
     /// A foreground sync published the workspace index and analyzed Git revisions.
@@ -93,7 +93,7 @@ pub(super) enum IndexOutcome {
 }
 
 /// `rift index info` as its lines and its JSON document read it.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct InfoReport {
     bytes: u64,
     shared_index_bytes: u64,
@@ -102,7 +102,7 @@ pub(super) struct InfoReport {
 }
 
 /// One worktree's row of `rift index info`.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 struct WorktreeReport {
     path: std::path::PathBuf,
     bytes: u64,

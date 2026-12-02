@@ -152,9 +152,8 @@ the election held by a server still indexing spawns nothing and waits the same w
 server's file. `rift server stop` sends the authorized stop request and waits for that process
 to exit or release its election. A proxy
 can start a replacement during this wait. The replacement does not extend the original stop.
-`rift server restart` chains stop and start. `rift server status` reports the workspace's
-current state - a serving server with its port, pid, and version, a server still indexing,
-a stale `.rift/server.json` with the reason it went stale, or no server - and changes nothing.
+`rift server restart` chains stop and start. [`rift server status`](/docs/cli#rift-server-status)
+reports the workspace's current state and changes nothing.
 A probe counts a server as serving
 only when its election is held and its recorded port accepts a connect. `--foreground` keeps
 the cycle in the calling process, where Ctrl-C stops it.

@@ -49,7 +49,7 @@ const STEER_MARKERS_MAX: usize = 64;
 const STEER_STATE_DIRECTORY: &str = "steer";
 
 /// Environment variable naming the steering kill switch.
-const STEER_ENV_VAR: &str = "RIFT_STEER";
+pub(crate) const STEER_ENV_VAR: &str = "RIFT_STEER";
 
 /// Exact `RIFT_STEER` value that disables steering.
 const STEER_DISABLE_VALUE: &str = "0";

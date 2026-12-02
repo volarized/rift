@@ -13,14 +13,17 @@
       "!**/.next",
       "!**/bun.lock",
       "!src/components/workspace-examples.generated.json",
+      "!src/components/*.generated.d.ts",
       "!public/icons",
       "!public/schemas",
       "!public/rift.schema.json",
       "!public/errors.json",
       "!public/mcp.json",
+      "!public/mcp.schema.json",
       "!public/package-index.schema.json",
       "!public/global-api.openapi.json",
-      "!public/cli-help.txt"
+      "!public/cli.json",
+      "!public/cli.schema.json"
     ]
   },
   "formatter": {

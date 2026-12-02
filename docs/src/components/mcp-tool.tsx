@@ -3,15 +3,11 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Maximize2, X } from "lucide-react";
 import { dereference, type JsonSchema, PayloadTree, schemaType } from "@/components/json-tree";
+import type { McpToolDefinition } from "@/components/mcp.generated";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
-export type McpToolDefinition = {
-  description: string;
-  input_schema: JsonSchema;
-  name: string;
-  output_schema: JsonSchema;
-};
+export type { McpToolDefinition } from "@/components/mcp.generated";
 
 const RECURSION_DEPTH_MAX = 8;
 
@@ -218,7 +214,9 @@ function JsonShape({
 }
 
 export function McpTool({ tool }: { tool: McpToolDefinition }) {
-  const planned = tool.input_schema["rift:since"] === undefined;
+  const input = tool.input_schema as JsonSchema;
+  const output = (tool.output_schema ?? {}) as JsonSchema;
+  const planned = input["rift:since"] === undefined;
   return (
     <section
       id={`tool-${tool.name}`}
@@ -259,8 +257,8 @@ export function McpTool({ tool }: { tool: McpToolDefinition }) {
             </Dialog.Trigger>
           </div>
           <div className="grid grid-cols-1 gap-px md:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
-            <JsonShape label="input" schema={tool.input_schema} />
-            <JsonShape label="output" schema={tool.output_schema} />
+            <JsonShape label="input" schema={input} />
+            <JsonShape label="output" schema={output} />
           </div>
         </div>
         <Dialog.Portal>
@@ -284,8 +282,8 @@ export function McpTool({ tool }: { tool: McpToolDefinition }) {
                 </Dialog.Close>
               </div>
               <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-2 gap-px bg-border md:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] md:grid-rows-1">
-                <JsonShape fullscreen label="input" schema={tool.input_schema} />
-                <JsonShape fullscreen label="output" schema={tool.output_schema} />
+                <JsonShape fullscreen label="input" schema={input} />
+                <JsonShape fullscreen label="output" schema={output} />
               </div>
             </Dialog.Popup>
           </Dialog.Viewport>

@@ -328,7 +328,7 @@ fn start_mode(foreground: bool) -> StartMode {
 }
 
 /// What a completed server command prints.
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub(super) enum ServerOutcome {
     /// A server now serves the workspace at the contained address.
@@ -638,7 +638,7 @@ async fn await_repository_stopped(
 
 /// The probe's stale classification as one operator-facing phrase.
 /// Why a probe found the workspace's lock state stale, as `--json` names it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(tag = "cause", rename_all = "snake_case")]
 pub(crate) enum StaleCause {
     /// `server.json` exists but could not be read.
@@ -1856,8 +1856,8 @@ enum LogPrinter {
 }
 
 /// One record as `rift server logs --json` prints it.
-#[derive(serde::Serialize)]
-struct LogRecordDocument<'record> {
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct LogRecordDocument<'record> {
     /// RFC 3339 instant in UTC, milliseconds kept.
     recorded_at: String,
     level: &'record str,

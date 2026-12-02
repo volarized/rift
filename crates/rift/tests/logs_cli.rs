@@ -775,7 +775,24 @@ async fn stopped_logs_ignore_invalid_configuration_and_a_held_election() -> Test
         !records.is_empty(),
         "one JSON object per record: {documents}"
     );
+    let reference = rift::reference::reference();
+    let schema = reference
+        .commands
+        .iter()
+        .find(|command| {
+            command
+                .path
+                .iter()
+                .map(String::as_str)
+                .eq(["server", "logs"])
+        })
+        .and_then(|command| command.outcome_schema.as_ref())
+        .ok_or("rift server logs must have a record schema")?;
+    let validator = jsonschema::validator_for(&serde_json::to_value(schema)?)?;
     for record in &records {
+        validator
+            .validate(record)
+            .map_err(|error| format!("server logs record breaks its schema: {error}"))?;
         for member in [
             "recorded_at",
             "level",

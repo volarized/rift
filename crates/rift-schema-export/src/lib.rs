@@ -11,6 +11,8 @@ use rift_protocol::error::ErrorCode;
 
 const OUTPUT_DIR_DEFAULT: &str = "docs";
 const MCP_SCHEMA_PATH: &str = "public/mcp.json";
+/// The JSON Schema of `mcp.json`, which `cargo xtask docs` turns into TypeScript.
+const MCP_DOCUMENT_SCHEMA_PATH: &str = "public/mcp.schema.json";
 const CONFIGURATION_SCHEMA_PATH: &str = "public/rift.schema.json";
 const PACKAGE_INDEX_SCHEMA_PATH: &str = "public/package-index.schema.json";
 const PLUGIN_DIR_DEFAULT: &str = "plugins/claude";
@@ -218,6 +220,10 @@ fn run_docs(request: &ExportRequest) -> Result<(), ExportError> {
         (
             request.output_dir.join(MCP_SCHEMA_PATH),
             rift_mcp::schema::schema_document(),
+        ),
+        (
+            request.output_dir.join(MCP_DOCUMENT_SCHEMA_PATH),
+            rift_mcp::schema::schema_document_schema(),
         ),
         (
             request.output_dir.join(CONFIGURATION_SCHEMA_PATH),

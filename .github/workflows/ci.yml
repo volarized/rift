@@ -240,12 +240,16 @@ jobs:
         with:
           name: docs-generated
           path: |
-            docs/public/cli-help.txt
+            docs/public/cli.json
+            docs/public/cli.schema.json
             docs/public/errors.json
             docs/public/global-api.openapi.json
             docs/public/mcp.json
+            docs/public/mcp.schema.json
             docs/public/package-index.schema.json
             docs/public/rift.schema.json
+            docs/src/components/cli-reference.generated.d.ts
+            docs/src/components/mcp.generated.d.ts
             docs/src/components/workspace-examples.generated.json
           if-no-files-found: error
       - name: Test release tooling
@@ -662,7 +666,7 @@ jobs:
           rift-dev test nextest run --locked
           -p rift --all-targets --all-features --profile ci-windows-update --no-tests fail
           --run-ignored all
-          -E 'binary_id(=rift::bin/rift) and test(=update::tests::windows_publish_replaces_running_binary_and_cleans_backup)'
+          -E 'binary_id(=rift) and test(=update::tests::windows_publish_replaces_running_binary_and_cleans_backup)'
       - name: Test installers
         if: ${{ !cancelled() && matrix.group == 'cli' }}
         timeout-minutes: 2

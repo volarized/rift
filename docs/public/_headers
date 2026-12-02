@@ -26,6 +26,6 @@
   Content-Type: application/json; charset=utf-8
   X-Content-Type-Options: nosniff
 
-/rift/cli-help.txt
-  Content-Type: text/plain; charset=utf-8
+/rift/cli.json
+  Content-Type: application/json; charset=utf-8
   X-Content-Type-Options: nosniff
