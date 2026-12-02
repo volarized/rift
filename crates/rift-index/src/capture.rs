@@ -273,6 +273,11 @@ impl LastCapture {
         CaptureBoundary::create(root, self.status_change_time_at(root))
     }
 
+    /// The boundary that validated the paths held by this capture.
+    pub(crate) const fn recorded_boundary(&self) -> Option<CaptureBoundary> {
+        self.boundary
+    }
+
     pub(crate) fn selection_for(
         &self,
         limits: WorkspaceIndexLimits,

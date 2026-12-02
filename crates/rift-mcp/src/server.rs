@@ -1885,6 +1885,41 @@ struct RequestCapture {
     selection: Option<(u64, ConfigurationFingerprint)>,
 }
 
+impl RequestCapture {
+    /// Installs the checked capture unless a concurrent request already supplied one
+    /// while this request was using the startup capture.
+    fn install(
+        &mut self,
+        next: LastCapture,
+        selection: (u64, ConfigurationFingerprint),
+        previous: Option<&Arc<LastCapture>>,
+        reused_selection: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<(), RiftError> {
+        if let Some(previous) = previous {
+            if cancellation.is_cancelled() {
+                return errors::server::read_cancelled().fail();
+            }
+            let install = Arc::ptr_eq(&self.files, previous);
+            rift_tracing::debug!(
+                component = "index",
+                operation = "capture.prepared",
+                reused_selection,
+                install,
+                capture = ?next,
+            );
+            if !install {
+                return Ok(());
+            }
+        }
+        *self = Self {
+            files: Arc::new(next),
+            selection: Some(selection),
+        };
+        Ok(())
+    }
+}
+
 /// Workspace MCP server: reads serve an immutable snapshot rebuilt after source changes.
 ///
 /// Clones share every piece of server state. The HTTP transport clones one
@@ -4302,6 +4337,7 @@ impl RiftMcp {
         let cancellation = self.validation.cancellation.clone();
         let validation = Arc::clone(&self.validation);
         let configuration = current.configuration.fingerprint;
+        let prepared_capture = current.take_prepared_read_capture();
         rift_tracing::debug_span!(
             "index.reconcile",
             component = "index",
@@ -4316,17 +4352,25 @@ impl RiftMcp {
                 let recorded = last_capture
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let last = Arc::clone(&recorded.files);
-                let reuse_selection = recorded.selection == Some((observed_epoch, configuration))
+                let seed = prepared_capture
+                    .as_ref()
+                    .filter(|_| recorded.selection.is_none());
+                let request_capture = seed.map(|_| Arc::clone(&recorded.files));
+                let last = Arc::clone(seed.map_or(&recorded.files, |(_, capture)| capture));
+                let selection = seed.map_or(recorded.selection, |(epoch, _)| {
+                    Some((*epoch, configuration))
+                });
+                let selection_current = selection == Some((observed_epoch, configuration))
                     && !validation.watch_failed.load(Ordering::Acquire);
                 drop(recorded);
                 let cancelled = || cancellation.is_cancelled();
                 let published = reads.workspace_index();
-                let recaptured = if reuse_selection {
+                let recaptured = if selection_current {
                     last.recapture_selected_cancellable(&root, limits, published, &cancelled)?
                 } else {
                     None
                 };
+                let reused_selection = recaptured.is_some();
                 let (tree, next) = match recaptured {
                     Some(captured) => captured,
                     None => rift_index::capture_changes_with_languages_cancellable(
@@ -4346,12 +4390,16 @@ impl RiftMcp {
                         .detail("captured build paths changed during validation")
                         .fail();
                 }
-                *last_capture
+                last_capture
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = RequestCapture {
-                    files: Arc::new(next),
-                    selection: Some((observed_epoch, configuration)),
-                };
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .install(
+                        next,
+                        (observed_epoch, configuration),
+                        request_capture.as_ref(),
+                        reused_selection,
+                        cancellation,
+                    )?;
                 let configuration = rift_tracing::traced!(
                     component = "index",
                     operation = "fingerprint.configuration",
@@ -9401,7 +9449,47 @@ done
         Ok((directory, assembled))
     }
 
-    /// Whether the server's last capture lets the next one reuse its selection and digests.
+    /// Waits until a marker under `.rift` is newer than `root` and every entry in it, so the
+    /// startup capture can prove each fixture file old and a later capture reuse its digests.
+    fn settle_capture_clock(root: &std::path::Path) -> TestResult {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        let state = root.join(".rift");
+        fs::create_dir_all(&state)?;
+        let mut paths = vec![root.to_path_buf()];
+        for entry in fs::read_dir(root)? {
+            let path = entry?.path();
+            if path != state {
+                paths.push(path);
+            }
+        }
+        let marker = state.join("capture-clock");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            fs::write(&marker, "timestamp probe")?;
+            let probe = fs::metadata(&marker)?;
+            let mut settled = true;
+            for path in &paths {
+                let metadata = fs::metadata(path)?;
+                #[cfg(unix)]
+                let old_status =
+                    (metadata.ctime(), metadata.ctime_nsec()) < (probe.ctime(), probe.ctime_nsec());
+                #[cfg(not(unix))]
+                let old_status = true;
+                settled &= metadata.modified()? < probe.modified()? && old_status;
+            }
+            if settled {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("filesystem timestamps did not advance beyond the fixture".into());
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Whether the server's last capture lets the next one reuse its selection and records.
     fn reuses_unchanged_paths(server: &RiftMcp) -> bool {
         server
             .last_capture
@@ -9409,6 +9497,105 @@ done
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .files
             .reuses_unchanged_paths()
+    }
+
+    #[tokio::test]
+    async fn complete_startup_capture_is_offered_to_the_first_symbols_read() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        captured_rust_traversal_metadata(directory.path())?;
+        super::hermetic_workspace(directory.path(), "")?;
+        settle_capture_clock(directory.path())?;
+        let assembled = Box::pin(unsupervised_server(directory.path())).await?;
+        let server = &assembled.server;
+        let current = current_publication(server).await;
+        assert!(current.preparation.is_none());
+
+        let configuration = &current.configuration;
+        let (_, independent) = rift_index::capture_changes_with_languages(
+            directory.path(),
+            configuration.index_limits(WorkspaceIndexLimits::default())?,
+            &configuration.source_visibility(),
+            (
+                &configuration.text_inclusion(),
+                &configuration.language_file_selections(),
+            ),
+            current.reads.workspace_index(),
+            &super::LastCapture::default(),
+        )?;
+        let offered = current
+            .prepared_read_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(_, capture)| Arc::clone(capture));
+        if !independent.reuses_unchanged_paths() {
+            assert!(
+                offered.is_none(),
+                "a capture without a boundary is never offered"
+            );
+            eprintln!(
+                "skipped: {} has no verified status change time, so no capture can be reused",
+                directory.path().display()
+            );
+            return Ok(());
+        }
+        let offered = offered.ok_or("the complete startup capture is offered")?;
+
+        let id = captured_traversal_seed(&current.reads, "beacon")?;
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
+            serde_json::from_value(json!({"id": id}))?;
+        let read = || server.symbols(Parameters(params.clone()), rmcp::model::Extensions::new());
+        let first = read().await?.0;
+        let [rift_protocol::mcp_symbol::SymbolResult::Found(found)] = first.symbols.as_slice()
+        else {
+            return Err(format!("one canonical beacon must be found: {first:?}").into());
+        };
+        let rift_protocol::mcp_symbol::FoundSymbol {
+            symbol,
+            declarations,
+            warnings,
+            ..
+        } = found.as_ref();
+        assert_eq!(
+            symbol
+                .id
+                .as_ref()
+                .map(rift_protocol::read::SymbolId::as_str),
+            Some(id.as_str())
+        );
+        assert_eq!(declarations.len(), 1);
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| matches!(warning, ReadWarning::StaleIndex { .. }))
+        );
+        assert!(
+            current
+                .prepared_read_capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        );
+        {
+            let recorded = server
+                .last_capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(recorded.selection.is_some());
+            assert!(!Arc::ptr_eq(&recorded.files, &offered));
+            assert_eq!(
+                recorded.files.read_paths(),
+                0,
+                "the first read checks the offered selection and reads no file again"
+            );
+        }
+        let repeated = read().await?.0;
+        assert_eq!(
+            serde_json::to_value(first)?,
+            serde_json::to_value(repeated)?
+        );
+        Ok(())
     }
 
     #[tokio::test]

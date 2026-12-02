@@ -2112,23 +2112,55 @@ impl WorkspaceIndexPreparation {
         Ok((source, other))
     }
 
-    /// Whether current source, text, and lockfile paths match this preparation's discovery.
+    /// Verifies the complete preparation's selected paths and retains its discovery inputs.
+    /// The first request still checks current root, policy inputs and every selected path.
+    ///
+    /// # Errors
+    /// Returns the ordinary discovery or cancellation refusal.
+    pub fn retain_complete_capture_selection(
+        &self,
+        visibility: &SourceVisibility,
+        last: &mut LastCapture,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool, RiftError> {
+        let Some(current) = self.matching_discovery(visibility, cancelled)? else {
+            return Ok(false);
+        };
+        if self.total() == Some(self.prepared())
+            && last.selection_for(self.limits).is_some()
+            && let Some(boundary) = last.recorded_boundary()
+            && let Some(inputs) = current.inputs
+            && let Some(selection) = &mut last.selection
+            && selection.root == self.root
+            && selection
+                .source
+                .iter()
+                .eq(current.source.iter().map(|(path, _)| path))
+            && selection
+                .other
+                .iter()
+                .eq(current.text.iter().chain(&current.lockfiles))
+        {
+            let selection = Arc::make_mut(selection);
+            selection.inputs = Some(inputs);
+            selection.boundary = Some(boundary);
+        }
+        Ok(true)
+    }
+
+    /// The current discovery when its source, text, and lockfile paths match this
+    /// preparation's discovery; `None` when they moved or before discovery has completed.
     ///
     /// Source providers are compared by language identity. Discovery uses the retained
     /// language policy and bounds, and the caller supplies the accepted source visibility.
-    /// Returns `false` before discovery has completed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] for discovery, configured bounds, or cancellation.
-    pub fn discovered_paths_unchanged(
+    fn matching_discovery(
         &self,
         visibility: &SourceVisibility,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<bool, RiftError> {
+    ) -> Result<Option<DiscoveredPaths>, RiftError> {
         check_cancelled(cancelled)?;
         let Some(original) = &self.discovered else {
-            return Ok(false);
+            return Ok(None);
         };
         let current = discover_cancellable(
             &self.root,
@@ -2137,7 +2169,7 @@ impl WorkspaceIndexPreparation {
             &self.language,
             cancelled,
         )?;
-        Ok(original
+        let matches = original
             .source
             .iter()
             .map(|(path, provider)| (path, provider.language()))
@@ -2146,7 +2178,8 @@ impl WorkspaceIndexPreparation {
                 .iter()
                 .map(|(path, provider)| (path, provider.language())))
             && original.text == current.text
-            && original.lockfiles == current.lockfiles)
+            && original.lockfiles == current.lockfiles;
+        Ok(matches.then_some(current))
     }
 
     /// Project-relative paths discovered under this preparation's visibility policy, split
@@ -9837,25 +9870,28 @@ mod tests {
             let (directory, preparation) = two_text_preparation();
             assert!(
                 preparation
-                    .discovered_paths_unchanged(&visibility, &|| false)
+                    .matching_discovery(&visibility, &|| false)
                     .expect("unchanged discovery")
+                    .is_some()
             );
             let added = directory.path().join(name);
             fs::write(&added, contents).expect("add selected path");
             assert!(
-                !preparation
-                    .discovered_paths_unchanged(&visibility, &|| false)
-                    .expect("changed discovery"),
+                preparation
+                    .matching_discovery(&visibility, &|| false)
+                    .expect("changed discovery")
+                    .is_none(),
                 "new selected path {name} invalidates completed discovery",
             );
             fs::remove_file(added).expect("remove added selected path");
             assert!(
                 preparation
-                    .discovered_paths_unchanged(&visibility, &|| false)
+                    .matching_discovery(&visibility, &|| false)
                     .expect("restored discovery")
+                    .is_some()
             );
             let cancelled = preparation
-                .discovered_paths_unchanged(&visibility, &|| true)
+                .matching_discovery(&visibility, &|| true)
                 .expect_err("cancelled discovery");
             assert_eq!(cancelled.slug(), errors::index::workspace_cancelled::SLUG);
         }
@@ -9869,9 +9905,10 @@ mod tests {
         )
         .expect("preparation configuration");
         assert!(
-            !preparation
-                .discovered_paths_unchanged(&visibility, &|| false)
+            preparation
+                .matching_discovery(&visibility, &|| false)
                 .expect("discovery has not run")
+                .is_none()
         );
     }
 
@@ -16877,7 +16914,8 @@ mod tests {
     }
 
     /// Whether `root` lacks a verified status change time, after checking that the retained
-    /// selection then asks for discovery: such a selection test has nothing further to prove.
+    /// selection then asks for discovery: such a selection test has nothing further to prove,
+    /// and says so before it returns.
     fn selection_needs_discovery(root: &Path, last: &LastCapture) -> bool {
         if crate::capture::supports_stat_reuse(root) {
             return false;
@@ -16892,6 +16930,10 @@ mod tests {
             .expect("metadata capture")
             .is_none(),
             "selection reuse needs a verified status change time"
+        );
+        eprintln!(
+            "skipped: {} has no verified status change time, so the selection always asks for discovery",
+            root.display()
         );
         true
     }
@@ -16972,6 +17014,155 @@ mod tests {
             next.recapture_selected_cancellable(&root, smaller, empty_publication(), &|| false)
                 .expect("new limits request discovery")
                 .is_none()
+        );
+    }
+
+    fn completed_capture_seed(root: &Path) -> (WorkspaceIndex, LastCapture) {
+        let limits = WorkspaceIndexLimits::default();
+        let visibility = SourceVisibility::default();
+        let cancelled = || false;
+        let mut preparation = WorkspaceIndexPreparation::new(
+            root,
+            limits,
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation");
+        let total = preparation
+            .discover(&visibility, &cancelled)
+            .expect("discovery");
+        let empty = preparation.empty_snapshot().expect("empty index");
+        let (_, mut partial) = preparation
+            .capture_prepared_paths(&empty, &LastCapture::default(), &cancelled)
+            .expect("partial capture");
+        assert!(
+            preparation
+                .retain_complete_capture_selection(&visibility, &mut partial, &cancelled)
+                .expect("match partial discovery")
+        );
+        assert!(
+            partial
+                .recapture_selected_cancellable(root, limits, &empty, &cancelled)
+                .expect("partial selection check")
+                .is_none()
+        );
+        let index = preparation
+            .advance_to(total, &cancelled)
+            .expect("complete index");
+        let (verified, mut seeded) = preparation
+            .capture_prepared_paths(&index, &LastCapture::default(), &cancelled)
+            .expect("final physical capture");
+        assert!(verified.is_current(), "{verified:?}");
+        let cancelled_error = preparation
+            .retain_complete_capture_selection(&visibility, &mut seeded, &|| true)
+            .expect_err("cancelled selection verification");
+        assert_eq!(
+            cancelled_error.slug(),
+            errors::index::workspace_cancelled::SLUG
+        );
+        assert!(
+            seeded
+                .recapture_selected_cancellable(root, limits, &index, &cancelled)
+                .expect("unseeded selection check")
+                .is_none()
+        );
+        assert!(
+            preparation
+                .retain_complete_capture_selection(&visibility, &mut seeded, &cancelled)
+                .expect("same complete discovery")
+        );
+        (index, seeded)
+    }
+
+    #[test]
+    fn completed_preparation_seeds_the_first_capture_and_detects_silent_changes() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path().canonicalize().expect("canonical root");
+        let source = root.join("index.ts");
+        let source_path = ProjectPath::new("index.ts").expect("path");
+        let ignore = root.join(".gitignore");
+        let delayed = root.join("candidate.ts");
+        let delayed_path = ProjectPath::new("candidate.ts").expect("path");
+        let original = "export { leaf } from './candidate.js';\n";
+        fs::write(&source, original).expect("initial source");
+        fs::write(&ignore, "").expect("initial ignore policy");
+        advance_capture_clock(&root, &[root.clone(), source.clone(), ignore.clone()]);
+        let (index, seeded) = completed_capture_seed(&root);
+        let limits = WorkspaceIndexLimits::default();
+        let cancelled = || false;
+        if selection_needs_discovery(&root, &seeded) {
+            return;
+        }
+        let (same, unchanged) = seeded
+            .recapture_selected_cancellable(&root, limits, &index, &cancelled)
+            .expect("first request metadata")
+            .expect("builder selection retained");
+        assert!(same.is_current(), "{same:?}");
+        assert_eq!(unchanged.read_paths(), 0);
+
+        fs::write(&source, original.replace("leaf", "twig")).expect("silent existing-file edit");
+        let (changed, changed_capture) = seeded
+            .recapture_selected_cancellable(&root, limits, &index, &cancelled)
+            .expect("changed capture")
+            .expect("file edit keeps selection");
+        assert_eq!(changed_capture.read_paths(), 1);
+        assert_eq!(changed.get(&source_path), Some(PathChange::Modified));
+        assert_eq!(
+            changed.changes(),
+            captured_against(&root, &index, &LastCapture::default())
+                .0
+                .changes()
+        );
+        fs::write(&source, original).expect("restore source bytes");
+        let (restored, _) = seeded
+            .recapture_selected_cancellable(&root, limits, &index, &cancelled)
+            .expect("restored capture")
+            .expect("restore keeps selection");
+        assert!(restored.is_current(), "{restored:?}");
+        assert_eq!(
+            index
+                .held_bytes()
+                .get(&source_path)
+                .map(|(bytes, _)| bytes.as_str()),
+            Some(original),
+            "held index stays exact"
+        );
+
+        fs::write(&delayed, "export function leaf() {}\n")
+            .expect("silent earlier module candidate");
+        assert!(
+            seeded
+                .recapture_selected_cancellable(&root, limits, &index, &cancelled)
+                .expect("recheck directory metadata")
+                .is_none()
+        );
+        let (added, rediscovered) = captured_against(&root, &index, &seeded);
+        assert_eq!(
+            added.changes(),
+            captured_against(&root, &index, &LastCapture::default())
+                .0
+                .changes()
+        );
+        assert_eq!(added.get(&delayed_path), Some(PathChange::Added));
+        fs::write(&ignore, "candidate.ts\n").expect("silent policy edit");
+        assert!(
+            rediscovered
+                .recapture_selected_cancellable(&root, limits, &index, &cancelled)
+                .expect("recheck ignore metadata")
+                .is_none()
+        );
+        assert_eq!(
+            captured_against(&root, &index, &rediscovered).0.changes(),
+            captured_against(&root, &index, &LastCapture::default())
+                .0
+                .changes()
+        );
+        fs::remove_file(&delayed).expect("remove late candidate");
+        fs::write(&ignore, "").expect("restore ignore input");
+        assert!(
+            captured_against(&root, &index, &LastCapture::default())
+                .0
+                .is_current()
         );
     }
 
