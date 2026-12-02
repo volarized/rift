@@ -1,5 +1,8 @@
+mod revision;
 mod symbol_view;
 mod walk;
+pub use revision::WorkspaceRevision;
+pub(crate) use revision::{BuildRead, IndexLineage, ReadProof};
 pub use symbol_view::WorkspaceSymbolView;
 
 use std::borrow::Cow;
@@ -24,8 +27,8 @@ use rift_core::constants::{
     WORKSPACE_DECLARATIONS_MAX_DEFAULT, WORKSPACE_FILES_MAX_DEFAULT, WORKSPACE_IGNORED_DIRECTORIES,
 };
 use rift_core::{
-    CompositionId, LanguageFileSelections, PortableSymbolFacts, ProjectPath, ProviderId,
-    SourceVisibility, SymbolId, TextFileInclusion,
+    CompositionId, FileIdentity, FileStat, LanguageFileSelections, PortableSymbolFacts,
+    ProjectPath, ProviderId, SourceVisibility, SymbolId, TextFileInclusion,
 };
 use rift_error::{ErrorSlug, RiftError, ctx, errors};
 use rift_protocol::configuration::{LargeFileStrategy, SyntaxConfiguration};
@@ -56,10 +59,11 @@ use crate::LocatedSyntax;
 #[cfg(windows)]
 use crate::capture::recheck_denied_capture;
 use crate::capture::{
-    CaptureBoundary, CaptureSelection, CapturedPath, DiscoveryInputs, LastCapture, RootIdentity,
-    SelectionInputs, capture_io_error, capture_path, path_was_removed, root_identity,
+    CaptureBoundary, CaptureProof, CaptureSelection, CapturedFile, CapturedPath, DiscoveryInputs,
+    HeldRecord, LastCapture, RootIdentity, SelectionInputs, StatusChangeTime, Verdict,
+    capture_io_error, capture_path, path_was_removed, root_identity,
 };
-use crate::change_set::{FileDigest, FileRecord, PathChanges, WorkspaceDigests, tree_revision_of};
+use crate::change_set::{FileDigest, FileRecord, PathChange, PathChanges, WorkspaceDigests};
 use crate::chunk::text_chunks;
 use crate::content_cache::WorkspaceContentCache;
 use crate::documentation::{
@@ -460,23 +464,94 @@ pub struct TextSourceFile {
     digest: FileDigest,
     state_digest: FileDigest,
     executable: bool,
+    read: Option<ReadRecord>,
+}
+
+/// What one build read of a working-tree file observed: the file's identity, the stat
+/// the read saw, and whether the build's boundary proved that stat older than the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadRecord {
+    pub(crate) identity: FileIdentity,
+    pub(crate) stat: FileStat,
+    /// Whether the stat names the bytes read: a blob identity Git's racy rule proved, or
+    /// a stat the build's boundary proved older than the read.
+    pub(crate) proven: bool,
 }
 
 impl TextSourceFile {
-    /// One catalog file from its path and UTF-8 content, digested over that content.
+    /// One catalog file from its path and UTF-8 content, keyed by a digest of that content
+    /// for a test that holds no read.
+    #[cfg(test)]
     pub(crate) fn from_content(path: ProjectPath, content: String) -> Self {
-        Self::from_file_state(path, content, false)
+        let digest = FileDigest::of(content.as_bytes());
+        Self::keyed(path, content, digest, false, None)
     }
 
-    fn from_file_state(path: ProjectPath, content: String, executable: bool) -> Self {
-        let (digest, state_digest) =
-            FileDigest::of_content_and_file_state(content.as_bytes(), executable);
+    /// One catalog file keyed by `identity`, which names its content without a read:
+    /// a committed blob, or the stat a build read under.
+    ///
+    /// A read no boundary proved has neither: its file is no clean tracked blob, and its
+    /// stat may be the stat of other bytes written in the same clock tick, as on every
+    /// filesystem whose status change time is not verified. Nothing but the bytes names
+    /// such a file, so it is keyed by a digest of its content, the last resort: a start
+    /// then keys the unchanged file as the earlier one did and does not index it again.
+    pub(crate) fn from_identity(
+        path: ProjectPath,
+        content: String,
+        identity: FileIdentity,
+        executable: bool,
+        read: Option<ReadRecord>,
+    ) -> Self {
+        let digest = if read.is_some_and(|read| !read.proven) {
+            FileDigest::of(content.as_bytes())
+        } else {
+            identity.digest()
+        };
+        Self::keyed(path, content, digest, executable, read)
+    }
+
+    fn keyed(
+        path: ProjectPath,
+        content: String,
+        digest: FileDigest,
+        executable: bool,
+        read: Option<ReadRecord>,
+    ) -> Self {
         Self {
             path,
             content: Arc::new(content),
             digest,
-            state_digest,
+            state_digest: digest.file_state(executable),
             executable,
+            read,
+        }
+    }
+
+    /// The same file under a new read of the same bytes: the identity key stays, so every
+    /// fact keyed by it is shared, and the stat and executable bit this read observed are
+    /// recorded.
+    pub(crate) fn reread(&self, read: Option<ReadRecord>, executable: bool) -> Self {
+        Self {
+            state_digest: self.digest.file_state(executable),
+            executable,
+            read,
+            ..self.clone()
+        }
+    }
+
+    /// What the build read observed, `None` for a file read from Git objects.
+    pub(crate) const fn read_record(&self) -> Option<ReadRecord> {
+        self.read
+    }
+
+    /// The record a capture compares this file against.
+    pub(crate) fn held(&self) -> HeldRecord<'_> {
+        HeldRecord {
+            stat: self.read.map(|read| read.stat),
+            proven: self.read.is_some_and(|read| read.proven),
+            state: self.state_digest,
+            content: self.content.as_bytes(),
+            executable: self.executable,
         }
     }
 
@@ -582,10 +657,6 @@ impl std::fmt::Display for ReadableSymbolMissing {
 
 impl std::error::Error for ReadableSymbolMissing {}
 
-/// Exact identity of visible workspace source paths and bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkspaceFingerprint([u8; 32]);
-
 /// Compiled source visibility used by filesystem event inclusion.
 #[derive(Debug)]
 pub struct WorkspaceSourcePolicy {
@@ -595,84 +666,12 @@ pub struct WorkspaceSourcePolicy {
     matcher: Arc<PathMatcher>,
     gitignore: Option<GitignoreChain>,
     language: WorkspaceLanguagePolicy,
+    /// Whether a stat on the root's filesystem names the bytes of a file no record holds.
+    status_change_time: StatusChangeTime,
 }
 
-/// Separates one path from its content digest in workspace identity material.
-const FINGERPRINT_PATH_SEPARATOR: u8 = 0;
-/// Separates adjacent files in workspace identity material.
-const FINGERPRINT_FILE_SEPARATOR: u8 = 0xff;
-
-impl WorkspaceFingerprint {
-    /// Captures visible file paths and bytes without parsing syntax.
-    ///
-    /// Work is bounded by [`WorkspaceIndexLimits`]. A claimed file whose bytes are not
-    /// UTF-8 is omitted from the capture rather than failing it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] for discovery, read, or configured-bound failures.
-    pub fn capture(
-        root: &Path,
-        limits: WorkspaceIndexLimits,
-        visibility: &SourceVisibility,
-    ) -> Result<Self, RiftError> {
-        Ok(capture_digests(root, limits, visibility)?.fingerprint())
-    }
-
-    /// Eight-hex-character rendering of this fold, for spans and diagnostics.
-    ///
-    /// The fold covers every recorded file, so this moves when a baseline text file or a
-    /// left-out file moves and the syntax-indexed tree revision does not. A diagnostic
-    /// that carries both tells those two apart.
-    #[must_use]
-    pub fn wire_revision(&self) -> String {
-        let mut revision = String::with_capacity(8);
-        for byte in &self.0[..4] {
-            use std::fmt::Write as _;
-            let _ = write!(revision, "{byte:02x}");
-        }
-        revision
-    }
-
-    /// Folds one publication's own files, absorbing each file's digest rather than its
-    /// bytes. Files already carry the digest of what the index read, so this costs one
-    /// hash update per file however large the workspace's sources are.
-    fn from_files(
-        files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
-        text_files: &BTreeMap<ProjectPath, Arc<TextSourceFile>>,
-        framework_sources: &BTreeMap<ProjectPath, Arc<TextSourceFile>>,
-        left_out: &BTreeMap<ProjectPath, LeftOutFileState>,
-    ) -> Self {
-        Self::from_digests(&keyed_digests(
-            files,
-            text_files,
-            framework_sources,
-            left_out,
-        ))
-    }
-
-    /// Folds every visible file's digest in project-path order.
-    ///
-    /// Syntax and baseline text files fold as one ordered set, and the order is the
-    /// project path's - never the order a directory walk produced, which sorts `docs/a.rs`
-    /// and `docs-x/a.rs` the other way round, and never source-then-text, which interleaves
-    /// differently again. Both constructions fold here, so an index and a request-time
-    /// capture of one tree cannot disagree.
-    fn from_digests(digests: &WorkspaceDigests) -> Self {
-        let mut hasher = Sha256::new();
-        for (path, digest) in digests.iter() {
-            update_fingerprint(&mut hasher, path, digest);
-        }
-        Self(hasher.finalize().into())
-    }
-
-    /// Derives non-zero revision number for this captured publication.
-    fn revision_number(&self) -> u64 {
-        let mut prefix = [0_u8; size_of::<u64>()];
-        prefix.copy_from_slice(&self.0[..size_of::<u64>()]);
-        u64::from_be_bytes(prefix).max(1)
-    }
-}
+/// Separates adjacent parts of derived revision material.
+const REVISION_SEPARATOR: u8 = 0;
 
 impl WorkspaceSourcePolicy {
     /// Compiles path policy from accepted configuration and `.gitignore` files.
@@ -750,6 +749,7 @@ impl WorkspaceSourcePolicy {
                 GitignoreChain::build_cancellable(&root, limits, Arc::clone(&matcher), cancelled)
             })
             .transpose()?;
+        let status_change_time = StatusChangeTime::of(&root);
         Ok(Self {
             root,
             watched_root,
@@ -757,6 +757,7 @@ impl WorkspaceSourcePolicy {
             matcher,
             gitignore,
             language,
+            status_change_time,
         })
     }
 
@@ -845,32 +846,70 @@ impl WorkspaceSourcePolicy {
         Ok(paths)
     }
 
-    /// Reads one visible path's digest within the configured file bound.
+    /// One visible path's identity key within the configured file bound: its stat key,
+    /// read from its metadata alone, where the filesystem verifies the status change
+    /// time, and a digest of its bytes elsewhere.
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] for reads or a file crossing the configured bound.
+    /// Returns [`RiftError`] for metadata or read failures or a file crossing the
+    /// configured bound.
     pub fn visible_digest(&self, path: &Path) -> Result<Option<FileDigest>, RiftError> {
-        self.visible_digest_for(path, false)
+        self.visible_key(path, false)
     }
 
-    /// Reads the bytes and executable state of one visible path within the file bound.
-    /// # Errors
-    /// Returns the file access or bound failures of [`Self::visible_digest`].
-    pub fn visible_file_state(&self, path: &Path) -> Result<Option<FileDigest>, RiftError> {
-        self.visible_digest_for(path, true)
-    }
-
-    fn visible_digest_for(
+    /// The key of one visible file no record holds.
+    ///
+    /// Where the filesystem verifies the status change time, every write moves the stat,
+    /// so the stat key names the bytes and no byte is read. Elsewhere, as on Windows, a
+    /// rewrite of the same length that restores the modification time leaves the stat as
+    /// it was, and neither a blob id nor a held record covers such a file. Nothing but
+    /// the bytes names it there, so the key is a digest of its content, the last resort.
+    /// A file gone from the disk has no key.
+    fn unheld_key(
         &self,
         path: &Path,
-        include_mode: bool,
+        stat: FileStat,
+        with_mode: bool,
+        status_change_time: StatusChangeTime,
     ) -> Result<Option<FileDigest>, RiftError> {
+        if status_change_time == StatusChangeTime::Verified {
+            return Ok(Some(stat_key(stat, with_mode)));
+        }
+        let (bytes, stat) = match CapturedFile::read_bytes(path, self.limits, || {}) {
+            Ok(read) => read,
+            Err(_) if path_was_removed(path) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        check_observed_file_length(path, stat.length, self.limits)?;
+        check_observed_file_length(path, bytes.len() as u64, self.limits)?;
+        Ok(Some(content_key(&bytes, stat, with_mode)))
+    }
+
+    /// One visible path's identity key with its executable bit, within the file bound, as
+    /// [`Self::visible_digest`] keys it.
+    ///
+    /// # Errors
+    /// Returns the metadata or bound failures of [`Self::visible_digest`].
+    pub fn visible_file_state(&self, path: &Path) -> Result<Option<FileDigest>, RiftError> {
+        self.visible_key(path, true)
+    }
+
+    fn visible_key(&self, path: &Path, with_mode: bool) -> Result<Option<FileDigest>, RiftError> {
+        match self.visible_stat(path)? {
+            Some(stat) => self.unheld_key(path, stat, with_mode, self.status_change_time),
+            None => Ok(None),
+        }
+    }
+
+    /// The stat of one visible regular file within the file bound, or nothing for a path
+    /// the policy hides, one gone from the disk, or one that is not a regular file.
+    pub(crate) fn visible_stat(&self, path: &Path) -> Result<Option<FileStat>, RiftError> {
         if !self.visible(path) {
             return Ok(None);
         }
-        let handle = match fs::File::open(path) {
-            Ok(handle) => handle,
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return errors::index::workspace_filesystem()
@@ -879,43 +918,14 @@ impl WorkspaceSourcePolicy {
                     .fail();
             }
         };
-        let executable = if include_mode {
-            Some(metadata_is_executable(&handle.metadata().map_err(
-                |error| {
-                    errors::index::workspace_filesystem()
-                        .path(path)
-                        .source(error)
-                        .error()
-                },
-            )?))
-        } else {
-            None
-        };
-        let ceiling = u64::try_from(self.limits.file_bytes_max)
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
-        let mut bytes = Vec::new();
-        handle
-            .take(ceiling)
-            .read_to_end(&mut bytes)
-            .map_err(|error| {
-                errors::index::workspace_filesystem()
-                    .path(path)
-                    .source(error)
-                    .error()
-            })?;
-        if bytes.len() > self.limits.file_bytes_max {
-            return errors::index::workspace_file_too_large()
+        if !metadata.is_file() {
+            return errors::index::workspace_filesystem()
                 .path(path)
-                .field("source.file_bytes")
-                .observed(bytes.len() as u64)
-                .maximum(self.limits.file_bytes_max as u64)
+                .source(std::io::Error::other("not a regular file"))
                 .fail();
         }
-        Ok(Some(match executable {
-            Some(executable) => FileDigest::of_file_state(&bytes, executable),
-            None => FileDigest::of(&bytes),
-        }))
+        check_observed_file_length(path, metadata.len(), self.limits)?;
+        Ok(Some(FileStat::of(&metadata)))
     }
 
     /// Captures every visible regular file's content digest. A file the index leaves out
@@ -959,7 +969,7 @@ impl WorkspaceSourcePolicy {
         for path in self.visible_paths_cancellable(cancelled)? {
             check_cancelled(cancelled)?;
             let absolute = self.root.join(path.as_str());
-            match self.visible_digest_for(&absolute, include_mode) {
+            match self.visible_key(&absolute, include_mode) {
                 Ok(Some(digest)) => digests.push((path, digest)),
                 Ok(None) => {}
                 Err(error) => match left_out_file(error, path.clone()) {
@@ -1386,16 +1396,19 @@ impl OmittedFileRecords {
     }
 }
 
-/// What the index keeps of a file it read and left out: the two digests a capture of
-/// the tree and a watcher observation compare against, and nothing it could serve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the index keeps of a file it read and left out: the identity keys a capture of
+/// the tree and a watcher observation compare against, and the bytes a capture compares
+/// a moved stat with, but nothing it serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct LeftOutFileState {
-    /// Digest of the bytes alone, what `WorkspaceIndex::digest` answers.
+    /// Identity key of the bytes alone, what `WorkspaceIndex::digest` answers.
     content: FileDigest,
-    /// Digest of the bytes and the executable bit, what `WorkspaceIndex::digests` answers.
+    /// Identity key with the executable bit, what `WorkspaceIndex::digests` answers.
     state: FileDigest,
-    /// Number of bytes counted against `workspace_bytes_max`.
-    bytes: usize,
+    /// The bytes the build read, counted against `workspace_bytes_max`.
+    source: Arc<String>,
+    executable: bool,
+    read: Option<ReadRecord>,
 }
 
 impl LeftOutFileState {
@@ -1403,7 +1416,9 @@ impl LeftOutFileState {
         Self {
             content: file.digest(),
             state: file.state_digest,
-            bytes: file.content().len(),
+            source: Arc::clone(&file.content),
+            executable: file.executable,
+            read: file.read,
         }
     }
 
@@ -1411,7 +1426,25 @@ impl LeftOutFileState {
         Self {
             content: file.digest(),
             state: file.state_digest(),
-            bytes: file.source().len(),
+            source: Arc::clone(file.source_content()),
+            executable: file.executable(),
+            read: None,
+        }
+    }
+
+    /// Number of bytes counted against `workspace_bytes_max`.
+    fn bytes(&self) -> usize {
+        self.source.len()
+    }
+
+    /// The record a capture compares this file against.
+    fn held(&self) -> HeldRecord<'_> {
+        HeldRecord {
+            stat: self.read.map(|read| read.stat),
+            proven: self.read.is_some_and(|read| read.proven),
+            state: self.state,
+            content: self.source.as_bytes(),
+            executable: self.executable,
         }
     }
 }
@@ -1542,7 +1575,7 @@ impl IndexContents {
         mut self,
         (root, owner): (&Path, &SymbolOwner),
         language: &WorkspaceLanguagePolicy,
-        limits: WorkspaceIndexLimits,
+        (limits, revision): (WorkspaceIndexLimits, WorkspaceRevision),
         previous: Option<&WorkspaceIndex>,
         content_cache: &WorkspaceContentCache,
         cancelled: &(dyn Fn() -> bool + Sync),
@@ -1553,7 +1586,7 @@ impl IndexContents {
         built_contents_with_owner(
             (root, owner),
             self.sorted(),
-            limits,
+            (limits, revision),
             previous.map(|index| index.semantics.as_ref()),
             (content_cache, cancelled),
         )
@@ -1635,7 +1668,8 @@ impl IndexContents {
                 .and_then(|index| index.raw_syntax.get(&path))
                 .map(|held| &held.syntax)
                 .filter(|facts| {
-                    facts.source_digest() == Some(&file.digest())
+                    facts.source_digest().is_some()
+                        && facts.source_digest() == file.syntax().source_digest()
                         && facts.syntax_limits() == Some(limits)
                         && facts.language() == provider.language()
                 });
@@ -1791,6 +1825,8 @@ pub struct WorkspaceIndexPreparation {
     discovered: Option<DiscoveredPaths>,
     contents: IndexContents,
     content_cache: WorkspaceContentCache,
+    lineage: IndexLineage,
+    read: BuildRead,
     workspace_bytes: usize,
     source_position: usize,
     text_position: usize,
@@ -1844,6 +1880,7 @@ impl WorkspaceIndexPreparation {
             languages,
             text_inclusion,
         )?);
+        let lineage = IndexLineage::open(&root);
         Ok(Self {
             root,
             owner,
@@ -1854,6 +1891,8 @@ impl WorkspaceIndexPreparation {
             discovered: None,
             contents: IndexContents::default(),
             content_cache: WorkspaceContentCache::default(),
+            read: BuildRead::default(),
+            lineage,
             workspace_bytes: 0,
             source_position: 0,
             text_position: 0,
@@ -1881,7 +1920,11 @@ impl WorkspaceIndexPreparation {
             self.limits,
             Arc::clone(&self.language),
             self.text_inclusion.clone(),
-            self.content_cache.clone(),
+            (
+                self.content_cache.clone(),
+                self.lineage.clone(),
+                ReadProof::default(),
+            ),
             None,
         )
     }
@@ -1905,6 +1948,7 @@ impl WorkspaceIndexPreparation {
             self.discovered.is_none(),
             "discovery runs once per preparation"
         );
+        self.read = self.lineage.read(&self.root);
         self.discovered = Some(discover_cancellable(
             &self.root,
             self.limits,
@@ -1985,19 +2029,21 @@ impl WorkspaceIndexPreparation {
         );
     }
 
-    /// Captures the paths this preparation has finished reading, reusing the previous
-    /// capture only when the retained file stat and capture boundary still match.
+    /// Captures the paths this preparation has finished reading against `published`,
+    /// reusing the previous capture only when the retained file stat and capture boundary
+    /// still match.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when a prepared path cannot be read within limits.
     pub fn capture_prepared_paths(
         &self,
+        published: &WorkspaceIndex,
         last: &LastCapture,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<(WorkspaceDigests, LastCapture), RiftError> {
+    ) -> Result<(TreeCapture, LastCapture), RiftError> {
         let Some(paths) = &self.discovered else {
-            return Ok((WorkspaceDigests::default(), LastCapture::default()));
+            return Ok((TreeCapture::default(), LastCapture::default()));
         };
         let mut remaining = self.prepared();
         let source_count = remaining.min(paths.source.len());
@@ -2020,9 +2066,11 @@ impl WorkspaceIndexPreparation {
             &CapturePathLists {
                 source: &source,
                 other: &other,
+                published,
                 last,
                 boundary: last.boundary_at(&self.root),
                 root_identity: root_identity(&self.root),
+                key_unheld_content: false,
                 cancelled,
             },
         )
@@ -2064,23 +2112,55 @@ impl WorkspaceIndexPreparation {
         Ok((source, other))
     }
 
-    /// Whether current source, text, and lockfile paths match this preparation's discovery.
+    /// Verifies the complete preparation's selected paths and retains its discovery inputs.
+    /// The first request still checks current root, policy inputs and every selected path.
+    ///
+    /// # Errors
+    /// Returns the ordinary discovery or cancellation refusal.
+    pub fn retain_complete_capture_selection(
+        &self,
+        visibility: &SourceVisibility,
+        last: &mut LastCapture,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool, RiftError> {
+        let Some(current) = self.matching_discovery(visibility, cancelled)? else {
+            return Ok(false);
+        };
+        if self.total() == Some(self.prepared())
+            && last.selection_for(self.limits).is_some()
+            && let Some(boundary) = last.recorded_boundary()
+            && let Some(inputs) = current.inputs
+            && let Some(selection) = &mut last.selection
+            && selection.root == self.root
+            && selection
+                .source
+                .iter()
+                .eq(current.source.iter().map(|(path, _)| path))
+            && selection
+                .other
+                .iter()
+                .eq(current.text.iter().chain(&current.lockfiles))
+        {
+            let selection = Arc::make_mut(selection);
+            selection.inputs = Some(inputs);
+            selection.boundary = Some(boundary);
+        }
+        Ok(true)
+    }
+
+    /// The current discovery when its source, text, and lockfile paths match this
+    /// preparation's discovery; `None` when they moved or before discovery has completed.
     ///
     /// Source providers are compared by language identity. Discovery uses the retained
     /// language policy and bounds, and the caller supplies the accepted source visibility.
-    /// Returns `false` before discovery has completed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] for discovery, configured bounds, or cancellation.
-    pub fn discovered_paths_unchanged(
+    fn matching_discovery(
         &self,
         visibility: &SourceVisibility,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<bool, RiftError> {
+    ) -> Result<Option<DiscoveredPaths>, RiftError> {
         check_cancelled(cancelled)?;
         let Some(original) = &self.discovered else {
-            return Ok(false);
+            return Ok(None);
         };
         let current = discover_cancellable(
             &self.root,
@@ -2089,7 +2169,7 @@ impl WorkspaceIndexPreparation {
             &self.language,
             cancelled,
         )?;
-        Ok(original
+        let matches = original
             .source
             .iter()
             .map(|(path, provider)| (path, provider.language()))
@@ -2098,7 +2178,8 @@ impl WorkspaceIndexPreparation {
                 .iter()
                 .map(|(path, provider)| (path, provider.language())))
             && original.text == current.text
-            && original.lockfiles == current.lockfiles)
+            && original.lockfiles == current.lockfiles;
+        Ok(matches.then_some(current))
     }
 
     /// Project-relative paths discovered under this preparation's visibility policy, split
@@ -2240,7 +2321,7 @@ impl WorkspaceIndexPreparation {
         let completed = self.contents.hold_parsed_sources_progress(
             &self.root,
             &paths.source[self.source_position..end],
-            self.limits,
+            (self.limits, &self.read),
             &mut self.workspace_bytes,
             None,
             &self.content_cache,
@@ -2260,7 +2341,7 @@ impl WorkspaceIndexPreparation {
         let completed = self.contents.hold_read_texts_progress(
             &self.root,
             &paths.text[self.text_position..end],
-            self.limits,
+            (self.limits, &self.read),
             &mut self.workspace_bytes,
             cancelled,
         );
@@ -2278,7 +2359,7 @@ impl WorkspaceIndexPreparation {
         let completed = self.contents.hold_read_lockfiles_progress(
             &self.root,
             &paths.lockfiles[self.lockfile_position..end],
-            self.limits,
+            (self.limits, &self.read),
             &mut self.workspace_bytes,
             cancelled,
         );
@@ -2310,7 +2391,11 @@ impl WorkspaceIndexPreparation {
             self.limits,
             Arc::clone(&self.language),
             self.text_inclusion.clone(),
-            self.content_cache.clone(),
+            (
+                self.content_cache.clone(),
+                self.lineage.clone(),
+                self.read.proof(),
+            ),
             previous.filter(|index| self.accepts_previous(index)),
         )
     }
@@ -2377,6 +2462,34 @@ impl IndexContents {
             contents.left_out.remove(path);
         }
         contents
+    }
+
+    /// Whether these contents hold, at every path `changes` names, the record and the
+    /// warnings `previous` holds there: a rebuild that read only bytes it already held
+    /// changes no file.
+    fn holds_as(&self, previous: &WorkspaceIndex, changes: &PathChanges) -> bool {
+        changes.paths().all(|path| {
+            let state = self
+                .files
+                .get(path)
+                .map(|file| file.state_digest())
+                .or_else(|| {
+                    self.text_files
+                        .get(path)
+                        .or_else(|| self.framework_sources.get(path))
+                        .map(|file| file.state_digest)
+                })
+                .or_else(|| self.left_out.get(path).map(|state| state.state));
+            let warnings = |warnings: &[WorkspaceIndexWarning]| {
+                warnings
+                    .iter()
+                    .filter(|warning| warning.path() == path)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            state == previous.file_state_digest(path)
+                && warnings(&self.warnings) == warnings(&previous.warnings)
+        })
     }
 
     /// Files this build holds so far, syntax-indexed or text alone; every held file
@@ -2507,7 +2620,7 @@ impl IndexContents {
         &mut self,
         root: &Path,
         sources: &[(PathBuf, &'static dyn SyntaxProvider)],
-        limits: WorkspaceIndexLimits,
+        limits: (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
         previous: Option<&WorkspaceIndex>,
         content_cache: &WorkspaceContentCache,
@@ -2536,7 +2649,7 @@ impl IndexContents {
         &mut self,
         root: &Path,
         sources: &[(PathBuf, &'static dyn SyntaxProvider)],
-        limits: WorkspaceIndexLimits,
+        (limits, read): (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
         previous: Option<&WorkspaceIndex>,
         content_cache: &WorkspaceContentCache,
@@ -2546,7 +2659,14 @@ impl IndexContents {
             .par_iter()
             .map(|(path, provider)| {
                 check_cancelled(cancelled)?;
-                ParsedSource::read(root, path, *provider, limits, previous, content_cache)
+                ParsedSource::read(
+                    root,
+                    path,
+                    *provider,
+                    (limits, read),
+                    previous,
+                    content_cache,
+                )
             })
             .collect();
         let mut completed = 0;
@@ -2588,7 +2708,7 @@ impl IndexContents {
         &mut self,
         root: &Path,
         texts: &[PathBuf],
-        limits: WorkspaceIndexLimits,
+        limits: (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
@@ -2603,7 +2723,7 @@ impl IndexContents {
         &mut self,
         root: &Path,
         texts: &[PathBuf],
-        limits: WorkspaceIndexLimits,
+        (limits, read): (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> PreparedBatch {
@@ -2611,7 +2731,7 @@ impl IndexContents {
             .par_iter()
             .map(|path| {
                 check_cancelled(cancelled)?;
-                catalog_file(root, path, limits)
+                catalog_file(root, path, limits, read)
             })
             .collect();
         let mut completed = 0;
@@ -2646,7 +2766,7 @@ impl IndexContents {
         &mut self,
         root: &Path,
         lockfiles: &[PathBuf],
-        limits: WorkspaceIndexLimits,
+        limits: (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
@@ -2659,7 +2779,7 @@ impl IndexContents {
         &mut self,
         root: &Path,
         lockfiles: &[PathBuf],
-        limits: WorkspaceIndexLimits,
+        (limits, read): (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> PreparedBatch {
@@ -2668,7 +2788,7 @@ impl IndexContents {
             if let Err(error) = check_cancelled(cancelled) {
                 return Err((completed, error));
             }
-            match catalog_file(root, path, limits) {
+            match catalog_file(root, path, limits, read) {
                 Ok(IndexRead::Included(text_file)) => {
                     let length = text_file.content().len();
                     if let Err(error) = count_workspace_bytes(workspace_bytes, length, path, limits)
@@ -2715,9 +2835,11 @@ impl IndexContents {
         let Some(file) = self.files.remove(path) else {
             return false;
         };
-        self.text_files.remove(path);
-        self.left_out
-            .insert(path.clone(), LeftOutFileState::of_indexed(&file));
+        let state = self.text_files.remove(path).map_or_else(
+            || LeftOutFileState::of_indexed(&file),
+            |text_file| LeftOutFileState::of(&text_file),
+        );
+        self.left_out.insert(path.clone(), state);
         self.omitted.record(&warning);
         self.warnings.push(warning);
         self.sort_warnings();
@@ -2844,7 +2966,13 @@ pub struct WorkspaceIndex {
     symbol_document_entry_count: Arc<AtomicU64>,
     _symbol_document_entry_count_reading: Option<rift_tracing::ObservationGuard>,
     text_inclusion: TextFileInclusion,
-    fingerprint: WorkspaceFingerprint,
+    /// The tree revision this publication answers for.
+    revision: WorkspaceRevision,
+    /// The store lineage the revision came from, and the Git index reads take identities
+    /// from; every rebuild of this index shares it.
+    lineage: IndexLineage,
+    /// What lets a capture trust the stats this index's reads proved.
+    read_proof: ReadProof,
     semantics: Arc<WorkspaceSemantics>,
     documentation: Arc<DocumentationCollection>,
     documentation_declarations: DeclarationFiles,
@@ -3119,6 +3247,9 @@ impl WorkspaceIndex {
     ) -> Result<Self, RiftError> {
         check_cancelled(cancelled)?;
         let composition = composition()?;
+        let lineage =
+            previous.map_or_else(|| IndexLineage::open(&root), |index| index.lineage.clone());
+        let read = lineage.read(&root);
         let classified =
             rift_tracing::traced!(component = "index", operation = "index.discover", {
                 discover_cancellable(&root, limits, visibility, &language, cancelled)
@@ -3133,17 +3264,17 @@ impl WorkspaceIndex {
                 raw_syntax,
                 left_out,
                 warnings,
-                fingerprint,
                 semantics,
             },
             frameworks,
+            (revision, read_proof),
         ) = Self::scan_contents(
             (&root, &owner),
             &classified,
             limits,
             &language,
             previous,
-            content_cache,
+            (content_cache, &lineage, &read),
             cancelled,
         )?;
         let (declarations, canonical_examples) = accepted_declarations(
@@ -3190,7 +3321,9 @@ impl WorkspaceIndex {
             symbol_document_entry_count,
             _symbol_document_entry_count_reading: symbol_document_entry_count_reading,
             text_inclusion: text_inclusion.clone(),
-            fingerprint,
+            revision,
+            lineage,
+            read_proof,
             semantics: Arc::new(semantics),
             documentation: Arc::new(documentation),
             documentation_declarations,
@@ -3210,16 +3343,23 @@ impl WorkspaceIndex {
         limits: WorkspaceIndexLimits,
         language: &WorkspaceLanguagePolicy,
         previous: Option<&Self>,
-        content_cache: &WorkspaceContentCache,
+        (content_cache, lineage, read): (&WorkspaceContentCache, &IndexLineage, &BuildRead),
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<(BuiltContents, rift_analysis::FrameworkContext), RiftError> {
+    ) -> Result<
+        (
+            BuiltContents,
+            rift_analysis::FrameworkContext,
+            (WorkspaceRevision, ReadProof),
+        ),
+        RiftError,
+    > {
         rift_tracing::traced!(component = "index", operation = "index.parse", {
             let mut workspace_bytes = 0_usize;
             let mut contents = IndexContents::default();
             contents.hold_parsed_sources(
                 root,
                 &classified.source,
-                limits,
+                (limits, read),
                 &mut workspace_bytes,
                 previous,
                 content_cache,
@@ -3228,26 +3368,29 @@ impl WorkspaceIndex {
             contents.hold_read_texts(
                 root,
                 &classified.text,
-                limits,
+                (limits, read),
                 &mut workspace_bytes,
                 cancelled,
             )?;
             contents.hold_read_lockfiles(
                 root,
                 &classified.lockfiles,
-                limits,
+                (limits, read),
                 &mut workspace_bytes,
                 cancelled,
             )?;
             check_cancelled(cancelled)?;
-            contents.build_with_frameworks(
-                (root, owner),
-                language,
-                limits,
-                previous,
-                content_cache,
-                cancelled,
-            )
+            let revision = lineage.next()?;
+            contents
+                .build_with_frameworks(
+                    (root, owner),
+                    language,
+                    (limits, revision),
+                    previous,
+                    content_cache,
+                    cancelled,
+                )
+                .map(|(built, frameworks)| (built, frameworks, (revision, read.proof())))
         })
     }
 
@@ -3298,8 +3441,15 @@ impl WorkspaceIndex {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         let mut contents = IndexContents::carried_from(self, changes);
-        self.read_changed_paths(changes, &mut contents, cancelled)?;
+        let read = self.lineage.read(&self.root);
+        self.read_changed_paths(changes, &mut contents, &read, cancelled)?;
         check_cancelled(cancelled)?;
+        let revision = if contents.holds_as(self, changes) {
+            self.revision
+        } else {
+            self.lineage.next()?
+        };
+        let read_proof = self.read_proof.extended(read.proof());
         let frameworks = rift_tracing::traced!(
             component = "index",
             operation = "index.incremental_frameworks",
@@ -3333,12 +3483,11 @@ impl WorkspaceIndex {
             raw_syntax,
             left_out,
             warnings,
-            fingerprint,
             semantics,
         } = built_contents_with_owner(
             (&self.root, &self.owner),
             contents.sorted(),
-            self.limits,
+            (self.limits, revision),
             Some(self.semantics.as_ref()),
             (&self.content_cache, cancelled),
         )?;
@@ -3378,7 +3527,9 @@ impl WorkspaceIndex {
             symbol_document_entry_count,
             _symbol_document_entry_count_reading: symbol_document_entry_count_reading,
             text_inclusion: self.text_inclusion.clone(),
-            fingerprint,
+            revision,
+            lineage: self.lineage.clone(),
+            read_proof,
             semantics: Arc::new(semantics),
             documentation,
             documentation_declarations,
@@ -3445,6 +3596,7 @@ impl WorkspaceIndex {
         &self,
         changes: &PathChanges,
         contents: &mut IndexContents,
+        read: &BuildRead,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
         let mut workspace_bytes =
@@ -3455,7 +3607,7 @@ impl WorkspaceIndex {
                 .par_iter()
                 .map(|path| {
                     check_cancelled(cancelled)?;
-                    self.read_changed_path(path)
+                    self.read_changed_path(path, read)
                 })
                 .collect::<Vec<_>>();
             for (path, read) in batch.iter().zip(read) {
@@ -3488,6 +3640,7 @@ impl WorkspaceIndex {
     fn read_changed_path(
         &self,
         path: &ProjectPath,
+        read: &BuildRead,
     ) -> Result<Option<IndexRead<ChangedFile>>, RiftError> {
         let absolute = self.root.join(path.as_str());
         if !absolute.is_file() {
@@ -3497,23 +3650,65 @@ impl WorkspaceIndex {
             return Ok(None);
         };
         let file = match (self.language.excludes_lockfile(&absolute), class) {
-            (true, _) => {
-                catalog_file(&self.root, &absolute, self.limits)?.map(ChangedFile::Lockfile)
+            (true, _) => self
+                .catalog_reread(path, &absolute, read)?
+                .map(ChangedFile::Lockfile),
+            (false, ClassifiedPath::Text) => self
+                .catalog_reread(path, &absolute, read)?
+                .map(ChangedFile::Text),
+            (false, ClassifiedPath::Source(provider)) => {
+                self.catalog_reread(path, &absolute, read)?.map(|file| {
+                    ChangedFile::Source(ParsedSource::parse(
+                        file,
+                        &absolute,
+                        provider,
+                        (self.limits.syntax(), self.limits.files_max()),
+                        Some(self),
+                        &self.content_cache,
+                    ))
+                })
             }
-            (false, ClassifiedPath::Text) => {
-                catalog_file(&self.root, &absolute, self.limits)?.map(ChangedFile::Text)
-            }
-            (false, ClassifiedPath::Source(provider)) => ParsedSource::read(
-                &self.root,
-                &absolute,
-                provider,
-                self.limits,
-                None,
-                &self.content_cache,
-            )?
-            .map(ChangedFile::Source),
         };
         Ok(Some(file))
+    }
+
+    /// Reads one changed path into the catalog. Bytes equal to the ones this index holds
+    /// there keep that file's identity key, so every fact keyed by it is shared, and the
+    /// stat the read observed is recorded.
+    fn catalog_reread(
+        &self,
+        path: &ProjectPath,
+        absolute: &Path,
+        read: &BuildRead,
+    ) -> Result<IndexRead<TextSourceFile>, RiftError> {
+        Ok(
+            catalog_file(&self.root, absolute, self.limits, read)?.map(|file| {
+                self.held_text(path)
+                    .filter(|held| held.content() == file.content())
+                    .map_or(file.clone(), |held| {
+                        held.reread(file.read_record(), file.executable())
+                    })
+            }),
+        )
+    }
+
+    /// The catalog file this index holds at `path`, the files it left out after reading
+    /// them included.
+    fn held_text(&self, path: &ProjectPath) -> Option<TextSourceFile> {
+        self.text_files
+            .get(path)
+            .or_else(|| self.framework_sources.get(path))
+            .map(|file| (**file).clone())
+            .or_else(|| {
+                self.left_out.get(path).map(|state| TextSourceFile {
+                    path: path.clone(),
+                    content: Arc::clone(&state.source),
+                    digest: state.content,
+                    state_digest: state.state,
+                    executable: state.executable,
+                    read: state.read,
+                })
+            })
     }
 
     /// Bytes the held contents already contribute to the workspace byte bound.
@@ -3531,7 +3726,7 @@ impl WorkspaceIndex {
         let left_out_bytes: usize = left_out
             .iter()
             .filter(|(path, _)| !files.contains_key(*path) && !text_files.contains_key(*path))
-            .map(|(_, state)| state.bytes)
+            .map(|(_, state)| state.bytes())
             .sum();
         catalog
             .saturating_add(syntax_only)
@@ -3552,10 +3747,11 @@ impl WorkspaceIndex {
         limits: WorkspaceIndexLimits,
         language: Arc<WorkspaceLanguagePolicy>,
         text_inclusion: TextFileInclusion,
-        content_cache: WorkspaceContentCache,
+        (content_cache, lineage, proof): (WorkspaceContentCache, IndexLineage, ReadProof),
         previous: Option<&Self>,
     ) -> Result<Self, RiftError> {
         validate_project_owner(&owner)?;
+        let revision = lineage.next()?;
         let previous = previous.filter(|index| index.root == root && index.owner == owner);
         let frameworks =
             contents.apply_frameworks(&root, &language, limits.syntax(), previous, &|| false)?;
@@ -3568,12 +3764,11 @@ impl WorkspaceIndex {
             raw_syntax,
             left_out,
             warnings,
-            fingerprint,
             semantics,
         } = built_contents_with_owner(
             (&root, &owner),
             contents.sorted(),
-            limits,
+            (limits, revision),
             previous.map(|index| index.semantics.as_ref()),
             (&content_cache, &|| false),
         )?;
@@ -3621,7 +3816,9 @@ impl WorkspaceIndex {
             symbol_document_entry_count,
             _symbol_document_entry_count_reading: symbol_document_entry_count_reading,
             text_inclusion,
-            fingerprint,
+            revision,
+            lineage,
+            read_proof: proof,
             semantics: Arc::new(semantics),
             documentation: Arc::new(documentation),
             documentation_declarations,
@@ -3910,7 +4107,7 @@ impl WorkspaceIndex {
     /// Publishes this complete source inventory in the Git repository's shared store.
     /// An existing checkout generation takes precedence over the default commit as the
     /// parent. Named changes can skip the inventory scan when their starting
-    /// fingerprint matches the stored head.
+    /// revision matches the stored head.
     ///
     /// # Errors
     /// Returns a storage error when the inventory cannot be read or published. An unversioned
@@ -3920,7 +4117,7 @@ impl WorkspaceIndex {
         policy: &str,
         bounds: crate::repository_generation::RepositoryLexicalBounds,
         refresh: bool,
-        changed: Option<(&WorkspaceFingerprint, &BTreeSet<ProjectPath>)>,
+        changed: Option<(&WorkspaceRevision, &BTreeSet<ProjectPath>)>,
         (visibility, commits_max): (&SourceVisibility, usize),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, RiftError> {
@@ -3947,7 +4144,7 @@ impl WorkspaceIndex {
             Option<&rayon::ThreadPool>,
         ),
         refresh: bool,
-        changed: Option<(&WorkspaceFingerprint, &BTreeSet<ProjectPath>)>,
+        changed: Option<(&WorkspaceRevision, &BTreeSet<ProjectPath>)>,
         (visibility, commits_max): (&SourceVisibility, usize),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, RiftError> {
@@ -3964,7 +4161,7 @@ impl WorkspaceIndex {
         let repository = rift_history::Repository::open(&self.root)?;
         let commit = repository.resolve("HEAD").ok().map(|head| head.commit_id());
         let head = view.head()?;
-        let revision = data_encoding::HEXLOWER.encode(&self.fingerprint.0);
+        let revision = self.revision.to_string();
         if !refresh
             && head
                 .as_ref()
@@ -4007,7 +4204,7 @@ impl WorkspaceIndex {
             && !head_moved
             && head
                 .as_ref()
-                .is_some_and(|head| head.revision == data_encoding::HEXLOWER.encode(&base.0))
+                .is_some_and(|head| head.revision == base.to_string())
         {
             paths
                 .iter()
@@ -4183,8 +4380,12 @@ impl WorkspaceIndex {
                 continue;
             };
             let prior = old.remove(path);
+            // A stored projection is derived from the file's content and its lexical
+            // context alone, so a path the parent holds under the same two keeps its rows.
+            // The paths this build projected again say nothing here: they are relative
+            // to the index the build started from, which a first build after a start
+            // does not have.
             if !refresh
-                && self.lexical_projection_changes.binary_search(path).is_err()
                 && prior.is_some_and(|old| {
                     old.digest == digest
                         && old.executable == file.executable
@@ -4220,7 +4421,7 @@ impl WorkspaceIndex {
         Some((
             crate::repository_generation::GenerationFile {
                 source,
-                source_digest: Some(digest),
+                source_digest: digest,
                 executable,
                 lexical: None,
                 lexical_context: Some(self.lexical_context(path)),
@@ -4317,16 +4518,14 @@ impl WorkspaceIndex {
         let Some(view) = self.content_cache.repository_view(&self.owner, policy)? else {
             return Ok(None);
         };
-        let revision = data_encoding::HEXLOWER.encode(&self.fingerprint.0);
+        let revision = self.revision.to_string();
         view.pin_revision(&revision)
     }
 
-    /// The tree revision this build's syntax-indexed files fold to, at full SHA-256
-    /// length: each file's path and content digest in project-path order. A request-time
-    /// capture of the same tree folds to the same value.
+    /// The tree revision this publication answers for, `<origin>.<serial>`.
     #[must_use]
     pub fn tree_revision(&self) -> String {
-        tree_revision_of(self.files.iter().map(|(path, file)| (path, file.digest())))
+        self.revision.to_string()
     }
 
     /// Returns the digest of the bytes read at `path`, whichever class holds it, the
@@ -4375,12 +4574,14 @@ impl WorkspaceIndex {
     /// map probes [`Self::digest`] makes.
     #[must_use]
     pub fn record(&self, path: &ProjectPath) -> Option<FileRecord> {
-        self.digest(path).map(FileRecord::Digest).or_else(|| {
-            self.warnings
-                .binary_search_by(|warning| warning.path().cmp(path))
-                .ok()
-                .map(|position| FileRecord::LeftOut(self.warnings[position].clone()))
-        })
+        self.file_state_digest(path)
+            .map(FileRecord::Identity)
+            .or_else(|| {
+                self.warnings
+                    .binary_search_by(|warning| warning.path().cmp(path))
+                    .ok()
+                    .map(|position| FileRecord::LeftOut(self.warnings[position].clone()))
+            })
     }
 
     /// Whether this index holds at least one file below `directory`, the files it left
@@ -4620,8 +4821,8 @@ impl WorkspaceIndex {
 
     /// Returns exact visible source identity captured by this index.
     #[must_use]
-    pub const fn fingerprint(&self) -> &WorkspaceFingerprint {
-        &self.fingerprint
+    pub const fn revision(&self) -> &WorkspaceRevision {
+        &self.revision
     }
 
     /// Whether this workspace was discovered inside a Git repository.
@@ -5862,7 +6063,11 @@ impl WorkspaceIndex {
             self.limits,
             Arc::clone(&self.language),
             self.text_inclusion.clone(),
-            WorkspaceContentCache::default(),
+            (
+                WorkspaceContentCache::default(),
+                IndexLineage::detached(),
+                ReadProof::default(),
+            ),
             None,
         )
     }
@@ -6019,7 +6224,6 @@ struct BuiltContents {
     raw_syntax: BTreeMap<ProjectPath, FrameworkFileFacts>,
     left_out: BTreeMap<ProjectPath, LeftOutFileState>,
     warnings: Vec<WorkspaceIndexWarning>,
-    fingerprint: WorkspaceFingerprint,
     semantics: WorkspaceSemantics,
 }
 
@@ -6035,11 +6239,11 @@ fn captured_project_semantics(
     (root, owner): (&Path, &SymbolOwner),
     contents: &IndexContents,
     limits: WorkspaceIndexLimits,
-    fingerprint: &WorkspaceFingerprint,
+    revision: (WorkspaceRevision, usize),
     previous: Option<&WorkspaceSemantics>,
     (content_cache, cancelled): (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
 ) -> Result<ProjectSemanticsAdmission, RiftError> {
-    let revision = captured_semantic_revision(fingerprint, root, owner)?;
+    let revision = captured_semantic_revision(revision, root, owner)?;
     let revision = captured_build_paths_revision(
         revision,
         &contents.build_path_requests,
@@ -6184,15 +6388,18 @@ pub fn validate_project_owner(owner: &SymbolOwner) -> Result<(), RiftError> {
     Ok(())
 }
 
+/// The semantics revision of one admission pass over one publication: derived from the
+/// tree revision and the pass, never from file bytes.
 fn captured_semantic_revision(
-    fingerprint: &WorkspaceFingerprint,
+    (revision, pass): (WorkspaceRevision, usize),
     root: &Path,
     owner: &SymbolOwner,
 ) -> Result<u64, RiftError> {
     let mut hasher = Sha256::new();
-    hasher.update(fingerprint.0);
+    hasher.update(revision.to_bytes());
+    hasher.update(pass.to_be_bytes());
     hasher.update(root.as_os_str().as_encoded_bytes());
-    hasher.update([FINGERPRINT_PATH_SEPARATOR]);
+    hasher.update([REVISION_SEPARATOR]);
     match owner {
         SymbolOwner::Local => hasher.update(b"local"),
         SymbolOwner::NamedLocal { name } => {
@@ -6211,7 +6418,14 @@ fn captured_semantic_revision(
         }
         _ => return errors::analysis::package_input_identity_invalid().fail(),
     }
-    Ok(WorkspaceFingerprint(hasher.finalize().into()).revision_number())
+    Ok(revision_number(hasher.finalize().into()))
+}
+
+/// The non-zero revision number one derived digest names.
+fn revision_number(digest: [u8; 32]) -> u64 {
+    let mut prefix = [0_u8; size_of::<u64>()];
+    prefix.copy_from_slice(&digest[..size_of::<u64>()]);
+    u64::from_be_bytes(prefix).max(1)
 }
 
 fn captured_build_paths_revision(
@@ -6226,21 +6440,21 @@ fn captured_build_paths_revision(
     hasher.update(revision.to_be_bytes());
     for path in requested {
         hasher.update(path.0.as_bytes());
-        hasher.update([FINGERPRINT_PATH_SEPARATOR]);
+        hasher.update([REVISION_SEPARATOR]);
     }
-    hasher.update([FINGERPRINT_PATH_SEPARATOR]);
+    hasher.update([REVISION_SEPARATOR]);
     for (path, kind) in paths {
         hasher.update(path.0.as_bytes());
-        hasher.update([FINGERPRINT_PATH_SEPARATOR]);
+        hasher.update([REVISION_SEPARATOR]);
         hasher.update(match kind {
             None => b"missing".as_slice(),
             Some(rift_analysis::ArchiveMemberKind::File) => b"file".as_slice(),
             Some(rift_analysis::ArchiveMemberKind::Directory) => b"directory".as_slice(),
             Some(rift_analysis::ArchiveMemberKind::Link) => b"link".as_slice(),
         });
-        hasher.update([FINGERPRINT_PATH_SEPARATOR]);
+        hasher.update([REVISION_SEPARATOR]);
     }
-    WorkspaceFingerprint(hasher.finalize().into()).revision_number()
+    revision_number(hasher.finalize().into())
 }
 
 /// Builds the semantics graph over captured sources and metadata.
@@ -6257,7 +6471,7 @@ fn built_contents(
     built_contents_with_owner(
         (root, &SymbolOwner::Local),
         contents,
-        limits,
+        (limits, IndexLineage::detached().next()?),
         previous,
         (&WorkspaceContentCache::default(), &|| false),
     )
@@ -6266,7 +6480,7 @@ fn built_contents(
 fn built_contents_with_owner(
     (root, owner): (&Path, &SymbolOwner),
     mut contents: IndexContents,
-    limits: WorkspaceIndexLimits,
+    (limits, revision): (WorkspaceIndexLimits, WorkspaceRevision),
     previous: Option<&WorkspaceSemantics>,
     capture: (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
 ) -> Result<BuiltContents, RiftError> {
@@ -6280,18 +6494,12 @@ fn built_contents_with_owner(
         files = contents.files.len(),
         {
             loop {
-                let fingerprint = WorkspaceFingerprint::from_files(
-                    &contents.files,
-                    &contents.text_files,
-                    &contents.framework_sources,
-                    &contents.left_out,
-                );
                 check_cancelled(capture.1)?;
                 let built = captured_project_semantics(
                     (root, owner),
                     &contents,
                     limits,
-                    &fingerprint,
+                    (revision, passes),
                     previous,
                     capture,
                 );
@@ -6338,7 +6546,6 @@ fn built_contents_with_owner(
                             raw_syntax,
                             left_out,
                             warnings,
-                            fingerprint,
                             semantics,
                         });
                     }
@@ -6654,7 +6861,7 @@ fn walked_file(entry: &DirEntry, directory_depth_max: usize) -> Result<Option<&P
 pub(crate) struct GitignoreChain {
     observations: Option<Arc<SelectionInputs>>,
     layers: BTreeMap<PathBuf, Vec<Gitignore>>,
-    inputs: BTreeMap<PathBuf, FileDigest>,
+    inputs: BTreeMap<PathBuf, Arc<[u8]>>,
     root: PathBuf,
     directory_depth_max: usize,
 }
@@ -6788,7 +6995,7 @@ fn compiled_gitignore(
     path: &Path,
     directory: &Path,
     limits: WorkspaceIndexLimits,
-) -> Result<(Gitignore, FileDigest), RiftError> {
+) -> Result<(Gitignore, Arc<[u8]>), RiftError> {
     const UTF8_BYTE_ORDER_MARK: char = '\u{feff}';
 
     let file = fs::File::open(path).map_err(|error| capture_io_error(path, error))?;
@@ -6824,7 +7031,7 @@ fn compiled_gitignore(
     }
     builder
         .build()
-        .map(|layer| (layer, FileDigest::of(&bytes)))
+        .map(|layer| (layer, Arc::from(bytes)))
         .map_err(|error| {
             errors::index::workspace_filesystem()
                 .path(path)
@@ -6833,47 +7040,311 @@ fn compiled_gitignore(
         })
 }
 
-/// Hashes one already-discovered source and text path set without parsing syntax. Both
-/// classes enforce [`WorkspaceIndexLimits::file_bytes_max`] before counting accepted bytes
-/// against `workspace_bytes_max`, matching the catalog read the index build applies. A
-/// path whose stat matches `last` keeps its recorded digests without a read, and the
-/// returned [`LastCapture`] records this capture's paths for the next one.
+/// What one request-time capture found ahead of the publication it compared against: the
+/// paths that moved, each with the stat the capture observed there.
+///
+/// An empty capture means the tree still holds what the publication answers for. Two
+/// captures are equal when they compared against the same publication and found the same
+/// paths moved under the same stats, which is how a read tells a tree that kept moving
+/// from one that waits for the rebuild it already asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeCapture {
+    revision: Option<WorkspaceRevision>,
+    changes: PathChanges,
+    moved: BTreeMap<ProjectPath, Option<FileStat>>,
+}
+
+impl TreeCapture {
+    /// The paths the capture found added, modified, or removed.
+    #[must_use]
+    pub const fn changes(&self) -> &PathChanges {
+        &self.changes
+    }
+
+    /// Whether the tree still holds what the publication answers for.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.changes.is_empty()
+    }
+
+    /// The changes alone, for a rebuild that names them.
+    #[must_use]
+    pub fn into_changes(self) -> PathChanges {
+        self.changes
+    }
+
+    /// How the capture classified `path`, `None` when it found the path unchanged.
+    #[must_use]
+    pub fn get(&self, path: &ProjectPath) -> Option<PathChange> {
+        self.changes.get(path)
+    }
+
+    fn record(&mut self, path: ProjectPath, change: PathChange, stat: Option<FileStat>) {
+        self.moved.insert(path.clone(), stat);
+        self.changes.record(path, change);
+    }
+}
+
+/// The stat identity key of one file read from its metadata alone, with its executable
+/// bit when `with_mode` asks for it.
+fn stat_key(stat: FileStat, with_mode: bool) -> FileDigest {
+    let key = FileIdentity::Stat(stat).digest();
+    if with_mode {
+        key.file_state(stat.executable())
+    } else {
+        key
+    }
+}
+
+/// The key of a file whose stat does not name its bytes: a digest of the bytes read,
+/// with the executable bit of `stat` when `with_mode` asks for it.
+fn content_key(bytes: &[u8], stat: FileStat, with_mode: bool) -> FileDigest {
+    let key = FileDigest::of(bytes);
+    if with_mode {
+        key.file_state(stat.executable())
+    } else {
+        key
+    }
+}
+
+fn check_observed_file_length(
+    path: &Path,
+    length: u64,
+    limits: WorkspaceIndexLimits,
+) -> Result<(), RiftError> {
+    let maximum = limits.file_bytes_max() as u64;
+    if length <= maximum {
+        return Ok(());
+    }
+    errors::index::workspace_file_too_large()
+        .path(path)
+        .field("source.file_bytes")
+        .observed(length)
+        .maximum(maximum)
+        .fail()
+}
+
+impl WorkspaceIndex {
+    /// The record a capture compares the file at `path` against: a held file or one the
+    /// build read and left out.
+    pub(crate) fn held_record(&self, path: &ProjectPath) -> Option<HeldRecord<'_>> {
+        self.text_files
+            .get(path)
+            .map(|file| file.held())
+            .or_else(|| self.left_out.get(path).map(LeftOutFileState::held))
+    }
+
+    /// Every held and read-then-left-out file's bytes and executable bit, keyed by path:
+    /// what two publications of one tree share, whatever revision and identity keys each
+    /// carries.
+    #[must_use]
+    pub fn held_bytes(&self) -> BTreeMap<ProjectPath, (String, bool)> {
+        self.text_files
+            .iter()
+            .map(|(path, file)| (path.clone(), (file.content().to_owned(), file.executable())))
+            .chain(self.left_out.iter().map(|(path, state)| {
+                (
+                    path.clone(),
+                    (state.source.as_str().to_owned(), state.executable),
+                )
+            }))
+            .collect()
+    }
+
+    /// How many paths hold a record a capture compares against.
+    #[must_use]
+    pub fn record_count(&self) -> usize {
+        self.text_files.len().saturating_add(self.left_out.len())
+    }
+
+    /// Every path that holds a record a capture compares against, in project-path order.
+    fn held_record_paths(&self) -> impl Iterator<Item = &ProjectPath> {
+        let mut text = self.text_files.keys().peekable();
+        let mut left_out = self.left_out.keys().peekable();
+        std::iter::from_fn(move || match (text.peek(), left_out.peek()) {
+            (Some(text_path), Some(left_out_path)) if left_out_path < text_path => left_out.next(),
+            (Some(_), _) => text.next(),
+            (None, _) => left_out.next(),
+        })
+    }
+
+    /// The record one observation of `path` compares against this publication, read
+    /// under `policy`.
+    ///
+    /// A path this index holds keeps its own identity key while the stat its build proved
+    /// still matches, or while the bytes on disk equal the bytes it holds; a read is made
+    /// only when the stat cannot prove the file unchanged. A file whose bytes differ, and a
+    /// path this index holds no record for, is keyed by its stat where the status
+    /// change time is verified and by its bytes otherwise. A file past the per-file
+    /// bound reads as that warning. A hidden or removed path reads as nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] for a metadata or read failure.
+    pub fn observed_record(
+        &self,
+        policy: &WorkspaceSourcePolicy,
+        path: &ProjectPath,
+    ) -> Result<Option<FileRecord>, RiftError> {
+        let absolute = self.root.join(path.as_str());
+        let stat = match policy.visible_stat(&absolute) {
+            Ok(Some(stat)) => stat,
+            Ok(None) => return Ok(None),
+            Err(error) if error.slug() == errors::index::workspace_file_too_large::SLUG => {
+                return Ok(Some(FileRecord::LeftOut(
+                    WorkspaceIndexWarning::FileTooLarge {
+                        path: path.clone(),
+                        error: Arc::new(error),
+                    },
+                )));
+            }
+            Err(error) => return Err(error),
+        };
+        let status_change_time = policy.status_change_time;
+        let Some(held) = self.held_record(path) else {
+            return Ok(policy
+                .unheld_key(&absolute, stat, true, status_change_time)?
+                .map(FileRecord::Identity));
+        };
+        if held.proven && held.stat == Some(stat) {
+            return Ok(Some(FileRecord::Identity(held.state)));
+        }
+        let handle = match fs::File::open(&absolute) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return errors::index::workspace_filesystem()
+                    .path(&absolute)
+                    .source(error)
+                    .fail();
+            }
+        };
+        let bytes = read_file_bytes(handle, &absolute, self.limits)?;
+        Ok(Some(FileRecord::Identity(if held.holds(&bytes, stat) {
+            held.state
+        } else if status_change_time == StatusChangeTime::Verified {
+            stat_key(stat, true)
+        } else {
+            content_key(&bytes, stat, true)
+        })))
+    }
+
+    /// Every visible path's record under `policy`, as [`Self::observed_record`] reads it,
+    /// in project-path order: what an unchanged tree compares equal to.
+    ///
+    /// # Errors
+    /// Returns discovery, metadata, read, or cancellation refusals.
+    pub fn observed_records(
+        &self,
+        policy: &WorkspaceSourcePolicy,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<
+        (
+            WorkspaceDigests,
+            BTreeMap<ProjectPath, WorkspaceIndexWarning>,
+        ),
+        RiftError,
+    > {
+        let paths = policy.visible_paths_cancellable(cancelled)?;
+        let mut digests = Vec::with_capacity(paths.len());
+        let mut refused = BTreeMap::new();
+        for batch in paths.chunks(SOURCE_BATCH_FILES) {
+            check_cancelled(cancelled)?;
+            let records = batch
+                .par_iter()
+                .map(|path| self.observed_record(policy, path))
+                .collect::<Vec<_>>();
+            for (path, record) in batch.iter().zip(records) {
+                match record? {
+                    Some(FileRecord::Identity(digest)) => digests.push((path.clone(), digest)),
+                    Some(FileRecord::LeftOut(warning)) => {
+                        refused.insert(path.clone(), warning);
+                    }
+                    None => {}
+                }
+            }
+        }
+        Ok((WorkspaceDigests::new(digests), refused))
+    }
+
+    /// Whether a capture under `boundary` of the root `root_identity` names may trust the
+    /// stats this index's reads proved.
+    fn trusts_reads(
+        &self,
+        boundary: Option<CaptureBoundary>,
+        root_identity: Option<&RootIdentity>,
+    ) -> bool {
+        self.read_proof.trusted_by(boundary, root_identity)
+    }
+}
+
+/// An index that holds no file: a capture against it reports every file the index would
+/// read as added, under the stat it observed, so two captures of one tree compare equal.
+#[cfg(test)]
+pub(crate) fn empty_publication() -> &'static WorkspaceIndex {
+    static EMPTY: OnceLock<WorkspaceIndex> = OnceLock::new();
+    EMPTY.get_or_init(|| {
+        let directory = tempfile::tempdir().expect("empty workspace");
+        WorkspaceIndexPreparation::new(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("empty preparation")
+        .empty_snapshot()
+        .expect("empty index")
+    })
+}
+
+/// Captures every file below `root` against [`empty_publication`].
+#[cfg(test)]
+fn captured_files(
+    root: &Path,
+    limits: WorkspaceIndexLimits,
+    visibility: &SourceVisibility,
+) -> Result<TreeCapture, RiftError> {
+    capture_changes(root, limits, visibility, empty_publication())
+}
+
+/// Captures one language and text selection below `root` against [`empty_publication`],
+/// reusing what `last` recorded.
+#[cfg(test)]
+fn captured_files_with_languages(
+    root: &Path,
+    limits: WorkspaceIndexLimits,
+    visibility: &SourceVisibility,
+    text_inclusion: &TextFileInclusion,
+    languages: &LanguageFileSelections,
+    last: &LastCapture,
+) -> Result<(TreeCapture, LastCapture), RiftError> {
+    capture_changes_with_languages(
+        root,
+        limits,
+        visibility,
+        (text_inclusion, languages),
+        empty_publication(),
+        last,
+    )
+}
+
+/// Captures one already-discovered source and text path set against
+/// [`empty_publication`], for a test that holds the discovery.
 #[cfg(test)]
 fn capture_paths(
     root: &Path,
     paths: &DiscoveredPaths,
     limits: WorkspaceIndexLimits,
     last: &LastCapture,
-) -> Result<(WorkspaceDigests, LastCapture), RiftError> {
-    capture_paths_with_boundary(
-        root,
-        paths,
-        limits,
-        last,
-        last.boundary_at(root),
-        root_identity(root),
-        &|| false,
-    )
-}
-
-#[cfg(test)]
-fn capture_paths_with_boundary(
-    root: &Path,
-    paths: &DiscoveredPaths,
-    limits: WorkspaceIndexLimits,
-    last: &LastCapture,
-    boundary: Option<CaptureBoundary>,
-    root_identity: Option<RootIdentity>,
-    cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(WorkspaceDigests, LastCapture), RiftError> {
+) -> Result<(TreeCapture, LastCapture), RiftError> {
     recorded_capture_paths_with_boundary(
         root,
         paths,
         limits,
-        last,
-        boundary,
-        root_identity,
-        cancelled,
+        (empty_publication(), last),
+        (last.boundary_at(root), root_identity(root)),
+        false,
+        &|| false,
     )?
     .completed()
 }
@@ -6882,9 +7353,9 @@ fn recorded_capture_paths_with_boundary(
     root: &Path,
     paths: &DiscoveredPaths,
     limits: WorkspaceIndexLimits,
-    last: &LastCapture,
-    boundary: Option<CaptureBoundary>,
-    root_identity: Option<RootIdentity>,
+    (published, last): (&WorkspaceIndex, &LastCapture),
+    (boundary, root_identity): (Option<CaptureBoundary>, Option<RootIdentity>),
+    key_unheld_content: bool,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RecordedCapture, RiftError> {
     let source: Vec<PathBuf> = paths.source.iter().map(|(path, _)| path.clone()).collect();
@@ -6895,9 +7366,11 @@ fn recorded_capture_paths_with_boundary(
         &CapturePathLists {
             source: &source,
             other: &other,
+            published,
             last,
             boundary,
             root_identity,
+            key_unheld_content,
             cancelled,
         },
     )?;
@@ -6912,21 +7385,23 @@ fn recorded_capture_paths_with_boundary(
 struct CapturePathLists<'a> {
     source: &'a [PathBuf],
     other: &'a [PathBuf],
+    published: &'a WorkspaceIndex,
     last: &'a LastCapture,
     boundary: Option<CaptureBoundary>,
     root_identity: Option<RootIdentity>,
+    key_unheld_content: bool,
     cancelled: &'a (dyn Fn() -> bool + Sync),
 }
 
 /// One capture's answer and reusable file observations, including a refused capture.
-struct RecordedCapture<Digests = WorkspaceDigests> {
-    digests: Result<Digests, RiftError>,
+struct RecordedCapture<Answer = TreeCapture> {
+    answer: Result<Answer, RiftError>,
     last: LastCapture,
 }
 
-impl<Digests> RecordedCapture<Digests> {
-    fn completed(self) -> Result<(Digests, LastCapture), RiftError> {
-        self.digests.map(|digests| (digests, self.last))
+impl<Answer> RecordedCapture<Answer> {
+    fn completed(self) -> Result<(Answer, LastCapture), RiftError> {
+        self.answer.map(|answer| (answer, self.last))
     }
 }
 
@@ -6934,7 +7409,7 @@ fn capture_path_lists_with_boundary(
     root: &Path,
     limits: WorkspaceIndexLimits,
     paths: &CapturePathLists<'_>,
-) -> Result<(WorkspaceDigests, LastCapture), RiftError> {
+) -> Result<(TreeCapture, LastCapture), RiftError> {
     recorded_capture_path_lists(root, limits, paths)?.completed()
 }
 
@@ -6946,9 +7421,11 @@ fn recorded_capture_path_lists(
     let CapturePathLists {
         source,
         other,
+        published,
         last,
         boundary,
         ref root_identity,
+        key_unheld_content,
         cancelled,
     } = *paths;
     let mut workspace_bytes = 0_usize;
@@ -6975,104 +7452,140 @@ fn recorded_capture_path_lists(
         },
         Arc::clone,
     ));
-    let digests = (|| {
+    let answer = (|| {
         let mut capture = PathCapture {
             workspace_bytes: &mut workspace_bytes,
             root,
             limits,
+            published,
             last,
             next: &mut next,
-            boundary,
-            root_identity: root_identity.clone(),
+            proof: (
+                boundary,
+                root_identity.clone(),
+                published.trusts_reads(boundary, root_identity.as_ref()),
+            ),
+            key_unheld_content,
             cancelled,
         };
-        let (source, unparsed): (Vec<_>, Vec<_>) = capture
-            .path_class(source)?
-            .into_iter()
-            .partition(|captured| captured.length <= limits.syntax().source_bytes_max());
-        let text = capture.path_class(other)?;
+        let mut tree = TreeCapture {
+            revision: Some(published.revision),
+            ..TreeCapture::default()
+        };
+        let mut held_seen = 0_usize;
+        let mut source_count = 0_usize;
+        let mut text_count = 0_usize;
+        for (class, count) in [(source, &mut source_count), (other, &mut text_count)] {
+            for (project, captured) in capture.path_class(class)? {
+                *count += 1;
+                let record = published.held_record(&project);
+                held_seen += usize::from(record.is_some());
+                let change = match (captured.verdict(), record) {
+                    (Verdict::Held, Some(record)) if captured.compared() == Some(record.state) => {
+                        None
+                    }
+                    (Verdict::LeftOut, None) => None,
+                    (_, Some(_)) => Some(PathChange::Modified),
+                    (_, None) => Some(PathChange::Added),
+                };
+                if let Some(change) = change {
+                    tree.record(project, change, Some(captured.stat()));
+                }
+            }
+        }
         rift_tracing::debug!(
             component = "index",
-            operation = "fingerprint.bytes",
+            operation = "capture.bytes",
             bytes = workspace_bytes,
-            source = source.len(),
-            text = text.len(),
+            source = source_count,
+            text = text_count,
         );
-        let digests = WorkspaceDigests::classified(
-            source
-                .into_iter()
-                .map(|captured| (captured.path, captured.state, captured.content)),
-            text.into_iter()
-                .chain(unparsed)
-                .map(|captured| (captured.path, captured.state)),
-        );
-        Ok(digests)
+        if held_seen != published.record_count() {
+            let selected = next.selected_projects(root);
+            let removed = published
+                .held_record_paths()
+                .filter(|path| !selected.contains(*path))
+                .cloned()
+                .collect::<Vec<_>>();
+            for path in removed {
+                tree.record(path, PathChange::Removed, None);
+            }
+        }
+        Ok(tree)
     })();
-    Ok(RecordedCapture {
-        digests,
-        last: next,
-    })
+    Ok(RecordedCapture { answer, last: next })
 }
 
-/// One file the capture kept: its digests, and the bytes it counts. A claimed file past
-/// the syntax source bound is held as text the provider does not parse, so the capture
-/// files it beside the text files, as the build does.
-struct CapturedEntry {
-    path: ProjectPath,
-    state: FileDigest,
-    content: FileDigest,
-    length: usize,
+impl LastCapture {
+    /// The project paths this capture recorded under `root`.
+    fn selected_projects(&self, root: &Path) -> HashSet<ProjectPath> {
+        self.selection
+            .as_ref()
+            .filter(|selection| selection.root == root)
+            .map(|selection| {
+                selection
+                    .source
+                    .iter()
+                    .chain(&selection.other)
+                    .filter_map(|path| {
+                        self.project_path(root, path)
+                            .map(|project| project.as_ref().clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
-/// Reads every visible file's digest below `root`, without parsing syntax.
+/// Captures every selected file below `root` against `published`, without parsing syntax.
 ///
-/// Work is bounded by [`WorkspaceIndexLimits`], the same bounds the index applies. A
-/// claimed file whose bytes are not UTF-8 is omitted from the returned digests rather than
-/// failing the capture, matching what [`WorkspaceIndex::build`] omits from the index over
-/// the same tree.
+/// Work is bounded by [`WorkspaceIndexLimits`], the same bounds the index applies.
 ///
 /// # Errors
 ///
 /// Returns [`RiftError`] for discovery, read, or configured-bound failures.
-pub fn capture_digests(
+pub fn capture_changes(
     root: &Path,
     limits: WorkspaceIndexLimits,
     visibility: &SourceVisibility,
-) -> Result<WorkspaceDigests, RiftError> {
-    capture_digests_with_languages(
+    published: &WorkspaceIndex,
+) -> Result<TreeCapture, RiftError> {
+    capture_changes_with_languages(
         root,
         limits,
         visibility,
-        &TextFileInclusion::default(),
-        &LanguageFileSelections::default(),
+        (
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        ),
+        published,
         &LastCapture::default(),
     )
-    .map(|(digests, _)| digests)
+    .map(|(capture, _)| capture)
 }
 
-/// Reads one effective language and text selection's digests below `root`, reusing the
-/// digests `last` recorded for every path whose stat did not move. The returned
+/// Captures one effective language and text selection against `published`, reusing the
+/// verdicts `last` recorded for every path whose stat did not move. The returned
 /// [`LastCapture`] records this capture's paths for the next one.
 ///
 /// # Errors
 ///
 /// Returns [`RiftError`] for configuration, discovery, read, or
 /// configured-bound failures.
-pub fn capture_digests_with_languages(
+pub fn capture_changes_with_languages(
     root: &Path,
     limits: WorkspaceIndexLimits,
     visibility: &SourceVisibility,
-    text_inclusion: &TextFileInclusion,
-    languages: &LanguageFileSelections,
+    (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
+    published: &WorkspaceIndex,
     last: &LastCapture,
-) -> Result<(WorkspaceDigests, LastCapture), RiftError> {
-    capture_digests_with_languages_cancellable(
+) -> Result<(TreeCapture, LastCapture), RiftError> {
+    capture_changes_with_languages_cancellable(
         root,
         limits,
         visibility,
-        text_inclusion,
-        languages,
-        last,
+        (text_inclusion, languages),
+        (published, last),
         &|| false,
     )
 }
@@ -7088,27 +7601,28 @@ pub fn capture_digests_with_languages(
 ///
 /// Panics if all three attempts finish without a `ChangedDuringCapture` error. Each attempt
 /// that continues the retry loop records that error.
-pub fn capture_digests_with_languages_cancellable(
+pub fn capture_changes_with_languages_cancellable(
     root: &Path,
     limits: WorkspaceIndexLimits,
     visibility: &SourceVisibility,
-    text_inclusion: &TextFileInclusion,
-    languages: &LanguageFileSelections,
-    last: &LastCapture,
+    (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
+    (published, last): (&WorkspaceIndex, &LastCapture),
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(WorkspaceDigests, LastCapture), RiftError> {
+) -> Result<(TreeCapture, LastCapture), RiftError> {
     check_cancelled(cancelled)?;
     let mut changed = None;
     for _ in 0..3 {
-        match capture_digests_attempt(
+        match recorded_capture_attempt(
             root,
             limits,
             visibility,
-            text_inclusion,
-            languages,
-            last,
+            (text_inclusion, languages),
+            (published, last),
+            false,
             cancelled,
-        ) {
+        )
+        .and_then(RecordedCapture::completed)
+        {
             Err(error) if error.slug() == errors::index::workspace_changed_during_capture::SLUG => {
                 changed = Some(error);
             }
@@ -7120,10 +7634,8 @@ pub fn capture_digests_with_languages_cancellable(
         .fail()
 }
 
-/// Captures indexed file states and all visible content with the same stat record.
-/// Selected source paths are read once and count against the indexed workspace-byte
-/// bound. Other visible paths use per-file, file-count, cancellation, and
-/// changed-during-capture checks, matching the visible catalog's admission.
+/// Captures indexed files against `published` and keys visible files it holds no record
+/// for as [`WorkspaceSourcePolicy::visible_file_state`] keys them.
 ///
 /// # Errors
 ///
@@ -7138,20 +7650,18 @@ pub fn capture_visible_digests_with_languages_cancellable(
     root: &Path,
     limits: WorkspaceIndexLimits,
     visibility: &SourceVisibility,
-    text_inclusion: &TextFileInclusion,
-    languages: &LanguageFileSelections,
-    last: &LastCapture,
+    (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
+    (published, last): (&WorkspaceIndex, &LastCapture),
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(WorkspaceDigests, WorkspaceDigests, LastCapture), RiftError> {
+) -> Result<(TreeCapture, WorkspaceDigests, LastCapture), RiftError> {
     let mut changed = None;
     for _ in 0..3 {
         let result = recorded_capture_visible_attempt(
             root,
             limits,
             visibility,
-            text_inclusion,
-            languages,
-            (last, VisibleDigest::Content),
+            (text_inclusion, languages),
+            (published, last),
             cancelled,
         )
         .and_then(|recorded| {
@@ -7170,77 +7680,25 @@ pub fn capture_visible_digests_with_languages_cancellable(
         .fail()
 }
 
-/// Captures indexed and visible digests, retaining bounded observations across refusals.
+/// Captures indexed files against `published` and keys visible files it holds no record
+/// for, retaining bounded observations across refusals.
 ///
-/// Only a successful complete capture returns workspace digests. The retained record
-/// keeps existing filesystem, root, limit and racy-stat checks for every reused file.
+/// Only a successful complete capture returns its answer. The retained record keeps the
+/// filesystem, root, limit and racy-stat checks for every reused file.
 ///
 /// # Errors
 /// Returns configuration, discovery, read, configured-bound, or cancellation refusals.
 ///
 /// # Panics
 /// Panics if the retry loop finishes without recording its changed-capture refusal.
-pub fn capture_visible_digests_retaining_with_languages_cancellable(
-    root: &Path,
-    limits: WorkspaceIndexLimits,
-    visibility: &SourceVisibility,
-    text_inclusion: &TextFileInclusion,
-    languages: &LanguageFileSelections,
-    last: &mut LastCapture,
-    cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(WorkspaceDigests, WorkspaceDigests), RiftError> {
-    capture_visible_retaining(
-        root,
-        limits,
-        visibility,
-        text_inclusion,
-        languages,
-        (last, VisibleDigest::Content),
-        cancelled,
-    )
-}
-
-/// Captures indexed digests and every visible file's bytes and executable state.
-/// Bounded observations survive a refused capture for reuse by the next attempt.
-///
-/// # Errors
-///
-/// Returns the same refusals as [`capture_visible_digests_retaining_with_languages_cancellable`].
 pub fn capture_visible_file_states_retaining_with_languages_cancellable(
     root: &Path,
     limits: WorkspaceIndexLimits,
     visibility: &SourceVisibility,
-    text_inclusion: &TextFileInclusion,
-    languages: &LanguageFileSelections,
-    last: &mut LastCapture,
+    (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
+    (published, last): (&WorkspaceIndex, &mut LastCapture),
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(WorkspaceDigests, WorkspaceDigests), RiftError> {
-    capture_visible_retaining(
-        root,
-        limits,
-        visibility,
-        text_inclusion,
-        languages,
-        (last, VisibleDigest::FileState),
-        cancelled,
-    )
-}
-
-#[derive(Clone, Copy)]
-enum VisibleDigest {
-    Content,
-    FileState,
-}
-
-fn capture_visible_retaining(
-    root: &Path,
-    limits: WorkspaceIndexLimits,
-    visibility: &SourceVisibility,
-    text_inclusion: &TextFileInclusion,
-    languages: &LanguageFileSelections,
-    (last, digest): (&mut LastCapture, VisibleDigest),
-    cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(WorkspaceDigests, WorkspaceDigests), RiftError> {
+) -> Result<(TreeCapture, WorkspaceDigests), RiftError> {
     check_cancelled(cancelled)?;
     let mut changed = None;
     for _ in 0..3 {
@@ -7248,13 +7706,12 @@ fn capture_visible_retaining(
             root,
             limits,
             visibility,
-            text_inclusion,
-            languages,
-            (last, digest),
+            (text_inclusion, languages),
+            (published, last),
             cancelled,
         )?;
         *last = recorded.last;
-        match recorded.digests {
+        match recorded.answer {
             Err(error) if error.slug() == errors::index::workspace_changed_during_capture::SLUG => {
                 changed = Some(error);
             }
@@ -7270,29 +7727,27 @@ fn recorded_capture_visible_attempt(
     root: &Path,
     limits: WorkspaceIndexLimits,
     visibility: &SourceVisibility,
-    text_inclusion: &TextFileInclusion,
-    languages: &LanguageFileSelections,
-    (last, digest): (&LastCapture, VisibleDigest),
+    (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
+    (published, last): (&WorkspaceIndex, &LastCapture),
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<RecordedCapture<(WorkspaceDigests, WorkspaceDigests)>, RiftError> {
+) -> Result<RecordedCapture<(TreeCapture, WorkspaceDigests)>, RiftError> {
     check_cancelled(cancelled)?;
     let root = canonical_root(root)?;
-    let recorded = recorded_capture_digests_attempt(
+    let status_change_time = last.status_change_time_at(&root);
+    let recorded = recorded_capture_attempt(
         &root,
         limits,
         visibility,
-        text_inclusion,
-        languages,
-        last,
+        (text_inclusion, languages),
+        (published, last),
+        status_change_time == StatusChangeTime::Unverified,
         cancelled,
     )?;
-    let mut next = recorded.last;
-    let digests = (|| {
-        let indexed = recorded.digests?;
-        let policy = rift_tracing::traced!(
-            component = "index",
-            operation = "fingerprint.source_policy",
-            {
+    let next = recorded.last;
+    let answer = (|| {
+        let indexed = recorded.answer?;
+        let policy =
+            rift_tracing::traced!(component = "index", operation = "capture.source_policy", {
                 WorkspaceSourcePolicy::build_with_languages_cancellable(
                     &root,
                     limits,
@@ -7301,68 +7756,68 @@ fn recorded_capture_visible_attempt(
                     languages,
                     cancelled,
                 )
-            }
-        )?;
-        let paths = rift_tracing::traced!(
-            component = "index",
-            operation = "fingerprint.visible_paths",
-            { policy.visible_paths_cancellable(cancelled) }
-        )?;
-        let boundary = next.boundary();
-        let root_identity = next.root_identity();
+            })?;
+        let paths =
+            rift_tracing::traced!(component = "index", operation = "capture.visible_paths", {
+                policy.visible_paths_cancellable(cancelled)
+            })?;
         let mut visible = Vec::with_capacity(paths.len());
         rift_tracing::traced!(
             component = "index",
-            operation = "fingerprint.visible_read",
+            operation = "capture.visible_read",
             paths = paths.len(),
             {
                 for batch in paths.chunks(SOURCE_BATCH_FILES) {
                     check_cancelled(cancelled)?;
-                    let read: Vec<Result<(PathBuf, CapturedPath, bool), RiftError>> = batch
+                    let keyed: Vec<Result<Option<FileDigest>, RiftError>> = batch
                         .par_iter()
                         .map(|path| {
                             check_cancelled(cancelled)?;
+                            if published.held_record(path).is_some() {
+                                return Ok(None);
+                            }
                             let absolute = root.join(path.as_str());
-                            let (capture, was_read) = match next.captured(&absolute) {
-                                Some(capture) => (capture, false),
-                                None => capture_path(
-                                    &absolute,
-                                    limits,
-                                    last,
-                                    boundary,
-                                    root_identity.as_ref(),
-                                )?,
-                            };
-                            Ok((absolute, capture, was_read))
+                            if let Some(captured) = next.captured(&absolute) {
+                                let stat = captured.stat();
+                                if stat.length > limits.file_bytes_max() as u64 {
+                                    return Ok(None);
+                                }
+                                if status_change_time == StatusChangeTime::Verified {
+                                    return Ok(Some(stat_key(stat, true)));
+                                }
+                                return Ok(captured
+                                    .content_key()
+                                    .map(|key| key.file_state(stat.executable())));
+                            }
+                            match policy.visible_stat(&absolute).and_then(|stat| match stat {
+                                Some(stat) => {
+                                    policy.unheld_key(&absolute, stat, true, status_change_time)
+                                }
+                                None => Ok(None),
+                            }) {
+                                Ok(key) => Ok(key),
+                                Err(error)
+                                    if error.slug()
+                                        == errors::index::workspace_file_too_large::SLUG =>
+                                {
+                                    Ok(None)
+                                }
+                                Err(error) => Err(error),
+                            }
                         })
                         .collect();
-                    for (path, capture) in batch.iter().zip(read) {
-                        check_cancelled(cancelled)?;
-                        #[cfg(windows)]
-                        let capture = capture.map_err(|error| {
-                            recheck_denied_capture(&root.join(path.as_str()), error)
-                        });
-                        let (absolute, capture, was_read) = capture?;
-                        if next.captured(&absolute).is_none() {
-                            next.record(&absolute, capture, was_read);
-                        }
-                        let observed = match digest {
-                            VisibleDigest::Content => capture.content().map(|(_, content)| content),
-                            VisibleDigest::FileState => capture.state(),
-                        };
-                        if let Some(observed) = observed {
-                            visible.push((path.clone(), observed));
+                    for (path, key) in batch.iter().zip(keyed) {
+                        if let Some(key) = key? {
+                            visible.push((path.clone(), key));
                         }
                     }
                 }
+                Ok::<(), RiftError>(())
             }
-        );
+        )?;
         Ok((indexed, WorkspaceDigests::new(visible)))
     })();
-    Ok(RecordedCapture {
-        digests,
-        last: next,
-    })
+    Ok(RecordedCapture { answer, last: next })
 }
 
 impl LastCapture {
@@ -7381,8 +7836,9 @@ impl LastCapture {
         &self,
         root: &Path,
         limits: WorkspaceIndexLimits,
+        published: &WorkspaceIndex,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<Option<(WorkspaceDigests, Self)>, RiftError> {
+    ) -> Result<Option<(TreeCapture, Self)>, RiftError> {
         check_cancelled(cancelled)?;
         let Some(selection) = self.selection_for(limits) else {
             return Ok(None);
@@ -7406,9 +7862,11 @@ impl LastCapture {
         let paths = CapturePathLists {
             source: &selection.source,
             other: &selection.other,
+            published,
             last: self,
             boundary: self.boundary_at(&root),
             root_identity: identity,
+            key_unheld_content: false,
             cancelled,
         };
         match capture_path_lists_with_boundary(&root, limits, &paths) {
@@ -7421,7 +7879,8 @@ impl LastCapture {
     }
 }
 
-/// Captures one publication's selected source and other paths without walking the workspace.
+/// Captures one publication's selected source and other paths against it, without walking
+/// the workspace.
 ///
 /// # Errors
 ///
@@ -7430,11 +7889,10 @@ impl LastCapture {
 pub fn capture_selected_paths_cancellable(
     root: &Path,
     limits: WorkspaceIndexLimits,
-    source: &[ProjectPath],
-    other: &[ProjectPath],
-    last: &LastCapture,
+    (source, other): (&[ProjectPath], &[ProjectPath]),
+    (published, last): (&WorkspaceIndex, &LastCapture),
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(WorkspaceDigests, LastCapture), RiftError> {
+) -> Result<(TreeCapture, LastCapture), RiftError> {
     let root = canonical_root(root)?;
     let total = source.len().checked_add(other.len()).ok_or_else(|| {
         errors::index::workspace_too_many_files()
@@ -7469,42 +7927,23 @@ pub fn capture_selected_paths_cancellable(
         &CapturePathLists {
             source: &source,
             other: &other,
+            published,
             last,
             boundary,
             root_identity,
+            key_unheld_content: false,
             cancelled,
         },
     )
 }
 
-fn capture_digests_attempt(
+fn recorded_capture_attempt(
     root: &Path,
     limits: WorkspaceIndexLimits,
     visibility: &SourceVisibility,
-    text_inclusion: &TextFileInclusion,
-    languages: &LanguageFileSelections,
-    last: &LastCapture,
-    cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(WorkspaceDigests, LastCapture), RiftError> {
-    recorded_capture_digests_attempt(
-        root,
-        limits,
-        visibility,
-        text_inclusion,
-        languages,
-        last,
-        cancelled,
-    )?
-    .completed()
-}
-
-fn recorded_capture_digests_attempt(
-    root: &Path,
-    limits: WorkspaceIndexLimits,
-    visibility: &SourceVisibility,
-    text_inclusion: &TextFileInclusion,
-    languages: &LanguageFileSelections,
-    last: &LastCapture,
+    (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
+    (published, last): (&WorkspaceIndex, &LastCapture),
+    key_unheld_content: bool,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RecordedCapture, RiftError> {
     let root = canonical_root(root)?;
@@ -7512,19 +7951,18 @@ fn recorded_capture_digests_attempt(
     let root_identity = root_identity(&root);
     let language = rift_tracing::traced!(
         component = "index",
-        operation = "fingerprint.language_policy",
+        operation = "capture.language_policy",
         { WorkspaceLanguagePolicy::build(&root, languages, text_inclusion) }
     )?;
-    let classified =
-        rift_tracing::traced!(component = "index", operation = "fingerprint.discover", {
-            discover_cancellable(&root, limits, visibility, &language, cancelled)
-        })?;
+    let classified = rift_tracing::traced!(component = "index", operation = "capture.discover", {
+        discover_cancellable(&root, limits, visibility, &language, cancelled)
+    })?;
     let source = classified.source.len();
     let text = classified.text.len() + classified.lockfiles.len();
     let next;
-    let digests = rift_tracing::traced!(
+    let answer = rift_tracing::traced!(
         component = "index",
-        operation = "fingerprint.read",
+        operation = "capture.read",
         source = source,
         text = text,
         {
@@ -7532,19 +7970,16 @@ fn recorded_capture_digests_attempt(
                 &root,
                 &classified,
                 limits,
-                last,
-                boundary,
-                root_identity,
+                (published, last),
+                (boundary, root_identity),
+                key_unheld_content,
                 cancelled,
             )?;
             next = recorded.last;
-            recorded.digests
+            recorded.answer
         }
     );
-    Ok(RecordedCapture {
-        digests,
-        last: next,
-    })
+    Ok(RecordedCapture { answer, last: next })
 }
 
 /// One request-time capture's running state: the bytes kept so far, and the record the
@@ -7553,52 +7988,57 @@ struct PathCapture<'capture> {
     workspace_bytes: &'capture mut usize,
     root: &'capture Path,
     limits: WorkspaceIndexLimits,
+    published: &'capture WorkspaceIndex,
     last: &'capture LastCapture,
     next: &'capture mut LastCapture,
-    boundary: Option<CaptureBoundary>,
-    root_identity: Option<RootIdentity>,
+    proof: (Option<CaptureBoundary>, Option<RootIdentity>, bool),
+    key_unheld_content: bool,
     cancelled: &'capture (dyn Fn() -> bool + Sync),
 }
 
 impl PathCapture<'_> {
-    /// Reads one path class into captured file states: each kept file's project path, its
-    /// file-state digest, and its content digest, in walk order. Each path is recorded in
-    /// `next`, with its stat and what capturing it found.
+    /// Captures one path class against the publication: each path's project path and what
+    /// capturing it found, in walk order. Each path is recorded in `next`, with its stat
+    /// and verdict.
     ///
-    /// A path whose stat matches `last` keeps its recorded digests. Every other file is
-    /// read and hashed across the rayon pool, and no file's bytes outlive its own digest,
-    /// so the capture holds one file per worker. The kept lengths, reused ones included,
-    /// are then summed in walk order: the `workspace_bytes_max` refusal names the path a
-    /// sequential read would name, and an earlier path's failure wins over a later one's.
-    fn path_class(&mut self, paths: &[PathBuf]) -> Result<Vec<CapturedEntry>, RiftError> {
+    /// A path whose proven record or recorded verdict still matches its stat is not read.
+    /// Every other file is read across the rayon pool and compared byte for byte with the
+    /// bytes the publication holds, and no file's bytes outlive that comparison, so the
+    /// capture holds one file per worker. The kept lengths are then summed in walk order:
+    /// the `workspace_bytes_max` refusal names the path a sequential read would name, and
+    /// an earlier path's failure wins over a later one's.
+    fn path_class(
+        &mut self,
+        paths: &[PathBuf],
+    ) -> Result<Vec<(ProjectPath, CapturedPath)>, RiftError> {
         check_cancelled(self.cancelled)?;
-        let (limits, last, boundary, root_identity, cancelled) = (
-            self.limits,
-            self.last,
-            self.boundary,
-            self.root_identity.as_ref(),
-            self.cancelled,
-        );
+        let (limits, last, published, cancelled) =
+            (self.limits, self.last, self.published, self.cancelled);
+        let proof = CaptureProof {
+            boundary: self.proof.0,
+            root_identity: self.proof.1.as_ref(),
+            trusts_records: self.proof.2,
+            key_unheld_content: self.key_unheld_content,
+        };
         let root = self.root;
         let read: Vec<_> = paths
             .par_iter()
             .map(|path| {
                 check_cancelled(cancelled)?;
-                let (capture, was_read) =
-                    capture_path(path, limits, last, boundary, root_identity)?;
-                let project = last.project_path(root, path).map(Arc::clone);
+                let project = match last.project_path(root, path) {
+                    Some(project) => Arc::clone(project),
+                    None => Arc::new(project_path_below(root, path)?),
+                };
+                let held = published.held_record(&project);
+                let (capture, was_read) = capture_path(path, limits, held, last, proof)?;
                 Ok::<_, RiftError>((capture, was_read, project))
             })
             .collect();
         let mut captured = Vec::with_capacity(paths.len());
         for (path, capture) in paths.iter().zip(&read) {
             if let Ok((capture, was_read, project)) = capture {
-                self.next.record_projected(
-                    path,
-                    *capture,
-                    *was_read,
-                    project.as_ref().map(Arc::clone),
-                );
+                self.next
+                    .record_projected(path, *capture, *was_read, Some(Arc::clone(project)));
             }
         }
         for (path, capture) in paths.iter().zip(read) {
@@ -7606,33 +8046,12 @@ impl PathCapture<'_> {
             #[cfg(windows)]
             let capture = capture.map_err(|error| recheck_denied_capture(path, error));
             let (capture, _, project) = capture?;
-            let Some(file) = capture.file() else {
-                continue;
-            };
-            count_workspace_bytes(self.workspace_bytes, file.length, path, limits)?;
-            let project = if let Some(project) = project {
-                project
-            } else {
-                let project = Arc::new(project_path_below(self.root, path)?);
-                self.next.remember_project_path(path, Arc::clone(&project));
-                project
-            };
-            captured.push(CapturedEntry {
-                path: project.as_ref().clone(),
-                state: file.state,
-                content: file.content,
-                length: file.length,
-            });
+            if let Some(length) = capture.indexed_length() {
+                count_workspace_bytes(self.workspace_bytes, length, path, limits)?;
+            }
+            captured.push((project.as_ref().clone(), capture));
         }
         Ok(captured)
-    }
-}
-
-impl WorkspaceDigests {
-    /// The workspace identity these digests fold to.
-    #[must_use]
-    pub fn fingerprint(&self) -> WorkspaceFingerprint {
-        WorkspaceFingerprint::from_digests(self)
     }
 }
 
@@ -7643,14 +8062,16 @@ fn keyed_digests(
     framework_sources: &BTreeMap<ProjectPath, Arc<TextSourceFile>>,
     left_out: &BTreeMap<ProjectPath, LeftOutFileState>,
 ) -> WorkspaceDigests {
-    WorkspaceDigests::classified(
+    WorkspaceDigests::new(
         files
             .iter()
-            .map(|(path, file)| (path.clone(), file.state_digest(), file.digest())),
-        text_files
-            .iter()
-            .chain(framework_sources)
-            .map(|(path, file)| (path.clone(), file.state_digest))
+            .map(|(path, file)| (path.clone(), file.state_digest()))
+            .chain(
+                text_files
+                    .iter()
+                    .chain(framework_sources)
+                    .map(|(path, file)| (path.clone(), file.state_digest)),
+            )
             .chain(
                 left_out
                     .iter()
@@ -7667,14 +8088,6 @@ fn holds_path_below<Value>(keyed: &BTreeMap<ProjectPath, Value>, prefix: &str) -
         .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
         .next()
         .is_some_and(|(path, _)| path.as_str().starts_with(prefix))
-}
-
-/// Adds one unambiguous project-path and content-digest pair to workspace identity.
-fn update_fingerprint(hasher: &mut Sha256, path: &ProjectPath, digest: FileDigest) {
-    hasher.update(path.as_str().as_bytes());
-    hasher.update([FINGERPRINT_PATH_SEPARATOR]);
-    hasher.update(digest.as_bytes());
-    hasher.update([FINGERPRINT_FILE_SEPARATOR]);
 }
 
 /// Whether a workspace walk also consults the workspace's own `.gitignore` chain, on top of the
@@ -7934,6 +8347,9 @@ fn analyze_source(
 }
 
 /// Includes one provider-backed file under the workspace bounds.
+///
+/// An on-demand read has no boundary to prove its stat, so the file is keyed by a digest
+/// of the bytes it read.
 pub(crate) fn included_file(
     project_path: ProjectPath,
     bytes: Vec<u8>,
@@ -8004,9 +8420,17 @@ fn read_text_file(
             .error()
     })?;
     let project_path = project_path_below(root, path)?;
-    let mut file = included_text_file(project_path, bytes, path, limits, workspace_bytes)?;
-    file.executable = metadata_is_executable(&metadata);
-    Ok(file)
+    included_text_file(
+        project_path,
+        bytes,
+        path,
+        limits,
+        workspace_bytes,
+        (
+            FileIdentity::Stat(FileStat::of(&metadata)),
+            metadata_is_executable(&metadata),
+        ),
+    )
 }
 
 /// Source or text paths one parallel batch of the index build reads.
@@ -8086,11 +8510,11 @@ impl ParsedSource {
         root: &Path,
         path: &Path,
         provider: &dyn SyntaxProvider,
-        limits: WorkspaceIndexLimits,
+        (limits, read): (WorkspaceIndexLimits, &BuildRead),
         previous: Option<&WorkspaceIndex>,
         content_cache: &WorkspaceContentCache,
     ) -> Result<IndexRead<Self>, RiftError> {
-        Ok(catalog_file(root, path, limits)?.map(|file| {
+        Ok(catalog_file(root, path, limits, read)?.map(|file| {
             Self::parse(
                 file,
                 path,
@@ -8198,7 +8622,7 @@ fn read_catalog_file(
     limits: WorkspaceIndexLimits,
     workspace_bytes: &mut usize,
 ) -> Result<IndexRead<TextSourceFile>, RiftError> {
-    let read = catalog_file(root, path, limits)?;
+    let read = catalog_file(root, path, limits, &BuildRead::default())?;
     if let IndexRead::Included(file) = &read {
         count_workspace_bytes(workspace_bytes, file.content().len(), path, limits)?;
     }
@@ -8206,16 +8630,23 @@ fn read_catalog_file(
 }
 
 /// Reads one baseline catalog candidate with bounded binary detection, counting no bytes.
+///
+/// The file is keyed by its identity, never by a hash of its bytes: the blob the Git
+/// index names when the read proves the file clean, otherwise the stat the read observed.
 fn catalog_file(
     root: &Path,
     path: &Path,
     limits: WorkspaceIndexLimits,
+    read: &BuildRead,
 ) -> Result<IndexRead<TextSourceFile>, RiftError> {
-    let handle = fs::File::open(path).map_err(|error| capture_io_error(path, error))?;
+    let mut handle = fs::File::open(path).map_err(|error| capture_io_error(path, error))?;
     let metadata = handle
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
-    let bytes = read_file_bytes(handle, path, limits)?;
+    let bytes = read_file_bytes(&mut handle, path, limits)?;
+    let after = handle
+        .metadata()
+        .map_err(|error| capture_io_error(path, error))?;
     let project_path = project_path_below(root, path)?;
     if bytes.len() > limits.file_bytes_max() {
         let error = errors::index::workspace_file_too_large()
@@ -8248,10 +8679,18 @@ fn catalog_file(
         ));
     }
     let content = source_utf8(bytes, path)?;
-    Ok(IndexRead::Included(TextSourceFile::from_file_state(
+    let record = read.record(
+        &project_path,
+        &handle,
+        FileStat::of(&metadata),
+        FileStat::of(&after),
+    );
+    Ok(IndexRead::Included(TextSourceFile::from_identity(
         project_path,
         content,
+        record.identity,
         metadata_is_executable(&metadata),
+        Some(record),
     )))
 }
 
@@ -8283,16 +8722,25 @@ pub(crate) fn read_file_bytes(
 }
 
 /// Includes one UTF-8 file in the baseline content catalog.
+///
+/// `identity` names the bytes without a read, such as the blob a Git tree entry records.
 pub(crate) fn included_text_file(
     project_path: ProjectPath,
     bytes: Vec<u8>,
     context_path: &Path,
     limits: WorkspaceIndexLimits,
     workspace_bytes: &mut usize,
+    (identity, executable): (FileIdentity, bool),
 ) -> Result<TextSourceFile, RiftError> {
     count_workspace_bytes(workspace_bytes, bytes.len(), context_path, limits)?;
     let content = source_utf8(bytes, context_path)?;
-    Ok(TextSourceFile::from_content(project_path, content))
+    Ok(TextSourceFile::from_identity(
+        project_path,
+        content,
+        identity,
+        executable,
+        None,
+    ))
 }
 
 /// Decides whether bytes read for one claimed file are valid UTF-8 source: the single
@@ -8932,25 +9380,46 @@ mod tests {
         );
     }
 
+    /// Commits every one of `files` below `root` with modification times a minute back, so
+    /// the Git index written after them is never racy and each clean file names its blob.
+    fn commit_settled(root: &Path, files: &[PathBuf]) {
+        rift_history::fixture::init(root);
+        for file in files {
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .expect("settled file")
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+                .expect("settle the modification time");
+        }
+        rift_history::fixture::commit_all(root, "settled");
+    }
+
+    /// Four workspaces: two clean worktrees holding `source` as a committed blob, one
+    /// holding the same bytes untracked, and one holding another source.
+    fn shared_cache_roots(source: &str) -> [tempfile::TempDir; 4] {
+        let roots = [(); 4].map(|()| tempfile::tempdir().expect("workspace"));
+        for (root, file, text) in [
+            (&roots[0], "src/first.rs", source),
+            (&roots[1], "lib/second.rs", source),
+            (&roots[2], "other/changed.rs", source),
+            (&roots[3], "next/final.rs", "pub fn lantern() {}\n"),
+        ] {
+            let path = root.path().join(file);
+            fs::create_dir_all(path.parent().expect("source directory")).expect("directory");
+            fs::write(&path, text).expect("fixture source");
+        }
+        commit_settled(roots[0].path(), &[roots[0].path().join("src/first.rs")]);
+        commit_settled(roots[1].path(), &[roots[1].path().join("lib/second.rs")]);
+        roots
+    }
+
+    /// Clean tracked files share content and syntax facts through their blob id, whichever
+    /// worktree holds them.
     #[test]
     fn shared_content_cache_reuses_facts_and_releases_them_after_workspace_drop() {
         let source = "pub fn beacon() {}\n";
-        let first_root = tempfile::tempdir().expect("first workspace");
-        let second_root = tempfile::tempdir().expect("second workspace");
-        let changed_root = tempfile::tempdir().expect("changed workspace");
-        let final_root = tempfile::tempdir().expect("final workspace");
-        fs::create_dir_all(first_root.path().join("src")).expect("first source directory");
-        fs::create_dir_all(second_root.path().join("lib")).expect("second source directory");
-        fs::create_dir_all(changed_root.path().join("other")).expect("changed source directory");
-        fs::create_dir_all(final_root.path().join("next")).expect("final source directory");
-        fs::write(first_root.path().join("src/first.rs"), source).expect("first source");
-        fs::write(second_root.path().join("lib/second.rs"), source).expect("same source");
-        fs::write(changed_root.path().join("other/changed.rs"), source).expect("same bytes");
-        fs::write(
-            final_root.path().join("next/final.rs"),
-            "pub fn lantern() {}\n",
-        )
-        .expect("new source");
+        let [first_root, second_root, changed_root, final_root] = shared_cache_roots(source);
 
         let cache = WorkspaceContentCache::default();
         let visibility = SourceVisibility::default();
@@ -9360,7 +9829,7 @@ mod tests {
         assert_eq!(complete.text_file_count(), SOURCE_BATCH_FILES + 1);
         assert_eq!(preparation.prepared(), total);
         assert_eq!(preparation.next_checkpoint(), None);
-        assert_eq!(complete.digests(), fresh.digests());
+        assert_eq!(complete.held_bytes(), fresh.held_bytes());
         assert_eq!(complete.index_documents(), fresh.index_documents());
         let source = ProjectPath::new("src/lib.rs").expect("source path");
         assert!(Arc::ptr_eq(
@@ -9401,25 +9870,28 @@ mod tests {
             let (directory, preparation) = two_text_preparation();
             assert!(
                 preparation
-                    .discovered_paths_unchanged(&visibility, &|| false)
+                    .matching_discovery(&visibility, &|| false)
                     .expect("unchanged discovery")
+                    .is_some()
             );
             let added = directory.path().join(name);
             fs::write(&added, contents).expect("add selected path");
             assert!(
-                !preparation
-                    .discovered_paths_unchanged(&visibility, &|| false)
-                    .expect("changed discovery"),
+                preparation
+                    .matching_discovery(&visibility, &|| false)
+                    .expect("changed discovery")
+                    .is_none(),
                 "new selected path {name} invalidates completed discovery",
             );
             fs::remove_file(added).expect("remove added selected path");
             assert!(
                 preparation
-                    .discovered_paths_unchanged(&visibility, &|| false)
+                    .matching_discovery(&visibility, &|| false)
                     .expect("restored discovery")
+                    .is_some()
             );
             let cancelled = preparation
-                .discovered_paths_unchanged(&visibility, &|| true)
+                .matching_discovery(&visibility, &|| true)
                 .expect_err("cancelled discovery");
             assert_eq!(cancelled.slug(), errors::index::workspace_cancelled::SLUG);
         }
@@ -9433,9 +9905,10 @@ mod tests {
         )
         .expect("preparation configuration");
         assert!(
-            !preparation
-                .discovered_paths_unchanged(&visibility, &|| false)
+            preparation
+                .matching_discovery(&visibility, &|| false)
                 .expect("discovery has not run")
+                .is_none()
         );
     }
 
@@ -9830,7 +10303,7 @@ mod tests {
             &TextFileInclusion::default(),
         )
         .expect("fresh index");
-        assert_eq!(complete.digests(), fresh.digests());
+        assert_eq!(complete.held_bytes(), fresh.held_bytes());
     }
 
     #[test]
@@ -9866,7 +10339,7 @@ mod tests {
             &TextFileInclusion::default(),
         )
         .expect("fresh index");
-        assert_eq!(complete.digests(), fresh.digests());
+        assert_eq!(complete.held_bytes(), fresh.held_bytes());
     }
 
     #[test]
@@ -9896,17 +10369,17 @@ mod tests {
         assert_empty_and_selected(&preparation, total);
         let partial = assert_partial_preparation(&mut preparation, total);
         let (partial_capture, last) = preparation
-            .capture_prepared_paths(&LastCapture::default(), &|| false)
+            .capture_prepared_paths(&partial, &LastCapture::default(), &|| false)
             .expect("capture prepared paths");
-        assert_eq!(partial_capture, partial.digests());
+        assert!(partial_capture.is_current());
         assert_complete_preparation(directory.path(), &mut preparation, total, &partial);
         let complete = preparation
             .advance_to(total, &|| false)
             .expect("complete index");
         let (complete_capture, _) = preparation
-            .capture_prepared_paths(&last, &|| false)
+            .capture_prepared_paths(&complete, &last, &|| false)
             .expect("capture complete paths");
-        assert_eq!(complete_capture, complete.digests());
+        assert!(complete_capture.is_current());
     }
 
     #[test]
@@ -9916,14 +10389,14 @@ mod tests {
             .advance_to(1, &|| false)
             .expect("first selected file");
         let (_, last) = preparation
-            .capture_prepared_paths(&LastCapture::default(), &|| false)
+            .capture_prepared_paths(&partial, &LastCapture::default(), &|| false)
             .expect("first selected capture");
         fs::write(directory.path().join("first.txt"), "updated text\n")
             .expect("rewrite prepared file");
         let (captured, _) = preparation
-            .capture_prepared_paths(&last, &|| false)
+            .capture_prepared_paths(&partial, &last, &|| false)
             .expect("capture changed prepared file");
-        let changes = PathChanges::between(&partial.digests(), &captured);
+        let changes = captured.into_changes();
         assert_eq!(changes.len(), 1, "only rewritten file changed");
         let repaired = partial
             .rebuilt_cancellable(&changes, &|| false)
@@ -9939,7 +10412,7 @@ mod tests {
             &TextFileInclusion::default(),
         )
         .expect("fresh index");
-        assert_eq!(complete.digests(), fresh.digests());
+        assert_eq!(complete.held_bytes(), fresh.held_bytes());
         assert_eq!(complete.text_file_count(), 2);
     }
 
@@ -9980,8 +10453,8 @@ mod tests {
             Some(WorkspaceIndexWarning::DeclarationsBeyondBound(_))
         ));
         let (before, last) =
-            preparation.capture_prepared_paths(&LastCapture::default(), &|| false)?;
-        assert!(PathChanges::between(&partial.digests(), &before).is_empty());
+            preparation.capture_prepared_paths(&partial, &LastCapture::default(), &|| false)?;
+        assert!(before.is_current());
 
         fs::write(root.join("a.rs"), replacement)?;
         let cold_error = WorkspaceIndex::build(
@@ -9995,8 +10468,8 @@ mod tests {
             cold_error.slug(),
             errors::index::workspace_workspace_too_large::SLUG
         );
-        let (captured, _) = preparation.capture_prepared_paths(&last, &|| false)?;
-        let changes = PathChanges::between(&partial.digests(), &captured);
+        let (captured, _) = preparation.capture_prepared_paths(&partial, &last, &|| false)?;
+        let changes = captured.into_changes();
         assert_eq!(changes.len(), 1);
         let rebuilt = partial.rebuilt_cancellable(&changes, &|| false)?;
         preparation.retain_rebuilt_snapshot(&rebuilt);
@@ -10051,7 +10524,7 @@ mod tests {
             &SourceVisibility::default(),
             &TextFileInclusion::default(),
         )?;
-        assert_eq!(complete.digests(), fresh.digests());
+        assert_eq!(complete.held_bytes(), fresh.held_bytes());
         Ok(())
     }
 
@@ -10083,7 +10556,7 @@ mod tests {
         let changes = PathChanges::resolve(
             [(
                 source_path.clone(),
-                Some(FileRecord::Digest(FileDigest::of(replacement))),
+                Some(FileRecord::Identity(FileDigest::of(replacement))),
             )],
             |path| previous.record(path),
         );
@@ -10129,11 +10602,12 @@ mod tests {
             &TextFileInclusion::default(),
         )?;
         let source_path = ProjectPath::new("a.rs")?;
+        assert!(previous.file(&source_path).is_none());
         fs::write(root.join("a.rs"), replacement)?;
         let changes = PathChanges::resolve(
             [(
-                source_path,
-                Some(FileRecord::Digest(FileDigest::of(replacement))),
+                source_path.clone(),
+                Some(FileRecord::Identity(FileDigest::of(replacement))),
             )],
             |path| previous.record(path),
         );
@@ -10144,7 +10618,8 @@ mod tests {
             &SourceVisibility::default(),
             &TextFileInclusion::default(),
         )?;
-        assert_eq!(rebuilt.digests(), cold.digests());
+        assert!(rebuilt.file(&source_path).is_some());
+        assert_eq!(rebuilt.held_bytes(), cold.held_bytes());
         assert_eq!(counted_bytes(&rebuilt), replacement.len() + later.len());
         Ok(())
     }
@@ -10167,12 +10642,19 @@ mod tests {
 
     /// Resolves the paths named against `index`, reading each one's current bytes.
     fn resolved(index: &WorkspaceIndex, root: &Path, names: &[&str]) -> PathChanges {
+        let policy = WorkspaceSourcePolicy::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("source policy");
         let observed = names.iter().map(|name| {
             let path = ProjectPath::new(*name).expect("fixture path must be valid");
-            let digest = fs::read(root.join(name))
-                .ok()
-                .map(|bytes| FileRecord::Digest(FileDigest::of(&bytes)));
-            (path, digest)
+            let record = index
+                .observed_record(&policy, &path)
+                .expect("the observation reads the path");
+            (path, record)
         });
         PathChanges::resolve(observed, |path| index.record(path))
     }
@@ -10242,13 +10724,16 @@ mod tests {
             4,
             "catalog holds every visible file"
         );
-        let captured = WorkspaceFingerprint::capture(
+        let (captured, _) = capture_changes_with_languages(
             root,
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
+            (&inclusion, &LanguageFileSelections::default()),
+            &index,
+            &LastCapture::default(),
         )
         .expect("fixture workspace must capture");
-        assert_eq!(index.fingerprint(), &captured);
+        assert!(captured.is_current(), "{captured:?}");
     }
 
     /// The documentation sources one index collected, by project path.
@@ -10358,9 +10843,9 @@ mod tests {
             "pub struct Rift;\n"
         );
         assert_ne!(
-            index.fingerprint(),
-            next.fingerprint(),
-            "replacing one file's bytes changes workspace identity"
+            index.revision(),
+            next.revision(),
+            "replacing one file's bytes moves the tree revision"
         );
     }
 
@@ -10397,11 +10882,10 @@ mod tests {
         );
         let fresh = indexed(root, &TextFileInclusion::default());
         assert_eq!(
-            next.fingerprint(),
-            fresh.fingerprint(),
+            next.held_bytes(),
+            fresh.held_bytes(),
             "a rescan and a full build of one tree agree"
         );
-        assert_eq!(next.tree_revision(), fresh.tree_revision());
     }
 
     #[test]
@@ -10469,7 +10953,7 @@ mod tests {
                 .content(),
             "edited prose"
         );
-        assert_ne!(index.fingerprint(), next.fingerprint());
+        assert_ne!(index.revision(), next.revision());
     }
 
     #[test]
@@ -10513,8 +10997,8 @@ mod tests {
 
         assert_eq!(once.file_count(), twice.file_count());
         assert_eq!(
-            once.fingerprint(),
-            twice.fingerprint(),
+            once.held_bytes(),
+            twice.held_bytes(),
             "one change set applied twice leaves the tree it left once"
         );
     }
@@ -10943,11 +11427,14 @@ mod tests {
             &TextFileInclusion::default(),
         )
         .expect("workspace index");
-        let capture = capture_digests(root, WorkspaceIndexLimits::default(), &visibility)
+        let capture = capture_changes(root, WorkspaceIndexLimits::default(), &visibility, &index)
             .expect("workspace capture");
-        assert_eq!(capture.fingerprint(), *index.fingerprint());
+        assert!(capture.is_current(), "{capture:?}");
+        let files = captured_files(root, WorkspaceIndexLimits::default(), &visibility)
+            .expect("workspace files");
         assert!(
-            capture
+            files
+                .changes()
                 .iter()
                 .all(|(path, _)| !path.as_str().starts_with("linked/"))
         );
@@ -11639,10 +12126,10 @@ mod tests {
             let mut dependency = GitignoreBuilder::new(&root);
             assert!(dependency.add(&path).is_none());
             let dependency = dependency.build().expect("dependency matcher");
-            let (captured, digest) =
+            let (captured, bytes) =
                 compiled_gitignore(&path, &root, WorkspaceIndexLimits::default())
                     .expect("captured matcher");
-            assert_eq!(digest, FileDigest::of(text.as_bytes()));
+            assert_eq!(&*bytes, text.as_bytes());
             assert!(
                 dependency
                     .matched_path_or_any_parents(&generated, false)
@@ -12417,8 +12904,8 @@ mod tests {
         root: &Path,
         paths: &DiscoveredPaths,
         limits: WorkspaceIndexLimits,
-    ) -> Result<WorkspaceDigests, RiftError> {
-        capture_paths(root, paths, limits, &LastCapture::default()).map(|(digests, _)| digests)
+    ) -> Result<TreeCapture, RiftError> {
+        capture_paths(root, paths, limits, &LastCapture::default()).map(|(captured, _)| captured)
     }
 
     #[test]
@@ -12438,7 +12925,7 @@ mod tests {
             capture_paths(&root, &both, limits, &LastCapture::default()).expect("first fits");
         let alone =
             captured_paths(&root, &source_only(vec![first.clone()]), limits).expect("first alone");
-        assert_eq!(digests.fingerprint(), alone.fingerprint());
+        assert_eq!(digests, alone);
         let (_, next) = capture_paths(&root, &both, limits, &last).expect("nothing moved");
         assert_eq!(
             next.read_paths(),
@@ -12481,13 +12968,15 @@ mod tests {
         }
         let limits = WorkspaceIndexLimits::new(10, 8, 10, 4, 100).expect("bounds");
         let capture = |limits, last: &mut LastCapture, cancelled: &(dyn Fn() -> bool + Sync)| {
-            capture_visible_digests_retaining_with_languages_cancellable(
+            capture_visible_file_states_retaining_with_languages_cancellable(
                 &root,
                 limits,
                 &SourceVisibility::default(),
-                &TextFileInclusion::default(),
-                &LanguageFileSelections::default(),
-                last,
+                (
+                    &TextFileInclusion::default(),
+                    &LanguageFileSelections::default(),
+                ),
+                (empty_publication(), last),
                 cancelled,
             )
         };
@@ -12496,7 +12985,7 @@ mod tests {
         let records = drain.queued_records();
         let refused = records
             .iter()
-            .find(|record| record.message() == "fingerprint.read")
+            .find(|record| record.message() == "capture.read")
             .expect("the refused read records its outcome");
         let fields: serde_json::Value =
             serde_json::from_str(refused.fields()).expect("record fields");
@@ -12540,13 +13029,14 @@ mod tests {
             capture(limits, &mut last, &|| false)
                 .expect("removed input fits")
                 .0
+                .changes()
                 .len(),
             1
         );
         fs::write(root.join("raw.bin"), b"raw\0").expect("unindexed visible file");
         let (indexed, visible) =
             capture(limits, &mut last, &|| false).expect("complete visible capture");
-        assert_eq!(indexed.len(), 1);
+        assert_eq!(indexed.changes().len(), 1);
         assert_eq!(visible.len(), 2);
     }
 
@@ -12572,7 +13062,7 @@ mod tests {
         fs::write(&oversized, b"123456789").expect("oversized source");
         let digests = captured_paths(&root, &source_only(vec![oversized]), limits)
             .expect("oversized source is omitted");
-        assert!(digests.is_empty());
+        assert!(digests.is_current());
 
         let first = root.join("first.rs");
         let second = root.join("second.rs");
@@ -12602,7 +13092,7 @@ mod tests {
         fs::write(&invalid, [0xff]).expect("invalid source");
         let digests = captured_paths(&root, &source_only(vec![invalid]), limits)
             .expect("invalid UTF-8 is omitted rather than failing the capture");
-        assert!(digests.is_empty(), "the invalid file contributes no digest");
+        assert!(digests.is_current(), "the invalid file reads as left out");
     }
 
     #[test]
@@ -12621,7 +13111,7 @@ mod tests {
         };
         let digests = captured_paths(&root, &paths, limits)
             .expect("a text file over file_bytes_max is omitted");
-        assert!(digests.is_empty());
+        assert!(digests.is_current());
 
         let tight = WorkspaceIndexLimits::new(5, 4, 10, 4, 5).expect("limits");
         let over_workspace = root.join("over.md");
@@ -12634,7 +13124,7 @@ mod tests {
         };
         let digests =
             captured_paths(&root, &paths, tight).expect("the per-file bound applies first");
-        assert!(digests.is_empty());
+        assert!(digests.is_current());
     }
 
     #[test]
@@ -12653,8 +13143,8 @@ mod tests {
         let digests = captured_paths(&root, &paths, limits)
             .expect("invalid UTF-8 text is omitted rather than failing the capture");
         assert!(
-            digests.is_empty(),
-            "the invalid text file contributes no digest"
+            digests.is_current(),
+            "the invalid text file reads as left out"
         );
     }
 
@@ -13145,19 +13635,20 @@ mod tests {
         );
         assert!(index.digest(&archive).is_none());
         let archive_path = index.root().join(archive.as_str());
-        let (first, captured) = captured_after(root, &LastCapture::default());
+        let (first, captured) = captured_against(root, &index, &LastCapture::default());
         let raw = captured.captured(&archive_path).expect("captured archive");
-        assert!(raw.file().is_none());
-        assert_eq!(raw.content(), Some((bytes.len(), FileDigest::of(bytes))));
-        assert_eq!(first.fingerprint(), *index.fingerprint());
-        let (second, reused) = captured_after(root, &captured);
-        assert_eq!(second.fingerprint(), first.fingerprint());
+        assert_eq!(raw.verdict(), crate::capture::Verdict::LeftOut);
+        assert_eq!(raw.indexed_length(), None);
+        assert_eq!(raw.stat().length, bytes.len() as u64);
+        assert!(first.is_current(), "{first:?}");
+        let (second, reused) = captured_against(root, &index, &captured);
+        assert_eq!(second, first);
         assert_eq!(
             reused
                 .captured(&archive_path)
                 .expect("unchanged archive")
-                .content(),
-            raw.content()
+                .verdict(),
+            raw.verdict()
         );
     }
 
@@ -13173,7 +13664,7 @@ mod tests {
         )
     }
 
-    /// The lexical store records each file's content digest beside its rows, so a file the
+    /// The lexical store records each file's identity key beside its rows, so a file the
     /// build left out still needs one: without it, every later build would count that file
     /// as new and write it again.
     #[test]
@@ -13189,19 +13680,17 @@ mod tests {
             &TextFileInclusion::new(vec!["**/*.txt".to_owned()], 1_024),
         );
         let digests = index.content_digests();
-        let entries: Vec<(&str, FileDigest)> = digests
-            .iter()
-            .map(|(path, digest)| (path.as_str(), digest))
-            .collect();
+        let paths: Vec<&str> = digests.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(
-            entries,
-            [
-                ("notes.txt", FileDigest::of(b"plain notes\n")),
-                ("src/deep.rs", FileDigest::of(deep_source().as_bytes())),
-                ("src/lib.rs", FileDigest::of(b"pub fn kept() {}\n")),
-            ],
-            "the text file, the left-out file, and the parsed file each carry their bytes' digest"
+            paths,
+            ["notes.txt", "src/deep.rs", "src/lib.rs"],
+            "the text file, the left-out file, and the parsed file each carry a key"
         );
+        for (path, digest) in digests.iter() {
+            assert_eq!(index.digest(path), Some(digest));
+        }
+        let keys: BTreeSet<FileDigest> = digests.iter().map(|(_, digest)| digest).collect();
+        assert_eq!(keys.len(), 3, "each file carries its own key");
     }
 
     #[test]
@@ -13222,17 +13711,21 @@ mod tests {
         assert_eq!(index.file_count(), 1);
         assert_eq!(index.left_out_file_count(), 1);
         // A request-time capture reads the deep file without parsing it, so the index
-        // keeps that file's digest or every read would see a tree that never settles.
-        let capture = capture_digests(
+        // keeps that file's record or every read would see a tree that never settles.
+        let capture = capture_changes(
             root,
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
+            &index,
         )
         .expect("the capture must read the tree");
-        assert_eq!(capture.fingerprint(), index.digests().fingerprint());
+        assert!(capture.is_current(), "{capture:?}");
         assert_eq!(
-            index.digest(&deep),
-            Some(FileDigest::of(deep_source().as_bytes())),
+            index
+                .held_bytes()
+                .get(&deep)
+                .map(|(bytes, _)| bytes.as_str()),
+            Some(deep_source().as_str()),
             "the left-out file's bytes still resolve an observation"
         );
         assert!(matches!(index.warnings(), [warning]
@@ -13256,8 +13749,10 @@ mod tests {
         assert!(deep.text_file(&lib_path).is_none());
         assert_eq!(deep.left_out_file_count(), 1);
         assert_eq!(
-            deep.digest(&lib_path),
-            Some(FileDigest::of(deep_source().as_bytes()))
+            deep.held_bytes()
+                .get(&lib_path)
+                .map(|(bytes, _)| bytes.as_str()),
+            Some(deep_source().as_str())
         );
         assert!(matches!(deep.warnings(), [warning]
             if warning_matches(warning, &lib_path, errors::syntax::too_deep::SLUG)));
@@ -13272,7 +13767,16 @@ mod tests {
             "the repaired file is held again"
         );
         assert_eq!(repaired.left_out_file_count(), 0);
-        assert_eq!(repaired.digests().fingerprint(), *repaired.fingerprint());
+        assert!(
+            capture_changes(
+                root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &repaired,
+            )
+            .expect("the capture must read the tree")
+            .is_current()
+        );
     }
 
     /// A declaration at the portable-name bound remains valid. Its overbound physical
@@ -13386,16 +13890,20 @@ mod tests {
                         facts.name().len() == rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX
                     })
             })));
-        let capture = capture_digests(
+        let capture = capture_changes(
             root,
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
+            &index,
         )
         .expect("the capture must read the tree");
-        assert_eq!(capture.fingerprint(), index.digests().fingerprint());
+        assert!(capture.is_current(), "{capture:?}");
         assert_eq!(
-            index.digest(&wide),
-            Some(FileDigest::of(wide_source().as_bytes())),
+            index
+                .held_bytes()
+                .get(&wide)
+                .map(|(bytes, _)| bytes.as_str()),
+            Some(wide_source().as_str()),
             "the left-out file's bytes still resolve an observation"
         );
     }
@@ -13426,7 +13934,16 @@ mod tests {
                 .iter()
                 .any(|record| record.identity().is_none())
         );
-        assert_eq!(wide.digests().fingerprint(), *wide.fingerprint());
+        assert!(
+            capture_changes(
+                root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &wide,
+            )
+            .expect("the capture must read the tree")
+            .is_current()
+        );
 
         fs::write(root.join("src/lib.rs"), "pub struct Rift;\n").expect("repaired source");
         let changes = resolved(&wide, root, &["src/lib.rs"]);
@@ -13644,9 +14161,11 @@ mod tests {
                 directory.path(),
                 WorkspaceIndexLimits::default(),
                 &SourceVisibility::default(),
-                &TextFileInclusion::default(),
-                &LanguageFileSelections::default(),
-                last,
+                (
+                    &TextFileInclusion::default(),
+                    &LanguageFileSelections::default(),
+                ),
+                (&index, last),
                 &|| false,
             )
             .expect("visible states")
@@ -13657,32 +14176,28 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("permissions");
         fs::set_permissions(&raw, fs::Permissions::from_mode(0o755)).expect("raw permissions");
         let after = visible(&mut last);
-        assert_eq!(
-            after.get(&raw_path),
-            Some(FileDigest::of_file_state(b"opaque\0bytes", true)),
-        );
+        assert!(after.get(&raw_path).is_some());
         assert_ne!(before.get(&raw_path), after.get(&raw_path));
+        assert_eq!(
+            after.get(&project_path),
+            None,
+            "the index answers for the file it holds"
+        );
 
-        let observed = capture_digests(
+        let observed = capture_changes(
             directory.path(),
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
+            &index,
         )
         .expect("capture");
-        assert_eq!(observed.get(&project_path), after.get(&project_path));
-        assert_ne!(
-            index.digests().get(&project_path),
+        assert_eq!(
             observed.get(&project_path),
+            Some(PathChange::Modified),
             "executable metadata must change captured file state"
         );
 
-        let changes = PathChanges::resolve(
-            observed
-                .iter()
-                .map(|(path, digest)| (path.clone(), Some(FileRecord::Digest(digest)))),
-            |path| index.digests().get(path).map(FileRecord::Digest),
-        );
-        let rebuilt = index.rebuilt(&changes).expect("metadata rebuild");
+        let rebuilt = index.rebuilt(observed.changes()).expect("metadata rebuild");
         assert!(
             rebuilt
                 .text_file(&project_path)
@@ -14039,16 +14554,17 @@ mod tests {
         fs::write(root.join("src/invalid.rs"), [0xff]).expect("invalid UTF-8 source");
 
         let index = indexed(root, &TextFileInclusion::default());
-        let captured = WorkspaceFingerprint::capture(
+        let captured = capture_changes(
             root,
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
+            &index,
         )
         .expect("a request-time capture must not fail over the same invalid file");
-        assert_eq!(
-            index.fingerprint(),
-            &captured,
-            "the index and a request-time capture omit the same invalid file and still agree"
+        assert!(
+            captured.is_current(),
+            "the index and a request-time capture omit the same invalid file and still agree: \
+             {captured:?}"
         );
     }
 
@@ -14122,31 +14638,48 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let limits = WorkspaceIndexLimits::default();
         let visibility = SourceVisibility::default();
-        let empty = WorkspaceFingerprint::capture(directory.path(), limits, &visibility)
-            .expect("fingerprint of an empty workspace");
-
-        fs::write(directory.path().join("readme.txt"), "first").expect("text file");
-        let appeared = WorkspaceFingerprint::capture(directory.path(), limits, &visibility)
-            .expect("fingerprint after the text file appears");
-        assert_ne!(
-            empty, appeared,
-            "a newly appeared text file must change the fingerprint"
+        let empty = indexed(directory.path(), &TextFileInclusion::default());
+        assert!(
+            capture_changes(directory.path(), limits, &visibility, &empty)
+                .expect("capture of an empty workspace")
+                .is_current()
         );
 
+        let path = ProjectPath::new("readme.txt").expect("fixture path");
+        fs::write(directory.path().join("readme.txt"), "first").expect("text file");
+        let appeared = capture_changes(directory.path(), limits, &visibility, &empty)
+            .expect("capture after the text file appears");
+        assert_eq!(
+            appeared.get(&path),
+            Some(PathChange::Added),
+            "a newly appeared text file must be captured as added"
+        );
+        let first = empty
+            .rebuilt(appeared.changes())
+            .expect("the added file publishes");
+
         fs::write(directory.path().join("readme.txt"), "second").expect("edited text file");
-        let edited = WorkspaceFingerprint::capture(directory.path(), limits, &visibility)
-            .expect("fingerprint after the text file's bytes change");
-        assert_ne!(
-            appeared, edited,
-            "an edited text file's bytes must change the fingerprint"
+        let edited = capture_changes(directory.path(), limits, &visibility, &first)
+            .expect("capture after the text file's bytes change");
+        assert_eq!(
+            edited.get(&path),
+            Some(PathChange::Modified),
+            "an edited text file's bytes must be captured as modified"
         );
 
         fs::remove_file(directory.path().join("readme.txt")).expect("remove text file");
-        let removed = WorkspaceFingerprint::capture(directory.path(), limits, &visibility)
-            .expect("fingerprint after the text file disappears");
+        let removed = capture_changes(directory.path(), limits, &visibility, &first)
+            .expect("capture after the text file disappears");
         assert_eq!(
-            empty, removed,
-            "removing the text file must restore the original fingerprint"
+            removed.get(&path),
+            Some(PathChange::Removed),
+            "removing the text file must be captured as removed"
+        );
+        assert!(
+            capture_changes(directory.path(), limits, &visibility, &empty)
+                .expect("capture against the empty publication")
+                .is_current(),
+            "removing the text file restores the tree the empty publication answers for"
         );
     }
 
@@ -14312,6 +14845,13 @@ mod tests {
             Path::new("big.md"),
             limits,
             &mut workspace_bytes,
+            (
+                FileIdentity::Blob {
+                    id: rift_core::GitBlobId::from_bytes([0; 20]),
+                    length: 5,
+                },
+                false,
+            ),
         )
         .expect_err(
             "6 already-counted bytes plus 5 more must cross a ten-byte bound without overflowing",
@@ -14352,7 +14892,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_visible_digests_refuse_a_file_the_process_cannot_read() {
+    fn test_visible_digests_key_a_file_the_process_cannot_read_by_its_stat() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().expect("workspace");
         fs::write(directory.path().join("kept.txt"), "kept\n").expect("readable file");
@@ -14360,21 +14900,23 @@ mod tests {
         fs::write(&sealed, "sealed\n").expect("sealed file");
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000))
             .expect("fixture permissions set");
-        let policy = WorkspaceSourcePolicy::build(
+        let mut policy = WorkspaceSourcePolicy::build(
             directory.path(),
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
             &TextFileInclusion::default(),
         )
         .expect("source policy");
+        policy.status_change_time = StatusChangeTime::Verified;
         let outcome = policy.visible_digests();
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o644))
             .expect("fixture permissions restore");
-        let error = outcome.expect_err("a read this process cannot make fails the capture");
-        assert_eq!(error.slug(), errors::index::workspace_filesystem::SLUG);
+        let digests = outcome.expect("a visible key reads metadata alone");
         assert!(
-            error_path(&error).is_some_and(|path| path.ends_with("sealed.txt")),
-            "the refusal names the unreadable file: {error}"
+            digests
+                .get(&ProjectPath::new("sealed.txt").expect("sealed path"))
+                .is_some(),
+            "the unreadable file is keyed by its stat"
         );
     }
 
@@ -14526,6 +15068,13 @@ mod tests {
             Path::new("invalid.txt"),
             limits,
             &mut workspace_bytes,
+            (
+                FileIdentity::Blob {
+                    id: rift_core::GitBlobId::from_bytes([0; 20]),
+                    length: 2,
+                },
+                false,
+            ),
         )
         .expect_err("invalid UTF-8 bytes refuse rather than indexing empty content");
         assert_eq!(error.slug(), errors::index::workspace_invalid_source::SLUG);
@@ -14634,7 +15183,7 @@ mod tests {
                 .identity(),
             Some(&identity)
         );
-        assert_eq!(primary.fingerprint, named.fingerprint);
+        assert_eq!(primary.held_bytes(), named.held_bytes());
         let rebuilt = named
             .rebuilt(&PathChanges::default())
             .expect("incremental publication");
@@ -14793,7 +15342,7 @@ mod tests {
             Some(&first.semantics),
         )
         .expect("empty source directory publication");
-        assert_eq!(first.fingerprint, second.fingerprint);
+        assert_eq!(first.text_files, second.text_files);
         assert_ne!(
             first.semantics.graph().source_revision(),
             second.semantics.graph().source_revision()
@@ -15388,7 +15937,7 @@ mod tests {
             after.identity().map(SymbolId::as_str),
             Some(expected("compass").as_str())
         );
-        assert_ne!(first.fingerprint, second.fingerprint);
+        assert_ne!(first.text_files, second.text_files);
         assert_eq!(
             first.files.values().next().expect("first file").source(),
             second.files.values().next().expect("current file").source()
@@ -15948,41 +16497,13 @@ mod tests {
     }
 
     #[test]
-    fn captured_framework_digest_preserves_request_fingerprint_and_semantic_owner_context() {
+    fn captured_semantic_revision_keeps_the_owner_root_and_revision_apart() {
         let root = tempfile::tempdir().expect("workspace");
-        fs::create_dir(root.path().join("src")).expect("source directory");
-        let source = declaring_file("src/lib.rs", 1);
-        fs::write(root.path().join("src/lib.rs"), source.content()).expect("source bytes");
-        let metadata = "[package]\nname='beacon'\nversion='1.0.0'";
-        fs::write(root.path().join("Cargo.toml"), metadata).expect("metadata bytes");
-        let mut contents = captured_rust_contents(root.path(), metadata);
-        let lock = TextSourceFile::from_content(
-            ProjectPath::new("package-lock.json").expect("captured metadata path"),
-            "{\"lockfileVersion\":3,\"packages\":{}}".to_owned(),
-        );
-        fs::write(root.path().join("package-lock.json"), lock.content()).expect("lock bytes");
-        contents
-            .framework_sources
-            .insert(lock.path().clone(), Arc::new(lock));
-        let fingerprint = WorkspaceFingerprint::from_files(
-            &contents.files,
-            &contents.text_files,
-            &contents.framework_sources,
-            &contents.left_out,
-        );
-        assert_eq!(
-            fingerprint,
-            WorkspaceFingerprint::capture(
-                root.path(),
-                WorkspaceIndexLimits::default(),
-                &SourceVisibility::default(),
-            )
-            .expect("request capture")
-        );
-        let primary = captured_semantic_revision(&fingerprint, root.path(), &SymbolOwner::Local)
+        let revision = (IndexLineage::detached().next().expect("serial"), 0);
+        let primary = captured_semantic_revision(revision, root.path(), &SymbolOwner::Local)
             .expect("primary context");
         let named = captured_semantic_revision(
-            &fingerprint,
+            revision,
             root.path(),
             &SymbolOwner::NamedLocal {
                 name: "cloud".to_owned(),
@@ -15990,7 +16511,7 @@ mod tests {
         )
         .expect("named context");
         let profile = captured_semantic_revision(
-            &fingerprint,
+            revision,
             root.path(),
             &SymbolOwner::ProfileLocal {
                 name: "cloud".to_owned(),
@@ -15998,7 +16519,7 @@ mod tests {
         )
         .expect("profile context");
         let named_profile = captured_semantic_revision(
-            &fingerprint,
+            revision,
             root.path(),
             &SymbolOwner::NamedProfileLocal {
                 project: "cloud".to_owned(),
@@ -16014,20 +16535,24 @@ mod tests {
         }
         assert_ne!(
             primary,
+            captured_semantic_revision(revision, &root.path().join("other"), &SymbolOwner::Local,)
+                .expect("different fixed root")
+        );
+        assert_ne!(
+            primary,
+            captured_semantic_revision((revision.0, 1), root.path(), &SymbolOwner::Local)
+                .expect("next admission pass"),
+            "each admission pass derives its own revision"
+        );
+        assert_ne!(
+            primary,
             captured_semantic_revision(
-                &fingerprint,
-                &root.path().join("other"),
+                (revision.0.successor(), 0),
+                root.path(),
                 &SymbolOwner::Local,
             )
-            .expect("different fixed root")
+            .expect("next tree revision"),
         );
-        let without_framework = WorkspaceFingerprint::from_files(
-            &contents.files,
-            &contents.text_files,
-            &BTreeMap::new(),
-            &contents.left_out,
-        );
-        assert_ne!(fingerprint, without_framework);
     }
 
     #[test]
@@ -16038,19 +16563,6 @@ mod tests {
         let path = ProjectPath::new("Cargo.toml").expect("metadata path");
         let same = Arc::clone(contents.text_files.get(&path).expect("captured metadata"));
         contents.framework_sources.insert(path.clone(), same);
-        let without_duplicate = WorkspaceFingerprint::from_files(
-            &contents.files,
-            &contents.text_files,
-            &BTreeMap::new(),
-            &contents.left_out,
-        );
-        let with_duplicate = WorkspaceFingerprint::from_files(
-            &contents.files,
-            &contents.text_files,
-            &contents.framework_sources,
-            &contents.left_out,
-        );
-        assert_eq!(without_duplicate, with_duplicate);
         validate_captured_source_bytes(&contents).expect("same captured bytes");
         contents.framework_sources.insert(
             path.clone(),
@@ -16366,9 +16878,10 @@ mod tests {
         );
     }
 
-    /// Captures `root` under the default policies, reusing what `last` recorded.
-    fn captured_after(root: &Path, last: &LastCapture) -> (WorkspaceDigests, LastCapture) {
-        capture_digests_with_languages(
+    /// Captures `root` under the default policies against [`empty_publication`], reusing
+    /// what `last` recorded.
+    fn captured_after(root: &Path, last: &LastCapture) -> (TreeCapture, LastCapture) {
+        captured_files_with_languages(
             root,
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
@@ -16379,17 +16892,48 @@ mod tests {
         .expect("the capture must read the tree")
     }
 
+    /// Captures `root` under the default policies against `published`, reusing what `last`
+    /// recorded.
+    fn captured_against(
+        root: &Path,
+        published: &WorkspaceIndex,
+        last: &LastCapture,
+    ) -> (TreeCapture, LastCapture) {
+        capture_changes_with_languages(
+            root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            (
+                &TextFileInclusion::default(),
+                &LanguageFileSelections::default(),
+            ),
+            published,
+            last,
+        )
+        .expect("the capture must read the tree")
+    }
+
     /// Whether `root` lacks a verified status change time, after checking that the retained
-    /// selection then asks for discovery: such a selection test has nothing further to prove.
+    /// selection then asks for discovery: such a selection test has nothing further to prove,
+    /// and says so before it returns.
     fn selection_needs_discovery(root: &Path, last: &LastCapture) -> bool {
         if crate::capture::supports_stat_reuse(root) {
             return false;
         }
         assert!(
-            last.recapture_selected_cancellable(root, WorkspaceIndexLimits::default(), &|| false)
-                .expect("metadata capture")
-                .is_none(),
+            last.recapture_selected_cancellable(
+                root,
+                WorkspaceIndexLimits::default(),
+                empty_publication(),
+                &|| false,
+            )
+            .expect("metadata capture")
+            .is_none(),
             "selection reuse needs a verified status change time"
+        );
+        eprintln!(
+            "skipped: {} has no verified status change time, so the selection always asks for discovery",
+            root.display()
         );
         true
     }
@@ -16424,7 +16968,12 @@ mod tests {
             .expect("validated source path");
         assert!(last.project_path(&root.join("src"), &source).is_none());
         let (same, next) = last
-            .recapture_selected_cancellable(&root, WorkspaceIndexLimits::default(), &|| false)
+            .recapture_selected_cancellable(
+                &root,
+                WorkspaceIndexLimits::default(),
+                empty_publication(),
+                &|| false,
+            )
             .expect("metadata capture")
             .expect("selection retained");
         assert_eq!(same, first);
@@ -16437,7 +16986,12 @@ mod tests {
 
         fs::write(&source, "pub fn changed_source() {}\n").expect("source edit");
         let (edited, next) = next
-            .recapture_selected_cancellable(&root, WorkspaceIndexLimits::default(), &|| false)
+            .recapture_selected_cancellable(
+                &root,
+                WorkspaceIndexLimits::default(),
+                empty_publication(),
+                &|| false,
+            )
             .expect("changed metadata")
             .expect("same selected paths");
         assert_eq!(next.read_paths(), 1);
@@ -16446,15 +17000,169 @@ mod tests {
 
         fs::remove_file(&source).expect("remove selected source");
         assert!(
-            next.recapture_selected_cancellable(&root, WorkspaceIndexLimits::default(), &|| false)
-                .expect("removed path requests discovery")
-                .is_none()
+            next.recapture_selected_cancellable(
+                &root,
+                WorkspaceIndexLimits::default(),
+                empty_publication(),
+                &|| false
+            )
+            .expect("removed path requests discovery")
+            .is_none()
         );
         let smaller = WorkspaceIndexLimits::new(1, 1024, 4096, 4, 10).expect("smaller bounds");
         assert!(
-            next.recapture_selected_cancellable(&root, smaller, &|| false)
+            next.recapture_selected_cancellable(&root, smaller, empty_publication(), &|| false)
                 .expect("new limits request discovery")
                 .is_none()
+        );
+    }
+
+    fn completed_capture_seed(root: &Path) -> (WorkspaceIndex, LastCapture) {
+        let limits = WorkspaceIndexLimits::default();
+        let visibility = SourceVisibility::default();
+        let cancelled = || false;
+        let mut preparation = WorkspaceIndexPreparation::new(
+            root,
+            limits,
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation");
+        let total = preparation
+            .discover(&visibility, &cancelled)
+            .expect("discovery");
+        let empty = preparation.empty_snapshot().expect("empty index");
+        let (_, mut partial) = preparation
+            .capture_prepared_paths(&empty, &LastCapture::default(), &cancelled)
+            .expect("partial capture");
+        assert!(
+            preparation
+                .retain_complete_capture_selection(&visibility, &mut partial, &cancelled)
+                .expect("match partial discovery")
+        );
+        assert!(
+            partial
+                .recapture_selected_cancellable(root, limits, &empty, &cancelled)
+                .expect("partial selection check")
+                .is_none()
+        );
+        let index = preparation
+            .advance_to(total, &cancelled)
+            .expect("complete index");
+        let (verified, mut seeded) = preparation
+            .capture_prepared_paths(&index, &LastCapture::default(), &cancelled)
+            .expect("final physical capture");
+        assert!(verified.is_current(), "{verified:?}");
+        let cancelled_error = preparation
+            .retain_complete_capture_selection(&visibility, &mut seeded, &|| true)
+            .expect_err("cancelled selection verification");
+        assert_eq!(
+            cancelled_error.slug(),
+            errors::index::workspace_cancelled::SLUG
+        );
+        assert!(
+            seeded
+                .recapture_selected_cancellable(root, limits, &index, &cancelled)
+                .expect("unseeded selection check")
+                .is_none()
+        );
+        assert!(
+            preparation
+                .retain_complete_capture_selection(&visibility, &mut seeded, &cancelled)
+                .expect("same complete discovery")
+        );
+        (index, seeded)
+    }
+
+    #[test]
+    fn completed_preparation_seeds_the_first_capture_and_detects_silent_changes() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path().canonicalize().expect("canonical root");
+        let source = root.join("index.ts");
+        let source_path = ProjectPath::new("index.ts").expect("path");
+        let ignore = root.join(".gitignore");
+        let delayed = root.join("candidate.ts");
+        let delayed_path = ProjectPath::new("candidate.ts").expect("path");
+        let original = "export { leaf } from './candidate.js';\n";
+        fs::write(&source, original).expect("initial source");
+        fs::write(&ignore, "").expect("initial ignore policy");
+        advance_capture_clock(&root, &[root.clone(), source.clone(), ignore.clone()]);
+        let (index, seeded) = completed_capture_seed(&root);
+        let limits = WorkspaceIndexLimits::default();
+        let cancelled = || false;
+        if selection_needs_discovery(&root, &seeded) {
+            return;
+        }
+        let (same, unchanged) = seeded
+            .recapture_selected_cancellable(&root, limits, &index, &cancelled)
+            .expect("first request metadata")
+            .expect("builder selection retained");
+        assert!(same.is_current(), "{same:?}");
+        assert_eq!(unchanged.read_paths(), 0);
+
+        fs::write(&source, original.replace("leaf", "twig")).expect("silent existing-file edit");
+        let (changed, changed_capture) = seeded
+            .recapture_selected_cancellable(&root, limits, &index, &cancelled)
+            .expect("changed capture")
+            .expect("file edit keeps selection");
+        assert_eq!(changed_capture.read_paths(), 1);
+        assert_eq!(changed.get(&source_path), Some(PathChange::Modified));
+        assert_eq!(
+            changed.changes(),
+            captured_against(&root, &index, &LastCapture::default())
+                .0
+                .changes()
+        );
+        fs::write(&source, original).expect("restore source bytes");
+        let (restored, _) = seeded
+            .recapture_selected_cancellable(&root, limits, &index, &cancelled)
+            .expect("restored capture")
+            .expect("restore keeps selection");
+        assert!(restored.is_current(), "{restored:?}");
+        assert_eq!(
+            index
+                .held_bytes()
+                .get(&source_path)
+                .map(|(bytes, _)| bytes.as_str()),
+            Some(original),
+            "held index stays exact"
+        );
+
+        fs::write(&delayed, "export function leaf() {}\n")
+            .expect("silent earlier module candidate");
+        assert!(
+            seeded
+                .recapture_selected_cancellable(&root, limits, &index, &cancelled)
+                .expect("recheck directory metadata")
+                .is_none()
+        );
+        let (added, rediscovered) = captured_against(&root, &index, &seeded);
+        assert_eq!(
+            added.changes(),
+            captured_against(&root, &index, &LastCapture::default())
+                .0
+                .changes()
+        );
+        assert_eq!(added.get(&delayed_path), Some(PathChange::Added));
+        fs::write(&ignore, "candidate.ts\n").expect("silent policy edit");
+        assert!(
+            rediscovered
+                .recapture_selected_cancellable(&root, limits, &index, &cancelled)
+                .expect("recheck ignore metadata")
+                .is_none()
+        );
+        assert_eq!(
+            captured_against(&root, &index, &rediscovered).0.changes(),
+            captured_against(&root, &index, &LastCapture::default())
+                .0
+                .changes()
+        );
+        fs::remove_file(&delayed).expect("remove late candidate");
+        fs::write(&ignore, "").expect("restore ignore input");
+        assert!(
+            captured_against(&root, &index, &LastCapture::default())
+                .0
+                .is_current()
         );
     }
 
@@ -16471,9 +17179,14 @@ mod tests {
         fs::create_dir(&root).expect("replacement root");
         fs::write(root.join("lib.rs"), "pub fn replacement() {}\n").expect("replacement source");
         assert!(
-            last.recapture_selected_cancellable(&root, WorkspaceIndexLimits::default(), &|| false)
-                .expect("new root requests discovery")
-                .is_none()
+            last.recapture_selected_cancellable(
+                &root,
+                WorkspaceIndexLimits::default(),
+                empty_publication(),
+                &|| false
+            )
+            .expect("new root requests discovery")
+            .is_none()
         );
         let (cold, _) = captured_after(&root, &last);
         assert_ne!(first, cold);
@@ -16501,15 +17214,25 @@ mod tests {
                 .is_some()
         );
         assert!(
-            last.recapture_selected_cancellable(&root, WorkspaceIndexLimits::default(), &|| false)
-                .expect("unchanged selection")
-                .is_some()
+            last.recapture_selected_cancellable(
+                &root,
+                WorkspaceIndexLimits::default(),
+                empty_publication(),
+                &|| false
+            )
+            .expect("unchanged selection")
+            .is_some()
         );
         fs::write(exclude, "lib.rs\n").expect("changed nested excludes");
         assert!(
-            last.recapture_selected_cancellable(&root, WorkspaceIndexLimits::default(), &|| false)
-                .expect("changed policy")
-                .is_none()
+            last.recapture_selected_cancellable(
+                &root,
+                WorkspaceIndexLimits::default(),
+                empty_publication(),
+                &|| false
+            )
+            .expect("changed policy")
+            .is_none()
         );
         let (cold, _) = captured_after(&root, &last);
         assert!(
@@ -16538,15 +17261,25 @@ mod tests {
                 .is_some()
         );
         assert!(
-            last.recapture_selected_cancellable(&root, WorkspaceIndexLimits::default(), &|| false)
-                .expect("unchanged selection")
-                .is_some()
+            last.recapture_selected_cancellable(
+                &root,
+                WorkspaceIndexLimits::default(),
+                empty_publication(),
+                &|| false
+            )
+            .expect("unchanged selection")
+            .is_some()
         );
         fs::write(policy.path(), "lib.rs\n").expect("changed linked policy");
         assert!(
-            last.recapture_selected_cancellable(&root, WorkspaceIndexLimits::default(), &|| false)
-                .expect("changed policy")
-                .is_none()
+            last.recapture_selected_cancellable(
+                &root,
+                WorkspaceIndexLimits::default(),
+                empty_publication(),
+                &|| false
+            )
+            .expect("changed policy")
+            .is_none()
         );
         let (cold, _) = captured_after(&root, &last);
         assert!(
@@ -16638,6 +17371,100 @@ mod tests {
     }
 
     #[test]
+    fn a_file_no_record_holds_is_keyed_by_content_where_a_stat_does_not_name_its_bytes() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path().canonicalize().expect("canonical root");
+        let path = root.join("opaque.bin");
+        fs::write(&path, b"first bytes!").expect("fixture bytes");
+        let policy = WorkspaceSourcePolicy::build(
+            &root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("the fixture policy must compile");
+        let stat = || {
+            policy
+                .visible_stat(&path)
+                .expect("stat")
+                .expect("visible file")
+        };
+        let key = |status| {
+            policy
+                .unheld_key(&path, stat(), true, status)
+                .expect("key")
+                .expect("visible file")
+        };
+        let before = stat();
+        let content = key(StatusChangeTime::Unverified);
+        assert_eq!(content, content_key(b"first bytes!", before, true));
+        assert_eq!(
+            key(StatusChangeTime::Verified),
+            stat_key(before, true),
+            "a verified status change time needs no read"
+        );
+        // A rewrite of the same length that restores the modification time is all a
+        // platform without a status change time shows of an edit.
+        rewrite(
+            &path,
+            b"other bytes!",
+            before.modified.expect("modification time"),
+        );
+        let after = stat();
+        assert_eq!(
+            (after.length, after.modified),
+            (before.length, before.modified)
+        );
+        assert_ne!(key(StatusChangeTime::Unverified), content);
+        assert_eq!(
+            key(StatusChangeTime::Unverified),
+            content_key(b"other bytes!", after, true)
+        );
+        fs::remove_file(&path).expect("remove fixture");
+        assert_eq!(
+            policy
+                .unheld_key(&path, after, true, StatusChangeTime::Unverified)
+                .expect("key"),
+            None
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_visible_capture_refuses_a_symbolic_link_that_replaced_a_file() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        let path = root.join("opaque.bin");
+        let replacement = root.join("replacement.bin");
+        fs::write(&path, "original").expect("visible file");
+        fs::write(&replacement, "replacement").expect("replacement");
+        let policy = WorkspaceSourcePolicy::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("source policy");
+        let stat = policy.visible_stat(&path).expect("stat").expect("file");
+        fs::remove_file(&path).expect("remove original file");
+        std::os::unix::fs::symlink(&replacement, &path).expect("replace with symbolic link");
+        let error = policy
+            .unheld_key(&path, stat, true, StatusChangeTime::Unverified)
+            .expect_err("the observed file changed before opening it");
+        assert_eq!(
+            error.slug(),
+            errors::index::workspace_changed_during_capture::SLUG
+        );
+        assert_eq!(
+            std::error::Error::source(&error)
+                .and_then(|error| error.downcast_ref::<std::io::Error>())
+                .and_then(std::io::Error::raw_os_error),
+            Some(nix::errno::Errno::ELOOP as i32),
+            "opening the symbolic link failed before reading it"
+        );
+    }
+
+    #[test]
     fn visible_capture_reuses_selected_reads_and_retains_refused_raw_bytes() {
         visible_capture_reuses_selected_reads_from(&LastCapture::default);
     }
@@ -16667,9 +17494,8 @@ mod tests {
                 root,
                 limits,
                 &SourceVisibility::default(),
-                &text,
-                &LanguageFileSelections::default(),
-                last,
+                (&text, &LanguageFileSelections::default()),
+                (empty_publication(), last),
                 &|| false,
             )
             .expect("bounded visible capture")
@@ -16681,22 +17507,20 @@ mod tests {
                 .map(|(path, _)| root.join(path))
                 .collect::<Vec<_>>(),
         );
+        let selected = entries.len() - 1;
         let (indexed, visible, last) = capture(&start());
+        assert_eq!(last.read_paths(), selected, "selected files are read once");
         assert_eq!(
-            last.read_paths(),
-            entries.len(),
-            "selected files are not read twice"
-        );
-        assert_eq!(
-            indexed.iter().count(),
+            indexed.changes().len(),
             1,
             "only valid selected source is indexed"
         );
-        for (path, bytes) in entries {
-            assert_eq!(
-                visible.get(&ProjectPath::new(path).expect("path")),
-                Some(FileDigest::of(bytes)),
-                "raw content includes refused and unclassified files",
+        for (path, _) in entries {
+            assert!(
+                visible
+                    .get(&ProjectPath::new(path).expect("path"))
+                    .is_some(),
+                "visible keys include refused and unclassified files",
             );
         }
         let (again_indexed, again_visible, next) = capture(&last);
@@ -16707,7 +17531,7 @@ mod tests {
             if start().boundary_at(root).is_some() {
                 0
             } else {
-                entries.len()
+                selected
             },
             "unchanged raw content uses the original stat proof, otherwise a full read"
         );
@@ -16723,8 +17547,35 @@ mod tests {
             "restored modification time does not hide raw edits"
         );
         assert_ne!(changed, visible);
-        let (_, cold, _) = capture(&LastCapture::default());
+        let (_, cold, _) = capture(&start());
         assert_eq!(changed, cold, "stat reuse equals a fresh raw read");
+        if start().status_change_time_at(root) == StatusChangeTime::Unverified {
+            let binary_stat = FileStat::of(&fs::metadata(&binary).expect("binary stat"));
+            assert_eq!(
+                changed.get(&ProjectPath::new("binary.rs").expect("path")),
+                Some(content_key(b"changed\0raw!", binary_stat, true)),
+                "selected files use the bytes already read"
+            );
+            let policy =
+                WorkspaceSourcePolicy::build(root, limits, &SourceVisibility::default(), &text)
+                    .expect("source policy");
+            let opaque = root.join("opaque.bin");
+            let modified = fs::metadata(&opaque)
+                .expect("opaque stat")
+                .modified()
+                .expect("mtime");
+            rewrite(&opaque, b"unclassified edits", modified);
+            let (_, edited, _) = capture(&reused);
+            let path = ProjectPath::new("opaque.bin").expect("path");
+            let opaque_record = policy.visible_stat(&opaque).expect("stat").expect("file");
+            assert_ne!(edited.get(&path), changed.get(&path));
+            assert_eq!(
+                edited.get(&path),
+                policy
+                    .unheld_key(&opaque, opaque_record, true, StatusChangeTime::Unverified)
+                    .expect("key")
+            );
+        }
     }
 
     #[test]
@@ -16740,9 +17591,8 @@ mod tests {
                 root,
                 limits,
                 &SourceVisibility::default(),
-                &text,
-                &LanguageFileSelections::default(),
-                &LastCapture::default(),
+                (&text, &LanguageFileSelections::default()),
+                (empty_publication(), &LastCapture::default()),
                 cancelled,
             )
         };
@@ -16754,15 +17604,15 @@ mod tests {
         assert_eq!(error.slug(), errors::index::workspace_too_many_files::SLUG);
         let (indexed, visible, _) = capture(limits(2, 4, 7), &|| false)
             .expect("unindexed raw bytes do not count against the indexed source budget");
-        assert!(indexed.is_empty());
+        assert!(indexed.is_current());
         assert_eq!(visible.iter().count(), 2);
         let (_, visible, last) =
             capture(limits(2, 3, 8), &|| false).expect("oversized files left out");
         assert!(
             visible.is_empty(),
-            "no digest describes truncated raw bytes"
+            "no key describes a file past the per-file bound"
         );
-        assert_eq!(last.read_paths(), 2);
+        assert_eq!(last.read_paths(), 0, "no selected file is read");
         let error = capture(limits(2, 4, 8), &|| true).expect_err("cancelled capture");
         assert_eq!(error.slug(), errors::index::workspace_cancelled::SLUG);
         for (path, bytes) in [("a.rs", b"// a"), ("b.rs", b"// b")] {
@@ -16776,7 +17626,7 @@ mod tests {
         );
         let (indexed, visible, _) = capture(limits(4, 4, 8), &|| false)
             .expect("source at its bound and raw bytes beyond it remain admitted");
-        assert_eq!(indexed.iter().count(), 2);
+        assert_eq!(indexed.changes().len(), 2);
         assert_eq!(visible.iter().count(), 4);
     }
 
@@ -16796,7 +17646,7 @@ mod tests {
             next.read_paths() <= 2,
             "a proved boundary reuses both files; unavailable timestamp proof reads both"
         );
-        assert_eq!(second.fingerprint(), first.fingerprint());
+        assert_eq!(second, first);
         let (_, again) = captured_after(root, &next);
         assert!(
             again.read_paths() <= 2,
@@ -16818,7 +17668,11 @@ mod tests {
         fs::write(&upper, "pub fn upper() {}\n").expect("upper-case source");
 
         let (first, first_capture) = captured_after(root, &LastCapture::default());
-        assert_eq!(first.len(), 1, "first capture records one source path");
+        assert_eq!(
+            first.changes().len(),
+            1,
+            "first capture records one source path"
+        );
         assert_eq!(first_capture.read_paths(), 1, "first capture reads source");
 
         fs::write(&lower, "pub fn lower() {}\n").expect("lower-case source");
@@ -16827,7 +17681,7 @@ mod tests {
         let paths_are_distinct = upper_identity != lower_identity;
         let (both_spellings, both_capture) = captured_after(root, &first_capture);
         assert_eq!(
-            both_spellings.len(),
+            both_spellings.changes().len(),
             if paths_are_distinct { 2 } else { 1 },
             "capture follows filesystem path identity for case-distinct names"
         );
@@ -16847,6 +17701,7 @@ mod tests {
         } else {
             assert!(
                 both_spellings
+                    .changes()
                     .iter()
                     .all(|(path, _)| { matches!(path.as_str(), "src/Case.rs" | "src/case.rs") }),
                 "case-insensitive filesystem records one spelling of shared path"
@@ -16865,7 +17720,11 @@ mod tests {
         fs::write(&lower, "pub fn renamed() {}\n").expect("write renamed source");
 
         let (renamed, renamed_capture) = captured_after(root, &both_capture);
-        assert_eq!(renamed.len(), 1, "renamed tree contains one source path");
+        assert_eq!(
+            renamed.changes().len(),
+            1,
+            "renamed tree contains one source path"
+        );
         assert!(
             renamed
                 .get(&ProjectPath::new("src/Case.rs").expect("upper project path"))
@@ -16887,9 +17746,10 @@ mod tests {
             &TextFileInclusion::default(),
         )
         .expect("cold build after case-only rename");
-        assert_eq!(
-            renamed,
-            cold.digests(),
+        assert!(
+            captured_against(root, &cold, &LastCapture::default())
+                .0
+                .is_current(),
             "incremental capture matches cold build after case-only rename"
         );
     }
@@ -16908,7 +17768,7 @@ mod tests {
                 last.read_paths(),
                 "unsupported filesystem type uses full reads on every capture"
             );
-            assert_eq!(second.fingerprint(), first.fingerprint());
+            assert_eq!(second, first);
             return;
         }
         advance_capture_clock(root, &paths);
@@ -16923,16 +17783,16 @@ mod tests {
         assert_eq!(
             next.read_paths(),
             0,
-            "strictly older files reuse captured digests"
+            "strictly older files reuse captured verdicts"
         );
-        assert_eq!(second.fingerprint(), first.fingerprint());
+        assert_eq!(second, first);
     }
 
     #[test]
     fn test_capture_does_not_recreate_a_removed_root() {
         let parent = tempfile::tempdir().expect("parent directory");
         let root = parent.path().join("removed");
-        let error = capture_digests(
+        let error = captured_files(
             &root,
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
@@ -16984,7 +17844,7 @@ mod tests {
                 next.read_paths()
             )
         );
-        assert_eq!(second.fingerprint(), first.fingerprint());
+        assert_eq!(second, first);
     }
 
     /// A request-time capture refuses a language selection the build refuses, before it
@@ -16998,7 +17858,7 @@ mod tests {
             rift_protocol::configuration::LanguageConfiguration::default(),
         );
         let languages = LanguageFileSelections::from(&configuration);
-        let error = capture_digests_with_languages(
+        let error = captured_files_with_languages(
             directory.path(),
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
@@ -17025,7 +17885,7 @@ mod tests {
         let locked = root.join("locked");
         fs::create_dir(&locked).expect("locked directory");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("remove read");
-        let outcome = capture_digests_with_languages(
+        let outcome = captured_files_with_languages(
             &root,
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
@@ -17051,7 +17911,7 @@ mod tests {
         let sealed = root.join("sealed.txt");
         fs::write(&sealed, "sealed\n").expect("sealed file");
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).expect("remove read");
-        let outcome = capture_digests_with_languages(
+        let outcome = captured_files_with_languages(
             &root,
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
@@ -17065,12 +17925,11 @@ mod tests {
         assert_eq!(error_path(&error), Some(sealed.clone()));
     }
 
-    /// A visible capture reads the files no language or text rule selects, so one the
-    /// process cannot read fails it, naming the file, while the indexed capture never
-    /// opens that file.
+    /// An indexed capture never opens a file no language or text rule selects. A visible
+    /// capture can key that file without opening it when the status change time is verified.
     #[cfg(unix)]
     #[test]
-    fn test_visible_capture_refuses_an_unselected_file_the_process_cannot_read() {
+    fn test_visible_capture_keys_an_unselected_file_the_process_cannot_read() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let (directory, _) = two_file_workspace();
@@ -17082,23 +17941,25 @@ mod tests {
         let visibility = SourceVisibility::default();
         let text = TextFileInclusion::new(vec!["**/*.txt".to_owned()], 1_024);
         let languages = LanguageFileSelections::default();
-        let last = LastCapture::default();
+        let last = LastCapture::with_status_change_time(StatusChangeTime::Verified);
         let indexed =
-            capture_digests_with_languages(&root, limits, &visibility, &text, &languages, &last);
+            captured_files_with_languages(&root, limits, &visibility, &text, &languages, &last);
         let visible = capture_visible_digests_with_languages_cancellable(
             &root,
             limits,
             &visibility,
-            &text,
-            &languages,
-            &last,
+            (&text, &languages),
+            (empty_publication(), &last),
             &|| false,
         );
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o644)).expect("restore read");
         indexed.expect("the indexed capture never opens an unselected file");
-        let error = visible.expect_err("a read this process cannot make fails the visible capture");
-        assert_eq!(error.slug(), errors::index::workspace_filesystem::SLUG);
-        assert_eq!(error_path(&error), Some(sealed.clone()));
+        let (_, visible, _) = visible.expect("an unselected file is keyed by its stat alone");
+        assert!(
+            visible
+                .get(&ProjectPath::new("sealed.bin").expect("sealed path"))
+                .is_some()
+        );
     }
 
     /// Every cancellation check a visible capture makes refuses it as cancelled: the
@@ -17123,9 +17984,8 @@ mod tests {
             root,
             limits,
             &visibility,
-            &text,
-            &languages,
-            &last,
+            (&text, &languages),
+            (empty_publication(), &last),
             &counted,
         )
         .expect("an uncancelled visible capture completes");
@@ -17137,9 +17997,8 @@ mod tests {
                 root,
                 limits,
                 &visibility,
-                &text,
-                &languages,
-                &last,
+                (&text, &languages),
+                (empty_publication(), &last),
                 &cancelled,
             )
             .expect_err("a cancelled visible capture refuses");
@@ -17189,9 +18048,8 @@ mod tests {
             directory.path(),
             limits,
             &visibility,
-            &text,
-            &languages,
-            &last,
+            (&text, &languages),
+            (empty_publication(), &last),
             &counted,
         )
         .expect("an undisturbed visible capture completes");
@@ -17214,9 +18072,8 @@ mod tests {
                 directory.path(),
                 limits,
                 &visibility,
-                &text,
-                &languages,
-                &last,
+                (&text, &languages),
+                (empty_publication(), &last),
                 &removing,
             )
             .unwrap_or_else(|error| {
@@ -17307,12 +18164,11 @@ mod tests {
             matches!(next.read_paths(), 1 | 2),
             "the edited path is read; files without boundary proof use full-read fallback"
         );
-        assert_ne!(second.fingerprint(), first.fingerprint());
+        assert_ne!(second, first);
         let (fresh, _) = captured_after(root, &LastCapture::default());
         assert_eq!(
-            second.fingerprint(),
-            fresh.fingerprint(),
-            "the reused capture folds to what a full read folds to"
+            second, fresh,
+            "the reused capture names what a full read names"
         );
     }
 
@@ -17325,7 +18181,7 @@ mod tests {
             files_max: WorkspaceIndexLimits::default().files_max - 1,
             ..WorkspaceIndexLimits::default()
         };
-        let (_, next) = capture_digests_with_languages(
+        let (_, next) = captured_files_with_languages(
             root,
             limits,
             &SourceVisibility::default(),
@@ -17361,8 +18217,8 @@ mod tests {
                 last.read_paths(),
                 "unsupported filesystem type reads every path after restored-time rewrite"
             );
-            assert_ne!(second.fingerprint(), first.fingerprint());
-            assert_eq!(second.fingerprint(), fresh.fingerprint());
+            assert_ne!(second, first);
+            assert_eq!(second, fresh);
             return;
         }
         let recorded = fs::metadata(&path).expect("recorded stat");
@@ -17398,9 +18254,9 @@ mod tests {
             matches!(next.read_paths(), 1 | 2),
             "the moved status change time reads it; unproved paths use full-read fallback"
         );
-        assert_ne!(second.fingerprint(), first.fingerprint());
+        assert_ne!(second, first);
         let (fresh, _) = captured_after(root, &LastCapture::default());
-        assert_eq!(second.fingerprint(), fresh.fingerprint());
+        assert_eq!(second, fresh);
     }
 
     #[cfg(unix)]
@@ -17443,8 +18299,7 @@ mod tests {
             let (captured, next) = captured_after(root, &last);
             let (fresh, _) = captured_after(root, &LastCapture::default());
             assert_eq!(
-                captured.fingerprint(),
-                fresh.fingerprint(),
+                captured, fresh,
                 "capture after rewrite {index} matches full read"
             );
             if crate::capture::supports_stat_reuse(root) {
@@ -17468,7 +18323,9 @@ mod tests {
         fs::create_dir_all(root.join("src")).expect("source directory");
         fs::write(root.join("src/lib.rs"), "pub fn kept() {}\n").expect("source file");
         fs::write(root.join("notes.txt"), "plain notes\n").expect("text file");
-        let (first, last) = captured_after(&root, &LastCapture::default());
+        let index = indexed(&root, &TextFileInclusion::default());
+        let (first, last) = captured_against(&root, &index, &LastCapture::default());
+        assert!(first.is_current(), "{first:?}");
         let displaced = parent.path().join("displaced");
         fs::rename(&root, &displaced).expect("move captured root aside");
         fs::create_dir(&root).expect("replace root directory");
@@ -17476,13 +18333,16 @@ mod tests {
         fs::write(root.join("src/lib.rs"), "pub fn kept() {}\n").expect("replacement source");
         fs::write(root.join("notes.txt"), "plain notes\n").expect("replacement notes");
 
-        let (second, next) = captured_after(&root, &last);
+        let (second, next) = captured_against(&root, &index, &last);
         assert_eq!(
             next.read_paths(),
             2,
             "a replacement root cannot reuse the displaced root's file records"
         );
-        assert_eq!(second.fingerprint(), first.fingerprint());
+        assert!(
+            second.is_current(),
+            "the replacement root holds the same bytes: {second:?}"
+        );
     }
 
     /// A record whose captures run without a verified status change time, as on Windows.
@@ -17510,9 +18370,14 @@ mod tests {
             "a record keeps the status change time it was captured with"
         );
         assert!(
-            next.recapture_selected_cancellable(root, WorkspaceIndexLimits::default(), &|| false)
-                .expect("metadata capture")
-                .is_none(),
+            next.recapture_selected_cancellable(
+                root,
+                WorkspaceIndexLimits::default(),
+                empty_publication(),
+                &|| false
+            )
+            .expect("metadata capture")
+            .is_none(),
             "selection reuse needs a verified status change time"
         );
     }
@@ -17545,8 +18410,7 @@ mod tests {
             );
             let (fresh, _) = captured_after(root, &LastCapture::default());
             assert_eq!(
-                captured.fingerprint(),
-                fresh.fingerprint(),
+                captured, fresh,
                 "capture after rewrite {index} matches full read"
             );
             last = next;
@@ -17577,8 +18441,7 @@ mod tests {
             );
             let (fresh, _) = captured_after(root, &LastCapture::default());
             assert_eq!(
-                captured.fingerprint(),
-                fresh.fingerprint(),
+                captured, fresh,
                 "capture after rewrite {index} matches a full read"
             );
             last = next;
@@ -17586,33 +18449,41 @@ mod tests {
     }
 
     /// Same-size rewrites that restore an earlier modification time, as Git's racily-clean
-    /// check exercises them: each capture in one chain of records equals a cold build.
+    /// check exercises them: each capture in one chain of records names what a fresh
+    /// capture names, and the publication it moves to holds what a cold build holds.
     fn retained_capture_matches_cold_build_across_restored_rewrites(start: &LastCapture) {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
         let source = root.join("source.rs");
         fs::write(&source, b"fn alpha() {}\n").expect("source");
+        let published = std::cell::RefCell::new(indexed(root, &TextFileInclusion::default()));
         let paired = |last: &LastCapture, case: &str| {
-            let (captured, next) = captured_after(root, last);
-            let cold = WorkspaceIndex::build(
-                root,
-                WorkspaceIndexLimits::default(),
-                &SourceVisibility::default(),
-                &TextFileInclusion::default(),
-            )
-            .expect("cold build");
+            let current = published.borrow();
+            let (captured, next) = captured_against(root, &current, last);
             assert_eq!(
                 captured,
-                cold.digests(),
-                "incremental capture must match cold build after {case}"
+                captured_against(root, &current, &LastCapture::default()).0,
+                "incremental capture must match a fresh capture after {case}"
             );
+            let next_publication = current
+                .rebuilt(captured.changes())
+                .expect("the capture's changes publish");
+            drop(current);
+            let cold = indexed(root, &TextFileInclusion::default());
+            assert_eq!(
+                next_publication.held_bytes(),
+                cold.held_bytes(),
+                "the publication holds what a cold build holds after {case}"
+            );
+            *published.borrow_mut() = next_publication;
             (captured, next)
         };
-        let (mut previous, mut last) = paired(start, "initial capture");
+        let (initial, mut last) = paired(start, "initial capture");
+        assert!(initial.is_current(), "{initial:?}");
         fs::write(&source, b"fn bravo() {}\n").expect("ordinary edit");
         let (captured, next) = paired(&last, "ordinary edit");
-        assert_ne!(captured, previous, "ordinary edit changes captured digests");
-        (previous, last) = (captured, next);
+        assert!(!captured.is_current(), "ordinary edit changes the capture");
+        last = next;
         for (case, restored, bytes) in [
             (
                 "racy rewrite",
@@ -17631,11 +18502,14 @@ mod tests {
                 .and_then(|file| file.set_modified(restored))
                 .expect("set baseline modification time");
             let (baseline, next) = paired(&last, "baseline");
-            assert_eq!(baseline, previous, "a time change keeps file contents");
+            assert!(
+                baseline.is_current(),
+                "a time change keeps file contents: {baseline:?}"
+            );
             rewrite(&source, bytes, restored);
             let (captured, next) = paired(&next, case);
-            assert_ne!(captured, previous, "{case} changes captured digests");
-            (previous, last) = (captured, next);
+            assert!(!captured.is_current(), "{case} changes the capture");
+            last = next;
         }
     }
 
@@ -17778,16 +18652,8 @@ mod tests {
             index.warnings().is_empty(),
             "an excluded lockfile warns of nothing"
         );
-        let (captured, _) = capture_digests_with_languages(
-            root,
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
-            &LastCapture::default(),
-        )
-        .expect("the capture reads the tree");
-        assert_eq!(captured.fingerprint(), *index.fingerprint());
+        let (captured, _) = captured_against(root, &index, &LastCapture::default());
+        assert!(captured.is_current(), "{captured:?}");
     }
 
     /// A lockfile holding a NUL byte is left out as any binary file is, digest and all, and
@@ -17804,8 +18670,8 @@ mod tests {
             [WorkspaceIndexWarning::BinarySource(path.clone())]
         );
         assert!(index.digest(&path).is_none());
-        let (captured, _) = captured_after(root, &LastCapture::default());
-        assert_eq!(captured.fingerprint(), *index.fingerprint());
+        let (captured, _) = captured_against(root, &index, &LastCapture::default());
+        assert!(captured.is_current(), "{captured:?}");
     }
 
     /// Lockfile bytes count against `workspace_bytes_max` as a text file's do, so a
@@ -17824,7 +18690,7 @@ mod tests {
         let languages = LanguageFileSelections::default();
         let last = LastCapture::default();
         let captured =
-            capture_digests_with_languages(&root, limits, &visibility, &text, &languages, &last)
+            captured_files_with_languages(&root, limits, &visibility, &text, &languages, &last)
                 .expect_err("the capture counts the lockfile too");
         let lockfile = root.join("Cargo.lock");
         for error in [built, captured] {
@@ -17874,16 +18740,8 @@ mod tests {
         let index = indexed(root, &TextFileInclusion::default());
         let before = index.digest(&project("Cargo.lock"));
         fs::write(root.join("Cargo.lock"), "version = 4\n\n[[package]]\n").expect("edit");
-        let (captured, _) = capture_digests_with_languages(
-            root,
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
-            &LastCapture::default(),
-        )
-        .expect("the capture reads the tree");
-        let changes = PathChanges::between(&index.digests(), &captured);
+        let (captured, _) = captured_against(root, &index, &LastCapture::default());
+        let changes = captured.into_changes();
         assert_eq!(
             changes.paths().map(ProjectPath::as_str).collect::<Vec<_>>(),
             ["Cargo.lock"]
@@ -17893,7 +18751,11 @@ mod tests {
             .expect("the rebuild reads the lockfile");
         assert_ne!(rebuilt.digest(&project("Cargo.lock")), before);
         assert!(rebuilt.text_file(&project("Cargo.lock")).is_none());
-        assert_eq!(captured.fingerprint(), *rebuilt.fingerprint());
+        assert!(
+            captured_against(root, &rebuilt, &LastCapture::default())
+                .0
+                .is_current()
+        );
         assert!(rebuilt.index_documents_for(changes.paths()).is_empty());
     }
 
@@ -17927,59 +18789,252 @@ mod tests {
         }
     }
 
+    /// What one publication answers with, revisions and identity keys excluded: held
+    /// bytes, declarations, edges, lexical rows, and warnings.
+    fn assert_publishes_as_cold(published: &WorkspaceIndex, root: &Path, case: &str) {
+        let cold = indexed(root, &TextFileInclusion::default());
+        let declarations = |index: &WorkspaceIndex| {
+            index
+                .files()
+                .flat_map(|file| {
+                    file.syntax().symbols().iter().map(|symbol| {
+                        (
+                            file.path().clone(),
+                            symbol.name.clone(),
+                            symbol.range.start,
+                            symbol.range.end,
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(published.held_bytes(), cold.held_bytes(), "bytes: {case}");
+        assert_eq!(
+            declarations(published),
+            declarations(&cold),
+            "declarations: {case}"
+        );
+        assert_eq!(published.edges(), cold.edges(), "edges: {case}");
+        assert_eq!(
+            published.index_documents(),
+            cold.index_documents(),
+            "lexical rows: {case}"
+        );
+        assert_eq!(published.warnings(), cold.warnings(), "warnings: {case}");
+        assert!(
+            captured_against(root, published, &LastCapture::default())
+                .0
+                .is_current(),
+            "the publication answers for the tree: {case}"
+        );
+    }
+
+    /// Captures the tree against `published` and publishes what the capture found.
+    fn published_after(published: &WorkspaceIndex, root: &Path, case: &str) -> WorkspaceIndex {
+        let (captured, _) = captured_against(root, published, &LastCapture::default());
+        assert!(!captured.is_current(), "{case} moves the capture");
+        let next = published
+            .rebuilt(captured.changes())
+            .expect("the capture's changes publish");
+        assert!(
+            next.revision().serial() > published.revision().serial(),
+            "{case} moves the serial"
+        );
+        assert_publishes_as_cold(&next, root, case);
+        next
+    }
+
+    /// A scripted edit sequence publishes, after each step, what a cold build of the same
+    /// tree publishes; a rewrite of identical bytes changes nothing.
     #[test]
-    fn test_a_capture_folds_the_tree_revision_the_build_stamps() {
+    fn scripted_edits_publish_what_a_cold_build_publishes() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        fs::create_dir_all(root.join("src")).expect("source directory");
+        let files = [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod util;\npub fn alpha() -> u8 { util::beta() }\n",
+            ),
+            ("src/util.rs", "pub fn beta() -> u8 { 1 }\n"),
+            ("src/gone.rs", "pub fn gone() {}\n"),
+            ("notes.txt", "notes\n"),
+        ];
+        for (path, text) in files {
+            fs::write(root.join(path), text).expect("fixture file");
+        }
+        commit_settled(root, &files.map(|(path, _)| root.join(path)));
+        let mut published = indexed(root, &TextFileInclusion::default());
+        assert_publishes_as_cold(&published, root, "initial build");
+        let util = project("src/util.rs");
+        let Some(ReadRecord {
+            identity: FileIdentity::Blob { id, .. },
+            ..
+        }) = published
+            .text_file(&util)
+            .and_then(TextSourceFile::read_record)
+        else {
+            panic!("a clean tracked file names its blob");
+        };
+        assert_eq!(
+            id.to_string(),
+            rift_history::fixture::hash_object(root, "src/util.rs")
+        );
+
+        fs::write(root.join("src/util.rs"), "pub fn beta() -> u8 { 2 }\n").expect("edit");
+        published = published_after(&published, root, "edit");
+        assert!(matches!(
+            published
+                .text_file(&util)
+                .and_then(TextSourceFile::read_record),
+            Some(ReadRecord {
+                identity: FileIdentity::Stat(_),
+                ..
+            })
+        ));
+
+        fs::write(root.join("src/added.rs"), "pub fn added() {}\n").expect("add");
+        published = published_after(&published, root, "add");
+
+        fs::remove_file(root.join("src/gone.rs")).expect("delete");
+        published = published_after(&published, root, "delete");
+
+        fs::rename(root.join("src/added.rs"), root.join("src/renamed.rs")).expect("rename");
+        published = published_after(&published, root, "rename");
+
+        let bytes = fs::read(root.join("src/util.rs")).expect("current bytes");
+        fs::write(root.join("src/util.rs"), &bytes).expect("rewrite identical bytes");
+        let (captured, _) = captured_against(root, &published, &LastCapture::default());
+        assert!(
+            captured.is_current(),
+            "a rewrite of identical bytes changes nothing: {captured:?}"
+        );
+        let same = published
+            .rebuilt(&resolved(&published, root, &["src/util.rs"]))
+            .expect("an observed rewrite publishes");
+        assert_eq!(same.revision(), published.revision());
+
+        let modified = fs::metadata(root.join("src/util.rs"))
+            .and_then(|metadata| metadata.modified())
+            .expect("modification time");
+        rewrite(
+            &root.join("src/util.rs"),
+            b"pub fn beta() -> u8 { 3 }\n",
+            modified,
+        );
+        published = published_after(&published, root, "same-length same-mtime rewrite");
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.2.0\"\n",
+        )
+        .expect("manifest edit");
+        published = published_after(&published, root, "manifest edit");
+
+        fs::write(root.join("racy.rs"), "pub fn racy() {}\n").expect("racy file");
+        fs::File::options()
+            .write(true)
+            .open(root.join("racy.rs"))
+            .expect("racy handle")
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .expect("a modification time past the build boundary");
+        published = published_after(&published, root, "racy add");
+        assert!(matches!(
+            published
+                .text_file(&project("racy.rs"))
+                .and_then(TextSourceFile::read_record),
+            Some(ReadRecord {
+                identity: FileIdentity::Stat(_),
+                proven: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_file_with_no_proven_record_is_keyed_by_its_content() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let root = directory.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("manifest");
+        fs::write(root.join("racy.rs"), "pub fn racy() {}\n").expect("racy file");
+        fs::File::options()
+            .write(true)
+            .open(root.join("racy.rs"))
+            .expect("racy handle")
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .expect("a modification time past the build boundary");
+        let published = indexed(root, &TextFileInclusion::default());
+        let key = |index: &WorkspaceIndex| {
+            index
+                .text_file(&project("racy.rs"))
+                .map(TextSourceFile::digest)
+        };
+        assert!(key(&published).is_some());
+        // No blob id and no proven stat name the racy file, so its content does, and
+        // another start keys it the same.
+        assert_eq!(key(&published), Some(FileDigest::of(b"pub fn racy() {}\n")));
+        let restarted = indexed(root, &TextFileInclusion::default());
+        assert_eq!(key(&restarted), key(&published));
+        // A file a boundary proved keeps the key of its record, where the filesystem
+        // gives a boundary.
+        let manifest = published
+            .text_file(&project("Cargo.toml"))
+            .expect("manifest");
+        if manifest.read_record().is_some_and(|read| read.proven) {
+            assert_ne!(
+                manifest.digest(),
+                FileDigest::of(manifest.content().as_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_capture_names_what_moved_and_a_publication_moves_the_revision() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let root = directory.path();
         fs::create_dir_all(root.join("src")).expect("fixture directory");
         fs::write(root.join("src/lib.rs"), "pub fn beacon() {}\n").expect("source");
         fs::write(root.join("src/main.rs"), "pub fn lantern() {}\n").expect("source");
         fs::write(root.join("NOTES.txt"), "notes\n").expect("text");
-        let inclusion = TextFileInclusion::default();
-        let index = indexed(root, &inclusion);
-        let capture = |root: &Path| {
-            capture_digests_with_languages(
-                root,
-                WorkspaceIndexLimits::default(),
-                &SourceVisibility::default(),
-                &inclusion,
-                &LanguageFileSelections::default(),
-                &LastCapture::default(),
-            )
-            .expect("the capture must read the tree")
-            .0
-        };
-        let captured = capture(root);
-        assert_eq!(
-            captured.tree_revision(),
-            Some(index.tree_revision().as_str())
-        );
-        assert_eq!(
-            index.tree_revision().len(),
-            64,
-            "the build keeps the full hash"
-        );
-        assert_eq!(captured.fingerprint(), *index.fingerprint());
+        let index = indexed(root, &TextFileInclusion::default());
+        let (origin, serial) = index
+            .tree_revision()
+            .split_once('.')
+            .map(|(origin, serial)| (origin.to_owned(), serial.parse::<u64>()))
+            .expect("origin and serial");
+        assert_eq!(origin.len(), 16);
+        assert!(serial.is_ok());
+        let (captured, _) = captured_against(root, &index, &LastCapture::default());
+        assert!(captured.is_current(), "{captured:?}");
 
         fs::write(root.join("NOTES.txt"), "edited notes\n").expect("text");
-        let text_moved = capture(root);
+        let (text_moved, _) = captured_against(root, &index, &LastCapture::default());
         assert_eq!(
-            text_moved.tree_revision(),
-            Some(index.tree_revision().as_str()),
-            "a text file's bytes never enter the tree revision"
+            text_moved.get(&project("NOTES.txt")),
+            Some(PathChange::Modified),
+            "a text file's bytes move the capture"
         );
-        assert_ne!(text_moved.fingerprint(), *index.fingerprint());
+        let next = index
+            .rebuilt(text_moved.changes())
+            .expect("the text edit publishes");
+        assert!(next.revision().serial() > index.revision().serial());
+        assert!(next.tree_revision().starts_with(&origin));
 
-        fs::write(
-            root.join("src/lib.rs"),
-            "pub fn beacon() {}\npub fn torch() {}\n",
-        )
-        .expect("source");
-        let source_moved = capture(root);
-        assert_ne!(
-            source_moved.tree_revision(),
-            Some(index.tree_revision().as_str()),
-            "a syntax-indexed file's bytes move the tree revision"
+        let unchanged = next
+            .rebuilt(text_moved.changes())
+            .expect("a rebuild over unchanged bytes publishes");
+        assert_eq!(
+            unchanged.revision(),
+            next.revision(),
+            "a publication that changes no file keeps the serial"
         );
     }
 }
@@ -18020,10 +19075,9 @@ mod framework_cache_tests {
             let changes = PathChanges::resolve(
                 [(
                     source.clone(),
-                    Some(FileRecord::Digest(FileDigest::of_file_state(
-                        text.as_bytes(),
-                        false,
-                    ))),
+                    Some(FileRecord::Identity(
+                        FileDigest::of(text.as_bytes()).file_state(false),
+                    )),
                 )],
                 |path| previous.record(path),
             );
@@ -18097,10 +19151,9 @@ mod framework_cache_tests {
         let changes = PathChanges::resolve(
             [(
                 notes,
-                Some(FileRecord::Digest(FileDigest::of_file_state(
-                    source.as_bytes(),
-                    false,
-                ))),
+                Some(FileRecord::Identity(
+                    FileDigest::of(source.as_bytes()).file_state(false),
+                )),
             )],
             |path| first.record(path),
         );
@@ -18183,9 +19236,9 @@ mod source_policy_depth_tests {
     #[test]
     fn excluded_directories_do_not_reach_capture_depth() {
         let directory = excluded_tree();
-        let digests = capture_digests(directory.path(), shallow_limits(), &excluding_build(false))
+        let digests = captured_files(directory.path(), shallow_limits(), &excluding_build(false))
             .expect("excluded directories stay outside capture");
-        assert_eq!(digests.len(), 1);
+        assert_eq!(digests.changes().len(), 1);
     }
 
     #[test]

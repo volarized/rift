@@ -16,8 +16,8 @@ use rift_core::{LanguageFileSelections, ProjectPath, SourceVisibility, TextFileI
 use rift_index::DatabaseName;
 use rift_index::{
     DatabasePool, LastCapture, LexicalChange, LexicalIndexLimits, LexicalSearchIndex, LexicalStamp,
-    PathChanges, RevisionScoped, WorkspaceDatabase, WorkspaceIndex, WorkspaceIndexLimits,
-    capture_digests_with_languages,
+    RevisionScoped, WorkspaceDatabase, WorkspaceIndex, WorkspaceIndexLimits,
+    capture_changes_with_languages,
 };
 use rift_ranking::{BodyTerms, FileRowFrequencies, ParsedQuery};
 use tempfile::TempDir;
@@ -188,15 +188,15 @@ impl Kept {
     /// Captures the tree, writes what moved since the last step, and proves the store
     /// against a cold build of the same tree.
     async fn step(&mut self, label: &str) -> TestResult {
-        let (captured, _) = capture_digests_with_languages(
+        let (captured, _) = capture_changes_with_languages(
             &self.root,
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
-            &text_inclusion(),
-            &LanguageFileSelections::default(),
+            (&text_inclusion(), &LanguageFileSelections::default()),
+            &self.index,
             &LastCapture::default(),
         )?;
-        let changes = PathChanges::between(&self.index.digests(), &captured);
+        let changes = captured.into_changes();
         let next = self.index.rebuilt(&changes)?;
         let replaced: Vec<ProjectPath> = changes.paths().cloned().collect();
         let recorded = replaced

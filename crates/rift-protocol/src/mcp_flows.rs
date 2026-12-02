@@ -65,7 +65,7 @@ pub struct Flow {
     {
         "from": "rift://symbol/local/rust/app#main",
         "to": "rift://symbol/local/rust/app/parser#parse",
-        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11",
+        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
         "flows": [{"steps": [
             "rift://symbol/local/rust/app#main",
             "rift://symbol/local/rust/app/config#load",
@@ -118,8 +118,7 @@ mod tests {
 
     const FROM: &str = "rift://symbol/local/rust/app#main";
     const TO: &str = "rift://symbol/local/rust/app/parser#parse";
-    const TREE: &str =
-        "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11";
+    const TREE: &str = "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123";
 
     #[test]
     fn flows_join_the_requested_pair_shortest_first() -> Result<(), Box<dyn std::error::Error>> {

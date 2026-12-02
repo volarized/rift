@@ -1897,7 +1897,7 @@ mod tests {
     ) -> PathChanges {
         std::fs::write(root.join(name), content).expect("save source");
         let path = rift_core::ProjectPath::new(name).expect("source path");
-        let current = FileRecord::Digest(FileDigest::of(content.as_bytes()));
+        let current = FileRecord::Identity(FileDigest::of(content.as_bytes()));
         let changes = PathChanges::resolve([(path, Some(current))], |path| index.record(path));
         assert_eq!(changes.len(), 1);
         changes

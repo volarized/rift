@@ -4,11 +4,11 @@ use rift_protocol::error::{
 };
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
-    CommitAuthor, DiagnosticContext, Digest, Documentation, DocumentationFormat, EdgeKind,
-    ExactKind, Extensions, HistoryChange, HistoryCommit, HistoryEdge, Language, PackageIdentity,
-    Pagination, ProjectPath, ReadWarning, RevisionId, Signature, SourceKind, SourceLocationKind,
-    SourceUnitId, Symbol, SymbolFacets, SymbolHistory, SymbolId, SymbolKind, SymbolLookupHit,
-    SymbolLookupResult, SymbolOrigin, SymbolVersionKind, TextRange,
+    CommitAuthor, DiagnosticContext, Documentation, DocumentationFormat, EdgeKind, ExactKind,
+    Extensions, HistoryChange, HistoryCommit, HistoryEdge, Language, PackageIdentity, Pagination,
+    ProjectPath, ReadWarning, RevisionId, Signature, SourceKind, SourceLocationKind, SourceUnitId,
+    Symbol, SymbolFacets, SymbolHistory, SymbolId, SymbolKind, SymbolLookupHit, SymbolLookupResult,
+    SymbolOrigin, SymbolVersionKind, TextRange,
 };
 use rift_protocol::revision::Revision;
 use rift_protocol::search::{
@@ -237,8 +237,8 @@ fn commit_target(commit: CommitHit) -> SearchHit {
 
 fn stale_index() -> ReadWarning {
     ReadWarning::StaleIndex {
-        index_tree_revision: Digest("3f9a1c2e".to_owned()),
-        captured_tree_revision: Digest("3f9a1c2f".to_owned()),
+        index_tree_revision: rift_protocol::read::TreeRevision("3f9a1c2e00000000.1".to_owned()),
+        captured_tree_revision: rift_protocol::read::TreeRevision("3f9a1c2e00000000.2".to_owned()),
         detail: "index lags the captured tree".to_owned(),
     }
 }
@@ -3784,5 +3784,5 @@ fn another_unavailable_reason_keeps_its_name_and_no_progress() {
 }
 
 fn tree_revision() -> rift_protocol::revision::Revision {
-    rift_protocol::revision::Revision::tree(&"0".repeat(64)).expect("tree revision")
+    rift_protocol::revision::Revision::tree("0000000000000000.1").expect("tree revision")
 }

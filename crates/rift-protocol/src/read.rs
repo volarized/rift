@@ -135,6 +135,17 @@ pub struct Digest(
     pub String,
 );
 
+/// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
+/// lowercase hex characters, and the serial moves on each publication that changes a file.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+#[schemars(transparent)]
+pub struct TreeRevision(
+    #[schemars(example = &"4e1b6c1ab5d6ddbd.1764460800000123")]
+    #[schemars(regex(pattern = r"^[0-9a-f]{16}\.(?:0|[1-9][0-9]{0,19})$"))]
+    pub String,
+);
+
 /// One block of documentation attached to a declaration, in the markup it was written in.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 pub struct Documentation {
@@ -1053,7 +1064,7 @@ fn default_page() -> u64 {
                 ]
             }
         ],
-        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11",
+        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
         "pagination": {
             "page": 1,
             "pages": 1,
@@ -1483,15 +1494,15 @@ pub enum ReadWarning {
         detail: String,
     },
     /// The answer was computed from an index that lags the tree the read captured. Facts
-    /// derived from the index may miss the newest writes; the digests state which two
-    /// trees disagree. When the two digests are equal, the tree moved in recorded files
-    /// outside the syntax-indexed ones or in the configuration file, and `detail` says
-    /// which.
+    /// derived from the index may miss the newest writes; the revisions state which two
+    /// trees disagree. When the two revisions are equal, only the configuration file
+    /// moved, and `detail` says so.
     StaleIndex {
         /// Tree revision the published index covers.
-        index_tree_revision: Digest,
-        /// Tree revision the read captured.
-        captured_tree_revision: Digest,
+        index_tree_revision: TreeRevision,
+        /// Tree revision the captured tree publishes as: the next serial after
+        /// `index_tree_revision` when a file moved.
+        captured_tree_revision: TreeRevision,
         /// Why the warning was raised - prose for a reader; nothing keys on it.
         #[schemars(length(max = 4096))]
         detail: String,

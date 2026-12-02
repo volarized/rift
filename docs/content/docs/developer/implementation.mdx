@@ -330,16 +330,16 @@ Watcher events advance one workspace change counter and enter the same
 serialized rebuild lane. Each observation carries the paths it saw, and the rebuild reads only
 those files, sharing every other file with the previous index. A loss event, a written
 `.gitignore`, or a directory appearing or disappearing reads the whole workspace instead: the
-rebuild walks the tree and reads and digests every visible file under the ignore files as they
-stand now, and parses only the files whose bytes the previous index did not already parse. A
+rebuild walks the tree and reads every visible file under the ignore files as they stand now,
+and parses only the files whose bytes the previous index did not already parse. A
 written `rift.toml` reads and parses the whole workspace when `[source]`, a language file
 selection, `[search.text]` inclusion or chunk bound, `[documentation]`, `[dependencies]`, or
 `[providers.syntax]` changed. Every other accepted configuration change reuses the published tree.
 
-Before each settled current-tree tool read, the server validates the digest of every included
-workspace file, then waits until the published index counter matches its observation. That
-capture already walked the tree, so a read that finds the index behind names the files that moved rather than
-asking for a whole rebuild. A file that appeared or disappeared because a `.gitignore` changed
+Before each settled current-tree tool read, the server compares every included workspace file
+with the record the publication holds for it, then waits until the published index counter
+matches its observation. That capture already walked the tree, so a read that finds the index
+behind names the files that moved rather than asking for a whole rebuild. A file that appeared or disappeared because a `.gitignore` changed
 is the exception: the published index still applies the ignore files it was built under, so
 rebuilding that one file changes nothing, and the read asks for the whole workspace without
 waiting for the watcher to report the `.gitignore` write.
@@ -348,7 +348,8 @@ The watcher can report that `.gitignore` write after the read's capture already 
 report asks for the whole workspace, so it supersedes the rebuild the read asked for, and the
 read captures again: a capture that matches its previous one waits for the next rebuild, and only
 a capture that differs answers from the published index. The server logs `stale_index` for that
-read.
+read. When the warning names the same revision for the index and the captured tree, only the
+configuration file moved.
 
 A rebuild that is still running asks the same question publication asks, between files and at
 each phase boundary: whether a later observation asks for the whole workspace, or names a path
@@ -361,18 +362,46 @@ observed paths over one rebuild. A larger observation is decided at publication.
 
 <VersionBadge version="v0.0.47" />
 
-The capture records each file's stat beside its digests: length and modification time, and on
-Unix status change time, device, inode, and mode. It reads a timestamp from a temporary file on
-the workspace filesystem before capturing bytes. An unchanged stat permits digest reuse only
-when both recorded change times precede the boundary that validated those bytes.
+A build keys each file it reads by its identity: the blob id the Git index records when the
+file's stat equals its index entry and the entry is not racy, otherwise the stat the read
+observed - length and modification time, and on Unix status change time, device, inode, and
+mode. A clean tracked file therefore keys the same in every worktree. The build reads a
+timestamp from a temporary file on the workspace filesystem before it reads any file, and
+records whether each file's stat precedes it.
+
+A file with no blob identity whose stat does not precede that timestamp has no record that
+names its bytes, so the build keys it by a digest of the content it read. This keeps the key of
+an unchanged file the same across restarts where no stat is ever proven.
+
+A capture stats each file and compares the stat with the publication's record. An unchanged
+stat proves the bytes unchanged only when both recorded change times precede the boundary that
+validated them. Any other file is read and compared byte for byte with the bytes the
+publication holds; equal bytes keep the record, and the capture remembers the stat for the next
+one.
+
+For a visible file the publication holds no record for, a capture uses the stat on a filesystem
+with a verified status change time. Otherwise the capture keys the file by its bytes. Where
+the capture already read the file, it uses those bytes for the key.
 
 This follows [Git's racily-clean check](https://git-scm.com/docs/racy-git), with a status-change
 time check for rewrites that restore modification time. Reused entries retain their original
 boundary, so copying an entry into a later capture does not make a same-tick write safe to skip.
 
 Stat reuse applies to APFS and HFS+ on macOS, and ext4 and tmpfs on Linux. Windows and other
-filesystem types read every visible file again. A failed boundary, changed root, different
+filesystem types read every file whose blob identity is not proven again. A failed boundary, changed root, different
 device, or backwards timestamp also selects full reads under the same request budget.
+
+A publication answers for the tree revision `<origin>.<serial>`. The origin is random per index
+store and recorded in `.rift/tree-origin`. The serial moves on each publication that changes a
+file, and a publication that changes none keeps it. A lineage takes its serials
+from a block it reserves in `.rift/tree-serial`, which records a serial ahead of every block. A
+block starts at the later of the lineage's serial and that record, and the record moves to the
+block's end: the record only rises, and within one process no two blocks overlap, so two
+lineages of one store hand out no serial twice. A start takes the later of the clock and the record, so a store never
+repeats a serial after the clock moves back. A record more than 366 days ahead of the clock is
+read as absent and written again. A serial never wraps: a store that cannot advance or record
+it refuses the publication. No lock covers the record across processes: one server
+per workspace keeps a second writer away. No revision is folded over the files.
 
 Every complete pass still walks the source policy to discover new and removed paths. The
 watcher's loss flag requests this recovery before path filtering, including a loss event with
@@ -577,13 +606,13 @@ A write compares each source's digest with the one its row carries and rewrites 
 that moved, removing a source's row and its reverse references together, so an edit to one
 documented file writes that file's row rather than the whole collection.
 
-The store records, beside each file's rows, the digest of the bytes they were derived from, and
+The store records, beside each file's rows, the identity key of the bytes they were derived from, and
 its stamp names what else derived them: the analyzer manifest, the corpus shape, and the
 index-owned configuration. Every write compares before it writes. A rebuild that named the files it read
 deletes those paths' rows and inserts their new ones. A rebuild that read the whole workspace,
-startup included, compares every file it holds with the recorded digests and writes only the
-files whose bytes moved or that one side lacks, so a restart over an unchanged tree writes the
-stamp and nothing else. A store stamped by another analyzer revision or configuration keeps
+startup included, compares every file it holds with the recorded keys and writes only the files
+whose key moved or that one side lacks. When every file key matches, a restart writes only the
+stamp. A store stamped by another analyzer revision or configuration keeps
 nothing: the write clears it first. An unrelated binary change keeps compatible rows.
 
 The write runs behind the publication: the rebuilt index becomes current first, and the lexical
@@ -667,8 +696,8 @@ The index database's tables:
   beside the searchable fields, and a chunk row its `byte_offset` in the file, so a position in
   the chunk maps back to the file without chunking it again.
 - `lexical_files` - one row per file the published index holds, the files it left out
-  included, carrying the SHA-256 of the bytes that file's rows were derived from. A change
-  writes a path's rows and its digest in one transaction.
+  included, carrying the identity key of the bytes that file's rows were derived from. A change
+  writes a path's rows and its key in one transaction.
 - `lexical_index_state` - stamps the set with the tree revision that published it, the corpus
   revision it was built under, and a digest of what besides the files' bytes derived the rows,
   which a later write compares before it keeps any row. One read transaction reads that stamp and runs the query, so a commit landing
@@ -844,7 +873,7 @@ to the end of its `traced!` operation, the reading the duration histogram record
 ```json
 {
   "code.function.name": "rift_mcp::server::BlockingExecutor::admitted",
-  "work": "workspace fingerprint",
+  "work": "workspace capture",
   "queue_timeout_ms": "30000",
   "root_span": {
     "name": "mcp.request",
@@ -854,7 +883,7 @@ to the end of its `traced!` operation, the reading the duration histogram record
   },
   "nearest_span": {
     "name": "worker.queue",
-    "fields": {"component": "worker", "operation": "worker.queue", "work": "workspace fingerprint"}
+    "fields": {"component": "worker", "operation": "worker.queue", "work": "workspace capture"}
   }
 }
 ```
