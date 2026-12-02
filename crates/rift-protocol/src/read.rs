@@ -142,7 +142,7 @@ pub struct Digest(
 #[schemars(transparent)]
 pub struct TreeRevision(
     #[schemars(example = &"4e1b6c1ab5d6ddbd.1764460800000123")]
-    #[schemars(regex(pattern = r"^[0-9a-f]{16}\.[0-9]{1,20}$"))]
+    #[schemars(regex(pattern = r"^[0-9a-f]{16}\.(?:0|[1-9][0-9]{0,19})$"))]
     pub String,
 );
 

@@ -20,7 +20,7 @@ pub const REVISION_BYTES_MAX: usize = SYMBOL_ID_BYTES_MAX;
 /// spelling.
 pub const REVISION_PATTERN: &str = concat!(
     r"^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*",
-    r"|tree/[0-9a-f]{16}\.[0-9]{1,20}",
+    r"|tree/[0-9a-f]{16}\.(?:0|[1-9][0-9]{0,19})",
     r"|stdlib/[a-z][a-z0-9_-]*@[^/?#]+",
     r"|[a-z][a-z0-9_-]*/[^/?#]+/(?:@[a-z0-9._-]+/)?[a-z0-9._-]+@[^/?#]+)$"
 );
@@ -86,8 +86,8 @@ pub enum RevisionViolation {
     /// A git revision names neither a complete commit id nor a reference spelling.
     Reference,
     /// A tree revision is not a 16-character lowercase hex origin and a decimal serial
-    /// joined by a dot.
-    Digest,
+    /// joined by a dot, or its serial is not the one decimal spelling of a `u64`.
+    Tree,
     /// A release revision carries invalid or noncanonical release coordinates.
     Release,
 }
@@ -100,7 +100,7 @@ impl RevisionViolation {
             Self::Length => "length",
             Self::Structure => "structure",
             Self::Reference => "reference",
-            Self::Digest => "digest",
+            Self::Tree => "tree",
             Self::Release => "release",
         }
     }
@@ -133,7 +133,7 @@ impl Revision {
     /// lowercase hex origin and a decimal serial joined by a dot.
     pub fn tree(revision: &str) -> Result<Self, RiftError> {
         if !is_tree_revision(revision) {
-            return Err(RevisionViolation::Digest.error());
+            return Err(RevisionViolation::Tree.error());
         }
         Ok(Self(Point::Tree(revision.to_owned())))
     }
@@ -170,7 +170,7 @@ impl Revision {
         match form {
             GIT_FORM => git_point(body),
             TREE_FORM if is_tree_revision(body) => Ok(Point::Tree(body.to_owned())),
-            TREE_FORM => Err(RevisionViolation::Digest),
+            TREE_FORM => Err(RevisionViolation::Tree),
             _ => parse_release_owner(rest)
                 .map(|(owner, version)| Point::Release(owner, version))
                 .map_err(|_| RevisionViolation::Release),
@@ -258,13 +258,16 @@ pub fn is_commit_id(value: &str) -> bool {
 }
 
 /// Whether `value` spells one working tree revision: a 16-character lowercase hex origin
-/// and a decimal serial of at most 20 digits, joined by a dot.
+/// and a serial joined by a dot. A serial has one spelling: the decimal digits of a `u64`
+/// with no leading zero.
 #[must_use]
 pub fn is_tree_revision(value: &str) -> bool {
     value.split_once('.').is_some_and(|(origin, serial)| {
         is_hex(origin, TREE_ORIGIN_HEX_BYTES)
-            && (1..=TREE_SERIAL_DIGITS_MAX).contains(&serial.len())
-            && serial.bytes().all(|byte| byte.is_ascii_digit())
+            && serial.len() <= TREE_SERIAL_DIGITS_MAX
+            && serial
+                .parse::<u64>()
+                .is_ok_and(|parsed| parsed.to_string() == serial)
     })
 }
 
