@@ -226,6 +226,14 @@ error_namespace! {
         },
     }
 
+    workspace_revision_exhausted {
+        message = "tree revision serial cannot advance",
+        action = "remove `.rift/tree-serial` from the workspace and retry",
+        fields = {
+            path: optional(path),
+        },
+    }
+
     workspace_syntax {
         message = "syntax analysis failed",
         action = "correct the source syntax and retry",

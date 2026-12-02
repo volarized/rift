@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_core::{FileIdentity, FileStat, ProjectPath};
+use rift_error::{RiftError, errors};
 use rift_history::{GitIndexSnapshot, GitIndexSource};
 
 use super::ReadRecord;
@@ -28,6 +29,13 @@ const SERIAL_FILE: &str = "tree-serial";
 /// How many serials one write of [`SERIAL_FILE`] reserves, so a publication writes the
 /// file once in this many.
 const SERIAL_RESERVE: u64 = 1 << 16;
+
+/// How far ahead of the clock a recorded serial may be, in microseconds: 366 days. A
+/// clock that moved back by less keeps its serials above the recorded one. A value
+/// further ahead was not written by a lineage of this store, so it is read as absent and
+/// the next publication records a new one. The bound also keeps every serial far below
+/// the largest `u64`.
+const SERIAL_AHEAD_MAX: u64 = 366 * 24 * 60 * 60 * 1_000_000;
 
 /// The tree revision one publication answers for: `<origin>.<serial>`, the origin as 16
 /// lowercase hex characters and the serial in decimal.
@@ -102,14 +110,18 @@ impl RevisionLineage {
                 }
                 origin
             });
+        let now = now_micros();
         let recorded = fs::read_to_string(directory.join(SERIAL_FILE))
             .ok()
             .and_then(|recorded| recorded.trim().parse::<u64>().ok())
+            .filter(|&recorded| recorded <= now.saturating_add(SERIAL_AHEAD_MAX))
             .unwrap_or(0);
-        let start = now_micros().max(recorded);
+        let start = now.max(recorded);
         Arc::new(Self {
             origin,
             serial: AtomicU64::new(start),
+            // The first serial reaches this limit, so the first publication records a
+            // serial of its own, also over a value this lineage refused.
             reserved: Mutex::new((start, directory.is_dir().then_some(directory))),
         })
     }
@@ -125,39 +137,72 @@ impl RevisionLineage {
     }
 
     /// The next revision this lineage hands out.
-    pub(crate) fn next(&self) -> WorkspaceRevision {
-        let serial = self
+    ///
+    /// # Errors
+    /// Returns `workspace_revision_exhausted` when the serial cannot advance, and a
+    /// filesystem error when the store cannot record a serial above this one. Neither
+    /// hands out a serial, so no revision repeats.
+    pub(crate) fn next(&self) -> Result<WorkspaceRevision, RiftError> {
+        let previous = self
             .serial
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        self.reserve(serial);
-        WorkspaceRevision {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |serial| {
+                serial.checked_add(1)
+            })
+            .map_err(|_| self.exhausted())?;
+        let serial = previous + 1;
+        self.reserve(serial)?;
+        Ok(WorkspaceRevision {
             origin: self.origin,
             serial,
-        }
+        })
     }
 
     /// Records a serial above `serial` once `serial` reaches the recorded one, so the
     /// store always names a serial no lineage has handed out.
-    fn reserve(&self, serial: u64) {
+    fn reserve(&self, serial: u64) -> Result<(), RiftError> {
         let mut reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
         let (limit, directory) = &mut *reserved;
         if serial < *limit {
-            return;
+            return Ok(());
         }
         let Some(directory) = directory.as_deref() else {
-            return;
+            return Ok(());
         };
-        let next = serial.saturating_add(SERIAL_RESERVE);
-        if record_serial(directory, next).is_ok() {
-            *limit = next;
-        }
+        let next = serial
+            .checked_add(SERIAL_RESERVE)
+            .ok_or_else(|| exhausted(Some(directory)))?;
+        record_serial(directory, next).map_err(|error| {
+            errors::index::workspace_filesystem()
+                .path(directory.join(SERIAL_FILE))
+                .source(error)
+                .error()
+        })?;
+        *limit = next;
+        Ok(())
+    }
+
+    fn exhausted(&self) -> RiftError {
+        let reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
+        exhausted(reserved.1.as_deref())
     }
 }
 
+/// The refusal of a serial that cannot advance, naming the record of the store when it
+/// has one.
+fn exhausted(directory: Option<&Path>) -> RiftError {
+    let error = errors::index::workspace_revision_exhausted();
+    match directory {
+        Some(directory) => error.path(directory.join(SERIAL_FILE)).error(),
+        None => error.error(),
+    }
+}
+
+/// Replaces the recorded serial through a synced temporary file, so a power loss leaves
+/// the earlier value or this one, never a partial file.
 fn record_serial(directory: &Path, serial: u64) -> std::io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     writeln!(file, "{serial}")?;
+    file.as_file().sync_all()?;
     file.persist(directory.join(SERIAL_FILE))
         .map_err(|error| error.error)?;
     Ok(())
@@ -268,7 +313,10 @@ impl IndexLineage {
     }
 
     /// The next revision this lineage hands out.
-    pub(crate) fn next(&self) -> WorkspaceRevision {
+    ///
+    /// # Errors
+    /// Returns the refusal of [`RevisionLineage::next`].
+    pub(crate) fn next(&self) -> Result<WorkspaceRevision, RiftError> {
         self.revisions.next()
     }
 
@@ -352,8 +400,8 @@ mod tests {
     #[test]
     fn a_lineage_hands_out_increasing_serials_under_one_origin() {
         let lineage = RevisionLineage::detached();
-        let first = lineage.next();
-        let second = lineage.next();
+        let first = lineage.next().expect("serial");
+        let second = lineage.next().expect("serial");
         assert_eq!(first.origin, second.origin);
         assert!(second.serial > first.serial);
         let rendered = first.to_string();
@@ -366,8 +414,12 @@ mod tests {
     fn a_store_keeps_its_origin_across_lineages() {
         let directory = tempfile::tempdir().expect("workspace");
         std::fs::create_dir(directory.path().join(".rift")).expect("state directory");
-        let first = RevisionLineage::open(directory.path()).next();
-        let second = RevisionLineage::open(directory.path()).next();
+        let first = RevisionLineage::open(directory.path())
+            .next()
+            .expect("serial");
+        let second = RevisionLineage::open(directory.path())
+            .next()
+            .expect("serial");
         assert_eq!(first.origin, second.origin, "the origin is persisted");
         assert_ne!(first, second, "a restart never repeats a revision");
     }
@@ -377,7 +429,9 @@ mod tests {
         let directory = tempfile::tempdir().expect("workspace");
         let state = directory.path().join(".rift");
         std::fs::create_dir(&state).expect("state directory");
-        let first = RevisionLineage::open(directory.path()).next();
+        let first = RevisionLineage::open(directory.path())
+            .next()
+            .expect("serial");
         let recorded = |state: &std::path::Path| {
             std::fs::read_to_string(state.join(super::SERIAL_FILE))
                 .expect("recorded serial")
@@ -392,10 +446,73 @@ mod tests {
         std::fs::write(state.join(super::SERIAL_FILE), format!("{ahead}\n"))
             .expect("serial ahead of the clock");
         let lineage = RevisionLineage::open(directory.path());
-        let second = lineage.next();
+        let second = lineage.next().expect("serial");
         assert_eq!(second.origin, first.origin);
         assert!(second.serial > ahead);
         assert!(recorded(&state) > second.serial);
-        assert!(lineage.next().serial > second.serial);
+        assert!(lineage.next().expect("serial").serial > second.serial);
+
+        // A value no lineage of this store wrote is read as absent and recorded over.
+        for refused in [
+            u64::MAX,
+            u64::MAX - 5,
+            first.serial + 2 * super::SERIAL_AHEAD_MAX,
+        ] {
+            std::fs::write(state.join(super::SERIAL_FILE), format!("{refused}\n"))
+                .expect("implausible serial");
+            let third = RevisionLineage::open(directory.path())
+                .next()
+                .expect("serial");
+            assert!(third.serial > first.serial);
+            assert!(third.serial < ahead);
+            assert!(recorded(&state) > third.serial);
+            assert!(recorded(&state) < refused);
+        }
+    }
+
+    #[test]
+    fn a_serial_that_cannot_advance_is_refused_and_never_wraps() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicU64;
+
+        let slug = rift_error::errors::index::workspace_revision_exhausted::SLUG;
+        let at_the_end = RevisionLineage {
+            origin: 1,
+            serial: AtomicU64::new(u64::MAX),
+            reserved: Mutex::new((u64::MAX, None)),
+        };
+        assert_eq!(at_the_end.next().expect_err("no serial left").slug(), slug);
+        assert_eq!(at_the_end.next().expect_err("still none").slug(), slug);
+
+        // A store cannot record a serial above one this close to the end.
+        let directory = tempfile::tempdir().expect("workspace");
+        let near_the_end = RevisionLineage {
+            origin: 1,
+            serial: AtomicU64::new(u64::MAX - 8),
+            reserved: Mutex::new((0, Some(directory.path().to_owned()))),
+        };
+        assert_eq!(
+            near_the_end.next().expect_err("no reserve left").slug(),
+            slug
+        );
+        assert!(!directory.path().join(super::SERIAL_FILE).exists());
+    }
+
+    #[test]
+    fn a_store_that_cannot_record_a_serial_hands_out_none() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicU64;
+
+        let directory = tempfile::tempdir().expect("workspace");
+        let missing = directory.path().join("absent");
+        let lineage = RevisionLineage {
+            origin: 1,
+            serial: AtomicU64::new(7),
+            reserved: Mutex::new((7, Some(missing))),
+        };
+        assert_eq!(
+            lineage.next().expect_err("unrecorded serial").slug(),
+            rift_error::errors::index::workspace_filesystem::SLUG
+        );
     }
 }

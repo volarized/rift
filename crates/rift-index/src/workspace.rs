@@ -3315,7 +3315,7 @@ impl WorkspaceIndex {
                 cancelled,
             )?;
             check_cancelled(cancelled)?;
-            let revision = lineage.next();
+            let revision = lineage.next()?;
             contents
                 .build_with_frameworks(
                     (root, owner),
@@ -3382,7 +3382,7 @@ impl WorkspaceIndex {
         let revision = if contents.holds_as(self, changes) {
             self.revision
         } else {
-            self.lineage.next()
+            self.lineage.next()?
         };
         let read_proof = self.read_proof.extended(read.proof());
         let frameworks = rift_tracing::traced!(
@@ -3686,7 +3686,7 @@ impl WorkspaceIndex {
         previous: Option<&Self>,
     ) -> Result<Self, RiftError> {
         validate_project_owner(&owner)?;
-        let revision = lineage.next();
+        let revision = lineage.next()?;
         let previous = previous.filter(|index| index.root == root && index.owner == owner);
         let frameworks =
             contents.apply_frameworks(&root, &language, limits.syntax(), previous, &|| false)?;
@@ -6406,7 +6406,7 @@ fn built_contents(
     built_contents_with_owner(
         (root, &SymbolOwner::Local),
         contents,
-        (limits, IndexLineage::detached().next()),
+        (limits, IndexLineage::detached().next()?),
         previous,
         (&WorkspaceContentCache::default(), &|| false),
     )
@@ -16373,7 +16373,7 @@ mod tests {
     #[test]
     fn captured_semantic_revision_keeps_the_owner_root_and_revision_apart() {
         let root = tempfile::tempdir().expect("workspace");
-        let revision = (IndexLineage::detached().next(), 0);
+        let revision = (IndexLineage::detached().next().expect("serial"), 0);
         let primary = captured_semantic_revision(revision, root.path(), &SymbolOwner::Local)
             .expect("primary context");
         let named = captured_semantic_revision(

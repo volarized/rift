@@ -555,6 +555,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.index.database_failed",
                 "rift.index.lexical_storage",
                 "rift.index.workspace_filesystem",
+                "rift.index.workspace_revision_exhausted",
                 "rift.mcp.election_storage_failed",
                 "rift.ranking.reader_failed",
                 "rift.server.read_storage",

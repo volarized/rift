@@ -390,9 +390,11 @@ device, or backwards timestamp also selects full reads under the same request bu
 
 A publication answers for the tree revision `<origin>.<serial>`. The origin is random per index
 store and recorded in `.rift/tree-origin`. The serial moves on each publication that changes a
-file, and a publication that changes none keeps it. A serial starts at the later of the clock
-and the value `.rift/tree-serial` records, so a store never repeats one after the clock moves
-back. No revision is folded over the files.
+file, and a publication that changes none keeps it. `.rift/tree-serial` records a
+serial ahead of every serial the store has handed out, and a start takes the later of the clock
+and that record, so a store never repeats a serial after the clock moves back. A record more
+than 366 days ahead of the clock is read as absent and written again. A serial never wraps: a
+store that cannot advance or record it refuses the publication. No revision is folded over the files.
 
 Every complete pass still walks the source policy to discover new and removed paths. The
 watcher's loss flag requests this recovery before path filtering, including a loss event with
