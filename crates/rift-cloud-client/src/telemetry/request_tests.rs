@@ -10,7 +10,7 @@ async fn test_existing_requests_recheck_opt_out_without_extra_requests()
     let preferences = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::clone(&preferences);
     let service = axum::Router::new().route(
-        "/rift/rest/v1/capabilities",
+        "/rift/rest/v1/stats",
         axum::routing::get(move |headers: axum::http::HeaderMap| {
             let received = Arc::clone(&received);
             async move {
@@ -46,7 +46,7 @@ async fn test_existing_requests_recheck_opt_out_without_extra_requests()
             std::fs::write(path, content)?;
         }
         client
-            .send_once::<()>(contract::Endpoint::Capabilities, None, None, None, 1024)
+            .send_once::<()>(contract::Endpoint::Stats, None, None, 1024)
             .await?;
     }
     assert_eq!(

@@ -1745,15 +1745,14 @@ pub enum ReadWarning {
     },
     /// The global package page carried a bounded condition while its items remained valid.
     /// `warning_code` identifies the condition and `detail` carries its bounded explanation.
-    /// `capability_unavailable` also names a feature the global API's capabilities do not
-    /// advertise, such as `patterns` for a `pattern` search, and the answer then carries the
-    /// project hits alone.
+    /// `feature_unavailable` names a feature the global API does not advertise, such as
+    /// `patterns` for a `pattern` search, and the answer then carries the project hits alone.
     GlobalPageWarning {
         /// Stable condition code returned by the global package service, or
-        /// `capability_unavailable` for a feature its capabilities do not advertise.
+        /// `feature_unavailable` for a feature it does not advertise.
         warning_code: GlobalPageWarningCode,
         /// Optional bounded explanation returned by the global package service, or the
-        /// feature its capabilities do not advertise.
+        /// feature it does not advertise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(length(max = 12_431))]
         detail: Option<String>,
@@ -1858,8 +1857,8 @@ pub enum GlobalPageWarningCode {
     SourceTruncated,
     /// The publication changed while pages were assembled.
     PublicationChanged,
-    /// A requested capability was unavailable.
-    CapabilityUnavailable,
+    /// A requested feature was unavailable.
+    FeatureUnavailable,
     /// The service stopped before its result bound.
     ResultTruncated,
     /// The service returned a code this client does not know.

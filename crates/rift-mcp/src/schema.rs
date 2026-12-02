@@ -72,12 +72,19 @@ const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
 );
 
 /// Replaces the examples of `search`, `symbols`, `edges`, `flows`, and `facets` with ones that read a package
-/// release, for a server whose `[search] default_scope` is `global`.
+/// release, for a server whose `[search] default_scope` is `global`, and drops every other
+/// example that names a project: in nested input definitions and in output schemas too.
 ///
 /// The declared examples name a project's own symbols and files, which a server holding no
 /// project cannot answer. Every replacement reads a release the global index holds, so each
-/// example a caller lists is one the server answers. Other tools keep their examples.
+/// example a caller lists is one the server answers.
 pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
+    for tool in tools.iter_mut() {
+        drop_local_examples(Arc::make_mut(&mut tool.input_schema));
+        if let Some(output) = tool.output_schema.as_mut() {
+            drop_local_examples(Arc::make_mut(output));
+        }
+    }
     for tool in tools {
         let examples = match tool.name.as_ref() {
             "search" => json!([{ "query": GLOBAL_EXAMPLE_SEARCH }]),
@@ -100,6 +107,99 @@ pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
             _ => continue,
         };
         Arc::make_mut(&mut tool.input_schema).insert("examples".to_owned(), examples);
+    }
+}
+
+/// Removes, at every depth of `schema`, each example that names a project, and an `examples`
+/// list left empty.
+fn drop_local_examples(schema: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(serde_json::Value::Array(examples)) = schema.get_mut("examples") {
+        examples.retain(|example| !names_a_project(example));
+        if examples.is_empty() {
+            schema.remove("examples");
+        }
+    }
+    for value in schema.values_mut() {
+        drop_local_examples_in(value);
+    }
+}
+
+fn drop_local_examples_in(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => drop_local_examples(object),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(drop_local_examples_in),
+        _ => {}
+    }
+}
+
+/// Whether `example` names what only a project index answers: a project path, a symbol whose
+/// owner is neither a package nor a runtime, a `@file` module, a revision other than a release,
+/// or a project source unit.
+fn names_a_project(example: &serde_json::Value) -> bool {
+    use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+    use rift_protocol::revision::{Revision, RevisionPoint};
+
+    if has_path_field(example) {
+        return true;
+    }
+    let mut addresses = Vec::new();
+    example_addresses(example, &mut addresses);
+    addresses.iter().any(|address| {
+        if address.starts_with("rift://symbol/") {
+            address.contains("/@file/")
+                || !SymbolIdentity::parse(address).is_ok_and(|identity| {
+                    matches!(
+                        identity.owner(),
+                        SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+                    )
+                })
+        } else if address.starts_with("rift://revision/") {
+            !Revision::parse(address)
+                .is_ok_and(|revision| matches!(revision.point(), RevisionPoint::Release(..)))
+        } else {
+            address.starts_with("rift://source/project/")
+        }
+    })
+}
+
+fn has_path_field(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(fields) => {
+            fields.contains_key("path") || fields.values().any(has_path_field)
+        }
+        serde_json::Value::Array(items) => items.iter().any(has_path_field),
+        _ => false,
+    }
+}
+
+/// Every `rift://` address an example names, in example text order: whole string values,
+/// and the addresses a SPARQL example holds inside its query text.
+fn example_addresses(value: &serde_json::Value, addresses: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => {
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("rift://") {
+                let tail = &rest[start..];
+                let end = tail
+                    .find(|character: char| {
+                        character.is_whitespace() || matches!(character, '>' | '"' | '\'')
+                    })
+                    .unwrap_or(tail.len());
+                addresses.push(tail[..end].to_owned());
+                rest = &tail[end..];
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                example_addresses(item, addresses);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for field in fields.values() {
+                example_addresses(field, addresses);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -165,7 +265,18 @@ mod tests {
                 served.name.as_ref(),
                 "search" | "symbols" | "edges" | "flows" | "facets"
             ) {
-                assert_eq!(served, declared, "{} keeps its examples", served.name);
+                let kept = declared.input_schema["examples"]
+                    .as_array()
+                    .expect("every tool lists examples")
+                    .iter()
+                    .filter(|example| !names_a_project(example))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    examples.iter().collect::<Vec<_>>(),
+                    kept,
+                    "{} keeps its examples that name no project",
+                    served.name
+                );
                 continue;
             }
             let schema = serde_json::Value::Object(served.input_schema.as_ref().clone());
@@ -202,6 +313,90 @@ mod tests {
         );
         assert!(GLOBAL_EXAMPLE_SYMBOL.contains(&format!("/{}/", package.name)));
         assert!(GLOBAL_EXAMPLE_REVISION.contains(&format!("/{}@", package.name)));
+    }
+
+    /// The input schema of `tool`, then its output schema when it has one.
+    fn tool_schemas(tool: &rmcp::model::Tool) -> Vec<serde_json::Value> {
+        std::iter::once(tool.input_schema.as_ref())
+            .chain(tool.output_schema.as_deref())
+            .map(|schema| serde_json::Value::Object(schema.clone()))
+            .collect()
+    }
+
+    /// Every `examples` list at any depth of `schema`.
+    fn every_examples_list<'a>(
+        schema: &'a serde_json::Value,
+        lists: &mut Vec<&'a serde_json::Value>,
+    ) {
+        match schema {
+            serde_json::Value::Object(fields) => {
+                if let Some(examples) = fields.get("examples") {
+                    lists.push(examples);
+                }
+                for field in fields.values() {
+                    every_examples_list(field, lists);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    every_examples_list(item, lists);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Under `[search] default_scope = "global"` no example of any tool names a local index,
+    /// at any depth of its input or output schema: every symbol address names a package or
+    /// runtime namespace and no `@file` module, every revision names a release, and no example
+    /// names a project path or source unit.
+    #[test]
+    fn global_examples_name_package_or_runtime_namespaces_alone() {
+        let declared = tool_listing();
+        let mut declared_lists = 0_usize;
+        for tool in &declared {
+            let schemas = tool_schemas(tool);
+            let mut lists = Vec::new();
+            for schema in &schemas {
+                every_examples_list(schema, &mut lists);
+            }
+            declared_lists += lists
+                .iter()
+                .filter(|examples| {
+                    examples
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(names_a_project))
+                })
+                .count();
+        }
+        assert!(
+            declared_lists > 0,
+            "the declared schemas carry project examples"
+        );
+        let mut served = declared;
+        serve_global_examples(&mut served);
+        let mut symbols = 0_usize;
+        for tool in &served {
+            let schemas = tool_schemas(tool);
+            let mut lists = Vec::new();
+            for schema in &schemas {
+                every_examples_list(schema, &mut lists);
+            }
+            for examples in lists {
+                let items = examples.as_array().expect("examples are a list");
+                assert!(!items.is_empty(), "{}: an empty examples list", tool.name);
+                for example in items {
+                    assert!(!names_a_project(example), "{}: {example}", tool.name);
+                    let mut addresses = Vec::new();
+                    example_addresses(example, &mut addresses);
+                    symbols += addresses
+                        .iter()
+                        .filter(|address| address.starts_with("rift://symbol/"))
+                        .count();
+                }
+            }
+        }
+        assert!(symbols > 0, "the global examples name package symbols");
     }
 
     #[test]

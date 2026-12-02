@@ -9,7 +9,7 @@ use rift_protocol::{
 
 use crate::{
     GlobalClient, PACKAGES_MAX, active_response_body_bytes_max, contract, failure, response,
-    serialize_body, smaller_bound, supports_feature, validate_body_for_capabilities,
+    serialize_body, smaller_bound, validate_body_for_capabilities,
 };
 
 impl GlobalClient {
@@ -44,13 +44,8 @@ impl GlobalClient {
                 for position in &request.positions {
                     owners.insert(global_source_owner(position.unit.as_str())?);
                 }
-                let capabilities = self.get_capabilities().await?;
-                if !supports_feature(&capabilities, "declarations") {
-                    return Err(failure::configuration_invalid(
-                        "feature",
-                        &format!("global API does not advertise feature: {}", "declarations"),
-                    ));
-                }
+                let capabilities = self.capabilities().await?;
+                crate::require_feature(&capabilities, crate::Feature::Declarations)?;
                 if owners.len() > smaller_bound(capabilities.bounds.packages_max, PACKAGES_MAX) {
                     return Err(failure::request_invalid(
                         "find_declarations",
@@ -66,9 +61,8 @@ impl GlobalClient {
                 )?;
                 let raw = self
                     .request(
-                        contract::Endpoint::Declarations,
+                        contract::Endpoint::Facets,
                         Some(body),
-                        None,
                         active_response_body_bytes_max(
                             &capabilities,
                             self.inner.config.max_response,

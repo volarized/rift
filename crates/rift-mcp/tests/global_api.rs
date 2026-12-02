@@ -1,6 +1,6 @@
 //! A fixture global API on a loopback port.
 //!
-//! It answers the capability, resolution, symbol, edge, syntax elements, search, and pattern endpoints
+//! It answers the context, symbol, edge, syntax elements, search, and pattern endpoints
 //! `rift-cloud-client` reads, and records every request it receives. Its collection holds
 //! one package, [`COLLECTED`], whose `src/lib.rs` declares [`DECLARATIONS`]; a symbol
 //! request answers the declaration it names, a syntax elements request that declaration's syntax
@@ -372,17 +372,28 @@ async fn global_handler(
     });
     let body = body.unwrap_or(Value::Null);
     let options = state.options;
-    if path.ends_with("/capabilities") {
-        return json_response(&capabilities(&options));
-    }
-    if path.ends_with("/resolutions") {
-        state.hold_resolution().await;
-        if let Some(status) = options.resolution_problem {
-            return problem_response(status);
+    if path.ends_with("/context") {
+        let entries = body["entries"].as_array().map_or(0, Vec::len);
+        // The fixture refuses a context past the entry bound it advertises.
+        if u64::try_from(entries).is_ok_and(|entries| entries > options.dependency_entries_max) {
+            return problem_response(StatusCode::PAYLOAD_TOO_LARGE);
         }
-        return json_response(&resolution(&body, options.python_collection));
+        let mut answer = if entries == 0 {
+            json!({
+                "available_exact": [], "resolved_requirements": [],
+                "missing_exact": [], "missing_requirements": []
+            })
+        } else {
+            state.hold_resolution().await;
+            if let Some(status) = options.resolution_problem {
+                return problem_response(status);
+            }
+            resolution(&body, options.python_collection)
+        };
+        answer["bounds"] = capabilities(&options);
+        return json_response(&answer);
     }
-    if path.ends_with("/declarations") {
+    if path.ends_with("/facets") && body.get("positions").is_some() {
         state.hold_declarations().await;
         return state.response(declarations(&body));
     }
@@ -392,6 +403,12 @@ async fn global_handler(
             return state.response(symbol_edges(&body));
         }
         return problem_response(StatusCode::NOT_FOUND);
+    }
+    if path.ends_with("/search") && body.get("pattern").is_some() {
+        return pattern_page(&body).map_or_else(
+            || StatusCode::BAD_REQUEST.into_response(),
+            |page| state.response(numbered_result(page, "items", page_number, max_results)),
+        );
     }
     if path.ends_with("/search") {
         state.hold_read().await;
@@ -420,12 +437,6 @@ async fn global_handler(
                     body["max_results"].as_u64().unwrap_or(10),
                 ))
             },
-        );
-    }
-    if path.ends_with("/patterns") {
-        return pattern_page(&body).map_or_else(
-            || StatusCode::BAD_REQUEST.into_response(),
-            |page| state.response(numbered_result(page, "items", page_number, max_results)),
         );
     }
     StatusCode::NOT_FOUND.into_response()
@@ -462,7 +473,7 @@ fn problem_response(status: StatusCode) -> Response {
 fn capabilities(options: &FixtureOptions) -> Value {
     let withheld = options.withheld_features;
     let features: Vec<&str> = [
-        "resolutions",
+        "context",
         "search",
         "symbols",
         "documentation_search",
@@ -510,7 +521,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
         fields.remove("documentation_revision");
     }
     if options.edges == EdgeFixture::Outgoing {
-        advertised["edge_capabilities"] = json!([{
+        advertised["edge_features"] = json!([{
             "direction": "out", "kinds": ["contains"],
             "bounds": {
                 "max_seeds": 16, "max_kinds": 16, "max_edges": 100,
@@ -1058,6 +1069,7 @@ fn pattern_page(request: &Value) -> Option<Value> {
         .collect();
     let mut answer = page(&items, &json!([]));
     answer.as_object_mut()?.remove("documentation_revision");
+    answer["pattern"] = request["pattern"].clone();
     Some(answer)
 }
 
