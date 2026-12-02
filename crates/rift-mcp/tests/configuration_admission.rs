@@ -51,7 +51,6 @@ connect_timeout = "100ms"
 request_timeout = "5m"
 attempts = 5
 max_in_flight = 32
-capabilities_ttl = "24h"
 resolution_ttl = "1m"
 failure_ttl = "1h"
 "#;
@@ -266,12 +265,6 @@ async fn out_of_range_global_values_refuse_with_exact_evidence() -> TestResult {
         ),
         ("attempts", "0", "global.attempts", "1..=5"),
         ("max_in_flight", "0", "global.max_in_flight", "1..=32"),
-        (
-            "capabilities_ttl",
-            "\"59s\"",
-            "global.capabilities_ttl",
-            "60000..=86400000",
-        ),
         (
             "resolution_ttl",
             "\"25h\"",

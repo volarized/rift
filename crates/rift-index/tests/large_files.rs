@@ -9,7 +9,7 @@ use std::path::Path;
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_index::{
     LastCapture, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexWarning,
-    capture_digests_with_languages,
+    capture_changes_with_languages,
 };
 use rift_protocol::configuration::LargeFileStrategy;
 use rift_ranking::DocumentKind;
@@ -108,18 +108,20 @@ fn split_holds_a_file_past_max_file_as_unparsed_text_in_chunks() -> TestResult {
             .all(|document| !document.identity().as_str().contains("BEACON_")),
         "no declaration of big.rs is indexed"
     );
-    let (captured, _) = capture_digests_with_languages(
+    let (captured, _) = capture_changes_with_languages(
         tree.path(),
         limits(LargeFileStrategy::Split)?,
         &SourceVisibility::default(),
-        &inclusion(LargeFileStrategy::Split),
-        &LanguageFileSelections::default(),
+        (
+            &inclusion(LargeFileStrategy::Split),
+            &LanguageFileSelections::default(),
+        ),
+        &index,
         &LastCapture::default(),
     )?;
-    assert_eq!(
-        captured,
-        index.digests(),
-        "a capture reads the held text as the build did"
+    assert!(
+        captured.is_current(),
+        "a capture reads the held text as the build did: {captured:?}"
     );
     Ok(())
 }

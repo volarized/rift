@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use rift_cloud_client::{
-    Config, DECLARATION_POSITIONS_MAX, GlobalClient, PACKAGES_MAX,
+    Config, ContextRequest, DECLARATION_POSITIONS_MAX, GlobalClient, PACKAGES_MAX,
     PackageAvailability as WireAvailability, PackageContextEntry as WireContextEntry,
     PackageDeclarationRequestPositionEncoding, PackageIdentity as WirePackageIdentity,
     PackagePatternMatch, PackagePatternRequest, PackagePatternRequestInclude,
-    PackageResolutionRequest, PackageSearchCandidate, PackageSearchRequest,
-    PackageSearchRequestInclude, PackageSearchRequestPhase, PackageSearchRequestTarget,
-    PreparedPackageResolutionRequest, QueryTerm, Warning, WarningCode,
+    PackageSearchCandidate, PackageSearchRequest, PackageSearchRequestInclude,
+    PackageSearchRequestPhase, PackageSearchRequestTarget, PreparedContextRequest, QueryTerm,
+    Warning, WarningCode,
 };
 use rift_dependency::DependencyContext;
 use rift_error::{RiftError, errors};
@@ -87,7 +87,7 @@ struct CachedResolutionRequest {
     requested: Vec<RequestedPackage>,
     entries_max: usize,
     context: Arc<DependencyContext>,
-    prepared: Arc<PreparedPackageResolutionRequest>,
+    prepared: Arc<PreparedContextRequest>,
 }
 
 /// The dependency context one current-tree read sends, beside the snapshot context and the
@@ -293,9 +293,6 @@ impl GlobalState {
             Ok(client) => client,
             Err(error) => return unanswered(failure_state(&error)),
         };
-        if let Err(error) = client.get_capabilities().await {
-            return unanswered(failure_state(&error));
-        }
         let mut entries = Vec::new();
         for callee in callees {
             let CalleePackage::Installed(package) = callee.package() else {
@@ -314,12 +311,15 @@ impl GlobalState {
             }
         }
         if entries.is_empty() {
+            if let Err(error) = client.capabilities().await {
+                return unanswered(failure_state(&error));
+            }
             let mut route = unanswered(RouteState::Available);
             route.client = Some(client);
             return route;
         }
         match client
-            .resolve_package_context(&rift_cloud_client::PackageResolutionRequest { entries })
+            .resolve_package_context(&rift_cloud_client::ContextRequest { entries })
             .await
         {
             Ok(resolution) => {
@@ -329,9 +329,9 @@ impl GlobalState {
         }
     }
 
-    /// The route of one read. The capabilities come first, so the resolution request
-    /// holds the context cut at the entry bound they advertise; a read past it would
-    /// otherwise answer no package at all.
+    /// The route of one read: one `/v1/context` request resolves the dependency context, cut
+    /// at the entry bound the service advertises. A client that has not learned that bound
+    /// yet learns it first from a context naming no entry.
     async fn route_inner(
         &self,
         configuration: &GlobalConfiguration,
@@ -369,8 +369,8 @@ impl GlobalState {
                 Arc::clone(&self.observation),
             );
         }
-        let capabilities = match client.get_capabilities().await {
-            Ok(capabilities) => capabilities,
+        let entries_max = match client.dependency_entries_max().await {
+            Ok(entries_max) => entries_max,
             Err(error) => {
                 return GlobalRoute::unanswered(
                     context,
@@ -379,13 +379,10 @@ impl GlobalState {
                 );
             }
         };
-        let (bounded, prepared) = match self
-            .prepared_resolution_request(read, capabilities.dependency_entries_max())
-            .await
-        {
+        let (bounded, prepared) = match self.prepared_resolution_request(read, entries_max).await {
             Ok(prepared) => prepared,
             Err(error) => {
-                let bounded = read.within(capabilities.dependency_entries_max());
+                let bounded = read.within(entries_max);
                 return GlobalRoute::unanswered(
                     &bounded,
                     failure_state(&error),
@@ -409,13 +406,7 @@ impl GlobalState {
         &self,
         read: &ReadContext<'_>,
         entries_max: usize,
-    ) -> Result<
-        (
-            Arc<DependencyContext>,
-            Arc<PreparedPackageResolutionRequest>,
-        ),
-        RiftError,
-    > {
+    ) -> Result<(Arc<DependencyContext>, Arc<PreparedContextRequest>), RiftError> {
         let mut held = self.prepared_resolution.lock().await;
         if let Some(cached) = held.as_ref()
             && cached
@@ -428,9 +419,7 @@ impl GlobalState {
             return Ok((Arc::clone(&cached.context), Arc::clone(&cached.prepared)));
         }
         let context = read.within(entries_max);
-        let prepared = Arc::new(PreparedPackageResolutionRequest::new(resolution_request(
-            &context,
-        ))?);
+        let prepared = Arc::new(PreparedContextRequest::new(resolution_request(&context))?);
         *held = Some(CachedResolutionRequest {
             snapshot: Arc::downgrade(read.snapshot),
             requested: read.requested.to_vec(),
@@ -447,7 +436,7 @@ impl GlobalState {
         configuration: &GlobalConfiguration,
         params: &rift_protocol::symbol_read::ExactSymbolParams,
     ) -> Result<rift_protocol::symbol_read::ExactSymbolResult, RiftError> {
-        self.client(configuration).await?.symbols(params).await
+        self.client(configuration).await?.symbol(params).await
     }
 
     /// The facets of one package or runtime symbol, read from the global API.
@@ -455,8 +444,11 @@ impl GlobalState {
         &self,
         configuration: &GlobalConfiguration,
         params: &rift_protocol::read::FacetsParams,
-    ) -> Result<rift_protocol::read::FacetsResult, RiftError> {
-        self.client(configuration).await?.facets(params).await
+    ) -> Result<rift_protocol::read::SymbolFacets, RiftError> {
+        self.client(configuration)
+            .await?
+            .symbol_facets(params)
+            .await
     }
 
     pub(crate) async fn client(
@@ -643,7 +635,7 @@ async fn captured_callee_source(
         if !claim_declaration_request(requests) {
             return Ok(false);
         }
-        let answer = client.facets(&request).await?;
+        let answer = client.symbol_facets(&request).await?;
         let matched =
             answer.revision == release && declared_kinds_match(&answer, id, &position.unit, held);
         verified.insert(verified_key, matched);
@@ -663,7 +655,7 @@ fn claim_declaration_request(requests: &mut u64) -> bool {
 /// Whether the first page of `answer` lists the facets of `id` with an item syntax element in `unit`, and
 /// every such item syntax element's source equals `held` at the syntax element's byte range.
 fn declared_kinds_match(
-    answer: &rift_protocol::read::FacetsResult,
+    answer: &rift_protocol::read::SymbolFacets,
     id: &SymbolId,
     unit: &rift_protocol::read::SourceUnitId,
     held: &str,
@@ -913,7 +905,7 @@ pub(crate) async fn package_patterns(
         .search_package_patterns(
             &request,
             rift_cloud_client::PAGE_LIMIT_MAX
-                .min(client.get_capabilities().await?.bounds.page_limit_max),
+                .min(client.capabilities().await?.bounds.page_limit_max),
             1,
         )
         .await?;
@@ -953,7 +945,7 @@ fn extend_page_warnings(target: &mut Vec<ReadWarning>, warnings: Vec<Warning>) {
                 WarningCode::QueryNarrowed => GlobalPageWarningCode::QueryNarrowed,
                 WarningCode::SourceTruncated => GlobalPageWarningCode::SourceTruncated,
                 WarningCode::PublicationChanged => GlobalPageWarningCode::PublicationChanged,
-                WarningCode::CapabilityUnavailable => GlobalPageWarningCode::CapabilityUnavailable,
+                WarningCode::FeatureUnavailable => GlobalPageWarningCode::FeatureUnavailable,
                 WarningCode::ResultTruncated => GlobalPageWarningCode::ResultTruncated,
                 WarningCode::RequirementUnsatisfied | WarningCode::Unknown => {
                     GlobalPageWarningCode::Unknown
@@ -1388,9 +1380,9 @@ impl GlobalRoute {
     /// Discards a remote lane that failed after the resolution: the read answers project
     /// hits alone, with the typed global warning naming the failure.
     ///
-    /// A lane the global API's capabilities do not advertise is no failure of the
+    /// A lane the global API does not advertise is no failure of the
     /// service: the resolution's own warnings stand, and the read warns
-    /// `capability_unavailable` naming the feature.
+    /// `feature_unavailable` naming the feature.
     pub(crate) fn discard_remote(&mut self, error: &RiftError) {
         self.client = None;
         self.remote_packages.clear();
@@ -1410,8 +1402,8 @@ impl GlobalRoute {
     }
 
     /// The warnings a read whose `scope` reaches packages carries: the typed global
-    /// warning when the global API did not answer, or `capability_unavailable` when its
-    /// capabilities do not advertise the feature the read needs, then at most
+    /// warning when the global API did not answer, or `feature_unavailable` when it
+    /// does not advertise the feature the read needs, then at most
     /// `DEPENDENCY_WARNINGS_MAX` package and dependency-context warnings together. Those
     /// name each degraded resolver in resolver order, each context entry no public registry
     /// serves with the missing capability its kind names, each entry the global publication
@@ -1469,7 +1461,7 @@ impl GlobalRoute {
 
     /// The warnings a read that asked the global API for no package facts of its own
     /// carries: the typed warning naming why the global API did not answer, or
-    /// `capability_unavailable` naming the feature its capabilities do not advertise.
+    /// `feature_unavailable` naming the feature the global API does not advertise.
     pub(crate) fn service_warnings(&self) -> Vec<ReadWarning> {
         self.state_warning()
             .into_iter()
@@ -1539,11 +1531,11 @@ impl GlobalRoute {
     }
 }
 
-/// The warning a read carries when the global API's capabilities do not advertise
+/// The warning a read carries when the global API does not advertise
 /// `feature`, which the read needs for its package facts.
 fn unadvertised_feature_warning(feature: &str) -> ReadWarning {
     ReadWarning::GlobalPageWarning {
-        warning_code: GlobalPageWarningCode::CapabilityUnavailable,
+        warning_code: GlobalPageWarningCode::FeatureUnavailable,
         detail: Some(format!(
             "the global API does not advertise the `{feature}` feature, so no package \
              answers this read"
@@ -1606,8 +1598,8 @@ fn failure_class_label(class: GlobalFailureClass) -> &'static str {
 // client holds it to; the route cuts it again at a smaller bound the capabilities advertise.
 const _: () = assert!(rift_dependency::PACKAGES_MAX <= rift_cloud_client::DEPENDENCY_ENTRIES_MAX);
 
-fn resolution_request(context: &DependencyContext) -> PackageResolutionRequest {
-    PackageResolutionRequest {
+fn resolution_request(context: &DependencyContext) -> ContextRequest {
+    ContextRequest {
         entries: context
             .entries()
             .iter()
@@ -1648,7 +1640,7 @@ fn protocol_context_entry(entry: WireContextEntry) -> PackageContextEntry {
 fn resolved_route(
     context: &Arc<DependencyContext>,
     client: GlobalClient,
-    resolution: rift_cloud_client::PackageResolutionResponse,
+    resolution: rift_cloud_client::ContextResponse,
     observation: Arc<StdMutex<Option<ServiceState>>>,
 ) -> GlobalRoute {
     let substituted = resolution
@@ -1790,6 +1782,27 @@ mod tests {
     use rift_protocol::read::GlobalFailureClass;
     use rift_ranking::{ParsedQuery, QueryPhase};
     use rift_tracing::{ScopedRecorder, SeriesValue};
+
+    /// A `/v1/context` answer: `resolution` with the capabilities every read respects.
+    fn context_answer(mut resolution: serde_json::Value) -> serde_json::Value {
+        resolution["bounds"] = serde_json::json!({
+            "supported_package_managers": ["cargo", "npm"],
+            "supported_features": ["context", "search", "symbols"],
+            "publication_format": "rift-package-index-v2",
+            "analyzer_revision": "analyzer-v1",
+            "corpus_revision": "corpus-v1",
+            "required_search_fields": ["name", "qualified_name", "documentation", "signature"],
+            "bounds": {
+                "request_body_bytes_max": 1_048_576, "response_body_bytes_max": 1_048_576,
+                "dependency_entries_max": 100, "query_bytes_max": 4096, "query_terms_max": 32,
+                "query_term_bytes_max": 256, "identifiers_max": 16, "identifier_bytes_max": 4096,
+                "packages_max": 100, "page_limit_min": 1, "page_limit_max": 100,
+                "page_limit_default": 10, "candidate_pool_max": 100,
+                "warnings_max": 32, "source_bytes_max": 1_048_576
+            }
+        });
+        resolution
+    }
 
     #[test]
     fn client_failures_map_to_bounded_warning_classes() {
@@ -2447,8 +2460,8 @@ mod tests {
                 GlobalPageWarningCode::PublicationChanged,
             ),
             (
-                WarningCode::CapabilityUnavailable,
-                GlobalPageWarningCode::CapabilityUnavailable,
+                WarningCode::FeatureUnavailable,
+                GlobalPageWarningCode::FeatureUnavailable,
             ),
             (
                 WarningCode::ResultTruncated,
@@ -2913,8 +2926,8 @@ mod tests {
             ..rift_cloud_client::Config::default()
         })
         .expect("disabled client");
-        let resolution: rift_cloud_client::PackageResolutionResponse =
-            serde_json::from_value(serde_json::json!({
+        let resolution: rift_cloud_client::ContextResponse =
+            serde_json::from_value(context_answer(serde_json::json!({
                 "available_exact": [],
                 "resolved_requirements": [
                     {
@@ -2939,7 +2952,7 @@ mod tests {
                     "code": "requirement_unsatisfied",
                     "detail": "npm/typescript ~5.7.2 answered by 5.9.3"
                 }]
-            }))
+            })))
             .expect("resolution fixture");
         let mut route = super::resolved_route(
             &Arc::new(DependencyContext::default()),
@@ -3004,8 +3017,8 @@ mod tests {
         assert_eq!(warning_codes(&route), ["global_api_unavailable"]);
     }
 
-    /// A remote lane the capabilities do not advertise drops the lane alone: the read warns
-    /// `capability_unavailable` naming the feature, the resolution's own warnings stand, and
+    /// A remote lane the global API does not advertise drops the lane alone: the read warns
+    /// `feature_unavailable` naming the feature, the resolution's own warnings stand, and
     /// the route reads no package.
     #[test]
     fn an_unadvertised_feature_keeps_the_resolution_warnings() {
@@ -3017,13 +3030,13 @@ mod tests {
             ..rift_cloud_client::Config::default()
         })
         .expect("disabled client");
-        let resolution: rift_cloud_client::PackageResolutionResponse =
-            serde_json::from_value(serde_json::json!({
+        let resolution: rift_cloud_client::ContextResponse =
+            serde_json::from_value(context_answer(serde_json::json!({
                 "available_exact": [{"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"}],
                 "resolved_requirements": [],
                 "missing_exact": [{"manager": "cargo", "registry": "crates.io", "name": "absent", "version": "1.0.0"}],
                 "missing_requirements": []
-            }))
+            })))
             .expect("resolution fixture");
         let mut route = super::resolved_route(
             &Arc::new(DependencyContext::default()),
@@ -3049,7 +3062,7 @@ mod tests {
         assert_eq!(
             route.warnings()[0],
             ReadWarning::GlobalPageWarning {
-                warning_code: rift_protocol::read::GlobalPageWarningCode::CapabilityUnavailable,
+                warning_code: rift_protocol::read::GlobalPageWarningCode::FeatureUnavailable,
                 detail: Some(
                     "the global API does not advertise the `patterns` feature, so no package \
                      answers this read"
@@ -3169,7 +3182,7 @@ mod tests {
 #[cfg(test)]
 mod captured_runtime_tests {
     use super::declared_kinds_match;
-    use rift_protocol::read::{FacetsResult, SymbolId};
+    use rift_protocol::read::{SymbolFacets, SymbolId};
 
     const ID: &str = "rift://symbol/stdlib/cpython/python/builtins#len";
     const UNIT: &str = "rift://source/stdlib/cpython/builtins.pyi";
@@ -3189,7 +3202,7 @@ mod captured_runtime_tests {
         syntax_element
     }
 
-    fn answer(symbol: Option<&str>, facets: &[serde_json::Value]) -> FacetsResult {
+    fn answer(symbol: Option<&str>, facets: &[serde_json::Value]) -> SymbolFacets {
         let revision = "rift://revision/stdlib/cpython@3.12.3";
         let root = &facets[0];
         let answer = serde_json::json!({"symbol":symbol.unwrap_or("rift://symbol/stdlib/cpython/python/builtins#other"),"revision":revision,"pagination":{"page":1,"pages":1,"max_results":10,"total":1},"declarations":[{

@@ -135,6 +135,17 @@ pub struct Digest(
     pub String,
 );
 
+/// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
+/// lowercase hex characters, and the serial moves on each publication that changes a file.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+#[schemars(transparent)]
+pub struct TreeRevision(
+    #[schemars(example = &"4e1b6c1ab5d6ddbd.1764460800000123")]
+    #[schemars(regex(pattern = r"^[0-9a-f]{16}\.(?:0|[1-9][0-9]{0,19})$"))]
+    pub String,
+);
+
 /// One block of documentation attached to a declaration, in the markup it was written in.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 pub struct Documentation {
@@ -803,12 +814,19 @@ pub struct FacetRegion {
 #[schemars(extend("examples" = [
     {
         "symbol": "rift://symbol/local/rust/app/config#load_config"
+    },
+    {
+        "symbol": [
+            "rift://symbol/local/rust/app/config#load_config",
+            "rift://symbol/local/rust/app/config#parse_config"
+        ]
     }
 ]))]
 pub struct FacetsParams {
-    /// The symbol whose declarations the server reads. A package or runtime symbol is read
-    /// through the global API.
-    pub symbol: SymbolId,
+    /// The symbol whose declarations the server reads, or a list of distinct symbols. The
+    /// answer holds one entry per symbol, in request order. A package or runtime symbol is
+    /// read through the global API.
+    pub symbol: crate::symbol_read::SymbolIds,
     /// Defining registry of a package symbol. A release revision can also select it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<crate::identity::Registry>,
@@ -831,7 +849,7 @@ impl FacetsParams {
     #[must_use]
     pub fn of(symbol: SymbolId) -> Self {
         Self {
-            symbol,
+            symbol: crate::symbol_read::SymbolIds::one(symbol),
             registry: None,
             page: PAGE_DEFAULT,
             max_results: MAX_RESULTS_DEFAULT,
@@ -1046,7 +1064,7 @@ fn default_page() -> u64 {
                 ]
             }
         ],
-        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11",
+        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
         "pagination": {
             "page": 1,
             "pages": 1,
@@ -1055,7 +1073,7 @@ fn default_page() -> u64 {
         }
     }
 ]))]
-pub struct FacetsResult {
+pub struct SymbolFacets {
     /// The symbol whose declarations this answer carries.
     pub symbol: SymbolId,
     /// Declarations in symbol order, with each declaration's syntax elements in pre-order.
@@ -1067,6 +1085,49 @@ pub struct FacetsResult {
     /// Conditions affecting this answer. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReadWarning>,
+}
+
+/// A symbol whose declarations could not be read; the other entries of the answer stand.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnavailableFacets {
+    /// The requested symbol ID.
+    #[serde(deserialize_with = "crate::symbol_read::deserialize_symbol_id")]
+    #[schemars(with = "crate::identity::SymbolIdentity")]
+    pub symbol: SymbolId,
+    /// The cause of unavailability.
+    pub reason: crate::symbol_read::SymbolUnavailableReason,
+}
+
+/// The declarations of one requested symbol, or the cause of unavailability.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum FacetsEntry {
+    /// The declarations were read.
+    Read(SymbolFacets),
+    /// The read of this symbol failed.
+    Unavailable(UnavailableFacets),
+}
+
+impl FacetsEntry {
+    /// The requested symbol ID.
+    #[must_use]
+    pub const fn symbol(&self) -> &SymbolId {
+        match self {
+            Self::Read(facets) => &facets.symbol,
+            Self::Unavailable(unavailable) => &unavailable.symbol,
+        }
+    }
+}
+
+/// The declarations or cause of unavailability of each symbol, in request order.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = schema::wrap_symbol_facets_examples)]
+pub struct FacetsResult {
+    /// One entry per requested symbol, in request order.
+    #[schemars(length(min = 1, max = crate::symbol_read::SYMBOL_IDS_MAX))]
+    pub symbols: Vec<FacetsEntry>,
 }
 
 /// One package as its package manager identifies it.
@@ -1433,15 +1494,15 @@ pub enum ReadWarning {
         detail: String,
     },
     /// The answer was computed from an index that lags the tree the read captured. Facts
-    /// derived from the index may miss the newest writes; the digests state which two
-    /// trees disagree. When the two digests are equal, the tree moved in recorded files
-    /// outside the syntax-indexed ones or in the configuration file, and `detail` says
-    /// which.
+    /// derived from the index may miss the newest writes; the revisions state which two
+    /// trees disagree. When the two revisions are equal, only the configuration file
+    /// moved, and `detail` says so.
     StaleIndex {
         /// Tree revision the published index covers.
-        index_tree_revision: Digest,
-        /// Tree revision the read captured.
-        captured_tree_revision: Digest,
+        index_tree_revision: TreeRevision,
+        /// Tree revision the captured tree publishes as: the next serial after
+        /// `index_tree_revision` when a file moved.
+        captured_tree_revision: TreeRevision,
         /// Why the warning was raised - prose for a reader; nothing keys on it.
         #[schemars(length(max = 4096))]
         detail: String,
@@ -1745,15 +1806,14 @@ pub enum ReadWarning {
     },
     /// The global package page carried a bounded condition while its items remained valid.
     /// `warning_code` identifies the condition and `detail` carries its bounded explanation.
-    /// `capability_unavailable` also names a feature the global API's capabilities do not
-    /// advertise, such as `patterns` for a `pattern` search, and the answer then carries the
-    /// project hits alone.
+    /// `feature_unavailable` names a feature the global API does not advertise, such as
+    /// `patterns` for a `pattern` search, and the answer then carries the project hits alone.
     GlobalPageWarning {
         /// Stable condition code returned by the global package service, or
-        /// `capability_unavailable` for a feature its capabilities do not advertise.
+        /// `feature_unavailable` for a feature it does not advertise.
         warning_code: GlobalPageWarningCode,
         /// Optional bounded explanation returned by the global package service, or the
-        /// feature its capabilities do not advertise.
+        /// feature it does not advertise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(length(max = 12_431))]
         detail: Option<String>,
@@ -1858,8 +1918,8 @@ pub enum GlobalPageWarningCode {
     SourceTruncated,
     /// The publication changed while pages were assembled.
     PublicationChanged,
-    /// A requested capability was unavailable.
-    CapabilityUnavailable,
+    /// A requested feature was unavailable.
+    FeatureUnavailable,
     /// The service stopped before its result bound.
     ResultTruncated,
     /// The service returned a code this client does not know.

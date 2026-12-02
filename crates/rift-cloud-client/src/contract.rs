@@ -44,71 +44,61 @@ const ERROR_STATUSES: [StatusCode; 10] = [
     StatusCode::SERVICE_UNAVAILABLE,
 ];
 
-const ENDPOINTS: [Endpoint; 9] = [
-    Endpoint::Capabilities,
-    Endpoint::Resolutions,
+const ENDPOINTS: [Endpoint; 7] = [
+    Endpoint::Stats,
+    Endpoint::Context,
     Endpoint::Search,
     Endpoint::Symbols,
     Endpoint::Edges,
     Endpoint::Flows,
     Endpoint::Facets,
-    Endpoint::Patterns,
-    Endpoint::Declarations,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Endpoint {
-    Capabilities,
-    Resolutions,
+    Stats,
+    Context,
     Search,
     Symbols,
     Edges,
     Flows,
     Facets,
-    Patterns,
-    Declarations,
 }
 
 impl Endpoint {
     pub(crate) const fn path(self) -> &'static str {
         match self {
-            Self::Capabilities => "/v1/capabilities",
-            Self::Resolutions => "/v1/resolutions",
+            Self::Stats => "/v1/stats",
+            Self::Context => "/v1/context",
             Self::Search => "/v1/search",
             Self::Symbols => "/v1/symbols",
             Self::Edges => "/v1/edges",
             Self::Flows => "/v1/flows",
             Self::Facets => "/v1/facets",
-            Self::Patterns => "/v1/patterns",
-            Self::Declarations => "/v1/declarations",
         }
     }
 
     pub(crate) fn method(self) -> Method {
         match self {
-            Self::Capabilities => Method::GET,
-            Self::Resolutions
+            Self::Stats => Method::GET,
+            Self::Context
             | Self::Search
             | Self::Symbols
             | Self::Edges
             | Self::Flows
-            | Self::Facets
-            | Self::Patterns
-            | Self::Declarations => Method::POST,
+            | Self::Facets => Method::POST,
         }
     }
 
     pub(crate) const fn operation_id(self) -> &'static str {
         match self {
-            Self::Capabilities => "getCapabilities",
-            Self::Resolutions => "resolvePackageContext",
+            Self::Stats => "getStats",
+            Self::Context => "resolvePackageContext",
             Self::Search => "searchPackages",
             Self::Symbols => "symbols",
             Self::Edges => "edges",
             Self::Flows => "flows",
             Self::Facets => "facets",
-            Self::Patterns => "searchPackagePatterns",
-            Self::Declarations => "findDeclarations",
         }
     }
 
@@ -116,13 +106,12 @@ impl Endpoint {
         let mut statuses = ERROR_STATUSES.into_iter().collect::<BTreeSet<_>>();
         statuses.insert(StatusCode::OK);
         statuses.insert(StatusCode::GATEWAY_TIMEOUT);
-        if matches!(self, Self::Symbols | Self::Facets) {
+        if self == Self::Facets {
             statuses.insert(StatusCode::NOT_FOUND);
         }
-        if self == Self::Capabilities {
+        if self == Self::Stats {
             statuses.remove(&StatusCode::PAYLOAD_TOO_LARGE);
             statuses.remove(&StatusCode::UNSUPPORTED_MEDIA_TYPE);
-            statuses.insert(StatusCode::NOT_MODIFIED);
         }
         statuses
     }
@@ -354,10 +343,8 @@ fn validate_response_media(
             }
             continue;
         }
-        if matches!(
-            endpoint,
-            Endpoint::Symbols | Endpoint::Search | Endpoint::Edges
-        ) && *status == StatusCode::SERVICE_UNAVAILABLE
+        if matches!(endpoint, Endpoint::Search | Endpoint::Edges)
+            && *status == StatusCode::SERVICE_UNAVAILABLE
         {
             if response.content.len() != 2
                 || !response.content.contains_key("application/json")
@@ -369,9 +356,7 @@ fn validate_response_media(
             }
             continue;
         }
-        let expected = if *status == StatusCode::OK
-            || (endpoint == Endpoint::Symbols && *status == StatusCode::NOT_FOUND)
-        {
+        let expected = if *status == StatusCode::OK {
             "application/json"
         } else {
             "application/problem+json"
@@ -414,11 +399,17 @@ fn validate_search_contract(document: &Value) -> Result<(), String> {
     for (schema, expected) in [
         (
             &operation["requestBody"]["content"]["application/json"]["schema"],
-            json!({"$ref": "#/components/schemas/PackageSearchRequest"}),
+            json!({"oneOf": [
+                {"$ref": "#/components/schemas/PackageSearchRequest"},
+                {"$ref": "#/components/schemas/PackagePatternRequest"}
+            ]}),
         ),
         (
             &operation["responses"]["200"]["content"]["application/json"]["schema"],
-            json!({"$ref": "#/components/schemas/PackageSearchPage"}),
+            json!({"oneOf": [
+                {"$ref": "#/components/schemas/PackageSearchPage"},
+                {"$ref": "#/components/schemas/PackagePatternPage"}
+            ]}),
         ),
         (
             &operation["responses"]["503"]["content"]["application/json"]["schema"],
@@ -426,7 +417,7 @@ fn validate_search_contract(document: &Value) -> Result<(), String> {
         ),
     ] {
         if schema != &expected {
-            return Err("POST /v1/search must declare ranked package reads".to_owned());
+            return Err("POST /v1/search must declare ranked and pattern package reads".to_owned());
         }
     }
     Ok(())
@@ -466,16 +457,12 @@ fn validate_symbol_contract(document: &Value) -> Result<(), String> {
         return Err("POST /v1/symbols must not declare query selectors".to_owned());
     }
     let request = &operation["requestBody"]["content"]["application/json"]["schema"];
-    if request != &json!({"$ref": "#/components/schemas/ExactSymbolParams"}) {
-        return Err("POST /v1/symbols request must use ExactSymbolParams".to_owned());
+    if request != &json!({"$ref": "#/components/schemas/ExactSymbolsParams"}) {
+        return Err("POST /v1/symbols request must use ExactSymbolsParams".to_owned());
     }
-    for status in ["200", "404", "503"] {
-        let response = &operation["responses"][status]["content"]["application/json"]["schema"];
-        if response != &json!({"$ref": "#/components/schemas/ExactSymbolResult"}) {
-            return Err(format!(
-                "POST /v1/symbols {status} response must use ExactSymbolResult"
-            ));
-        }
+    let response = &operation["responses"]["200"]["content"]["application/json"]["schema"];
+    if response != &json!({"$ref": "#/components/schemas/ExactSymbolsResult"}) {
+        return Err("POST /v1/symbols 200 response must use ExactSymbolsResult".to_owned());
     }
     let schemas = &document["components"]["schemas"];
     let max_results_max = rift_protocol::read::PAGE_LIMIT_MAX;
@@ -487,8 +474,8 @@ fn validate_symbol_contract(document: &Value) -> Result<(), String> {
             max_results_max,
         ),
         (
-            "ExactSymbolParams/max_results/maximum",
-            schemas["ExactSymbolParams"]["properties"]["max_results"]["maximum"].as_u64(),
+            "ExactSymbolsParams/max_results/maximum",
+            schemas["ExactSymbolsParams"]["properties"]["max_results"]["maximum"].as_u64(),
             max_results_max,
         ),
     ] {
@@ -504,12 +491,27 @@ fn validate_facets_contract(document: &Value) -> Result<(), String> {
         return Err("POST /v1/facets must not declare query selectors".to_owned());
     }
     let request = &operation["requestBody"]["content"]["application/json"]["schema"];
-    if request != &json!({"$ref": "#/components/schemas/FacetsParams"}) {
-        return Err("POST /v1/facets request must use FacetsParams".to_owned());
+    if request
+        != &json!({"oneOf": [
+            {"$ref": "#/components/schemas/FacetsParams"},
+            {"$ref": "#/components/schemas/FindDeclarationsParams"}
+        ]})
+    {
+        return Err(
+            "POST /v1/facets request must use FacetsParams or FindDeclarationsParams".to_owned(),
+        );
     }
     let response = &operation["responses"]["200"]["content"]["application/json"]["schema"];
-    if response != &json!({"$ref": "#/components/schemas/FacetsResult"}) {
-        return Err("POST /v1/facets 200 response must use FacetsResult".to_owned());
+    if response
+        != &json!({"oneOf": [
+            {"$ref": "#/components/schemas/FacetsResult"},
+            {"$ref": "#/components/schemas/FindDeclarationsResult"}
+        ]})
+    {
+        return Err(
+            "POST /v1/facets 200 response must use FacetsResult or FindDeclarationsResult"
+                .to_owned(),
+        );
     }
     expect_bound(
         "x-rift-page-source-bytes-max",
@@ -531,16 +533,8 @@ fn validate_bounds(spec: &Spec) -> Result<(), String> {
     let page_items_max =
         usize::try_from(crate::PAGE_LIMIT_MAX).map_err(|error| error.to_string())?;
     let expected_max_items = [
-        (
-            "PackageResolutionRequest",
-            "entries",
-            DEPENDENCIES_PACKAGES_MAX,
-        ),
-        (
-            "PackageResolutionResponse",
-            "warnings",
-            crate::DEPENDENCY_ENTRIES_MAX,
-        ),
+        ("ContextRequest", "entries", DEPENDENCIES_PACKAGES_MAX),
+        ("ContextResponse", "warnings", crate::DEPENDENCY_ENTRIES_MAX),
         ("PackageSearchPage", "items", page_items_max),
         ("PackagePatternPage", "items", page_items_max),
         (
@@ -582,9 +576,9 @@ fn validate_bounds(spec: &Spec) -> Result<(), String> {
         serde_json::Number::from(crate::PAGE_LIMIT_MAX),
     )?;
     for property in ["page_limit_min", "page_limit_max", "page_limit_default"] {
-        let schema = property_schema(spec, "CapabilityBounds", property)?;
+        let schema = property_schema(spec, "ReadBounds", property)?;
         expect_bound(
-            &format!("CapabilityBounds/properties/{property}/maximum"),
+            &format!("ReadBounds/properties/{property}/maximum"),
             schema.maximum,
             serde_json::Number::from(crate::PAGE_LIMIT_MAX),
         )?;
@@ -603,9 +597,9 @@ fn validate_bounds(spec: &Spec) -> Result<(), String> {
             rift_protocol::configuration::GLOBAL_SOURCE_BYTES_MAX,
         ),
     ] {
-        let schema = property_schema(spec, "CapabilityBounds", property)?;
+        let schema = property_schema(spec, "ReadBounds", property)?;
         expect_bound(
-            &format!("CapabilityBounds/properties/{property}/maximum"),
+            &format!("ReadBounds/properties/{property}/maximum"),
             schema.maximum,
             serde_json::Number::from(maximum),
         )?;
@@ -710,9 +704,10 @@ fn validate_warning_detail_bound(spec: &Spec) -> Result<(), String> {
     )
 }
 
-/// Pins the files bound the pattern operation states to the one the client enforces.
+/// Pins the files bound the search operation states for pattern pages to the one the client
+/// enforces.
 fn validate_pattern_page_bound(spec: &Spec) -> Result<(), String> {
-    let endpoint = Endpoint::Patterns;
+    let endpoint = Endpoint::Search;
     let operation = spec
         .operation(&endpoint.method(), endpoint.path())
         .ok_or_else(|| format!("{} is missing", endpoint.path()))?;
@@ -889,8 +884,8 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<DocumentationContext>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchHit>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchTraversal>();
-    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolParams>();
-    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolResult>();
+    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolsParams>();
+    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolsResult>();
     let _ = generator.subschema_for::<rift_protocol::read::FacetsParams>();
     let _ = generator.subschema_for::<rift_protocol::read::FacetsResult>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsParams>();
@@ -900,7 +895,7 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsResult>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeSearchRequest>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeSearchPage>();
-    let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeCapability>();
+    let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeFeature>();
     let _ = generator.subschema_for::<rift_protocol::search_read::SearchUnavailable>();
 
     // oas3 0.22 omits JSON Schema keywords used by shared models, including

@@ -17,8 +17,7 @@ const LOAD: &str = "rift://symbol/local/rust/app/config/load";
 const UNIT: &str = "rift://source/project/src/main.rs";
 const COMMIT: &str = "rift://revision/git/0123456789abcdef0123456789abcdef01234567";
 const RELEASE: &str = "rift://revision/cargo/crates.io/demo@1.0.0";
-const TREE: &str =
-    "rift://revision/tree/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+const TREE: &str = "rift://revision/tree/9f86d081884c7d65.1";
 
 fn symbol(id: &str) -> SymbolId {
     SymbolId(id.to_owned())

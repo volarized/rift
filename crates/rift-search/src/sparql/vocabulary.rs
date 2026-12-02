@@ -174,7 +174,7 @@ impl VocabularyClass {
                 "One physical usage of a symbol. An occurrence names its source range and, when known, its enclosing symbol."
             }
             Self::Revision => {
-                "A point on the history axis: `rift://revision/git/<commit sha>`, a package or runtime release such as `rift://revision/cargo/crates.io/demo@1.0.0`, or a served working tree `rift://revision/tree/<digest>`."
+                "A point on the history axis: `rift://revision/git/<commit sha>`, a package or runtime release such as `rift://revision/cargo/crates.io/demo@1.0.0`, or a served working tree `rift://revision/tree/<origin>.<serial>`."
             }
             Self::SourceUnit => {
                 "A physical file with a revision-free identity, such as `rift://source/project/src/lib.rs`."

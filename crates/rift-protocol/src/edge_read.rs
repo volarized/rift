@@ -4,22 +4,20 @@ use crate::read::{
     Edge, EdgeKind, PackageIdentity, RuntimeIdentity, SourceUnitId, SourceUnitSpan, Symbol,
     SymbolId, TraversalDirection,
 };
-use crate::symbol_read::{CapturedView, CapturedViewId, SymbolDeclaration};
+use crate::symbol_read::{CapturedView, CapturedViewId, SymbolDeclaration, SymbolIds};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Default canonical subjects in one raw adjacency batch, before accepted policy applies.
-pub const EDGE_SEEDS_MAX: usize = 64;
-/// Capability advertised for the raw edge reads of `/v1/edges`.
-pub const EDGES_FEATURE: &str = "edges";
+pub const EDGE_IDS_MAX: usize = 64;
 
 /// Positive count bounds for one raw edge operation.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeBounds {
-    /// Most subjects in one request.
+    /// Most symbol IDs one request's `id` names.
     #[schemars(range(min = 1))]
-    pub max_seeds: u64,
+    pub max_ids: u64,
     /// Most selected kinds in one request.
     #[schemars(range(min = 1))]
     pub max_kinds: u64,
@@ -40,7 +38,7 @@ pub struct EdgeBounds {
 /// One edge operation the reader establishes from its existing collected facts.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct EdgeCapability {
+pub struct EdgeFeature {
     /// Supported direction relative to each selected subject.
     pub direction: TraversalDirection,
     /// Kinds whose complete selected-domain reads the reader supports.
@@ -118,9 +116,9 @@ pub struct EdgeOccurrence {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeSelection {
-    /// Established subjects whose complete adjacency is required.
-    #[schemars(length(min = 1))]
-    pub seeds: Vec<SymbolId>,
+    /// One established subject or a list of distinct subjects whose complete adjacency is
+    /// required. The answer holds one group per subject, in request order.
+    pub id: SymbolIds,
     /// Direction relative to each selected subject.
     pub direction: TraversalDirection,
     /// Portable edge kinds. Empty selects every available kind.

@@ -1,5 +1,6 @@
 use super::*;
-use rift_protocol::read::{FACETS_SOURCE_BYTES_MAX, FacetsParams, FacetsResult, SymbolId};
+use rift_protocol::read::{FACETS_SOURCE_BYTES_MAX, FacetsParams, SymbolFacets, SymbolId};
+use rift_protocol::symbol_read::SymbolIds;
 use serde_json::{Value, json};
 
 const SYMBOL: &str = "rift://symbol/cargo/demo/rust/demo#beacon";
@@ -68,9 +69,9 @@ fn set_ordinal(declaration: &mut Value, ordinal: u64) {
 /// One named change to a valid facets answer.
 type AnswerMutation = (&'static str, fn(&mut Value));
 
-async fn facets_answer(value: Value) -> Result<FacetsResult, RiftError> {
+async fn facets_answer(value: Value) -> Result<SymbolFacets, RiftError> {
     let (_server, client) = operation_client(OperationFixture::Facets(value, StatusCode::OK)).await;
-    client.facets(&facets_request()).await
+    client.symbol_facets(&facets_request()).await
 }
 
 #[tokio::test]
@@ -81,10 +82,10 @@ async fn test_fixture_facets_list_a_package_symbol_from_its_symbol_alone() {
     ))
     .await;
     let answer = client
-        .facets(&facets_request())
+        .symbol_facets(&facets_request())
         .await
         .unwrap_or_else(|error| panic!("facets: {error:?}"));
-    let expected: FacetsResult =
+    let expected: SymbolFacets =
         serde_json::from_value(facets_response_json()).expect("facets response fixture");
     assert_eq!(answer, expected);
     assert!(
@@ -160,6 +161,29 @@ async fn facets_requests_outside_the_served_form_refuse_before_any_request() {
 }
 
 #[tokio::test]
+async fn a_single_facet_read_refuses_a_symbol_list_before_any_request() {
+    let (server, client) = operation_client(OperationFixture::Facets(
+        facets_response_json(),
+        StatusCode::OK,
+    ))
+    .await;
+    let request = FacetsParams {
+        symbol: SymbolIds::new(vec![
+            SymbolId(SYMBOL.to_owned()),
+            SymbolId("rift://symbol/cargo/demo/rust/demo#helper_beacon".to_owned()),
+        ])
+        .expect("two distinct symbols"),
+        ..facets_request()
+    };
+    let error = client
+        .symbol_facets(&request)
+        .await
+        .expect_err("a single facet read names one symbol");
+    assert_registered_field(&error, "rift.client.request_invalid", "symbol");
+    assert_eq!(server.state.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn a_symbol_the_release_does_not_declare_refuses_symbol_not_found() {
     let (_server, client) =
         operation_client(OperationFixture::Facets(Value::Null, StatusCode::NOT_FOUND)).await;
@@ -172,6 +196,24 @@ async fn a_symbol_the_release_does_not_declare_refuses_symbol_not_found() {
         rift_error::errors::server::read_symbol_not_found::SLUG
     );
     assert_eq!(error_text_field(&error, "id"), SYMBOL);
+}
+
+#[tokio::test]
+async fn unavailable_facets_name_the_requested_symbol_and_refuse_a_single_read() {
+    let another = "rift://symbol/cargo/demo/rust/demo#helper_beacon";
+    for (symbol, expected) in [
+        (SYMBOL, rift_error::errors::server::read_unavailable::SLUG),
+        (another, rift_error::errors::client::response_invalid::SLUG),
+    ] {
+        let value = json!({"symbol": symbol, "reason": "insufficient_coverage"});
+        let (_server, client) =
+            operation_client(OperationFixture::Facets(value, StatusCode::OK)).await;
+        let error = client
+            .facets(&facets_request())
+            .await
+            .expect_err("unavailable facets cannot answer a single read");
+        assert_eq!(error.slug(), expected);
+    }
 }
 
 /// A result count past the advertised bound refuses after the capability read alone, and a
@@ -279,7 +321,7 @@ async fn a_page_over_the_advertised_declaration_bound_refuses() {
     let (_server, client) =
         operation_client(OperationFixture::Facets(Value::Null, StatusCode::OK)).await;
     let advertised = client
-        .get_capabilities()
+        .capabilities()
         .await
         .expect("fixture capabilities")
         .bounds

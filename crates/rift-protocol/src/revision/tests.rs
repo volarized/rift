@@ -4,7 +4,7 @@ use super::{REVISION_BYTES_MAX, Revision, RevisionPoint, RevisionViolation};
 use crate::identity::SymbolOwner;
 
 const COMMIT: &str = "1f2080e49da12fee4431e6872630509355cd62d1";
-const TREE: &str = "4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11";
+const TREE: &str = "4e1b6c1ab5d6ddbd.1764460800000123";
 
 fn violation(value: &str) -> String {
     let error = Revision::parse(value).expect_err("the spelling breaks the revision form");
@@ -73,6 +73,9 @@ fn release_and_tree_forms_carry_their_coordinates_and_no_git_spelling() {
     assert_eq!(tree.release_version(), None);
     assert!(Revision::release(&SymbolOwner::Local, "1.0.0").is_err());
     assert!(Revision::tree(COMMIT).is_err());
+    for serial in ["0", "18446744073709551615"] {
+        assert!(Revision::tree(&format!("4e1b6c1ab5d6ddbd.{serial}")).is_ok());
+    }
 }
 
 #[test]
@@ -85,7 +88,25 @@ fn each_broken_spelling_names_its_violation() {
         ("rift://revision/git/main^2", RevisionViolation::Reference),
         ("rift://revision/git/HEAD@{1}", RevisionViolation::Reference),
         ("rift://revision/git//main", RevisionViolation::Reference),
-        ("rift://revision/tree/abc", RevisionViolation::Digest),
+        ("rift://revision/tree/abc", RevisionViolation::Tree),
+        // The digest form a working tree had before its revision became a counter.
+        (
+            "rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11",
+            RevisionViolation::Tree,
+        ),
+        // A serial has one spelling: no leading zero, no sign, and a `u64`.
+        (
+            "rift://revision/tree/4e1b6c1ab5d6ddbd.0123",
+            RevisionViolation::Tree,
+        ),
+        (
+            "rift://revision/tree/4e1b6c1ab5d6ddbd.+123",
+            RevisionViolation::Tree,
+        ),
+        (
+            "rift://revision/tree/4e1b6c1ab5d6ddbd.18446744073709551616",
+            RevisionViolation::Tree,
+        ),
         (
             "rift://revision/cargo/crates.io/serde",
             RevisionViolation::Release,

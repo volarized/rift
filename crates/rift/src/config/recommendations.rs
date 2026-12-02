@@ -12,7 +12,17 @@ use rift_protocol::configuration::{
 use rift_protocol::read::SearchScope;
 use rift_server::{LspRecommendation, LspRecommendationInputs, LspRecommendationStatus};
 
-pub(super) fn recommend(root: &Path) -> Result<String, RiftError> {
+/// The recommendations of one `rift config recommend`, with the blocks a pipe reads.
+#[derive(Debug)]
+pub(crate) struct Recommendations {
+    /// The primary project the recommendations are relative to.
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) items: Vec<LspRecommendation>,
+    /// One indented block per language, as agents copy the `rift config set` lines.
+    pub(crate) blocks: String,
+}
+
+pub(super) fn recommend(root: &Path) -> Result<Recommendations, RiftError> {
     let root = std::fs::canonicalize(root).map_err(|error| super::write_failure(root, error))?;
     let configuration = rift_server::load_configuration(&root)?;
     let mut inputs = LspRecommendationInputs::new(&root, configuration.clone())?;
@@ -23,7 +33,13 @@ pub(super) fn recommend(root: &Path) -> Result<String, RiftError> {
         let configuration = rift_server::load_configuration(&project)?;
         include_project(&mut inputs, &project, &configuration)?;
     }
-    render(&root, inputs.finish()?)
+    let items = inputs.finish()?;
+    let blocks = render(&root, items.clone())?;
+    Ok(Recommendations {
+        root,
+        items,
+        blocks,
+    })
 }
 
 fn include_project(
@@ -207,8 +223,12 @@ mod tests {
                 "node_modules/.bin/typescript-language-server",
             )?);
         }
-        let output = super::super::run(&super::super::ConfigCommand::Recommend, root.path(), None)?
-            .to_string();
+        let super::super::ConfigOutcome::Recommendations(output) =
+            super::super::run(&super::super::ConfigCommand::Recommend, root.path(), None)?
+        else {
+            panic!("recommend answers recommendations");
+        };
+        let output = output.blocks;
         assert!(output.contains("python in ."), "{output}");
         assert!(
             output.contains("executable: .venv/bin/pyright-langserver"),
@@ -240,7 +260,7 @@ mod tests {
             );
         }
         assert!(markers.iter().all(|marker| !marker.exists()));
-        let configured = recommend(root.path())?;
+        let configured = recommend(root.path())?.blocks;
         assert!(configured.contains("already configured"), "{configured}");
         assert!(!configured.contains("rift config set"), "{configured}");
         Ok(())
@@ -267,7 +287,7 @@ mod tests {
             root.path().join("rift.toml"),
             "[languages.rust]\nlsp.command = 'selected-server'\n",
         )?;
-        let output = recommend(root.path())?;
+        let output = recommend(root.path())?.blocks;
         assert!(output.contains("rust in .\n"), "{output}");
         assert!(output.contains("origin: crates/app/lib.rs"), "{output}");
         assert!(
@@ -288,7 +308,7 @@ mod tests {
         std::fs::write(root.path().join("main.ts"), "export const main = 1;")?;
         std::fs::write(root.path().join("docs/package.json"), "{}")?;
         std::fs::write(root.path().join("docs/page.tsx"), "export const Page = 1;")?;
-        let output = recommend(root.path())?;
+        let output = recommend(root.path())?.blocks;
         assert!(output.contains("typescript in ."));
         assert!(output.contains("typescript:tsx in docs"));
         assert!(output.contains("origin: docs/page.tsx"));
@@ -296,7 +316,7 @@ mod tests {
             root.path().join("rift.toml"),
             "[languages.typescript]\nenabled = false\n",
         )?;
-        let output = recommend(root.path())?;
+        let output = recommend(root.path())?.blocks;
         assert!(!output.contains("typescript in ."));
         assert!(output.contains("typescript:tsx in docs"));
         Ok(())
@@ -311,7 +331,7 @@ mod tests {
             root.path().join("rift.toml"),
             "[languages.rust]\nlsp.command = 'selected-server'\n",
         )?;
-        let output = recommend(root.path())?;
+        let output = recommend(root.path())?.blocks;
         assert!(output.contains("already configured"));
         assert!(!output.contains("rift config set"));
         Ok(())
@@ -333,7 +353,7 @@ mod tests {
             root.path().join("rift.toml"),
             "[mcp.extra]\ndocs = './docs'\n[source]\nexclude = ['docs/**']\n",
         )?;
-        let output = recommend(root.path())?;
+        let output = recommend(root.path())?.blocks;
         assert!(output.contains("typescript in ."), "{output}");
         assert!(output.contains("typescript in docs"), "{output}");
         assert!(!output.contains("typescript in docs/api"), "{output}");
@@ -342,7 +362,7 @@ mod tests {
             root.path().join("docs/rift.toml"),
             "[languages.typescript]\nenabled = false\n",
         )?;
-        let output = recommend(root.path())?;
+        let output = recommend(root.path())?.blocks;
         assert!(!output.contains("typescript in docs"), "{output}");
         Ok(())
     }
@@ -393,7 +413,7 @@ mod tests {
             panic!("the command writes an inline lsp table");
         };
         assert_eq!(lsp.embedded, Some(EmbeddedEngine::Ty));
-        let configured = recommend(root.path())?;
+        let configured = recommend(root.path())?.blocks;
         assert!(
             configured.contains("language server already configured"),
             "{configured}"
@@ -466,7 +486,7 @@ mod tests {
         let primary_path = root.path().join("rift.toml");
         let original = format!("[mcp.extra]\ndocs = {saved}\n[profiles.docs]\nroot = 'docs'\n");
         std::fs::write(&primary_path, &original)?;
-        let output = recommend(root.path())?;
+        let output = recommend(root.path())?.blocks;
         assert!(output.contains("scope: local@docs"), "{output}");
         assert!(output.contains("scope: local:docs"), "{output}");
         let command = output

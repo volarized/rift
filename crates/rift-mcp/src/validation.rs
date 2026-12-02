@@ -22,9 +22,9 @@ use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_dependency::DependencyContext;
 use rift_error::{RiftError, errors};
 use rift_index::{
-    ChangeSet, FileRecord, LastCapture, LexicalChange, LexicalStamp, PathChanges, TrigramBatch,
-    WorkspaceDigests, WorkspaceFingerprint, WorkspaceIndexLimits, WorkspaceIndexPreparation,
-    WorkspaceSourcePolicy, capture_digests_with_languages_cancellable,
+    ChangeSet, FileRecord, LastCapture, LexicalChange, LexicalStamp, PathChanges, TreeCapture,
+    TrigramBatch, WorkspaceDigests, WorkspaceIndexLimits, WorkspaceIndexPreparation,
+    WorkspaceRevision, WorkspaceSourcePolicy, capture_changes_with_languages_cancellable,
     capture_selected_paths_cancellable,
 };
 use rift_protocol::configuration::{
@@ -249,7 +249,9 @@ impl RebuildRequest {
         let Some(source_policy) = previous.source_policy.as_deref() else {
             return (ChangeSet::Full, None);
         };
-        let Some(observed) = observed_records(root, &self.work.paths, source_policy) else {
+        let Some(observed) =
+            observed_records(root, &previous.reads, &self.work.paths, source_policy)
+        else {
             return (ChangeSet::Full, None);
         };
         let records = observed.iter().cloned().collect();
@@ -258,20 +260,21 @@ impl RebuildRequest {
     }
 }
 
-/// Reads each observed path's current bytes into the record one change set compares
-/// against, or nothing when a read failed for a reason other than the path being gone, a
-/// directory, or past the per-file byte bound.
+/// Reads each observed path into the record one change set compares against, or nothing
+/// when a read failed for a reason other than the path being gone, a directory, or past
+/// the per-file byte bound.
 ///
 /// A path the workspace's policy no longer includes reads as absent, so an excluded file
 /// leaves the index exactly as a deleted one does.
 fn observed_records(
     root: &Path,
+    reads: &ReadService,
     paths: &BTreeSet<ProjectPath>,
     policy: &WorkspaceSourcePolicy,
 ) -> Option<Vec<(ProjectPath, Option<FileRecord>)>> {
     let mut observed = Vec::with_capacity(paths.len());
     for path in paths {
-        match observed_record(policy, root, path) {
+        match observed_record(policy, root, reads, path) {
             Ok(record) => observed.push((path.clone(), record)),
             Err(_) => return None,
         }
@@ -279,10 +282,12 @@ fn observed_records(
     Some(observed)
 }
 
-/// One observed path's record under `policy`: the digest of its bytes and executable bit,
-/// the warning of a file past the per-file byte bound, or none for a path the policy
-/// excludes, one gone from the disk, or a directory.
+/// One observed path's record under `policy`, as the index `reads` serves compares it:
+/// the identity key of what it holds, the warning of a file past the per-file byte bound,
+/// or none for a path the policy excludes, one gone from the disk, or a directory.
 ///
+/// A file the index holds keeps that file's key while its proven stat matches or its bytes
+/// equal the held bytes, so a rewrite of the same bytes is no change.
 /// A file past the bound is still on disk, and its warning is what a publication that left
 /// it out records too, so the two compare equal while a deleted one compares as removed.
 /// A directory reaches here as a path a modify event named, which Windows reports for a
@@ -296,18 +301,12 @@ fn observed_records(
 fn observed_record(
     policy: &WorkspaceSourcePolicy,
     root: &Path,
+    reads: &ReadService,
     path: &ProjectPath,
 ) -> Result<Option<FileRecord>, RiftError> {
-    let absolute = root.join(path.as_str());
-    match policy.visible_file_state(&absolute) {
-        Ok(digest) => Ok(digest.map(FileRecord::Digest)),
-        Err(_) if absolute.is_dir() => Ok(None),
-        Err(error) if error.slug() == errors::index::workspace_file_too_large::SLUG => Ok(Some(
-            FileRecord::LeftOut(rift_index::WorkspaceIndexWarning::FileTooLarge {
-                path: path.clone(),
-                error: Arc::new(error),
-            }),
-        )),
+    match reads.workspace_index().observed_record(policy, path) {
+        Ok(record) => Ok(record),
+        Err(_) if root.join(path.as_str()).is_dir() => Ok(None),
         Err(error) => error.fail(),
     }
 }
@@ -324,14 +323,14 @@ pub(crate) struct PublishedWorkspace {
     pub(crate) engine_inventory: Arc<crate::server::candidates::EngineInventoryCache>,
     pub(crate) reads: Arc<ReadService>,
     pub(crate) configuration: ConfigurationState,
-    pub(crate) fingerprint: WorkspaceFingerprint,
+    pub(crate) revision: WorkspaceRevision,
     pub(crate) source_policy: Option<Arc<WorkspaceSourcePolicy>>,
     pub(crate) preparation: Option<LocalIndexPreparation>,
     /// The complete startup capture and its discovery epoch, offered to one request.
     pub(crate) prepared_read_capture: std::sync::Mutex<Option<(u64, Arc<LastCapture>)>>,
-    /// File-state digests, bytes and executable state, captured for file observation.
-    /// Prepared publications carry the indexed batch; complete publications carry every
-    /// visible file.
+    /// Identity keys of the visible files the index holds no record for, captured
+    /// for file observation. Prepared publications carry none; the index answers for
+    /// every file it holds.
     pub(crate) visible_digests: Arc<WorkspaceDigests>,
     /// Visible files left out by the per-file bound, keyed for observation comparisons.
     visible_refused: Arc<BTreeMap<ProjectPath, rift_index::WorkspaceIndexWarning>>,
@@ -358,9 +357,10 @@ impl PublishedWorkspace {
     /// The record this publication uses to compare a path capture, including visible paths
     /// the read index does not classify.
     fn file_record(&self, path: &ProjectPath) -> Option<FileRecord> {
-        self.visible_digests
-            .get(path)
-            .map(FileRecord::Digest)
+        self.reads
+            .file_state_digest(path)
+            .or_else(|| self.visible_digests.get(path))
+            .map(FileRecord::Identity)
             .or_else(|| {
                 self.visible_refused
                     .get(path)
@@ -398,7 +398,7 @@ impl PublishedWorkspace {
             },
             reads: Arc::clone(&self.reads),
             configuration,
-            fingerprint: self.fingerprint.clone(),
+            revision: self.revision,
             source_policy: self.source_policy.as_ref().map(Arc::clone),
             preparation: self.preparation.clone(),
             prepared_read_capture: std::sync::Mutex::default(),
@@ -409,54 +409,68 @@ impl PublishedWorkspace {
         }
     }
 
-    /// Replaces request-named paths in the complete visible set, including paths the read
-    /// index does not classify.
+    /// Replaces request-named paths in the visible set the index holds no record for.
+    ///
+    /// A path the index `reads` holds leaves the set. The set is copied only when a
+    /// named path moves it, so an edit to a file the
+    /// index holds copies nothing.
     fn update_visible_digests(
         &self,
         root: &Path,
         reads: &ReadService,
         paths: &BTreeSet<ProjectPath>,
     ) -> Result<VisibleWorkspaceFiles, RiftError> {
-        if self.preparation.is_some() {
-            return Ok(VisibleWorkspaceFiles {
-                digests: Arc::new(reads.workspace_digests()),
-                refused: Arc::new(BTreeMap::new()),
-            });
-        }
-        if paths.is_empty() {
-            return Ok(VisibleWorkspaceFiles {
-                digests: Arc::clone(&self.visible_digests),
-                refused: Arc::clone(&self.visible_refused),
-            });
+        let unchanged = VisibleWorkspaceFiles {
+            digests: Arc::clone(&self.visible_digests),
+            refused: Arc::clone(&self.visible_refused),
+        };
+        if self.preparation.is_some() || paths.is_empty() {
+            return Ok(unchanged);
         }
         let policy = self.source_policy.as_deref().unwrap_or_else(|| {
             unreachable!("a complete current-tree publication holds its source policy")
         });
+        let mut updates = Vec::new();
+        for path in paths {
+            let record = if reads.file_state_digest(path).is_some() {
+                None
+            } else {
+                observed_record(policy, root, reads, path)?
+            };
+            let held = self
+                .visible_digests
+                .get(path)
+                .map(FileRecord::Identity)
+                .or_else(|| {
+                    self.visible_refused
+                        .get(path)
+                        .cloned()
+                        .map(FileRecord::LeftOut)
+                });
+            if held != record {
+                updates.push((path, record));
+            }
+        }
+        if updates.is_empty() {
+            return Ok(unchanged);
+        }
         let mut digests: BTreeMap<ProjectPath, rift_index::FileDigest> = self
             .visible_digests
             .iter()
             .map(|(path, digest)| (path.clone(), digest))
             .collect();
         let mut refused = self.visible_refused.as_ref().clone();
-        for path in paths {
-            let record = match reads.file_state_digest(path) {
-                Some(digest) => Ok(Some(FileRecord::Digest(digest))),
-                None => observed_record(policy, root, path),
-            };
+        for (path, record) in updates {
+            digests.remove(path);
+            refused.remove(path);
             match record {
-                Ok(Some(FileRecord::Digest(digest))) => {
+                Some(FileRecord::Identity(digest)) => {
                     digests.insert(path.clone(), digest);
-                    refused.remove(path);
                 }
-                Ok(None) => {
-                    digests.remove(path);
-                    refused.remove(path);
-                }
-                Ok(Some(FileRecord::LeftOut(warning))) => {
-                    digests.remove(path);
+                Some(FileRecord::LeftOut(warning)) => {
                     refused.insert(path.clone(), warning);
                 }
-                Err(error) => return error.fail(),
+                None => {}
             }
         }
         Ok(VisibleWorkspaceFiles {
@@ -494,7 +508,7 @@ impl PublishedWorkspace {
         }
         self.source_policy
             .as_deref()
-            .and_then(|policy| observed_records(root, paths, policy))
+            .and_then(|policy| observed_records(root, &self.reads, paths, policy))
             .is_some_and(|observed| {
                 PathChanges::resolve(observed, |path| {
                     records
@@ -515,7 +529,7 @@ impl PublishedWorkspace {
     pub(crate) fn rebuild_moves_every(&self, root: &Path, paths: &BTreeSet<ProjectPath>) -> bool {
         self.source_policy
             .as_deref()
-            .and_then(|policy| observed_records(root, paths, policy))
+            .and_then(|policy| observed_records(root, &self.reads, paths, policy))
             .is_some_and(|observed| {
                 PathChanges::resolve(observed, |path| self.file_record(path)).len() == paths.len()
             })
@@ -2413,7 +2427,7 @@ pub(crate) fn empty_workspace_preparation_with_owner(
     };
     let published = Arc::new(PublishedWorkspace {
         engine_inventory: Arc::default(),
-        fingerprint: reads.workspace_fingerprint().clone(),
+        revision: *reads.workspace_revision(),
         reads: Arc::new(reads),
         configuration,
         source_policy: None,
@@ -2478,10 +2492,10 @@ pub(crate) fn capture_prepared_workspace(
     published: &PublishedWorkspace,
     last: &LastCapture,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(WorkspaceDigests, LastCapture), RiftError> {
+) -> Result<(TreeCapture, LastCapture), RiftError> {
     if !captured_build_paths_match(root, &published.reads, cancelled)? {
         return errors::server::read_unavailable()
-            .operation("workspace fingerprint")
+            .operation("workspace capture")
             .detail("captured build paths changed during validation")
             .fail();
     }
@@ -2490,22 +2504,20 @@ pub(crate) fn capture_prepared_workspace(
         return capture_selected_paths_cancellable(
             root,
             limits,
-            &preparation.source_paths,
-            &preparation.other_paths,
-            last,
+            (&preparation.source_paths, &preparation.other_paths),
+            (published.reads.workspace_index(), last),
             cancelled,
         );
     }
     let visibility = published.configuration.source_visibility();
     let text_inclusion = published.configuration.text_inclusion();
     let languages = published.configuration.language_file_selections();
-    capture_digests_with_languages_cancellable(
+    capture_changes_with_languages_cancellable(
         root,
         limits,
         &visibility,
-        &text_inclusion,
-        &languages,
-        last,
+        (&text_inclusion, &languages),
+        (published.reads.workspace_index(), last),
         cancelled,
     )
 }
@@ -2783,8 +2795,7 @@ pub(crate) fn lexical_write(
     }
 }
 
-/// Retains every visible file-state digest, reusing index-held digests and reading only
-/// paths the index did not classify or could not digest.
+/// Keys every visible file the index holds no record for.
 fn complete_visible_digests(
     root: &Path,
     reads: &ReadService,
@@ -2793,25 +2804,15 @@ fn complete_visible_digests(
     let mut digests = Vec::new();
     let mut refused = BTreeMap::new();
     for path in policy.visible_paths()? {
-        let digest = match reads.file_state_digest(&path) {
-            Some(digest) => Some(digest),
-            None => match policy.visible_file_state(&root.join(path.as_str())) {
-                Ok(digest) => digest,
-                Err(error) if error.slug() == errors::index::workspace_file_too_large::SLUG => {
-                    refused.insert(
-                        path.clone(),
-                        rift_index::WorkspaceIndexWarning::FileTooLarge {
-                            path: path.clone(),
-                            error: Arc::new(error),
-                        },
-                    );
-                    None
-                }
-                Err(error) => return error.fail(),
-            },
-        };
-        if let Some(digest) = digest {
-            digests.push((path, digest));
+        if reads.file_state_digest(&path).is_some() {
+            continue;
+        }
+        match observed_record(policy, root, reads, &path)? {
+            Some(FileRecord::Identity(digest)) => digests.push((path, digest)),
+            Some(FileRecord::LeftOut(warning)) => {
+                refused.insert(path, warning);
+            }
+            None => {}
         }
     }
     Ok(VisibleWorkspaceFiles {
@@ -2888,7 +2889,7 @@ fn whole_workspace_candidate(
         })?;
     Ok(PublishedWorkspace {
         engine_inventory: Arc::default(),
-        fingerprint: reads.workspace_fingerprint().clone(),
+        revision: *reads.workspace_revision(),
         reads: Arc::new(reads),
         configuration,
         source_policy,
@@ -2926,9 +2927,20 @@ fn unchanged_whole_workspace(
     if !policy.same_inclusion_rules(previous_policy) {
         return Ok(false);
     }
-    let visible = policy.visible_file_states_cancellable(cancelled)?;
-    let complete = policy.visible_paths_cancellable(cancelled)?.len() == visible.len();
-    Ok(complete && visible == *previous.visible_digests)
+    let (observed, refused) = previous
+        .reads
+        .workspace_index()
+        .observed_records(&policy, cancelled)?;
+    let held = previous
+        .reads
+        .workspace_index()
+        .record_count()
+        .saturating_add(previous.visible_digests.len());
+    Ok(refused.is_empty()
+        && observed.len() == held
+        && observed
+            .iter()
+            .all(|(path, digest)| previous.file_record(path) == Some(FileRecord::Identity(digest))))
 }
 
 /// Replaces the files `changes` names and shares every other file with `previous`.
@@ -2988,7 +3000,7 @@ fn shared_workspace_candidate(
     )?;
     Ok(PublishedWorkspace {
         engine_inventory: Arc::default(),
-        fingerprint: reads.workspace_fingerprint().clone(),
+        revision: *reads.workspace_revision(),
         reads: Arc::new(reads),
         configuration,
         source_policy: previous.source_policy.as_ref().map(Arc::clone),
@@ -3879,10 +3891,10 @@ impl<Store: LexicalStore> LexicalTask<Store> {
         &self,
         commit: LexicalCommit,
         whole_owed: bool,
-        repository_base: Option<WorkspaceFingerprint>,
-    ) -> Option<WorkspaceFingerprint> {
+        repository_base: Option<WorkspaceRevision>,
+    ) -> Option<WorkspaceRevision> {
         let tree_revision = commit.published.reads.tree_revision().to_owned();
-        let fingerprint = commit.published.reads.workspace_fingerprint().clone();
+        let revision = *commit.published.reads.workspace_revision();
         rift_tracing::info!(
             component = "search",
             operation = "search.commit",
@@ -3897,7 +3909,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             )
         });
         let outcome = self.transaction(commit, whole_owed, repository_base).await;
-        let next_base = outcome.is_ok().then_some(fingerprint);
+        let next_base = outcome.is_ok().then_some(revision);
         // A refused commit already recorded its cause, which the store is now owed.
         if outcome.is_ok() {
             if let Some((target, counts)) = counts {
@@ -4004,7 +4016,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
         &self,
         commit: LexicalCommit,
         whole_owed: bool,
-        repository_base: Option<WorkspaceFingerprint>,
+        repository_base: Option<WorkspaceRevision>,
     ) -> Result<(), RiftError> {
         let LexicalCommit {
             write, published, ..
@@ -4823,13 +4835,14 @@ fn prepare_initial_batch(
     }?;
     drop(current);
     let (captured, mut last) =
-        preparation.capture_prepared_paths(&batch.previous_capture, &cancelled)?;
-    let changes = PathChanges::between(&index.digests(), &captured);
+        preparation.capture_prepared_paths(&index, &batch.previous_capture, &cancelled)?;
+    let changes = captured.into_changes();
     if !changes.is_empty() {
         index = index.rebuilt_cancellable(&changes, &cancelled)?;
         preparation.retain_rebuilt_snapshot(&index);
-        let (verified, refreshed_last) = preparation.capture_prepared_paths(&last, &cancelled)?;
-        if !PathChanges::between(&index.digests(), &verified).is_empty() {
+        let (verified, refreshed_last) =
+            preparation.capture_prepared_paths(&index, &last, &cancelled)?;
+        if !verified.is_current() {
             return errors::server::read_unavailable()
                 .operation("initial index preparation")
                 .detail("a selected file kept changing during its capture")
@@ -4991,7 +5004,7 @@ fn preparation_publication(
     );
     let visible_files = if preparation.is_some() {
         VisibleWorkspaceFiles {
-            digests: Arc::new(reads.workspace_digests()),
+            digests: Arc::new(WorkspaceDigests::default()),
             refused: Arc::new(BTreeMap::new()),
         }
     } else {
@@ -5002,7 +5015,7 @@ fn preparation_publication(
     };
     Ok(PublishedWorkspace {
         engine_inventory: Arc::default(),
-        fingerprint: reads.workspace_fingerprint().clone(),
+        revision: *reads.workspace_revision(),
         reads: Arc::new(reads),
         configuration: configuration.clone(),
         source_policy: Some(source_policy),
@@ -6757,7 +6770,7 @@ pub(crate) mod tests {
         expected: &super::PublishedWorkspace,
     ) {
         assert_eq!(actual.epoch, expected.epoch);
-        assert_eq!(actual.fingerprint, expected.fingerprint);
+        assert_eq!(actual.revision, expected.revision);
         assert_eq!(
             actual.configuration.fingerprint,
             expected.configuration.fingerprint
@@ -8313,7 +8326,9 @@ pub(crate) mod tests {
         );
         assert_eq!(published.visible_digests, cold.visible_digests);
         assert_eq!(published.visible_refused, cold.visible_refused);
-        assert_eq!(published.workspace_map(), cold.workspace_map());
+        let mut published_map = published.workspace_map().clone();
+        published_map.revision = cold.workspace_map().revision.clone();
+        assert_eq!(&published_map, cold.workspace_map());
         assert_eq!(
             published.visible_digests.get(&ProjectPath::new("docs")?),
             None,
@@ -8390,31 +8405,30 @@ pub(crate) mod tests {
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         let path = rift_core::ProjectPath::new("opaque.unknown")?;
         let previous = stable_candidate(directory.path(), 0)?;
-        assert_eq!(previous.visible_digests.get(&path), None);
+        assert_eq!(previous.file_record(&path), None);
 
         let first = b"unclassified one\n";
         fs::write(directory.path().join(path.as_str()), first)?;
         let (added, added_changes) = rebuilt_naming(directory.path(), &previous, &path)?;
-        assert_eq!(
-            added.visible_digests.get(&path),
-            Some(rift_index::FileDigest::of_file_state(first, false)),
-            "publication records unclassified file bytes"
+        assert!(
+            added.file_record(&path).is_some(),
+            "publication records the new file"
         );
         assert!(matches!(added_changes, ChangeSet::Incremental(changes) if changes.len() == 1));
 
         let second = b"unclassified two\n";
         fs::write(directory.path().join(path.as_str()), second)?;
         let (modified, change_set) = rebuilt_naming(directory.path(), &added, &path)?;
-        assert_eq!(
-            modified.visible_digests.get(&path),
-            Some(rift_index::FileDigest::of_file_state(second, false)),
-            "publication replaces unclassified digest"
+        assert!(
+            modified.file_record(&path).is_some()
+                && modified.file_record(&path) != added.file_record(&path),
+            "publication replaces the file's record"
         );
         assert!(matches!(change_set, ChangeSet::Incremental(changes) if changes.len() == 1));
 
         fs::remove_file(directory.path().join(path.as_str()))?;
         let (removed, change_set) = rebuilt_naming(directory.path(), &modified, &path)?;
-        assert_eq!(removed.visible_digests.get(&path), None);
+        assert_eq!(removed.file_record(&path), None);
         assert!(matches!(change_set, ChangeSet::Incremental(changes) if changes.len() == 1));
         Ok(())
     }
@@ -8435,16 +8449,33 @@ pub(crate) mod tests {
         fs::set_permissions(&absolute, fs::Permissions::from_mode(0o755))?;
         let (after, changes) = rebuilt_naming(root, &before, &path)?;
         assert_eq!(changed_paths(&changes), Some(vec!["lib.rs".to_owned()]));
-        assert_ne!(before.fingerprint, after.fingerprint);
+        assert_ne!(before.revision, after.revision);
         assert_eq!(
             before.reads.file_digest(&path),
             after.reads.file_digest(&path)
         );
-        assert_eq!(
-            after.visible_digests.get(&path),
-            Some(rift_index::FileDigest::of_file_state(bytes, true)),
+        assert_ne!(
+            after.reads.file_state_digest(&path),
+            before.reads.file_state_digest(&path),
+            "the executable bit moves the file's state key"
         );
         Ok(())
+    }
+
+    /// The keys of every visible file `published` holds no index record for, read
+    /// fresh from the disk.
+    fn unheld_states(published: &PublishedWorkspace) -> TestResult<rift_index::WorkspaceDigests> {
+        let policy = published
+            .source_policy
+            .as_deref()
+            .ok_or("complete source policy")?;
+        Ok(rift_index::WorkspaceDigests::new(
+            policy
+                .visible_file_states_cancellable(&|| false)?
+                .iter()
+                .filter(|(path, _)| published.reads.file_state_digest(path).is_none())
+                .map(|(path, digest)| (path.clone(), digest)),
+        ))
     }
 
     #[test]
@@ -8465,39 +8496,22 @@ pub(crate) mod tests {
             fs::write(root.join(name), bytes)?;
         }
         let mut previous = stable_candidate(root, 0)?;
-        let policy = previous
-            .source_policy
-            .as_deref()
-            .ok_or("complete source policy")?;
         assert_eq!(
             previous.visible_digests.as_ref(),
-            &policy.visible_file_states_cancellable(&|| false)?
+            &unheld_states(&previous)?
         );
-        for (name, bytes) in entries {
+        for (name, _) in entries {
             let path = ProjectPath::new(name)?;
             assert_eq!(
                 previous.reads.file_digest(&path),
                 None,
                 "{name} is unindexed"
             );
-            assert_eq!(
-                previous.visible_digests.get(&path),
-                Some(rift_index::FileDigest::of_file_state(bytes, false))
-            );
+            assert!(previous.visible_digests.get(&path).is_some());
             fs::write(root.join(name), b"changed raw bytes\0")?;
             let (next, _) = rebuilt_naming(root, &previous, &path)?;
-            let policy = next
-                .source_policy
-                .as_deref()
-                .ok_or("complete source policy")?;
-            assert_eq!(
-                next.visible_digests.as_ref(),
-                &policy.visible_file_states_cancellable(&|| false)?
-            );
-            assert_eq!(
-                previous.visible_digests.get(&path),
-                Some(rift_index::FileDigest::of_file_state(bytes, false))
-            );
+            assert_eq!(next.visible_digests.as_ref(), &unheld_states(&next)?);
+            assert!(previous.visible_digests.get(&path).is_some());
             previous = next;
         }
         Ok(())
@@ -8512,24 +8526,28 @@ pub(crate) mod tests {
         fs::write(root.join("rift.toml"), "")?;
         let original = stable_candidate(root, 0)?;
         let notes = ProjectPath::new("notes.txt")?;
-        assert!(original.visible_digests.get(&notes).is_some());
+        assert!(original.file_record(&notes).is_some());
 
         fs::write(
             root.join("rift.toml"),
             "[source]\nexclude = [\"notes.txt\"]\n",
         )?;
         let excluded = stable_candidate(root, 1)?;
-        assert_eq!(excluded.visible_digests.get(&notes), None);
+        assert_eq!(excluded.file_record(&notes), None);
         let policy = excluded
             .source_policy
             .as_deref()
             .ok_or("complete source policy")?;
-        assert_eq!(
-            excluded.visible_digests.as_ref(),
-            &policy.visible_file_states_cancellable(&|| false)?
+        let unheld = rift_index::WorkspaceDigests::new(
+            policy
+                .visible_file_states_cancellable(&|| false)?
+                .iter()
+                .filter(|(path, _)| excluded.reads.file_state_digest(path).is_none())
+                .map(|(path, digest)| (path.clone(), digest)),
         );
+        assert_eq!(excluded.visible_digests.as_ref(), &unheld);
         assert!(
-            original.visible_digests.get(&notes).is_some(),
+            original.file_record(&notes).is_some(),
             "earlier publication retains its catalog"
         );
         Ok(())
@@ -8579,12 +8597,14 @@ pub(crate) mod tests {
                 expected,
                 "{name}: the warning stays"
             );
-            assert_eq!(changed_paths(&change_set), Some(Vec::new()), "{name}");
-            assert!(Arc::ptr_eq(&published.reads, &previous.reads));
-            assert!(Arc::ptr_eq(
-                &published.visible_digests,
-                &previous.visible_digests
-            ));
+            // A file past the bound reads as the same warning. A binary file holds no bytes
+            // to compare and is keyed by its stat, so its rewrite is read again and
+            // publishes the same tree under the same revision.
+            if name == "oversized.rs" {
+                assert_eq!(changed_paths(&change_set), Some(Vec::new()), "{name}");
+                assert!(Arc::ptr_eq(&published.reads, &previous.reads));
+            }
+            assert_eq!(published.revision, previous.revision, "{name}");
         }
         Ok(())
     }
@@ -8894,9 +8914,14 @@ pub(crate) mod tests {
         let rescanned = rebuild(1)?;
         let fresh = stable_candidate(directory.path(), 1)?;
         assert_eq!(
-            rescanned.reads.tree_revision(),
-            fresh.reads.tree_revision(),
+            rescanned.reads.workspace_index().held_bytes(),
+            fresh.reads.workspace_index().held_bytes(),
             "the rescan answers for the tree a full build answers for"
+        );
+        assert_ne!(
+            rescanned.reads.tree_revision(),
+            previous.reads.tree_revision(),
+            "a rescan that read a new file moves the revision"
         );
         let params = serde_json::from_value(serde_json::json!({"name": "fresh"}))?;
         assert_eq!(rescanned.reads.lookup_symbol(&params)?.hits.len(), 1);
@@ -13476,7 +13501,7 @@ pub(crate) mod tests {
     /// Complete indexed facts exposed by one immutable read publication.
     #[derive(Debug, PartialEq)]
     struct PublishedFacts {
-        digests: rift_index::WorkspaceDigests,
+        digests: BTreeMap<ProjectPath, (String, bool)>,
         map: WorkspaceMap,
         documents: Vec<IndexDocument>,
         documentation: serde_json::Value,
@@ -13525,7 +13550,11 @@ pub(crate) mod tests {
                 if page_count > 32 {
                     return Err(format!("symbol read exceeded 32 pages: {name}").into());
                 }
-                pages.push(serde_json::to_value(&result)?);
+                let mut page_value = serde_json::to_value(&result)?;
+                if let Some(object) = page_value.as_object_mut() {
+                    object.remove("revision");
+                }
+                pages.push(page_value);
                 page += 1;
                 if page > page_count {
                     break;
@@ -13566,9 +13595,11 @@ pub(crate) mod tests {
             return Err("edge edge names a symbol absent from index documents".into());
         }
 
+        let mut map = reads.workspace_map();
+        map.revision = rift_protocol::read::TreeRevision(String::new());
         Ok(PublishedFacts {
-            digests: reads.workspace_digests(),
-            map: reads.workspace_map(),
+            digests: reads.workspace_index().held_bytes(),
+            map,
             documents,
             documentation: serde_json::to_value(reads.documentation_snapshot().index())?,
             symbols: ids.iter().map(ToString::to_string).collect(),
@@ -13581,17 +13612,17 @@ pub(crate) mod tests {
     async fn publication_matching(
         published: &RwLock<IndexState>,
         validation: &IndexValidation,
-        expected: &rift_index::WorkspaceDigests,
+        expected: &BTreeMap<ProjectPath, (String, bool)>,
     ) -> TestResult<Arc<PublishedWorkspace>> {
         for _attempt in 0..LANE_ATTEMPTS_MAX {
             let current = Arc::clone(&published.read().await.current);
-            if current.reads.workspace_digests() == *expected {
+            if current.reads.workspace_index().held_bytes() == *expected {
                 return Ok(current);
             }
             tokio::time::sleep(LANE_POLL).await;
         }
         let state = published.read().await;
-        let observed = state.current.reads.workspace_digests();
+        let observed = state.current.reads.workspace_index().held_bytes();
         let published_epoch = state.current.epoch;
         let failure = state
             .failure
@@ -13622,7 +13653,10 @@ pub(crate) mod tests {
         fs::write(root.join("lib.rs"), "pub fn old() {}\n")?;
         let before = stable_candidate(root, 0)?;
         fs::write(root.join("lib.rs"), "pub fn new() {}\n")?;
-        let expected = stable_candidate(root, 1)?.reads.workspace_digests();
+        let expected = stable_candidate(root, 1)?
+            .reads
+            .workspace_index()
+            .held_bytes();
         let (validation, _invalidations) = IndexValidation::new(4);
         let epoch = validation.observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
         let state = RwLock::new(IndexState {
@@ -13642,8 +13676,8 @@ pub(crate) mod tests {
             .expect_err("a changed tree must not match the old publication");
         let message = error.to_string();
         for field in [
-            "expected=WorkspaceDigests",
-            "observed=WorkspaceDigests",
+            "expected={",
+            "observed={",
             "published_epoch=0",
             "observed_epoch=1",
             "watch_failed=false",

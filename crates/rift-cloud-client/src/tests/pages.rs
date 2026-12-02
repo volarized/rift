@@ -14,7 +14,7 @@ async fn test_fixture_paged_reads_ask_for_the_advertised_page_limit() {
             .await;
         assert!(pages.is_ok(), "{pages:?}");
         assert_eq!(server.state.last_query.lock().await.as_deref(), Some(asked));
-        let result = client.symbols(&symbol_request()).await.expect("exact read");
+        let result = client.symbol(&symbol_request()).await.expect("exact read");
         assert!(
             matches!(result, ExactSymbolResult::Found { ref declarations, .. } if declarations.len() == 1)
         );
@@ -39,14 +39,14 @@ async fn test_fixture_paged_reads_ask_for_the_advertised_page_limit() {
 #[tokio::test]
 async fn test_fixture_capabilities_accept_a_page_limit_up_to_the_client_bound() {
     let (_server, client) = operation_client(OperationFixture::PageLimitMax(PAGE_LIMIT_MAX)).await;
-    let capabilities = client.get_capabilities().await;
+    let capabilities = client.capabilities().await;
     assert!(capabilities.is_ok(), "{capabilities:?}");
 
     for advertised in [PAGE_LIMIT_MAX + 1, 0] {
         let (_server, client) = operation_client(OperationFixture::PageLimitMax(advertised)).await;
         assert_registered_field(
             &client
-                .get_capabilities()
+                .capabilities()
                 .await
                 .expect_err("advertised page bound refusal"),
             "rift.client.response_invalid",
@@ -57,7 +57,7 @@ async fn test_fixture_capabilities_accept_a_page_limit_up_to_the_client_bound() 
 
 #[test]
 fn test_advertised_page_limit_cuts_the_caller_limit() {
-    let mut capabilities: Capabilities =
+    let mut capabilities: ContextBounds =
         serde_json::from_str(&capabilities_json()).expect("capabilities fixture");
     capabilities.bounds.page_limit_max = 200;
     assert_eq!(advertised_page_limit(PAGE_LIMIT_MAX, &capabilities), 200);
@@ -108,7 +108,7 @@ async fn test_fixture_search_page_assembly_records_refusals() {
         assert_registered_field(&error, "rift.client.response_invalid", field);
         assert_eq!(server.state.requests.load(Ordering::SeqCst), 3, "{field}");
         let cached = client
-            .get_capabilities()
+            .capabilities()
             .await
             .expect_err("recorded page refusal");
         assert_eq!(cached.to_string(), error.to_string(), "{field} is recorded");
@@ -131,7 +131,7 @@ async fn exact_declaration_page_keeps_its_bounds() {
     request.page = 1;
     request.max_results = 1;
     let (server, client) = operation_client(OperationFixture::Valid).await;
-    client.symbols(&request).await.expect("exact page");
+    client.symbol(&request).await.expect("exact page");
     let requests = server.state.request_log.lock().await;
     let body: serde_json::Value =
         serde_json::from_slice(&requests.last().expect("request").body).expect("body");

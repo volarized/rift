@@ -3,17 +3,17 @@ use rift_error::RiftError;
 
 use rift_protocol::{
     identity::{SymbolIdentity, SymbolOwner},
-    read::{FACETS_SOURCE_BYTES_MAX, FacetsParams, FacetsResult, Language, SyntaxElement},
+    read::{
+        FACETS_SOURCE_BYTES_MAX, FacetsEntry, FacetsParams, FacetsResult, Language, SymbolFacets,
+        SyntaxElement,
+    },
     revision::RevisionPoint,
 };
 
 use crate::{
     GlobalClient, PAGE_LIMIT_MAX, active_response_body_bytes_max, contract, failure, response,
-    serialize_body, smaller_bound, supports_feature, validate_body_for_capabilities,
+    serialize_body, smaller_bound, validate_body_for_capabilities,
 };
-
-/// The capability feature a global API advertises when it serves `/v1/facets`.
-const FACETS_FEATURE: &str = "facets";
 
 /// The bounds one facets page answers within: the advertised page and source bounds, each cut
 /// to the client's own.
@@ -23,13 +23,14 @@ struct FacetsPageBounds {
 }
 
 impl GlobalClient {
-    /// Lists the facets of one package or runtime symbol, with their source text, in its exact
-    /// release.
+    /// Lists the facets of each requested package or runtime symbol, with their source text, in
+    /// its exact release, or carries the cause of unavailability. The answer has one entry per
+    /// symbol, in request order.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when the request or answer breaks the contract, the global API
-    /// holds no declaration of the symbol, or the endpoint is unavailable.
+    /// cannot read a request naming one symbol, or the endpoint is unavailable.
     pub async fn facets(&self, request: &FacetsParams) -> Result<FacetsResult, RiftError> {
         rift_tracing::traced!(component = "global", operation = "facets", async {
             if !self.inner.enabled {
@@ -38,21 +39,15 @@ impl GlobalClient {
                     "global client disabled",
                 ));
             }
-            let symbol = validate_request(request)?;
-            let capabilities = self.get_capabilities().await?;
-            if !supports_feature(&capabilities, FACETS_FEATURE) {
-                return Err(failure::configuration_invalid(
-                    "feature",
-                    &format!("global API does not advertise feature: {FACETS_FEATURE}"),
-                ));
-            }
+            let symbols = validate_request(request)?;
+            let capabilities = self.capabilities().await?;
+            crate::require_feature(&capabilities, crate::Feature::Facets)?;
             let body = serialize_body(request, self.inner.config.max_request)?;
             validate_body_for_capabilities(&body, &capabilities, self.inner.config.max_request)?;
             let raw = self
                 .request(
                     contract::Endpoint::Facets,
                     Some(body),
-                    None,
                     active_response_body_bytes_max(&capabilities, self.inner.config.max_response),
                 )
                 .await;
@@ -68,7 +63,22 @@ impl GlobalClient {
                     self.inner.config.max_source,
                 ),
             };
-            if !valid_result(request, &symbol, &parsed.value, &bounds) {
+            let entries_valid = parsed.value.symbols.len() == symbols.len()
+                && parsed
+                    .value
+                    .symbols
+                    .iter()
+                    .zip(request.symbol.iter().zip(&symbols))
+                    .all(|(entry, (id, symbol))| {
+                        entry.symbol() == id
+                            && match entry {
+                                FacetsEntry::Read(facets) => {
+                                    valid_result(request, symbol, facets, &bounds)
+                                }
+                                FacetsEntry::Unavailable(_) => true,
+                            }
+                    });
+            if !entries_valid {
                 return self
                     .observed(Err(failure::response_invalid(
                         "facets",
@@ -78,38 +88,78 @@ impl GlobalClient {
                     )))
                     .await;
             }
+            if matches!(
+                parsed.value.symbols.as_slice(),
+                [FacetsEntry::Unavailable(_)]
+            ) {
+                return rift_error::errors::server::read_unavailable()
+                    .operation("facets")
+                    .detail("the global API could not read the requested symbol")
+                    .fail();
+            }
             Ok(parsed.value)
         })
         .await
     }
+
+    /// Reads the facets of exactly one package or runtime symbol.
+    ///
+    /// # Errors
+    ///
+    /// Returns the request, response, and transport failures of [`Self::facets`].
+    pub async fn symbol_facets(&self, request: &FacetsParams) -> Result<SymbolFacets, RiftError> {
+        let [_] = request.symbol.as_slice() else {
+            return Err(failure::request_invalid(
+                "facets",
+                "symbol",
+                "one read names one symbol",
+            ));
+        };
+        let mut answer = self.facets(request).await?;
+        let Some(FacetsEntry::Read(facets)) = answer.symbols.pop() else {
+            return Err(failure::response_invalid(
+                "facets",
+                "symbols",
+                "the answer names no facets for the requested symbol",
+                None,
+            ));
+        };
+        Ok(facets)
+    }
 }
 
-/// The symbol `request` lists the facets of, once the request holds the one form the global
-/// API serves: a package or runtime `symbol`, with no `path` or `position`, and no `revision`
-/// other than a release of the symbol's owner.
-fn validate_request(request: &FacetsParams) -> Result<SymbolIdentity, RiftError> {
+/// The symbols `request` lists the facets of, in request order, once the request holds the
+/// one form the global API serves: package or runtime symbols, and no `revision` other than a
+/// release of each symbol's owner.
+fn validate_request(request: &FacetsParams) -> Result<Vec<SymbolIdentity>, RiftError> {
     let invalid =
         |field| failure::request_invalid("validate_request", field, "field failed validation");
-    let identity = crate::symbol::validate_release_selector(
-        &request.symbol,
-        "symbol",
-        request.registry.as_ref(),
-        request.revision.as_ref(),
-    )?;
+    let identities = request
+        .symbol
+        .iter()
+        .map(|symbol| {
+            crate::symbol::validate_release_selector(
+                symbol,
+                "symbol",
+                request.registry.as_ref(),
+                request.revision.as_ref(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if request.page == 0 {
         return Err(invalid("page"));
     }
     if !(1..=rift_protocol::read::FACETS_MAX_RESULTS).contains(&request.max_results) {
         return Err(invalid("max_results"));
     }
-    Ok(identity)
+    Ok(identities)
 }
 
 /// Validates the selected symbol, exact release, syntax element sources, page bounds and pagination.
 fn valid_result(
     request: &FacetsParams,
     symbol: &SymbolIdentity,
-    result: &FacetsResult,
+    result: &SymbolFacets,
     bounds: &FacetsPageBounds,
 ) -> bool {
     let RevisionPoint::Release(owner, _) = result.revision.point() else {
@@ -182,7 +232,6 @@ fn valid_result(
         && within_source
         && pagination_valid
         && revision_valid
-        && result.symbol == request.symbol
 }
 
 /// Every syntax element quotes the same bytes as the declaration's complete source.

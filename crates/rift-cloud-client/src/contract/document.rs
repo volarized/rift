@@ -26,7 +26,7 @@ pub fn document() -> Value {
         "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
         "info": {
             "title": "Rift Global Package API",
-            "description": "REST contract for package capabilities, resolution, declaration search, and symbol reads. Callers send `Rift-Api-Version: 2` to select versionless identities and revision-based exact reads.",
+            "description": "REST contract for the package context, declaration search, and symbol, edge, flow, and facet reads, with namespace statistics. Callers send `Rift-Api-Version: 2` to select versionless identities and revision-based exact reads.",
             "version": "0.0.73",
         },
         "security": security(),
@@ -75,15 +75,6 @@ fn components() -> Value {
             },
         },
         "headers": {
-            "ETag": {
-                "description": "Entity tag for capability cache validation.",
-                "schema": {
-                    "description": "Entity tag.",
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 256,
-                },
-            },
             "Cache-Control": {
                 "description": "Private cache policy.",
                 "schema": {
@@ -120,15 +111,13 @@ fn components() -> Value {
 
 fn operation(endpoint: Endpoint) -> Value {
     let mut operation = match endpoint {
-        Endpoint::Capabilities => capabilities(),
-        Endpoint::Resolutions => resolutions(),
+        Endpoint::Stats => stats(),
+        Endpoint::Context => context(),
         Endpoint::Search => search(),
         Endpoint::Symbols => symbols(),
         Endpoint::Edges => edges(),
         Endpoint::Flows => flows(),
         Endpoint::Facets => facets(),
-        Endpoint::Patterns => patterns(),
-        Endpoint::Declarations => declarations(),
     };
     operation["operationId"] = json!(endpoint.operation_id());
     operation["security"] = security();
@@ -151,7 +140,7 @@ fn operation(endpoint: Endpoint) -> Value {
         operation["x-rift-request-body-bytes-max"] = json!(crate::REQUEST_BODY_BYTES_MAX);
         operation["x-rift-response-body-bytes-max"] = json!(crate::RESPONSE_BODY_BYTES_MAX);
     }
-    if endpoint == Endpoint::Patterns {
+    if endpoint == Endpoint::Search {
         operation["x-rift-page-files-max"] = json!(crate::PATTERN_PAGE_FILES_MAX);
         operation["x-rift-page-text-bytes-max"] = json!(8_388_608);
     }
@@ -217,31 +206,40 @@ fn problem_response(status: StatusCode) -> Value {
     response
 }
 
-fn capabilities() -> Value {
+fn stats() -> Value {
     json!({
-        "summary": "Read package API capabilities.",
-        "description": "Returns supported package managers, features, publication revisions, and active bounds.",
+        "summary": "Read the collected facts of each namespace.",
+        "description": "Returns the namespaces the global API serves and, per namespace, the features it serves and the count of collected packages, symbols, and edges. No read depends on it: a read takes its bounds from `/v1/context`.",
         "responses": {
             "200": {
-                "description": "Capabilities and active bounds.",
+                "description": "Namespaces and their collected facts.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/Capabilities" },
+                        "schema": { "$ref": "#/components/schemas/Stats" },
                         "examples": {
-                            "valid": capabilities_200_valid(),
+                            "valid": {
+                                "summary": "Valid response",
+                                "value": {
+                                    "namespaces": [
+                                        {
+                                            "namespace": "cargo",
+                                            "features": ["context", "search", "symbols", "facets", "edges"],
+                                            "packages": 1200,
+                                            "symbols": 2_450_000,
+                                            "edges": 9_800_000,
+                                        },
+                                        {
+                                            "namespace": "stdlib",
+                                            "features": ["context", "search", "symbols"],
+                                            "packages": 3,
+                                            "symbols": 98_000,
+                                            "edges": 410_000,
+                                        },
+                                    ],
+                                },
+                            },
                         },
                     },
-                },
-                "headers": {
-                    "ETag": { "$ref": "#/components/headers/ETag" },
-                    "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
-                },
-            },
-            "304": {
-                "description": "The cached capability representation has not changed.",
-                "headers": {
-                    "ETag": { "$ref": "#/components/headers/ETag" },
-                    "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
                 },
             },
         },
@@ -252,16 +250,16 @@ fn capabilities() -> Value {
     clippy::too_many_lines,
     reason = "the operation specifies complete wire examples"
 )]
-fn resolutions() -> Value {
+fn context() -> Value {
     json!({
         "summary": "Resolve package context.",
-        "description": "Answers each canonical entry with a collected release of its package. An exact version answers with that release and a requirement with the newest release it admits; when the package holds no such release, the entry answers with the release nearest the version it names, for a requirement the lowest version it admits. An entry whose package holds no collected release answers as missing.",
+        "description": "Answers the bounds and features every read respects, and each canonical entry with a collected release of its package. A caller sends this one request before its reads; an empty context reads the bounds alone. An exact version answers with that release and a requirement with the newest release it admits; when the package holds no such release, the entry answers with the release nearest the version it names, for a requirement the lowest version it admits. An entry whose package holds no collected release answers as missing.",
         "requestBody": {
             "description": "Canonical package context.",
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": { "$ref": "#/components/schemas/PackageResolutionRequest" },
+                    "schema": { "$ref": "#/components/schemas/ContextRequest" },
                     "examples": {
                         "valid": {
                             "summary": "Valid request",
@@ -314,11 +312,12 @@ fn resolutions() -> Value {
                 "description": "Resolution result accounting for every submitted entry.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/PackageResolutionResponse" },
+                        "schema": { "$ref": "#/components/schemas/ContextResponse" },
                         "examples": {
                             "valid": {
                                 "summary": "Valid response",
                                 "value": {
+                                    "bounds": bounds_value(),
                                     "available_exact": [
                                         {
                                             "manager": "cargo",
@@ -351,6 +350,7 @@ fn resolutions() -> Value {
                             "nearest": {
                                 "summary": "Answers from the nearest collected release",
                                 "value": {
+                                    "bounds": bounds_value(),
                                     "available_exact": [],
                                     "resolved_requirements": [
                                         {
@@ -402,8 +402,8 @@ fn resolutions() -> Value {
 )]
 fn search() -> Value {
     json!({
-        "summary": "Search package declarations.",
-        "description": "Returns one page of results from the selected exact package versions. The caller pins later pages with the returned `revision`.",
+        "summary": "Search package declarations or package source.",
+        "description": "Returns one page of results from the selected exact package versions: ranked declarations, or the matches of a request naming `pattern` over package source. The caller pins later pages with the returned `revision`.",
         "parameters": [
             { "$ref": "#/components/parameters/Page" },
             { "$ref": "#/components/parameters/MaxResults" },
@@ -413,7 +413,12 @@ fn search() -> Value {
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": { "$ref": "#/components/schemas/PackageSearchRequest" },
+                    "schema": {
+                        "oneOf": [
+                            { "$ref": "#/components/schemas/PackageSearchRequest" },
+                            { "$ref": "#/components/schemas/PackagePatternRequest" },
+                        ],
+                    },
                     "examples": {
                         "valid": {
                             "summary": "Valid request",
@@ -462,19 +467,42 @@ fn search() -> Value {
                                 "target": "documentation",
                             },
                         },
+                        "pattern": {
+                            "summary": "Pattern request",
+                            "value": {
+                                "pattern": "pub fn format",
+                                "packages": [
+                                    {
+                                        "manager": "cargo",
+                                        "name": "itoa",
+                                        "version": "1.0.18",
+                                        "registry": "crates.io",
+                                    },
+                                ],
+                                "include": {
+                                    "source": true,
+                                },
+                            },
+                        },
                     },
                 },
             },
         },
         "responses": {
             "200": {
-                "description": "One ranked package declaration page.",
+                "description": "One ranked package declaration page, or one page of pattern matches.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/PackageSearchPage" },
+                        "schema": {
+                            "oneOf": [
+                                { "$ref": "#/components/schemas/PackageSearchPage" },
+                                { "$ref": "#/components/schemas/PackagePatternPage" },
+                            ],
+                        },
                         "examples": {
                             "valid": search_200_valid(),
                             "documentation": search_200_documentation(),
+                            "pattern": patterns_200_valid(),
                         },
                     },
                 },
@@ -527,7 +555,7 @@ fn edges() -> Value {
                             "summary": "Exact edge request",
                             "value": {
                                 "edges": {
-                                    "seeds": ["rift://symbol/pypi/idna/python/idna/codec#Codec"],
+                                    "id": "rift://symbol/pypi/idna/python/idna/codec#Codec",
                                     "direction": "out",
                                     "kinds": ["contains"],
                                 },
@@ -639,14 +667,14 @@ fn flows() -> Value {
 
 fn symbols() -> Value {
     json!({
-        "summary": "Read one logical symbol.",
-        "description": "Reads one exact logical symbol obtained from discovery or another read. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `insufficient_coverage` when it cannot establish that history.",
+        "summary": "Read one logical symbol or a list.",
+        "description": "Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `insufficient_coverage` when it cannot establish that history.",
         "requestBody": {
-            "description": "Reads one exact logical symbol obtained from discovery or another read.",
+            "description": "Reads one exact logical symbol, or each of a list, obtained from discovery or another read.",
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": { "$ref": "#/components/schemas/ExactSymbolParams" },
+                    "schema": { "$ref": "#/components/schemas/ExactSymbolsParams" },
                     "examples": {
                         "exact": {
                             "value": {
@@ -662,10 +690,10 @@ fn symbols() -> Value {
         },
         "responses": {
             "200": {
-                "description": "One exact logical symbol.",
+                "description": "One entry per requested address, in request order.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/ExactSymbolResult" },
+                        "schema": { "$ref": "#/components/schemas/ExactSymbolsResult" },
                         "examples": {
                             "exact": symbols_200_exact(),
                         },
@@ -673,13 +701,10 @@ fn symbols() -> Value {
                 },
             },
             "503": {
-                "description": "Typed selection unavailability or service failure.",
+                "description": "The service is temporarily unavailable.",
                 "content": {
                     "application/problem+json": {
                         "schema": { "$ref": "#/components/schemas/ProblemDetails" },
-                    },
-                    "application/json": {
-                        "schema": { "$ref": "#/components/schemas/ExactSymbolResult" },
                     },
                 },
                 "headers": {
@@ -688,28 +713,29 @@ fn symbols() -> Value {
                     },
                 },
             },
-            "404": {
-                "description": "The valid identity is absent from the completely searched exact selection.",
-                "content": {
-                    "application/json": {
-                        "schema": { "$ref": "#/components/schemas/ExactSymbolResult" },
-                    },
-                },
-            },
         },
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the operation specifies complete wire examples"
+)]
 fn facets() -> Value {
     json!({
-        "summary": "Read every declaration of one package or runtime symbol.",
-        "description": "Reads every declaration of one package or runtime symbol with its location, exact source, and syntax structure. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`.",
+        "summary": "Read package or runtime declarations by symbol or source position.",
+        "description": "For each requested symbol, the server lists its declarations with their location, exact source, and syntax structure, or gives the cause of unavailability. Entries follow request order. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`. A request naming `positions` instead finds the declarations holding source positions at the releases the positions name. It answers each position once, retaining request order. A position in a type stub may name a declaration with a proved runtime or package owner. Complete facts of a position's release with no declaration there return missing; unavailable coverage returns unavailable. The server MUST NOT answer from another version, and MUST NOT move a position past its line or the text, or one inside a character, to a neighboring one.",
         "requestBody": {
-            "description": "The package or runtime symbol whose facets the request reads.",
+            "description": "One package or runtime symbol or a list of symbols, or source positions to answer, each at the release it names.",
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": { "$ref": "#/components/schemas/FacetsParams" },
+                    "schema": {
+                        "oneOf": [
+                            { "$ref": "#/components/schemas/FacetsParams" },
+                            { "$ref": "#/components/schemas/FindDeclarationsParams" },
+                        ],
+                    },
                     "examples": {
                         "symbol": {
                             "value": {
@@ -718,111 +744,17 @@ fn facets() -> Value {
                                 "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
                             },
                         },
-                    },
-                },
-            },
-        },
-        "responses": {
-            "200": {
-                "description": "The symbol's declarations with exact source and syntax structure.",
-                "content": {
-                    "application/json": {
-                        "schema": { "$ref": "#/components/schemas/FacetsResult" },
-                        "examples": {
-                            "symbol": facets_200_symbol(),
-                        },
-                    },
-                },
-            },
-            "503": {
-                "description": "Typed selection unavailability or service failure.",
-                "content": {
-                    "application/problem+json": {
-                        "schema": { "$ref": "#/components/schemas/ProblemDetails" },
-                    },
-                },
-                "headers": {
-                    "Retry-After": {
-                        "schema": { "$ref": "#/components/schemas/RetryAfter" },
-                    },
-                },
-            },
-            "404": {
-                "description": "The release the symbol names declares no such symbol.",
-                "content": {
-                    "application/problem+json": {
-                        "schema": { "$ref": "#/components/schemas/ProblemDetails" },
-                    },
-                },
-            },
-        },
-    })
-}
-
-fn patterns() -> Value {
-    json!({
-        "summary": "Search package source for a pattern.",
-        "description": "Returns one page of results from the selected exact package versions. The caller pins later pages with the returned `revision`.",
-        "parameters": [
-            { "$ref": "#/components/parameters/Page" },
-            { "$ref": "#/components/parameters/MaxResults" },
-        ],
-        "requestBody": {
-            "description": "Pattern and selected package versions.",
-            "required": true,
-            "content": {
-                "application/json": {
-                    "schema": { "$ref": "#/components/schemas/PackagePatternRequest" },
-                    "examples": {
-                        "valid": {
-                            "summary": "Valid request",
+                        "symbols": {
                             "value": {
-                                "pattern": "pub fn format",
-                                "packages": [
-                                    {
-                                        "manager": "cargo",
-                                        "name": "itoa",
-                                        "version": "1.0.18",
-                                        "registry": "crates.io",
-                                    },
+                                "symbol": [
+                                    "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+                                    "rift://symbol/cargo/itoa/rust/itoa#absent",
                                 ],
-                                "include": {
-                                    "source": true,
-                                },
+                                "registry": "crates.io",
+                                "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
                             },
                         },
-                    },
-                },
-            },
-        },
-        "responses": {
-            "200": {
-                "description": "One page of pattern matches.",
-                "content": {
-                    "application/json": {
-                        "schema": { "$ref": "#/components/schemas/PackagePatternPage" },
-                        "examples": {
-                            "valid": patterns_200_valid(),
-                        },
-                    },
-                },
-            },
-        },
-    })
-}
-
-fn declarations() -> Value {
-    json!({
-        "summary": "Find declarations holding source positions.",
-        "description": "Finds declarations holding source positions at the releases the positions name. Answers each position once, retaining request order. A position in a type stub may name a declaration with a proved runtime or package owner. Complete facts of a position's release with no declaration there return missing; unavailable coverage returns unavailable. The server MUST NOT answer from another version, and MUST NOT move a position past its line or the text, or one inside a character, to a neighboring one.",
-        "requestBody": {
-            "description": "Source positions to answer, each at the release it names.",
-            "required": true,
-            "content": {
-                "application/json": {
-                    "schema": { "$ref": "#/components/schemas/FindDeclarationsParams" },
-                    "examples": {
-                        "valid": {
+                        "positions": {
                             "summary": "Valid request",
                             "value": {
                                 "position_encoding": "utf-16",
@@ -848,12 +780,27 @@ fn declarations() -> Value {
         },
         "responses": {
             "200": {
-                "description": "Ordered outcomes for every submitted position.",
+                "description": "Ordered entries for the requested symbols or submitted positions.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/FindDeclarationsResult" },
+                        "schema": {
+                            "oneOf": [
+                                { "$ref": "#/components/schemas/FacetsResult" },
+                                { "$ref": "#/components/schemas/FindDeclarationsResult" },
+                            ],
+                        },
                         "examples": {
-                            "valid": {
+                            "symbol": facets_200_symbol(),
+                            "symbols": {
+                                "value": {"symbols": [
+                                    facets_200_symbol_value(),
+                                    {
+                                        "symbol": "rift://symbol/cargo/itoa/rust/itoa#absent",
+                                        "reason": "read_failed",
+                                    },
+                                ]},
+                            },
+                            "positions": {
                                 "summary": "Valid response",
                                 "value": {
                                     "results": [
@@ -885,15 +832,36 @@ fn declarations() -> Value {
                     },
                 },
             },
+            "503": {
+                "description": "Typed selection unavailability or service failure.",
+                "content": {
+                    "application/problem+json": {
+                        "schema": { "$ref": "#/components/schemas/ProblemDetails" },
+                    },
+                },
+                "headers": {
+                    "Retry-After": {
+                        "schema": { "$ref": "#/components/schemas/RetryAfter" },
+                    },
+                },
+            },
+            "404": {
+                "description": "A request names one symbol whose release declares no such symbol.",
+                "content": {
+                    "application/problem+json": {
+                        "schema": { "$ref": "#/components/schemas/ProblemDetails" },
+                    },
+                },
+            },
         },
     })
 }
 
-fn capabilities_200_valid_value() -> Value {
+fn bounds_value() -> Value {
     json!({
         "supported_package_managers": ["cargo", "npm", "pypi"],
         "supported_features": [
-            "resolutions",
+            "context",
             "search",
             "symbols",
             "documentation_search",
@@ -925,12 +893,12 @@ fn capabilities_200_valid_value() -> Value {
             "source_bytes_max": 33_554_432,
         },
         "documentation_revision": "8f3371e3",
-        "edge_capabilities": [
+        "edge_features": [
             {
                 "direction": "in",
                 "kinds": ["contains"],
                 "bounds": {
-                    "max_seeds": 64,
+                    "max_ids": 64,
                     "max_kinds": 16,
                     "max_edges": 1000,
                     "max_occurrences": 1000,
@@ -942,7 +910,7 @@ fn capabilities_200_valid_value() -> Value {
                 "direction": "out",
                 "kinds": ["contains"],
                 "bounds": {
-                    "max_seeds": 64,
+                    "max_ids": 64,
                     "max_kinds": 16,
                     "max_edges": 1000,
                     "max_occurrences": 1000,
@@ -951,13 +919,6 @@ fn capabilities_200_valid_value() -> Value {
                 },
             },
         ],
-    })
-}
-
-fn capabilities_200_valid() -> Value {
-    json!({
-        "summary": "Valid response",
-        "value": capabilities_200_valid_value(),
     })
 }
 
@@ -1860,7 +1821,7 @@ fn symbols_200_exact_value() -> Value {
 
 fn symbols_200_exact() -> Value {
     json!({
-        "value": symbols_200_exact_value(),
+        "value": {"symbols": [symbols_200_exact_value()]},
     })
 }
 
@@ -2126,7 +2087,7 @@ fn facets_200_symbol_value() -> Value {
 
 fn facets_200_symbol() -> Value {
     json!({
-        "value": facets_200_symbol_value(),
+        "value": { "symbols": [facets_200_symbol_value()] },
     })
 }
 
@@ -2208,6 +2169,7 @@ fn patterns_200_valid_value_items() -> Value {
 
 fn patterns_200_valid_value() -> Value {
     json!({
+        "pattern": "pub fn format",
         "items": patterns_200_valid_value_items(),
         "warnings": [],
         "publication_format": "rift-package-index-v2",

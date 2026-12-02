@@ -252,7 +252,7 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
     )?;
     let proxy = proxy_with_api(primary.path(), extra.path())?;
     let revised = |digit: &str| RecordingUpstream {
-        revision: Some(format!("rift://revision/tree/{}", digit.repeat(64))),
+        revision: Some(format!("rift://revision/tree/{}.1", digit.repeat(16))),
         ..RecordingUpstream::default()
     };
     let (local, _local_connection) = connect_upstream(&proxy, revised("a")).await?;
@@ -282,7 +282,10 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
     let pinned = revision.to_string();
     assert!(pinned.starts_with("rift://revision/tree/"), "{pinned}");
     for digit in ["a", "b"] {
-        assert_ne!(pinned, format!("rift://revision/tree/{}", digit.repeat(64)));
+        assert_ne!(
+            pinned,
+            format!("rift://revision/tree/{}.1", digit.repeat(16))
+        );
     }
     let pagination = first.pagination.ok_or("first page pagination")?;
     assert_eq!((pagination.page, pagination.pages), (1, 2));
@@ -299,7 +302,7 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
     );
     assert_eq!(tools(&api), ["search_retrieval"], "page 2 reads no project");
 
-    let other = format!("rift://revision/tree/{}", "c".repeat(64));
+    let other = "rift://revision/tree/cccccccccccccccc.1".to_owned();
     let refusal = proxy
         .query_forward(&paged(2, Some(&other))?)
         .await
@@ -412,7 +415,7 @@ async fn combined_query_re_evaluates_a_view_released_by_configured_count() -> Te
     )?;
     let proxy = proxy_with_api(primary.path(), extra.path())?;
     let revised = |digit: &str| RecordingUpstream {
-        revision: Some(format!("rift://revision/tree/{}", digit.repeat(64))),
+        revision: Some(format!("rift://revision/tree/{}.1", digit.repeat(16))),
         ..RecordingUpstream::default()
     };
     let (local, _local_connection) = connect_upstream(&proxy, revised("a")).await?;

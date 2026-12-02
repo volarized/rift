@@ -38,6 +38,11 @@ pub(crate) const DEFAULT_TRACING_FILTER: &str =
 /// operations in flight. The table's other records reach the capture under its own filter.
 pub(crate) const DEFAULT_STDERR_FILTER: &str = "rift=info,rift_mcp=info,rift_server=info,rift_index=warn,\
                                      rift_tracing::runtime=warn,rift_tracing::flight=warn";
+/// Stderr filter of a `--verbose` command: the default targets at `debug`, with only the
+/// stall reports of the table of operations in flight.
+pub(crate) const VERBOSE_STDERR_FILTER: &str = "rift=debug,rift_mcp=debug,rift_server=debug,\
+                                     rift_index=debug,rift_tracing::runtime=debug,\
+                                     rift_tracing::flight=warn";
 
 /// How much the process may write to its standard error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +172,7 @@ pub struct TracingRuntime {
     /// Keeps the table of operations in flight reported in `operation.active`.
     _in_flight: Option<ObservationGuard>,
     logs: LogStream,
+    readings: Option<crate::Readings>,
 }
 
 /// How long [`TracingRuntime::shutdown`] waits for the OTLP export's final flush and
@@ -190,7 +196,16 @@ impl TracingRuntime {
                 retry_interval: LOG_WRITE_RETRY_INTERVAL,
             },
             cardinality_limit: LOGS_CARDINALITY_LIMIT_DEFAULT,
+            stderr_color: None,
+            stderr_verbose: false,
+            readings: false,
         }
+    }
+
+    /// The in-process readings [`TracingRuntimeBuilder::readings`] asked for.
+    #[must_use]
+    pub fn readings(&self) -> Option<crate::Readings> {
+        self.readings.clone()
     }
 
     /// The process's OTLP export, for a stop that shuts it down inside its own budget; a
@@ -227,6 +242,7 @@ impl TracingRuntime {
             stall,
             _in_flight,
             logs,
+            readings: _,
         } = self;
         if let Some(stall) = stall {
             stall.stop().await;
@@ -259,6 +275,9 @@ pub struct TracingRuntimeBuilder {
     stall_delay: Option<Duration>,
     delivery: LogDeliveryOptions,
     cardinality_limit: u32,
+    stderr_color: Option<bool>,
+    stderr_verbose: bool,
+    readings: bool,
 }
 
 impl TracingRuntimeBuilder {
@@ -302,6 +321,28 @@ impl TracingRuntimeBuilder {
     /// Bounds or frees the process's standard error.
     pub const fn stderr(mut self, policy: StderrPolicy) -> Self {
         self.stderr = policy;
+        self
+    }
+
+    /// Colors the level of each stderr line when `color` is true. Without this call the
+    /// level is colored when stderr is a terminal and `NO_COLOR` is unset or empty.
+    pub const fn stderr_color(mut self, color: bool) -> Self {
+        self.stderr_color = Some(color);
+        self
+    }
+
+    /// Joins an in-process reader to the meter provider, so [`TracingRuntime::readings`]
+    /// collects the process's instruments on demand. Without an OTLP metrics endpoint the
+    /// provider then holds that reader alone; with one, the export is unchanged.
+    pub const fn readings(mut self) -> Self {
+        self.readings = true;
+        self
+    }
+
+    /// Admits `debug` records of the default targets on stderr when `verbose` is true. A
+    /// filter set in `RUST_LOG` wins over both forms.
+    pub const fn stderr_verbose(mut self, verbose: bool) -> Self {
+        self.stderr_verbose = verbose;
         self
     }
 
@@ -405,9 +446,11 @@ impl TracingRuntimeBuilder {
         let _entered = (tokio::runtime::Handle::try_current().is_err()
             && otlp::recorder_export_configured())
         .then(|| crate::recorder::test_runtime().enter());
+        let readings = self.readings.then(crate::readings::SharedReader::default);
         let (otlp_layer, export) = otlp::layer(
             capture_filter(self.capture.as_deref()),
             self.cardinality_limit,
+            readings.clone(),
         );
         let (writer, drain) = match self.stderr {
             StderrPolicy::Unbounded => (BoxMakeWriter::new(std::io::stderr), drain),
@@ -421,10 +464,19 @@ impl TracingRuntimeBuilder {
         // Escape codes color a terminal. A pipe or a file hands them to its reader as bytes:
         // `rift mcp` keeps a spawned server's first startup lines verbatim, and the codes
         // nearly double each line.
-        let color = if std::io::stderr().is_terminal() {
+        let color = self.stderr_color.unwrap_or_else(|| {
+            std::io::stderr().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+        });
+        let color = if color {
             LevelColor::Ansi
         } else {
             LevelColor::Plain
+        };
+        let default_stderr_filter = if self.stderr_verbose {
+            VERBOSE_STDERR_FILTER
+        } else {
+            DEFAULT_STDERR_FILTER
         };
         let stderr_layer = StderrLines::new(writer, color);
         let flights = Arc::new(FlightTable::default());
@@ -433,7 +485,7 @@ impl TracingRuntimeBuilder {
             .with(
                 stderr_layer.with_filter(stderr_filter(
                     EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| EnvFilter::new(DEFAULT_STDERR_FILTER)),
+                        .unwrap_or_else(|_| EnvFilter::new(default_stderr_filter)),
                 )),
             )
             .with(sink)
@@ -471,6 +523,11 @@ impl TracingRuntimeBuilder {
                 stall,
                 _in_flight: in_flight,
                 logs,
+                readings: readings.map(|reader| {
+                    let readings = crate::Readings::new(reader);
+                    crate::readings::install_process_readings(readings.clone());
+                    readings
+                }),
             },
             drain,
         ))
@@ -552,6 +609,15 @@ mod tests {
     use tracing_subscriber::{EnvFilter, Layer};
 
     use super::{StderrPolicy, validate_log_filter};
+
+    #[test]
+    fn both_stderr_filters_parse_and_the_verbose_one_admits_debug() {
+        for filter in [super::DEFAULT_STDERR_FILTER, super::VERBOSE_STDERR_FILTER] {
+            validate_log_filter(filter).expect("the stderr filter parses");
+        }
+        assert!(super::VERBOSE_STDERR_FILTER.starts_with("rift=debug,"));
+        assert!(super::VERBOSE_STDERR_FILTER.ends_with("rift_tracing::flight=warn"));
+    }
 
     #[test]
     fn test_install_refuses_out_of_range_delivery_and_cardinality_before_installing() {

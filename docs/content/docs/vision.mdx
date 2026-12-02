@@ -89,7 +89,7 @@ The source of an edge decides where it lives:
 - A language server, such as rust-analyzer, answers through the standard LSP protocol, and its
   edges belong to one read as well.
 
-A [flow](/docs/developer/protocol/mcp#search-flows) is a path of edges. `SERVICE :flows` matches
+A [flow](/docs/mcp#tool-flows) is a path of edges. `SERVICE :flows` matches
 symbols through ranked text retrieval and follows call edges into and out of them, so a flow
 through `load_config` can run from `main` to `parse_config`.
 

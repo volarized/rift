@@ -7,6 +7,15 @@ use rift_protocol::revision::Revision;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+/// An answer without the revision it names, which two services over one tree name apart.
+fn unrevised<T: serde::Serialize>(answer: &T) -> serde_json::Value {
+    let mut value = serde_json::to_value(answer).expect("answer serializes");
+    if let Some(object) = value.as_object_mut() {
+        object.remove("revision");
+    }
+    value
+}
+
 const OVERLOADS: &str = "/** First overload. */\nexport declare function open(path: string): void;\n/** Second overload. */\nexport declare function open(path: number): void;\n";
 
 /// A JavaScript package whose `open` has three declarations, and the service over it.
@@ -86,7 +95,10 @@ fn current_singleton_reads_its_revision_without_initializing_the_directory() -> 
     let current = held.rebuilt(&changes)?;
     let fresh = current.exact_current_symbol(&params)?;
     assert_ne!(first, fresh);
-    assert_eq!(fresh, cold.exact_symbol(&params, true)?);
+    assert_eq!(
+        unrevised(&fresh),
+        unrevised(&cold.exact_symbol(&params, true)?)
+    );
     assert!(current.index.exact_relative_singleton(&key).is_some());
     assert_eq!(first, held.exact_current_symbol(&params)?);
 
@@ -135,7 +147,7 @@ fn singleton_facets_match_the_full_declaration_directory() -> TestResult {
     );
     assert!(reads.index.exact_relative_singleton(&property).is_none());
     let mut params = rift_protocol::read::FacetsParams {
-        symbol: id,
+        symbol: rift_protocol::symbol_read::SymbolIds::one(id),
         registry: None,
         revision: None,
         page: 1,
@@ -157,7 +169,7 @@ fn singleton_facets_match_the_full_declaration_directory() -> TestResult {
     assert_ne!(fresh, direct);
     assert!(current.index.exact_relative_singleton(&key).is_some());
     params.revision = Some(cold.served_revision()?);
-    assert_eq!(fresh, cold.facets(&params)?);
+    assert_eq!(unrevised(&fresh), unrevised(&cold.facets(&params)?));
     assert!(cold.index.exact_relative_singleton(&key).is_none());
     Ok(())
 }
@@ -193,8 +205,8 @@ fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identi
 
     let mcp = build(directory.path())?;
     assert_eq!(
-        mcp.exact_symbol_in_publication(&params, true, true)?,
-        result
+        unrevised(&mcp.exact_symbol_in_publication(&params, true, true)?),
+        unrevised(&result)
     );
     assert!(mcp.index.exact_relative_singleton(&key).is_some());
 
@@ -236,15 +248,21 @@ fn exact_hit_after_edit_matches_cold_pages_without_building_lexical_units() -> T
         rift_index::PathChanges::between(&previous.workspace_digests(), &cold.workspace_digests());
     assert_eq!(changes.len(), 1);
     let edited = previous.rebuilt(&changes)?;
-    params.revision = Some(cold.served_revision()?);
+    let mut cold_params = params.clone();
+    params.revision = Some(edited.served_revision()?);
+    cold_params.revision = Some(cold.served_revision()?);
     let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
         .capture("trace")
         .install()?;
     for page in 1..=4 {
         params.page = page;
+        cold_params.page = page;
         let answer = edited.exact_symbol(&params, true)?;
         assert!(matches!(answer, ExactSymbolResult::Found { .. }));
-        assert_eq!(answer, cold.exact_symbol(&params, true)?);
+        assert_eq!(
+            unrevised(&answer),
+            unrevised(&cold.exact_symbol(&cold_params, true)?)
+        );
     }
     assert!(
         drain
@@ -324,7 +342,7 @@ fn a_tree_revision_the_service_no_longer_serves_refuses() -> TestResult {
         service.exact_symbol(&params, true)?,
         ExactSymbolResult::Found { .. }
     ));
-    params.revision = Some(Revision::tree(&"0".repeat(64))?);
+    params.revision = Some(Revision::tree("0000000000000000.1")?);
     let refused = service
         .exact_symbol(&params, true)
         .expect_err("another tree is not served");

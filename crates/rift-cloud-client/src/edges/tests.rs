@@ -6,7 +6,7 @@ const SEED: &str = "rift://symbol/cargo/demo/rust/demo#entry";
 const TARGET: &str = "rift://symbol/cargo/demo/rust/demo#helper";
 
 pub(crate) fn request() -> EdgeSearchRequest {
-    serde_json::from_value(json!({"edges":{"seeds":[SEED],"direction":"out","kinds":["calls"]},"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]})).expect("strict request")
+    serde_json::from_value(json!({"edges":{"id":SEED,"direction":"out","kinds":["calls"]},"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]})).expect("strict request")
 }
 
 #[tokio::test]
@@ -21,7 +21,7 @@ async fn cached_edge_capability_does_not_retry_an_unsupported_operation() {
     })
     .await;
     client
-        .get_capabilities()
+        .capabilities()
         .await
         .expect("cached supported capability");
     let error = client
@@ -121,7 +121,8 @@ async fn raw_edge_pages_preserve_parallel_records_and_original_selection() {
     assert!(
         !requests
             .iter()
-            .any(|request| request.path.ends_with("/resolutions"))
+            .any(|request| request.path.ends_with("/context")
+                && super::context_entries(&request.body) > 0)
     );
     assert!(
         !requests
@@ -212,7 +213,7 @@ async fn raw_edge_failure_never_exposes_a_partial_batch() {
     let mut partial_warning = page(2, true, None);
     partial_warning["warnings"] = json!([{
         "code": "global_page_warning",
-        "warning_code": "capability_unavailable"
+        "warning_code": "feature_unavailable"
     }]);
     for second in [
         changed_view,
@@ -329,7 +330,7 @@ async fn complete_empty_subject_is_authoritative_and_file_level_occurrence_survi
 fn edge_bounds() -> rift_protocol::edge_read::EdgeBounds {
     let configuration = rift_protocol::configuration::GlobalConfiguration::default();
     rift_protocol::edge_read::EdgeBounds {
-        max_seeds: configuration.max_seeds,
+        max_ids: configuration.max_ids,
         max_kinds: configuration.max_kinds,
         max_edges: configuration.max_edges,
         max_occurrences: configuration.max_occurrences,

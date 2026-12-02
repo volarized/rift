@@ -69,7 +69,7 @@ impl AdjacencyWalk<'_> {
                 }
                 claim_request(&mut self.remaining, &mut self.reached)?;
                 let client = self.server.global.client(&self.configuration).await?;
-                let capabilities = client.get_capabilities().await?;
+                let capabilities = client.capabilities().await?;
                 !capabilities
                     .supported_features
                     .iter()
@@ -134,7 +134,7 @@ impl AdjacencyWalk<'_> {
                 }
                 claim_request(&mut self.remaining, &mut self.reached)?;
                 let answer = client
-                    .symbols(&exact_request(&declaration.id, &declaration.revision))
+                    .symbol(&exact_request(&declaration.id, &declaration.revision))
                     .await?;
                 let rift_protocol::symbol_read::ExactSymbolResult::Found {
                     symbol, revision, ..

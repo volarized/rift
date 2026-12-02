@@ -1,16 +1,21 @@
 //! Local index commands and their terminal output.
 
-use std::fmt;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rift_error::RiftError;
-use rift_mcp::index_management::{self, IndexInfo, IndexProgress, SyncMode, SyncResult};
+use rift_mcp::index_management::{self, IndexInfo, IndexProgress, SyncMode};
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
+use rift_tracing::Readings;
+
+use crate::style::{
+    Format, Glyph, Output, OutputStyle, Report, Role, SPINNER_TICK, StatusLine, Stream, Table,
+    Verbosity, log_prefix, size, thousands,
+};
 
 const SYNC_REVISIONS_DEFAULT: u64 = 3;
-const TICK_INTERVAL: Duration = Duration::from_millis(80);
 
 #[derive(Debug, clap::Subcommand)]
 pub(super) enum IndexCommand {
@@ -53,19 +58,96 @@ pub(super) enum IndexCommand {
     Info,
 }
 
-#[derive(Debug)]
+/// What a completed index command prints.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
 pub(super) enum IndexOutcome {
-    Synced(SyncResult),
-    Launched(u32),
-    Pruned(usize),
+    /// A foreground sync published the workspace index and analyzed Git revisions.
+    Synced {
+        symbols: u64,
+        edges: u64,
+        pages: u64,
+        revisions: u64,
+        #[serde(skip)]
+        elapsed: Duration,
+    },
+    /// A background sync started as process `pid`.
+    Launched { pid: u32 },
+    /// A prune removed `revisions` and changed the history stores from `bytes_before` to
+    /// `bytes_after`.
+    Pruned {
+        revisions: u64,
+        bytes_before: u64,
+        bytes_after: u64,
+        /// Bytes the visited stores keep on their freelists, which a compaction returns.
+        free_bytes: u64,
+    },
     /// Compaction finished; `repository` names the shared index of a Git repository.
     Compacted {
         repository: bool,
+        bytes_before: u64,
+        bytes_after: u64,
     },
-    Info(IndexInfo),
+    /// Sizes, totals, and sync status of every worktree's index.
+    Info(InfoReport),
 }
 
-pub(super) async fn run(command: IndexCommand) -> Result<IndexOutcome, RiftError> {
+/// `rift index info` as its lines and its JSON document read it.
+#[derive(Debug, serde::Serialize)]
+pub(super) struct InfoReport {
+    bytes: u64,
+    shared_index_bytes: u64,
+    syncing: bool,
+    worktrees: Vec<WorktreeReport>,
+}
+
+/// One worktree's row of `rift index info`.
+#[derive(Debug, serde::Serialize)]
+struct WorktreeReport {
+    path: std::path::PathBuf,
+    bytes: u64,
+    symbols: Option<u64>,
+    edges: Option<u64>,
+    syncing: bool,
+}
+
+impl From<IndexInfo> for InfoReport {
+    fn from(info: IndexInfo) -> Self {
+        let bytes = info
+            .workspaces
+            .iter()
+            .fold(info.shared_index_bytes, |total, workspace| {
+                total.saturating_add(workspace.bytes)
+            });
+        Self {
+            bytes,
+            shared_index_bytes: info.shared_index_bytes,
+            syncing: info.workspaces.iter().any(|workspace| workspace.syncing),
+            worktrees: info
+                .workspaces
+                .into_iter()
+                .map(|workspace| WorktreeReport {
+                    path: workspace.root,
+                    bytes: workspace.bytes,
+                    symbols: workspace.counts.as_ref().map(|counts| counts.symbols),
+                    edges: workspace.counts.as_ref().map(|counts| counts.edges),
+                    syncing: workspace.syncing,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The summed size of every index file `rift index info` counts.
+fn index_size(root: &Path) -> Result<u64, RiftError> {
+    index_management::info(root).map(|info| InfoReport::from(info).bytes)
+}
+
+pub(super) async fn run(
+    command: IndexCommand,
+    output: &Output,
+    readings: Option<Readings>,
+) -> Result<IndexOutcome, RiftError> {
     let root = Path::new(".");
     match command {
         IndexCommand::Sync {
@@ -85,9 +167,11 @@ pub(super) async fn run(command: IndexCommand) -> Result<IndexOutcome, RiftError
                     index_management::spawn_sync(root, mode, max_revisions)
                 })
                 .await
-                .map(IndexOutcome::Launched);
+                .map(|pid| IndexOutcome::Launched { pid });
             }
-            let progress = Progress::new();
+            let started = Instant::now();
+            let progress = Arc::new(SyncProgress::new(*output, readings));
+            let ticker = progress.tick_every(READING_INTERVAL);
             let report = |stage| progress.report(stage);
             let result = Box::pin(index_management::sync(
                 root,
@@ -97,8 +181,17 @@ pub(super) async fn run(command: IndexCommand) -> Result<IndexOutcome, RiftError
                 &report,
             ))
             .await;
-            let _ = progress.terminal.clear();
-            result.map(IndexOutcome::Synced)
+            ticker.abort();
+            let result = result?;
+            let revisions = u64::try_from(result.revisions_written).unwrap_or(u64::MAX);
+            let pages = progress.finish();
+            Ok(IndexOutcome::Synced {
+                symbols: result.counts.symbols,
+                edges: result.counts.edges,
+                pages,
+                revisions,
+                elapsed: started.elapsed(),
+            })
         }
         IndexCommand::Prune {
             all,
@@ -110,160 +203,543 @@ pub(super) async fn run(command: IndexCommand) -> Result<IndexOutcome, RiftError
                 index_management::prune(root, only_worktrees, revisions)
             })
             .await
-            .map(IndexOutcome::Pruned)
+            .map(|pruned| IndexOutcome::Pruned {
+                revisions: u64::try_from(pruned.revisions).unwrap_or(u64::MAX),
+                bytes_before: pruned.bytes_before,
+                bytes_after: pruned.bytes_after,
+                free_bytes: pruned.free_bytes,
+            })
         }
-        IndexCommand::Compact => index_management::compact(root)
-            .await
-            .map(|repository| IndexOutcome::Compacted { repository }),
+        IndexCommand::Compact => {
+            let bytes_before = super::update::run_blocking(move || index_size(root)).await?;
+            let repository = index_management::compact(root).await?;
+            let bytes_after = super::update::run_blocking(move || index_size(root)).await?;
+            Ok(IndexOutcome::Compacted {
+                repository,
+                bytes_before,
+                bytes_after,
+            })
+        }
         IndexCommand::Info => super::update::run_blocking(move || index_management::info(root))
             .await
-            .map(IndexOutcome::Info),
+            .map(|info| IndexOutcome::Info(info.into())),
     }
 }
 
-/// Two aligned stages that render together while a foreground sync runs.
-struct Progress {
-    terminal: MultiProgress,
-    docs: ProgressBar,
-    source: ProgressBar,
+/// How often a foreground sync reads its counters while it runs.
+const READING_INTERVAL: Duration = Duration::from_millis(100);
+
+/// One stage line of a foreground sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Source,
+    Docs,
+    History,
 }
 
-impl Progress {
-    fn new() -> Self {
-        let terminal = MultiProgress::with_draw_target(ProgressDrawTarget::stderr());
-        let style = ProgressStyle::with_template("{prefix:6} [{spinner}] {msg}")
-            .unwrap_or_else(|_| ProgressStyle::default_spinner())
-            .tick_strings(&[".   ", "..  ", "... ", "....", "    ", "done"]);
-        let docs = terminal.add(
-            ProgressBar::new_spinner()
-                .with_style(style.clone())
-                .with_prefix("docs")
-                .with_message("waiting for source"),
-        );
-        docs.enable_steady_tick(TICK_INTERVAL);
-        let source = terminal.add(
-            ProgressBar::new_spinner()
-                .with_style(style)
-                .with_prefix("source")
-                .with_message("preparing"),
-        );
-        source.enable_steady_tick(TICK_INTERVAL);
+impl Stage {
+    const ALL: [Self; 3] = [Self::Source, Self::Docs, Self::History];
+
+    /// The stage name, padded so the stage lines align.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Source => "source ",
+            Self::Docs => "docs   ",
+            Self::History => "history",
+        }
+    }
+
+    const fn glyph(self) -> Glyph {
+        match self {
+            Self::Source | Self::Docs => Glyph::Data,
+            Self::History => Glyph::Info,
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Source => 0,
+            Self::Docs => 1,
+            Self::History => 2,
+        }
+    }
+}
+
+/// Where a stage stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageState {
+    Waiting,
+    Running,
+    Finished,
+}
+
+/// The counts a stage line shows, read from the `rift-tracing` counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Counts {
+    symbols: u64,
+    edges: u64,
+    pages: u64,
+    revisions: u64,
+}
+
+impl Counts {
+    fn read(readings: Option<&Readings>) -> Self {
+        let Some(readings) = readings else {
+            return Self::default();
+        };
+        let snapshot = readings.collect();
+        let sum = |name| snapshot.sum(name, &[]).unwrap_or(0);
         Self {
-            terminal,
-            docs,
-            source,
+            symbols: sum("index.symbols"),
+            edges: sum("index.edges"),
+            pages: sum("index.pages"),
+            revisions: sum("history.revisions"),
+        }
+    }
+}
+
+/// The text of one stage line in `state` with `counts`.
+fn stage_line(stage: Stage, stage_state: StageState, counts: Counts) -> StatusLine {
+    let line = StatusLine::new(stage.glyph()).plain(format!("{} ", stage.label()));
+    let with_count = |line: StatusLine, value: u64, unit: &str| {
+        line.plain("  ")
+            .value(thousands(value))
+            .styled(Role::Muted, format!(" {unit}"))
+    };
+    match (stage, stage_state) {
+        (Stage::Docs, StageState::Waiting) => line.plain("waiting for source..."),
+        (Stage::Source, StageState::Waiting) => line.plain("preparing..."),
+        (Stage::Source, StageState::Running) => {
+            let line = with_count(line.plain("writing..."), counts.symbols, "symbols");
+            with_count(line, counts.edges, "edges")
+        }
+        (Stage::Source, StageState::Finished) => {
+            let line = with_count(line.plain("indexed"), counts.symbols, "symbols");
+            with_count(line, counts.edges, "edges")
+        }
+        (Stage::Docs, StageState::Running) => line.plain("writing..."),
+        (Stage::Docs, StageState::Finished) => {
+            with_count(line.plain("indexed"), counts.pages, "pages")
+        }
+        (Stage::History, StageState::Waiting | StageState::Running) => with_count(
+            line.plain("analyzing..."),
+            counts.revisions,
+            "Git revisions",
+        ),
+        (Stage::History, StageState::Finished) => {
+            with_count(line.plain("analyzed"), counts.revisions, "Git revisions")
+        }
+    }
+}
+
+/// The stage lines of a foreground sync: spinners updated in place on a terminal, or one
+/// timestamped line per finished stage where spinners cannot run.
+struct SyncProgress {
+    output: Output,
+    readings: Option<Readings>,
+    drawn: Option<(MultiProgress, [ProgressBar; 3])>,
+    states: Mutex<[StageState; 3]>,
+}
+
+impl SyncProgress {
+    fn new(output: Output, readings: Option<Readings>) -> Self {
+        let shows =
+            output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet;
+        let states = [
+            StageState::Waiting,
+            StageState::Waiting,
+            StageState::Running,
+        ];
+        let drawn = (shows && output.stderr.redraw).then(|| {
+            let terminal = MultiProgress::with_draw_target(ProgressDrawTarget::stderr());
+            let bars = Stage::ALL.map(|stage| {
+                let bar = terminal.add(
+                    ProgressBar::new_spinner()
+                        .with_style(running_style())
+                        .with_message(
+                            stage_line(stage, states[stage.index()], Counts::default())
+                                .render(output.stderr),
+                        ),
+                );
+                bar.enable_steady_tick(SPINNER_TICK);
+                bar
+            });
+            (terminal, bars)
+        });
+        Self {
+            output,
+            readings,
+            drawn,
+            states: Mutex::new(states),
+        }
+    }
+
+    /// Whether the stage lines print at all.
+    fn shows(&self) -> bool {
+        self.output.stderr.format == Format::Human
+            && self.output.stderr.verbosity != Verbosity::Quiet
+    }
+
+    /// Redraws every running stage with the current counts.
+    fn redraw(&self) {
+        let Some((_, bars)) = &self.drawn else {
+            return;
+        };
+        let counts = Counts::read(self.readings.as_ref());
+        let states = *self.states.lock().unwrap_or_else(PoisonError::into_inner);
+        for stage in Stage::ALL {
+            if states[stage.index()] != StageState::Finished {
+                bars[stage.index()].set_message(
+                    stage_line(stage, states[stage.index()], counts).render(self.output.stderr),
+                );
+            }
+        }
+    }
+
+    /// Starts a task that redraws the running stages every `interval`.
+    fn tick_every(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let progress = Arc::clone(self);
+        tokio::spawn(async move {
+            if progress.drawn.is_none() {
+                return;
+            }
+            let mut ticks = tokio::time::interval(interval);
+            loop {
+                ticks.tick().await;
+                progress.redraw();
+            }
+        })
+    }
+
+    /// Moves `stage` to `state`, and leaves its finished line in place.
+    fn advance(&self, stage: Stage, stage_state: StageState) {
+        {
+            let mut held = self.states.lock().unwrap_or_else(PoisonError::into_inner);
+            held[stage.index()] = stage_state;
+        }
+        if stage_state != StageState::Finished {
+            self.redraw();
+            return;
+        }
+        let line = stage_line(stage, stage_state, Counts::read(self.readings.as_ref()));
+        match &self.drawn {
+            Some((_, bars)) => {
+                let bar = &bars[stage.index()];
+                bar.set_style(finished_style());
+                bar.finish_with_message(line.render(self.output.stderr));
+            }
+            None if self.shows() => self.output.write_text(
+                Stream::Stderr,
+                &format!("{}{}\n", log_prefix(), line.render(self.output.stderr)),
+            ),
+            None => {}
         }
     }
 
     fn report(&self, stage: IndexProgress) {
         match stage {
             IndexProgress::SourcePrepared => {
-                self.source.set_message("writing");
-                self.docs.set_message("writing");
+                self.advance(Stage::Source, StageState::Running);
+                self.advance(Stage::Docs, StageState::Running);
             }
-            IndexProgress::DocumentationWritten => self.docs.finish_with_message("indexed"),
-            IndexProgress::SourceIndexed => self.source.finish_with_message("indexed"),
+            IndexProgress::DocumentationWritten => self.advance(Stage::Docs, StageState::Finished),
+            IndexProgress::SourceIndexed => self.advance(Stage::Source, StageState::Finished),
         }
+    }
+
+    /// Finishes the history line; answers the documentation pages the sync counted.
+    fn finish(&self) -> u64 {
+        self.advance(Stage::History, StageState::Finished);
+        Counts::read(self.readings.as_ref()).pages
     }
 }
 
-impl fmt::Display for IndexOutcome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+fn running_style() -> ProgressStyle {
+    ProgressStyle::with_template("{msg} {spinner}")
+        .unwrap_or_else(|_| ProgressStyle::default_spinner())
+}
+
+fn finished_style() -> ProgressStyle {
+    ProgressStyle::with_template("{msg}").unwrap_or_else(|_| ProgressStyle::default_spinner())
+}
+
+/// A count and its noun, singular for one.
+fn counted(count: u64, one: &str, many: &str) -> String {
+    format!(
+        "{} {}",
+        thousands(count),
+        if count == 1 { one } else { many }
+    )
+}
+
+/// The size change of a prune or compact: `Reclaimed 312 MB (2.4 GB to 2.1 GB).`
+fn reclaimed(line: StatusLine, before: u64, after: u64) -> StatusLine {
+    let line = line
+        .text(" Reclaimed ")
+        .value(size(before.saturating_sub(after)));
+    if before == after && before == 0 {
+        return line.text(".");
+    }
+    line.text(" (")
+        .value(size(before))
+        .text(" to ")
+        .value(size(after))
+        .text(").")
+}
+
+impl Report for IndexOutcome {
+    fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
         match self {
-            Self::Synced(result) => write!(
-                formatter,
-                "Indexed {}. Analyzed {} Git revision{}.",
-                counts_text(result.counts.symbols, result.counts.edges),
-                result.revisions_written,
-                if result.revisions_written == 1 {
-                    ""
+            Self::Synced {
+                symbols,
+                edges,
+                revisions,
+                elapsed,
+                ..
+            } => vec![
+                StatusLine::new(Glyph::Ok)
+                    .text("Indexed ")
+                    .value(counted(*symbols, "symbol", "symbols"))
+                    .text(", ")
+                    .value(counted(*edges, "edge", "edges"))
+                    .text(". Analyzed ")
+                    .value(counted(*revisions, "Git revision", "Git revisions"))
+                    .text(". ")
+                    .styled(Role::Muted, format!("({:.1}s)", elapsed.as_secs_f64())),
+            ],
+            Self::Launched { pid } => vec![
+                StatusLine::new(Glyph::Start)
+                    .text("Started index sync (pid ")
+                    .value(pid.to_string())
+                    .text(")."),
+                StatusLine::new(Glyph::Hint)
+                    .command("rift index info")
+                    .text(" shows when it finishes; errors land in ")
+                    .value(".rift/index-sync.log")
+                    .text("."),
+            ],
+            Self::Pruned {
+                revisions,
+                bytes_before,
+                bytes_after,
+                free_bytes,
+            } => {
+                let glyph = if *revisions == 0 {
+                    Glyph::Idle
                 } else {
-                    "s"
+                    Glyph::Clean
+                };
+                let line = StatusLine::new(glyph)
+                    .text("Removed ")
+                    .value(counted(
+                        *revisions,
+                        "indexed Git revision",
+                        "indexed Git revisions",
+                    ))
+                    .text(".");
+                // Pages a prune freed but the files keep are space the compaction returns.
+                if *free_bytes > 0 && bytes_before.saturating_sub(*bytes_after) < *free_bytes {
+                    return vec![
+                        line.text(" ")
+                            .value(size(*free_bytes))
+                            .text(" can be reclaimed with ")
+                            .command("rift index compact")
+                            .text("."),
+                    ];
                 }
-            ),
-            Self::Launched(pid) => write!(formatter, "Started index sync (pid {pid})."),
-            Self::Pruned(removed) => write!(
-                formatter,
-                "Removed {removed} indexed Git revision{}.",
-                if *removed == 1 { "" } else { "s" }
-            ),
-            Self::Compacted { repository: true } => {
-                formatter.write_str("Compacted the repository index.")
+                vec![reclaimed(line, *bytes_before, *bytes_after)]
             }
-            Self::Compacted { repository: false } => {
-                formatter.write_str("Compacted the workspace index.")
+            Self::Compacted {
+                repository,
+                bytes_before,
+                bytes_after,
+            } => {
+                let line = StatusLine::new(Glyph::Clean).text(if *repository {
+                    "Compacted the repository index."
+                } else {
+                    "Compacted the workspace index."
+                });
+                vec![reclaimed(line, *bytes_before, *bytes_after)]
             }
-            Self::Info(info) => display_info(info, formatter),
+            Self::Info(info) => info_lines(info, style),
         }
+    }
+
+    fn details(&self) -> Vec<StatusLine> {
+        let detail = |label: &str, value: u64| {
+            StatusLine::bare()
+                .plain("   ")
+                .styled(Role::Muted, format!("{label}  "))
+                .value(thousands(value))
+        };
+        match self {
+            Self::Synced { pages, .. } => vec![detail("documentation pages", *pages)],
+            Self::Pruned {
+                bytes_before,
+                bytes_after,
+                free_bytes,
+                ..
+            } => vec![
+                detail("bytes before", *bytes_before),
+                detail("bytes after ", *bytes_after),
+                detail("free bytes  ", *free_bytes),
+            ],
+            Self::Compacted {
+                bytes_before,
+                bytes_after,
+                ..
+            } => vec![
+                detail("bytes before", *bytes_before),
+                detail("bytes after ", *bytes_after),
+            ],
+            Self::Launched { .. } | Self::Info(_) => Vec::new(),
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or_default()
     }
 }
 
-fn display_info(info: &IndexInfo, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let size = info
-        .workspaces
-        .iter()
-        .fold(info.shared_index_bytes, |total, workspace| {
-            total.saturating_add(workspace.bytes)
-        });
-    let recorded = info
-        .workspaces
-        .iter()
-        .filter_map(|workspace| workspace.counts.as_ref());
-    let (symbols, edges, counted) = recorded.fold(
-        (0_u64, 0_u64, 0_usize),
-        |(symbols, edges, counted), current| {
-            (
-                symbols.saturating_add(current.symbols),
-                edges.saturating_add(current.edges),
-                counted + 1,
+impl InfoReport {
+    /// The indexed totals across the worktrees that recorded them, and how many did.
+    fn totals(&self) -> Option<(u64, u64, usize)> {
+        let recorded: Vec<_> = self
+            .worktrees
+            .iter()
+            .filter_map(|worktree| worktree.symbols.zip(worktree.edges))
+            .collect();
+        (!recorded.is_empty()).then(|| {
+            recorded.iter().fold(
+                (0_u64, 0_u64, 0_usize),
+                |(symbols, edges, counted), (worktree_symbols, worktree_edges)| {
+                    (
+                        symbols.saturating_add(*worktree_symbols),
+                        edges.saturating_add(*worktree_edges),
+                        counted + 1,
+                    )
+                },
             )
-        },
-    );
-    let background = if info.workspaces.iter().any(|workspace| workspace.syncing) {
-        "running"
-    } else {
-        "idle"
-    };
-    writeln!(formatter, "Index: {}", index_bytes(size))?;
-    writeln!(formatter, "Worktrees: {}", info.workspaces.len())?;
-    writeln!(formatter, "Index sync: {background}")?;
-    if counted == 0 {
-        writeln!(formatter, "Indexed totals: unknown")?;
-    } else {
-        writeln!(
-            formatter,
-            "Indexed totals: {} ({counted}/{} worktrees)",
-            counts_text(symbols, edges),
-            info.workspaces.len()
-        )?;
+        })
     }
-    write!(
-        formatter,
-        "Shared repository index: {}",
-        index_bytes(info.shared_index_bytes)
-    )?;
-    for workspace in &info.workspaces {
-        writeln!(formatter)?;
-        write!(
-            formatter,
-            "{} | {}",
-            workspace.root.display(),
-            index_bytes(workspace.bytes)
-        )?;
-        if let Some(counts) = &workspace.counts {
-            write!(
-                formatter,
-                " | {}",
-                counts_text(counts.symbols, counts.edges)
-            )?;
-        } else {
-            write!(formatter, " | totals unknown")?;
-        }
-        if workspace.syncing {
-            write!(formatter, " | syncing")?;
-        }
+
+    fn sync_state(&self) -> &'static str {
+        if self.syncing { "running" } else { "idle" }
     }
-    Ok(())
+
+    fn lines(&self) -> Vec<StatusLine> {
+        let mut lines = vec![
+            StatusLine::new(Glyph::Info)
+                .text("Index ")
+                .value(size(self.bytes))
+                .text(" across ")
+                .value(self.worktrees.len().to_string())
+                .text(" worktrees, index sync ")
+                .value(self.sync_state()),
+        ];
+        let totals = match self.totals() {
+            Some((symbols, edges, counted)) => format!(
+                "{}, {} ({counted}/{} worktrees)",
+                counted_symbols(symbols),
+                counted_edges(edges),
+                self.worktrees.len()
+            ),
+            None => "unknown".to_owned(),
+        };
+        lines.push(
+            StatusLine::bare()
+                .plain("   ")
+                .styled(Role::Muted, "Indexed totals           ")
+                .plain(totals),
+        );
+        lines.push(
+            StatusLine::bare()
+                .plain("   ")
+                .styled(Role::Muted, "Shared repository index  ")
+                .plain(size(self.shared_index_bytes)),
+        );
+        lines.push(StatusLine::bare());
+        let mut table = Table::new(&[
+            ("WORKTREE", false),
+            ("SIZE", true),
+            ("SYMBOLS", true),
+            ("EDGES", true),
+            ("SYNC", false),
+        ]);
+        let known = |value: Option<u64>| match value {
+            Some(value) => (thousands(value), None),
+            None => ("unknown".to_owned(), Some(Role::Muted)),
+        };
+        for worktree in &self.worktrees {
+            table.row(vec![
+                (worktree.path.display().to_string(), None),
+                (size(worktree.bytes), None),
+                known(worktree.symbols),
+                known(worktree.edges),
+                if worktree.syncing {
+                    ("syncing".to_owned(), Some(Role::Warning))
+                } else {
+                    ("idle".to_owned(), None)
+                },
+            ]);
+        }
+        lines.extend(table.lines());
+        lines
+    }
+
+    /// The `Key: value` lines and ` | ` rows a pipe has always read.
+    fn piped_lines(&self) -> Vec<StatusLine> {
+        let mut lines: Vec<String> = vec![
+            format!("Index: {}", size(self.bytes)),
+            format!("Worktrees: {}", self.worktrees.len()),
+            format!("Index sync: {}", self.sync_state()),
+            match self.totals() {
+                Some((symbols, edges, counted)) => format!(
+                    "Indexed totals: {} ({counted}/{} worktrees)",
+                    counts_text(symbols, edges),
+                    self.worktrees.len()
+                ),
+                None => "Indexed totals: unknown".to_owned(),
+            },
+            format!("Shared repository index: {}", size(self.shared_index_bytes)),
+        ];
+        for worktree in &self.worktrees {
+            let mut row = format!("{} | {}", worktree.path.display(), size(worktree.bytes));
+            match worktree.symbols.zip(worktree.edges) {
+                Some((symbols, edges)) => {
+                    row.push_str(" | ");
+                    row.push_str(&counts_text(symbols, edges));
+                }
+                None => row.push_str(" | totals unknown"),
+            }
+            if worktree.syncing {
+                row.push_str(" | syncing");
+            }
+            lines.push(row);
+        }
+        lines
+            .into_iter()
+            .map(|line| StatusLine::bare().plain(line))
+            .collect()
+    }
+}
+
+/// `rift index info` on a stream an operator watches reads the table; a pipe reads the
+/// lines it has always read.
+fn info_lines(info: &InfoReport, style: OutputStyle) -> Vec<StatusLine> {
+    if style.terminal || style.color {
+        info.lines()
+    } else {
+        info.piped_lines()
+    }
+}
+
+fn counted_symbols(symbols: u64) -> String {
+    counted(symbols, "symbol", "symbols")
+}
+
+fn counted_edges(edges: u64) -> String {
+    counted(edges, "edge", "edges")
 }
 
 fn counts_text(symbols: u64, edges: u64) -> String {
@@ -272,30 +748,45 @@ fn counts_text(symbols: u64, edges: u64) -> String {
     format!("{symbols} symbol{symbol_suffix}, {edges} edge{edge_suffix}")
 }
 
-fn index_bytes(bytes: u64) -> String {
-    const BYTES_PER_MB: u64 = 1_000_000;
-    if bytes >= BYTES_PER_MB {
-        return super::progress::rendered_bytes(bytes);
-    }
-    let hundredths = bytes / (BYTES_PER_MB / 100);
-    format!("0.{hundredths:02} MB")
-}
-
 #[cfg(test)]
 mod tests {
     use super::{IndexCommand, IndexOutcome};
+    use crate::style::{OutputStyle, Report as _};
     use crate::{Cli, CliCommand};
     use clap::Parser;
 
+    /// The outcome's lines as `style` renders them.
+    fn printed(outcome: &IndexOutcome, style: OutputStyle) -> Vec<String> {
+        outcome
+            .lines(style)
+            .iter()
+            .map(|line| line.render(style))
+            .collect()
+    }
+
     #[test]
-    fn compaction_names_the_index_it_compacted() {
+    fn compaction_names_the_index_it_compacted_and_the_space_it_reclaimed() {
         assert_eq!(
-            IndexOutcome::Compacted { repository: true }.to_string(),
-            "Compacted the repository index."
+            printed(
+                &IndexOutcome::Compacted {
+                    repository: true,
+                    bytes_before: 3_400_000_000,
+                    bytes_after: 2_200_000_000,
+                },
+                OutputStyle::plain()
+            ),
+            ["🧹 Compacted the repository index. Reclaimed 1.2 GB (3.4 GB to 2.2 GB)."]
         );
         assert_eq!(
-            IndexOutcome::Compacted { repository: false }.to_string(),
-            "Compacted the workspace index."
+            printed(
+                &IndexOutcome::Compacted {
+                    repository: false,
+                    bytes_before: 0,
+                    bytes_after: 0,
+                },
+                OutputStyle::plain()
+            ),
+            ["🧹 Compacted the workspace index. Reclaimed 0.00 MB."]
         );
         let parsed = Cli::try_parse_from(["rift", "index", "compact"]).expect("compact");
         assert!(matches!(
@@ -377,10 +868,176 @@ mod tests {
     }
 
     #[test]
-    fn index_sizes_always_use_megabytes_or_larger_units() {
-        assert_eq!(super::index_bytes(0), "0.00 MB");
-        assert_eq!(super::index_bytes(123_456), "0.12 MB");
-        assert_eq!(super::index_bytes(12_000_000), "12 MB");
-        assert_eq!(super::index_bytes(3_100_000_000), "3.1 GB");
+    fn prune_and_sync_outcomes_report_counts_and_sizes() {
+        let plain = OutputStyle::plain();
+        assert_eq!(
+            printed(
+                &IndexOutcome::Pruned {
+                    revisions: 4,
+                    bytes_before: 2_400_000_000,
+                    bytes_after: 2_088_000_000,
+                    free_bytes: 0,
+                },
+                plain
+            ),
+            ["🧹 Removed 4 indexed Git revisions. Reclaimed 312 MB (2.4 GB to 2 GB)."]
+        );
+        assert_eq!(
+            printed(
+                &IndexOutcome::Pruned {
+                    revisions: 0,
+                    bytes_before: 0,
+                    bytes_after: 0,
+                    free_bytes: 0,
+                },
+                plain
+            ),
+            ["💤 Removed 0 indexed Git revisions. Reclaimed 0.00 MB."]
+        );
+        assert_eq!(
+            printed(
+                &IndexOutcome::Pruned {
+                    revisions: 4,
+                    bytes_before: 2_400_000_000,
+                    bytes_after: 2_400_000_000,
+                    free_bytes: 312_000_000,
+                },
+                plain
+            ),
+            [
+                "🧹 Removed 4 indexed Git revisions. 312 MB can be reclaimed with rift index compact."
+            ]
+        );
+        let synced = IndexOutcome::Synced {
+            symbols: 18_234,
+            edges: 40_112,
+            pages: 212,
+            revisions: 1,
+            elapsed: std::time::Duration::from_millis(12_400),
+        };
+        assert_eq!(
+            printed(&synced, plain),
+            ["✅ Indexed 18,234 symbols, 40,112 edges. Analyzed 1 Git revision. (12.4s)"]
+        );
+        assert_eq!(
+            synced.json(),
+            serde_json::json!({
+                "outcome": "synced",
+                "symbols": 18_234,
+                "edges": 40_112,
+                "pages": 212,
+                "revisions": 1,
+            })
+        );
+        assert_eq!(
+            printed(&IndexOutcome::Launched { pid: 51_234 }, plain),
+            [
+                "🚀 Started index sync (pid 51234).",
+                "💡 rift index info shows when it finishes; errors land in .rift/index-sync.log."
+            ]
+        );
+    }
+
+    #[test]
+    fn verbose_details_name_the_counts_and_sizes_the_lines_leave_out() {
+        let details: Vec<String> = IndexOutcome::Compacted {
+            repository: true,
+            bytes_before: 3_400_000,
+            bytes_after: 2_200_000,
+        }
+        .details()
+        .iter()
+        .map(|line| line.render(OutputStyle::plain()))
+        .collect();
+        assert_eq!(
+            details,
+            ["   bytes before  3,400,000", "   bytes after   2,200,000"]
+        );
+    }
+
+    #[test]
+    fn info_reads_a_table_on_a_terminal_and_its_lines_in_a_pipe() {
+        let info = IndexOutcome::Info(super::InfoReport {
+            bytes: 412_600_000,
+            shared_index_bytes: 398_100_000,
+            syncing: true,
+            worktrees: vec![
+                super::WorktreeReport {
+                    path: "/home/dev/project".into(),
+                    bytes: 9_800_000,
+                    symbols: Some(18_234),
+                    edges: Some(40_112),
+                    syncing: false,
+                },
+                super::WorktreeReport {
+                    path: "/home/dev/project-spike".into(),
+                    bytes: 2_300_000,
+                    symbols: None,
+                    edges: None,
+                    syncing: true,
+                },
+            ],
+        });
+        assert_eq!(
+            printed(&info, OutputStyle::plain()),
+            [
+                "Index: 412.6 MB",
+                "Worktrees: 2",
+                "Index sync: running",
+                "Indexed totals: 18234 symbols, 40112 edges (1/2 worktrees)",
+                "Shared repository index: 398.1 MB",
+                "/home/dev/project | 9.8 MB | 18234 symbols, 40112 edges",
+                "/home/dev/project-spike | 2.3 MB | totals unknown | syncing",
+            ]
+        );
+        let terminal = OutputStyle {
+            terminal: true,
+            ..OutputStyle::plain()
+        };
+        assert_eq!(
+            printed(&info, terminal),
+            [
+                "🔍 Index 412.6 MB across 2 worktrees, index sync running",
+                "   Indexed totals           18,234 symbols, 40,112 edges (1/2 worktrees)",
+                "   Shared repository index  398.1 MB",
+                "",
+                "WORKTREE                   SIZE  SYMBOLS    EDGES  SYNC",
+                "/home/dev/project        9.8 MB   18,234   40,112  idle",
+                "/home/dev/project-spike  2.3 MB  unknown  unknown  syncing",
+            ]
+        );
+        let document = info.json().to_string();
+        assert!(document.starts_with("{\"outcome\":\"info\""), "{document}");
+    }
+
+    #[test]
+    fn stage_lines_read_the_counts_they_are_given() {
+        let counts = super::Counts {
+            symbols: 9_412,
+            edges: 21_880,
+            pages: 212,
+            revisions: 2,
+        };
+        let plain = OutputStyle::plain();
+        let line = |stage, state| super::stage_line(stage, state, counts).render(plain);
+        assert_eq!(
+            line(super::Stage::Source, super::StageState::Running),
+            "📦 source  writing...  9,412 symbols  21,880 edges"
+        );
+        assert_eq!(
+            line(super::Stage::Docs, super::StageState::Waiting),
+            "📦 docs    waiting for source..."
+        );
+        assert_eq!(
+            line(super::Stage::Docs, super::StageState::Finished),
+            "📦 docs    indexed  212 pages"
+        );
+        assert_eq!(
+            line(super::Stage::History, super::StageState::Running),
+            "🔍 history analyzing...  2 Git revisions"
+        );
+        let prefix = crate::style::log_prefix();
+        assert!(prefix.starts_with("[rift]["), "{prefix}");
+        assert_eq!(prefix.len(), "[rift][12:04:31] ".len(), "{prefix}");
     }
 }

@@ -158,7 +158,7 @@ pub(super) fn qualify_hit(hit: &mut SearchHit, backend: &str) -> Result<(), Rift
 }
 
 pub(super) fn qualify_facets(
-    result: &mut rift_protocol::mcp_facets::FacetsResult,
+    result: &mut rift_protocol::mcp_facets::SymbolFacets,
     backend: &str,
 ) -> Result<(), RiftError> {
     qualify_id(&mut result.symbol, backend)?;
@@ -397,7 +397,7 @@ mod tests {
     fn named_symbol_links_change_only_typed_identities() -> Result<(), Box<dyn std::error::Error>> {
         let mut result: SymbolResult = serde_json::from_value(serde_json::json!({
             "symbol":{"id":"rift://symbol/local/rust/app#load", "language":"rust", "name":"load", "kind":"function", "container":"rift://symbol/local/rust/app", "documentation":[{"format":"markdown","text":"rift://symbol/local/rust/app#load"}], "signatures":[{"display":"load()", "language":"rust", "links":[{"range":{"start":0,"end":4},"symbol":"rift://symbol/local/rust/app#load"}]}]},
-            "revision":"rift://revision/tree/4e1b6c1ab5d6ddbdd1d7e3a7e38fc1bf1d2a35c6a1b0a7c8a4e0bd0c7a9b6f11","pagination":{"page":1,"pages":1,"max_results":10,"total":1}, "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
+            "revision":"rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123","pagination":{"page":1,"pages":1,"max_results":10,"total":1}, "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
         }))?;
         let original = result.clone();
         qualify_symbol_result(&mut result, "example")?;

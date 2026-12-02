@@ -135,10 +135,46 @@ async fn extra_project_profiles_serve_distinct_scopes_through_one_connection() -
     assert_eq!(query::literal(count, "count")?, "3");
 
     assert_exact_profile_reads(&client, profile_id).await?;
+    assert_list_reads_across_projects(&client, &primary_hits["local"].0, profile_id).await?;
     for scope in ["local@other:api", "local:docs"] {
         require_unregistered_scope(&client, scope).await?;
     }
     client.cancel().await?;
+    Ok(())
+}
+
+/// A list naming symbols of two projects goes to each project once and answers the entries
+/// in request order, each with its own owner.
+async fn assert_list_reads_across_projects(
+    client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
+    primary_id: &str,
+    profile_id: &str,
+) -> TestResult {
+    for (tool, field) in [("symbols", "id"), ("edges", "id"), ("facets", "symbol")] {
+        let result = crate::harness::proxied_result(
+            client,
+            tool,
+            &json!({ field: [profile_id, primary_id] }),
+        )
+        .await?;
+        let answer = result
+            .structured_content
+            .ok_or_else(|| format!("{tool}: a structured answer"))?;
+        let entries = answer["symbols"]
+            .as_array()
+            .ok_or_else(|| format!("{tool}: {answer}"))?;
+        let ids = entries
+            .iter()
+            .map(|entry| {
+                entry["symbol"]["id"]
+                    .as_str()
+                    .or_else(|| entry["id"].as_str())
+                    .or_else(|| entry["symbol"].as_str())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [profile_id, primary_id], "{tool}: {answer}");
+    }
     Ok(())
 }
 

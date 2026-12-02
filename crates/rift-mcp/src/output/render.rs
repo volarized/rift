@@ -18,7 +18,7 @@ mod unavailable;
 mod walk;
 
 use rift_protocol::error::ErrorData;
-use rift_protocol::mcp_facets::FacetsResult;
+use rift_protocol::mcp_facets::SymbolFacets;
 use rift_protocol::read::SymbolLookupResult;
 use rift_protocol::search::SearchResult;
 
@@ -153,7 +153,7 @@ impl Render for SymbolLookupResult {
     }
 }
 
-impl Render for FacetsResult {
+impl Render for SymbolFacets {
     fn log_warnings(&mut self) {
         record_warnings(&mut self.warnings);
     }
@@ -163,10 +163,40 @@ impl Render for FacetsResult {
     }
 }
 
-#[cfg(test)]
-impl Render for rift_protocol::read::FacetsResult {
+impl Render for rift_protocol::mcp_facets::FacetsResult {
+    fn log_warnings(&mut self) {
+        for symbol in &mut self.symbols {
+            if let rift_protocol::mcp_facets::FacetsEntry::Read(symbol) = symbol {
+                symbol.log_warnings();
+            }
+        }
+    }
+
+    /// Writes the facets of each requested symbol in request order, a blank line between two
+    /// symbols. An unavailable symbol states its reason, then its ID.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        FacetsResult::from(self.clone()).render(out)
+        use rift_protocol::mcp_facets::FacetsEntry;
+
+        for (index, symbol) in self.symbols.iter().enumerate() {
+            if index > 0 {
+                out.blank_line()?;
+            }
+            match symbol {
+                FacetsEntry::Read(symbol) => symbol.render(out)?,
+                FacetsEntry::Unavailable(unavailable) => {
+                    out.raw_line(0, &unavailable::line(unavailable.reason))?;
+                    out.raw_line(0, unavailable.symbol.as_str())?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Render for rift_protocol::read::SymbolFacets {
+    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
+        SymbolFacets::from(self.clone()).render(out)
     }
 }
 

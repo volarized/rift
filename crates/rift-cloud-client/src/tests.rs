@@ -67,7 +67,7 @@ use tokio::{net::TcpListener, sync::Mutex as AsyncMutex, task::JoinHandle};
 
 #[derive(Clone)]
 enum FixtureMode {
-    Capabilities,
+    ContextBounds,
     CapabilitiesDelay(Duration),
     Redirect,
     WrongMedia,
@@ -156,7 +156,6 @@ struct FixtureState {
     max_current: AtomicUsize,
     last_authorization: AsyncMutex<Option<String>>,
     last_accept: AsyncMutex<Option<String>>,
-    last_if_none_match: AsyncMutex<Option<String>>,
     last_path: AsyncMutex<Option<String>>,
     last_query: AsyncMutex<Option<String>>,
     request_log: AsyncMutex<Vec<CapturedRequest>>,
@@ -188,7 +187,6 @@ impl FixtureServer {
             max_current: AtomicUsize::new(0),
             last_authorization: AsyncMutex::new(None),
             last_accept: AsyncMutex::new(None),
-            last_if_none_match: AsyncMutex::new(None),
             last_path: AsyncMutex::new(None),
             last_query: AsyncMutex::new(None),
             request_log: AsyncMutex::new(Vec::new()),
@@ -209,7 +207,6 @@ impl FixtureServer {
     fn config(&self) -> Config {
         Config {
             endpoint: self.endpoint.clone(),
-            capabilities_ttl: Duration::from_secs(60),
             ..Config::default()
         }
     }
@@ -244,11 +241,6 @@ async fn fixture_handler(
     *state.last_accept.lock().await = parts
         .headers
         .get(ACCEPT)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    *state.last_if_none_match.lock().await = parts
-        .headers
-        .get(IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     *state.last_path.lock().await = Some(path.clone());
@@ -287,31 +279,22 @@ async fn fixture_handler(
         operation_response(&mode, &path, query.as_deref(), request_number, &body)
     } else {
         match &state.mode {
-            FixtureMode::Capabilities | FixtureMode::CapabilitiesDelay(_) => {
+            FixtureMode::ContextBounds | FixtureMode::CapabilitiesDelay(_) => {
                 if let FixtureMode::CapabilitiesDelay(delay) = &state.mode {
                     tokio::time::sleep(*delay).await;
                 }
-                if state.last_if_none_match.lock().await.as_deref() == Some("v1") {
-                    (
-                        StatusCode::NOT_MODIFIED,
-                        [(header::ETAG, "v1"), (header::CACHE_CONTROL, "max-age=0")],
-                        Body::empty(),
-                    )
-                        .into_response()
-                } else {
-                    let mut response = capabilities_response();
-                    if matches!(&state.mode, FixtureMode::CapabilitiesDelay(_)) {
-                        response.headers_mut().insert(
-                            header::CACHE_CONTROL,
-                            HeaderValue::from_static("max-age=60"),
-                        );
-                    }
-                    response
+                let mut response = capabilities_response();
+                if matches!(&state.mode, FixtureMode::CapabilitiesDelay(_)) {
+                    response.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("max-age=60"),
+                    );
                 }
+                response
             }
             FixtureMode::Redirect => (
                 StatusCode::TEMPORARY_REDIRECT,
-                [(header::LOCATION, "/rift/rest/v1/capabilities")],
+                [(header::LOCATION, "/rift/rest/v1/context")],
                 Body::empty(),
             )
                 .into_response(),
@@ -406,31 +389,39 @@ fn operation_response(
     request_number: usize,
     request_body: &[u8],
 ) -> Response {
-    if path.ends_with("/capabilities") {
+    if path.ends_with("/context") && context_entries(request_body) == 0 {
         return operation_capabilities_response(mode);
     }
     if let OperationFixture::Problem(status) = mode {
         return problem_response(*status);
     }
-    if path.ends_with("/resolutions") {
+    if path.ends_with("/context") {
+        // The fixture refuses a context past the entry bound it advertises.
+        let advertised = operation_capabilities_value(mode)["bounds"]["dependency_entries_max"]
+            .as_u64()
+            .and_then(|bound| usize::try_from(bound).ok())
+            .unwrap_or(usize::MAX);
+        if context_entries(request_body) > advertised {
+            return problem_response(StatusCode::PAYLOAD_TOO_LARGE);
+        }
         return operation_resolution_response(mode, request_body);
+    }
+    if path.ends_with("/search") && request_names(request_body, "pattern") {
+        return operation_pattern_response(mode, query, request_body);
     }
     if path.ends_with("/search") || path.ends_with("/edges") {
         return operation_search_response(mode, query, request_number);
     }
     if path.ends_with("/symbols") {
         if let OperationFixture::ExactSymbol(value) = mode {
-            let mut response = json_response(&declaration_page(value.clone(), request_body), None);
-            *response.status_mut() = match value["outcome"].as_str() {
-                Some("missing") => StatusCode::NOT_FOUND,
-                Some("unavailable") => StatusCode::SERVICE_UNAVAILABLE,
-                _ => StatusCode::OK,
-            };
-            return response;
+            return json_response(
+                &facets_list(declaration_page(value.clone(), request_body)),
+                None,
+            );
         }
         return operation_symbol_response(mode, request_body);
     }
-    if path.ends_with("/declarations") {
+    if path.ends_with("/facets") && request_names(request_body, "positions") {
         if let OperationFixture::SourceDeclarations(value, status) = mode {
             let mut response = json_response(value, None);
             *response.status_mut() = *status;
@@ -444,57 +435,116 @@ fn operation_response(
                 problem_response(StatusCode::NOT_FOUND)
             }
             OperationFixture::Facets(value, status) => {
-                let mut response =
-                    json_response(&declaration_page(value.clone(), request_body), None);
+                let mut response = json_response(
+                    &facets_list(declaration_page(value.clone(), request_body)),
+                    None,
+                );
                 *response.status_mut() = *status;
                 response
             }
             OperationFixture::CollectionBounds { source_bytes, .. } => json_response(
-                &declaration_page(
+                &facets_list(declaration_page(
                     facets::single_syntax_element_response_json(*source_bytes),
                     request_body,
-                ),
+                )),
                 None,
             ),
             _ => json_response(
-                &declaration_page(facets::facets_response_json(), request_body),
+                &facets_list(declaration_page(
+                    facets::facets_response_json(),
+                    request_body,
+                )),
                 None,
             ),
         };
     }
-    if path.ends_with("/patterns") {
-        let mut page = pattern::pattern_page_json(query_page(query));
-        if let OperationFixture::CollectionBounds { source_bytes, .. } = mode {
-            page["items"][0]["source"] = serde_json::json!("x".repeat(*source_bytes));
-            page["items"][0]["declaration"]["source"] =
-                serde_json::json!("x".repeat(*source_bytes));
-        }
-        let total = if query.is_some_and(|query| {
-            query.contains("max_results=1&") || query.ends_with("max_results=1")
-        }) {
-            2
-        } else {
-            1
-        };
-        numbered_page(&mut page, query, total);
-        return json_response(&page, None);
-    }
     status_response(StatusCode::NOT_FOUND)
+}
+
+/// The `/v1/search` answer to a request naming `pattern`: one page of pattern matches.
+fn operation_pattern_response(
+    mode: &OperationFixture,
+    query: Option<&str>,
+    request_body: &[u8],
+) -> Response {
+    let mut page = pattern::pattern_page_json(query_page(query));
+    if let Ok(request) = serde_json::from_slice::<serde_json::Value>(request_body) {
+        page["pattern"] = request["pattern"].clone();
+    }
+    if let OperationFixture::CollectionBounds { source_bytes, .. } = mode {
+        page["items"][0]["source"] = serde_json::json!("x".repeat(*source_bytes));
+        page["items"][0]["declaration"]["source"] = serde_json::json!("x".repeat(*source_bytes));
+    }
+    let total = if query
+        .is_some_and(|query| query.contains("max_results=1&") || query.ends_with("max_results=1"))
+    {
+        2
+    } else {
+        1
+    };
+    numbered_page(&mut page, query, total);
+    json_response(&page, None)
 }
 
 /// The `page_limit_max` the pattern fixture advertises, below the client's own bound.
 const PATTERN_PAGE_LIMIT_ADVERTISED: i64 = 200;
 
+/// A `/v1/facets` or `/v1/symbols` answer holding the entry of the one requested symbol.
+fn facets_list(symbol: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "symbols": serde_json::Value::Array(vec![symbol]) })
+}
+
+/// Whether a request body names `field`: a pattern request on `/v1/search`, a positions
+/// request on `/v1/facets`.
+fn request_names(request_body: &[u8], field: &str) -> bool {
+    serde_json::from_slice::<serde_json::Value>(request_body)
+        .is_ok_and(|request| request.get(field).is_some())
+}
+
+/// The count of entries a `/v1/context` request names; none reads the capabilities alone.
+fn context_entries(request_body: &[u8]) -> usize {
+    serde_json::from_slice::<serde_json::Value>(request_body)
+        .ok()
+        .and_then(|request| request["entries"].as_array().map(Vec::len))
+        .unwrap_or(0)
+}
+
+/// A `/v1/context` answer: `resolution` with the capabilities the operation fixture advertises.
+fn with_capabilities(
+    mode: &OperationFixture,
+    mut resolution: serde_json::Value,
+) -> serde_json::Value {
+    resolution["bounds"] = operation_capabilities_value(mode);
+    resolution
+}
+
+/// The resolution of an empty dependency context.
+fn empty_resolution() -> serde_json::Value {
+    serde_json::json!({
+        "available_exact": [],
+        "resolved_requirements": [],
+        "missing_exact": [],
+        "missing_requirements": []
+    })
+}
+
 fn operation_capabilities_response(mode: &OperationFixture) -> Response {
-    capabilities_response_with(|value| match mode {
+    json_response(
+        &with_capabilities(mode, empty_resolution()),
+        Some("max-age=60"),
+    )
+}
+
+fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
+    capabilities_value_with(|value| match mode {
         OperationFixture::Edges {
             advertised: true, ..
         }
         | OperationFixture::EdgeBounds { .. }
         | OperationFixture::EdgeRefusal { .. } => {
             value["supported_features"] =
-                serde_json::json!(["resolutions", "search", "symbols", "edges"]);
-            value["edge_capabilities"] = operation_edge_capabilities(mode);
+                serde_json::json!(["context", "search", "symbols", "edges"]);
+            value["edge_features"] = operation_edge_capabilities(mode);
             if let OperationFixture::EdgeBounds {
                 page_limit_min,
                 page_limit_max,
@@ -508,7 +558,7 @@ fn operation_capabilities_response(mode: &OperationFixture) -> Response {
         }
         OperationFixture::Documentation { .. } | OperationFixture::DocumentationBounds { .. } => {
             value["supported_features"] = serde_json::json!([
-                "resolutions",
+                "context",
                 "search",
                 "symbols",
                 "documentation_search",
@@ -544,7 +594,7 @@ fn operation_capabilities_response(mode: &OperationFixture) -> Response {
             source_bytes_max, ..
         } => {
             value["supported_features"] =
-                serde_json::json!(["resolutions", "search", "symbols", "patterns", "facets"]);
+                serde_json::json!(["context", "search", "symbols", "patterns", "facets"]);
             value["bounds"]["request_body_bytes_max"] =
                 serde_json::json!(rift_protocol::configuration::GLOBAL_REQUEST_BYTES_MAX);
             value["bounds"]["response_body_bytes_max"] =
@@ -562,20 +612,20 @@ fn operation_capabilities_response(mode: &OperationFixture) -> Response {
         }
         OperationFixture::Facets(_, _) => {
             value["supported_features"] =
-                serde_json::json!(["resolutions", "search", "symbols", "facets"]);
+                serde_json::json!(["context", "search", "symbols", "facets"]);
         }
         OperationFixture::Declarations | OperationFixture::SourceDeclarations(_, _) => {
             value["supported_features"] =
-                serde_json::json!(["resolutions", "search", "symbols", "declarations"]);
+                serde_json::json!(["context", "search", "symbols", "declarations"]);
         }
         OperationFixture::Patterns => {
             value["supported_features"] =
-                serde_json::json!(["resolutions", "search", "symbols", "patterns"]);
+                serde_json::json!(["context", "search", "symbols", "patterns"]);
             value["bounds"]["page_limit_max"] = serde_json::json!(PATTERN_PAGE_LIMIT_ADVERTISED);
         }
         OperationFixture::Problem(_) => {
             value["supported_features"] = serde_json::json!([
-                "resolutions",
+                "context",
                 "search",
                 "symbols",
                 "patterns",
@@ -590,11 +640,11 @@ fn operation_capabilities_response(mode: &OperationFixture) -> Response {
 fn operation_edge_capabilities(mode: &OperationFixture) -> serde_json::Value {
     let mut operations = serde_json::json!([
         {"direction":"out","kinds":["calls"],"bounds":{
-            "max_seeds":64,"max_kinds":16,"max_edges":1000,
+            "max_ids":64,"max_kinds":16,"max_edges":1000,
             "max_occurrences":1000,"max_symbols":10000,"max_sources":10000
         }},
         {"direction":"in","kinds":["references"],"bounds":{
-            "max_seeds":64,"max_kinds":16,"max_edges":1000,
+            "max_ids":64,"max_kinds":16,"max_edges":1000,
             "max_occurrences":1000,"max_symbols":10000,"max_sources":10000
         }}
     ]);
@@ -628,17 +678,20 @@ fn operation_resolution_response(mode: &OperationFixture, request_body: &[u8]) -
             }
         }
         return json_response(
-            &serde_json::json!({
-                "available_exact": available_exact,
-                "resolved_requirements": [],
-                "missing_exact": [],
-                "missing_requirements": missing_requirements,
-            }),
+            &with_capabilities(
+                mode,
+                serde_json::json!({
+                    "available_exact": available_exact,
+                    "resolved_requirements": [],
+                    "missing_exact": [],
+                    "missing_requirements": missing_requirements,
+                }),
+            ),
             Some("max-age=60"),
         );
     }
     if let Some(body) = resolution::substitution_response(mode) {
-        return json_response(&body, Some("max-age=60"));
+        return json_response(&with_capabilities(mode, body), Some("max-age=60"));
     }
     let body = match mode {
         OperationFixture::InvalidResolutionAccounting => serde_json::json!({
@@ -657,7 +710,7 @@ fn operation_resolution_response(mode: &OperationFixture, request_body: &[u8]) -
             "missing_requirements": []
         }),
     };
-    json_response(&body, Some("max-age=60"))
+    json_response(&with_capabilities(mode, body), Some("max-age=60"))
 }
 
 fn operation_search_response(
@@ -779,7 +832,7 @@ fn operation_symbol_response(mode: &OperationFixture, request_body: &[u8]) -> Re
         | OperationFixture::DocumentationBounds { symbols, .. } => symbols.clone(),
         _ => symbol_result_json("demo", "first"),
     };
-    json_response(&declaration_page(value, request_body), None)
+    json_response(&facets_list(declaration_page(value, request_body)), None)
 }
 
 fn query_page(query: Option<&str>) -> Option<&str> {
@@ -799,11 +852,11 @@ fn repeated_page(query: Option<&str>) -> serde_json::Value {
     }
 }
 
-fn capabilities_response_with(mut mutate: impl FnMut(&mut serde_json::Value)) -> Response {
+fn capabilities_value_with(mut mutate: impl FnMut(&mut serde_json::Value)) -> serde_json::Value {
     let mut value = serde_json::from_str::<serde_json::Value>(&capabilities_json())
         .unwrap_or_else(|_| serde_json::json!({}));
     mutate(&mut value);
-    json_response(&value, Some("max-age=60"))
+    value
 }
 
 fn json_response(value: &serde_json::Value, cache_control: Option<&str>) -> Response {
@@ -907,23 +960,18 @@ fn invalid_search_page(mode: &OperationFixture) -> serde_json::Value {
     page
 }
 
+/// The `/v1/context` answer to an empty dependency context: the fixture capabilities alone.
 fn capabilities_response() -> Response {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/json"),
-            (header::ETAG, "v1"),
-            (header::CACHE_CONTROL, "max-age=0"),
-        ],
-        Body::from(capabilities_json()),
-    )
-        .into_response()
+    let mut value = empty_resolution();
+    value["bounds"] =
+        serde_json::from_str(&capabilities_json()).expect("capabilities fixture JSON");
+    json_response(&value, Some("max-age=0"))
 }
 
 fn capabilities_json() -> String {
     serde_json::json!({
         "supported_package_managers": ["cargo"],
-        "supported_features": ["resolutions", "search", "symbols"],
+        "supported_features": ["context", "search", "symbols"],
         "publication_format": "rift-package-index-v2",
         "analyzer_revision": "analyzer-v1",
         "corpus_revision": "corpus-v1",
@@ -1009,7 +1057,7 @@ fn test_protocol_configuration_converts_without_drift() {
     reason = "configuration bound cases stay together in one test table"
 )]
 fn test_config_rejects_every_out_of_range_setting_and_token_name() {
-    let cases: [(&str, fn(&mut Config)); 7] = [
+    let cases: [(&str, fn(&mut Config)); 6] = [
         ("connect_timeout", |value| {
             value.connect_timeout = Duration::from_millis(99);
         }),
@@ -1018,9 +1066,6 @@ fn test_config_rejects_every_out_of_range_setting_and_token_name() {
         }),
         ("attempts", |value| value.attempts = 0),
         ("max_in_flight", |value| value.max_in_flight = 0),
-        ("capabilities_ttl", |value| {
-            value.capabilities_ttl = Duration::from_secs(59);
-        }),
         ("resolution_ttl", |value| {
             value.resolution_ttl = Duration::from_hours(25);
         }),
@@ -1265,7 +1310,7 @@ fn test_disabled_client_makes_no_request() {
     };
     let client = GlobalClient::new(config).expect("disabled client construction");
     let runtime = tokio::runtime::Runtime::new().expect("test runtime construction");
-    let result = runtime.block_on(client.get_capabilities());
+    let result = runtime.block_on(client.capabilities());
     let error = result.expect_err("disabled global access");
     assert_registered_field(&error, "rift.client.configuration_invalid", "enabled");
     assert_eq!(
@@ -1284,7 +1329,7 @@ fn test_generated_requests_serialize_only_declared_fields() {
 
 #[tokio::test]
 async fn test_documentation_request_requires_advertised_capability() {
-    let mut capabilities: Capabilities =
+    let mut capabilities: ContextBounds =
         serde_json::from_str(&capabilities_json()).expect("capabilities fixture");
     let mut request = search_request();
     request.target = Some(PackageSearchRequestTarget::Documentation);
@@ -1304,7 +1349,7 @@ async fn test_documentation_request_requires_advertised_capability() {
     symbol.include.documentation = true;
     let (server, client) = operation_client(OperationFixture::Valid).await;
     let error = client
-        .symbols(&symbol)
+        .symbol(&symbol)
         .await
         .expect_err("documentation capability");
     assert_registered_field(&error, "rift.client.configuration_invalid", "feature");
@@ -1317,7 +1362,7 @@ async fn test_documentation_request_requires_advertised_capability() {
             .lock()
             .await
             .iter()
-            .all(|sent| sent.method != Method::POST)
+            .all(|sent| !sent.path.ends_with("/symbols"))
     );
     assert!(
         canonical_symbol_response(
@@ -1347,20 +1392,12 @@ fn test_generated_unit_enums_use_wire_strings() {
 }
 
 #[test]
-fn test_generated_response_status_preserves_unknown_values() {
-    assert!(matches!(
-        GetCapabilitiesResponse::Unknown,
-        GetCapabilitiesResponse::Unknown
-    ));
-}
-
-#[test]
 fn test_generated_values_allow_response_additions_and_reject_request_additions() {
     let mut value = serde_json::from_str::<serde_json::Value>(&capabilities_json())
         .expect("capabilities fixture JSON");
     value["future_field"] = serde_json::json!("ignored by this client");
-    let capabilities =
-        serde_json::from_value::<Capabilities>(value).expect("additive response field must decode");
+    let capabilities = serde_json::from_value::<ContextBounds>(value)
+        .expect("additive response field must decode");
     assert_eq!(
         capabilities.additional_properties.get("future_field"),
         Some(&serde_json::json!("ignored by this client"))
@@ -1390,7 +1427,7 @@ fn test_generated_values_allow_response_additions_and_reject_request_additions()
 async fn test_fixture_accepts_additive_capability_field() {
     let (_server, client) = operation_client(OperationFixture::AdditiveResponse).await;
     let capabilities = client
-        .get_capabilities()
+        .capabilities()
         .await
         .expect("additive capabilities response");
     assert_eq!(
@@ -1485,12 +1522,12 @@ fn test_token_construction_cases_do_not_touch_environment() {
 
 #[tokio::test]
 async fn test_fixture_sends_valid_authorization_header() {
-    let server = FixtureServer::start(FixtureMode::Capabilities)
+    let server = FixtureServer::start(FixtureMode::ContextBounds)
         .await
         .expect("fixture server");
     let client = GlobalClient::new_with_token(server.config(), Some("secret".to_owned()))
         .expect("fixture client");
-    assert!(client.get_capabilities().await.is_ok());
+    assert!(client.capabilities().await.is_ok());
     assert_eq!(
         server.state.last_authorization.lock().await.as_deref(),
         Some("Bearer secret")
@@ -1499,14 +1536,14 @@ async fn test_fixture_sends_valid_authorization_header() {
 
 #[tokio::test]
 async fn test_fixture_capabilities_cache_headers_and_anonymous_auth() {
-    let server = FixtureServer::start(FixtureMode::Capabilities)
+    let server = FixtureServer::start(FixtureMode::ContextBounds)
         .await
         .expect("fixture server");
     let mut config = server.config();
     config.token_env = "RIFT_CLOUD_CLIENT_TEST_TOKEN_UNSET".to_owned();
     let client = GlobalClient::new(config).expect("fixture client");
-    let first = client.get_capabilities().await;
-    let second = client.get_capabilities().await;
+    let first = client.capabilities().await;
+    let second = client.capabilities().await;
     assert!(first.is_ok());
     assert!(second.is_ok());
     assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
@@ -1524,24 +1561,20 @@ async fn test_fixture_capabilities_cache_headers_and_anonymous_auth() {
             .is_some_and(|value| value.contains("application/json"))
     );
     assert_eq!(
-        server.state.last_if_none_match.lock().await.as_deref(),
-        Some("v1")
-    );
-    assert_eq!(
         server.state.last_path.lock().await.as_deref(),
-        Some("/rift/rest/v1/capabilities")
+        Some("/rift/rest/v1/context")
     );
 }
 
 #[tokio::test]
 async fn test_fixture_new_clients_replace_capability_and_credential_cache_state() {
-    let first_server = FixtureServer::start(FixtureMode::Capabilities)
+    let first_server = FixtureServer::start(FixtureMode::ContextBounds)
         .await
         .expect("first fixture server");
     let first_client =
         GlobalClient::new_with_token(first_server.config(), Some("first-secret".to_owned()))
             .expect("first fixture client");
-    assert!(first_client.get_capabilities().await.is_ok());
+    assert!(first_client.capabilities().await.is_ok());
     assert_eq!(first_server.state.requests.load(Ordering::SeqCst), 1);
     assert_eq!(
         first_server
@@ -1553,13 +1586,13 @@ async fn test_fixture_new_clients_replace_capability_and_credential_cache_state(
         Some("Bearer first-secret")
     );
 
-    let second_server = FixtureServer::start(FixtureMode::Capabilities)
+    let second_server = FixtureServer::start(FixtureMode::ContextBounds)
         .await
         .expect("second fixture server");
     let second_client =
         GlobalClient::new_with_token(second_server.config(), Some("second-secret".to_owned()))
             .expect("second fixture client");
-    assert!(second_client.get_capabilities().await.is_ok());
+    assert!(second_client.capabilities().await.is_ok());
     assert_eq!(second_server.state.requests.load(Ordering::SeqCst), 1);
     assert_eq!(
         second_server
@@ -1578,7 +1611,7 @@ async fn test_fixture_redirect_refused() {
         .await
         .expect("fixture server");
     let client = GlobalClient::new(server.config()).expect("fixture client");
-    let result = client.get_capabilities().await;
+    let result = client.capabilities().await;
     let error = result.expect_err("redirect refusal");
     assert_eq!(error.slug().as_str(), "rift.client.remote_failed");
     assert_eq!(error_text_field(&error, "status"), "307");
@@ -1591,7 +1624,7 @@ async fn test_fixture_media_and_json_errors() {
         .await
         .expect("fixture server");
     let client = GlobalClient::new(server.config()).expect("fixture client");
-    let error = client.get_capabilities().await.expect_err("media refusal");
+    let error = client.capabilities().await.expect_err("media refusal");
     assert_registered_field(&error, "rift.client.response_invalid", "content_type");
     assert_eq!(error_text_field(&error, "status"), "200");
     assert!(error_text_field(&error, "violation").contains("text/plain"));
@@ -1601,7 +1634,7 @@ async fn test_fixture_media_and_json_errors() {
         .await
         .expect("fixture server");
     let client = GlobalClient::new(server.config()).expect("fixture client");
-    let error = client.get_capabilities().await.expect_err("JSON refusal");
+    let error = client.capabilities().await.expect_err("JSON refusal");
     assert_registered_field(&error, "rift.client.response_invalid", "body");
     assert_eq!(error_text_field(&error, "status"), "200");
     assert!(
@@ -1618,7 +1651,7 @@ async fn test_fixture_unauthorized_retains_challenge() {
         .await
         .expect("fixture server");
     let client = GlobalClient::new(server.config()).expect("fixture client");
-    let result = client.get_capabilities().await;
+    let result = client.capabilities().await;
     let error = result.expect_err("unauthorized HTTP refusal");
     assert_eq!(
         error.slug().as_str(),
@@ -1641,7 +1674,7 @@ async fn test_fixture_retry_statuses_and_headers() {
         ..server.config()
     })
     .expect("fixture client");
-    let result = client.get_capabilities().await;
+    let result = client.capabilities().await;
     let error = result.expect_err("rate limit HTTP refusal");
     assert_eq!(error.slug().as_str(), "rift.client.remote_unavailable");
     let meta = remote_metadata(&error);
@@ -1660,7 +1693,7 @@ async fn test_fixture_retry_statuses_and_headers() {
     .await
     .expect("fixture server");
     let client = GlobalClient::new(server.config()).expect("fixture client");
-    assert!(client.get_capabilities().await.is_ok());
+    assert!(client.capabilities().await.is_ok());
     assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
     drop(client);
 
@@ -1673,7 +1706,7 @@ async fn test_fixture_retry_statuses_and_headers() {
     .expect("fixture server");
     let client = GlobalClient::new(server.config()).expect("fixture client");
     assert!(matches!(
-        client.get_capabilities().await,
+        client.capabilities().await,
         Err(ref error) if error.slug().as_str() == "rift.client.remote_unavailable"
             && error_text_field(error, "status") == "504"
     ));
@@ -1707,7 +1740,7 @@ async fn test_fixture_500_and_502_do_not_retry() {
             .await
             .expect("fixture server");
         let client = GlobalClient::new(server.config()).expect("fixture client");
-        assert!(client.get_capabilities().await.is_err());
+        assert!(client.capabilities().await.is_err());
         assert_eq!(server.state.requests.load(Ordering::SeqCst), 1);
     }
 }
@@ -1753,8 +1786,8 @@ async fn operation_failure(
 ) -> Option<RiftError> {
     use crate::contract::Endpoint;
     match endpoint {
-        Endpoint::Capabilities => client.get_capabilities().await.err(),
-        Endpoint::Resolutions => client
+        Endpoint::Stats => client.stats().await.err(),
+        Endpoint::Context => client
             .resolve_package_context(&resolution_request())
             .await
             .err(),
@@ -1762,7 +1795,7 @@ async fn operation_failure(
             .search_packages(&search_request(), OPERATION_PAGE_LIMIT, 1)
             .await
             .err(),
-        Endpoint::Symbols => client.symbols(&symbol_request()).await.err(),
+        Endpoint::Symbols => client.symbol(&symbol_request()).await.err(),
         Endpoint::Edges => client
             .edge_page(&edges::request(), OPERATION_PAGE_LIMIT)
             .await
@@ -1780,14 +1813,6 @@ async fn operation_failure(
             .await
             .err(),
         Endpoint::Facets => client.facets(&facets::facets_request()).await.err(),
-        Endpoint::Patterns => client
-            .search_package_patterns(&pattern::pattern_request(), OPERATION_PAGE_LIMIT, 1)
-            .await
-            .err(),
-        Endpoint::Declarations => client
-            .find_declarations(&declaration::declaration_request())
-            .await
-            .err(),
     }
 }
 
@@ -1903,12 +1928,10 @@ const DOCUMENTED_PROBLEM_STATUSES: [StatusCode; 11] = [
 async fn test_fixture_every_operation_answers_problem_statuses() {
     use crate::contract::Endpoint;
     let operations = [
-        Endpoint::Resolutions,
+        Endpoint::Context,
         Endpoint::Search,
         Endpoint::Symbols,
         Endpoint::Facets,
-        Endpoint::Patterns,
-        Endpoint::Declarations,
     ];
     let statuses = DOCUMENTED_PROBLEM_STATUSES
         .map(|status| (status, true))
@@ -1930,19 +1953,19 @@ async fn test_fixture_every_operation_answers_problem_statuses() {
             if status == StatusCode::BAD_REQUEST {
                 assert_refused_request(&actual, "request", "fixture problem");
                 assert!(
-                    operation_failure(&client, Endpoint::Capabilities)
-                        .await
-                        .is_none(),
+                    client.capabilities().await.is_ok(),
                     "a refused request is not recorded as the endpoint's failure"
                 );
                 assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
                 continue;
             }
+            // Cold, every read first learns the bounds through an empty context.
             assert_remote_error(&actual, &expected);
             assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
-            let cached = operation_failure(&client, Endpoint::Capabilities)
+            let cached = client
+                .capabilities()
                 .await
-                .expect("recorded HTTP refusal");
+                .expect_err("recorded HTTP refusal");
             assert_remote_error(&cached, &expected);
             assert_eq!(cached.to_string(), actual.to_string());
             assert_eq!(
@@ -1968,7 +1991,7 @@ async fn test_fixture_retry_after_beyond_deadline_does_not_repeat() {
         ..server.config()
     })
     .expect("fixture client");
-    let result = client.get_capabilities().await;
+    let result = client.capabilities().await;
     let error = result.expect_err("rate limit HTTP refusal");
     assert_eq!(error.slug().as_str(), "rift.client.remote_unavailable");
     let meta = remote_metadata(&error);
@@ -2000,10 +2023,7 @@ async fn test_fixture_connection_refusal_is_bounded() {
         ..Config::default()
     })
     .expect("fixture client");
-    let error = client
-        .get_capabilities()
-        .await
-        .expect_err("connection refusal");
+    let error = client.capabilities().await.expect_err("connection refusal");
     assert_eq!(error.slug().as_str(), "rift.client.request_failed");
     assert_eq!(
         error_text_field(&error, "reason"),
@@ -2035,10 +2055,7 @@ async fn test_fixture_tls_handshake_timeout_is_deadline() {
         ..Config::default()
     })
     .expect("TLS stall client");
-    let error = client
-        .get_capabilities()
-        .await
-        .expect_err("deadline refusal");
+    let error = client.capabilities().await.expect_err("deadline refusal");
     assert_eq!(error.slug().as_str(), "rift.client.request_failed");
     assert_eq!(
         error_text_field(&error, "reason"),
@@ -2060,7 +2077,7 @@ async fn test_fixture_content_length_bound() {
         .expect("fixture server");
     let client = GlobalClient::new(server.config()).expect("fixture client");
     assert!(matches!(
-        client.get_capabilities().await,
+        client.capabilities().await,
         Err(ref error) if error.slug().as_str() == "rift.client.body_limit"
             && error_text_field(error, "direction") == "response"
             && error_text_field(error, "bytes").parse::<usize>().expect("body bytes") > RESPONSE_BODY_BYTES_MAX
@@ -2077,10 +2094,7 @@ async fn test_fixture_total_deadline_and_cancellation() {
         ..server.config()
     })
     .expect("fixture client");
-    let error = client
-        .get_capabilities()
-        .await
-        .expect_err("deadline refusal");
+    let error = client.capabilities().await.expect_err("deadline refusal");
     assert_eq!(error.slug().as_str(), "rift.client.request_failed");
     assert_eq!(
         error_text_field(&error, "reason"),
@@ -2098,7 +2112,7 @@ async fn test_fixture_total_deadline_and_cancellation() {
         .await
         .expect("fixture server");
     let client = GlobalClient::new(server.config()).expect("fixture client");
-    let task = tokio::spawn(async move { client.get_capabilities().await });
+    let task = tokio::spawn(async move { client.capabilities().await });
     tokio::time::sleep(Duration::from_millis(20)).await;
     task.abort();
     assert!(task.await.is_err());
@@ -2112,15 +2126,15 @@ async fn test_fixture_capabilities_single_flight() {
     let client = GlobalClient::new(server.config()).expect("fixture client");
     let first = {
         let client = client.clone();
-        tokio::spawn(async move { client.get_capabilities().await })
+        tokio::spawn(async move { client.capabilities().await })
     };
     let second = {
         let client = client.clone();
-        tokio::spawn(async move { client.get_capabilities().await })
+        tokio::spawn(async move { client.capabilities().await })
     };
     let third = {
         let client = client.clone();
-        tokio::spawn(async move { client.get_capabilities().await })
+        tokio::spawn(async move { client.capabilities().await })
     };
     assert!(first.await.is_ok());
     assert!(second.await.is_ok());
@@ -2129,8 +2143,8 @@ async fn test_fixture_capabilities_single_flight() {
 }
 
 #[tokio::test]
-async fn test_fixture_capabilities_flight_records_the_wait_and_its_holder() {
-    let server = FixtureServer::start(FixtureMode::Capabilities)
+async fn test_fixture_context_flight_records_the_wait_and_its_holder() {
+    let server = FixtureServer::start(FixtureMode::ContextBounds)
         .await
         .expect("fixture server");
     let client = GlobalClient::new(server.config()).expect("fixture client");
@@ -2139,12 +2153,12 @@ async fn test_fixture_capabilities_flight_records_the_wait_and_its_holder() {
         .expect("the default filter parses");
     let holding =
         rift_tracing::traced!(component = "global", operation = "global.request", async {
-            rift_tracing::lock(CAPABILITIES_FLIGHT_LOCK)
-                .acquire(client.inner.capabilities_flight.lock())
+            rift_tracing::lock(CONTEXT_FLIGHT_LOCK)
+                .acquire(client.inner.context_flight.lock())
                 .await
         })
         .await;
-    let mut asking = Box::pin(client.get_capabilities());
+    let mut asking = Box::pin(client.capabilities());
     let waiting = tokio::select! {
         biased;
         _ = &mut asking => false,
@@ -2157,7 +2171,7 @@ async fn test_fixture_capabilities_flight_records_the_wait_and_its_holder() {
     drop(recorder);
 
     let flight = [
-        ("lock.name", CAPABILITIES_FLIGHT_LOCK),
+        ("lock.name", CONTEXT_FLIGHT_LOCK),
         ("lock.mode", "exclusive"),
     ];
     for name in ["lock.wait.duration", "lock.held.duration"] {
@@ -2178,7 +2192,7 @@ async fn test_fixture_capabilities_flight_records_the_wait_and_its_holder() {
         })
         .expect("the waiting caller opened a wait span");
     let wait: serde_json::Value = serde_json::from_str(wait.fields()).expect("fields");
-    assert_eq!(wait["lock.name"], CAPABILITIES_FLIGHT_LOCK, "{wait}");
+    assert_eq!(wait["lock.name"], CONTEXT_FLIGHT_LOCK, "{wait}");
     assert_eq!(wait["outcome"], "acquired", "{wait}");
     assert_eq!(wait["holder"], "global.request", "{wait}");
 }
@@ -2198,8 +2212,7 @@ async fn test_fixture_in_flight_bound() {
         tokio::spawn(async move {
             client
                 .request(
-                    crate::contract::Endpoint::Capabilities,
-                    None,
+                    crate::contract::Endpoint::Stats,
                     None,
                     RESPONSE_BODY_BYTES_MAX,
                 )
@@ -2211,8 +2224,7 @@ async fn test_fixture_in_flight_bound() {
         tokio::spawn(async move {
             client
                 .request(
-                    crate::contract::Endpoint::Capabilities,
-                    None,
+                    crate::contract::Endpoint::Stats,
                     None,
                     RESPONSE_BODY_BYTES_MAX,
                 )
@@ -2224,8 +2236,8 @@ async fn test_fixture_in_flight_bound() {
     assert_eq!(server.state.max_current.load(Ordering::SeqCst), 1);
 }
 
-fn resolution_request() -> PackageResolutionRequest {
-    PackageResolutionRequest {
+fn resolution_request() -> ContextRequest {
+    ContextRequest {
         entries: vec![PackageContextEntry {
             availability: PackageAvailability::Canonical,
             manager: "cargo".to_owned(),
@@ -2362,7 +2374,7 @@ fn traversal_only_request_refuses_lexical_members_and_documentation_target() {
 fn empty_search_page_requires_original_captured_view() {
     let mut value = search_page_json("demo", None, "analyzer-v1", "demo");
     value["items"] = serde_json::json!([]);
-    let capabilities: Capabilities =
+    let capabilities: ContextBounds =
         serde_json::from_str(&capabilities_json()).expect("capabilities");
     let mut request = traversal_request();
     request.view = Some("a".repeat(64));
@@ -2445,7 +2457,7 @@ async fn canonical_symbol_response_with_bounds(
     let mut config = server.config();
     config.max_source = configured_source_bytes_max;
     let client = GlobalClient::new(config).expect("canonical client");
-    client.symbols(request).await
+    client.symbol(request).await
 }
 
 async fn operation_client(mode: OperationFixture) -> (FixtureServer, GlobalClient) {
@@ -2538,7 +2550,7 @@ async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_o
     let requests = server.state.request_log.lock().await;
     let sent = requests
         .iter()
-        .find(|sent| sent.path.ends_with("/declarations"))
+        .find(|sent| sent.path.ends_with("/facets") && request_names(&sent.body, "positions"))
         .expect("position request");
     assert_eq!(sent.query, None);
     assert_eq!(
@@ -2548,7 +2560,7 @@ async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_o
     assert!(
         !requests
             .iter()
-            .any(|sent| sent.path.ends_with("/resolutions"))
+            .any(|sent| sent.path.ends_with("/context") && context_entries(&sent.body) > 0)
     );
 }
 
@@ -2598,7 +2610,7 @@ async fn exact_symbol_request_carries_one_immutable_id_and_no_query_selectors() 
     ] {
         let (server, client) = operation_client(OperationFixture::ExactSymbol(answer)).await;
         assert!(matches!(
-            client.symbols(&request).await.expect("typed exact outcome"),
+            client.symbol(&request).await.expect("typed exact outcome"),
             ExactSymbolResult::Found { .. }
                 | ExactSymbolResult::Missing { .. }
                 | ExactSymbolResult::Unavailable { .. }
@@ -2632,7 +2644,7 @@ async fn exact_symbol_request_carries_one_immutable_id_and_no_query_selectors() 
         assert_eq!(
             requests
                 .iter()
-                .filter(|sent| sent.path.ends_with("/resolutions"))
+                .filter(|sent| sent.path.ends_with("/context") && context_entries(&sent.body) > 0)
                 .count(),
             0
         );
@@ -2647,6 +2659,7 @@ async fn test_fixture_resolution_valid_and_cache_control() {
     let second = client.resolve_package_context(&request).await;
     assert!(first.is_ok());
     assert_eq!(first.ok(), second.ok());
+    // Cold: an empty context learns the bounds, then the context; the second read is cached.
     assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
 }
 
@@ -2665,6 +2678,7 @@ async fn test_fixture_resolution_single_flight() {
     for task in tasks {
         assert!(task.await.is_ok_and(|result| result.is_ok()));
     }
+    // One flight: an empty context learns the bounds, then one request answers the context.
     assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
 }
 
@@ -2713,7 +2727,7 @@ async fn test_fixture_search_and_symbol_pages() {
             .await
             .is_ok()
     );
-    assert!(client.symbols(&symbol_request()).await.is_ok());
+    assert!(client.symbol(&symbol_request()).await.is_ok());
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
         Some("/rift/rest/v1/symbols")
@@ -2758,7 +2772,7 @@ async fn test_fixture_page_assembly_handles_page_and_revisions() {
 
     let (server, client) = operation_client(OperationFixture::Valid).await;
     let result = client
-        .symbols(&symbol_request())
+        .symbol(&symbol_request())
         .await
         .expect("canonical result");
     assert!(
@@ -2959,7 +2973,7 @@ async fn test_symbol_lookup_keeps_original_names() {
     let mut request = symbol_request();
     request.id.0 = format!(" \t{}\n ", request.id.0);
     let (server, client) = operation_client(OperationFixture::Valid).await;
-    assert!(client.symbols(&request).await.is_err());
+    assert!(client.symbol(&request).await.is_err());
     assert_eq!(server.state.requests.load(Ordering::SeqCst), 0);
 }
 
@@ -3073,14 +3087,14 @@ fn test_package_selection_distinguishes_exact_registry_owners() {
 async fn test_fixture_rejects_invalid_capabilities() {
     let (_server, client) = operation_client(OperationFixture::InvalidPublication).await;
     assert_registered_field(
-        &(client.get_capabilities().await).expect_err("registered refusal"),
+        &(client.capabilities().await).expect_err("registered refusal"),
         "rift.client.response_invalid",
         "publication_format",
     );
 
     let (_server, client) = operation_client(OperationFixture::MissingRequiredField).await;
     assert_registered_field(
-        &(client.get_capabilities().await).expect_err("registered refusal"),
+        &(client.capabilities().await).expect_err("registered refusal"),
         "rift.client.response_invalid",
         "required_search_fields",
     );
@@ -3092,14 +3106,14 @@ async fn test_fixture_rejects_invalid_capabilities() {
 fn test_capabilities_still_searching_declaration_source_are_refused() {
     let mut value: serde_json::Value =
         serde_json::from_str(&capabilities_json()).expect("capabilities fixture");
-    let current: Capabilities =
+    let current: ContextBounds =
         serde_json::from_value(value.clone()).expect("current capabilities");
     assert!((validate_capabilities(&current)).is_ok());
     value["required_search_fields"]
         .as_array_mut()
         .expect("required_search_fields is an array")
         .push(serde_json::json!("declaration_source"));
-    let previous: Capabilities = serde_json::from_value(value).expect("previous capabilities");
+    let previous: ContextBounds = serde_json::from_value(value).expect("previous capabilities");
     assert_registered_field(
         &(validate_capabilities(&previous)).expect_err("registered refusal"),
         "rift.client.response_invalid",
@@ -3126,7 +3140,7 @@ async fn test_fixture_enforces_active_server_bounds() {
     let mut search_page = search_page_json("demo", None, "analyzer-v2", "first");
     numbered_page(&mut search_page, Some("page=1&max_results=2"), 1);
     let search_page = search_page.to_string();
-    let symbol_page = symbol_result_json("demo", "first").to_string();
+    let symbol_page = facets_list(symbol_result_json("demo", "first")).to_string();
     for (endpoint, page) in [
         (crate::contract::Endpoint::Search, search_page),
         (crate::contract::Endpoint::Symbols, symbol_page),
@@ -3140,14 +3154,17 @@ async fn test_fixture_enforces_active_server_bounds() {
         assert_eq!(error_text_field(&error, "bytes"), page.len().to_string());
         assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
         let cached = client
-            .get_capabilities()
+            .capabilities()
             .await
             .expect_err("recorded body refusal");
         assert_eq!(cached.to_string(), error.to_string());
         assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
     }
 
+    // A request bound a previous context answer advertised refuses the next context before
+    // it is sent.
     let (server, client) = operation_client(OperationFixture::TightRequestBound).await;
+    client.capabilities().await.expect("advertised bounds");
     assert!(matches!(
         client.resolve_package_context(&resolution_request()).await,
         Err(ref error) if error.slug().as_str() == "rift.client.body_limit"
@@ -3192,15 +3209,16 @@ fn generated_read_warning_preserves_bound_and_source_evidence() {
 
 #[test]
 fn generated_exact_symbol_shapes_keep_shared_requests_and_typed_outcomes() {
-    use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult};
+    use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, ExactSymbolsParams};
     const ID: &str = "rift://symbol/cargo/tokio/rust/tokio#Beacon";
     let request: ExactSymbolParams = serde_json::from_value(json!({
         "id": ID, "include": {"history": true, "documentation": true}, "max_results": 5,
     }))
     .expect("shared request");
-    let wire = serde_json::to_value(&request).expect("shared request encoding");
-    let generated = crate::generated::ExactSymbolParams {
-        id: request.id.as_str().to_owned(),
+    let wire = serde_json::to_value(ExactSymbolsParams::from(request.clone()))
+        .expect("shared request encoding");
+    let generated = crate::generated::ExactSymbolsParams {
+        id: crate::generated::ExactSymbolsParamsId::SymbolIdentity(request.id.as_str().to_owned()),
         include: Some(crate::generated::SymbolInclude {
             documentation: Some(true),
             history: Some(true),
@@ -3214,7 +3232,10 @@ fn generated_exact_symbol_shapes_keep_shared_requests_and_typed_outcomes() {
         serde_json::to_value(&generated).expect("generated request wire"),
         wire
     );
-    assert_eq!(generated.id, request.id.as_str());
+    assert_eq!(
+        generated.id,
+        crate::generated::ExactSymbolsParamsId::SymbolIdentity(request.id.as_str().to_owned())
+    );
     assert_eq!(generated.max_results, Some(5));
     assert_eq!(
         generated.include,

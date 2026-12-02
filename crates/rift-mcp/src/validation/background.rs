@@ -68,11 +68,13 @@ pub(super) struct BackgroundValidation {
     observed_input: Option<ValidatedInput>,
 }
 
-/// Complete captured input used to decide whether a retained refusal can change.
+/// Complete captured input used to decide whether a retained refusal can change: the
+/// publication the capture compared against, what it found moved, and the configuration.
 #[derive(Debug, PartialEq, Eq)]
 struct ValidatedInput {
-    indexed: rift_index::WorkspaceFingerprint,
-    visible: rift_index::WorkspaceFingerprint,
+    revision: rift_index::WorkspaceRevision,
+    indexed: rift_index::TreeCapture,
+    visible: Vec<(rift_core::ProjectPath, Option<rift_index::FileDigest>)>,
     configuration: super::ConfigurationFingerprint,
 }
 
@@ -164,14 +166,16 @@ impl BackgroundValidation {
                     let mut last = last
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let (digests, visible) =
+                    let (indexed, visible) =
                         capture_visible_file_states_retaining_with_languages_cancellable(
                             &root,
                             current.configuration.index_limits(limits)?,
                             &current.configuration.source_visibility(),
-                            &current.configuration.text_inclusion(),
-                            &current.configuration.language_file_selections(),
-                            &mut last,
+                            (
+                                &current.configuration.text_inclusion(),
+                                &current.configuration.language_file_selections(),
+                            ),
+                            (current.reads.workspace_index(), &mut last),
                             &|| cancellation.is_cancelled(),
                         )?;
                     rift_tracing::debug!(
@@ -180,16 +184,16 @@ impl BackgroundValidation {
                         read_paths = last.read_paths(),
                         "background filesystem validation captured"
                     );
-                    let indexed = digests.fingerprint();
-                    let visible_fingerprint = visible.fingerprint();
-                    let held = current.reads.workspace_digests();
-                    let (compared, known_path_removed) = compared_digests(&current, &held, digests);
-                    let changes = PathChanges::between(&held, &compared);
+                    let (changes, known_path_removed) = compared_changes(&root, &current, &indexed);
                     let visible_changes = if current.preparation.is_none() {
                         PathChanges::between(&current.visible_digests, &visible)
                     } else {
                         PathChanges::default()
                     };
+                    let visible_moved = visible_changes
+                        .paths()
+                        .map(|path| (path.clone(), visible.get(path)))
+                        .collect();
                     let paths: std::collections::BTreeSet<_> = changes
                         .paths()
                         .chain(visible_changes.paths())
@@ -211,8 +215,9 @@ impl BackgroundValidation {
                         || (!added_or_removed.is_empty()
                             && !current.rebuild_moves_every(&root, &added_or_removed));
                     let input = ValidatedInput {
+                        revision: current.revision,
                         indexed,
-                        visible: visible_fingerprint,
+                        visible: visible_moved,
                         configuration: configuration_fingerprint(&root),
                     };
                     Ok((paths, full, Some(input)))
@@ -237,13 +242,19 @@ impl BackgroundValidation {
 
 /// Discovered files awaiting preparation have no published bytes to compare yet.
 /// Their presence alone does not restart preparation; a removed known path does.
-fn compared_digests(
+/// The changes `indexed` found that a rebuild owes `current`, and whether a path a
+/// preparation discovered is gone from the disk.
+///
+/// A preparation's publication holds only the files it read so far, so a discovered path
+/// it has not read yet reads as added; such an addition owes nothing.
+fn compared_changes(
+    root: &Path,
     current: &super::PublishedWorkspace,
-    held: &rift_index::WorkspaceDigests,
-    digests: rift_index::WorkspaceDigests,
-) -> (rift_index::WorkspaceDigests, bool) {
+    indexed: &rift_index::TreeCapture,
+) -> (PathChanges, bool) {
+    let mut changes = indexed.changes().clone();
     let Some(preparation) = &current.preparation else {
-        return (digests, false);
+        return (changes, false);
     };
     let known: std::collections::BTreeSet<_> = preparation
         .map_source_paths
@@ -251,14 +262,9 @@ fn compared_digests(
         .map(|(path, _)| path)
         .chain(preparation.map_text_paths.iter())
         .collect();
-    let known_path_removed = known.iter().any(|path| digests.get(path).is_none());
-    let compared = rift_index::WorkspaceDigests::new(
-        digests
-            .iter()
-            .filter(|(path, _)| held.get(path).is_some() || !known.contains(path))
-            .map(|(path, digest)| (path.clone(), digest)),
-    );
-    (compared, known_path_removed)
+    let known_path_removed = known.iter().any(|path| !root.join(path.as_str()).is_file());
+    changes.retain(|path, change| !(change == PathChange::Added && known.contains(path)));
+    (changes, known_path_removed)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -839,13 +845,22 @@ mod tests {
         )?;
         let configuration = super::super::ConfigurationState::accept(directory.path());
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let empty = rift_index::WorkspaceIndexPreparation::new(
+            directory.path(),
+            rift_index::WorkspaceIndexLimits::default(),
+            &configuration.text_inclusion(),
+            &configuration.language_file_selections(),
+        )?
+        .empty_snapshot()?;
         let (_indexed, visible, _next) = capture_visible_digests_with_languages_cancellable(
             directory.path(),
             configuration.index_limits(rift_index::WorkspaceIndexLimits::default())?,
             &configuration.source_visibility(),
-            &configuration.text_inclusion(),
-            &configuration.language_file_selections(),
-            &LastCapture::default(),
+            (
+                &configuration.text_inclusion(),
+                &configuration.language_file_selections(),
+            ),
+            (&empty, &LastCapture::default()),
             &|| false,
         )?;
         drop(recorder);
@@ -857,9 +872,9 @@ mod tests {
             .map(|record| record.message().to_owned())
             .collect();
         for stage in [
-            "fingerprint.source_policy",
-            "fingerprint.visible_paths",
-            "fingerprint.visible_read",
+            "capture.source_policy",
+            "capture.visible_paths",
+            "capture.visible_read",
         ] {
             let count = closed.iter().filter(|name| *name == stage).count();
             assert_eq!(
@@ -1242,12 +1257,14 @@ mod tests {
         else {
             return Err("stable cold fixture required".into());
         };
-        assert_eq!(current.fingerprint, cold.fingerprint);
         assert_eq!(
-            current.reads.workspace_digests(),
-            cold.reads.workspace_digests()
+            current.reads.workspace_index().held_bytes(),
+            cold.reads.workspace_index().held_bytes()
         );
-        assert_eq!(current.reads.workspace_map(), cold.reads.workspace_map());
+        let mut current_map = current.reads.workspace_map();
+        let cold_map = cold.reads.workspace_map();
+        current_map.revision = cold_map.revision.clone();
+        assert_eq!(current_map, cold_map);
         assert_eq!(
             current.reads.index_documents(),
             cold.reads.index_documents()
@@ -1347,7 +1364,8 @@ mod tests {
             return Err("stable cold fixture required".into());
         };
         assert_eq!(
-            current.fingerprint, cold.fingerprint,
+            current.reads.workspace_index().held_bytes(),
+            cold.reads.workspace_index().held_bytes(),
             "timer recovery equals a cold build"
         );
         Ok(())
@@ -1380,10 +1398,22 @@ mod tests {
         let (context, mut invalidations) = stable_context(root)?;
         let current = context.published.read().await.snapshot().0;
         let policy = current.source_policy.as_ref().ok_or("source policy")?;
-        assert_eq!(current.visible_digests.iter().count(), RAW_FILES + 2);
+        let unheld = |states: rift_index::WorkspaceDigests| {
+            rift_index::WorkspaceDigests::new(
+                states
+                    .iter()
+                    .filter(|(path, _)| current.reads.file_state_digest(path).is_none())
+                    .map(|(path, digest)| (path.clone(), digest)),
+            )
+        };
+        assert_eq!(
+            current.visible_digests.iter().count(),
+            RAW_FILES,
+            "the index answers for the text files it holds"
+        );
         assert_eq!(
             current.visible_digests.as_ref(),
-            &policy.visible_file_states_cancellable(&|| false)?
+            &unheld(policy.visible_file_states_cancellable(&|| false)?)
         );
         let mut background = BackgroundValidation::new(&ServerConfiguration::default());
         for _ in 0..2 {
@@ -1407,7 +1437,7 @@ mod tests {
         }
         assert_eq!(
             current.visible_digests.as_ref(),
-            &policy.visible_file_states_cancellable(&|| false)?
+            &unheld(policy.visible_file_states_cancellable(&|| false)?)
         );
         Ok(())
     }
@@ -1434,6 +1464,7 @@ mod tests {
         let published = Arc::clone(&context.published);
         let validation = Arc::clone(&context.validation);
         let original = published.read().await.snapshot().0;
+        let original_count = original.visible_digests.iter().count();
         let policy = Arc::clone(original.source_policy.as_ref().ok_or("source policy")?);
         let limits = context.limits;
         let watcher = super::super::unwatched(root, &validation)?;
@@ -1468,7 +1499,13 @@ mod tests {
                         tokio::pin!(changed);
                         changed.as_mut().enable();
                         let (current, failure) = published.read().await.snapshot();
-                        if failure.is_none() && current.visible_digests.as_ref() == &expected {
+                        let unheld = rift_index::WorkspaceDigests::new(
+                            expected
+                                .iter()
+                                .filter(|(path, _)| current.reads.file_state_digest(path).is_none())
+                                .map(|(path, digest)| (path.clone(), digest)),
+                        );
+                        if failure.is_none() && current.visible_digests.as_ref() == &unheld {
                             return current;
                         }
                         changed.await;
@@ -1505,7 +1542,7 @@ mod tests {
             }
             assert_eq!(
                 original.visible_digests.iter().count(),
-                5,
+                original_count,
                 "raw recovery leaves the held publication unchanged",
             );
             Ok::<_, Box<dyn std::error::Error>>(())

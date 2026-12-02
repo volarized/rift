@@ -22,10 +22,7 @@ impl<'a> Delta<'a> {
         let mut paths = BTreeMap::new();
         for change in changes {
             let file = File {
-                source: change.file.map(|file| {
-                    file.source_digest
-                        .unwrap_or_else(|| FileDigest::of(file.source.as_bytes()))
-                }),
+                source: change.file.map(|file| file.source_digest),
                 payload: change.file,
             };
             if paths.insert(change.path.as_str(), file).is_some() {
@@ -166,8 +163,8 @@ impl RepositoryView {
         self.transaction("publish checkout generation", |tx| {
             let current = self.current(tx)?;
             if let Some(head) = &current {
-                // The revision folds every published file, so a head with the same revision,
-                // parent and commit already holds this publication.
+                // A revision names one publication, so a head with the same revision, parent
+                // and commit already holds this one.
                 let parent: Option<i64> = tx.query_row(
                     "SELECT parent FROM repo_generations WHERE id=?1",
                     [head.id],
@@ -177,7 +174,7 @@ impl RepositoryView {
                     return Ok(PublishResult::Published(head.clone()));
                 }
             }
-            if current.map(|head| head.id) != expected {
+            if current.as_ref().map(|head| head.id) != expected {
                 return Ok(PublishResult::Conflict);
             }
             if let Some(base) = base
@@ -185,6 +182,16 @@ impl RepositoryView {
             {
                 // A former checkout head may have been folded since the caller selected it.
                 return Ok(PublishResult::Conflict);
+            }
+            if let Some(head) = self.renamed_head(tx, current.as_ref(), base, commit, changes)? {
+                tx.execute(
+                    "UPDATE repo_generations SET revision=?1 WHERE id=?2",
+                    params![revision, head.id],
+                )?;
+                return Ok(PublishResult::Published(GenerationHead {
+                    revision: revision.to_owned(),
+                    ..head
+                }));
             }
             let generation = self.add(tx, base, revision, commit, &delta)?;
             apply(tx, generation.id)?;
@@ -195,6 +202,33 @@ impl RepositoryView {
             )?;
             Ok(PublishResult::Published(generation))
         })
+    }
+
+    /// The head a publication with no change over it renames instead of adding a row:
+    /// this checkout's own head at the same commit, which no other checkout and no
+    /// retained commit names. The first publication after a start is that publication
+    /// whenever the tree did not move, so a restart adds no generation.
+    fn renamed_head(
+        &self,
+        tx: &Transaction<'_>,
+        head: Option<&GenerationHead>,
+        base: Option<i64>,
+        commit: Option<&str>,
+        changes: &[GenerationChange<'_>],
+    ) -> rusqlite::Result<Option<GenerationHead>> {
+        let Some(head) = head else {
+            return Ok(None);
+        };
+        if !changes.is_empty() || base != Some(head.id) || head.commit.as_deref() != commit {
+            return Ok(None);
+        }
+        let shared: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM repo_views WHERE generation=?1 AND registration!=?2)
+                 OR EXISTS(SELECT 1 FROM repo_commits WHERE generation=?1)",
+            params![head.id, self.registration],
+            |row| row.get(0),
+        )?;
+        Ok((!shared).then(|| head.clone()))
     }
 
     /// Retains the immutable file inventory of one Git commit for this project and policy.

@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use rift_error::RiftError;
 use rift_protocol::edge_read::{
-    EDGES_FEATURE, EdgeBounds, EdgeCapability, EdgeGroup, EdgeSearchPage, EdgeSearchRequest,
-    EdgeSearchResult, EdgeSelection,
+    EdgeBounds, EdgeFeature, EdgeGroup, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult,
+    EdgeSelection,
 };
 use rift_protocol::identity::SymbolIdentity;
 use rift_protocol::read::ReadWarning;
@@ -31,22 +31,22 @@ impl GlobalClient {
     ///
     /// # Errors
     /// Returns invalid response metadata for duplicate directions, empty or repeated kinds.
-    pub fn edge_capabilities(
-        capabilities: &crate::Capabilities,
-    ) -> Result<Vec<EdgeCapability>, RiftError> {
-        let Some(operations) = capabilities.edge_capabilities.as_ref() else {
+    pub fn edge_features(
+        capabilities: &crate::ContextBounds,
+    ) -> Result<Vec<EdgeFeature>, RiftError> {
+        let Some(operations) = capabilities.edge_features.as_ref() else {
             return Ok(Vec::new());
         };
         let supported = operations
             .iter()
             .map(|operation| {
-                serde_json::from_value::<EdgeCapability>(serde_json::json!({
+                serde_json::from_value::<EdgeFeature>(serde_json::json!({
                     "direction": operation.direction,
                     "kinds": operation.kinds,
                 }))
                 .map(|mut selected| {
                     selected.bounds = operation.bounds.as_ref().map(|bounds| EdgeBounds {
-                        max_seeds: bounds.max_seeds,
+                        max_ids: bounds.max_ids,
                         max_kinds: bounds.max_kinds,
                         max_edges: bounds.max_edges,
                         max_occurrences: bounds.max_occurrences,
@@ -61,7 +61,7 @@ impl GlobalClient {
         if supported.len() > 2 {
             return Err(invalid("edge capabilities repeat a direction"));
         }
-        if !supported.is_empty() && !crate::supports_feature(capabilities, EDGES_FEATURE) {
+        if !supported.is_empty() && !crate::supports_feature(capabilities, crate::Feature::Edges) {
             return Err(invalid(
                 "edge operation metadata differs from the advertised feature",
             ));
@@ -70,7 +70,7 @@ impl GlobalClient {
             if operation.kinds.is_empty()
                 || operation.bounds.as_ref().is_some_and(|bounds| {
                     [
-                        bounds.max_seeds,
+                        bounds.max_ids,
                         bounds.max_kinds,
                         bounds.max_edges,
                         bounds.max_occurrences,
@@ -102,11 +102,11 @@ impl GlobalClient {
     /// Returns unsupported when the exact raw operation or its count policy is absent.
     pub fn edge_bounds(
         &self,
-        capabilities: &crate::Capabilities,
+        capabilities: &crate::ContextBounds,
         direction: rift_protocol::read::TraversalDirection,
         kinds: &[rift_protocol::read::EdgeKind],
     ) -> Result<EdgeBounds, RiftError> {
-        let selected = Self::edge_capabilities(capabilities)?
+        let selected = Self::edge_features(capabilities)?
             .into_iter()
             .find(|operation| {
                 operation.direction == direction
@@ -125,7 +125,7 @@ impl GlobalClient {
         };
         let config = &self.inner.config;
         Ok(EdgeBounds {
-            max_seeds: count(bounds.max_seeds, config.max_seeds),
+            max_ids: count(bounds.max_ids, config.max_ids),
             max_kinds: count(bounds.max_kinds, config.max_kinds),
             max_edges: count(bounds.max_edges, config.max_edges),
             max_occurrences: count(bounds.max_occurrences, config.max_occurrences),
@@ -145,10 +145,10 @@ impl GlobalClient {
     ) -> Result<EdgeSearchResult, RiftError> {
         validate_request(request, &self.inner.config)?;
         crate::validate_numbered_page(limit, 1)?;
-        let capabilities = self.get_capabilities().await?;
+        let capabilities = self.capabilities().await?;
         let bounds =
             self.edge_bounds(&capabilities, request.edges.direction, &request.edges.kinds)?;
-        if !count_within(request.edges.seeds.len(), bounds.max_seeds)
+        if !count_within(request.edges.id.as_slice().len(), bounds.max_ids)
             || !count_within(request.edges.kinds.len(), bounds.max_kinds)
         {
             return Err(failure::request_invalid(
@@ -259,7 +259,7 @@ impl GlobalClient {
                 "edge acquisition exceeds the accepted request bound",
             ));
         }
-        let capabilities = self.get_capabilities().await?;
+        let capabilities = self.capabilities().await?;
         let limit = crate::advertised_page_limit(crate::PAGE_LIMIT_MAX, &capabilities);
         admit()?;
         let result = self.edge_page(request, limit).await?;
@@ -334,8 +334,7 @@ fn admit_page_bytes(page: &EdgeSearchPage, bytes: &mut u64, maximum: u64) -> Res
 
 fn validate_request(request: &EdgeSearchRequest, config: &crate::Config) -> Result<(), RiftError> {
     let selection = &request.edges;
-    if selection.seeds.is_empty()
-        || selection.seeds.len() > config.max_seeds
+    if selection.id.as_slice().len() > config.max_ids
         || selection.kinds.len() > config.max_kinds
         || (request.packages.is_empty() && request.runtimes.is_empty() && request.view.is_none())
         || request
@@ -351,7 +350,6 @@ fn validate_request(request: &EdgeSearchRequest, config: &crate::Config) -> Resu
         ));
     }
     validate_runtimes(request)?;
-    let mut seeds = HashSet::new();
     if selection
         .kinds
         .iter()
@@ -364,11 +362,11 @@ fn validate_request(request: &EdgeSearchRequest, config: &crate::Config) -> Resu
             "kinds must be distinct",
         ));
     }
-    for seed in &selection.seeds {
+    for seed in &selection.id {
         let identity = SymbolIdentity::parse(seed.as_str()).map_err(|source| {
             failure::request_invalid_source(
                 "edge_page",
-                "edges.seeds",
+                "edges.id",
                 "subject must be a canonical symbol identity",
                 source,
             )
@@ -380,15 +378,8 @@ fn validate_request(request: &EdgeSearchRequest, config: &crate::Config) -> Resu
         ) {
             return Err(failure::request_invalid(
                 "edge_page",
-                "edges.seeds",
+                "edges.id",
                 "subject must have package or runtime ownership",
-            ));
-        }
-        if !seeds.insert(seed.as_str()) {
-            return Err(failure::request_invalid(
-                "edge_page",
-                "edges.seeds",
-                "subjects must be distinct",
             ));
         }
     }
@@ -445,7 +436,7 @@ fn validate_page(
     limit: i64,
     bounds: &EdgeBounds,
 ) -> Result<(), RiftError> {
-    if page.groups.len() != request.edges.seeds.len()
+    if page.groups.len() != request.edges.id.as_slice().len()
         || page.analyzer_revision.is_empty()
         || page.analyzer_revision.len() > crate::LABEL_CHARS_MAX
         || page.corpus_revision.is_empty()
@@ -467,7 +458,7 @@ fn validate_page(
         return Err(invalid("edge page reports incomplete coverage"));
     }
     let count = page_record_ids(page)?.len();
-    for (seed, group) in request.edges.seeds.iter().zip(&page.groups) {
+    for (seed, group) in request.edges.id.iter().zip(&page.groups) {
         if seed != &group.seed {
             return Err(invalid(
                 "edge page omitted or reordered a requested subject",

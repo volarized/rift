@@ -69,7 +69,7 @@ fn assert_validates(validator: &Validator, instance: &Value, context: &str) {
 /// Verifies source-unit resolvers and client-visible result fields.
 fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
     let context = format!("{name} result");
-    let structured = if matches!(name, "symbols" | "edges") {
+    let structured = if matches!(name, "symbols" | "edges" | "facets") {
         &structured["symbols"][0]
     } else {
         structured
@@ -873,7 +873,7 @@ async fn every_tool_result_validates_against_served_output_schema() -> TestResul
                 .ok_or("structured corpus result")?;
             assert_validates(output, &structured, &format!("{name} result"));
             assert_wire_hygiene(name, &request, &structured);
-            let structured = if matches!(name, "symbols" | "edges") {
+            let structured = if matches!(name, "symbols" | "edges" | "facets") {
                 structured["symbols"][0].clone()
             } else {
                 structured
@@ -1423,6 +1423,7 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
     assert!(tree.starts_with("rift://revision/tree/"), "{current:#}");
     let pinned = json!({ "symbol": id, "revision": tree });
     let syntax_elements = structured_answer(&client, "facets", &pinned).await?;
+    let syntax_elements = &syntax_elements["symbols"][0];
     assert_eq!(
         syntax_elements["revision"],
         json!(tree),
@@ -1441,7 +1442,7 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
         "a reference answers at the commit it resolves to: {committed:#}"
     );
     let moved =
-        json!({ "symbol": id, "revision": format!("rift://revision/tree/{}", "0".repeat(64)) });
+        json!({ "symbol": id, "revision": "rift://revision/tree/0000000000000000.1".to_owned() });
     let refused = workspace_client::failed_call(
         client
             .call_tool(tools_call_request("facets", &moved)?)
@@ -1704,7 +1705,7 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
             assert_validates(input, &request, "paged request");
             let answer = structured_answer(&client, name, &request).await?;
             assert_validates(output, &answer, "paged answer");
-            let answer = if name == "symbols" {
+            let answer = if matches!(name, "symbols" | "facets") {
                 answer["symbols"][0].clone()
             } else {
                 answer

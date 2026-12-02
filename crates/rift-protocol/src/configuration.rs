@@ -200,14 +200,10 @@ pub const GLOBAL_ATTEMPTS_MAX: u64 = 5;
 pub const GLOBAL_MAX_IN_FLIGHT_MIN: u64 = 1;
 /// Global API requests in flight, at most.
 pub const GLOBAL_MAX_IN_FLIGHT_MAX: u64 = 32;
-/// Global API capabilities and resolution cache lifetime, at least: one minute.
+/// Global API context cache lifetime, at least: one minute.
 pub const GLOBAL_CACHE_TTL_MS_MIN: u64 = 60_000;
-/// Global API capabilities and resolution cache lifetime, at most: one day.
+/// Global API context cache lifetime, at most: one day.
 pub const GLOBAL_CACHE_TTL_MS_MAX: u64 = 86_400_000;
-/// Global API capabilities cache lifetime, at least: one minute.
-pub const GLOBAL_CAPABILITIES_TTL_MS_MIN: u64 = GLOBAL_CACHE_TTL_MS_MIN;
-/// Global API capabilities cache lifetime, at most: one day.
-pub const GLOBAL_CAPABILITIES_TTL_MS_MAX: u64 = GLOBAL_CACHE_TTL_MS_MAX;
 /// Global API package-resolution cache lifetime, at least: one minute.
 pub const GLOBAL_RESOLUTION_TTL_MS_MIN: u64 = GLOBAL_CACHE_TTL_MS_MIN;
 /// Global API package-resolution cache lifetime, at most: one day.
@@ -220,7 +216,7 @@ pub const GLOBAL_FAILURE_TTL_MS_MAX: u64 = 3_600_000;
 const GLOBAL_CONNECT_TIMEOUT_MS_DEFAULT: u64 = 3_000;
 /// Milliseconds global API request timeout holds when the key is absent.
 const GLOBAL_REQUEST_TIMEOUT_MS_DEFAULT: u64 = 15_000;
-/// Milliseconds global API capabilities and resolution cache lifetime hold when keys are absent.
+/// Milliseconds the global API context cache lifetime holds when keys are absent.
 const GLOBAL_CACHE_TTL_MS_DEFAULT: u64 = 900_000;
 /// Milliseconds global API unavailable-state lifetime holds when the key is absent.
 const GLOBAL_FAILURE_TTL_MS_DEFAULT: u64 = 30_000;
@@ -632,8 +628,8 @@ pub const GLOBAL_SOURCE_BYTES_MAX: u64 = 64 << 20;
 pub const GLOBAL_SYMBOLS_DEFAULT: u16 = 10_000;
 /// Default original source units in one global edge page.
 pub const GLOBAL_SOURCES_DEFAULT: u16 = 10_000;
-/// Default subjects in one global edge request.
-pub const GLOBAL_SEEDS_DEFAULT: u16 = 64;
+/// Default symbol IDs one global edge request's `id` names.
+pub const GLOBAL_IDS_DEFAULT: u16 = 64;
 /// Default selected kinds in one global edge request.
 pub const GLOBAL_KINDS_DEFAULT: u16 = 16;
 /// Default edge projections in one global edge group.
@@ -713,9 +709,9 @@ pub struct GlobalConfiguration {
     /// Most original source units in one global edge page.
     #[schemars(range(min = 1))]
     pub max_sources: u64,
-    /// Most subjects in one global edge request.
+    /// Most symbol IDs one global edge request's `id` names.
     #[schemars(range(min = 1))]
-    pub max_seeds: u64,
+    pub max_ids: u64,
     /// Most selected kinds in one global edge request.
     #[schemars(range(min = 1))]
     pub max_kinds: u64,
@@ -725,9 +721,8 @@ pub struct GlobalConfiguration {
     /// Most occurrence projections in one global edge group.
     #[schemars(range(min = 1))]
     pub max_occurrences: u64,
-    /// Capabilities cache lifetime, 1m to 24h.
-    pub capabilities_ttl: Duration,
-    /// Package-resolution cache lifetime, 1m to 24h.
+    /// Lifetime of the cached `/v1/context` answer, its bounds and its package resolution,
+    /// 1m to 24h.
     pub resolution_ttl: Duration,
     /// Unavailable-state cache lifetime, 1s to 1h.
     pub failure_ttl: Duration,
@@ -749,11 +744,10 @@ impl Default for GlobalConfiguration {
             max_source: ByteSize::from_bytes(GLOBAL_SOURCE_BYTES_DEFAULT),
             max_symbols: u64::from(GLOBAL_SYMBOLS_DEFAULT),
             max_sources: u64::from(GLOBAL_SOURCES_DEFAULT),
-            max_seeds: u64::from(GLOBAL_SEEDS_DEFAULT),
+            max_ids: u64::from(GLOBAL_IDS_DEFAULT),
             max_kinds: u64::from(GLOBAL_KINDS_DEFAULT),
             max_edges: u64::from(GLOBAL_EDGES_DEFAULT),
             max_occurrences: u64::from(GLOBAL_OCCURRENCES_DEFAULT),
-            capabilities_ttl: Duration::from_millis(GLOBAL_CACHE_TTL_MS_DEFAULT),
             resolution_ttl: Duration::from_millis(GLOBAL_CACHE_TTL_MS_DEFAULT),
             failure_ttl: Duration::from_millis(GLOBAL_FAILURE_TTL_MS_DEFAULT),
         }
@@ -808,16 +802,10 @@ impl GlobalConfiguration {
             ),
             ("global.max_symbols", self.max_symbols, 1, u64::MAX),
             ("global.max_sources", self.max_sources, 1, u64::MAX),
-            ("global.max_seeds", self.max_seeds, 1, u64::MAX),
+            ("global.max_ids", self.max_ids, 1, u64::MAX),
             ("global.max_kinds", self.max_kinds, 1, u64::MAX),
             ("global.max_edges", self.max_edges, 1, u64::MAX),
             ("global.max_occurrences", self.max_occurrences, 1, u64::MAX),
-            (
-                "global.capabilities_ttl",
-                self.capabilities_ttl.milliseconds(),
-                GLOBAL_CAPABILITIES_TTL_MS_MIN,
-                GLOBAL_CAPABILITIES_TTL_MS_MAX,
-            ),
             (
                 "global.resolution_ttl",
                 self.resolution_ttl.milliseconds(),
@@ -846,11 +834,6 @@ pub fn declare_global_ranges(schema: &mut Schema) {
             "request_timeout",
             GLOBAL_REQUEST_TIMEOUT_MS_MIN,
             GLOBAL_REQUEST_TIMEOUT_MS_MAX,
-        ),
-        (
-            "capabilities_ttl",
-            GLOBAL_CAPABILITIES_TTL_MS_MIN,
-            GLOBAL_CAPABILITIES_TTL_MS_MAX,
         ),
         (
             "resolution_ttl",
@@ -4410,7 +4393,6 @@ mod tests {
         assert_eq!(global.request_timeout, Duration::from_millis(15_000));
         assert_eq!(global.attempts, 3);
         assert_eq!(global.max_in_flight, 4);
-        assert_eq!(global.capabilities_ttl, Duration::from_millis(900_000));
         assert_eq!(global.resolution_ttl, Duration::from_millis(900_000));
         assert_eq!(global.failure_ttl, Duration::from_millis(30_000));
 
@@ -4430,7 +4412,6 @@ mod tests {
                 "request_timeout": "5m",
                 "attempts": 1,
                 "max_in_flight": 32,
-                "capabilities_ttl": "1m",
                 "resolution_ttl": "24h",
                 "failure_ttl": "1s"
             }
@@ -4443,7 +4424,6 @@ mod tests {
         assert_eq!(configuration.global.request_timeout.milliseconds(), 300_000);
         assert_eq!(configuration.global.attempts, 1);
         assert_eq!(configuration.global.max_in_flight, 32);
-        assert_eq!(configuration.global.capabilities_ttl.milliseconds(), 60_000);
         assert_eq!(
             configuration.global.resolution_ttl.milliseconds(),
             86_400_000
@@ -4465,7 +4445,7 @@ mod tests {
         type BoundCase = (&'static str, u64, u64, fn(&mut GlobalConfiguration, u64));
 
         let mut configuration = WorkspaceConfiguration::default();
-        let cases: [BoundCase; 10] = [
+        let cases: [BoundCase; 9] = [
             (
                 "global.connect_timeout",
                 GLOBAL_CONNECT_TIMEOUT_MS_MIN,
@@ -4507,12 +4487,6 @@ mod tests {
                 GLOBAL_SOURCE_BYTES_MIN,
                 GLOBAL_SOURCE_BYTES_MAX,
                 |global, value| global.max_source = ByteSize::from_bytes(value),
-            ),
-            (
-                "global.capabilities_ttl",
-                GLOBAL_CACHE_TTL_MS_MIN,
-                GLOBAL_CACHE_TTL_MS_MAX,
-                |global, value| global.capabilities_ttl = Duration::from_millis(value),
             ),
             (
                 "global.resolution_ttl",
@@ -4574,7 +4548,6 @@ mod tests {
             "max_request",
             "max_response",
             "max_source",
-            "capabilities_ttl",
             "resolution_ttl",
             "failure_ttl",
         ] {
@@ -4601,10 +4574,6 @@ mod tests {
         assert_eq!(
             properties["request_timeout"]["rift:range"],
             json!({ "min": "1s", "max": "5m" })
-        );
-        assert_eq!(
-            properties["capabilities_ttl"]["rift:range"],
-            json!({ "min": "1m", "max": "1d" })
         );
         assert_eq!(
             properties["resolution_ttl"]["rift:range"],

@@ -12,8 +12,8 @@ use rift_history::Repository;
 use rift_index::repository_generation::RepositoryRead;
 use rift_index::{
     EdgeStore, FileDigest, FileRecord, IndexedFile, PathChange, PathChanges, ReadableSymbol,
-    SymbolMatch, WorkspaceContentCache, WorkspaceDigests, WorkspaceFingerprint, WorkspaceIndex,
-    WorkspaceIndexLimits, WorkspaceIndexPreparation, WorkspaceIndexWarning, WorkspaceSourcePolicy,
+    SymbolMatch, WorkspaceContentCache, WorkspaceDigests, WorkspaceIndex, WorkspaceIndexLimits,
+    WorkspaceIndexPreparation, WorkspaceIndexWarning, WorkspaceRevision, WorkspaceSourcePolicy,
 };
 use rift_protocol::configuration::HistoryConfiguration;
 use rift_protocol::dependencies::{
@@ -21,10 +21,10 @@ use rift_protocol::dependencies::{
 };
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
-    Digest, ExactKind, FacetsParams, FacetsResult, Language, PAGE_LIMIT_MAX, Pagination,
-    ProjectPath, ReadWarning, RevisionId, SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind,
-    SourceUnitId, Symbol, SymbolId, SymbolLookupHit, SymbolLookupParams, SymbolLookupResult,
-    TextRange,
+    Digest, ExactKind, FacetsParams, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath,
+    ReadWarning, RevisionId, SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind, SourceUnitId,
+    Symbol, SymbolFacets, SymbolId, SymbolLookupHit, SymbolLookupParams, SymbolLookupResult,
+    TextRange, TreeRevision,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_syntax::{ByteRange, SyntaxProvider, registry};
@@ -494,8 +494,14 @@ impl ReadService {
         self.index.file_state_digest(path)
     }
 
-    /// What this snapshot records at `path`, as a change set compares it: the digest of
-    /// the bytes it read, or the warning naming a file it left out before reading one.
+    /// The index this snapshot reads, which request-time captures compare the tree with.
+    #[must_use]
+    pub const fn workspace_index(&self) -> &WorkspaceIndex {
+        &self.index
+    }
+
+    /// What this snapshot records at `path`, as a change set compares it: the identity
+    /// key of the file it read, or the warning naming a file it left out before keying one.
     #[must_use]
     pub fn file_record(&self, path: &CoreProjectPath) -> Option<FileRecord> {
         self.index.record(path)
@@ -917,7 +923,7 @@ impl ReadService {
         policy: &str,
         bounds: rift_index::repository_generation::RepositoryLexicalBounds,
         refresh: bool,
-        changed: Option<(&WorkspaceFingerprint, &BTreeSet<CoreProjectPath>)>,
+        changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,
         base: (&SourceVisibility, usize),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, RiftError> {
@@ -944,7 +950,7 @@ impl ReadService {
             Option<&rayon::ThreadPool>,
         ),
         refresh: bool,
-        changed: Option<(&WorkspaceFingerprint, &BTreeSet<CoreProjectPath>)>,
+        changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,
         base: (&SourceVisibility, usize),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, RiftError> {
@@ -1189,10 +1195,10 @@ impl ReadService {
             .fail()
     }
 
-    /// Returns exact visible source identity captured by this service.
+    /// Returns the tree revision of the publication this service reads.
     #[must_use]
-    pub const fn workspace_fingerprint(&self) -> &WorkspaceFingerprint {
-        self.index.fingerprint()
+    pub const fn workspace_revision(&self) -> &WorkspaceRevision {
+        self.index.revision()
     }
 
     /// Whether this workspace was discovered inside a Git repository.
@@ -1201,10 +1207,9 @@ impl ReadService {
         self.index.has_git_repository()
     }
 
-    /// Returns the tree revision this service captured, in its
-    /// eight-hex-character wire form. A lexical population stamps this exact
-    /// string, and a search request compares its query-time lexical
-    /// revision against it, so the two never drift apart.
+    /// Returns the tree revision this service captured, `<origin>.<serial>`. A lexical
+    /// population stamps this exact string, and a search request compares its query-time
+    /// lexical revision against it, so the two never drift apart.
     #[must_use]
     pub fn tree_revision(&self) -> &str {
         self.revisions.wire_tree_revision()
@@ -1238,12 +1243,13 @@ impl ReadService {
         self.index.chunked_text_files()
     }
 
-    /// Reads every declaration of one symbol with its source and syntax structure.
+    /// Reads every declaration of one symbol with its source and syntax structure. A caller
+    /// reading several symbols reads each one on its own.
     ///
     /// # Errors
     /// Returns [`RiftError`] for an invalid symbol or revision, a `page` or `max_results` outside
-    /// its bounds, or an absent symbol.
-    pub fn facets(&self, params: &FacetsParams) -> Result<FacetsResult, RiftError> {
+    /// its bounds, an absent symbol, or a request naming more than one symbol.
+    pub fn facets(&self, params: &FacetsParams) -> Result<SymbolFacets, RiftError> {
         if params.registry.is_some() {
             return errors::server::read_invalid()
                 .field("registry")
@@ -1251,7 +1257,12 @@ impl ReadService {
                 .fail();
         }
         self.accept_revision(params.revision.as_ref())?;
-        let id = &params.symbol;
+        let [id] = params.symbol.as_slice() else {
+            return errors::server::read_invalid()
+                .field("symbol")
+                .violation("one read names one symbol")
+                .fail();
+        };
         let key = rift_core::SymbolId::new(id.as_str())?;
         accept_page(params.page)?;
         let limit =
@@ -1635,8 +1646,8 @@ fn facets_result(
     warnings: Vec<ReadWarning>,
     requested_page: u64,
     max_results: u64,
-) -> FacetsResult {
-    FacetsResult {
+) -> SymbolFacets {
+    SymbolFacets {
         symbol: page.symbol,
         declarations: page.declarations,
         pagination: Pagination::new(requested_page, max_results, page.total as u64),
@@ -1931,14 +1942,12 @@ pub(crate) fn symbol_id(
         .map(|identity| SymbolId(identity.as_str().to_owned())))
 }
 
-/// Tree revisions captured when one read service is built, at full SHA-256
-/// length: the `stale_index` comparison runs over the full digests, and only
-/// the truncated wire form reaches a warning.
+/// Tree revisions captured when one read service is built, `<origin>.<serial>` each.
 #[derive(Clone, Debug)]
 pub(crate) struct CapturedRevisions {
-    /// Full digest of the targeted tree when the read began.
+    /// Revision of the targeted tree when the read began.
     tree_revision: String,
-    /// Full digest of the tree the published index covers.
+    /// Revision of the tree the published index covers.
     index_tree_revision: String,
 }
 
@@ -1950,8 +1959,8 @@ impl CapturedRevisions {
         if self.index_tree_revision == self.tree_revision {
             return Vec::new();
         }
-        let index_tree_revision = wire_digest(&self.index_tree_revision);
-        let captured_tree_revision = wire_digest(&self.tree_revision);
+        let index_tree_revision = TreeRevision(self.index_tree_revision.clone());
+        let captured_tree_revision = TreeRevision(self.tree_revision.clone());
         let detail = format!(
             "the answer was computed from an index at tree revision {} that lags the \
              captured tree revision {}; resend the request after the server publishes a \
@@ -1965,17 +1974,16 @@ impl CapturedRevisions {
         }]
     }
 
-    /// The captured tree revision truncated to its wire form: the first
-    /// `DIGEST_WIRE_CHARS` lowercase hex characters.
+    /// The captured tree revision as it reaches the wire.
     pub(crate) fn wire_tree_revision(&self) -> &str {
-        &self.tree_revision[..DIGEST_WIRE_CHARS]
+        &self.tree_revision
     }
 
-    /// The published index's own tree revision, truncated to its wire form. Distinct from
-    /// [`Self::wire_tree_revision`], which truncates the tree revision a read captured at
-    /// request time - the two agree exactly when the index is not stale.
-    pub(crate) fn wire_index_tree_revision(&self) -> Digest {
-        wire_digest(&self.index_tree_revision)
+    /// The published index's own tree revision as it reaches the wire. Distinct from
+    /// [`Self::wire_tree_revision`], the tree revision a read captured at request time -
+    /// the two agree exactly when the index is not stale.
+    pub(crate) fn wire_index_tree_revision(&self) -> TreeRevision {
+        TreeRevision(self.index_tree_revision.clone())
     }
 }
 
@@ -2073,7 +2081,7 @@ pub(crate) mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
-    use rift_index::{LastCapture, capture_digests_with_languages};
+    use rift_index::{LastCapture, capture_changes_with_languages};
     use rift_protocol::configuration::{LanguageConfiguration, WorkspaceConfiguration};
     use rift_protocol::read::{
         FacetsParams, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
@@ -2486,17 +2494,17 @@ pub(crate) mod tests {
         Ok((directory, service))
     }
 
-    /// The content digests are the ones the build took from each file's bytes, so a
-    /// comparison against the lexical store's recorded digests reads no file again.
+    /// The content keys are the identity keys the build recorded for each file, so a
+    /// comparison against the lexical store's recorded keys reads no file again.
     #[test]
-    fn content_digests_answer_the_digest_of_each_indexed_files_bytes() -> TestResult {
-        let (directory, service) = fixture()?;
+    fn content_digests_answer_the_identity_key_of_each_indexed_file() -> TestResult {
+        let (_directory, service) = fixture()?;
         let path = rift_core::ProjectPath::new("src/lib.rs")?;
-        let bytes = fs::read(directory.path().join("src/lib.rs"))?;
         assert_eq!(
             service.content_digests().get(&path),
-            Some(rift_index::FileDigest::of(&bytes))
+            service.file_digest(&path)
         );
+        assert!(service.content_digests().get(&path).is_some());
         Ok(())
     }
 
@@ -2575,8 +2583,8 @@ pub(crate) mod tests {
         fs::write(directory.path().join("invalid.rs"), [0xff])?;
         let mut service = facets_service(directory.path(), &SourceVisibility::default())?;
         service.revisions = super::CapturedRevisions {
-            tree_revision: "bb".repeat(32),
-            index_tree_revision: "aa".repeat(32),
+            tree_revision: "bbbbbbbbbbbbbbbb.2".to_owned(),
+            index_tree_revision: "bbbbbbbbbbbbbbbb.1".to_owned(),
         };
 
         let matched = service.index().symbols("kept", 10)?[0];
@@ -2642,26 +2650,22 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The wire `Digest` truncates to eight characters, but the internal identity computation
-    /// it truncates from keeps its full sixty-four-character SHA-256: the `stale_index`
-    /// comparison and any future identity comparison work off the strong hash, not the short
-    /// wire witness.
+    /// The wire carries the tree revision whole, `<origin>.<serial>`: the `stale_index`
+    /// comparison and a pinned read compare the same string.
     #[test]
-    fn workspace_digest_keeps_its_full_hash_before_wire_truncation() -> TestResult {
+    fn workspace_revision_reaches_the_wire_whole() -> TestResult {
         let (_directory, service) = fixture()?;
         let full = service.index().tree_revision();
-        assert_eq!(full.len(), 64);
-        let wire = service.tree_revision();
-        assert_eq!(wire.len(), 8);
-        assert!(full.starts_with(wire));
+        assert_eq!(service.tree_revision(), full);
+        assert!(rift_protocol::revision::is_tree_revision(&full), "{full}");
         Ok(())
     }
 
-    /// Equal index and capture digests warn nothing: the answer's index covers the tree the
-    /// read captured.
+    /// Equal index and capture revisions warn nothing: the answer's index covers the tree
+    /// the read captured.
     #[test]
     fn captured_revisions_matching_digests_carry_no_warnings() {
-        let digest = "aa".repeat(32);
+        let digest = "aaaaaaaaaaaaaaaa.1".to_owned();
         let revisions = super::CapturedRevisions {
             tree_revision: digest.clone(),
             index_tree_revision: digest,
@@ -2674,19 +2678,22 @@ pub(crate) mod tests {
     #[test]
     fn captured_revisions_lagging_index_emits_stale_index_with_both_digests() -> TestResult {
         let revisions = super::CapturedRevisions {
-            tree_revision: "bb".repeat(32),
-            index_tree_revision: "aa".repeat(32),
+            tree_revision: "aaaaaaaaaaaaaaaa.2".to_owned(),
+            index_tree_revision: "aaaaaaaaaaaaaaaa.1".to_owned(),
         };
         let warnings = serde_json::to_value(revisions.warnings())?;
         assert_eq!(warnings.as_array().map(Vec::len), Some(1));
         let warning = &warnings[0];
         assert_eq!(warning["code"], json!("stale_index"));
-        assert_eq!(warning["index_tree_revision"], json!("aaaaaaaa"));
-        assert_eq!(warning["captured_tree_revision"], json!("bbbbbbbb"));
+        assert_eq!(warning["index_tree_revision"], json!("aaaaaaaaaaaaaaaa.1"));
+        assert_eq!(
+            warning["captured_tree_revision"],
+            json!("aaaaaaaaaaaaaaaa.2")
+        );
         let detail = warning["detail"].as_str().ok_or("detail must be prose")?;
         assert!(
-            detail.contains("aaaaaaaa") && detail.contains("bbbbbbbb"),
-            "the detail must state both wire digests: {detail}"
+            detail.contains("aaaaaaaaaaaaaaaa.1") && detail.contains("aaaaaaaaaaaaaaaa.2"),
+            "the detail must state both revisions: {detail}"
         );
         Ok(())
     }
@@ -4288,7 +4295,7 @@ pub(crate) mod tests {
         working.accept_revision(Some(&tree))?;
         working.accept_revision(None)?;
         let release = Revision::parse("rift://revision/cargo/crates.io/demo@1.0.0")?;
-        let moved = Revision::tree(&"0".repeat(64))?;
+        let moved = Revision::tree("0000000000000000.1")?;
         for (service, requested) in [
             (&working, &reference),
             (&working, &commit),
@@ -4842,20 +4849,45 @@ pub(crate) mod tests {
         Ok(modified)
     }
 
+    /// Every held text file's bytes, keyed by path: what two publications of one tree
+    /// share, whatever revision each answers for.
+    fn held_contents(index: &WorkspaceIndex) -> std::collections::BTreeMap<String, String> {
+        index
+            .text_files()
+            .map(|file| (file.path().as_str().to_owned(), file.content().to_owned()))
+            .collect()
+    }
+
+    /// Captures the tree against `published` reusing `last`, checks the capture against a
+    /// fresh one, and publishes what it found: the publication then holds what a cold
+    /// build of the tree holds.
     fn paired_capture(
         root: &Path,
-        last: &LastCapture,
+        (last, published): (&LastCapture, &mut WorkspaceIndex),
         git_status: &str,
         case: &str,
-    ) -> TestResult<(rift_index::WorkspaceDigests, LastCapture)> {
-        let (captured, next) = capture_digests_with_languages(
-            root,
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
-            last,
-        )?;
+    ) -> TestResult<(rift_index::TreeCapture, LastCapture)> {
+        let capture = |last: &LastCapture, published: &WorkspaceIndex| {
+            capture_changes_with_languages(
+                root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                (
+                    &TextFileInclusion::default(),
+                    &LanguageFileSelections::default(),
+                ),
+                published,
+                last,
+            )
+        };
+        let (captured, next) = capture(last, published)?;
+        let (fresh, _) = capture(&LastCapture::default(), published)?;
+        assert_eq!(
+            captured, fresh,
+            "incremental capture must match a fresh capture after {case}; \
+             Git status={git_status:?}"
+        );
+        *published = published.rebuilt(captured.changes())?;
         let cold = WorkspaceIndex::build(
             root,
             WorkspaceIndexLimits::default(),
@@ -4863,9 +4895,10 @@ pub(crate) mod tests {
             &TextFileInclusion::default(),
         )?;
         assert_eq!(
-            captured,
-            cold.digests(),
-            "incremental capture must match cold build after {case}; Git status={git_status:?}"
+            held_contents(published),
+            held_contents(&cold),
+            "the publication must hold what a cold build holds after {case}; \
+             Git status={git_status:?}"
         );
         Ok((captured, next))
     }
@@ -4893,7 +4926,7 @@ pub(crate) mod tests {
         root: &Path,
         global_config: &Path,
         source: &Path,
-        previous: &mut rift_index::WorkspaceDigests,
+        previous: &mut WorkspaceIndex,
         last: &mut LastCapture,
     ) -> TestResult {
         let same_size = fs::metadata(source)?.len();
@@ -4913,12 +4946,9 @@ pub(crate) mod tests {
             !ordinary_status.is_empty(),
             "ordinary edit must appear in Git status: {ordinary_status:?}"
         );
-        let (captured, next) = paired_capture(root, last, &ordinary_status, "ordinary edit")?;
-        assert_ne!(
-            captured, *previous,
-            "ordinary edit changes captured digests"
-        );
-        *previous = captured;
+        let (captured, next) =
+            paired_capture(root, (last, previous), &ordinary_status, "ordinary edit")?;
+        assert!(!captured.is_current(), "ordinary edit moves the capture");
         *last = next;
         rift_tracing::info!(
             component = "index",
@@ -4932,7 +4962,7 @@ pub(crate) mod tests {
         root: &Path,
         global_config: &Path,
         source: &Path,
-        previous: &mut rift_index::WorkspaceDigests,
+        previous: &mut WorkspaceIndex,
         last: &mut LastCapture,
     ) -> TestResult<SystemTime> {
         let racy_time = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
@@ -4963,13 +4993,16 @@ pub(crate) mod tests {
             fs::metadata(&index)?.modified()?,
             "source mtime equals index mtime before racy rewrite"
         );
-        let (baseline_capture, next) =
-            paired_capture(root, last, &racy_baseline, "racy control baseline")?;
-        assert_eq!(
-            baseline_capture, *previous,
+        let (baseline_capture, next) = paired_capture(
+            root,
+            (last, previous),
+            &racy_baseline,
+            "racy control baseline",
+        )?;
+        assert!(
+            baseline_capture.is_current(),
             "racy setup preserves file contents"
         );
-        *previous = baseline_capture;
         *last = next;
         Ok(racy_time)
     }
@@ -4979,7 +5012,7 @@ pub(crate) mod tests {
         global_config: &Path,
         source: &Path,
         racy_time: SystemTime,
-        previous: &mut rift_index::WorkspaceDigests,
+        previous: &mut WorkspaceIndex,
         last: &mut LastCapture,
     ) -> TestResult {
         let index = root.join(".git/index");
@@ -5008,9 +5041,9 @@ pub(crate) mod tests {
             !racy_status.is_empty(),
             "Git racy content check must report equal-stat rewrite: {racy_status:?}"
         );
-        let (captured, next) = paired_capture(root, last, &racy_status, "racy rewrite")?;
-        assert_ne!(captured, *previous, "racy rewrite changes captured digests");
-        *previous = captured;
+        let (captured, next) =
+            paired_capture(root, (last, previous), &racy_status, "racy rewrite")?;
+        assert!(!captured.is_current(), "racy rewrite moves the capture");
         *last = next;
         rift_tracing::info!(
             component = "index",
@@ -5025,7 +5058,7 @@ pub(crate) mod tests {
         global_config: &Path,
         source: &Path,
         old_time: SystemTime,
-        previous: &mut rift_index::WorkspaceDigests,
+        previous: &mut WorkspaceIndex,
         last: &mut LastCapture,
     ) -> TestResult {
         set_modified(source, old_time)?;
@@ -5045,12 +5078,11 @@ pub(crate) mod tests {
             "old-mtime baseline={old_baseline:?}"
         );
         let (baseline_capture, next) =
-            paired_capture(root, last, &old_baseline, "old-mtime baseline")?;
-        assert_eq!(
-            baseline_capture, *previous,
+            paired_capture(root, (last, previous), &old_baseline, "old-mtime baseline")?;
+        assert!(
+            baseline_capture.is_current(),
             "old-mtime setup preserves file contents"
         );
-        *previous = baseline_capture;
         *last = next;
         Ok(())
     }
@@ -5060,7 +5092,7 @@ pub(crate) mod tests {
         global_config: &Path,
         source: &Path,
         old_time: SystemTime,
-        previous: &mut rift_index::WorkspaceDigests,
+        previous: &mut WorkspaceIndex,
         last: &mut LastCapture,
     ) -> TestResult {
         let old_mtime_size = fs::metadata(source)?.len();
@@ -5079,12 +5111,16 @@ pub(crate) mod tests {
         )?;
         assert_eq!(fs::metadata(source)?.modified()?, old_time);
         assert_eq!(git_cached_modified(root, global_config)?, old_time);
-        let (captured, next) = paired_capture(root, last, &old_mtime_status, "restored old mtime")?;
-        assert_ne!(
-            captured, *previous,
-            "restored old-mtime rewrite changes captured digests"
+        let (captured, next) = paired_capture(
+            root,
+            (last, previous),
+            &old_mtime_status,
+            "restored old mtime",
+        )?;
+        assert!(
+            !captured.is_current(),
+            "restored old-mtime rewrite moves the capture"
         );
-        *previous = captured;
         *last = next;
         rift_tracing::info!(
             component = "index",
@@ -5136,15 +5172,15 @@ pub(crate) mod tests {
         root: &Path,
         global_config: &Path,
         source: &Path,
-        previous: &mut rift_index::WorkspaceDigests,
+        previous: &mut WorkspaceIndex,
         last: &mut LastCapture,
     ) -> TestResult {
-        let (baseline_capture, next) = paired_capture(root, last, "", "case-rename baseline")?;
-        assert_eq!(
-            baseline_capture, *previous,
+        let (baseline_capture, next) =
+            paired_capture(root, (last, previous), "", "case-rename baseline")?;
+        assert!(
+            baseline_capture.is_current(),
             "commit preserves capture contents"
         );
-        *previous = baseline_capture;
         *last = next;
         let temporary_name = root.join("temporary.rs");
         let case_name = root.join("Source.rs");
@@ -5156,11 +5192,9 @@ pub(crate) mod tests {
             &[],
             &["status", "--porcelain=v1", "--untracked-files=all"],
         )?;
-        let (captured, _) = paired_capture(root, last, &case_status, "case-only rename")?;
-        assert_ne!(
-            captured, *previous,
-            "case-only rename changes captured digests"
-        );
+        let (captured, _) =
+            paired_capture(root, (last, previous), &case_status, "case-only rename")?;
+        assert!(!captured.is_current(), "case-only rename moves the capture");
         rift_tracing::info!(
             component = "index",
             git_status = ?case_status,
@@ -5191,12 +5225,19 @@ pub(crate) mod tests {
             baseline_status.is_empty(),
             "initial Git status={baseline_status:?}"
         );
-        let (mut previous, mut last) = paired_capture(
+        let mut previous = WorkspaceIndex::build(
             &root,
-            &LastCapture::default(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )?;
+        let (initial, mut last) = paired_capture(
+            &root,
+            (&LastCapture::default(), &mut previous),
             &baseline_status,
             "initial capture",
         )?;
+        assert!(initial.is_current(), "{initial:?}");
 
         check_ordinary_git_edit(&root, &global_config, &source, &mut previous, &mut last)?;
         let racy_time =

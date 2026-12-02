@@ -889,6 +889,36 @@ fn wait_until_port_refuses(port: u16) -> TestResult {
     )
 }
 
+/// A proxy nothing listens on, which the loopback requests must never take.
+const DEAD_PROXY: &str = "http://127.0.0.1:9";
+
+#[test]
+fn a_proxy_variable_leaves_the_loopback_requests_direct() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let proxies = [
+        ("HTTP_PROXY", DEAD_PROXY),
+        ("HTTPS_PROXY", DEAD_PROXY),
+        ("ALL_PROXY", DEAD_PROXY),
+        ("http_proxy", DEAD_PROXY),
+    ];
+    let started = rift_with_variables(root, &["server", "start"], &proxies)?;
+    require_success(&started, "start under a proxy variable")?;
+    let (port, _) = listening_facts(&stdout_of(&started))?;
+    let stopped = rift_with_variables(root, &["server", "stop"], &proxies)?;
+    require_success(&stopped, "stop under a proxy variable")?;
+    assert!(
+        stdout_of(&stopped).contains("rift server stopped"),
+        "the stop request reached the server: {:?}",
+        stdout_of(&stopped)
+    );
+    wait_until_port_refuses(port)?;
+    failure_window.passed();
+    Ok(())
+}
+
 #[test]
 fn start_serves_stop_shuts_down_and_both_repeat_idempotently() -> TestResult {
     let directory = workspace()?;

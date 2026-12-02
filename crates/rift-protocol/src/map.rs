@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::configuration::{CONFIGURATION_PATTERNS_MAX, LANGUAGES_MAX};
 use crate::dependencies::PackageContextEntry;
-use crate::read::{Digest, ExactKind, Language, ProjectPath, ReadWarning, SymbolId};
+use crate::read::{Digest, ExactKind, Language, ProjectPath, ReadWarning, SymbolId, TreeRevision};
 use crate::schema;
 use crate::search::PathPattern;
 
@@ -48,8 +48,8 @@ pub const MAP_RECOMMENDATION_COMMAND_CHARS_MAX: usize = 8_192;
 #[serde(deny_unknown_fields)]
 #[schemars(transform = schema::declare_workspace_map_empty_defaults)]
 pub struct WorkspaceMap {
-    /// Digest of the indexed tree this map was computed from.
-    pub revision: Digest,
+    /// Tree revision of the publication this map was computed from.
+    pub revision: TreeRevision,
     /// Digest of the accepted configuration the language settings describe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configuration_revision: Option<Digest>,
@@ -261,7 +261,7 @@ mod tests {
 
     fn map() -> WorkspaceMap {
         WorkspaceMap {
-            revision: Digest("3f9a1c2e".to_owned()),
+            revision: TreeRevision("4e1b6c1ab5d6ddbd.1764460800000123".to_owned()),
             configuration_revision: None,
             languages: vec![MapLanguage::indexed(
                 Language::from_identity_segment("rust").expect("rust language"),
@@ -340,7 +340,10 @@ mod tests {
     fn workspace_map_serializes_its_effective_state() {
         let value = serde_json::to_value(map()).expect("workspace map serializes");
 
-        assert_eq!(value["revision"], json!("3f9a1c2e"));
+        assert_eq!(
+            value["revision"],
+            json!("4e1b6c1ab5d6ddbd.1764460800000123")
+        );
         assert_eq!(value["languages"][0]["language"], json!("rust"));
         assert_eq!(value["languages"][0]["files"], json!(214));
         assert_eq!(value["modules"][0]["path"], json!("crates"));
