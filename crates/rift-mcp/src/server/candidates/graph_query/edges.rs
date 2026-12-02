@@ -1289,8 +1289,10 @@ impl<'request> AdjacencyWalk<'request> {
             source: needs_source,
             providers: true,
         };
-        let seeds_max = usize::try_from(bounds.max_seeds).unwrap_or(usize::MAX);
-        for seeds in remote_seeds.chunks(seeds_max) {
+        let ids_max = usize::try_from(bounds.max_ids)
+            .unwrap_or(usize::MAX)
+            .min(rift_protocol::symbol_read::SYMBOL_IDS_MAX);
+        for seeds in distinct_seeds(remote_seeds).chunks(ids_max) {
             let remote = self.remote.as_ref().ok_or_else(coverage_failure)?;
             for seed in seeds {
                 self.acquired
@@ -1298,7 +1300,7 @@ impl<'request> AdjacencyWalk<'request> {
             }
             let request = EdgeSearchRequest {
                 edges: EdgeSelection {
-                    seeds: seeds.to_vec(),
+                    id: seed_ids(seeds)?,
                     direction: step.direction,
                     kinds: vec![step.kind],
                 },
@@ -1576,6 +1578,26 @@ pub(super) fn coverage_failure() -> RiftError {
     errors::server::search_coverage_unavailable()
         .operation("graph query adjacency")
         .error()
+}
+
+/// The distinct subjects of `seeds`, in first-seen order.
+fn distinct_seeds(seeds: &[SymbolId]) -> Vec<SymbolId> {
+    let mut distinct = BTreeSet::new();
+    seeds
+        .iter()
+        .filter(|seed| distinct.insert(*seed))
+        .cloned()
+        .collect()
+}
+
+/// `seeds` as one edge request's subject list.
+fn seed_ids(seeds: &[SymbolId]) -> Result<rift_protocol::symbol_read::SymbolIds, RiftError> {
+    rift_protocol::symbol_read::SymbolIds::new(seeds.to_vec()).map_err(|violation| {
+        errors::server::read_invalid()
+            .field("edges.id")
+            .violation(violation.to_string())
+            .error()
+    })
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ const SEED: &str = "rift://symbol/cargo/demo/rust/demo#entry";
 const TARGET: &str = "rift://symbol/cargo/demo/rust/demo#helper";
 
 pub(crate) fn request() -> EdgeSearchRequest {
-    serde_json::from_value(json!({"edges":{"seeds":[SEED],"direction":"out","kinds":["calls"]},"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]})).expect("strict request")
+    serde_json::from_value(json!({"edges":{"id":SEED,"direction":"out","kinds":["calls"]},"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]})).expect("strict request")
 }
 
 #[tokio::test]
@@ -330,7 +330,7 @@ async fn complete_empty_subject_is_authoritative_and_file_level_occurrence_survi
 fn edge_bounds() -> rift_protocol::edge_read::EdgeBounds {
     let configuration = rift_protocol::configuration::GlobalConfiguration::default();
     rift_protocol::edge_read::EdgeBounds {
-        max_seeds: configuration.max_seeds,
+        max_ids: configuration.max_ids,
         max_kinds: configuration.max_kinds,
         max_edges: configuration.max_edges,
         max_occurrences: configuration.max_occurrences,

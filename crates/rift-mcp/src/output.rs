@@ -14,7 +14,8 @@ use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock};
 use serde::Serialize;
 
 use crate::failure::{McpErrorExt as _, WireFailure as _};
-use render::{Render, text_of};
+pub(crate) use render::Render;
+use render::text_of;
 use text::TextError;
 
 pub(crate) use failure::ToolFailure;

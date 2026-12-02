@@ -220,7 +220,7 @@ async fn test_collection_config_and_environment_deliver_source_past_default_boun
     assert_eq!(config.max_source, 2 << 20);
     let client = GlobalClient::new(config).expect("environment client");
     let facets = client
-        .facets(&super::facets::facets_request())
+        .symbol_facets(&super::facets::facets_request())
         .await
         .expect("configured syntax element source");
     assert_eq!(

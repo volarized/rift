@@ -158,7 +158,7 @@ pub(super) fn qualify_hit(hit: &mut SearchHit, backend: &str) -> Result<(), Rift
 }
 
 pub(super) fn qualify_facets(
-    result: &mut rift_protocol::mcp_facets::FacetsResult,
+    result: &mut rift_protocol::mcp_facets::SymbolFacets,
     backend: &str,
 ) -> Result<(), RiftError> {
     qualify_id(&mut result.symbol, backend)?;

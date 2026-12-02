@@ -63,6 +63,7 @@ async fn local_symbol_ids_answer_reads_for_each_language() -> TestResult {
         let facets =
             call_retrying_acceptance(&client, tool_request("facets", &json!({"symbol": id})))
                 .await?;
+        let facets = &facets["symbols"][0];
         assert_eq!(facets["symbol"], id, "{facets}");
         assert_eq!(facets["pagination"]["total"], 1, "{facets}");
         let declarations = facets["declarations"].as_array().ok_or("declarations")?;

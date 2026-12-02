@@ -5,7 +5,7 @@ use rift_protocol::{
     identity::{Registry, SymbolIdentity, SymbolOwner},
     read::{Language, SourceKind, SourceLocationKind, SymbolId, SymbolOrigin},
     revision::{Revision, RevisionPoint},
-    symbol_read::{ExactSymbolParams, ExactSymbolResult},
+    symbol_read::{ExactSymbolParams, ExactSymbolResult, ExactSymbolsParams, ExactSymbolsResult},
 };
 
 use crate::{
@@ -14,7 +14,8 @@ use crate::{
 };
 
 impl GlobalClient {
-    /// Reads one canonical package or runtime symbol in its exact release and serving view.
+    /// Reads one canonical package or runtime symbol, or each of a list, in its exact release
+    /// and serving view, with one `/v1/symbols` request.
     ///
     /// # Errors
     ///
@@ -22,27 +23,42 @@ impl GlobalClient {
     /// is unavailable.
     pub async fn symbols(
         &self,
-        request: &ExactSymbolParams,
-    ) -> Result<ExactSymbolResult, RiftError> {
-        self.read_symbol(request, true).await
+        request: &ExactSymbolsParams,
+    ) -> Result<ExactSymbolsResult, RiftError> {
+        self.read_symbols(request, true).await
     }
 
-    /// Reads the symbol with its requested documentation when the API advertises it.
+    /// Reads one canonical package or runtime symbol: [`Self::symbols`] for a list of one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same request, response, and transport failures as [`Self::symbols`].
+    pub async fn symbol(
+        &self,
+        request: &ExactSymbolParams,
+    ) -> Result<ExactSymbolResult, RiftError> {
+        let answer = self.symbols(&request.clone().into()).await?;
+        answer.symbols.into_iter().next().ok_or_else(|| {
+            failure::response_invalid("symbols", "symbols", "field failed validation", None)
+        })
+    }
+
+    /// Reads the symbols with their requested documentation when the API advertises it.
     ///
     /// # Errors
     /// Returns the same request, response, and transport failures as [`Self::symbols`].
     pub async fn symbols_with_available_documentation(
         &self,
-        request: &ExactSymbolParams,
-    ) -> Result<ExactSymbolResult, RiftError> {
-        self.read_symbol(request, false).await
+        request: &ExactSymbolsParams,
+    ) -> Result<ExactSymbolsResult, RiftError> {
+        self.read_symbols(request, false).await
     }
 
-    async fn read_symbol(
+    async fn read_symbols(
         &self,
-        request: &ExactSymbolParams,
+        request: &ExactSymbolsParams,
         require_documentation: bool,
-    ) -> Result<ExactSymbolResult, RiftError> {
+    ) -> Result<ExactSymbolsResult, RiftError> {
         rift_tracing::traced!(component = "global", operation = "symbols", async {
             if !self.inner.enabled {
                 return Err(failure::configuration_invalid(
@@ -84,7 +100,7 @@ impl GlobalClient {
                 Ok(raw) => raw,
                 Err(error) => return self.observed(Err(error)).await,
             };
-            let response::Parsed { value, meta } = match response::exact_symbol(raw) {
+            let response::Parsed { value, meta } = match response::exact_symbols(raw) {
                 Ok(parsed) => parsed,
                 Err(error) => return self.observed(Err(error)).await,
             };
@@ -92,7 +108,12 @@ impl GlobalClient {
                 capabilities.bounds.source_bytes_max,
                 self.inner.config.max_source,
             );
-            if !valid_result(request, &value, source_bytes_max) {
+            let entries_valid =
+                value.symbols.len() == request.id.as_slice().len()
+                    && value.symbols.iter().zip(&request.id).all(|(entry, id)| {
+                        valid_result(&request.exact(id), entry, source_bytes_max)
+                    });
+            if !entries_valid {
                 return self
                     .observed(Err(failure::response_invalid(
                         "symbols",
@@ -108,13 +129,15 @@ impl GlobalClient {
     }
 }
 
-fn validate_request(request: &ExactSymbolParams) -> Result<(), RiftError> {
-    validate_release_selector(
-        &request.id,
-        "id",
-        request.registry.as_ref(),
-        request.revision.as_ref(),
-    )?;
+fn validate_request(request: &ExactSymbolsParams) -> Result<(), RiftError> {
+    for id in &request.id {
+        validate_release_selector(
+            id,
+            "id",
+            request.registry.as_ref(),
+            request.revision.as_ref(),
+        )?;
+    }
     if !(1..=rift_protocol::symbol_read::SYMBOL_MAX_RESULTS).contains(&request.max_results) {
         return Err(failure::request_invalid(
             "validate_request",

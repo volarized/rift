@@ -18,14 +18,15 @@ Parameters:
 
 ## facets
 
-Reads every declaration of `symbol` with its location, source, and syntax structure.
+Reads every declaration of `symbol`, or of each symbol of a list, with its location,
+source, and syntax structure. The answer holds one entry per symbol, in request order.
 The result includes each declaration's syntax tree.
 `page` selects declarations at the revision the answer names.
 Use `revision` to read a commit or release, or to pin the served working tree.
 
 Parameters:
 
-- `symbol` (required) - The symbol whose declarations the server reads.
+- `symbol` (required) - The symbol whose declarations the server reads, or a list of distinct symbols.
 - `registry` - Defining registry of a package symbol.
 - `max_results` - Results per page, at most 100.
 - `page` - The 1-based page to read.
