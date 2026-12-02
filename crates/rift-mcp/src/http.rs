@@ -48,6 +48,8 @@ pub(crate) const MCP_PATH: &str = api_path!("/mcp");
 pub(crate) const STOP_PATH: &str = api_path!("/stop");
 /// Path an authorized `GET` reads the server's work and memory through.
 pub(crate) const STATUS_PATH: &str = api_path!("/status");
+/// Room for the status document's fixed fields and their decimal u64 values.
+const STATUS_RESPONSE_BYTES_MAX: usize = 256;
 /// Header selecting one workspace behind a repository server.
 pub(crate) const WORKSPACE_ROOT_HEADER: &str = "x-rift-workspace-root";
 /// Bytes of entropy behind one minted bearer token.
@@ -1026,7 +1028,7 @@ pub async fn request_status(lock: &ServerLock) -> Option<rift_protocol::lock::Se
         .timeout(STOP_REQUEST_TIMEOUT)
         .build()
         .ok()?;
-    let response = client
+    let mut response = client
         .get(format!("http://127.0.0.1:{}{STATUS_PATH}", lock.port))
         .bearer_auth(&lock.token)
         .send()
@@ -1034,7 +1036,19 @@ pub async fn request_status(lock: &ServerLock) -> Option<rift_protocol::lock::Se
         .ok()?
         .error_for_status()
         .ok()?;
-    let body = response.bytes().await.ok()?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > STATUS_RESPONSE_BYTES_MAX as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > STATUS_RESPONSE_BYTES_MAX - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
     serde_json::from_slice(&body).ok()
 }
 
@@ -2160,6 +2174,63 @@ mod tests {
             idle.idle_deadline(Duration::from_secs(5)) > before,
             "any other request moves the deadline"
         );
+    }
+
+    #[tokio::test]
+    async fn status_refuses_a_document_that_exceeds_its_byte_bound() {
+        let status = rift_protocol::lock::ServerStatus {
+            tasks: rift_protocol::lock::ServerTasks {
+                running: 0,
+                idle: 4,
+            },
+            memory_bytes: Some(81_400_000),
+        };
+        let mut bytes = serde_json::to_vec(&status).expect("status");
+        assert!(bytes.len() < super::STATUS_RESPONSE_BYTES_MAX);
+        bytes.resize(super::STATUS_RESPONSE_BYTES_MAX + 1, b' ');
+        assert_eq!(
+            serde_json::from_slice::<rift_protocol::lock::ServerStatus>(&bytes).expect("padding"),
+            status
+        );
+
+        for send_length in [true, false] {
+            let body = bytes.clone();
+            let router = axum::Router::new().route(
+                STATUS_PATH,
+                axum::routing::get(move || {
+                    let reply = if send_length {
+                        axum::body::Body::from(body)
+                    } else {
+                        let chunks = body
+                            .chunks(128)
+                            .map(|part| Ok::<_, std::io::Error>(part.to_vec()))
+                            .collect::<Vec<_>>();
+                        axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+                    };
+                    std::future::ready(reply)
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("listener");
+            let port = listener.local_addr().expect("address").port();
+            let serving = tokio::spawn(async { axum::serve(listener, router).await });
+            let lock = ServerLock {
+                port,
+                token: "a".repeat(SERVER_TOKEN_LENGTH),
+                pid: std::process::id(),
+                identity: ProductIdentity {
+                    version: "0.0.109".to_owned(),
+                    schema_digest: "0".repeat(64),
+                },
+                server: None,
+                root: None,
+                owner: None,
+            };
+            assert_eq!(super::request_status(&lock).await, None);
+            serving.abort();
+            assert!(serving.await.expect_err("serve aborted").is_cancelled());
+        }
     }
 
     #[tokio::test(start_paused = true)]

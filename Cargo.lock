@@ -5030,6 +5030,7 @@ dependencies = [
  "getrandom 0.4.3",
  "jiff 0.2.43",
  "jsonschema",
+ "nix 0.32.0",
  "notify",
  "oxrdf",
  "percent-encoding",

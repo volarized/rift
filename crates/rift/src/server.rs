@@ -146,7 +146,7 @@ pub(super) enum ServerCommand {
     },
     /// Stop this workspace's server, then start a fresh detached one.
     Restart,
-    /// List every rift server running on this machine.
+    /// List running rift servers registered under the home folder.
     List,
     /// Report whether this workspace's server is serving.
     Status {

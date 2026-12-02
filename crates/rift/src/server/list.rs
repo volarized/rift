@@ -1,13 +1,12 @@
-//! `rift server list`: every rift server running on the machine, from the registrations each
-//! server keeps in `~/.rift/servers/` while it serves.
+//! `rift server list`: running rift servers registered in `~/.rift/servers/`.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rift_mcp::ServerPresence;
-use rift_protocol::lock::{
-    SERVER_LOCK_FILE_NAME, SERVER_REGISTRY_DIRECTORY, ServerLock, ServerRegistration, ServerTasks,
+use rift_mcp::{
+    RegisteredServer, ServerPresence, probe_registered_server, read_server_registration,
 };
+use rift_protocol::lock::{SERVER_REGISTRY_DIRECTORY, ServerLock, ServerRegistration, ServerTasks};
 
 use crate::style::{Glyph, OutputStyle, Report, Role, StatusLine, Table, size};
 
@@ -16,6 +15,10 @@ const DISK_WALK_ENTRIES_MAX: usize = 1_000_000;
 
 /// Bound on one listing: every server's probe, status request, and disk walk.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Room for a registration and staged document per port, plus old entries.
+const REGISTRY_ENTRIES_MAX: usize = 4 * u16::MAX as usize;
+/// Most servers queried together, each with at most one filesystem worker.
+const CONCURRENT_QUERIES_MAX: usize = 16;
 
 /// The folder below `.rift` holding the worktrees Rift checks out.
 const WORKTREES_FOLDER: &str = "worktrees";
@@ -45,7 +48,9 @@ impl Drop for Registered {
 pub(super) fn register(root: &Path, lock: &Path, repository: bool) -> Option<Registered> {
     let home = std::env::home_dir().filter(|home| !home.as_os_str().is_empty())?;
     let lock = lock.canonicalize().ok()?;
-    let document: ServerLock = serde_json::from_slice(&std::fs::read(&lock).ok()?).ok()?;
+    let ServerPresence::Serving(document) = rift_mcp::probe_state_directory(lock.parent()?) else {
+        return None;
+    };
     let root = root.canonicalize().ok()?;
     let registration = ServerRegistration {
         pid: document.pid,
@@ -59,9 +64,9 @@ pub(super) fn register(root: &Path, lock: &Path, repository: bool) -> Option<Reg
     let directory = registry_directory(&home);
     std::fs::create_dir_all(&directory).ok()?;
     let path = directory.join(format!("{}.json", registration.pid));
-    let staged = directory.join(format!(".{}.json", registration.pid));
-    std::fs::write(&staged, serde_json::to_vec(&registration).ok()?).ok()?;
-    std::fs::rename(&staged, &path).ok()?;
+    let mut staged = tempfile::NamedTempFile::new_in(&directory).ok()?;
+    serde_json::to_writer(&mut staged, &registration).ok()?;
+    staged.persist(&path).ok()?;
     Some(Registered { path })
 }
 
@@ -110,33 +115,57 @@ pub(crate) enum Listing {
     NoHomeFolder,
 }
 
-/// Lists the servers the registry below `home` names that still serve. Every server is
-/// queried at once, all within [`LIST_TIMEOUT`]; a registration whose process is gone is
-/// removed, and one whose server does not answer a probe is left for a later listing.
+/// Lists the servers the registry below `home` names that still serve. The scan and
+/// queries share [`LIST_TIMEOUT`]. A registration is removed if its process is gone or its
+/// lock names another server. An unanswered probe leaves it in place.
 pub(super) async fn list(home: Option<&Path>) -> Listing {
     let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
         return Listing::NoHomeFolder;
     };
     let directory = registry_directory(home);
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return Listing::Servers(Vec::new());
-    };
     let deadline = Instant::now() + LIST_TIMEOUT;
+    let scan = directory.clone();
+    let mut pids = read_before(deadline, move || registration_pids(&scan, deadline))
+        .await
+        .unwrap_or_default()
+        .into_iter();
     let mut queries = tokio::task::JoinSet::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Some(pid) = registration_pid(&path) {
-            queries.spawn(listed(path, pid, deadline));
-        }
+    let query = |pid| listed(directory.join(format!("{pid}.json")), pid, deadline);
+    for pid in pids.by_ref().take(CONCURRENT_QUERIES_MAX) {
+        queries.spawn(query(pid));
     }
     let mut servers = Vec::new();
     while let Some(joined) = queries.join_next().await {
         if let Ok(Some(server)) = joined {
             servers.push(server);
         }
+        if Instant::now() < deadline
+            && let Some(pid) = pids.next()
+        {
+            queries.spawn(query(pid));
+        }
     }
     servers.sort_by(|left, right| left.path.cmp(&right.path));
     Listing::Servers(servers)
+}
+
+/// Reads at most [`REGISTRY_ENTRIES_MAX`] directory entries to find candidate registrations.
+fn registration_pids(directory: &Path, deadline: Instant) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in entries.take(REGISTRY_ENTRIES_MAX) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Ok(entry) = entry
+            && let Some(pid) = registration_pid(Path::new(&entry.file_name()))
+        {
+            pids.push(pid);
+        }
+    }
+    pids
 }
 
 /// The pid a registration's file name `<pid>.json` records; `None` for any other file,
@@ -145,41 +174,47 @@ fn registration_pid(path: &Path) -> Option<u32> {
     if path.extension()? != "json" {
         return None;
     }
-    path.file_stem()?.to_str()?.parse().ok()
+    let stem = path.file_stem()?.to_str()?;
+    let pid: u32 = stem.parse().ok()?;
+    (pid > 0 && stem == pid.to_string()).then_some(pid)
+}
+
+/// Runs a filesystem read outside the async runtime. A timed-out read can still be in the
+/// OS, so the CLI must be able to leave without joining its thread. The scan uses one
+/// worker and the queries use at most [`CONCURRENT_QUERIES_MAX`] at a time.
+async fn read_before<T: Send + 'static>(
+    deadline: Instant,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = send.send(read());
+        })
+        .ok()?;
+    tokio::time::timeout_at(deadline.into(), receive)
+        .await
+        .ok()?
+        .ok()
 }
 
 /// The server the registration at `path` names, while it serves, with its status and disk
 /// size as far as they arrive before `deadline`.
 async fn listed(path: PathBuf, pid: u32, deadline: Instant) -> Option<ListedServer> {
-    let read = path.clone();
-    let probe = tokio::task::spawn_blocking(move || {
-        let registration = std::fs::read(&read)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<ServerRegistration>(&bytes).ok())
-            .filter(|registration| registration.pid == pid);
-        let lock = registration.as_ref().and_then(serving);
-        let gone = lock.is_none() && super::process_gone(pid);
-        (registration, lock, gone)
-    });
-    let Ok(Ok((registration, lock, gone))) = tokio::time::timeout_at(deadline.into(), probe).await
-    else {
-        return None;
-    };
-    if gone {
-        // The process that wrote the registration ended without removing it.
-        let _ = std::fs::remove_file(&path);
-    }
-    let (registration, lock) = (registration?, lock?);
+    let (registration, lock) =
+        read_before(deadline, move || current_registration(&path, pid, deadline)).await??;
     let state_paths = registration.state_paths.clone();
-    let disk = tokio::task::spawn_blocking(move || {
-        state_paths
-            .iter()
-            .map(|path| folder_bytes(path, deadline))
-            .sum::<Option<u64>>()
+    let disk = read_before(deadline, move || {
+        state_paths.iter().try_fold(0_u64, |bytes, path| {
+            bytes.checked_add(folder_bytes(path, deadline)?)
+        })
     });
     let (status, disk) = tokio::join!(
         tokio::time::timeout_at(deadline.into(), rift_mcp::request_status(&lock)),
-        tokio::time::timeout_at(deadline.into(), disk),
+        disk,
     );
     let status = status.ok().flatten();
     Some(ListedServer {
@@ -190,25 +225,32 @@ async fn listed(path: PathBuf, pid: u32, deadline: Instant) -> Option<ListedServ
         version: registration.identity.version,
         tasks: status.map(|status| status.tasks),
         memory_bytes: status.and_then(|status| status.memory_bytes),
-        disk_bytes: disk.ok().and_then(Result::ok).flatten(),
+        disk_bytes: disk.flatten(),
         state_paths: registration.state_paths,
     })
 }
 
-/// The lock of the server `registration` names, while a probe finds it serving with the
-/// same pid and port.
-fn serving(registration: &ServerRegistration) -> Option<ServerLock> {
-    if registration.lock.file_name()? != SERVER_LOCK_FILE_NAME {
-        return None;
+/// Reads the registration and its lock, removing the entry when its server is gone.
+fn current_registration(
+    path: &Path,
+    pid: u32,
+    deadline: Instant,
+) -> Option<(ServerRegistration, Box<ServerLock>)> {
+    let registration = read_server_registration(path);
+    let presence = registration
+        .as_ref()
+        .filter(|registration| registration.pid == pid)
+        .map_or(RegisteredServer::Unconfirmed, probe_registered_server);
+    let stale = match presence {
+        RegisteredServer::Serving(lock) => return Some((registration?, lock)),
+        RegisteredServer::Changed => true,
+        RegisteredServer::Unconfirmed => super::process_gone(pid),
+    };
+    // The registry can change while the lock is read. Check the record again before removal.
+    if stale && Instant::now() < deadline && read_server_registration(path) == registration {
+        let _ = std::fs::remove_file(path);
     }
-    match rift_mcp::probe_state_directory(registration.lock.parent()?) {
-        ServerPresence::Serving(lock)
-            if lock.pid == registration.pid && lock.port == registration.port =>
-        {
-            Some(*lock)
-        }
-        _ => None,
-    }
+    None
 }
 
 /// The summed size of the files below `folder`, symbolic links not followed and the
@@ -293,7 +335,7 @@ impl Listing {
             }
             Self::Servers(servers) if servers.is_empty() => {
                 return vec![
-                    StatusLine::new(Glyph::Idle).text("no rift server is running on this machine"),
+                    StatusLine::new(Glyph::Idle).text("no registered rift server is running"),
                 ];
             }
             Self::Servers(servers) => servers,
@@ -400,9 +442,9 @@ impl Report for Listing {
 
 #[cfg(test)]
 mod tests {
-    use super::{ListedServer, Listing, folder_bytes, list, registration_pid, shown};
+    use super::{ListedServer, Listing, folder_bytes, list, read_before, registration_pid, shown};
     use crate::style::{OutputStyle, Report as _};
-    use rift_protocol::lock::ServerTasks;
+    use rift_protocol::lock::{SERVER_TOKEN_LENGTH, ServerLock, ServerTasks};
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -470,11 +512,76 @@ mod tests {
         assert!(staged.exists(), "a staged registration is never read");
     }
 
+    #[tokio::test]
+    async fn a_live_pid_does_not_keep_a_registration_whose_lock_changed() {
+        let home = tempfile::tempdir().expect("home");
+        let directory = super::registry_directory(home.path());
+        std::fs::create_dir_all(&directory).expect("registry");
+        let pid = std::process::id();
+        let entry = directory.join(format!("{pid}.json"));
+        let registration = registration(home.path(), pid);
+        std::fs::write(&entry, serde_json::to_vec(&registration).expect("document"))
+            .expect("registration");
+        let lock = ServerLock {
+            pid,
+            port: registration.port + 1,
+            token: "a".repeat(SERVER_TOKEN_LENGTH),
+            identity: registration.identity,
+            server: None,
+            root: None,
+            owner: None,
+        };
+        std::fs::create_dir_all(registration.lock.parent().expect("lock directory"))
+            .expect("state directory");
+        std::fs::write(registration.lock, serde_json::to_vec(&lock).expect("lock"))
+            .expect("lock document");
+
+        assert_eq!(list(Some(home.path())).await, Listing::Servers(Vec::new()));
+        assert!(
+            !entry.exists(),
+            "a lock that names a different port is stale"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_file_read_does_not_keep_the_runtime_alive() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("runtime");
+        let (worker_started, started) = tokio::sync::oneshot::channel();
+        let (release, worker_blocked) = std::sync::mpsc::channel();
+        let (worker_done, done) = std::sync::mpsc::channel();
+
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let read = read_before(deadline, move || {
+                worker_started.send(()).expect("started");
+                let result = worker_blocked.recv_timeout(Duration::from_secs(5));
+                let _ = worker_done.send(result);
+            });
+            let (answer, started) = tokio::join!(read, started);
+            started.expect("the read started");
+            assert_eq!(answer, None);
+        });
+        drop(runtime);
+
+        release
+            .send(())
+            .expect("runtime left while the read was blocked");
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("read closed")
+            .expect("read released");
+    }
+
     #[test]
     fn only_pid_named_registrations_are_read() {
         assert_eq!(registration_pid(Path::new("/r/42.json")), Some(42));
         assert_eq!(registration_pid(Path::new("/r/.42.json")), None);
         assert_eq!(registration_pid(Path::new("/r/42.tmp")), None);
+        assert_eq!(registration_pid(Path::new("/r/042.json")), None);
+        assert_eq!(registration_pid(Path::new("/r/0.json")), None);
     }
 
     #[test]
