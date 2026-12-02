@@ -9372,6 +9372,46 @@ done
         Ok((directory, assembled))
     }
 
+    /// Waits until a marker under `.rift` is newer than `root` and every entry in it, so the
+    /// startup capture can prove each fixture file old and a later capture reuse its digests.
+    fn settle_capture_clock(root: &std::path::Path) -> TestResult {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        let state = root.join(".rift");
+        fs::create_dir_all(&state)?;
+        let mut paths = vec![root.to_path_buf()];
+        for entry in fs::read_dir(root)? {
+            let path = entry?.path();
+            if path != state {
+                paths.push(path);
+            }
+        }
+        let marker = state.join("capture-clock");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            fs::write(&marker, "timestamp probe")?;
+            let probe = fs::metadata(&marker)?;
+            let mut settled = true;
+            for path in &paths {
+                let metadata = fs::metadata(path)?;
+                #[cfg(unix)]
+                let old_status =
+                    (metadata.ctime(), metadata.ctime_nsec()) < (probe.ctime(), probe.ctime_nsec());
+                #[cfg(not(unix))]
+                let old_status = true;
+                settled &= metadata.modified()? < probe.modified()? && old_status;
+            }
+            if settled {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("filesystem timestamps did not advance beyond the fixture".into());
+            }
+            std::thread::yield_now();
+        }
+    }
+
     /// Whether the server's last capture lets the next one reuse its selection and digests.
     fn reuses_unchanged_paths(server: &RiftMcp) -> bool {
         server
@@ -9388,6 +9428,7 @@ done
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         captured_rust_traversal_metadata(directory.path())?;
         super::hermetic_workspace(directory.path(), "")?;
+        settle_capture_clock(directory.path())?;
         let assembled = Box::pin(unsupervised_server(directory.path())).await?;
         let server = &assembled.server;
         let current = current_publication(server).await;
@@ -9408,7 +9449,18 @@ done
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(|(_, capture)| Arc::clone(capture));
-        assert_eq!(offered.is_some(), independent.reuses_unchanged_paths());
+        if !independent.reuses_unchanged_paths() {
+            assert!(
+                offered.is_none(),
+                "a capture without a boundary is never offered"
+            );
+            eprintln!(
+                "skipped: {} has no verified status change time, so no capture can be reused",
+                directory.path().display()
+            );
+            return Ok(());
+        }
+        let offered = offered.ok_or("the complete startup capture is offered")?;
 
         let id = captured_traversal_seed(&current.reads, "beacon")?;
         let params: rift_protocol::mcp_symbol::GetSymbolParams =
@@ -9450,9 +9502,12 @@ done
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(recorded.selection.is_some());
-            if let Some(offered) = offered {
-                assert!(!Arc::ptr_eq(&recorded.files, &offered));
-            }
+            assert!(!Arc::ptr_eq(&recorded.files, &offered));
+            assert_eq!(
+                recorded.files.read_paths(),
+                0,
+                "the first read checks the offered selection and reads no file again"
+            );
         }
         let repeated = read().await?.0;
         assert_eq!(
