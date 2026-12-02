@@ -458,8 +458,8 @@ fn adjacency(
     } else {
         (subject, object)
     };
-    let incoming = symbol(target).map(|seed| (seed, TraversalDirection::Incoming));
-    let outgoing = symbol(source).map(|seed| (seed, TraversalDirection::Outgoing));
+    let incoming = symbol(target).map(|seed| (seed, TraversalDirection::In));
+    let outgoing = symbol(source).map(|seed| (seed, TraversalDirection::Out));
     let (seed, direction) = match kind {
         EdgeKind::References => incoming.or(outgoing)?,
         _ => outgoing.or(incoming)?,
@@ -485,8 +485,8 @@ fn adjacency_patterns(triples: &[&TriplePattern]) -> Option<AdjacencySelection> 
         return None;
     }
     let directions = match kind {
-        EdgeKind::References => [TraversalDirection::Incoming, TraversalDirection::Outgoing],
-        _ => [TraversalDirection::Outgoing, TraversalDirection::Incoming],
+        EdgeKind::References => [TraversalDirection::In, TraversalDirection::Out],
+        _ => [TraversalDirection::Out, TraversalDirection::In],
     };
     let depth = u32::try_from(triples.len()).ok()?;
     for direction in directions {
@@ -498,8 +498,8 @@ fn adjacency_patterns(triples: &[&TriplePattern]) -> Option<AdjacencySelection> 
         }
         type Endpoint = fn(&TriplePattern) -> &TermPattern;
         let (start, end): (Endpoint, Endpoint) = match direction {
-            TraversalDirection::Outgoing => (subject, object),
-            TraversalDirection::Incoming => (object, subject),
+            TraversalDirection::Out => (subject, object),
+            TraversalDirection::In => (object, subject),
         };
         for edge in triples {
             let mut current = start(edge);
@@ -551,13 +551,13 @@ fn layered_adjacency(seed: SymbolId, steps: Vec<AdjacencyStep>) -> Option<Adjace
 
 fn opposite(direction: TraversalDirection) -> TraversalDirection {
     match direction {
-        TraversalDirection::Incoming => TraversalDirection::Outgoing,
-        TraversalDirection::Outgoing => TraversalDirection::Incoming,
+        TraversalDirection::In => TraversalDirection::Out,
+        TraversalDirection::Out => TraversalDirection::In,
     }
 }
 
 fn fixed_path(path: &PropertyPathExpression) -> Option<Vec<AdjacencyStep>> {
-    let mut pending = vec![(path, TraversalDirection::Outgoing)];
+    let mut pending = vec![(path, TraversalDirection::Out)];
     let mut steps = Vec::new();
     while let Some((path, direction)) = pending.pop() {
         match path {
@@ -567,7 +567,7 @@ fn fixed_path(path: &PropertyPathExpression) -> Option<Vec<AdjacencyStep>> {
             }
             PropertyPathExpression::Inv(path) => pending.push((path, opposite(direction))),
             PropertyPathExpression::Seq(left, right) => {
-                let (start, end) = if direction == TraversalDirection::Outgoing {
+                let (start, end) = if direction == TraversalDirection::Out {
                     (left, right)
                 } else {
                     (right, left)
@@ -599,7 +599,7 @@ fn layered_patterns(triples: &[&TriplePattern]) -> Option<AdjacencySelection> {
                         index,
                         &edge.object,
                         AdjacencyStep {
-                            direction: TraversalDirection::Outgoing,
+                            direction: TraversalDirection::Out,
                             kind,
                         },
                     ))
@@ -608,7 +608,7 @@ fn layered_patterns(triples: &[&TriplePattern]) -> Option<AdjacencySelection> {
                         index,
                         &edge.subject,
                         AdjacencyStep {
-                            direction: TraversalDirection::Incoming,
+                            direction: TraversalDirection::In,
                             kind,
                         },
                     ))
@@ -698,7 +698,7 @@ fn usage_selection(
     Some(AdjacencySelection {
         seed,
         first_step: AdjacencyStep {
-            direction: TraversalDirection::Incoming,
+            direction: TraversalDirection::In,
             kind,
         },
         steps: Vec::new(),

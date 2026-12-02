@@ -9,7 +9,8 @@ use rift_protocol::query::{QueryLanguage, QueryParams};
 use serde_json::Value;
 use workspace_client::query::{iri, literal, rows};
 use workspace_client::{
-    ServedWorkspace, TestResult, captured_seed, query_after_population, served_workspace,
+    ServedWorkspace, TestResult, captured_seed, populated_answer, query_after_population,
+    served_workspace,
 };
 
 const RUST_PATH: &str = "src/lib.rs";
@@ -39,6 +40,16 @@ const JAVASCRIPT_PATH: &str = "flow.mjs";
 const JAVASCRIPT_SOURCE: &str = r#"
 export function entry() { middle(); middle(); }
 function middle() { finish("zebraquartz"); }
+function finish(value) { return value; }
+"#;
+
+/// Three call paths join `entry` to `finish`, two of them through a step the seed ranks.
+const BRANCHING_SOURCE: &str = r#"
+export function entry() { left(); right(); }
+function left() { middle(); }
+function right() { middle(); shortcut(); }
+function middle() { finish("zebraquartz"); }
+function shortcut() { finish("zebraquartz"); }
 function finish(value) { return value; }
 "#;
 
@@ -137,6 +148,82 @@ async fn static_javascript_finds_a_path_around_the_ranked_middle_step() -> TestR
     assert_steps(&sliced, &[(1, middle.as_str())])?;
     assert_javascript_evidence(&client).await?;
     assert_repeated_flow_service_join(&client).await?;
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// The `flows` tool answers, for a reachable pair, the paths `SERVICE :flows` finds through
+/// that pair, cut to the steps between it: the two read the same call edges with the same
+/// discovery. They differ only in seeds: the service seeds the ranked hits of its query, the
+/// tool the pair itself, so a path the service's bounds cut before it reaches the pair can
+/// still be one the tool answers.
+#[tokio::test]
+async fn flows_tool_answers_the_service_paths_through_a_pair() -> TestResult {
+    let files = [(JAVASCRIPT_PATH, BRANCHING_SOURCE)];
+    let (_fixture, client, task) = served_workspace(&files, None).await?;
+    let entry = captured_seed(&client, "entry", JAVASCRIPT_PATH).await?;
+    let finish = captured_seed(&client, "finish", JAVASCRIPT_PATH).await?;
+    let mut service = sparql(format!(
+        "SELECT ?flow ?index ?symbol {{
+           SERVICE :flows {{
+             ?flow :query '{SEED}'; :max_results 32; :steps ?step .
+             ?step :index ?index; :value ?symbol
+           }}
+         }} ORDER BY ?flow ?index"
+    ));
+    service.max_results = 200;
+    let service = query_after_population(&client, &service).await?;
+    let mut paths = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for row in rows(&service)? {
+        paths
+            .entry(row["flow"].to_string())
+            .or_default()
+            .push(iri(row, "symbol")?.to_owned());
+    }
+    let mut expected = std::collections::BTreeSet::new();
+    for steps in paths.values() {
+        if let Some(start) = steps.iter().position(|step| *step == entry)
+            && let Some(end) = steps[start..].iter().position(|step| *step == finish)
+        {
+            expected.insert(steps[start..=start + end].to_vec());
+        }
+    }
+    let (answer, _warnings) = populated_answer(
+        &client,
+        "flows",
+        &serde_json::json!({ "from": entry, "to": finish, "max_results": 32 }),
+    )
+    .await?;
+    let flows = answer["flows"]
+        .as_array()
+        .ok_or("the answer lists flows")?
+        .iter()
+        .map(|flow| serde_json::from_value::<Vec<String>>(flow["steps"].clone()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(flows.len(), 3, "three paths join the pair: {answer}");
+    assert!(
+        flows.windows(2).all(|pair| pair[0].len() <= pair[1].len()),
+        "shortest first: {answer}"
+    );
+    assert_eq!(
+        flows.into_iter().collect::<std::collections::BTreeSet<_>>(),
+        expected,
+        "service rows: {service}"
+    );
+    for max_results in [0, 33] {
+        let refused = client
+            .call_tool(workspace_client::tool_request(
+                "flows",
+                &serde_json::json!({ "from": entry, "to": finish, "max_results": max_results }),
+            ))
+            .await?;
+        assert_eq!(refused.is_error, Some(true), "{max_results}: {refused:?}");
+        assert!(
+            format!("{refused:?}").contains("max_results"),
+            "{refused:?}"
+        );
+    }
     client.cancel().await?;
     task.await?;
     Ok(())

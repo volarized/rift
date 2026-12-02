@@ -286,7 +286,7 @@ mod tests {
             component = "mcp",
             operation = "tools/call",
             request_id = 18,
-            tool = "get_symbol"
+            tool = "symbols"
         );
         request.in_scope(|| {
             crate::traced!(component = "index", operation = "fingerprint.discover", {
@@ -322,7 +322,7 @@ mod tests {
     fn a_request_prints_its_context_on_every_line_and_its_closes() {
         let text = printed(request_with_index_operation).text();
 
-        let context = "component=mcp operation=tools/call req=18 tool=get_symbol";
+        let context = "component=mcp operation=tools/call req=18 tool=symbols";
         let nested = format!(
             "↳ {:<24} {:<40} ",
             "fingerprint.discover", "component=index operation=fingerprint.discover"

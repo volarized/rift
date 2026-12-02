@@ -19,9 +19,10 @@ After creating a named profile, reconnect MCP to use its `local:name` scope. Pro
 | --- | --- |
 | The target is unknown. | `search` |
 | Every match of a regex in the project's text is needed. | `search` (with `:pattern` in `SERVICE :search`) |
-| The exact symbol ID is known. | `get_symbol` |
-| A package or runtime declaration is needed. | `search` (with `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol ID with `get_symbol`) |
-| A package version the project does not use, or a package it lacks, is needed. | `search` (with `:packages` and `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol ID with `get_symbol`, naming the hit's release as `revision`) |
+| The exact symbol ID is known. | `symbols` |
+| A package or runtime declaration is needed. | `search` (with `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol ID with `symbols`) |
+| A package version the project does not use, or a package it lacks, is needed. | `search` (with `:packages` and `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol ID with `symbols`, naming the hit's release as `revision`) |
+| The symbols that one known symbol calls, references, or is referenced by are needed. | `edges` (with `id`; each edge names its direction, `in` or `out`) |
 | The source and syntax structure of a symbol's declarations are needed. | `facets` (with `symbol`; send `page` with the same symbol and revision to continue) |
 | The declarations that reference a symbol, its impact (what changes when it does), or a path between two symbols is needed. | `search` (with SPARQL property paths) |
 | The declarations two revisions, or a revision and the working tree, hold differently are needed. | `search` (with `:change` in `SERVICE :search`) |

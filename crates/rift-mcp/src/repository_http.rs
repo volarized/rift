@@ -982,7 +982,7 @@ mod tests {
         };
         let response = service
             .call_tool(
-                CallToolRequestParams::new("get_symbol").with_arguments(
+                CallToolRequestParams::new("symbols").with_arguments(
                     serde_json::json!({"id": selected})
                         .as_object()
                         .cloned()
@@ -991,9 +991,10 @@ mod tests {
             )
             .await?;
         service.cancel().await?;
-        response
+        let answer = response
             .structured_content
-            .ok_or_else(|| "structured content must be served".into())
+            .ok_or("structured content must be served")?;
+        Ok(answer["symbols"][0].clone())
     }
 
     #[tokio::test]

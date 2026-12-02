@@ -56,8 +56,8 @@ async fn local_symbol_ids_answer_reads_for_each_language() -> TestResult {
     for (path, source, name) in cases {
         let id = captured_seed(&client, name, path).await?;
         let symbol =
-            call_retrying_acceptance(&client, tool_request("get_symbol", &json!({"id": id})))
-                .await?;
+            call_retrying_acceptance(&client, tool_request("symbols", &json!({"id": id}))).await?;
+        let symbol = &symbol["symbols"][0];
         assert_eq!(symbol["symbol"]["name"], name, "{symbol}");
         assert_eq!(symbol["symbol"]["id"], id, "{symbol}");
         let facets =

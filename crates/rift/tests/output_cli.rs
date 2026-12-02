@@ -11,6 +11,10 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 /// A proxy address nothing listens on, so `rift update` fails fast with no network.
 const DEAD_PROXY: &str = "http://127.0.0.1:9";
 
+/// Runs `rift` with every input the output decision reads set here, never taken from the
+/// runner: a UTF-8 locale and a Windows Terminal session, so glyphs draw on every platform,
+/// and no `NO_COLOR`, `CLICOLOR_FORCE`, or `CI`.
+/// Release requests use a dead proxy. The test collector stays reachable on loopback.
 fn rift(root: &Path, arguments: &[&str]) -> std::io::Result<Output> {
     let binary = std::env::var_os("CARGO_BIN_EXE_rift").expect("test runner provides rift binary");
     let mut command = Command::new(binary);
@@ -20,9 +24,13 @@ fn rift(root: &Path, arguments: &[&str]) -> std::io::Result<Output> {
         .current_dir(root)
         .env("HTTP_PROXY", DEAD_PROXY)
         .env("HTTPS_PROXY", DEAD_PROXY)
-        .env_remove("NO_PROXY")
         .env_remove("no_proxy")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("LANG", "C.UTF-8")
+        .env("WT_SESSION", "rift-output-cli")
+        .env_remove("NO_COLOR")
         .env_remove("CLICOLOR_FORCE")
+        .env_remove("CI")
         .output()
 }
 

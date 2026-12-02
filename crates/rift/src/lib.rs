@@ -77,14 +77,14 @@ enum CliCommand {
     },
     /// Replace current Rift binary with latest official release.
     Update,
-    /// Generate or remove a coding agent's Rift skill.
+    /// Generate or remove a coding agent's Rift skill, hook and MCP server entry.
     Install {
         /// Which agent's skill to generate.
         target: install::InstallTarget,
         /// Install under the operator's home directory instead of this workspace.
         #[arg(long)]
         user: bool,
-        /// Delete the generated skill instead of writing it.
+        /// Delete what the command wrote instead of writing it.
         #[arg(long)]
         remove: bool,
     },
@@ -848,7 +848,7 @@ mod tests {
         "  index    📚 Build and inspect the local workspace index\n",
         "  server   🌐 Manage this workspace's HTTP MCP server\n",
         "  update   🆕 Replace current Rift binary with latest official release\n",
-        "  install  🧩 Generate or remove a coding agent's Rift skill\n",
+        "  install  🧩 Generate or remove a coding agent's Rift skill, hook and MCP server entry\n",
         "  steer    🧭 Answer one Claude Code `PreToolUse` hook call from stdin\n",
         "  help     Print this message or the help of the given subcommand(s)\n",
         "\n",

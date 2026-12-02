@@ -170,7 +170,7 @@ pub(super) async fn outgoing_calls(
                     || error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG =>
             {
                 let mut captured =
-                    super::captured_graph_calls(reads, seed, TraversalDirection::Outgoing)?;
+                    super::captured_graph_calls(reads, seed, TraversalDirection::Out)?;
                 captured.complete = false;
                 captured.edge_warnings.push(super::engine_analysis_warning(
                     file.language,
@@ -203,7 +203,7 @@ pub(super) async fn outgoing_calls(
     }
     match answer {
         Some(answer) => Ok(answer),
-        None => super::captured_graph_calls(reads, seed, TraversalDirection::Outgoing),
+        None => super::captured_graph_calls(reads, seed, TraversalDirection::Out),
     }
 }
 
@@ -446,7 +446,7 @@ impl InventoryReport {
                 self.heritage.push(InventoryHeritage {
                     seed: seed.clone(),
                     kind,
-                    direction: TraversalDirection::Outgoing,
+                    direction: TraversalDirection::Out,
                     location: Location {
                         uri: neighbor.uri,
                         range: neighbor.selection_range,
@@ -631,7 +631,7 @@ impl EngineInventoryAnswer {
             trees: [&self.workspace_root, reads.index().root()],
             source: file.source(),
             unit: crate::read::source_unit_id(&self.path),
-            direction: TraversalDirection::Outgoing,
+            direction: TraversalDirection::Out,
         };
         let mut calls = Vec::new();
         for reported in self.calls {
@@ -640,7 +640,7 @@ impl EngineInventoryAnswer {
                 continue;
             }
             let identity = CoreSymbolId::new(seed.as_str())?;
-            let captured = CapturedCalls::read(reads, &identity, TraversalDirection::Outgoing);
+            let captured = CapturedCalls::read(reads, &identity, TraversalDirection::Out);
             let answer = match reported.calls {
                 Some(calls) => {
                     let engine = map_graph_calls(
@@ -883,7 +883,7 @@ async fn read_implementations(
             .extend(locations.into_iter().map(|location| InventoryHeritage {
                 seed: position.symbol.clone(),
                 kind: EdgeKind::Implements,
-                direction: TraversalDirection::Incoming,
+                direction: TraversalDirection::In,
                 location,
             }));
     }
@@ -937,7 +937,7 @@ fn resolve_heritage(
         let Ok(path) = path else { continue };
         let neighbor =
             super::project_definition(reads, &path, (item.location.range, encoding), true)?;
-        if item.kind == EdgeKind::Implements && item.direction == TraversalDirection::Incoming {
+        if item.kind == EdgeKind::Implements && item.direction == TraversalDirection::In {
             super::heritage_edges::edge_implementation(
                 reads,
                 &CoreSymbolId::new(item.seed.as_str())?,
@@ -954,13 +954,13 @@ fn resolve_heritage(
                 continue;
             }
             let (from, to) = match item.direction {
-                TraversalDirection::Outgoing => (item.seed, neighbor),
-                TraversalDirection::Incoming => (neighbor, item.seed),
+                TraversalDirection::Out => (item.seed, neighbor),
+                TraversalDirection::In => (neighbor, item.seed),
             };
             edges.push(super::heritage_edges::edge_protocol(
                 from, to, item.kind, provider,
             ));
-        } else if item.direction == TraversalDirection::Incoming {
+        } else if item.direction == TraversalDirection::In {
             super::heritage_edges::edge_impl_header(
                 reads,
                 &CoreSymbolId::new(item.seed.as_str())?,
@@ -1143,7 +1143,7 @@ fn resolve_definitions(
                             &definition.caller,
                             target,
                             vec![definition.source.clone()],
-                            TraversalDirection::Outgoing,
+                            TraversalDirection::Out,
                             provider,
                         );
                     } else {
@@ -1163,7 +1163,7 @@ fn resolve_definitions(
         .into_iter()
         .map(|(seed, answer)| {
             let identity = CoreSymbolId::new(seed.as_str())?;
-            let captured = CapturedCalls::read(reads, &identity, TraversalDirection::Outgoing);
+            let captured = CapturedCalls::read(reads, &identity, TraversalDirection::Out);
             Ok((seed, captured.combine_external(answer)))
         })
         .collect()
@@ -1409,7 +1409,7 @@ mod tests {
             .map(|(line, end)| InventoryHeritage {
                 seed: parent.clone(),
                 kind: EdgeKind::Implements,
-                direction: TraversalDirection::Incoming,
+                direction: TraversalDirection::In,
                 location: Location {
                     uri: uri.clone(),
                     range: lsp_types::Range {
@@ -1472,7 +1472,7 @@ mod tests {
             .map(|line| InventoryHeritage {
                 seed: shape.clone(),
                 kind: EdgeKind::Implements,
-                direction: TraversalDirection::Incoming,
+                direction: TraversalDirection::In,
                 location: Location {
                     uri: uri.clone(),
                     range: lsp_types::Range {

@@ -168,8 +168,8 @@ impl<Subject: Clone + Ord, Evidence: Ord> CallGraph<Subject, Evidence> {
         direction: HopDirection,
     ) -> impl Iterator<Item = Subject> {
         let adjacency = match direction {
-            HopDirection::Incoming => &self.incoming,
-            HopDirection::Outgoing => &self.outgoing,
+            HopDirection::In => &self.incoming,
+            HopDirection::Out => &self.outgoing,
         };
         adjacency.get(subject).into_iter().flatten().cloned()
     }
@@ -233,8 +233,8 @@ impl<Subject: Clone + Ord, Evidence: Ord> FlowDiscovery<Subject, Evidence> {
             Entry::Vacant(entry) => {
                 entry.insert(seed.score);
                 self.seed_order.push(seed.subject.clone());
-                self.schedule(seed.subject.clone(), HopDirection::Incoming, 0);
-                self.schedule(seed.subject, HopDirection::Outgoing, 0);
+                self.schedule(seed.subject.clone(), HopDirection::In, 0);
+                self.schedule(seed.subject, HopDirection::Out, 0);
             }
         }
     }
@@ -313,8 +313,8 @@ impl<Subject: Clone + Ord, Evidence: Ord> FlowDiscovery<Subject, Evidence> {
         depth: usize,
     ) {
         let (from, to) = match request.direction {
-            HopDirection::Incoming => (neighbor.subject.clone(), request.subject.clone()),
-            HopDirection::Outgoing => (request.subject.clone(), neighbor.subject.clone()),
+            HopDirection::In => (neighbor.subject.clone(), request.subject.clone()),
+            HopDirection::Out => (request.subject.clone(), neighbor.subject.clone()),
         };
         if from == to {
             return;
@@ -394,7 +394,7 @@ impl<Subject: Clone + Ord, Evidence: Ord> FlowDiscovery<Subject, Evidence> {
             .cloned()
             .map(|seed| PathExpansion {
                 steps: vec![seed],
-                direction: HopDirection::Outgoing,
+                direction: HopDirection::Out,
             })
             .collect();
         let mut work = self.limits.candidates.saturating_sub(queue.len());
@@ -402,7 +402,7 @@ impl<Subject: Clone + Ord, Evidence: Ord> FlowDiscovery<Subject, Evidence> {
             if let Some(cut) = self.expand_path(&mut queue, &mut work, &expansion) {
                 self.cuts.insert(cut);
             }
-            if expansion.direction == HopDirection::Incoming && expansion.steps.len() > 1 {
+            if expansion.direction == HopDirection::In && expansion.steps.len() > 1 {
                 paths
                     .entry(expansion.steps.len())
                     .or_default()
@@ -418,19 +418,19 @@ impl<Subject: Clone + Ord, Evidence: Ord> FlowDiscovery<Subject, Evidence> {
         work: &mut usize,
         expansion: &PathExpansion<Subject>,
     ) -> Option<FlowCut> {
-        if expansion.direction == HopDirection::Outgoing {
+        if expansion.direction == HopDirection::Out {
             if *work == 0 {
                 return Some(FlowCut::Candidates);
             }
             *work -= 1;
             queue.push_back(PathExpansion {
                 steps: expansion.steps.clone(),
-                direction: HopDirection::Incoming,
+                direction: HopDirection::In,
             });
         }
         let endpoint = match expansion.direction {
-            HopDirection::Incoming => expansion.steps.first(),
-            HopDirection::Outgoing => expansion.steps.last(),
+            HopDirection::In => expansion.steps.first(),
+            HopDirection::Out => expansion.steps.last(),
         }?;
         if self.continuations.get(endpoint) != Some(&FlowContinuation::Traverse) {
             return None;
@@ -448,8 +448,8 @@ impl<Subject: Clone + Ord, Evidence: Ord> FlowDiscovery<Subject, Evidence> {
             *work -= 1;
             let mut steps = expansion.steps.clone();
             match expansion.direction {
-                HopDirection::Incoming => steps.insert(0, neighbor),
-                HopDirection::Outgoing => steps.push(neighbor),
+                HopDirection::In => steps.insert(0, neighbor),
+                HopDirection::Out => steps.push(neighbor),
             }
             queue.push_back(PathExpansion {
                 steps,
@@ -577,8 +577,8 @@ mod tests {
             assert!(!terminals.contains(&request.subject), "{request:?}");
             let neighbors = calls.iter().filter_map(|&(from, to, evidence)| {
                 let subject = match request.direction {
-                    HopDirection::Incoming if request.subject == to => from,
-                    HopDirection::Outgoing if request.subject == from => to,
+                    HopDirection::In if request.subject == to => from,
+                    HopDirection::Out if request.subject == from => to,
                     _ => return None,
                 };
                 let continuation = if terminals.contains(&subject) {

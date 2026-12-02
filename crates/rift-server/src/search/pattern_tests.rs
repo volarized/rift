@@ -875,7 +875,7 @@ fn split_verifies_unparsed_text_and_names_it_only_where_selected() -> TestResult
         "{:?}",
         result.warnings
     );
-    let symbol = service.get_symbol(&serde_json::from_value(json!({"name": "HUGE"}))?)?;
+    let symbol = service.lookup_symbol(&serde_json::from_value(json!({"name": "HUGE"}))?)?;
     assert!(
         symbol.hits.is_empty(),
         "no declaration of huge.rs was extracted"
@@ -930,7 +930,7 @@ fn skip_counts_the_selected_files_text_search_leaves_out() -> TestResult {
         "a selection reaching no skipped file carries no count: {:?}",
         narrowed.warnings
     );
-    let symbol = service.get_symbol(&serde_json::from_value(json!({"name": "wide"}))?)?;
+    let symbol = service.lookup_symbol(&serde_json::from_value(json!({"name": "wide"}))?)?;
     assert_eq!(
         symbol.hits.len(),
         1,

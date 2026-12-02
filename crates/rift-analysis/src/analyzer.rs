@@ -23,14 +23,12 @@ use crate::revision::analyzer_revision;
 use crate::selection::documentation_format;
 use crate::semantic::{PlacedFacts, WorkspaceSemantics};
 use crate::source::IndexedFile;
-use rift_core::constants::DIGEST_WIRE_CHARS;
 use rift_core::line::{line_of, line_starts};
 use rift_core::{
     ContributionOrigin, PortableSymbolFacts, ProjectPath as CoreProjectPath, SourceKind,
     SourceUnitId as CoreSourceUnitId, SymbolId as CoreSymbolId,
 };
 use rift_error::{RiftError, errors};
-use rift_protocol::canonical::canonical_json;
 use rift_protocol::documentation::{
     DocumentationChunk, DocumentationContentIdentity, DocumentationSelectionReason,
     DocumentationSource, DocumentationSourceFormat, DocumentationSourceIdentity,
@@ -446,13 +444,16 @@ impl PackageAnalyzer {
         join::join_modules(&mut analyzed);
         let (semantics, local_declaration_limit) =
             assemble_package_graph(&input, &analyzed, &namespace, revision)?;
-        let (publication, notebook_cells) = publish(
+        let (mut publication, notebook_cells) = publish(
             &input,
             &analyzed,
             &semantics,
             namespace.unresolved_exports,
             local_declaration_limit,
         )?;
+        publication
+            .edges
+            .sort_by(rift_protocol::index::StoredEdge::stored_order);
         Ok(PackageAnalysis {
             publication,
             files: analyzed,
@@ -3392,28 +3393,14 @@ fn truncation(collection: &str, bound: u64) -> PackageAnalysisWarning {
     }
 }
 
-/// The digest of one record's canonical content: its own JSON without the `digest`
-/// member, rendered as RFC 8785 canonical JSON.
-///
-/// The member is dropped rather than left empty so a record's digest covers what the
-/// record says and nothing about the digest field itself.
+/// The digest of one record, as [`rift_core::package_records::record_digest`] computes it.
 fn digest_of<T: Serialize>(record: &T, package: &SymbolOwner) -> Result<Digest, RiftError> {
-    let mut value = serde_json::to_value(record).map_err(|error| {
+    rift_core::package_records::record_digest(record).map_err(|error| {
         errors::analysis::package_provider_failed()
             .package(package_label(package))
             .source(error)
             .error()
-    })?;
-    if let Some(object) = value.as_object_mut() {
-        object.remove("digest");
-    }
-    let rendered = canonical_json(&value).map_err(|error| {
-        errors::analysis::package_provider_failed()
-            .package(package_label(package))
-            .source(error)
-            .error()
-    })?;
-    Ok(text_digest(&rendered))
+    })
 }
 
 /// One publication bound as the in-memory count a collection compares against.
@@ -3430,14 +3417,7 @@ fn text_digest(text: &str) -> Digest {
 }
 
 fn file_digest(digest: crate::FileDigest) -> Digest {
-    use std::fmt::Write as _;
-
-    let mut rendered = String::with_capacity(DIGEST_WIRE_CHARS);
-    for byte in digest.as_bytes().iter().take(DIGEST_WIRE_CHARS.div_ceil(2)) {
-        write!(&mut rendered, "{byte:02x}").expect("String accepts formatted bytes");
-    }
-    rendered.truncate(DIGEST_WIRE_CHARS);
-    Digest(rendered)
+    digest.wire()
 }
 
 fn wire_unit(unit: &CoreSourceUnitId) -> SourceUnitId {
@@ -4547,7 +4527,9 @@ class Service {
         let schema: serde_json::Value =
             serde_json::from_str(&package_index_schema_document()).expect("schema parses");
         let validator = jsonschema::validator_for(&schema).expect("schema compiles");
-        let instance = serde_json::to_value(publication).expect("publication serializes");
+        let artifact = rift_core::package_records::encode_package_publication(publication)
+            .expect("publication records");
+        let instance = serde_json::from_str(&artifact).expect("publication serializes");
         let refusals: Vec<String> = validator
             .iter_errors(&instance)
             .map(|refusal| format!("{}: {refusal}", refusal.instance_path()))
@@ -5055,6 +5037,32 @@ class _Private:
         assert_eq!(
             document.file_content.as_deref(),
             Some("def spawn(): pass\n")
+        );
+    }
+
+    #[test]
+    fn notebook_cells_under_one_unit_survive_the_record_form() {
+        let source = r#"{"cells":[{"cell_type":"code","source":"def spawn(): pass\n"},{"cell_type":"code","source":"def stop(): pass\n"}],"metadata":{}}"#;
+        let publication = analyzed(
+            ShippedLanguage::Python,
+            vec![("notebooks/guide.ipynb", source)],
+        );
+        let cells = publication
+            .documents
+            .iter()
+            .filter(|document| document.kind == PackageDocumentKind::File)
+            .collect::<Vec<_>>();
+        assert_eq!(cells.len(), 2, "{cells:?}");
+        assert_eq!(cells[0].unit, cells[1].unit);
+        assert_ne!(cells[0].identity, cells[1].identity);
+        assert!(cells.iter().all(|cell| cell.identity != cell.unit.0));
+
+        let artifact = rift_core::package_records::encode_package_publication(&publication)
+            .expect("notebook cells encode");
+        assert_eq!(
+            rift_core::package_records::decode_package_publication(artifact.as_bytes())
+                .expect("notebook cells decode"),
+            publication
         );
     }
 

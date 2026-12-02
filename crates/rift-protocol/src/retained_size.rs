@@ -610,7 +610,7 @@ mod tests {
             + edge.to.0.capacity();
         let hop = crate::search::GraphHop {
             edge,
-            direction: crate::search::HopDirection::Outgoing,
+            direction: crate::search::HopDirection::Out,
         };
         let measured = hop
             .get_size_with_tracker(get_size2::StandardTracker::new())

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 /// Default canonical subjects in one raw adjacency batch, before accepted policy applies.
 pub const EDGE_SEEDS_MAX: usize = 64;
-/// Capability advertised for the raw edge branch of `/v1/search`.
+/// Capability advertised for the raw edge reads of `/v1/edges`.
 pub const EDGES_FEATURE: &str = "edges";
 
 /// Positive count bounds for one raw edge operation.
@@ -114,7 +114,7 @@ pub struct EdgeOccurrence {
     pub occurrence: QueryOccurrence,
 }
 
-/// One incoming or outgoing adjacency selection, without ranking or path projection.
+/// One `in` or `out` adjacency selection, without ranking or path projection.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeSelection {
@@ -187,7 +187,7 @@ pub struct QuerySource {
     pub text: Option<String>,
 }
 
-/// The exclusive raw edge request on the existing search endpoint.
+/// The raw edge request `/v1/edges` answers.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("anyOf" = [{"required": ["packages"]}, {"required": ["runtimes"]}, {"required": ["view"]}]))]

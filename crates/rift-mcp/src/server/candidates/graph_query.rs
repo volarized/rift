@@ -51,6 +51,72 @@ impl Drop for QueryGuard {
 }
 
 impl RiftMcp {
+    /// Reads the flows from `params.from` to `params.to`: the same bounded walk over call
+    /// edges `SERVICE :flows` runs, seeded with the pair, in the served project tree.
+    pub(in crate::server) async fn local_flows(
+        &self,
+        params: &rift_protocol::mcp_flows::FlowsParams,
+    ) -> Result<rift_protocol::mcp_flows::FlowsResult, ToolFailure> {
+        use rift_protocol::mcp_flows::{Flow, FlowsResult};
+
+        let limit = usize::try_from(params.max_results).unwrap_or(usize::MAX);
+        if let Some(git) = params
+            .revision
+            .as_ref()
+            .and_then(rift_protocol::revision::Revision::git_revision)
+        {
+            let params = params.clone();
+            let Json(flows) = self
+                .read_at(Some(git), move |reads| {
+                    reads.accept_revision(params.revision.as_ref())?;
+                    let mut warnings = Vec::new();
+                    let flows =
+                        edges::stored_flows(reads, &params.from, &params.to, limit, &mut warnings)?;
+                    Ok(FlowsResult {
+                        revision: reads.served_revision()?,
+                        flows: flows.into_iter().map(|steps| Flow { steps }).collect(),
+                        from: params.from,
+                        to: params.to,
+                        warnings,
+                    })
+                })
+                .await?;
+            return Ok(flows);
+        }
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_workspace(super::super::wire::ErrorPhase::Read, deadline)
+            .await?;
+        resolved
+            .published
+            .configuration
+            .accepted_for_tool(super::super::wire::ErrorPhase::Read)?;
+        let reads = &resolved.published.reads;
+        reads
+            .accept_revision(params.revision.as_ref())
+            .map_err(read_failure)?;
+        let revision = reads.served_revision().map_err(read_failure)?;
+        let mut acquisition =
+            edges::FlowAcquisition::new(self, &resolved, GraphLimits::default(), deadline);
+        let acquired = Box::pin(acquisition.acquire_pair(&params.from, &params.to))
+            .await
+            .map_err(read_failure)?;
+        acquisition.validate().await.map_err(read_failure)?;
+        let mut warnings = Vec::new();
+        let flows = acquired
+            .between(&params.from, &params.to, limit, &mut warnings)
+            .into_iter()
+            .map(|steps| Flow { steps })
+            .collect();
+        Ok(FlowsResult {
+            from: params.from.clone(),
+            to: params.to.clone(),
+            revision,
+            flows,
+            warnings,
+        })
+    }
+
     pub(in crate::server) async fn graph_query(
         &self,
         params: QueryParams,
@@ -1427,7 +1493,7 @@ mod tests {
         let params = serde_json::from_value(serde_json::json!({"name": "beacon"}))?;
         let id = published
             .reads
-            .get_symbol(&params)?
+            .lookup_symbol(&params)?
             .hits
             .into_iter()
             .find_map(|hit| hit.symbol.id)
@@ -1597,10 +1663,10 @@ mod tests {
             .route("/rift/v1/capabilities", get(|| async {
                 json_response(&graph_capabilities(
                     &["cargo"],
-                    &[graph_adjacency_capability("outgoing", &["calls", "references"])],
+                    &[graph_adjacency_capability("out", &["calls", "references"])],
                 ))
             }))
-            .route("/rift/v1/search", post(move |bytes: axum::body::Bytes| {
+            .route("/rift/v1/edges", post(move |bytes: axum::body::Bytes| {
                 let requests = Arc::clone(&requests);
                 let expires = endpoint_expiry.clone();
                 async move {
@@ -1650,12 +1716,12 @@ mod tests {
             .route("/rift/v1/capabilities", get(|| async {
                 json_response(&graph_capabilities(
                     &["pypi"],
-                    &[graph_adjacency_capability("incoming", &["calls"])],
+                    &[graph_adjacency_capability("in", &["calls"])],
                 ))
             }))
-            .route("/rift/v1/search", post(|bytes: axum::body::Bytes| async move {
+            .route("/rift/v1/edges", post(|bytes: axum::body::Bytes| async move {
                 let request: Value = serde_json::from_slice(&bytes).expect("valid reverse request");
-                assert_eq!(request["edges"]["direction"], "incoming");
+                assert_eq!(request["edges"]["direction"], "in");
                 assert_eq!(request["edges"]["kinds"], json!(["calls"]));
                 assert_eq!(request["packages"].as_array().expect("exact domain").len(), 2);
                 let (seed, caller, id) = match request["edges"]["seeds"][0].as_str() {

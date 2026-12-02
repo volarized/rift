@@ -5,7 +5,7 @@ use rift_protocol::{
     identity::{Registry, SymbolIdentity, SymbolOwner},
     read::{Language, SourceKind, SourceLocationKind, SymbolId, SymbolOrigin},
     revision::{Revision, RevisionPoint},
-    symbol_read::{GetSymbolParams, GetSymbolResult},
+    symbol_read::{ExactSymbolParams, ExactSymbolResult},
 };
 
 use crate::{
@@ -20,30 +20,30 @@ impl GlobalClient {
     ///
     /// Returns [`RiftError`] when the request or answer breaks the contract, or the endpoint
     /// is unavailable.
-    pub async fn get_symbol(
+    pub async fn symbols(
         &self,
-        request: &GetSymbolParams,
-    ) -> Result<GetSymbolResult, RiftError> {
+        request: &ExactSymbolParams,
+    ) -> Result<ExactSymbolResult, RiftError> {
         self.read_symbol(request, true).await
     }
 
     /// Reads the symbol with its requested documentation when the API advertises it.
     ///
     /// # Errors
-    /// Returns the same request, response, and transport failures as [`Self::get_symbol`].
-    pub async fn get_symbol_with_available_documentation(
+    /// Returns the same request, response, and transport failures as [`Self::symbols`].
+    pub async fn symbols_with_available_documentation(
         &self,
-        request: &GetSymbolParams,
-    ) -> Result<GetSymbolResult, RiftError> {
+        request: &ExactSymbolParams,
+    ) -> Result<ExactSymbolResult, RiftError> {
         self.read_symbol(request, false).await
     }
 
     async fn read_symbol(
         &self,
-        request: &GetSymbolParams,
+        request: &ExactSymbolParams,
         require_documentation: bool,
-    ) -> Result<GetSymbolResult, RiftError> {
-        rift_tracing::traced!(component = "global", operation = "get_symbol", async {
+    ) -> Result<ExactSymbolResult, RiftError> {
+        rift_tracing::traced!(component = "global", operation = "symbols", async {
             if !self.inner.enabled {
                 return Err(failure::configuration_invalid(
                     "enabled",
@@ -101,7 +101,7 @@ impl GlobalClient {
             if !valid_result(request, &value, source_bytes_max) {
                 return self
                     .observed(Err(failure::response_invalid(
-                        "get_symbol",
+                        "symbols",
                         "body",
                         "field failed validation",
                         Some(meta.status),
@@ -114,14 +114,14 @@ impl GlobalClient {
     }
 }
 
-fn validate_request(request: &GetSymbolParams) -> Result<(), RiftError> {
+fn validate_request(request: &ExactSymbolParams) -> Result<(), RiftError> {
     validate_release_selector(
         &request.id,
         "id",
         request.registry.as_ref(),
         request.revision.as_ref(),
     )?;
-    if !(1..=rift_protocol::symbol_read::GET_SYMBOL_MAX_RESULTS).contains(&request.max_results) {
+    if !(1..=rift_protocol::symbol_read::SYMBOL_MAX_RESULTS).contains(&request.max_results) {
         return Err(failure::request_invalid(
             "validate_request",
             "max_results",
@@ -161,8 +161,8 @@ pub(crate) fn validate_release_selector(
 }
 
 fn valid_result(
-    request: &GetSymbolParams,
-    result: &GetSymbolResult,
+    request: &ExactSymbolParams,
+    result: &ExactSymbolResult,
     source_bytes_max: usize,
 ) -> bool {
     if !result.is_valid_for_request(request) {
@@ -179,7 +179,7 @@ fn valid_result(
         return false;
     }
     match result {
-        GetSymbolResult::Found {
+        ExactSymbolResult::Found {
             symbol,
             revision,
             declarations,
@@ -238,7 +238,7 @@ fn valid_result(
                         )
                 })
         }
-        GetSymbolResult::Missing { .. } | GetSymbolResult::Unavailable { .. } => true,
+        ExactSymbolResult::Missing { .. } | ExactSymbolResult::Unavailable { .. } => true,
     }
 }
 

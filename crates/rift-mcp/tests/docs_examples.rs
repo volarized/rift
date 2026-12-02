@@ -327,8 +327,15 @@ async fn capture_tool(
         fields.remove("_meta");
         fields.remove("view");
     }
-    if tool == "get_symbol" {
+    if tool == "symbols" {
         assert!(answer.get("outcome").is_none(), "{answer}");
+        if !expected_error {
+            assert_eq!(
+                answer["symbols"].as_array().map(Vec::len),
+                Some(1),
+                "one requested id answers one entry: {answer}"
+            );
+        }
     }
     Ok(json!({ "tool": tool, "arguments": arguments, "text": text, "json": answer }))
 }
@@ -429,15 +436,17 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
             }),
         ),
     ] {
-        let example = capture_tool(&client, "get_symbol", arguments, false).await?;
+        let example = capture_tool(&client, "symbols", arguments, false).await?;
         assert_eq!(
-            example["json"]["symbol"]["id"], example["arguments"]["id"],
+            example["json"]["symbols"][0]["symbol"]["id"], example["arguments"]["id"],
             "{name}: {example}"
         );
         examples.insert(name.to_owned(), example);
     }
-    assert!(examples["global-symbol-documentation"]["json"]["documentation"].is_object());
-    assert!(examples["global-symbol-history"]["json"]["history"]["edges"].is_array());
+    assert!(
+        examples["global-symbol-documentation"]["json"]["symbols"][0]["documentation"].is_object()
+    );
+    assert!(examples["global-symbol-history"]["json"]["symbols"][0]["history"]["edges"].is_array());
     let runtime = &examples["runtime-symbol"];
     assert!(
         runtime["text"]
@@ -457,24 +466,29 @@ async fn capture_paged_examples(
     examples: &mut Map<String, Value>,
 ) -> TestResult<()> {
     let id = captured_seed(client, "data_dir", "lib.rs").await?;
-    let all = capture_tool(client, "get_symbol", json!({"id": id}), false).await?;
-    assert_eq!(all["json"]["pagination"]["total"], 2, "{all}");
+    let all = capture_tool(client, "symbols", json!({"id": id}), false).await?;
+    assert_eq!(all["json"]["symbols"][0]["pagination"]["total"], 2, "{all}");
     let first = capture_tool(
         client,
-        "get_symbol",
+        "symbols",
         json!({"id": id, "page": 1, "max_results": 1}),
         false,
     )
     .await?;
-    let revision = first["json"]["revision"].as_str().ok_or("page revision")?;
+    let revision = first["json"]["symbols"][0]["revision"]
+        .as_str()
+        .ok_or("page revision")?;
     let next = capture_tool(
         client,
-        "get_symbol",
+        "symbols",
         json!({"id": id, "page": 2, "max_results": 1, "revision": revision}),
         false,
     )
     .await?;
-    assert_eq!(next["json"]["pagination"]["page"], 2, "{next}");
+    assert_eq!(
+        next["json"]["symbols"][0]["pagination"]["page"], 2,
+        "{next}"
+    );
     let mut lines = next["text"].as_str().ok_or("paged symbol text")?.lines();
     assert_eq!(lines.next(), Some(id.as_str()), "{next}");
     assert_eq!(
@@ -503,8 +517,8 @@ async fn capture_missing_examples(
     let missing_id = identity
         .with_path(identity.path().with_declarations(vec!["beacn".to_owned()]))?
         .wire_identity();
-    let missing = capture_tool(client, "get_symbol", json!({"id": missing_id}), false).await?;
-    let missing_symbol = &missing["json"]["symbol_not_found"];
+    let missing = capture_tool(client, "symbols", json!({"id": missing_id}), false).await?;
+    let missing_symbol = &missing["json"]["symbols"][0]["symbol_not_found"];
     let requested = missing["arguments"]["id"]
         .as_str()
         .ok_or("missing symbol ID")?;
@@ -541,7 +555,7 @@ async fn capture_missing_examples(
     examples.insert("missing-symbol".to_owned(), missing);
     let mut unavailable = capture_tool(
         client,
-        "get_symbol",
+        "symbols",
         json!({"id": anchor, "revision": "rift://revision/git/main"}),
         true,
     )
@@ -598,17 +612,18 @@ async fn capture_local_symbol_examples(
 ) -> TestResult<()> {
     let symbol = captured_seed(client, "load_config", "src/config.rs").await?;
     for (name, tool, arguments, expected_error) in [
-        ("local-symbol", "get_symbol", json!({"id": symbol}), false),
+        ("local-symbol", "symbols", json!({"id": symbol}), false),
+        ("local-edges", "edges", json!({"id": symbol}), false),
         (
             "local-symbol-selection",
-            "get_symbol",
+            "symbols",
             json!({"id": symbol, "exclude": ["source"]}),
             false,
         ),
         ("symbol-facets", "facets", json!({"symbol": symbol}), false),
         (
             "malformed-symbol",
-            "get_symbol",
+            "symbols",
             json!({"id": "load_config"}),
             true,
         ),
@@ -622,64 +637,61 @@ async fn capture_local_symbol_examples(
 fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> TestResult<()> {
     let local = &queries["local-symbol"];
     let local_text = local["text"].as_str().ok_or("local symbol text")?;
+    let local_json = &local["json"]["symbols"][0];
     assert_eq!(local_text.lines().next(), Some(symbol), "{local}");
     assert!(
         local_text.contains("facets 1/1:\n")
             && local_text.contains("source:")
             && local_text.contains("doc:")
-            && local_text.lines().any(|line| line == "edges:")
-            && local_text.lines().any(|line| line.trim() == "incoming:")
-            && local_text.lines().any(|line| line.trim() == "outgoing:"),
+            && !local_text.lines().any(|line| line == "edges:"),
         "{local}"
     );
-    let source = &local["json"]["declarations"][0]["source"];
+    assert!(local_json.get("edges").is_none(), "{local}");
+    let source = &local_json["declarations"][0]["source"];
     assert!(source.is_object(), "{local}");
     assert_eq!(
         source, &queries["symbol-facets"]["json"]["declarations"][0]["source"],
         "{local}"
     );
     assert_eq!(
-        local["json"]["symbol"]["documentation"][0]["text"],
+        local_json["symbol"]["documentation"][0]["text"],
         "Loads the workspace configuration from `rift.toml`.",
         "{local}"
     );
-    let edges = local["json"]["edges"]
+    let edges_example = &queries["local-edges"];
+    let listing = edges_example["text"].as_str().ok_or("local edges text")?;
+    assert_eq!(listing.lines().next(), Some(symbol), "{edges_example}");
+    assert!(
+        listing.lines().any(|line| line == "edges:")
+            && listing.lines().any(|line| line.trim() == "in:")
+            && listing.lines().any(|line| line.trim() == "out:"),
+        "{edges_example}"
+    );
+    let edges = edges_example["json"]["symbols"][0]["edges"]
         .as_array()
-        .ok_or("default symbol edges")?;
-    for (direction, endpoint) in [
-        ("incoming", "load_default_config"),
-        ("outgoing", "parse_config"),
-    ] {
+        .ok_or("local symbol edges")?;
+    for (direction, endpoint) in [("in", "load_default_config"), ("out", "parse_config")] {
         let id = format!("rift://symbol/local/rust/example_project/config#{endpoint}");
         assert!(
             edges.iter().any(|edge| {
                 edge["direction"] == direction && edge["kind"] == "calls" && edge["symbol"] == id
             }),
-            "{local}"
+            "{edges_example}"
         );
         let edge_text = format!("calls: {id}");
         assert!(
-            local_text.lines().any(|line| line.trim() == edge_text),
-            "{local}"
+            listing.lines().any(|line| line.trim() == edge_text),
+            "{edges_example}"
         );
     }
     let projected = &queries["local-symbol-selection"];
+    let projected_json = &projected["json"]["symbols"][0];
     assert!(
-        projected["json"]["declarations"][0].get("source").is_none(),
+        projected_json["declarations"][0].get("source").is_none(),
         "{projected}"
     );
     assert_eq!(
-        projected["json"]["symbol"]["documentation"], local["json"]["symbol"]["documentation"],
-        "{projected}"
-    );
-    assert_eq!(
-        projected["json"]["edges"], local["json"]["edges"],
-        "{projected}"
-    );
-    assert!(
-        projected["text"]
-            .as_str()
-            .is_some_and(|text| text.lines().any(|line| line == "edges:")),
+        projected_json["symbol"]["documentation"], local_json["symbol"]["documentation"],
         "{projected}"
     );
     let facets = &queries["symbol-facets"];

@@ -300,7 +300,7 @@ context. Explicit `packages` replaces versions of named packages or adds package
 lacks. An omitted list keeps the snapshot context unchanged. An `all` search merges global results with the
 primary project and accepted extra projects. A package declaration is a
 [`Symbol`](/docs/developer/protocol/reference#Symbol) like any other, and its returned `id`
-selects one exact [`get_symbol`](/docs/mcp#get_symbol-scope) read.
+selects one exact [`symbols`](/docs/mcp#symbols-scope) read.
 
 The local server analyzes no package source itself.
 [Package analysis](/docs/developer/implementation#package-analysis) describes how one package's
@@ -361,7 +361,7 @@ transport through the same LSP session contract. Its version ships with the Rift
 ### History
 
 The history source resolver reads the workspace's git objects in place, with no checkout or `git`
-subprocess. That access serves revision-addressed reads. `get_symbol`, `facets`, and `SERVICE :search`
+subprocess. That access serves revision-addressed reads. `symbols`, `facets`, and `SERVICE :search`
 can select a git revision. The server indexes that commit's tree with the same syntax providers
 and leaves the working tree untouched.
 
@@ -649,7 +649,7 @@ hit. Under `target: "all"`, an attached comment keeps its symbol result when tha
 A file match outside the comment remains a file result.
 
 For example, a guide containing the inline code `Compass` can contribute context to
-`get_symbol` with that symbol's established `id`. Documentation is selected by default.
+`symbols` with that symbol's established `id`. Documentation is selected by default.
 The reference resolves when the selected declaration set establishes one exact target.
 Ambiguous names remain unresolved.
 The read returns at most 32 references per symbol and 16 KiB of documentation excerpts across the
@@ -780,7 +780,7 @@ ranking inputs, and the server logs preparation progress.
 
 ### Retrieve symbol
 
-[`get_symbol`](/docs/mcp#tool-get_symbol) reads one logical symbol by its canonical `id`.
+[`symbols`](/docs/mcp#tool-symbols) reads one logical symbol by its canonical `id`.
 The answer separates the symbol from its declaration bindings and includes their source and
 documentation by default, when available. [`facets`](/docs/mcp#tool-facets) reads the syntax
 elements of each declaration. The symbol answer names the `revision` it was read at, and

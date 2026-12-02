@@ -38,7 +38,7 @@ installer resolves the latest release.
 
 ## MCP
 
-Run `rift mcp` from a codebase. Rift exposes structured reads through `search`, `get_symbol`, and
+Run `rift mcp` from a codebase. Rift exposes structured reads through `search`, `symbols`, and
 `facets` over stdio MCP. Later reads include filesystem changes made by a formatter or another
 process.
 
@@ -51,7 +51,8 @@ Run `rift install claude` from a codebase to write a Claude Code skill at `.clau
 teaching the agent to reach for Rift's tools. The skill is regenerated from the served tool
 surface, so its tool names track whatever this build serves. Rerun the command after an upgrade.
 Pass `--user` to install under the operator's home directory instead of the workspace, and
-`--remove` to delete the generated skill. The command also writes a `PreToolUse` hook that runs
+`--remove` to delete what the command wrote. The command also adds the `rift` server entry to
+the workspace's `.mcp.json` and writes a `PreToolUse` hook that runs
 `rift steer`, redirecting the agent's first `Grep` or `Glob` call in a session to the rift search
 tool. Set `RIFT_STEER=0` to disable it.
 
@@ -95,6 +96,7 @@ Python developer tooling lives in the locked `rift-dev` package under `dev/`:
 | `just test` | Unit tests without model downloads or corpus checkouts |
 | `just doctest` | Rust documentation examples |
 | `just release-test` | Release archive contract |
+| `just release-cache` | Dispatch the `release-cache` workflow on `main`, before `just release` |
 | `just installer-test` | Offline installer contract |
 | `just rust-gate` | Local formatting, static checks, and unit tests |
 | `just corpus-sync [name]` | Fetch the pinned Bun, Next.js, and FastAPI trees |

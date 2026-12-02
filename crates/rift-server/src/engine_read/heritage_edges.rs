@@ -74,7 +74,7 @@ pub async fn graph_heritage_inventory(
                 engines,
                 &target,
                 kind,
-                TraversalDirection::Incoming,
+                TraversalDirection::In,
                 deadline,
             ))
             .await?;
@@ -197,7 +197,7 @@ fn edge_locations(
             (location.range, report.encoding),
             "engine edges",
         )?;
-        if kind == EdgeKind::Implements && direction == TraversalDirection::Incoming {
+        if kind == EdgeKind::Implements && direction == TraversalDirection::In {
             edge_implementation(
                 reads,
                 &identity,
@@ -211,11 +211,11 @@ fn edge_locations(
         }
         if let Some(neighbor) = neighbor {
             let (from, to) = match direction {
-                TraversalDirection::Outgoing => (seed.clone(), neighbor),
-                TraversalDirection::Incoming => (neighbor, seed.clone()),
+                TraversalDirection::Out => (seed.clone(), neighbor),
+                TraversalDirection::In => (neighbor, seed.clone()),
             };
             edges.push(edge_protocol(from, to, kind, slot.edge_provider()));
-        } else if direction == TraversalDirection::Incoming {
+        } else if direction == TraversalDirection::In {
             let before = edges.len();
             edge_impl_header(
                 reads,
@@ -355,7 +355,7 @@ async fn edge_engine_report(
             let path = path.clone();
             Box::pin(async move {
                 let capability = session.capabilities();
-                let implementation = direction == TraversalDirection::Incoming
+                let implementation = direction == TraversalDirection::In
                     && kind == EdgeKind::Implements
                     && Some(kind) == implementation_kind
                     && capability.edges.implementation;
@@ -370,7 +370,7 @@ async fn edge_engine_report(
                     PositionEncoding::Utf16 => utf16,
                 };
                 let mut locations = Vec::new();
-                if direction == TraversalDirection::Incoming
+                if direction == TraversalDirection::In
                     && kind == EdgeKind::Implements
                     && Some(kind) == implementation_kind
                     && session.capabilities().edges.implementation
@@ -417,16 +417,16 @@ async fn edge_hierarchy_locations(
 ) -> Result<(), RiftError> {
     let selected = item.kind;
     let neighbors = match direction {
-        TraversalDirection::Outgoing => session.supertype_edges(item).await?,
-        TraversalDirection::Incoming => session.subtype_edges(item).await?,
+        TraversalDirection::Out => session.supertype_edges(item).await?,
+        TraversalDirection::In => session.subtype_edges(item).await?,
     };
     if neighbors.len() > TRAVERSAL_SYMBOLS_MAX {
         return Err(graph_reference_coverage());
     }
     for neighbor in neighbors {
         let (source, target) = match direction {
-            TraversalDirection::Outgoing => (selected, neighbor.kind),
-            TraversalDirection::Incoming => (neighbor.kind, selected),
+            TraversalDirection::Out => (selected, neighbor.kind),
+            TraversalDirection::In => (neighbor.kind, selected),
         };
         let edge = if source != SymbolKind::INTERFACE && target == SymbolKind::INTERFACE {
             EdgeKind::Implements

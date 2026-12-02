@@ -1984,7 +1984,7 @@ mod tests {
         let error = fixture
             .search(&json!({
                 "change": {"base": "baseline"},
-                "traversal": {"direction": "incoming", "kinds": ["calls"]}
+                "traversal": {"direction": "in", "kinds": ["calls"]}
             }))
             .expect_err("a walk beside a comparison must refuse");
 
