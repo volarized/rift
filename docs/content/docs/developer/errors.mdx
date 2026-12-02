@@ -3,9 +3,45 @@ title: Error registry
 description: Registered Rift errors and their evidence fields.
 ---
 
+import { ReadExample } from "@/components/read-example";
 import { ErrorRegistry } from "@/components/error-registry";
 
 Rift registers each error under a slug. The registry lists its message, action, and evidence fields.
-The [MCP reference](/docs/developer/protocol/mcp#errors) describes how failures travel over MCP.
+
+A failure travels by its class. A **tool execution failure** is a Rift operating failure on a
+tool call, such as invalid input, a crossed limit, or a storage
+failure. A **protocol failure** is any other failure: an unknown method or tool, a malformed
+request envelope, a transport failure, a resource read failure, or an MCP error forwarded from
+upstream.
+
+## Tool execution failures
+
+The server answers a registered tool execution failure with a completed tool result that has
+`isError` set to `true` and one `content` text block. The result carries no `structuredContent`
+under either output selection. The MCP specification
+[reports tool execution errors](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling)
+in the result, where the model can read the failure and adjust its request.
+
+The text starts with `error - <category>` and gives the failure message on the next line. Limit
+evidence, provider diagnostics, and causes follow on their own lines when present. A client reads
+error metadata from `_meta["rift/error"]`. While indexing is in progress, the message gives the
+shortest available wait estimate in seconds, or says to try again in several seconds.
+
+This request passes a name where the tool needs a symbol ID:
+
+<ReadExample name="malformed-symbol" />
+
+## Protocol failures
+
+A protocol failure stays a JSON-RPC error. An MCP error forwarded from upstream keeps its received
+code, message, and data.
+
+A failure the proxy raises itself carries the same typed `ErrorData` as the JSON-RPC `data` under
+code `-32000`: a `tools/call` whose `arguments` is not an object, a forwarded request that the
+server did not answer within the proxy's budget, and a server that is still building or failed to
+start. A resource read refusal, such as an unknown resource URI, carries a code and a message and
+no `data`.
+
+## Registry
 
 <ErrorRegistry />
