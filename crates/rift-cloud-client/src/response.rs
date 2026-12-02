@@ -3,10 +3,8 @@
 use rift_error::RiftError;
 
 use crate::{
-    Capabilities, GetCapabilitiesRequest, GetCapabilitiesResponse, PackagePatternPage,
-    PackageResolutionResponse, PackageSearchPage, RawResponse, ResolvePackageContextRequest,
-    ResolvePackageContextResponse, ResponseMeta, SearchPackagePatternsRequest,
-    SearchPackagePatternsResponse, contract, failure,
+    ContextResponse, PackagePatternPage, PackageSearchPage, RawResponse, ResponseMeta,
+    SearchPackagePatternsRequest, SearchPackagePatternsResponse, Stats, contract, failure,
 };
 
 pub(crate) struct Parsed<T> {
@@ -14,80 +12,22 @@ pub(crate) struct Parsed<T> {
     pub(crate) meta: ResponseMeta,
 }
 
-pub(crate) enum ParsedCapabilities {
-    Ok(Box<Parsed<Capabilities>>),
-    NotModified(ResponseMeta),
+pub(crate) fn stats(response: RawResponse) -> Result<Parsed<Stats>, RiftError> {
+    exact_response(
+        response,
+        contract::Endpoint::Stats.operation_id(),
+        &[200],
+        |_, _| true,
+    )
 }
 
-pub(crate) async fn capabilities(response: RawResponse) -> Result<ParsedCapabilities, RiftError> {
-    let operation = contract::Endpoint::Capabilities.operation_id();
-    let (response, meta) = generated_response(response, operation)?;
-    let status = meta.status;
-    let response = GetCapabilitiesRequest::parse_response(response)
-        .await
-        .map_err(|error| {
-            failure::response_source(
-                operation,
-                "body",
-                "global response decode failed",
-                Some(status),
-                error,
-            )
-        })?;
-    match response {
-        GetCapabilitiesResponse::Ok(value) => {
-            Ok(ParsedCapabilities::Ok(Box::new(Parsed { value, meta })))
-        }
-        GetCapabilitiesResponse::NotModified => Ok(ParsedCapabilities::NotModified(meta)),
-        GetCapabilitiesResponse::BadRequest(problem)
-        | GetCapabilitiesResponse::Unauthorized(problem)
-        | GetCapabilitiesResponse::Forbidden(problem)
-        | GetCapabilitiesResponse::NotAcceptable(problem)
-        | GetCapabilitiesResponse::TooManyRequests(problem)
-        | GetCapabilitiesResponse::InternalServerError(problem)
-        | GetCapabilitiesResponse::BadGateway(problem)
-        | GetCapabilitiesResponse::ServiceUnavailable(problem)
-        | GetCapabilitiesResponse::GatewayTimeout(problem) => {
-            Err(failure::remote(operation, &meta, Some(&problem)))
-        }
-        GetCapabilitiesResponse::Unknown => Err(failure::remote(operation, &meta, None)),
-    }
-}
-
-pub(crate) async fn resolution(
-    response: RawResponse,
-) -> Result<Parsed<PackageResolutionResponse>, RiftError> {
-    let operation = contract::Endpoint::Resolutions.operation_id();
-    let (response, meta) = generated_response(response, operation)?;
-    let status = meta.status;
-    let response = ResolvePackageContextRequest::parse_response(response)
-        .await
-        .map_err(|error| {
-            failure::response_source(
-                operation,
-                "body",
-                "global response decode failed",
-                Some(status),
-                error,
-            )
-        })?;
-    match response {
-        ResolvePackageContextResponse::Ok(value) => Ok(Parsed { value, meta }),
-        ResolvePackageContextResponse::BadRequest(problem)
-        | ResolvePackageContextResponse::Unauthorized(problem)
-        | ResolvePackageContextResponse::Forbidden(problem)
-        | ResolvePackageContextResponse::NotAcceptable(problem)
-        | ResolvePackageContextResponse::ContentTooLarge(problem)
-        | ResolvePackageContextResponse::UnsupportedMediaType(problem)
-        | ResolvePackageContextResponse::TooManyRequests(problem)
-        | ResolvePackageContextResponse::InternalServerError(problem)
-        | ResolvePackageContextResponse::BadGateway(problem)
-        | ResolvePackageContextResponse::ServiceUnavailable(problem)
-        | ResolvePackageContextResponse::GatewayTimeout(problem) => {
-            Err(failure::remote(operation, &meta, Some(&problem)))
-        }
-        ResolvePackageContextResponse::Unknown => Err(failure::remote(operation, &meta, None)),
-    }
+pub(crate) fn context(response: RawResponse) -> Result<Parsed<ContextResponse>, RiftError> {
+    exact_response(
+        response,
+        contract::Endpoint::Context.operation_id(),
+        &[200],
+        |_, _| true,
+    )
 }
 
 pub(crate) fn search(response: RawResponse) -> Result<Parsed<PackageSearchPage>, RiftError> {

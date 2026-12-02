@@ -51,7 +51,7 @@ impl GlobalClient {
                 ));
             }
             validate_request(request)?;
-            let capabilities = self.get_capabilities().await?;
+            let capabilities = self.capabilities().await?;
             let documentation_unavailable = request.include.documentation
                 && !supports_feature(&capabilities, SYMBOL_DOCUMENTATION_FEATURE);
             if documentation_unavailable && require_documentation {
@@ -82,7 +82,6 @@ impl GlobalClient {
                 .request(
                     contract::Endpoint::Symbols,
                     Some(body),
-                    None,
                     active_response_body_bytes_max(&capabilities, self.inner.config.max_response),
                 )
                 .await

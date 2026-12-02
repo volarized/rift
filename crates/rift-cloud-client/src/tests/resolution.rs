@@ -80,7 +80,8 @@ pub(super) fn substitution_response(mode: &OperationFixture) -> Option<Value> {
     Some(body)
 }
 
-fn decoded(body: Value) -> PackageResolutionResponse {
+fn decoded(mut body: Value) -> ContextResponse {
+    body["bounds"] = serde_json::from_str(&capabilities_json()).expect("capabilities fixture JSON");
     serde_json::from_value(body).expect("resolution fixture")
 }
 
@@ -89,7 +90,7 @@ fn decoded(body: Value) -> PackageResolutionResponse {
 #[tokio::test]
 async fn test_fixture_resolution_accepts_a_named_substitution() {
     let (_server, client) = operation_client(OperationFixture::NamedSubstitution).await;
-    let request = PackageResolutionRequest {
+    let request = ContextRequest {
         entries: vec![exact_entry("1.0.3")],
     };
     let resolution = client
@@ -114,7 +115,7 @@ async fn test_fixture_resolution_accepts_a_named_substitution() {
 
 #[tokio::test]
 async fn test_fixture_resolution_refuses_an_unnamed_substitution() {
-    let request = PackageResolutionRequest {
+    let request = ContextRequest {
         entries: vec![exact_entry("1.0.3")],
     };
     let cases = [
@@ -145,7 +146,7 @@ async fn test_fixture_resolution_refuses_an_unnamed_substitution() {
 #[tokio::test]
 async fn test_fixture_resolution_names_a_requirement_answered_outside_its_range() {
     let (_server, client) = operation_client(OperationFixture::RequirementOutsideRange).await;
-    let request = PackageResolutionRequest {
+    let request = ContextRequest {
         entries: vec![requirement_entry()],
     };
     let resolution = client
@@ -166,7 +167,7 @@ fn test_a_requirement_resolved_in_its_range_names_no_substitution() {
     let requirement = requirement_entry();
     let resolved = json!([{"entry": entry_json(&requirement), "package": served("5.7.9")}]);
     let body = resolution(&resolved, &json!([]), None);
-    let request = PackageResolutionRequest {
+    let request = ContextRequest {
         entries: vec![requirement],
     };
     let response = decoded(body);
@@ -178,7 +179,7 @@ fn test_a_requirement_resolved_in_its_range_names_no_substitution() {
 fn test_resolution_refuses_a_warning_naming_no_answered_requirement() {
     let requirement = requirement_entry();
     let exact = exact_entry("1.0.3");
-    let request = PackageResolutionRequest {
+    let request = ContextRequest {
         entries: vec![requirement.clone(), exact.clone()],
     };
     let resolved = json!([
@@ -229,7 +230,7 @@ fn test_resolution_refuses_a_warning_naming_no_answered_requirement() {
 #[test]
 fn test_resolution_refuses_warnings_past_the_entry_bound() {
     let requirement = requirement_entry();
-    let request = PackageResolutionRequest {
+    let request = ContextRequest {
         entries: vec![requirement.clone()],
     };
     let resolved = json!([{"entry": entry_json(&requirement), "package": served("5.9.3")}]);
@@ -257,7 +258,7 @@ fn test_resolution_refuses_warnings_past_the_entry_bound() {
 #[test]
 fn test_resolution_refuses_a_resolved_entry_with_both_selectors_or_neither() {
     let requirement = requirement_entry();
-    let request = PackageResolutionRequest {
+    let request = ContextRequest {
         entries: vec![requirement.clone()],
     };
     let both = PackageContextEntry {
@@ -311,7 +312,7 @@ fn test_warning_detail_bound_does_not_admit_invalid_package_owner() {
     let resolved = json!([{"entry": entry_json(&requirement), "package": package}]);
     let warnings = json!([{"code": "requirement_unsatisfied", "detail": detail}]);
     let response = decoded(resolution(&resolved, &json!([]), Some(warnings)));
-    let request = PackageResolutionRequest {
+    let request = ContextRequest {
         entries: vec![requirement.clone()],
     };
     validate_resolution_request(&request).expect("validation accepted");
@@ -374,7 +375,7 @@ type FieldPastItsBound = (&'static str, &'static str, fn(&mut PackageFields));
 #[test]
 fn test_package_fields_past_their_character_bound_are_refused() {
     let at_bound = PackageFields::at_bound();
-    let request = PackageResolutionRequest {
+    let request = ContextRequest {
         entries: vec![at_bound.entry()],
     };
     validate_resolution_request(&request).expect("validation accepted");
@@ -398,7 +399,7 @@ fn test_package_fields_past_their_character_bound_are_refused() {
     for (entry_field, package_field, lengthen) in past {
         let mut fields = PackageFields::at_bound();
         lengthen(&mut fields);
-        let request = PackageResolutionRequest {
+        let request = ContextRequest {
             entries: vec![fields.entry()],
         };
         assert_registered_field(
@@ -419,7 +420,7 @@ fn test_package_fields_past_their_character_bound_are_refused() {
 /// naming `entries`.
 #[test]
 fn test_resolution_entries_stop_at_the_smaller_advertised_bound() {
-    let mut capabilities: Capabilities =
+    let mut capabilities: ContextBounds =
         serde_json::from_str(&capabilities_json()).expect("capabilities");
     assert_eq!(
         capabilities.dependency_entries_max(),
@@ -428,7 +429,7 @@ fn test_resolution_entries_stop_at_the_smaller_advertised_bound() {
 
     capabilities.bounds.dependency_entries_max = 2;
     assert_eq!(capabilities.dependency_entries_max(), 2);
-    let mut request = PackageResolutionRequest {
+    let mut request = ContextRequest {
         entries: vec![exact_entry("1.0.0"), exact_entry("1.0.1")],
     };
     validate_resolution_request_for_capabilities(&request, &capabilities)
@@ -450,18 +451,27 @@ async fn test_fixture_resolution_cache_holds_only_latest_context() {
     let mut second = first.clone();
     second.entries[0].requirement = Some("^2".to_owned());
 
+    let requests = || server.state.requests.load(Ordering::SeqCst);
     assert!(client.resolve_package_context(&first).await.is_ok());
+    assert_eq!(
+        requests(),
+        2,
+        "cold: an empty context learns the bounds, then the real one"
+    );
+    assert!(client.resolve_package_context(&first).await.is_ok());
+    assert_eq!(requests(), 2, "the same context answers from the cache");
     assert!(client.resolve_package_context(&second).await.is_ok());
+    assert_eq!(requests(), 3, "warm: one request");
     assert!(client.resolve_package_context(&first).await.is_ok());
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 4);
-    let cached = client.inner.resolution.read().await;
+    assert_eq!(requests(), 4, "the cache holds only the latest context");
+    let cached = client.inner.context.read().await;
     assert!(cached.is_some());
 }
 
 #[test]
 fn prepared_resolution_clones_share_checked_bytes_and_digest() {
-    let prepared = PreparedPackageResolutionRequest::new(resolution_request())
-        .expect("a valid resolution request");
+    let prepared =
+        PreparedContextRequest::new(resolution_request()).expect("a valid resolution request");
     let clone = prepared.clone();
     assert!(Arc::ptr_eq(&prepared.body, &clone.body));
     assert_eq!(prepared.digest, FileDigest::of(&prepared.body));

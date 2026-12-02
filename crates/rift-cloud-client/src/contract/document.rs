@@ -26,7 +26,7 @@ pub fn document() -> Value {
         "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
         "info": {
             "title": "Rift Global Package API",
-            "description": "REST contract for package capabilities, resolution, declaration search, and symbol reads. Callers send `Rift-Api-Version: 2` to select versionless identities and revision-based exact reads.",
+            "description": "REST contract for the package context, declaration search, and symbol, edge, flow, and facet reads, with namespace statistics. Callers send `Rift-Api-Version: 2` to select versionless identities and revision-based exact reads.",
             "version": "0.0.73",
         },
         "security": security(),
@@ -75,15 +75,6 @@ fn components() -> Value {
             },
         },
         "headers": {
-            "ETag": {
-                "description": "Entity tag for capability cache validation.",
-                "schema": {
-                    "description": "Entity tag.",
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 256,
-                },
-            },
             "Cache-Control": {
                 "description": "Private cache policy.",
                 "schema": {
@@ -120,8 +111,8 @@ fn components() -> Value {
 
 fn operation(endpoint: Endpoint) -> Value {
     let mut operation = match endpoint {
-        Endpoint::Capabilities => capabilities(),
-        Endpoint::Resolutions => resolutions(),
+        Endpoint::Stats => stats(),
+        Endpoint::Context => context(),
         Endpoint::Search => search(),
         Endpoint::Symbols => symbols(),
         Endpoint::Edges => edges(),
@@ -217,31 +208,40 @@ fn problem_response(status: StatusCode) -> Value {
     response
 }
 
-fn capabilities() -> Value {
+fn stats() -> Value {
     json!({
-        "summary": "Read package API capabilities.",
-        "description": "Returns supported package managers, features, publication revisions, and active bounds.",
+        "summary": "Read the collected facts of each namespace.",
+        "description": "Returns the namespaces the global API serves and, per namespace, the features it serves and the count of collected packages, symbols, and edges. No read depends on it: a read takes its bounds from `/v1/context`.",
         "responses": {
             "200": {
-                "description": "Capabilities and active bounds.",
+                "description": "Namespaces and their collected facts.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/Capabilities" },
+                        "schema": { "$ref": "#/components/schemas/Stats" },
                         "examples": {
-                            "valid": capabilities_200_valid(),
+                            "valid": {
+                                "summary": "Valid response",
+                                "value": {
+                                    "namespaces": [
+                                        {
+                                            "namespace": "cargo",
+                                            "features": ["context", "search", "symbols", "facets", "edges"],
+                                            "packages": 1200,
+                                            "symbols": 2_450_000,
+                                            "edges": 9_800_000,
+                                        },
+                                        {
+                                            "namespace": "stdlib",
+                                            "features": ["context", "search", "symbols"],
+                                            "packages": 3,
+                                            "symbols": 98_000,
+                                            "edges": 410_000,
+                                        },
+                                    ],
+                                },
+                            },
                         },
                     },
-                },
-                "headers": {
-                    "ETag": { "$ref": "#/components/headers/ETag" },
-                    "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
-                },
-            },
-            "304": {
-                "description": "The cached capability representation has not changed.",
-                "headers": {
-                    "ETag": { "$ref": "#/components/headers/ETag" },
-                    "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
                 },
             },
         },
@@ -252,16 +252,16 @@ fn capabilities() -> Value {
     clippy::too_many_lines,
     reason = "the operation specifies complete wire examples"
 )]
-fn resolutions() -> Value {
+fn context() -> Value {
     json!({
         "summary": "Resolve package context.",
-        "description": "Answers each canonical entry with a collected release of its package. An exact version answers with that release and a requirement with the newest release it admits; when the package holds no such release, the entry answers with the release nearest the version it names, for a requirement the lowest version it admits. An entry whose package holds no collected release answers as missing.",
+        "description": "Answers the bounds and features every read respects, and each canonical entry with a collected release of its package. A caller sends this one request before its reads; an empty context reads the bounds alone. An exact version answers with that release and a requirement with the newest release it admits; when the package holds no such release, the entry answers with the release nearest the version it names, for a requirement the lowest version it admits. An entry whose package holds no collected release answers as missing.",
         "requestBody": {
             "description": "Canonical package context.",
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": { "$ref": "#/components/schemas/PackageResolutionRequest" },
+                    "schema": { "$ref": "#/components/schemas/ContextRequest" },
                     "examples": {
                         "valid": {
                             "summary": "Valid request",
@@ -314,11 +314,12 @@ fn resolutions() -> Value {
                 "description": "Resolution result accounting for every submitted entry.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/PackageResolutionResponse" },
+                        "schema": { "$ref": "#/components/schemas/ContextResponse" },
                         "examples": {
                             "valid": {
                                 "summary": "Valid response",
                                 "value": {
+                                    "bounds": bounds_value(),
                                     "available_exact": [
                                         {
                                             "manager": "cargo",
@@ -351,6 +352,7 @@ fn resolutions() -> Value {
                             "nearest": {
                                 "summary": "Answers from the nearest collected release",
                                 "value": {
+                                    "bounds": bounds_value(),
                                     "available_exact": [],
                                     "resolved_requirements": [
                                         {
@@ -889,11 +891,11 @@ fn declarations() -> Value {
     })
 }
 
-fn capabilities_200_valid_value() -> Value {
+fn bounds_value() -> Value {
     json!({
         "supported_package_managers": ["cargo", "npm", "pypi"],
         "supported_features": [
-            "resolutions",
+            "context",
             "search",
             "symbols",
             "documentation_search",
@@ -925,7 +927,7 @@ fn capabilities_200_valid_value() -> Value {
             "source_bytes_max": 33_554_432,
         },
         "documentation_revision": "8f3371e3",
-        "edge_capabilities": [
+        "edge_features": [
             {
                 "direction": "in",
                 "kinds": ["contains"],
@@ -951,13 +953,6 @@ fn capabilities_200_valid_value() -> Value {
                 },
             },
         ],
-    })
-}
-
-fn capabilities_200_valid() -> Value {
-    json!({
-        "summary": "Valid response",
-        "value": capabilities_200_valid_value(),
     })
 }
 

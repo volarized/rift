@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use rift_protocol::read::SEARCH_PATTERN_CHARS_MAX;
 
 use crate::{
-    Capabilities, GlobalClient, HitLocation, PackagePatternHit, PackagePatternPage,
+    ContextBounds, GlobalClient, HitLocation, PackagePatternHit, PackagePatternPage,
     PackagePatternRequest, PageMetadata, active_response_body_bytes_max,
     bounded_nonempty_characters, contract, failure, package_key, package_source_path, response,
     serialize_body, smaller_bound, supports_feature, validate_body_for_capabilities,
@@ -78,7 +78,7 @@ impl GlobalClient {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future abandons the request. Capabilities already read stay cached, and the
+    /// Dropping the future abandons the request. Bounds already read stay cached, and the
     /// abandoned request records no failure.
     pub async fn search_package_patterns(
         &self,
@@ -98,7 +98,7 @@ impl GlobalClient {
                 }
                 validate_pattern_request(request)?;
                 super::validate_numbered_page(limit, page_number)?;
-                let capabilities = self.get_capabilities().await?;
+                let capabilities = self.capabilities().await?;
                 validate_pattern_request_for_capabilities(
                     request,
                     limit,
@@ -153,7 +153,7 @@ pub(crate) fn validate_pattern_request_for_capabilities(
     request: &PackagePatternRequest,
     limit: i64,
     _page: u64,
-    capabilities: &Capabilities,
+    capabilities: &ContextBounds,
 ) -> Result<(), RiftError> {
     if !supports_feature(capabilities, PATTERN_FEATURE) {
         return Err(failure::configuration_invalid(
@@ -172,7 +172,7 @@ pub(crate) fn validate_pattern_request_for_capabilities(
 /// capabilities and page arguments it was asked with.
 pub(crate) struct PatternPageCheck<'a> {
     pub(crate) request: &'a PackagePatternRequest,
-    pub(crate) capabilities: &'a Capabilities,
+    pub(crate) capabilities: &'a ContextBounds,
     pub(crate) limit: i64,
     pub(crate) page: u64,
     pub(crate) source_bytes_max: usize,

@@ -45,8 +45,8 @@ const ERROR_STATUSES: [StatusCode; 10] = [
 ];
 
 const ENDPOINTS: [Endpoint; 9] = [
-    Endpoint::Capabilities,
-    Endpoint::Resolutions,
+    Endpoint::Stats,
+    Endpoint::Context,
     Endpoint::Search,
     Endpoint::Symbols,
     Endpoint::Edges,
@@ -58,8 +58,8 @@ const ENDPOINTS: [Endpoint; 9] = [
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Endpoint {
-    Capabilities,
-    Resolutions,
+    Stats,
+    Context,
     Search,
     Symbols,
     Edges,
@@ -72,8 +72,8 @@ pub(crate) enum Endpoint {
 impl Endpoint {
     pub(crate) const fn path(self) -> &'static str {
         match self {
-            Self::Capabilities => "/v1/capabilities",
-            Self::Resolutions => "/v1/resolutions",
+            Self::Stats => "/v1/stats",
+            Self::Context => "/v1/context",
             Self::Search => "/v1/search",
             Self::Symbols => "/v1/symbols",
             Self::Edges => "/v1/edges",
@@ -86,8 +86,8 @@ impl Endpoint {
 
     pub(crate) fn method(self) -> Method {
         match self {
-            Self::Capabilities => Method::GET,
-            Self::Resolutions
+            Self::Stats => Method::GET,
+            Self::Context
             | Self::Search
             | Self::Symbols
             | Self::Edges
@@ -100,8 +100,8 @@ impl Endpoint {
 
     pub(crate) const fn operation_id(self) -> &'static str {
         match self {
-            Self::Capabilities => "getCapabilities",
-            Self::Resolutions => "resolvePackageContext",
+            Self::Stats => "getStats",
+            Self::Context => "resolvePackageContext",
             Self::Search => "searchPackages",
             Self::Symbols => "symbols",
             Self::Edges => "edges",
@@ -119,10 +119,9 @@ impl Endpoint {
         if matches!(self, Self::Symbols | Self::Facets) {
             statuses.insert(StatusCode::NOT_FOUND);
         }
-        if self == Self::Capabilities {
+        if self == Self::Stats {
             statuses.remove(&StatusCode::PAYLOAD_TOO_LARGE);
             statuses.remove(&StatusCode::UNSUPPORTED_MEDIA_TYPE);
-            statuses.insert(StatusCode::NOT_MODIFIED);
         }
         statuses
     }
@@ -531,16 +530,8 @@ fn validate_bounds(spec: &Spec) -> Result<(), String> {
     let page_items_max =
         usize::try_from(crate::PAGE_LIMIT_MAX).map_err(|error| error.to_string())?;
     let expected_max_items = [
-        (
-            "PackageResolutionRequest",
-            "entries",
-            DEPENDENCIES_PACKAGES_MAX,
-        ),
-        (
-            "PackageResolutionResponse",
-            "warnings",
-            crate::DEPENDENCY_ENTRIES_MAX,
-        ),
+        ("ContextRequest", "entries", DEPENDENCIES_PACKAGES_MAX),
+        ("ContextResponse", "warnings", crate::DEPENDENCY_ENTRIES_MAX),
         ("PackageSearchPage", "items", page_items_max),
         ("PackagePatternPage", "items", page_items_max),
         (
@@ -582,9 +573,9 @@ fn validate_bounds(spec: &Spec) -> Result<(), String> {
         serde_json::Number::from(crate::PAGE_LIMIT_MAX),
     )?;
     for property in ["page_limit_min", "page_limit_max", "page_limit_default"] {
-        let schema = property_schema(spec, "CapabilityBounds", property)?;
+        let schema = property_schema(spec, "ReadBounds", property)?;
         expect_bound(
-            &format!("CapabilityBounds/properties/{property}/maximum"),
+            &format!("ReadBounds/properties/{property}/maximum"),
             schema.maximum,
             serde_json::Number::from(crate::PAGE_LIMIT_MAX),
         )?;
@@ -603,9 +594,9 @@ fn validate_bounds(spec: &Spec) -> Result<(), String> {
             rift_protocol::configuration::GLOBAL_SOURCE_BYTES_MAX,
         ),
     ] {
-        let schema = property_schema(spec, "CapabilityBounds", property)?;
+        let schema = property_schema(spec, "ReadBounds", property)?;
         expect_bound(
-            &format!("CapabilityBounds/properties/{property}/maximum"),
+            &format!("ReadBounds/properties/{property}/maximum"),
             schema.maximum,
             serde_json::Number::from(maximum),
         )?;
@@ -900,7 +891,7 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsResult>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeSearchRequest>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeSearchPage>();
-    let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeCapability>();
+    let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeFeature>();
     let _ = generator.subschema_for::<rift_protocol::search_read::SearchUnavailable>();
 
     // oas3 0.22 omits JSON Schema keywords used by shared models, including

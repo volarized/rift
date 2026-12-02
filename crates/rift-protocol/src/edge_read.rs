@@ -40,7 +40,7 @@ pub struct EdgeBounds {
 /// One edge operation the reader establishes from its existing collected facts.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct EdgeCapability {
+pub struct EdgeFeature {
     /// Supported direction relative to each selected subject.
     pub direction: TraversalDirection,
     /// Kinds whose complete selected-domain reads the reader supports.

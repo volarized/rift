@@ -207,6 +207,7 @@ async fn request_deadline_bounds_global_resolution() -> TestResult {
         .find(|warning| warning["code"] == "global_api_unavailable")
         .ok_or_else(|| format!("missing deadline warning: {answer:#}"))?;
     assert_eq!(warning["failure_class"], "timeout");
+    // Cold: the empty context that learns the bounds, then the held context request.
     assert_eq!(fixture.requests().await.len(), 2);
     client.cancel().await?;
     server_task.await?;
@@ -426,11 +427,7 @@ async fn outgoing_walk_past_a_held_global_answer(hold: Hold) -> TestResult {
         json!({"code": "global_api_unavailable", "failure_class": "timeout"}),
         "{answer:#}"
     );
-    let held_route = if runtime {
-        "/declarations"
-    } else {
-        "/resolutions"
-    };
+    let held_route = if runtime { "/declarations" } else { "/context" };
     let requests = fixture.requests().await;
     assert!(
         requests
@@ -722,8 +719,13 @@ async fn successful_search_uses_remote_phases_without_local_request_fields() -> 
     let requests = fixture.requests().await;
     let resolution = requests
         .iter()
-        .find(|request| request.uri.ends_with("/v1/resolutions"))
-        .and_then(|request| request.body.as_ref())
+        .filter(|request| request.uri.ends_with("/v1/context"))
+        .filter_map(|request| request.body.as_ref())
+        .find(|body| {
+            body["entries"]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty())
+        })
         .ok_or("resolution request is recorded")?;
     let resolution_text = resolution.to_string();
     assert!(resolution_text.contains("demo"));
@@ -1694,8 +1696,8 @@ async fn a_refused_resolution_answers_project_hits_with_its_failure_class() -> T
         .collect();
     assert_eq!(
         requested,
-        ["/rift/rest/v1/capabilities", "/rift/rest/v1/resolutions"],
-        "the refused resolution ends the read's global requests"
+        ["/rift/rest/v1/context", "/rift/rest/v1/context"],
+        "the bounds, then the refused context, which ends the read's global requests"
     );
     client.cancel().await?;
     server_task.await?;
@@ -1935,7 +1937,7 @@ async fn resolution_entries(fixture: &GlobalFixture) -> Vec<Vec<Value>> {
         .requests()
         .await
         .into_iter()
-        .filter(|request| request.uri.ends_with("/v1/resolutions"))
+        .filter(|request| request.uri.ends_with("/v1/context"))
         .filter_map(|request| request.body)
         .map(|body| body["entries"].as_array().cloned().unwrap_or_default())
         .collect()
@@ -2007,15 +2009,19 @@ async fn the_package_argument_replaces_a_context_version_for_one_read() -> TestR
     );
 
     let resolutions = resolution_entries(&fixture).await;
-    assert_eq!(resolutions.len(), 2, "{resolutions:#?}");
+    assert_eq!(resolutions.len(), 3, "{resolutions:#?}");
+    assert!(
+        resolutions[0].is_empty(),
+        "cold, an empty context learns the bounds: {resolutions:#?}"
+    );
     assert_eq!(
-        demo_entries(&resolutions[0]),
+        demo_entries(&resolutions[1]),
         [
             &json!({"manager":"cargo", "registry": "crates.io","name":"demo","version":"0.9.0","availability":"canonical"})
         ]
     );
     assert_eq!(
-        demo_entries(&resolutions[1]),
+        demo_entries(&resolutions[2]),
         [
             &json!({"manager":"cargo", "registry": "crates.io","name":"demo","version":"1.0.0","availability":"canonical"})
         ],
@@ -2028,6 +2034,7 @@ async fn the_package_argument_replaces_a_context_version_for_one_read() -> TestR
     assert!(
         resolutions
             .iter()
+            .skip(1)
             .all(|entries| entries.contains(&unrelated)),
         "the entries the request names nothing about stand: {resolutions:#?}"
     );
@@ -2079,9 +2086,13 @@ async fn the_package_argument_adds_a_package_the_context_lacks() -> TestResult {
     );
 
     let resolutions = resolution_entries(&fixture).await;
-    assert_eq!(resolutions.len(), 1, "{resolutions:#?}");
+    assert_eq!(resolutions.len(), 2, "{resolutions:#?}");
+    assert!(
+        resolutions[0].is_empty(),
+        "cold, an empty context learns the bounds: {resolutions:#?}"
+    );
     assert_eq!(
-        demo_entries(&resolutions[0]),
+        demo_entries(&resolutions[1]),
         [
             &json!({"manager":"cargo", "registry": "crates.io","name":"demo","requirement":">=0","availability":"canonical"})
         ]
@@ -2175,9 +2186,9 @@ async fn a_refused_package_scoped_read_makes_no_global_request() -> TestResult {
 }
 
 /// A global API advertising a smaller `dependency_entries_max` than the client's own bound
-/// still answers a read: the resolution request holds that many entries, the requested
-/// package among them, and the context entries sorted last leave with a
-/// `package_context_degraded` warning naming their package manager.
+/// still answers a read. Cold, a context naming no entry learns the bound; the context then
+/// holds that many entries, the requested package among them, and the context entries sorted
+/// last leave with a `package_context_degraded` warning naming their package manager.
 #[tokio::test]
 async fn an_advertised_entry_bound_below_the_client_bound_cuts_the_context() -> TestResult {
     use std::fmt::Write as _;
@@ -2229,9 +2240,14 @@ async fn an_advertised_entry_bound_below_the_client_bound_cuts_the_context() -> 
         "{answer:#}"
     );
     let sent = resolution_entries(&fixture).await;
-    assert_eq!(sent.len(), 1, "one resolution request: {sent:#?}");
-    assert_eq!(sent[0].len(), usize::try_from(advertised)?, "{sent:#?}");
-    assert_eq!(demo_entries(&sent[0]).len(), 1, "{sent:#?}");
+    assert_eq!(
+        sent.len(),
+        2,
+        "cold: the bounds, then the context: {sent:#?}"
+    );
+    assert!(sent[0].is_empty(), "{sent:#?}");
+    assert_eq!(sent[1].len(), usize::try_from(advertised)?, "{sent:#?}");
+    assert_eq!(demo_entries(&sent[1]).len(), 1, "{sent:#?}");
     let warnings = logged_warnings;
     let degraded: Vec<&Value> = warnings
         .iter()
@@ -2268,8 +2284,8 @@ async fn an_advertised_entry_bound_below_the_client_bound_cuts_the_context() -> 
     Ok(())
 }
 
-/// A global API advertising fewer entries than a read requests still answers it: every
-/// lockfile entry leaves first, then the requested entries sorted last, and
+/// A global API advertising fewer entries than a read requests still answers it: every lockfile
+/// entry leaves first, then the requested entries sorted last, and
 /// `package_context_degraded` names the bound and the requested packages not reported. The
 /// read answers the requested package that stayed, and no global warning says the global
 /// API failed.
@@ -2322,9 +2338,12 @@ async fn an_advertised_entry_bound_below_the_requested_count_cuts_requested_entr
         "{answer:#}"
     );
     let sent = resolution_entries(&fixture).await;
-    assert_eq!(sent.len(), 1, "one resolution request: {sent:#?}");
+    assert!(
+        sent.len() == 2 && sent[0].is_empty(),
+        "cold: bounds, context: {sent:#?}"
+    );
     assert_eq!(
-        sent[0],
+        sent[1],
         [json!({
             "availability": "canonical",
             "manager": "cargo", "registry": "crates.io",
@@ -2455,8 +2474,9 @@ async fn a_requested_package_past_the_entry_bound_displaces_a_context_entry() ->
     );
 
     let resolutions = resolution_entries(&fixture).await;
-    assert_eq!(resolutions.len(), 1);
-    let sent = &resolutions[0];
+    assert_eq!(resolutions.len(), 2, "cold: the bounds, then the context");
+    assert!(resolutions[0].is_empty());
+    let sent = &resolutions[1];
     assert_eq!(sent.len(), rift_cloud_client::DEPENDENCY_ENTRIES_MAX);
     assert_eq!(
         demo_entries(sent).len(),
@@ -2476,10 +2496,10 @@ async fn a_requested_package_past_the_entry_bound_displaces_a_context_entry() ->
 
 /// A global API whose capabilities advertise none of `patterns`, `documentation_search`,
 /// and `symbol_documentation` still answers the reads that need them: each carries the
-/// project hits and one `capability_unavailable` warning naming the feature, and the
+/// project hits and one `feature_unavailable` warning naming the feature, and the
 /// client asks the service for no read it does not serve.
 #[tokio::test]
-async fn an_unadvertised_feature_answers_project_hits_with_capability_unavailable() -> TestResult {
+async fn an_unadvertised_feature_answers_project_hits_with_feature_unavailable() -> TestResult {
     let fixture = GlobalFixture::start_with(FixtureOptions {
         withheld_features: &[
             "patterns",
@@ -2530,7 +2550,7 @@ async fn an_unadvertised_feature_answers_project_hits_with_capability_unavailabl
             capability,
             [&json!({
                 "code": "global_page_warning",
-                "warning_code": "capability_unavailable",
+                "warning_code": "feature_unavailable",
                 "detail": format!(
                     "the global API does not advertise the `{feature}` feature, so no \
                      package answers this read"
@@ -2559,7 +2579,7 @@ async fn an_unadvertised_feature_answers_project_hits_with_capability_unavailabl
         .await
         .into_iter()
         .map(|request| request.uri)
-        .filter(|uri| !uri.ends_with("/v1/capabilities") && !uri.ends_with("/v1/resolutions"))
+        .filter(|uri| !uri.ends_with("/v1/context"))
         .collect();
     assert_eq!(reads_asked.len(), 1, "{reads_asked:#?}");
     assert!(reads_asked[0].ends_with("/v1/symbols"), "{reads_asked:#?}");

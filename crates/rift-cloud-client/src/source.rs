@@ -44,7 +44,7 @@ impl GlobalClient {
                 for position in &request.positions {
                     owners.insert(global_source_owner(position.unit.as_str())?);
                 }
-                let capabilities = self.get_capabilities().await?;
+                let capabilities = self.capabilities().await?;
                 if !supports_feature(&capabilities, "declarations") {
                     return Err(failure::configuration_invalid(
                         "feature",
@@ -68,7 +68,6 @@ impl GlobalClient {
                     .request(
                         contract::Endpoint::Declarations,
                         Some(body),
-                        None,
                         active_response_body_bytes_max(
                             &capabilities,
                             self.inner.config.max_response,

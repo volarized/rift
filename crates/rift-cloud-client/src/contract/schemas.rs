@@ -17,6 +17,7 @@ pub(super) fn schemas() -> Map<String, Value> {
         publication()
             .into_iter()
             .chain(resolution())
+            .chain(stats())
             .chain(search())
             .chain(patterns())
             .chain(headers())
@@ -55,7 +56,7 @@ fn publication() -> [(&'static str, Value); 4] {
                             "query_narrowed",
                             "source_truncated",
                             "publication_changed",
-                            "capability_unavailable",
+                            "feature_unavailable",
                             "result_truncated",
                             "requirement_unsatisfied",
                             "unknown",
@@ -73,7 +74,7 @@ fn publication() -> [(&'static str, Value); 4] {
             }),
         ),
         (
-            "CapabilityBounds",
+            "ReadBounds",
             json!({
                 "additionalProperties": true,
                 "description": "Active server ceilings for requests and responses.",
@@ -175,10 +176,10 @@ fn publication() -> [(&'static str, Value); 4] {
             }),
         ),
         (
-            "Capabilities",
+            "ContextBounds",
             json!({
                 "additionalProperties": true,
-                "description": "Capabilities and active bounds for the package API.",
+                "description": "The bounds and features every read of the package API respects.",
                 "properties": {
                     "supported_package_managers": {
                         "description": "Supported package managers.",
@@ -229,7 +230,7 @@ fn publication() -> [(&'static str, Value); 4] {
                         "minItems": 1,
                         "maxItems": 32,
                     },
-                    "bounds": { "$ref": "#/components/schemas/CapabilityBounds" },
+                    "bounds": { "$ref": "#/components/schemas/ReadBounds" },
                     "documentation_revision": {
                         "type": "string",
                         "minLength": 8,
@@ -237,11 +238,11 @@ fn publication() -> [(&'static str, Value); 4] {
                         "pattern": "^[0-9a-f]{8}$",
                         "description": "Documentation revision used for documentation reads.",
                     },
-                    "edge_capabilities": {
+                    "edge_features": {
                         "description": "Complete edge operations supported by existing collected facts. Absence establishes no supported operation.",
                         "type": "array",
                         "maxItems": 2,
-                        "items": { "$ref": "#/components/schemas/EdgeCapability" },
+                        "items": { "$ref": "#/components/schemas/EdgeFeature" },
                     },
                 },
                 "required": [
@@ -262,10 +263,10 @@ fn publication() -> [(&'static str, Value); 4] {
 fn resolution() -> [(&'static str, Value); 3] {
     [
         (
-            "PackageResolutionRequest",
+            "ContextRequest",
             json!({
                 "additionalProperties": false,
-                "description": "Canonical dependency context submitted for package resolution.",
+                "description": "Canonical dependency context submitted for package resolution. An empty context reads the bounds alone.",
                 "properties": {
                     "entries": {
                         "description": "Canonical dependency context entries.",
@@ -292,11 +293,12 @@ fn resolution() -> [(&'static str, Value); 3] {
             }),
         ),
         (
-            "PackageResolutionResponse",
+            "ContextResponse",
             json!({
                 "additionalProperties": true,
-                "description": "Resolution result accounting for each submitted entry.",
+                "description": "The bounds and features every read respects, and the resolution of each submitted entry.",
                 "properties": {
+                    "bounds": { "$ref": "#/components/schemas/ContextBounds" },
                     "available_exact": {
                         "description": "Exact packages available in the global index.",
                         "items": { "$ref": "#/components/schemas/PackageIdentity" },
@@ -329,6 +331,7 @@ fn resolution() -> [(&'static str, Value); 3] {
                     },
                 },
                 "required": [
+                    "bounds",
                     "available_exact",
                     "resolved_requirements",
                     "missing_exact",
@@ -1178,6 +1181,74 @@ fn selectors() -> [(&'static str, Value); 9] {
                     },
                 ],
                 "description": "A comparison side that names a tree rather than a revision, spelled\n`{\"kind\": \"working_tree\"}`: no revision spelling can collide with it.",
+            }),
+        ),
+    ]
+}
+
+fn stats() -> [(&'static str, Value); 2] {
+    [
+        (
+            "NamespaceStats",
+            json!({
+                "additionalProperties": false,
+                "description": "The collected facts of one namespace: a package manager or a runtime.",
+                "properties": {
+                    "namespace": {
+                        "description": "The namespace: a package manager such as `cargo`, or `stdlib`.",
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                    },
+                    "features": {
+                        "description": "The API features the namespace serves.",
+                        "items": {
+                            "description": "Feature name.",
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 128,
+                        },
+                        "type": "array",
+                        "maxItems": 32,
+                    },
+                    "packages": {
+                        "description": "Collected packages or runtimes.",
+                        "type": "integer",
+                        "format": "uint64",
+                        "minimum": 0,
+                    },
+                    "symbols": {
+                        "description": "Collected symbols.",
+                        "type": "integer",
+                        "format": "uint64",
+                        "minimum": 0,
+                    },
+                    "edges": {
+                        "description": "Collected edges.",
+                        "type": "integer",
+                        "format": "uint64",
+                        "minimum": 0,
+                    },
+                },
+                "required": ["namespace", "features", "packages", "symbols", "edges"],
+                "type": "object",
+            }),
+        ),
+        (
+            "Stats",
+            json!({
+                "additionalProperties": false,
+                "description": "The namespaces the global API serves and the collected facts of each.",
+                "properties": {
+                    "namespaces": {
+                        "description": "One entry per served namespace, in name order.",
+                        "items": { "$ref": "#/components/schemas/NamespaceStats" },
+                        "type": "array",
+                        "maxItems": 32,
+                    },
+                },
+                "required": ["namespaces"],
+                "type": "object",
             }),
         ),
     ]

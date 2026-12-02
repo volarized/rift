@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use rift_error::RiftError;
 use rift_protocol::edge_read::{
-    EDGES_FEATURE, EdgeBounds, EdgeCapability, EdgeGroup, EdgeSearchPage, EdgeSearchRequest,
+    EDGES_FEATURE, EdgeBounds, EdgeFeature, EdgeGroup, EdgeSearchPage, EdgeSearchRequest,
     EdgeSearchResult, EdgeSelection,
 };
 use rift_protocol::identity::SymbolIdentity;
@@ -31,16 +31,16 @@ impl GlobalClient {
     ///
     /// # Errors
     /// Returns invalid response metadata for duplicate directions, empty or repeated kinds.
-    pub fn edge_capabilities(
-        capabilities: &crate::Capabilities,
-    ) -> Result<Vec<EdgeCapability>, RiftError> {
-        let Some(operations) = capabilities.edge_capabilities.as_ref() else {
+    pub fn edge_features(
+        capabilities: &crate::ContextBounds,
+    ) -> Result<Vec<EdgeFeature>, RiftError> {
+        let Some(operations) = capabilities.edge_features.as_ref() else {
             return Ok(Vec::new());
         };
         let supported = operations
             .iter()
             .map(|operation| {
-                serde_json::from_value::<EdgeCapability>(serde_json::json!({
+                serde_json::from_value::<EdgeFeature>(serde_json::json!({
                     "direction": operation.direction,
                     "kinds": operation.kinds,
                 }))
@@ -102,11 +102,11 @@ impl GlobalClient {
     /// Returns unsupported when the exact raw operation or its count policy is absent.
     pub fn edge_bounds(
         &self,
-        capabilities: &crate::Capabilities,
+        capabilities: &crate::ContextBounds,
         direction: rift_protocol::read::TraversalDirection,
         kinds: &[rift_protocol::read::EdgeKind],
     ) -> Result<EdgeBounds, RiftError> {
-        let selected = Self::edge_capabilities(capabilities)?
+        let selected = Self::edge_features(capabilities)?
             .into_iter()
             .find(|operation| {
                 operation.direction == direction
@@ -145,7 +145,7 @@ impl GlobalClient {
     ) -> Result<EdgeSearchResult, RiftError> {
         validate_request(request, &self.inner.config)?;
         crate::validate_numbered_page(limit, 1)?;
-        let capabilities = self.get_capabilities().await?;
+        let capabilities = self.capabilities().await?;
         let bounds =
             self.edge_bounds(&capabilities, request.edges.direction, &request.edges.kinds)?;
         if !count_within(request.edges.seeds.len(), bounds.max_seeds)
@@ -259,7 +259,7 @@ impl GlobalClient {
                 "edge acquisition exceeds the accepted request bound",
             ));
         }
-        let capabilities = self.get_capabilities().await?;
+        let capabilities = self.capabilities().await?;
         let limit = crate::advertised_page_limit(crate::PAGE_LIMIT_MAX, &capabilities);
         admit()?;
         let result = self.edge_page(request, limit).await?;

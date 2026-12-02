@@ -26,7 +26,7 @@ impl GlobalClient {
                 ));
             }
             validate_request(request)?;
-            let capabilities = self.get_capabilities().await?;
+            let capabilities = self.capabilities().await?;
             if !supports_feature(&capabilities, FLOWS_FEATURE) {
                 return Err(failure::configuration_invalid(
                     "feature",
@@ -39,7 +39,6 @@ impl GlobalClient {
                 .request(
                     contract::Endpoint::Flows,
                     Some(body),
-                    None,
                     active_response_body_bytes_max(&capabilities, self.inner.config.max_response),
                 )
                 .await;

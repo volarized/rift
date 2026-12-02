@@ -2503,7 +2503,7 @@ async fn search_traversal_outgoing_over_a_global_api_without_declarations_drops_
     assert_eq!(warnings[0]["code"], json!("callees_dropped"), "{counted}");
     assert_eq!(
         warnings[1]["warning_code"],
-        json!("capability_unavailable"),
+        json!("feature_unavailable"),
         "{counted}"
     );
     let detail = warnings[1]["detail"].as_str().unwrap_or_default();
