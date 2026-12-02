@@ -802,8 +802,9 @@ fn read_document_in(state_directory: &Path) -> Result<Vec<u8>, ReadFailure> {
     read_server_document(&document_path_in(state_directory))
 }
 
-/// Opens a regular file without following its last path component through a symbolic link.
-fn open_regular_file(path: &Path) -> io::Result<std::fs::File> {
+/// Opens a server file for reading. Unix refuses links and opens without waiting for a pipe.
+/// Windows opens the last reparse point itself so the handle can be checked.
+fn server_file_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -811,13 +812,35 @@ fn open_regular_file(path: &Path) -> io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options
+}
+
+/// Opens a regular file, using the opened handle to check its type.
+fn open_regular_file(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(not(any(unix, windows)))]
     if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
     }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let file = server_file_options().open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
     }
     Ok(file)
 }
@@ -1406,6 +1429,31 @@ mod tests {
         fs::write(&regular, serde_json::to_vec(&valid_document())?)?;
         fs::remove_file(&pipe)?;
         std::os::unix::fs::symlink(regular, pipe)?;
+        assert!(super::published_document_in(directory.path()).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn server_document_open_checks_the_replacement_link_handle() -> TestResult {
+        use std::os::windows::fs::{MetadataExt as _, symlink_file};
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(SERVER_LOCK_FILE_NAME);
+        let target = directory.path().join("regular");
+        let bytes = serde_json::to_vec(&valid_document())?;
+        fs::write(&path, &bytes)?;
+        assert!(super::published_document_in(directory.path()).is_ok());
+        fs::rename(&path, &target)?;
+        symlink_file(&target, &path)?;
+        assert_eq!(fs::read(&path)?, bytes);
+
+        let file = super::server_file_options().open(&path)?;
+        assert_ne!(
+            file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+            0
+        );
         assert!(super::published_document_in(directory.path()).is_err());
         Ok(())
     }

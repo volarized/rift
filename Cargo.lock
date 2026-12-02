@@ -5068,6 +5068,7 @@ dependencies = [
  "ty_vendored",
  "unicode-width",
  "windows-spawn",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
