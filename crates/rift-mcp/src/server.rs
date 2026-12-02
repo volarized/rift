@@ -4345,13 +4345,18 @@ impl RiftMcp {
             // meet again, so waiting for them spends the whole readiness budget to reach
             // the same refusal, once per request, forever.
             if !self.validation.supervisor_running.load(Ordering::Acquire) {
+                let cause = self
+                    .validation
+                    .supervisor_panic
+                    .get()
+                    .map_or_else(String::new, |payload| format!(" after a panic ({payload})"));
                 return errors::server::read_unavailable()
                     .operation("current workspace read")
                     .detail(format!(
-                        "the index supervisor stopped, so the index stays {behind} filesystem \
-                         events behind the tree (published epoch {published}, observed epoch \
-                         {observed_epoch}); restart the workspace server, and read \
-                         rift server logs for what it did before it stopped",
+                        "the index supervisor stopped{cause}, so the index stays {behind} \
+                         filesystem events behind the tree (published epoch {published}, \
+                         observed epoch {observed_epoch}); restart the workspace server, and \
+                         read rift server logs for what it did before it stopped",
                         behind = observed_epoch.saturating_sub(current.epoch),
                         published = current.epoch,
                     ))
@@ -10879,6 +10884,37 @@ done
         );
         assert!(
             error.message.contains("restart the workspace server"),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_read_after_a_supervisor_panic_names_the_panic() -> TestResult {
+        let (_directory, server) = fixture().await?;
+        server
+            .validation
+            .observed_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        server
+            .validation
+            .supervisor_panic
+            .set("tried to drop a ref to Id(1), but no such span exists!".to_owned())
+            .map_err(|_| "the supervisor panic is recorded once")?;
+        server
+            .validation
+            .supervisor_running
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        let error = search_symbols(&server, "beacon")
+            .await
+            .expect_err("a stopped supervisor must refuse the read");
+
+        assert!(
+            error.message.contains(
+                "the index supervisor stopped after a panic (tried to drop a ref to Id(1), \
+                 but no such span exists!)"
+            ),
             "{error:?}"
         );
         Ok(())
