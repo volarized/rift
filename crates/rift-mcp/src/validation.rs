@@ -287,7 +287,7 @@ fn observed_records(
 /// or none for a path the policy excludes, one gone from the disk, or a directory.
 ///
 /// A file the index holds keeps that file's key while its proven stat matches or its bytes
-/// equal the held bytes, so a rewrite of the same bytes is no change; no byte is hashed.
+/// equal the held bytes, so a rewrite of the same bytes is no change.
 /// A file past the bound is still on disk, and its warning is what a publication that left
 /// it out records too, so the two compare equal while a deleted one compares as removed.
 /// A directory reaches here as a path a modify event named, which Windows reports for a
@@ -326,7 +326,7 @@ pub(crate) struct PublishedWorkspace {
     pub(crate) revision: WorkspaceRevision,
     pub(crate) source_policy: Option<Arc<WorkspaceSourcePolicy>>,
     pub(crate) preparation: Option<LocalIndexPreparation>,
-    /// Stat identity keys of the visible files the index holds no record for, captured
+    /// Identity keys of the visible files the index holds no record for, captured
     /// for file observation. Prepared publications carry none; the index answers for
     /// every file it holds.
     pub(crate) visible_digests: Arc<WorkspaceDigests>,
@@ -400,8 +400,8 @@ impl PublishedWorkspace {
 
     /// Replaces request-named paths in the visible set the index holds no record for.
     ///
-    /// A path the index `reads` holds leaves the set, and every other path is keyed by its
-    /// stat. The set is copied only when a named path moves it, so an edit to a file the
+    /// A path the index `reads` holds leaves the set. The set is copied only when a
+    /// named path moves it, so an edit to a file the
     /// index holds copies nothing.
     fn update_visible_digests(
         &self,
@@ -2783,7 +2783,7 @@ pub(crate) fn lexical_write(
     }
 }
 
-/// Keys every visible file the index holds no record for by its stat, reading no byte.
+/// Keys every visible file the index holds no record for.
 fn complete_visible_digests(
     root: &Path,
     reads: &ReadService,
@@ -8410,7 +8410,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The stat keys of every visible file `published` holds no index record for, read
+    /// The keys of every visible file `published` holds no index record for, read
     /// fresh from the disk.
     fn unheld_states(published: &PublishedWorkspace) -> TestResult<rift_index::WorkspaceDigests> {
         let policy = published

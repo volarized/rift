@@ -370,15 +370,18 @@ timestamp from a temporary file on the workspace filesystem before it reads any 
 records whether each file's stat precedes it.
 
 A file with no blob identity whose stat does not precede that timestamp has no record that
-names its bytes, so the build keys it by a digest of the content it read. It is the only identity
-that is a content digest, and it keeps the key of an unchanged file the same across restarts
-where no stat is ever proven.
+names its bytes, so the build keys it by a digest of the content it read. This keeps the key of
+an unchanged file the same across restarts where no stat is ever proven.
 
 A capture stats each file and compares the stat with the publication's record. An unchanged
 stat proves the bytes unchanged only when both recorded change times precede the boundary that
 validated them. Any other file is read and compared byte for byte with the bytes the
 publication holds; equal bytes keep the record, and the capture remembers the stat for the next
 one.
+
+For a visible file the publication holds no record for, a capture uses the stat on a filesystem
+with a verified status change time. Otherwise the capture keys the file by its bytes. Where
+the capture already read the file, it uses those bytes for the key.
 
 This follows [Git's racily-clean check](https://git-scm.com/docs/racy-git), with a status-change
 time check for rewrites that restore modification time. Reused entries retain their original

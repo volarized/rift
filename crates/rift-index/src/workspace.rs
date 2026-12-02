@@ -59,9 +59,9 @@ use crate::LocatedSyntax;
 #[cfg(windows)]
 use crate::capture::recheck_denied_capture;
 use crate::capture::{
-    CaptureBoundary, CaptureProof, CaptureSelection, CapturedPath, DiscoveryInputs, HeldRecord,
-    LastCapture, RootIdentity, SelectionInputs, Verdict, capture_io_error, capture_path,
-    path_was_removed, root_identity,
+    CaptureBoundary, CaptureProof, CaptureSelection, CapturedFile, CapturedPath, DiscoveryInputs,
+    HeldRecord, LastCapture, RootIdentity, SelectionInputs, StatusChangeTime, Verdict,
+    capture_io_error, capture_path, path_was_removed, root_identity,
 };
 use crate::change_set::{FileDigest, FileRecord, PathChange, PathChanges, WorkspaceDigests};
 use crate::chunk::text_chunks;
@@ -666,6 +666,8 @@ pub struct WorkspaceSourcePolicy {
     matcher: Arc<PathMatcher>,
     gitignore: Option<GitignoreChain>,
     language: WorkspaceLanguagePolicy,
+    /// Whether a stat on the root's filesystem names the bytes of a file no record holds.
+    status_change_time: StatusChangeTime,
 }
 
 /// Separates adjacent parts of derived revision material.
@@ -747,6 +749,7 @@ impl WorkspaceSourcePolicy {
                 GitignoreChain::build_cancellable(&root, limits, Arc::clone(&matcher), cancelled)
             })
             .transpose()?;
+        let status_change_time = StatusChangeTime::of(&root);
         Ok(Self {
             root,
             watched_root,
@@ -754,6 +757,7 @@ impl WorkspaceSourcePolicy {
             matcher,
             gitignore,
             language,
+            status_change_time,
         })
     }
 
@@ -842,23 +846,60 @@ impl WorkspaceSourcePolicy {
         Ok(paths)
     }
 
-    /// One visible path's stat identity key within the configured file bound, read from
-    /// its metadata alone.
+    /// One visible path's identity key within the configured file bound: its stat key,
+    /// read from its metadata alone, where the filesystem verifies the status change
+    /// time, and a digest of its bytes elsewhere.
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] for metadata failures or a file crossing the configured bound.
+    /// Returns [`RiftError`] for metadata or read failures or a file crossing the
+    /// configured bound.
     pub fn visible_digest(&self, path: &Path) -> Result<Option<FileDigest>, RiftError> {
-        Ok(self.visible_stat(path)?.map(|stat| stat_key(stat, false)))
+        self.visible_key(path, false)
     }
 
-    /// One visible path's stat identity key with its executable bit, within the file
-    /// bound, read from its metadata alone: no byte of the file is read.
+    /// The key of one visible file no record holds.
+    ///
+    /// Where the filesystem verifies the status change time, every write moves the stat,
+    /// so the stat key names the bytes and no byte is read. Elsewhere, as on Windows, a
+    /// rewrite of the same length that restores the modification time leaves the stat as
+    /// it was, and neither a blob id nor a held record covers such a file. Nothing but
+    /// the bytes names it there, so the key is a digest of its content, the last resort.
+    /// A file gone from the disk has no key.
+    fn unheld_key(
+        &self,
+        path: &Path,
+        stat: FileStat,
+        with_mode: bool,
+        status_change_time: StatusChangeTime,
+    ) -> Result<Option<FileDigest>, RiftError> {
+        if status_change_time == StatusChangeTime::Verified {
+            return Ok(Some(stat_key(stat, with_mode)));
+        }
+        let (bytes, stat) = match CapturedFile::read_bytes(path, self.limits, || {}) {
+            Ok(read) => read,
+            Err(_) if path_was_removed(path) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        check_observed_file_length(path, stat.length, self.limits)?;
+        check_observed_file_length(path, bytes.len() as u64, self.limits)?;
+        Ok(Some(content_key(&bytes, stat, with_mode)))
+    }
+
+    /// One visible path's identity key with its executable bit, within the file bound, as
+    /// [`Self::visible_digest`] keys it.
     ///
     /// # Errors
     /// Returns the metadata or bound failures of [`Self::visible_digest`].
     pub fn visible_file_state(&self, path: &Path) -> Result<Option<FileDigest>, RiftError> {
-        Ok(self.visible_stat(path)?.map(|stat| stat_key(stat, true)))
+        self.visible_key(path, true)
+    }
+
+    fn visible_key(&self, path: &Path, with_mode: bool) -> Result<Option<FileDigest>, RiftError> {
+        match self.visible_stat(path)? {
+            Some(stat) => self.unheld_key(path, stat, with_mode, self.status_change_time),
+            None => Ok(None),
+        }
     }
 
     /// The stat of one visible regular file within the file bound, or nothing for a path
@@ -883,14 +924,7 @@ impl WorkspaceSourcePolicy {
                 .source(std::io::Error::other("not a regular file"))
                 .fail();
         }
-        if metadata.len() > self.limits.file_bytes_max as u64 {
-            return errors::index::workspace_file_too_large()
-                .path(path)
-                .field("source.file_bytes")
-                .observed(metadata.len())
-                .maximum(self.limits.file_bytes_max as u64)
-                .fail();
-        }
+        check_observed_file_length(path, metadata.len(), self.limits)?;
         Ok(Some(FileStat::of(&metadata)))
     }
 
@@ -935,10 +969,7 @@ impl WorkspaceSourcePolicy {
         for path in self.visible_paths_cancellable(cancelled)? {
             check_cancelled(cancelled)?;
             let absolute = self.root.join(path.as_str());
-            match self
-                .visible_stat(&absolute)
-                .map(|stat| stat.map(|stat| stat_key(stat, include_mode)))
-            {
+            match self.visible_key(&absolute, include_mode) {
                 Ok(Some(digest)) => digests.push((path, digest)),
                 Ok(None) => {}
                 Err(error) => match left_out_file(error, path.clone()) {
@@ -2039,6 +2070,7 @@ impl WorkspaceIndexPreparation {
                 last,
                 boundary: last.boundary_at(&self.root),
                 root_identity: root_identity(&self.root),
+                key_unheld_content: false,
                 cancelled,
             },
         )
@@ -7031,6 +7063,34 @@ fn stat_key(stat: FileStat, with_mode: bool) -> FileDigest {
     }
 }
 
+/// The key of a file whose stat does not name its bytes: a digest of the bytes read,
+/// with the executable bit of `stat` when `with_mode` asks for it.
+fn content_key(bytes: &[u8], stat: FileStat, with_mode: bool) -> FileDigest {
+    let key = FileDigest::of(bytes);
+    if with_mode {
+        key.file_state(stat.executable())
+    } else {
+        key
+    }
+}
+
+fn check_observed_file_length(
+    path: &Path,
+    length: u64,
+    limits: WorkspaceIndexLimits,
+) -> Result<(), RiftError> {
+    let maximum = limits.file_bytes_max() as u64;
+    if length <= maximum {
+        return Ok(());
+    }
+    errors::index::workspace_file_too_large()
+        .path(path)
+        .field("source.file_bytes")
+        .observed(length)
+        .maximum(maximum)
+        .fail()
+}
+
 impl WorkspaceIndex {
     /// The record a capture compares the file at `path` against: a held file or one the
     /// build read and left out.
@@ -7076,14 +7136,14 @@ impl WorkspaceIndex {
     }
 
     /// The record one observation of `path` compares against this publication, read
-    /// under `policy` without hashing a byte.
+    /// under `policy`.
     ///
     /// A path this index holds keeps its own identity key while the stat its build proved
     /// still matches, or while the bytes on disk equal the bytes it holds; a read is made
     /// only when the stat cannot prove the file unchanged. A file whose bytes differ, and a
-    /// path this index holds no record for, is keyed by its stat alone, so two observations
-    /// of one unchanged file agree. A file past the per-file bound reads as that warning, and a path the
-    /// policy hides or the disk no longer holds reads as nothing.
+    /// path this index holds no record for, is keyed by its stat where the status
+    /// change time is verified and by its bytes otherwise. A file past the per-file
+    /// bound reads as that warning. A hidden or removed path reads as nothing.
     ///
     /// # Errors
     ///
@@ -7107,8 +7167,11 @@ impl WorkspaceIndex {
             }
             Err(error) => return Err(error),
         };
+        let status_change_time = policy.status_change_time;
         let Some(held) = self.held_record(path) else {
-            return Ok(Some(FileRecord::Identity(stat_key(stat, true))));
+            return Ok(policy
+                .unheld_key(&absolute, stat, true, status_change_time)?
+                .map(FileRecord::Identity));
         };
         if held.proven && held.stat == Some(stat) {
             return Ok(Some(FileRecord::Identity(held.state)));
@@ -7126,8 +7189,10 @@ impl WorkspaceIndex {
         let bytes = read_file_bytes(handle, &absolute, self.limits)?;
         Ok(Some(FileRecord::Identity(if held.holds(&bytes, stat) {
             held.state
-        } else {
+        } else if status_change_time == StatusChangeTime::Verified {
             stat_key(stat, true)
+        } else {
+            content_key(&bytes, stat, true)
         })))
     }
 
@@ -7245,6 +7310,7 @@ fn capture_paths(
         limits,
         (empty_publication(), last),
         (last.boundary_at(root), root_identity(root)),
+        false,
         &|| false,
     )?
     .completed()
@@ -7256,6 +7322,7 @@ fn recorded_capture_paths_with_boundary(
     limits: WorkspaceIndexLimits,
     (published, last): (&WorkspaceIndex, &LastCapture),
     (boundary, root_identity): (Option<CaptureBoundary>, Option<RootIdentity>),
+    key_unheld_content: bool,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RecordedCapture, RiftError> {
     let source: Vec<PathBuf> = paths.source.iter().map(|(path, _)| path.clone()).collect();
@@ -7270,6 +7337,7 @@ fn recorded_capture_paths_with_boundary(
             last,
             boundary,
             root_identity,
+            key_unheld_content,
             cancelled,
         },
     )?;
@@ -7288,6 +7356,7 @@ struct CapturePathLists<'a> {
     last: &'a LastCapture,
     boundary: Option<CaptureBoundary>,
     root_identity: Option<RootIdentity>,
+    key_unheld_content: bool,
     cancelled: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -7323,6 +7392,7 @@ fn recorded_capture_path_lists(
         last,
         boundary,
         ref root_identity,
+        key_unheld_content,
         cancelled,
     } = *paths;
     let mut workspace_bytes = 0_usize;
@@ -7362,6 +7432,7 @@ fn recorded_capture_path_lists(
                 root_identity.clone(),
                 published.trusts_reads(boundary, root_identity.as_ref()),
             ),
+            key_unheld_content,
             cancelled,
         };
         let mut tree = TreeCapture {
@@ -7514,6 +7585,7 @@ pub fn capture_changes_with_languages_cancellable(
             visibility,
             (text_inclusion, languages),
             (published, last),
+            false,
             cancelled,
         )
         .and_then(RecordedCapture::completed)
@@ -7529,10 +7601,8 @@ pub fn capture_changes_with_languages_cancellable(
         .fail()
 }
 
-/// Captures indexed files against `published` and keys every visible file it holds no
-/// record for with the same stat record. Selected paths are compared as
-/// [`capture_changes_with_languages_cancellable`] compares them; every other visible path
-/// is keyed by its stat without a read.
+/// Captures indexed files against `published` and keys visible files it holds no record
+/// for as [`WorkspaceSourcePolicy::visible_file_state`] keys them.
 ///
 /// # Errors
 ///
@@ -7577,9 +7647,8 @@ pub fn capture_visible_digests_with_languages_cancellable(
         .fail()
 }
 
-/// Captures indexed files against `published` and keys the stat of every visible file it
-/// holds no record for with its executable bit, retaining bounded observations across
-/// refusals.
+/// Captures indexed files against `published` and keys visible files it holds no record
+/// for, retaining bounded observations across refusals.
 ///
 /// Only a successful complete capture returns its answer. The retained record keeps the
 /// filesystem, root, limit and racy-stat checks for every reused file.
@@ -7631,12 +7700,14 @@ fn recorded_capture_visible_attempt(
 ) -> Result<RecordedCapture<(TreeCapture, WorkspaceDigests)>, RiftError> {
     check_cancelled(cancelled)?;
     let root = canonical_root(root)?;
+    let status_change_time = last.status_change_time_at(&root);
     let recorded = recorded_capture_attempt(
         &root,
         limits,
         visibility,
         (text_inclusion, languages),
         (published, last),
+        status_change_time == StatusChangeTime::Unverified,
         cancelled,
     )?;
     let next = recorded.last;
@@ -7674,15 +7745,24 @@ fn recorded_capture_visible_attempt(
                             }
                             let absolute = root.join(path.as_str());
                             if let Some(captured) = next.captured(&absolute) {
-                                return Ok(match captured.verdict() {
-                                    Verdict::Held => captured.compared(),
-                                    Verdict::LeftOut | Verdict::Differs => {
-                                        Some(stat_key(captured.stat(), true))
-                                    }
-                                });
+                                let stat = captured.stat();
+                                if stat.length > limits.file_bytes_max() as u64 {
+                                    return Ok(None);
+                                }
+                                if status_change_time == StatusChangeTime::Verified {
+                                    return Ok(Some(stat_key(stat, true)));
+                                }
+                                return Ok(captured
+                                    .content_key()
+                                    .map(|key| key.file_state(stat.executable())));
                             }
-                            match policy.visible_stat(&absolute) {
-                                Ok(stat) => Ok(stat.map(|stat| stat_key(stat, true))),
+                            match policy.visible_stat(&absolute).and_then(|stat| match stat {
+                                Some(stat) => {
+                                    policy.unheld_key(&absolute, stat, true, status_change_time)
+                                }
+                                None => Ok(None),
+                            }) {
+                                Ok(key) => Ok(key),
                                 Err(error)
                                     if error.slug()
                                         == errors::index::workspace_file_too_large::SLUG =>
@@ -7753,6 +7833,7 @@ impl LastCapture {
             last: self,
             boundary: self.boundary_at(&root),
             root_identity: identity,
+            key_unheld_content: false,
             cancelled,
         };
         match capture_path_lists_with_boundary(&root, limits, &paths) {
@@ -7817,6 +7898,7 @@ pub fn capture_selected_paths_cancellable(
             last,
             boundary,
             root_identity,
+            key_unheld_content: false,
             cancelled,
         },
     )
@@ -7828,6 +7910,7 @@ fn recorded_capture_attempt(
     visibility: &SourceVisibility,
     (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
     (published, last): (&WorkspaceIndex, &LastCapture),
+    key_unheld_content: bool,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RecordedCapture, RiftError> {
     let root = canonical_root(root)?;
@@ -7856,6 +7939,7 @@ fn recorded_capture_attempt(
                 limits,
                 (published, last),
                 (boundary, root_identity),
+                key_unheld_content,
                 cancelled,
             )?;
             next = recorded.last;
@@ -7875,6 +7959,7 @@ struct PathCapture<'capture> {
     last: &'capture LastCapture,
     next: &'capture mut LastCapture,
     proof: (Option<CaptureBoundary>, Option<RootIdentity>, bool),
+    key_unheld_content: bool,
     cancelled: &'capture (dyn Fn() -> bool + Sync),
 }
 
@@ -7900,6 +7985,7 @@ impl PathCapture<'_> {
             boundary: self.proof.0,
             root_identity: self.proof.1.as_ref(),
             trusts_records: self.proof.2,
+            key_unheld_content: self.key_unheld_content,
         };
         let root = self.root;
         let read: Vec<_> = paths
@@ -14775,13 +14861,14 @@ mod tests {
         fs::write(&sealed, "sealed\n").expect("sealed file");
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000))
             .expect("fixture permissions set");
-        let policy = WorkspaceSourcePolicy::build(
+        let mut policy = WorkspaceSourcePolicy::build(
             directory.path(),
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
             &TextFileInclusion::default(),
         )
         .expect("source policy");
+        policy.status_change_time = StatusChangeTime::Verified;
         let outcome = policy.visible_digests();
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o644))
             .expect("fixture permissions restore");
@@ -17091,6 +17178,100 @@ mod tests {
     }
 
     #[test]
+    fn a_file_no_record_holds_is_keyed_by_content_where_a_stat_does_not_name_its_bytes() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path().canonicalize().expect("canonical root");
+        let path = root.join("opaque.bin");
+        fs::write(&path, b"first bytes!").expect("fixture bytes");
+        let policy = WorkspaceSourcePolicy::build(
+            &root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("the fixture policy must compile");
+        let stat = || {
+            policy
+                .visible_stat(&path)
+                .expect("stat")
+                .expect("visible file")
+        };
+        let key = |status| {
+            policy
+                .unheld_key(&path, stat(), true, status)
+                .expect("key")
+                .expect("visible file")
+        };
+        let before = stat();
+        let content = key(StatusChangeTime::Unverified);
+        assert_eq!(content, content_key(b"first bytes!", before, true));
+        assert_eq!(
+            key(StatusChangeTime::Verified),
+            stat_key(before, true),
+            "a verified status change time needs no read"
+        );
+        // A rewrite of the same length that restores the modification time is all a
+        // platform without a status change time shows of an edit.
+        rewrite(
+            &path,
+            b"other bytes!",
+            before.modified.expect("modification time"),
+        );
+        let after = stat();
+        assert_eq!(
+            (after.length, after.modified),
+            (before.length, before.modified)
+        );
+        assert_ne!(key(StatusChangeTime::Unverified), content);
+        assert_eq!(
+            key(StatusChangeTime::Unverified),
+            content_key(b"other bytes!", after, true)
+        );
+        fs::remove_file(&path).expect("remove fixture");
+        assert_eq!(
+            policy
+                .unheld_key(&path, after, true, StatusChangeTime::Unverified)
+                .expect("key"),
+            None
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_visible_capture_refuses_a_symbolic_link_that_replaced_a_file() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        let path = root.join("opaque.bin");
+        let replacement = root.join("replacement.bin");
+        fs::write(&path, "original").expect("visible file");
+        fs::write(&replacement, "replacement").expect("replacement");
+        let policy = WorkspaceSourcePolicy::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("source policy");
+        let stat = policy.visible_stat(&path).expect("stat").expect("file");
+        fs::remove_file(&path).expect("remove original file");
+        std::os::unix::fs::symlink(&replacement, &path).expect("replace with symbolic link");
+        let error = policy
+            .unheld_key(&path, stat, true, StatusChangeTime::Unverified)
+            .expect_err("the observed file changed before opening it");
+        assert_eq!(
+            error.slug(),
+            errors::index::workspace_changed_during_capture::SLUG
+        );
+        assert_eq!(
+            std::error::Error::source(&error)
+                .and_then(|error| error.downcast_ref::<std::io::Error>())
+                .and_then(std::io::Error::raw_os_error),
+            Some(nix::errno::Errno::ELOOP as i32),
+            "opening the symbolic link failed before reading it"
+        );
+    }
+
+    #[test]
     fn visible_capture_reuses_selected_reads_and_retains_refused_raw_bytes() {
         visible_capture_reuses_selected_reads_from(&LastCapture::default);
     }
@@ -17135,11 +17316,7 @@ mod tests {
         );
         let selected = entries.len() - 1;
         let (indexed, visible, last) = capture(&start());
-        assert_eq!(
-            last.read_paths(),
-            selected,
-            "selected files are read once; an unclassified file is keyed by its stat"
-        );
+        assert_eq!(last.read_paths(), selected, "selected files are read once");
         assert_eq!(
             indexed.changes().len(),
             1,
@@ -17177,8 +17354,35 @@ mod tests {
             "restored modification time does not hide raw edits"
         );
         assert_ne!(changed, visible);
-        let (_, cold, _) = capture(&LastCapture::default());
+        let (_, cold, _) = capture(&start());
         assert_eq!(changed, cold, "stat reuse equals a fresh raw read");
+        if start().status_change_time_at(root) == StatusChangeTime::Unverified {
+            let binary_stat = FileStat::of(&fs::metadata(&binary).expect("binary stat"));
+            assert_eq!(
+                changed.get(&ProjectPath::new("binary.rs").expect("path")),
+                Some(content_key(b"changed\0raw!", binary_stat, true)),
+                "selected files use the bytes already read"
+            );
+            let policy =
+                WorkspaceSourcePolicy::build(root, limits, &SourceVisibility::default(), &text)
+                    .expect("source policy");
+            let opaque = root.join("opaque.bin");
+            let modified = fs::metadata(&opaque)
+                .expect("opaque stat")
+                .modified()
+                .expect("mtime");
+            rewrite(&opaque, b"unclassified edits", modified);
+            let (_, edited, _) = capture(&reused);
+            let path = ProjectPath::new("opaque.bin").expect("path");
+            let stat = policy.visible_stat(&opaque).expect("stat").expect("file");
+            assert_ne!(edited.get(&path), changed.get(&path));
+            assert_eq!(
+                edited.get(&path),
+                policy
+                    .unheld_key(&opaque, stat, true, StatusChangeTime::Unverified)
+                    .expect("key")
+            );
+        }
     }
 
     #[test]
@@ -17215,7 +17419,7 @@ mod tests {
             visible.is_empty(),
             "no key describes a file past the per-file bound"
         );
-        assert_eq!(last.read_paths(), 0, "an unclassified file is never read");
+        assert_eq!(last.read_paths(), 0, "no selected file is read");
         let error = capture(limits(2, 4, 8), &|| true).expect_err("cancelled capture");
         assert_eq!(error.slug(), errors::index::workspace_cancelled::SLUG);
         for (path, bytes) in [("a.rs", b"// a"), ("b.rs", b"// b")] {
@@ -17528,9 +17732,8 @@ mod tests {
         assert_eq!(error_path(&error), Some(sealed.clone()));
     }
 
-    /// A visible capture keys the files no language or text rule selects by their stat, so
-    /// one the process cannot read never fails it, and the indexed capture never opens
-    /// that file either.
+    /// An indexed capture never opens a file no language or text rule selects. A visible
+    /// capture can key that file without opening it when the status change time is verified.
     #[cfg(unix)]
     #[test]
     fn test_visible_capture_keys_an_unselected_file_the_process_cannot_read() {
@@ -17545,7 +17748,7 @@ mod tests {
         let visibility = SourceVisibility::default();
         let text = TextFileInclusion::new(vec!["**/*.txt".to_owned()], 1_024);
         let languages = LanguageFileSelections::default();
-        let last = LastCapture::default();
+        let last = LastCapture::with_status_change_time(StatusChangeTime::Verified);
         let indexed =
             captured_files_with_languages(&root, limits, &visibility, &text, &languages, &last);
         let visible = capture_visible_digests_with_languages_cancellable(
