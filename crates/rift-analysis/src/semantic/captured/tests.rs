@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use rift_core::{FileDigest, ProjectPath};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
 use rift_protocol::read::Language;
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
@@ -624,16 +624,17 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
             .semantics
             .assembled("rift://symbol/rust/src/lib.rs/start")
             .expect("retained declaration");
-        let expected = SymbolIdentity::new(
+        let expected = SymbolFqdn::new(
             owner.clone(),
-            language.clone(),
-            rift_protocol::identity::SymbolPath::declaration(
+            &language,
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec![name.to_owned()],
                 vec!["start".to_owned()],
             ),
         )
         .expect("logical namespace")
-        .wire_identity();
+        .as_str()
+        .to_owned();
         assert_eq!(
             assembled.identity().expect("current proof").as_str(),
             expected
@@ -686,9 +687,8 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
             .semantics
             .assembled("rift://symbol/rust/src/lib.rs/start")
             .expect("declaration");
-        let logical =
-            SymbolIdentity::parse(assembled.identity().expect("canonical identity").as_str())
-                .expect("shared codec");
+        let logical = SymbolFqdn::parse(assembled.identity().expect("canonical identity").as_str())
+            .expect("shared codec");
         assert!(logical.matches_owner(&owner));
         for key in assembled.contributions() {
             let contribution = built

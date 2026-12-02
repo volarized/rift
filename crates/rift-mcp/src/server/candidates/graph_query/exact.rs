@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
-use rift_protocol::read::{FacetsParams, ReadWarning, Symbol, SymbolId, SyntaxElement};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+use rift_protocol::read::{FacetsParams, ReadWarning, Symbol, SyntaxElement};
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, SymbolUnavailableReason};
@@ -36,7 +36,7 @@ impl ExactFacts {
         let Some(symbol) = &self.symbol else {
             return Ok(());
         };
-        let id = symbol.id.as_ref().ok_or_else(coverage_failure)?;
+        let id = symbol.fqdn.as_ref().ok_or_else(coverage_failure)?;
         dataset.insert(GraphFact::SymbolDetails {
             address: SymbolAddress::Established(id),
             name: &symbol.name,
@@ -72,7 +72,7 @@ impl RiftMcp {
         let Some(SymbolSelection::Identified(id)) = selection else {
             return Ok(Ok(None));
         };
-        let identity = SymbolIdentity::parse(id)?;
+        let identity = SymbolFqdn::parse(id)?;
         if identity.owner().is_local() {
             return Ok(Ok(None));
         }
@@ -81,10 +81,10 @@ impl RiftMcp {
         let release = match identity.owner() {
             SymbolOwner::Package { manager, .. } => crate::global::workspace_release(
                 context,
-                identity.owner(),
-                configuration.registries.for_manager(manager).as_ref(),
+                &identity.owner(),
+                configuration.registries.for_manager(&manager).as_ref(),
             ),
-            owner => selected_release(context, owner),
+            owner => selected_release(context, &owner),
         };
         let Some(revision) =
             release.filter(|_| configuration.enabled && !query.names_local_graph())
@@ -93,7 +93,7 @@ impl RiftMcp {
                 SymbolUnavailableReason::InsufficientCoverage,
             )));
         };
-        let id = SymbolId(id.to_owned());
+        let id = SymbolFqdn::parse(id)?;
         let mut request = exact_request(&id, &revision);
         request.include.history = query.history_selection().is_some();
         let answer = self.global.exact_symbol(&configuration, &request).await?;
@@ -148,7 +148,7 @@ impl RiftMcp {
     async fn acquire_remote_facets(
         &self,
         configuration: &rift_protocol::configuration::GlobalConfiguration,
-        id: &SymbolId,
+        id: &SymbolFqdn,
         revision: &Revision,
         limits: GraphLimits,
         result: &mut ExactFacts,
@@ -158,7 +158,7 @@ impl RiftMcp {
         let mut remaining_bytes = limits.literal_bytes_max();
         for _ in 0..SYNTAX_ELEMENT_PAGES_MAX {
             let mut page = self.global.symbol_kinds(configuration, &request).await?;
-            if &page.revision != revision || &page.symbol != id {
+            if &page.revision != revision || &page.fqdn != id {
                 return Ok(Some(unavailable(SymbolUnavailableReason::ViewContext)));
             }
             if page.warnings.iter().any(|warning| {
@@ -220,10 +220,10 @@ fn record_facet_cut(bound: &'static str) {
     );
 }
 
-pub(super) fn exact_request(id: &SymbolId, revision: &Revision) -> ExactSymbolParams {
+pub(super) fn exact_request(id: &SymbolFqdn, revision: &Revision) -> ExactSymbolParams {
     ExactSymbolParams {
         registry: None,
-        id: id.clone(),
+        fqdn: id.clone(),
         include: rift_protocol::read::SymbolInclude::default(),
         revision: Some(revision.clone()),
         max_results: 1,

@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, SourceRange};
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol, StoredEdge};
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{
     EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, ExtensionKey, Extensions, SourceKind,
-    SourceUnitId, SourceUnitSpan, Symbol, SymbolId, TextRange,
+    SourceUnitId, SourceUnitSpan, Symbol, TextRange,
 };
 use rift_syntax::{
     ByteRange, RustSyntaxProvider, StaticBinding, StaticBindingKind, StaticFacts, SyntaxLimits,
@@ -191,8 +191,8 @@ fn macro_targets<'a>(
         .objects
         .iter()
         .filter_map(|object| {
-            let identity = object.id.as_ref()?;
-            let owner = SymbolIdentity::parse(identity.as_str()).ok()?;
+            let identity = object.fqdn.as_ref()?;
+            let owner = SymbolFqdn::parse(identity.as_str()).ok()?;
             (owner.matches_owner(&publication.owner)
                 && object.language.name == "rust"
                 && matches!(
@@ -456,8 +456,8 @@ fn matches_written(unit: &PackageSourceUnit, range: SourceRange, name: &str) -> 
 }
 
 type EdgeKey<'a> = (
-    &'a SymbolId,
-    &'a SymbolId,
+    &'a SymbolFqdn,
+    &'a SymbolFqdn,
     &'a SourceUnitId,
     u64,
     u64,

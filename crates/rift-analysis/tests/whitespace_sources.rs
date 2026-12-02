@@ -18,8 +18,8 @@ fn stored_edges(publication: &PackagePublication) -> Vec<(String, String, String
         .map(|edge| {
             (
                 format!("{:?}", edge.kinds),
-                edge.from.0.clone(),
-                edge.to.0.clone(),
+                edge.from.as_str().to_owned(),
+                edge.to.as_str().to_owned(),
             )
         })
         .collect::<Vec<_>>();
@@ -97,7 +97,7 @@ fn python_packages_keep_modules_without_tokens() {
                     declaration.range.end <= u64::try_from(unit.source.len()).expect("length"),
                     "{text:?}"
                 );
-                (unit.path.0.clone(), declaration.symbol.0.clone())
+                (unit.path.0.clone(), declaration.symbol.as_str().to_owned())
             })
             .collect::<Vec<_>>();
         declared.sort();

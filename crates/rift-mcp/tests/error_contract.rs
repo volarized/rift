@@ -132,7 +132,7 @@ async fn observed_symbol_call(
     )?;
     let (client, server_task) = workspace_client::served_root(root).await?;
     let id = workspace_client::captured_seed(&client, "beacon", "lib.rs").await?;
-    request["id"] = id.into();
+    request["fqdn"] = id.into();
     let outcome = client
         .call_tool(workspace_client::tool_request("symbols", &request))
         .await;
@@ -154,7 +154,7 @@ async fn assert_symbol_without_history(root: &std::path::Path) -> TestResult {
     assert_eq!(result.is_error, Some(false), "{result:?}");
     let answer = result.structured_content.ok_or("found symbol absent")?;
     let answer = &answer["symbols"][0];
-    assert!(answer["symbol"]["id"].is_string(), "{answer}");
+    assert!(answer["symbol"]["fqdn"].is_string(), "{answer}");
     assert!(answer.get("history").is_none(), "{answer}");
     assert!(answer.get("warnings").is_none(), "{answer}");
     Ok(())

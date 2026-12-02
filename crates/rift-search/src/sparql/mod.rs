@@ -9,7 +9,7 @@
 //! # Examples
 //!
 //! ```
-//! use rift_protocol::read::{Language, SymbolId};
+//! use rift_protocol::read::{Language, SymbolFqdn};
 //! use rift_search::sparql::{
 //!     GraphAnswer, GraphDataset, GraphFact, GraphLimits, GraphQuery, GraphTerm,
 //!     QueryCancellation, SymbolRelation,
@@ -17,8 +17,8 @@
 //!
 //! let limits = GraphLimits::default();
 //! let rust = Language { name: "rust".to_owned(), dialect: None };
-//! let main = SymbolId("rift://symbol/local/rust/app/main".to_owned());
-//! let parse = SymbolId("rift://symbol/local/rust/app/parser/parse".to_owned());
+//! let main = SymbolFqdn::parse("rift://symbol/local/rust/app/main").expect("canonical symbol FQDN");
+//! let parse = SymbolFqdn::parse("rift://symbol/local/rust/app/parser/parse").expect("canonical symbol FQDN");
 //! let mut graph = GraphDataset::builder(limits);
 //! graph.insert(GraphFact::Symbol { symbol: &main, kind: "function", language: &rust })?;
 //! graph.insert(GraphFact::Relation {

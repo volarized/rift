@@ -5,15 +5,16 @@ use rift_protocol::configuration::PackageConfiguration;
 use rift_protocol::read::{EdgeDerivation, EdgeProvider, SourceLocation};
 
 fn declaration_ends_with(id: &str, expected: &str) -> bool {
-    let identity = SymbolIdentity::parse(id).expect("published symbol");
-    let mut declarations = identity.path().declarations().iter().rev();
+    let identity = SymbolFqdn::parse(id).expect("published symbol");
+    let declarations = identity.path();
+    let mut declarations = declarations.declarations().iter().rev();
     expected
         .rsplit('/')
         .all(|name| declarations.next().is_some_and(|declared| declared == name))
 }
 
 fn declaration_contains(id: &str, expected: &str) -> bool {
-    let identity = SymbolIdentity::parse(id).expect("published symbol");
+    let identity = SymbolFqdn::parse(id).expect("published symbol");
     let expected = expected.split('/').collect::<Vec<_>>();
     let (name, parent) = expected.split_last().expect("expected declaration");
     identity
@@ -27,7 +28,7 @@ fn declaration_contains(id: &str, expected: &str) -> bool {
 }
 
 fn declaration_name(id: &str) -> String {
-    SymbolIdentity::parse(id)
+    SymbolFqdn::parse(id)
         .expect("published symbol")
         .path()
         .declarations()
@@ -320,7 +321,7 @@ fn typescript_quoted_member_signatures_keep_the_written_name() {
             .iter()
             .find(|row| row.source == written)
             .expect("written member signature");
-        let identity = rift_protocol::identity::SymbolIdentity::parse(declaration.symbol.as_str())
+        let identity = rift_protocol::identity::SymbolFqdn::parse(declaration.symbol.as_str())
             .expect("checked member identity");
         assert_eq!(
             identity.path().declarations().last().map(String::as_str),
@@ -493,7 +494,7 @@ fn typescript_local_export_selectors_reference_their_written_declarations() {
         .objects
         .iter()
         .find(|symbol| symbol.name == "beacon" && symbol.kinds.contains(&SymbolKind::Module))
-        .and_then(|symbol| symbol.id.as_ref())
+        .and_then(|symbol| symbol.fqdn.as_ref())
         .expect("checked entry module");
     let site = |statement: &str, name: &str| {
         let start = SOURCE.find(statement).expect("written statement");
@@ -603,7 +604,7 @@ fn package_retains_distinct_top_level_argument_properties_in_non_entry_files() {
         };
         assert!(!declaration.public);
         assert!(publication.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&declaration.symbol)
+            object.fqdn.as_ref() == Some(&declaration.symbol)
                 && object.name == "action"
                 && object.kind.0 == "property"
         }));
@@ -691,7 +692,11 @@ fn non_entry_argument_properties_keep_the_prior_retained_byte_budget() {
     assert_eq!(exact.edges, room.edges);
     assert_eq!(exact.objects.len(), room.objects.len());
     assert_eq!(
-        exact.objects.iter().filter(|row| row.id.is_none()).count(),
+        exact
+            .objects
+            .iter()
+            .filter(|row| row.fqdn.is_none())
+            .count(),
         2
     );
     let generous = argument_property_publication(bytes + 192).expect("bounded surplus");
@@ -765,7 +770,7 @@ fn package_retains_private_properties_of_distinct_returned_literals() {
             "returned/result#"
         ));
         assert!(publication.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&row.symbol)
+            object.fqdn.as_ref() == Some(&row.symbol)
                 && object.name == "result"
                 && object.kind.0 == "property"
         }));
@@ -849,9 +854,9 @@ fn module_imports_keep_exact_owners_ranges_and_existing_aliases() {
     assert_eq!(modules.len(), 2);
     let module = modules
         .iter()
-        .find(|object| object.id.as_ref().map(SymbolId::as_str) == Some(MODULE))
+        .find(|object| object.fqdn.as_ref().map(SymbolFqdn::as_str) == Some(MODULE))
         .expect("checked importing module");
-    assert_eq!(module.id.as_ref().map(SymbolId::as_str), Some(MODULE));
+    assert_eq!(module.fqdn.as_ref().map(SymbolFqdn::as_str), Some(MODULE));
     assert_eq!(module.name, "app");
     assert_eq!(module.origin.source_kind, SourceKind::Authored);
     assert!(module.origin.location.is_some());
@@ -871,7 +876,7 @@ fn module_imports_keep_exact_owners_ranges_and_existing_aliases() {
         .iter()
         .find(|unit| unit.path.0 == ENTRY)
         .expect("import source");
-    let owner = CoreSymbolId::new(MODULE.to_owned()).expect("canonical module");
+    let owner = SymbolFqdn::parse(MODULE).expect("canonical module");
     let imports = publication
         .edges
         .iter()
@@ -976,7 +981,7 @@ fn typescript_local_export_references_follow_existing_package_edges() {
             objects: publication
                 .objects
                 .iter()
-                .filter(|row| row.id.as_ref().is_none_or(|id| !callbacks.contains(id)))
+                .filter(|row| row.fqdn.as_ref().is_none_or(|id| !callbacks.contains(id)))
                 .cloned()
                 .collect(),
             declarations: publication
@@ -1070,7 +1075,7 @@ fn module_imports_refuse_uncertain_sources_and_publication_bounds() {
             publication
                 .objects
                 .iter()
-                .filter(|object| object.id.as_ref().is_some_and(|id| id.as_str() == MODULE))
+                .filter(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == MODULE))
                 .count(),
             0,
         );
@@ -1088,7 +1093,7 @@ fn module_imports_refuse_competing_units_and_do_not_spend_an_edge_past_its_bound
     let analysis = analyze_module(SOURCE, MANIFEST, PackageConfiguration::default());
     let (publication, mut files, semantics, _) = analysis.into_parts();
     let mut objects = publication.objects;
-    objects.retain(|object| object.id.as_ref().is_none_or(|id| id.as_str() != MODULE));
+    objects.retain(|object| object.fqdn.as_ref().is_none_or(|id| id.as_str() != MODULE));
     let mut capped = Records {
         objects: objects.clone(),
         units: publication.units.clone(),
@@ -1121,7 +1126,7 @@ fn module_imports_refuse_competing_units_and_do_not_spend_an_edge_past_its_bound
             .all(|edge| edge.from.as_str() != MODULE)
     );
 
-    let module = CoreSymbolId::new(MODULE.to_owned()).expect("canonical module");
+    let module = SymbolFqdn::parse(MODULE).expect("canonical module");
     let sibling = files
         .iter_mut()
         .find(|held| held.file.path().as_str() == NEAR)
@@ -1142,7 +1147,7 @@ fn module_imports_refuse_competing_units_and_do_not_spend_an_edge_past_its_bound
         records
             .objects
             .iter()
-            .all(|object| object.id.as_ref().is_none_or(|id| id.as_str() != MODULE))
+            .all(|object| object.fqdn.as_ref().is_none_or(|id| id.as_str() != MODULE))
     );
     assert!(
         records
@@ -1233,7 +1238,7 @@ fn javascript_file_module_calls_keep_the_physical_entry_and_target() {
                 end: start + 7
             }
         );
-        let owner = CoreSymbolId::new(MODULE).expect("canonical owner");
+        let owner = SymbolFqdn::parse(MODULE).expect("canonical owner");
         assert_eq!(
             semantics
                 .edges()
@@ -1287,7 +1292,7 @@ fn assert_javascript_module_declaration(
     let object = found
         .objects
         .iter()
-        .find(|object| object.id.as_ref().is_some_and(|id| id.as_str() == module))
+        .find(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == module))
         .expect("checked JavaScript module");
     assert_eq!(object.kinds, [SymbolKind::Module]);
     assert_eq!(object.origin.source_kind, SourceKind::Authored);
@@ -1366,7 +1371,7 @@ fn javascript_file_module_calls_do_not_create_a_legacy_script_owner() {
         found
             .objects
             .iter()
-            .all(|object| object.id.as_ref().is_none_or(|id| id.as_str() != MODULE))
+            .all(|object| object.fqdn.as_ref().is_none_or(|id| id.as_str() != MODULE))
     );
     assert!(found.edges.iter().all(|row| row.from.as_str() != MODULE));
 }
@@ -1402,7 +1407,7 @@ fn javascript_file_module_calls_do_not_displace_typescript_module_imports() {
         .into_iter()
         .filter(|object| {
             object
-                .id
+                .fqdn
                 .as_ref()
                 .is_none_or(|id| !matches!(id.as_str(), JS | TS))
         })
@@ -1616,7 +1621,7 @@ fn assert_new_runtime_roles_follow_prior_package_edges(
         objects: publication
             .objects
             .into_iter()
-            .filter(|object| object.id.as_ref().is_none_or(|id| id.as_str() != module))
+            .filter(|object| object.fqdn.as_ref().is_none_or(|id| id.as_str() != module))
             .collect(),
         units: publication.units,
         ..Records::default()
@@ -1632,12 +1637,12 @@ fn assert_new_runtime_roles_follow_prior_package_edges(
     );
 }
 
-fn anonymous_callback_ids(publication: &PackagePublication) -> BTreeSet<&SymbolId> {
+fn anonymous_callback_ids(publication: &PackagePublication) -> BTreeSet<&SymbolFqdn> {
     publication
         .objects
         .iter()
         .filter(|row| row.document_local && row.name.starts_with("$callback#"))
-        .filter_map(|row| row.id.as_ref())
+        .filter_map(|row| row.fqdn.as_ref())
         .collect()
 }
 
@@ -1716,7 +1721,7 @@ fn npm_complete_file_modules_can_publish_without_outgoing_edges() {
             .iter()
             .filter(|object| {
                 object
-                    .id
+                    .fqdn
                     .as_ref()
                     .is_some_and(|symbol| symbol.as_str() == id)
             })
@@ -1762,13 +1767,13 @@ fn npm_written_file_modules_publish_their_own_source() {
             .find(|object| {
                 object.kinds.contains(&SymbolKind::Module)
                     && object
-                        .id
+                        .fqdn
                         .as_ref()
                         .is_some_and(|identity| identity.as_str().ends_with(suffix))
             })
             .expect("file module");
         assert_eq!(object.origin.source_kind, SourceKind::Authored);
-        let module = object.id.as_ref().expect("module identity");
+        let module = object.fqdn.as_ref().expect("module identity");
         let row = publication
             .declarations
             .iter()
@@ -1852,7 +1857,7 @@ fn empty_file_modules_refuse_a_competing_selected_source() {
         .expect("competing source publication");
     assert!(records.objects.iter().all(|object| {
         object
-            .id
+            .fqdn
             .as_ref()
             .is_none_or(|id| id.as_str() != module.as_str())
     }));
@@ -1885,7 +1890,7 @@ fn empty_file_module_objects_follow_existing_module_edge_owners_at_the_cap() {
     let entry = publication
         .objects
         .iter()
-        .find(|object| object.id.as_ref().is_some_and(|id| id.as_str() == ENTRY))
+        .find(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == ENTRY))
         .expect("published entry module");
     assert_eq!(entry.registry, publication.owner.registry());
     let declared = publication
@@ -1908,7 +1913,7 @@ fn empty_file_module_objects_follow_existing_module_edge_owners_at_the_cap() {
     let worker = capped
         .objects
         .iter()
-        .find(|object| object.id.as_ref().is_some_and(|id| id.as_str() == WORKER))
+        .find(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == WORKER))
         .expect("retained worker module");
     assert_eq!(worker.registry, publication.owner.registry());
     assert!(
@@ -1921,7 +1926,7 @@ fn empty_file_module_objects_follow_existing_module_edge_owners_at_the_cap() {
         capped
             .objects
             .iter()
-            .all(|object| { object.id.as_ref().is_none_or(|id| id.as_str() != ENTRY) })
+            .all(|object| { object.fqdn.as_ref().is_none_or(|id| id.as_str() != ENTRY) })
     );
     assert!(capped.symbols_truncated);
 }
@@ -2403,7 +2408,7 @@ fn package_retains_named_call_argument_properties_without_moving_assigned_keys()
             .expect("physical property");
         assert!(!row.public);
         assert!(publication.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&row.symbol)
+            object.fqdn.as_ref() == Some(&row.symbol)
                 && object.name == "status"
                 && object.kind.0 == "property"
         }));
@@ -2648,7 +2653,7 @@ fn package_keeps_initializer_properties_under_their_physical_lexical_bindings() 
             "initialize/record#"
         ));
         assert!(publication.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&property.symbol)
+            object.fqdn.as_ref() == Some(&property.symbol)
                 && object.container.as_ref() == Some(&owner.symbol)
                 && object.name == "code"
         }));
@@ -2700,7 +2705,7 @@ fn non_entry_literal_properties_keep_uniquely_named_descendants() {
         for (parent, member) in [(details, child), (details, kept), (child, leaf)] {
             assert_eq!(parent.unit, member.unit);
             assert!(graph.objects.iter().any(|row| {
-                row.id.as_ref() == Some(&member.symbol)
+                row.fqdn.as_ref() == Some(&member.symbol)
                     && row.container.as_ref() == Some(&parent.symbol)
             }));
         }
@@ -2829,7 +2834,7 @@ fn npm_javascript_callbacks_keep_physical_parameters_and_reads() {
         let identity = &declaration.symbol;
         assert!(identities.insert(identity));
         assert!(found.objects.iter().any(|object| {
-            object.id.as_ref() == Some(identity)
+            object.fqdn.as_ref() == Some(identity)
                 && object.kinds.contains(&SymbolKind::Parameter)
                 && object.name == "item"
         }));
@@ -2996,7 +3001,7 @@ fn npm_typescript_overloads_retain_their_physical_parameters() {
             .expect("physical overload parameter");
         assert!(identities.insert(&declaration.symbol));
         assert!(found.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&declaration.symbol)
+            object.fqdn.as_ref() == Some(&declaration.symbol)
                 && object.kinds.contains(&SymbolKind::Parameter)
                 && object.name == name
         }));
@@ -3499,7 +3504,7 @@ fn typescript_structured_declarations_own_their_written_type_parameters() {
             })
             .expect("written type parameter");
         assert!(found.objects.iter().any(|row| {
-            row.id.as_ref() == Some(&declaration.symbol)
+            row.fqdn.as_ref() == Some(&declaration.symbol)
                 && row
                     .kinds
                     .contains(&rift_protocol::read::SymbolKind::TypeParameter)
@@ -3581,7 +3586,7 @@ fn javascript_shorthand_property_preserves_both_the_key_and_parameter() {
     assert_ne!(parameter.symbol, property.symbol);
     assert_eq!(parameter.unit, property.unit);
     assert!(found.objects.iter().any(|row| {
-        row.id.as_ref() == Some(&parameter.symbol)
+        row.fqdn.as_ref() == Some(&parameter.symbol)
             && row
                 .kinds
                 .contains(&rift_protocol::read::SymbolKind::Parameter)
@@ -3651,7 +3656,7 @@ fn typescript_callable_type_signatures_keep_distinct_parameter_ranges() {
             })
             .expect("written callable type parameter");
         assert!(found.objects.iter().any(|row| {
-            row.id.as_ref() == Some(&declaration.symbol)
+            row.fqdn.as_ref() == Some(&declaration.symbol)
                 && row
                     .kinds
                     .contains(&rift_protocol::read::SymbolKind::Parameter)
@@ -3819,7 +3824,7 @@ fn javascript_object_and_array_parameters_keep_their_written_lexical_bindings() 
             })
             .expect("authored pattern binding");
         assert!(found.objects.iter().any(|row| {
-            row.id.as_ref() == Some(&parameter.symbol)
+            row.fqdn.as_ref() == Some(&parameter.symbol)
                 && row
                     .kinds
                     .contains(&rift_protocol::read::SymbolKind::Parameter)
@@ -4171,7 +4176,7 @@ fn non_entry_javascript_patterns_keep_their_written_lexical_bindings() {
                 .expect("written local pattern binding");
             assert!(!binding.public);
             assert!(found.objects.iter().any(|row| {
-                row.id.as_ref() == Some(&binding.symbol) && row.kind.0 == "variable"
+                row.fqdn.as_ref() == Some(&binding.symbol) && row.kind.0 == "variable"
             }));
             let read_position = SOURCE[position..]
                 .find("return value")
@@ -4479,7 +4484,7 @@ fn non_entry_named_class_methods_keep_properties_in_separate_return_literals() {
                 .expect("physical method return property");
             assert!(!row.public);
             assert!(found.objects.iter().any(|object| {
-                object.id.as_ref() == Some(&row.symbol)
+                object.fqdn.as_ref() == Some(&row.symbol)
                     && object.container.as_ref() == Some(&owner.symbol)
             }));
             &row.symbol
@@ -4669,7 +4674,7 @@ fn non_entry_returns_keep_nested_keys_under_their_physical_parent() {
         assert_eq!(member.unit, parent.unit);
         assert!(!member.public);
         assert!(found.objects.iter().any(|row| {
-            row.id.as_ref() == Some(&member.symbol)
+            row.fqdn.as_ref() == Some(&member.symbol)
                 && row.container.as_ref() == Some(&parent.symbol)
         }));
         member.symbol.clone()
@@ -4795,7 +4800,7 @@ fn admitted_anonymous_callbacks_keep_written_argument_properties() {
         let object = graph
             .objects
             .iter()
-            .find(|object| object.id.as_ref() == Some(&property.symbol))
+            .find(|object| object.fqdn.as_ref() == Some(&property.symbol))
             .expect("property identity");
         assert_eq!(object.name, "state");
         let caller = object.container.as_ref().expect("argument property owner");
@@ -4899,7 +4904,7 @@ fn scoped_call_initializers_keep_argument_properties_without_result_reads() {
         assert_eq!(property.unit, local.unit);
         assert!(!property.public);
         assert!(found.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&property.symbol)
+            object.fqdn.as_ref() == Some(&property.symbol)
                 && object.container.as_ref() == Some(&local.symbol)
                 && object.name == "code"
         }));
@@ -5035,7 +5040,7 @@ fn javascript_file_modules_keep_local_names_without_an_established_method() {
             .find(|row| row.source == written && row.range == module_runtime_range(start, written))
             .expect("physical local under a checked file module");
         assert!(!row.public);
-        let identity = rift_protocol::identity::SymbolIdentity::parse(row.symbol.as_str())
+        let identity = rift_protocol::identity::SymbolFqdn::parse(row.symbol.as_str())
             .expect("checked identity");
         assert_eq!(identity.path().specifier(), "beacon/reader.mjs");
         assert!(
@@ -5113,7 +5118,7 @@ fn typescript_typed_patterns_keep_bindings_apart_from_the_written_type() {
             .expect("written typed parameter binding");
         assert_ne!(parameter.symbol, property.symbol);
         assert!(found.objects.iter().any(|row| {
-            row.id.as_ref() == Some(&parameter.symbol)
+            row.fqdn.as_ref() == Some(&parameter.symbol)
                 && row
                     .kinds
                     .contains(&rift_protocol::read::SymbolKind::Parameter)
@@ -5491,8 +5496,9 @@ fn javascript_nested_property_arrays_keep_separate_written_slots() {
             .iter()
             .find(|row| &row.unit == unit && row.range == range && row.source == written)
             .unwrap_or_else(|| panic!("missing written nested array property {written}"));
-        let identity = SymbolIdentity::parse(row.symbol.as_str()).expect("property identity");
-        let path = identity.path().declarations();
+        let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("property identity");
+        let path = identity.path();
+        let path = path.declarations();
         let parent = &path[path.len() - 2];
         assert_eq!(parent.split('#').next(), Some(owner));
         if owner == "groups" {
@@ -5552,7 +5558,7 @@ fn javascript_array_records_keep_separate_written_properties() {
     assert_eq!(first.symbol, repeated.symbol);
     assert_ne!(first.symbol, second.symbol);
     for row in [first, second] {
-        let identity = rift_protocol::identity::SymbolIdentity::parse(row.symbol.as_str())
+        let identity = rift_protocol::identity::SymbolFqdn::parse(row.symbol.as_str())
             .expect("checked array property identity");
         assert_eq!(
             identity.path().declarations().first().map(String::as_str),
@@ -5640,7 +5646,7 @@ fn checked_local_assignments_keep_exact_literal_properties_under_the_written_fun
             .expect("exact literal property");
         assert!(identities.insert(&row.symbol));
         assert!(found.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&row.symbol)
+            object.fqdn.as_ref() == Some(&row.symbol)
                 && object.container.as_ref() == Some(&function.symbol)
         }));
     }
@@ -5756,7 +5762,7 @@ fn commonjs_named_export_arrays_keep_properties_under_their_written_slots() {
             found
                 .objects
                 .iter()
-                .any(|row| row.id.as_ref() == Some(&child.symbol)
+                .any(|row| row.fqdn.as_ref() == Some(&child.symbol)
                     && row.container.as_ref() == Some(&parent.symbol))
         );
     }
@@ -5944,7 +5950,7 @@ fn ecmascript_anonymous_arguments_own_their_exact_inner_calls() {
             let object = found
                 .objects
                 .iter()
-                .find(|object| object.id.as_ref() == Some(&call.from))
+                .find(|object| object.fqdn.as_ref() == Some(&call.from))
                 .expect("callback object");
             assert!(object.document_local && object.kinds.contains(&SymbolKind::Callable));
         }
@@ -5983,14 +5989,14 @@ fn assert_callback_edge_capacity(
     found: &PackagePublication,
     files: &[AnalyzedFile],
     semantics: &WorkspaceSemantics,
-    callers: &BTreeSet<SymbolId>,
+    callers: &BTreeSet<SymbolFqdn>,
     first_enclosed: u64,
 ) {
     let enclosing = found
         .objects
         .iter()
         .find_map(|row| {
-            row.id
+            row.fqdn
                 .as_ref()
                 .filter(|id| declaration_ends_with(id.as_str(), "enclosing"))
         })
@@ -6018,7 +6024,7 @@ fn assert_callback_edge_capacity(
         objects: found
             .objects
             .iter()
-            .filter(|row| row.id.as_ref().is_none_or(|id| !callers.contains(id)))
+            .filter(|row| row.fqdn.as_ref().is_none_or(|id| !callers.contains(id)))
             .cloned()
             .collect(),
         declarations: found
@@ -6110,7 +6116,7 @@ fn typescript_anonymous_signatures_keep_each_written_type_parameter_and_use() {
             publication
                 .objects
                 .iter()
-                .any(|symbol| symbol.id.as_ref() == Some(&row.symbol)
+                .any(|symbol| symbol.fqdn.as_ref() == Some(&row.symbol)
                     && symbol.kinds.contains(&SymbolKind::TypeParameter))
         );
         for use_site in sites {
@@ -6203,8 +6209,9 @@ fn javascript_nested_array_elements_keep_checked_property_owners() {
             .iter()
             .find(|row| &row.unit == unit && row.range == range && row.source == written)
             .unwrap_or_else(|| panic!("missing written array element property {written}"));
-        let identity = SymbolIdentity::parse(row.symbol.as_str()).expect("property identity");
-        let path = identity.path().declarations();
+        let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("property identity");
+        let path = identity.path();
+        let path = path.declarations();
         assert_eq!(path[path.len() - 2], owner);
         assert!(identities.insert(row.symbol.clone()));
     }
@@ -6243,26 +6250,24 @@ fn javascript_uses_the_value_of_a_written_string_property_key() {
     .expect("checked package");
     let publication = result.publication();
     publication.validate_facts().expect("valid package facts");
-    let declaration = |source: &str, name: &str| {
-        let offset = SOURCE.find(source).expect("written declaration");
-        let row = publication
-            .declarations
-            .iter()
-            .find(|row| {
-                row.source == source
-                    && row.source_complete
-                    && row.range == module_runtime_range(offset, source)
-            })
-            .expect("exact source declaration");
-        assert!(declaration_ends_with(row.symbol.as_str(), name));
-        assert!(
-            publication
-                .objects
+    let declaration =
+        |source: &str, name: &str| {
+            let offset = SOURCE.find(source).expect("written declaration");
+            let row = publication
+                .declarations
                 .iter()
-                .any(|object| { object.id.as_ref() == Some(&row.symbol) && object.name == name })
-        );
-        row
-    };
+                .find(|row| {
+                    row.source == source
+                        && row.source_complete
+                        && row.range == module_runtime_range(offset, source)
+                })
+                .expect("exact source declaration");
+            assert!(declaration_ends_with(row.symbol.as_str(), name));
+            assert!(publication.objects.iter().any(|object| {
+                object.fqdn.as_ref() == Some(&row.symbol) && object.name == name
+            }));
+            row
+        };
     let fresh = declaration("'fresh': 1", "fresh");
     let size = declaration("\"cache-size\": 2", "cache-size");
     declaration("\"rotate\"() { return 1; }", "rotate");
@@ -6805,7 +6810,7 @@ fn checked_private_import_keeps_the_runtime_same_manifest_closure() {
             assert_eq!(held.is_some(), admitted, "{path}");
             if let Some(held) = held {
                 assert!(held.source_complete && !held.public);
-                let identity = rift_protocol::identity::SymbolIdentity::parse(held.symbol.as_str())
+                let identity = rift_protocol::identity::SymbolFqdn::parse(held.symbol.as_str())
                     .expect("checked private module identity");
                 assert_eq!(identity.path().specifier(), format!("beacon/{path}"));
                 assert_eq!(identity.path().declarations(), [name]);
@@ -7333,7 +7338,7 @@ fn javascript_assignments_keep_distinct_checked_member_literal_owners() {
         let symbol = found
             .objects
             .iter()
-            .find(|symbol| symbol.id.as_ref() == Some(&child.symbol))
+            .find(|symbol| symbol.fqdn.as_ref() == Some(&child.symbol))
             .expect("authored nested property");
         assert_eq!(symbol.container.as_ref(), Some(&parent.symbol));
     }
@@ -7428,7 +7433,7 @@ fn javascript_callback_arguments_keep_checked_runtime_member_reads() {
                     found
                         .objects
                         .iter()
-                        .any(|row| row.id.as_ref() == Some(id) && row.document_local)
+                        .any(|row| row.fqdn.as_ref() == Some(id) && row.document_local)
                 );
             }
         }
@@ -7457,14 +7462,14 @@ fn assert_callback_reads_preserve_prior_records_at_the_cap(
     found: &PackagePublication,
     files: &[AnalyzedFile],
     semantics: &WorkspaceSemantics,
-    callbacks: &BTreeSet<&SymbolId>,
-    existing: &SymbolId,
+    callbacks: &BTreeSet<&SymbolFqdn>,
+    existing: &SymbolFqdn,
 ) {
-    let prior_owner = |id: &SymbolId| id == existing || !callbacks.contains(id);
+    let prior_owner = |id: &SymbolFqdn| id == existing || !callbacks.contains(id);
     let prior_objects = found
         .objects
         .iter()
-        .filter(|row| row.id.as_ref().is_none_or(prior_owner))
+        .filter(|row| row.fqdn.as_ref().is_none_or(prior_owner))
         .cloned()
         .collect::<Vec<_>>();
     let prior_declarations = found
@@ -7712,7 +7717,7 @@ fn checked_commonjs_expression_entries_keep_the_module_and_relative_load() {
                     && row.source == source
                     && row.range.start == 0
                     && publication.objects.iter().any(|object| {
-                        object.id.as_ref() == Some(&row.symbol)
+                        object.fqdn.as_ref() == Some(&row.symbol)
                             && object.kinds.contains(&SymbolKind::Module)
                     })
             })
@@ -7853,7 +7858,7 @@ fn written_argument_properties_keep_the_same_callback_without_a_call_target() {
             let property = found
                 .objects
                 .iter()
-                .find(|object| object.id.as_ref() == Some(&insert.symbol))
+                .find(|object| object.fqdn.as_ref() == Some(&insert.symbol))
                 .expect("property object");
             let callback = property.container.as_ref().expect("physical callback");
             let owner = found
@@ -8022,7 +8027,7 @@ fn closed_anonymous_commonjs_callable_keeps_its_exact_literal_properties() {
             .expect("complete written property");
         assert!(properties.insert(&row.symbol));
         assert!(publication.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&row.symbol)
+            object.fqdn.as_ref() == Some(&row.symbol)
                 && object.container.as_ref() == Some(&callable.symbol)
         }));
     }
@@ -8820,7 +8825,7 @@ fn typescript_class_methods_keep_repeated_direct_argument_properties() {
             .expect("written property");
         assert!(identities.insert(&row.symbol));
         assert!(found.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&row.symbol)
+            object.fqdn.as_ref() == Some(&row.symbol)
                 && object.container.as_ref() == Some(&method.symbol)
         }));
     }
@@ -8907,7 +8912,7 @@ fn inline_assigned_literal_properties_keep_their_written_local_owner() {
             module_runtime_range(SOURCE.find(text).expect("written property"), text),
         );
         assert!(publication.objects.iter().any(|row| {
-            row.id.as_ref() == Some(&property.symbol)
+            row.fqdn.as_ref() == Some(&property.symbol)
                 && row.container.as_ref() == Some(&owner.symbol)
         }));
     }
@@ -9008,7 +9013,7 @@ fn initializer_members_stay_with_the_separately_placed_local_binding() {
             module_runtime_range(SOURCE.find(source).expect("physical member"), source),
         );
         assert!(publication.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&row.symbol)
+            object.fqdn.as_ref() == Some(&row.symbol)
                 && object.container.as_ref() == Some(&variable.symbol)
         }));
         assert!(!publication.declarations.iter().any(|child| {
@@ -9147,7 +9152,7 @@ fn nested_array_initializers_keep_properties_under_their_written_variable() {
         );
         assert!(ids.insert(&row.symbol));
         assert!(found.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&row.symbol)
+            object.fqdn.as_ref() == Some(&row.symbol)
                 && object.container.as_ref() == Some(&values.symbol)
         }));
     }
@@ -9274,7 +9279,7 @@ fn named_function_value_keeps_checked_assigned_local_properties() {
             module_runtime_range(SOURCE.find(source).expect("pair location"), source),
         );
         assert!(publication.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&row.symbol)
+            object.fqdn.as_ref() == Some(&row.symbol)
                 && object.container.as_ref() == Some(&settings.symbol)
         }));
     }
@@ -9336,7 +9341,7 @@ fn checked_commonjs_relative_imports_keep_independently_admitted_peers() {
                     && row.source_complete
                     && row.source == unit.source
                     && publication.objects.iter().any(|object| {
-                        object.id.as_ref() == Some(&row.symbol)
+                        object.fqdn.as_ref() == Some(&row.symbol)
                             && object.kinds == [rift_protocol::read::SymbolKind::Module]
                     })
             })?;
@@ -9435,7 +9440,7 @@ fn assigned_shorthand_keeps_distinct_module_and_initializer_owners() {
         (written("deleted: 2", "pair"), &change.symbol),
     ] {
         assert!(publication.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&row.symbol) && object.container.as_ref() == Some(owner)
+            object.fqdn.as_ref() == Some(&row.symbol) && object.container.as_ref() == Some(owner)
         }));
     }
     let unknown = SOURCE.replace("let output;\n", "");
@@ -9504,7 +9509,7 @@ fn retained_callback_keeps_independently_written_argument_properties() {
             let callback = publication
                 .objects
                 .iter()
-                .find(|object| object.id.as_ref() == Some(&declared.symbol))
+                .find(|object| object.fqdn.as_ref() == Some(&declared.symbol))
                 .and_then(|object| object.container.as_ref())
                 .expect("written callback owner");
             assert!(
@@ -9623,7 +9628,7 @@ fn checked_local_reads_keep_prior_callback_argument_properties() {
             let container = publication
                 .objects
                 .iter()
-                .find(|object| object.id.as_ref() == Some(&field.symbol))
+                .find(|object| object.fqdn.as_ref() == Some(&field.symbol))
                 .and_then(|object| object.container.as_ref());
             assert_eq!(container, Some(&callback.symbol));
             ids.push(field.symbol.clone());
@@ -9673,11 +9678,11 @@ fn checked_callback_arguments_keep_distinct_written_quote_and_nested_pairs() {
             })
             .expect("exact written property retained")
     };
-    let parent = |id: &rift_protocol::read::SymbolId| {
+    let parent = |id: &rift_protocol::read::SymbolFqdn| {
         graph
             .objects
             .iter()
-            .find(|row| row.id.as_ref() == Some(id))
+            .find(|row| row.fqdn.as_ref() == Some(id))
             .and_then(|row| row.container.as_ref())
             .expect("property owner")
     };
@@ -9714,7 +9719,7 @@ fn checked_callback_arguments_keep_distinct_written_quote_and_nested_pairs() {
         let object = graph
             .objects
             .iter()
-            .find(|row| row.id.as_ref() == Some(&declined.symbol))
+            .find(|row| row.fqdn.as_ref() == Some(&declined.symbol))
             .expect("existing unscoped property");
         assert!(object.container.is_none());
     }
@@ -9815,7 +9820,7 @@ fn assert_ecmascript_class_member_scopes(
             .filter(|row| {
                 row.name == name
                     && row.kinds.contains(&SymbolKind::Static) == is_static
-                    && row.id.is_some()
+                    && row.fqdn.is_some()
                     && row
                         .container
                         .as_ref()
@@ -9828,7 +9833,7 @@ fn assert_ecmascript_class_member_scopes(
         let [object] = objects.as_slice() else {
             panic!("one placed class member {source_path} {name} {is_static}: {objects:?}");
         };
-        let id = object.id.as_ref().expect("class member identity");
+        let id = object.fqdn.as_ref().expect("class member identity");
         assert_eq!(
             found
                 .declarations
@@ -9921,13 +9926,13 @@ fn non_entry_typescript_class_keeps_overloads_of_each_method_owner() {
                                 .container
                                 .as_ref()
                                 .is_some_and(|id| declaration_ends_with(id.as_str(), "Writer"))
-                            && row.id.is_some()
+                            && row.fqdn.is_some()
                     })
                     .collect();
                 let [object] = rows.as_slice() else {
                     panic!("one checked method owner for {name} static={is_static}: {rows:?}");
                 };
-                let id = object.id.as_ref().expect("member identity");
+                let id = object.fqdn.as_ref().expect("member identity");
                 let facets: Vec<_> = found
                     .declarations
                     .iter()
@@ -9986,7 +9991,7 @@ fn checked_typescript_source_reexport_retains_its_module_and_specifier() {
                 && row.range.start == 0
                 && row.source == FACADE
                 && graph.objects.iter().any(|object| {
-                    object.id.as_ref() == Some(&row.symbol)
+                    object.fqdn.as_ref() == Some(&row.symbol)
                         && object.kinds.contains(&SymbolKind::Module)
                 })
         })
@@ -10008,11 +10013,9 @@ fn checked_typescript_source_reexport_retains_its_module_and_specifier() {
                     && usize::try_from(site.range.end) == Ok(end)
             })
     }));
-    assert!(
-        graph.edges.iter().any(|edge| {
-            edge.kinds == [EdgeKind::Reads] && edge.to.0.contains("worker.ts#ready")
-        })
-    );
+    assert!(graph.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Reads] && edge.to.as_str().to_owned().contains("worker.ts#ready")
+    }));
 
     let missing_target = USE.replace("../index.js", "../absent.js");
     let missing = collect(FACADE, &missing_target);
@@ -10095,7 +10098,7 @@ fn checked_typescript_callback_body_keeps_its_selected_file_module() {
         assert!(graph.edges.iter().any(|edge| {
             edge.kinds == [EdgeKind::Imports]
                 && edge.from == module.symbol
-                && edge.to.0.ends_with("/index.ts")
+                && edge.to.as_str().to_owned().ends_with("/index.ts")
                 && edge.occurrence.as_ref().is_some_and(|site| {
                     site.unit == module.unit
                         && usize::try_from(site.range.start) == Ok(start)
@@ -10319,7 +10322,7 @@ fn checked_module_declaration<'graph>(
             && row.source == source
             && row.source_complete
             && graph.objects.iter().any(|object| {
-                object.id.as_ref() == Some(&row.symbol)
+                object.fqdn.as_ref() == Some(&row.symbol)
                     && object.kinds.contains(&SymbolKind::Module)
             })
     })

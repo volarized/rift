@@ -164,7 +164,7 @@ fn object_at<'analysis>(
         .publication()
         .objects
         .iter()
-        .filter(|object| object.id.as_ref() == Some(&declaration.symbol));
+        .filter(|object| object.fqdn.as_ref() == Some(&declaration.symbol));
     let object = objects.next().expect("established logical object");
     assert!(objects.next().is_none(), "one logical object per ID");
     object
@@ -526,18 +526,20 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
     assert!(!reused.publication().declarations.is_empty());
     assert_eq!(
         object_at(&reused, "src/moved.rs", "open")
-            .id
+            .fqdn
             .as_ref()
             .expect("root object")
-            .0,
+            .as_str()
+            .to_owned(),
         "rift://symbol/cargo/beacon/rust/beacon#open"
     );
     assert_eq!(
         object_at(&reused, "src/changed.rs", "close")
-            .id
+            .fqdn
             .as_ref()
             .expect("module object")
-            .0,
+            .as_str()
+            .to_owned(),
         "rift://symbol/cargo/beacon/rust/beacon/changed#close"
     );
     assert_eq!(
@@ -546,13 +548,17 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
     );
     for symbol in &reused.publication().declarations {
         assert!(
-            rift_protocol::identity::SymbolIdentity::parse(symbol.symbol.as_str())
+            rift_protocol::identity::SymbolFqdn::parse(symbol.symbol.as_str())
                 .expect("canonical declaration")
                 .matches_owner(&reused.publication().owner),
             "{}",
-            symbol.symbol.0
+            symbol.symbol.as_str().to_owned()
         );
-        assert!(!symbol.symbol.0.contains("first.rs"), "{}", symbol.symbol.0);
+        assert!(
+            !symbol.symbol.as_str().to_owned().contains("first.rs"),
+            "{}",
+            symbol.symbol.as_str().to_owned()
+        );
     }
     let moved = reused
         .files()

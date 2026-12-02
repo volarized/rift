@@ -1013,7 +1013,10 @@ fn test_python_wildcard_imports_keep_modules_without_resolving_exports() {
     for import in imports {
         assert_eq!(target(import), "rift://symbol/local/python/pkg/leaf");
         assert_eq!(
-            import.edge_from.as_ref().map(rift_core::SymbolId::as_str),
+            import
+                .edge_from
+                .as_ref()
+                .map(rift_protocol::identity::SymbolFqdn::as_str),
             Some("rift://symbol/local/python/pkg")
         );
     }
@@ -1192,7 +1195,9 @@ fn test_typescript_calls_use_the_enclosing_callable() {
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
     let call = calls(&result, "main.ts").next().expect("call target");
     assert_eq!(
-        call.edge_from.as_ref().map(rift_core::SymbolId::as_str),
+        call.edge_from
+            .as_ref()
+            .map(rift_protocol::identity::SymbolFqdn::as_str),
         Some("rift://symbol/local/typescript/@file/main.ts#root")
     );
 }
@@ -1853,8 +1858,9 @@ fn target(occurrence: &StaticOccurrence) -> &str {
 }
 
 fn target_path_ends_with(occurrence: &StaticOccurrence, suffix: &[&str]) -> bool {
-    rift_protocol::identity::SymbolIdentity::parse(target(occurrence)).is_ok_and(|identity| {
-        let path = identity.path().as_components();
+    rift_protocol::identity::SymbolFqdn::parse(target(occurrence)).is_ok_and(|identity| {
+        let path = identity.path();
+        let path = path.as_components();
         path.len().checked_sub(suffix.len()).is_some_and(|start| {
             path[start..]
                 .iter()
@@ -2501,9 +2507,10 @@ fn captured_static_replay_rechecks_targets_in_the_new_provider_revision() {
     let previous = initial.replay.as_deref().expect("retained primary passes");
     let initial = calls(&initial, SOURCES[0].0).next().expect("initial call");
     let original = target(initial).to_owned();
-    let replacement =
-        rift_core::SymbolId::new("rift://symbol/local/typescript/@file/leaf.ts#replacement")
-            .expect("replacement identity");
+    let replacement = rift_protocol::identity::SymbolFqdn::parse(
+        "rift://symbol/local/typescript/@file/leaf.ts#replacement",
+    )
+    .expect("replacement identity");
     resolution_from_parsed(
         "typescript",
         &SOURCES,
@@ -3105,8 +3112,10 @@ fn rust_module_emissions_recheck_placement_with_the_same_physical_syntax() {
         &parsed,
         &|graph, docs, namespace, budget| {
             let child = docs[1].placement.clone().with_module(Some(
-                rift_core::SymbolId::new("rift://symbol/local/rust/fixture/relocated")
-                    .expect("new module"),
+                rift_protocol::identity::SymbolFqdn::parse(
+                    "rift://symbol/local/rust/fixture/relocated",
+                )
+                .expect("new module"),
             ));
             let sources = [
                 StaticSource { ..docs[0] },
@@ -4324,7 +4333,10 @@ fn test_python_static_receiver_depth_declines_without_blocking_later_reads() {
         .collect::<Vec<_>>();
     assert_eq!(reads.len(), 1, "{result:?}");
     assert_eq!(
-        reads[0].edge_from.as_ref().map(rift_core::SymbolId::as_str),
+        reads[0]
+            .edge_from
+            .as_ref()
+            .map(rift_protocol::identity::SymbolFqdn::as_str),
         Some("rift://symbol/local/python/main#short")
     );
     assert!(!result.exhausted, "{result:?}");
@@ -4700,7 +4712,9 @@ fn test_python_static_module_chains_and_decorated_calls_keep_their_owners() {
     for (call, owner) in calls.into_iter().zip(["main", "main", "main#Owner"]) {
         assert_eq!(target(call), "rift://symbol/local/python/pkg/handlers#leaf");
         assert_eq!(
-            call.edge_from.as_ref().map(rift_core::SymbolId::as_str),
+            call.edge_from
+                .as_ref()
+                .map(rift_protocol::identity::SymbolFqdn::as_str),
             Some(format!("rift://symbol/local/python/{owner}").as_str())
         );
     }
@@ -4729,7 +4743,11 @@ fn test_python_calls_in_local_initializers_keep_the_enclosing_callable() {
     let source = "def leaf(): return 1\ndef root():\n    value: int = leaf()\n    def nested():\n        other = leaf()\n    return leaf()\n";
     let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
     let callers = calls(&result, "main.py")
-        .map(|call| call.edge_from.as_ref().map(rift_core::SymbolId::as_str))
+        .map(|call| {
+            call.edge_from
+                .as_ref()
+                .map(rift_protocol::identity::SymbolFqdn::as_str)
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         callers,
@@ -5849,7 +5867,7 @@ fn export_member_writes_charge_the_budget_in_proportion_to_their_file() {
 #[test]
 fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
     use super::{CapturedRows, ProjectSymbolOrdinals};
-    use rift_core::SymbolId;
+    use rift_protocol::identity::SymbolFqdn;
     use std::collections::BTreeMap;
 
     let mut text = concat!(
@@ -5872,9 +5890,9 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
         .iter()
         .find(|row| row.name == "run")
         .expect("first overload");
-    let run =
-        SymbolId::new("rift://symbol/local/typescript/@file/main.d.ts#run").expect("run identity");
-    let forward = SymbolId::new("rift://symbol/local/typescript/@file/main.d.ts#forward")
+    let run = SymbolFqdn::parse("rift://symbol/local/typescript/@file/main.d.ts#run")
+        .expect("run identity");
+    let forward = SymbolFqdn::parse("rift://symbol/local/typescript/@file/main.d.ts#forward")
         .expect("alias identity");
     let base = DocumentPlacement::project_path(&path).expect("test placement");
     let target_identity =

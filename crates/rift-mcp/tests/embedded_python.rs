@@ -65,7 +65,7 @@ async fn incoming_references(configuration: &str, provider: &str) -> TestResult 
     assert_eq!(path.len(), 1, "{answer:#}");
     assert_eq!(path[0]["direction"], json!("in"), "{answer:#}");
     let edge = &path[0]["edge"];
-    assert_eq!(edge["from"], hit["hit"]["symbol"]["id"], "{answer:#}");
+    assert_eq!(edge["from"], hit["hit"]["symbol"]["fqdn"], "{answer:#}");
     assert_eq!(edge["to"], json!(seed), "{answer:#}");
     assert_eq!(edge["kinds"], json!(["references"]), "{answer:#}");
     assert_eq!(edge["providers"], json!([provider]), "{answer:#}");

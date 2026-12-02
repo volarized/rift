@@ -16,7 +16,7 @@ use crate::producer::FactProducer;
 use crate::read::{
     Digest, Documentation, EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions,
     IDENTITY_PATH_CHARACTER, LANGUAGE_IDENTITY_PATTERN, Language, ProjectPath, Signature,
-    SourceUnitId, SymbolId, SymbolKind, SymbolOrigin, TypeBinding,
+    SourceUnitId, SymbolFqdn, SymbolKind, SymbolOrigin, TypeBinding,
 };
 use crate::revision::Revision;
 
@@ -45,7 +45,7 @@ pub struct PackageRecordHeader {
         max = super::PACKAGE_PUBLICATION_FORMAT_REVISION
     ))]
     pub format_revision: u32,
-    /// The symbol identity format the records are spelled in.
+    /// The FQDN format the records use.
     pub identity_format: u32,
     /// The digest of the analyzer manifest that produced the publication.
     pub analyzer_revision: Digest,
@@ -368,29 +368,29 @@ impl JsonSchema for UnitSourceContent {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct RecordRange(pub u64, pub u64);
 
-/// A symbol identity outside any unit: relative to the publication owner, or whole.
+/// A symbol FQDN outside any unit, relative to the publication owner or written in full.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RecordSymbol {
-    /// The identity after the owner's `rift://symbol/<owner>/` prefix, as `python/demo#leaf`.
+    /// The part of the FQDN after the owner's prefix, as `python/demo#leaf`.
     Owner(OwnerSymbolPath),
-    /// A whole identity, for a symbol of another owner.
-    Full(SymbolId),
+    /// The full FQDN of a symbol of another owner.
+    Full(SymbolFqdn),
 }
 
-/// A symbol identity inside a unit block: relative to the unit's `base`, relative to the
-/// publication owner, or whole.
+/// A symbol FQDN inside a unit block, relative to the unit's `base` or publication owner,
+/// or written in full.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UnitRecordSymbol {
-    /// The identity after the unit's `base`: `.` for the base itself, `./path` for a deeper
+    /// The part of the FQDN after the unit's `base`: `.` for the base itself, `./path` for a deeper
     /// path, `.#fragment` for a declaration inside it.
     Unit(UnitSymbolSuffix),
-    /// The identity after the owner's `rift://symbol/<owner>/` prefix.
+    /// The part of the FQDN after the owner's `rift://symbol/<owner>/` prefix.
     Owner(OwnerSymbolPath),
-    /// A whole identity, for a symbol of another owner.
-    Full(SymbolId),
+    /// The full FQDN of a symbol of another owner.
+    Full(SymbolFqdn),
 }
 
-/// A symbol identity after the owner's `rift://symbol/<owner>/` prefix. It starts at the
+/// The part of an FQDN after the owner's `rift://symbol/<owner>/` prefix. It starts at the
 /// language segment, as `python/demo#leaf`, so it never starts with `.` or a scheme.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct OwnerSymbolPath(String);
@@ -448,7 +448,7 @@ impl UnitSymbolSuffix {
 impl RecordSymbol {
     fn parse(value: String) -> Result<Self, String> {
         if value.starts_with(SYMBOL_SCHEME) {
-            SymbolId::parse(&value)
+            SymbolFqdn::parse(&value)
                 .map(Self::Full)
                 .map_err(|error| error.to_string())
         } else {
@@ -565,7 +565,7 @@ impl JsonSchema for RecordSymbol {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         json_schema!({"anyOf": [
             generator.subschema_for::<OwnerSymbolPath>(),
-            generator.subschema_for::<SymbolId>(),
+            generator.subschema_for::<SymbolFqdn>(),
         ]})
     }
 }
@@ -580,7 +580,7 @@ impl JsonSchema for UnitRecordSymbol {
         json_schema!({"anyOf": [
             {"type": "string", "pattern": format!("^\\.(?:/{path})?(?:#{path})?$")},
             generator.subschema_for::<OwnerSymbolPath>(),
-            generator.subschema_for::<SymbolId>(),
+            generator.subschema_for::<SymbolFqdn>(),
         ]})
     }
 }

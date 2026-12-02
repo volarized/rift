@@ -391,7 +391,7 @@ CHURN_REQUESTS: dict[str, JsonObject] = {
         f"{{ ?element :of <{CHURN_PROBE_ID}>; :index 0; :source ?source; "
         ":range [ :unit ?unit; :start ?start; :end ?end ] }"
     },
-    "facets": {"symbol": CHURN_PROBE_ID},
+    "facets": {"fqdn": CHURN_PROBE_ID},
 }
 CHURN_TOOLS: dict[str, str] = {}
 # The convergence loop resends every churn tool until the newest source lands, so it
@@ -788,11 +788,12 @@ class Corpus:
         if anchor is not None:
             detail = only_symbol(
                 await client.call(
-                    "symbols", {"id": anchor, "exclude": ["documentation", "source"]}
+                    "symbols", {"fqdn": anchor, "exclude": ["documentation", "source"]}
                 )
             )
             require(
-                object_value(detail.get("symbol"), "anchor symbol").get("id") == anchor,
+                object_value(detail.get("symbol"), "anchor symbol").get("fqdn")
+                == anchor,
                 "canonical sample anchor was not found",
             )
             paths = {
@@ -1169,7 +1170,7 @@ class Corpus:
         async def verify(hit: JsonObject) -> int:
             identity = optional_iri(hit, "symbol")
             if identity is not None:
-                identity = string_value(identity, "symbol identity")
+                identity = string_value(identity, "symbol FQDN")
                 require(
                     identity not in identities,
                     f"duplicate sampled identity: {identity}",
@@ -1606,11 +1607,12 @@ class Corpus:
             anchor, path = anchors[self.pin.name]
             exact = only_symbol(
                 await client.call(
-                    "symbols", {"id": anchor, "exclude": ["documentation", "source"]}
+                    "symbols", {"fqdn": anchor, "exclude": ["documentation", "source"]}
                 )
             )
             require(
-                object_value(exact.get("symbol"), "linked symbol").get("id") == anchor,
+                object_value(exact.get("symbol"), "linked symbol").get("fqdn")
+                == anchor,
                 "symlink root lost the canonical declaration",
             )
             declared = [
@@ -1685,20 +1687,20 @@ class Corpus:
                         client,
                         "symbols",
                         {
-                            "id": identity,
+                            "fqdn": identity,
                             "include": ["history"],
                             "exclude": ["documentation", "source"],
                         },
                     )
                 )
                 require(
-                    object_value(answer.get("symbol"), "shallow symbol").get("id")
+                    object_value(answer.get("symbol"), "shallow symbol").get("fqdn")
                     == identity,
                     "shallow class changed its identity",
                 )
                 evidence = {
                     "name": literal(hit, "name"),
-                    "id": identity,
+                    "fqdn": identity,
                     "path": literal(hit, "path"),
                     "history": answer.get("history"),
                     "revision": answer.get("revision"),
@@ -1823,11 +1825,11 @@ class Corpus:
                 exact = only_symbol(
                     await client.call(
                         "symbols",
-                        {"id": anchor, "exclude": ["documentation", "source"]},
+                        {"fqdn": anchor, "exclude": ["documentation", "source"]},
                     )
                 )
                 require(
-                    object_value(exact.get("symbol"), "symbol").get("id") == anchor
+                    object_value(exact.get("symbol"), "symbol").get("fqdn") == anchor
                     and bool(objects(exact, "declarations")),
                     "lexical overflow removed symbol reads",
                 )

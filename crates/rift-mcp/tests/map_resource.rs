@@ -104,12 +104,16 @@ async fn the_map_resource_answers_revision_languages_modules_and_entry_points() 
         "modules name directories, not files: {body:#}"
     );
 
-    let main = rift_protocol::identity::SymbolIdentity::new(
+    let main = rift_protocol::identity::SymbolFqdn::new(
         rift_protocol::identity::SymbolOwner::Local,
-        rift_protocol::read::Language::from_identity_segment("rust")?,
-        rift_protocol::identity::SymbolPath::declaration(vec!["probe".into()], vec!["main".into()]),
+        &rift_protocol::read::Language::from_identity_segment("rust")?,
+        &rift_protocol::identity::SymbolPath::declaration(
+            vec!["probe".into()],
+            vec!["main".into()],
+        ),
     )?
-    .wire_identity();
+    .as_str()
+    .to_owned();
     assert_eq!(body["entry_points"], serde_json::json!([main]), "{body:#}");
     assert_eq!(
         body["docs"],

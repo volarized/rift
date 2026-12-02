@@ -6,7 +6,7 @@ const SEED: &str = "rift://symbol/cargo/demo/rust/demo#entry";
 const TARGET: &str = "rift://symbol/cargo/demo/rust/demo#helper";
 
 pub(crate) fn request() -> EdgeSearchRequest {
-    serde_json::from_value(json!({"edges":{"id":SEED,"direction":"out","kinds":["calls"]},"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]})).expect("strict request")
+    serde_json::from_value(json!({"edges":{"fqdn":SEED,"direction":"out","kinds":["calls"]},"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]})).expect("strict request")
 }
 
 #[tokio::test]
@@ -74,7 +74,7 @@ fn full_digest(text: &str) -> String {
 }
 
 fn symbol(id: &str, name: &str) -> Value {
-    json!({"symbol":{"id":id,"registry":"crates.io","name":name,"language":"rust","kind":"function","origin":{"source_kind":"synthetic"}},"declarations":[]})
+    json!({"symbol":{"fqdn":id,"registry":"crates.io","name":name,"language":"rust","kind":"function","origin":{"source_kind":"synthetic"}},"declarations":[]})
 }
 
 fn limits() -> crate::edges::EdgeReadLimits {

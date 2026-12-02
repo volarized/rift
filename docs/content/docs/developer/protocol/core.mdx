@@ -34,8 +34,8 @@ and a package file the global index answers from takes the same form:
 `rift://source/cargo/crates.io/demo/src/lib.rs`. This package address names its manager,
 registry and package, then the physical path in the package. It names no version: a read selects
 the release whose bytes it answers through its `revision`. A project source address uses
-`rift://source/project/` followed by its project-relative path. Logical symbol identities remain
-separate from these physical addresses.
+`rift://source/project/` followed by its project-relative path. A symbol's **FQDN** is its fully qualified name, such as
+`rift://symbol/local/rust/app#parse`. It remains separate from these physical addresses.
 
 The key is never a digest. A `Digest` reaches the
 wire only as a short witness where byte identity matters: the first eight hex characters of a
@@ -93,7 +93,7 @@ source kind. A synthetic symbol carries neither a location nor a package. Depend
 standard-library symbols can carry facts even when their provider cannot return source bytes.
 The declaration's own source-catalog unit, where its location differs from the project, rides on
 a [`symbols`](/docs/mcp#tool-symbols) declaration binding, addressed by `unit` instead
-of the `path` a project declaration carries. The logical symbol identity remains separate from
+of the `path` a project declaration carries. The logical symbol FQDN remains separate from
 that physical source address.
 
 ## Edge provider
@@ -126,7 +126,7 @@ naming a release of the symbol's owner as a `rift://revision/cargo/crates.io/dem
 revision. A release history carries no commit or `co_changes` edge.
 
 The history store keys each declaration change by the path and qualified name the commit held. A
-`SymbolId` depends on the module layout of the tree
+`SymbolFqdn` depends on the module layout of the tree
 that holds the declaration, so the server binds those keys to symbols through the served tree: a
 `renamed_from` edge names the path the declaration came from, and a co-changed declaration the
 served tree no longer holds answers no `co_changes` edge.

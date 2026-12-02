@@ -71,18 +71,18 @@ async def symbol_hit(client: Client, name: str, language: str = "rust") -> JsonO
     return matches[0]
 
 
-def symbol_id(hit: JsonObject) -> str:
+def symbol_fqdn(hit: JsonObject) -> str:
     """Use the read side's emitted identity as the traversal seed."""
     return iri(hit, "symbol")
 
 
 async def symbol_read(client: Client, hit: JsonObject) -> JsonObject:
     """Read the observed identity and retain its original declaration location."""
-    identity = symbol_id(hit)
-    answer = only_symbol(await client.call("symbols", {"id": identity}))
+    identity = symbol_fqdn(hit)
+    answer = only_symbol(await client.call("symbols", {"fqdn": identity}))
     require(
-        object_value(answer.get("symbol"), "symbol").get("id") == identity,
-        f"symbol identity changed: {answer}",
+        object_value(answer.get("symbol"), "symbol").get("fqdn") == identity,
+        f"symbol FQDN changed: {answer}",
     )
     declarations = array_value(answer.get("declarations"), "symbol declarations")
     require(len(declarations) == 1, f"expected one declaration: {answer}")

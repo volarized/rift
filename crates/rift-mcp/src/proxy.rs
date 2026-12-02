@@ -404,7 +404,7 @@ impl RiftProxy {
         };
         let traversal = arguments.get("traversal");
         let identity_owner = arguments
-            .get("id")
+            .get("fqdn")
             .or_else(|| arguments.get("symbol"))
             .and_then(serde_json::Value::as_str)
             .or_else(|| {
@@ -412,7 +412,7 @@ impl RiftProxy {
                     .and_then(|value| value.get("seed"))
                     .and_then(serde_json::Value::as_str)
             })
-            .map(rift_protocol::identity::SymbolIdentity::parse)
+            .map(rift_protocol::identity::SymbolFqdn::parse)
             .transpose()?
             .and_then(|identity| {
                 identity
@@ -3465,7 +3465,7 @@ mod tests {
                     assert!(matches!(pattern, "beacon" | "partial"));
                     let answer: rift_protocol::search_read::SearchReadResult = serde_json::from_value(json!({
                         "results": [{"hit":{"target":"symbol", "symbol":{
-                            "id":"rift://symbol/local/rust/app#beacon", "language":"rust", "name":"beacon", "kind":"function"
+                            "fqdn":"rift://symbol/local/rust/app#beacon", "language":"rust", "name":"beacon", "kind":"function"
                         }}, "path":"lib.rs", "source":"fn beacon() {}", "range":{"start":0,"end":14}, "line":1}],
                         "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
                     })).expect("typed latest search result");
@@ -3748,21 +3748,22 @@ mod tests {
             .capture("rift_mcp=debug")
             .install()?;
         let proxied = proxied_client(OutputPolicy::All).await?;
-        let identity = rift_protocol::identity::SymbolIdentity::new(
+        let identity = rift_protocol::identity::SymbolFqdn::new(
             rift_protocol::identity::SymbolOwner::NamedLocal {
-                name: "cloud".to_owned(),
+                name: "sample".to_owned(),
             },
-            rift_protocol::read::Language::from_identity_segment("rust")
+            &rift_protocol::read::Language::from_identity_segment("rust")
                 .expect("a canonical fixture language"),
-            rift_protocol::identity::SymbolPath::module(vec!["beacon".into()]),
+            &rift_protocol::identity::SymbolPath::module(vec!["beacon".into()]),
         )
         .expect("a canonical named fixture identity")
-        .wire_identity();
+        .as_str()
+        .to_owned();
         for (tool, arguments) in [
-            ("symbols", json!({"id": identity})),
+            ("symbols", json!({"fqdn": identity})),
             (
                 "search",
-                json!({"query": "SELECT ?symbol { SERVICE :search { ?hit :query 'beacon'; :scope 'local@cloud'; :symbol ?symbol } }"}),
+                json!({"query": "SELECT ?symbol { SERVICE :search { ?hit :query 'beacon'; :scope 'local@sample'; :symbol ?symbol } }"}),
             ),
         ] {
             let request =
@@ -3834,7 +3835,7 @@ mod tests {
     fn named_proxy(root: &std::path::Path, extra_root: &std::path::Path) -> TestResult<RiftProxy> {
         let mut saved = rift_protocol::configuration::McpConfiguration::default();
         saved.extra.insert(
-            "cloud".to_owned(),
+            "sample".to_owned(),
             extra_root.to_string_lossy().into_owned(),
         );
         let extra = super::extra::Registrations::accept(root, &saved, &[], None)?;
@@ -3945,8 +3946,8 @@ mod tests {
         let primary = tempfile::tempdir()?;
         let extra = tempfile::tempdir()?;
         let proxy = named_proxy(primary.path(), extra.path())?;
-        let upstream = connect_selected_upstream(&proxy, "cloud").await?;
-        let request = selected_pattern("beacon", "local@cloud")?;
+        let upstream = connect_selected_upstream(&proxy, "sample").await?;
+        let request = selected_pattern("beacon", "local@sample")?;
         let CallToolResponse::Complete(answer) = proxy
             .routed_read(&request)
             .await?
@@ -3954,7 +3955,7 @@ mod tests {
         else {
             return Err("complete selected search".into());
         };
-        assert_selected_pattern(answer, "rift://symbol/local@cloud/rust/app#beacon")?;
+        assert_selected_pattern(answer, "rift://symbol/local@sample/rust/app#beacon")?;
         assert_eq!(proxy.upstream.lock().await.generation_next, 0);
         upstream.cancel().await?;
         Ok(())
@@ -4017,8 +4018,8 @@ mod tests {
         let primary = tempfile::tempdir()?;
         let extra = tempfile::tempdir()?;
         let proxy = named_proxy(primary.path(), extra.path())?;
-        let upstream = connect_selected_upstream(&proxy, "cloud").await?;
-        let request = selected_pattern("plain", "local@cloud")?;
+        let upstream = connect_selected_upstream(&proxy, "sample").await?;
+        let request = selected_pattern("plain", "local@sample")?;
         let error = proxy
             .routed_read(&request)
             .await
@@ -4034,7 +4035,7 @@ mod tests {
         Ok(())
     }
 
-    /// A primary proxy with one extra project `cloud` whose own `rift.toml` defines `docs`.
+    /// A primary proxy with one extra project `sample` whose own `rift.toml` defines `docs`.
     fn extra_profile_proxy(
         root: &std::path::Path,
         extra_root: &std::path::Path,
@@ -4047,7 +4048,7 @@ mod tests {
         )?;
         let mut configuration = rift_protocol::configuration::WorkspaceConfiguration::default();
         configuration.mcp.extra.insert(
-            "cloud".to_owned(),
+            "sample".to_owned(),
             extra_root.to_string_lossy().into_owned(),
         );
         let extra = super::extra::Registrations::accept(root, &configuration.mcp, &[], None)?
@@ -4074,7 +4075,7 @@ mod tests {
             "rift://symbol/stdlib/cpython/python/builtins#len",
         ] {
             let request = CallToolRequestParams::new("facets").with_arguments(
-                serde_json::from_value(json!({"symbol": id, "page": 1, "max_results": 10}))?,
+                serde_json::from_value(json!({"fqdn": id, "page": 1, "max_results": 10}))?,
             );
             assert!(std::ptr::eq(
                 proxy.call_backend(&request)?,
@@ -4093,13 +4094,13 @@ mod tests {
         let primary = tempfile::tempdir()?;
         let extra = tempfile::tempdir()?;
         let proxy = extra_profile_proxy(primary.path(), extra.path())?;
-        let id = "rift://symbol/local@cloud:docs/rust/app#beacon";
+        let id = "rift://symbol/local@sample:docs/rust/app#beacon";
         let request = CallToolRequestParams::new("facets").with_arguments(serde_json::from_value(
-            json!({"symbol": id, "page": 2, "max_results": 10}),
+            json!({"fqdn": id, "page": 2, "max_results": 10}),
         )?);
 
         let backend = proxy.call_backend(&request)?;
-        let upstream = super::candidates::dispatch_facets_request(&request, "cloud:docs")?;
+        let upstream = super::candidates::dispatch_facets_request(&request, "sample:docs")?;
 
         assert_eq!(
             backend.root.as_ref(),
@@ -4107,13 +4108,13 @@ mod tests {
         );
         let arguments = upstream.arguments.ok_or("dispatched arguments")?;
         assert_eq!(
-            arguments.get("symbol"),
+            arguments.get("fqdn"),
             Some(&json!("rift://symbol/local/rust/app#beacon"))
         );
         assert_eq!(arguments.get("page"), Some(&json!(2)));
         assert_eq!(arguments.get("max_results"), Some(&json!(10)));
         let primary_request = CallToolRequestParams::new("facets").with_arguments(
-            serde_json::from_value(json!({"symbol": "rift://symbol/local/rust/app#beacon"}))?,
+            serde_json::from_value(json!({"fqdn": "rift://symbol/local/rust/app#beacon"}))?,
         );
         assert!(std::ptr::eq(
             proxy.call_backend(&primary_request)?,
@@ -4125,9 +4126,9 @@ mod tests {
         assert!(proxy.routed_read(&position).await?.is_none());
         assert!(proxy.routed_read(&primary_request).await?.is_none());
         let malformed = CallToolRequestParams::new("facets").with_arguments(
-            serde_json::from_value(json!({"symbol": id, "position": "zero"}))?,
+            serde_json::from_value(json!({"fqdn": id, "position": "zero"}))?,
         );
-        let error = super::candidates::dispatch_facets_request(&malformed, "cloud:docs")
+        let error = super::candidates::dispatch_facets_request(&malformed, "sample:docs")
             .expect_err("arguments outside the facets form refuse");
         assert_eq!(error.slug(), errors::mcp::parameter_invalid::SLUG);
         Ok(())
@@ -4139,7 +4140,7 @@ mod tests {
         let extra = tempfile::tempdir()?;
         let proxy = extra_profile_proxy(primary.path(), extra.path())?;
         let scoped = CallToolRequestParams::new("search").with_arguments(serde_json::from_value(
-            json!({"scope": "local@cloud:docs"}),
+            json!({"scope": "local@sample:docs"}),
         )?);
         let backend = proxy.call_backend(&scoped)?;
         assert_eq!(
@@ -4148,45 +4149,53 @@ mod tests {
         );
         assert_eq!(backend.owner, rift_protocol::identity::SymbolOwner::Local);
         let primary_scope = CallToolRequestParams::new("search")
-            .with_arguments(serde_json::from_value(json!({"scope": "local@cloud"}))?);
+            .with_arguments(serde_json::from_value(json!({"scope": "local@sample"}))?);
         assert_eq!(
             proxy.call_backend(&primary_scope)?.root.as_ref(),
             extra.path().canonicalize()?.as_path()
         );
         let owner = rift_protocol::identity::SymbolOwner::NamedProfileLocal {
-            project: "cloud".to_owned(),
+            project: "sample".to_owned(),
             name: "docs".to_owned(),
         };
-        let id = rift_protocol::identity::SymbolIdentity::new(
+        let id = rift_protocol::identity::SymbolFqdn::new(
             owner.clone(),
-            rift_protocol::read::Language::from_identity_segment("rust").expect("fixture language"),
-            rift_protocol::identity::SymbolPath::declaration(
+            &rift_protocol::read::Language::from_identity_segment("rust")
+                .expect("fixture language"),
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec!["app".into()],
                 vec!["beacon".into()],
             ),
         )?
-        .wire_identity();
+        .as_str()
+        .to_owned();
         let by_identity = CallToolRequestParams::new("symbols")
-            .with_arguments(serde_json::from_value(json!({"id": id}))?);
+            .with_arguments(serde_json::from_value(json!({"fqdn": id}))?);
         assert!(std::ptr::eq(proxy.call_backend(&by_identity)?, backend));
-        let dispatched =
-            super::identity::dispatch_id(&rift_protocol::read::SymbolId(id.clone()), "cloud:docs")?;
+        let dispatched = super::identity::dispatch_id(
+            &rift_protocol::read::SymbolFqdn::parse(&(id.clone())).expect("canonical symbol FQDN"),
+            "sample:docs",
+        )?;
         assert_eq!(dispatched.as_str(), "rift://symbol/local/rust/app#beacon");
         assert!(
-            super::identity::dispatch_id(&rift_protocol::read::SymbolId(id.clone()), "cloud")
-                .is_err()
+            super::identity::dispatch_id(
+                &rift_protocol::read::SymbolFqdn::parse(&(id.clone()))
+                    .expect("canonical symbol FQDN"),
+                "sample"
+            )
+            .is_err()
         );
         assert_eq!(
             super::identity::public_owner(
                 &rift_protocol::identity::SymbolOwner::Local,
-                "cloud:docs"
+                "sample:docs"
             )?,
             owner
         );
         for arguments in [
-            json!({"scope":"local@cloud:api"}),
-            json!({"scope":"local@cloud", "id":id}),
-            json!({"scope":"global", "id":id}),
+            json!({"scope":"local@sample:api"}),
+            json!({"scope":"local@sample", "fqdn":id}),
+            json!({"scope":"global", "fqdn":id}),
         ] {
             let request = CallToolRequestParams::new("search")
                 .with_arguments(serde_json::from_value(arguments)?);
@@ -4202,7 +4211,7 @@ mod tests {
             .into_iter()
             .map(|(name, _)| name)
             .collect::<Vec<_>>();
-        assert_eq!(selected, ["local", "cloud", "cloud:docs"]);
+        assert_eq!(selected, ["local", "sample", "sample:docs"]);
         for backend in proxy.backends.values() {
             assert_eq!(backend.upstream.lock().await.generation_next, 0);
         }
@@ -4216,8 +4225,8 @@ mod tests {
         let primary = tempfile::tempdir()?;
         let extra = tempfile::tempdir()?;
         let proxy = extra_profile_proxy(primary.path(), extra.path())?;
-        let upstream = connect_selected_upstream(&proxy, "cloud:docs").await?;
-        let request = selected_pattern("beacon", "local@cloud:docs")?;
+        let upstream = connect_selected_upstream(&proxy, "sample:docs").await?;
+        let request = selected_pattern("beacon", "local@sample:docs")?;
         let CallToolResponse::Complete(answer) = proxy
             .routed_read(&request)
             .await?
@@ -4225,10 +4234,10 @@ mod tests {
         else {
             return Err("complete selected search".into());
         };
-        assert_selected_pattern(answer, "rift://symbol/local@cloud:docs/rust/app#beacon")?;
+        assert_selected_pattern(answer, "rift://symbol/local@sample:docs/rust/app#beacon")?;
         assert_eq!(proxy.upstream.lock().await.generation_next, 0);
         assert_eq!(
-            proxy.backends["cloud"]
+            proxy.backends["sample"]
                 .upstream
                 .lock()
                 .await
@@ -4242,10 +4251,10 @@ mod tests {
     #[tokio::test]
     async fn named_and_profile_search_views_refuse_removed_backend_without_forwarding() -> TestResult
     {
-        for (scope, key) in [("local@cloud", "cloud"), ("local:docs", ":docs")] {
+        for (scope, key) in [("local@sample", "sample"), ("local:docs", ":docs")] {
             let primary = tempfile::tempdir()?;
             let extra = tempfile::tempdir()?;
-            let mut proxy = if key == "cloud" {
+            let mut proxy = if key == "sample" {
                 named_proxy(primary.path(), extra.path())?
             } else {
                 profile_proxy(primary.path())?
@@ -4300,7 +4309,7 @@ mod tests {
         let extra = tempfile::tempdir()?;
         let proxy = named_proxy(primary.path(), extra.path())?;
         let request = CallToolRequestParams::new("search")
-            .with_arguments(serde_json::from_value(json!({"scope": "local@cloud"}))?);
+            .with_arguments(serde_json::from_value(json!({"scope": "local@sample"}))?);
         let backend = proxy.call_backend(&request)?;
         assert_eq!(
             backend.root.as_ref(),
@@ -4329,11 +4338,11 @@ mod tests {
         else {
             panic!("one requested id answers one entry: {first_value}");
         };
-        assert_eq!(first_value["symbol"]["id"], arguments["id"]);
+        assert_eq!(first_value["symbol"]["fqdn"], arguments["fqdn"]);
         assert!(first_value["declarations"][0].get("source").is_none());
         assert_eq!(first_value["declarations"][0]["path"], "lib.rs");
         assert_eq!(
-            proxy.backends["cloud"].owner,
+            proxy.backends["sample"].owner,
             rift_protocol::identity::SymbolOwner::Local
         );
     }
@@ -4346,7 +4355,7 @@ mod tests {
         for (row, name) in rows.iter().zip(["zulu", "alpha"]) {
             assert_eq!(
                 row["symbol"]["value"],
-                format!("rift://symbol/local@cloud/rust/app#{name}")
+                format!("rift://symbol/local@sample/rust/app#{name}")
             );
         }
     }
@@ -4371,7 +4380,7 @@ mod tests {
         let registration_path = primary.path().join("extra");
         symlink(first.path(), &registration_path)?;
         let mut proxy = named_proxy(primary.path(), &registration_path)?;
-        let backend = proxy.backends.get("cloud").ok_or("accepted backend")?;
+        let backend = proxy.backends.get("sample").ok_or("accepted backend")?;
         let (running, upstream) = direct_upstream();
         {
             let mut slot = backend.upstream.lock().await;
@@ -4392,13 +4401,13 @@ mod tests {
                     .ok_or(std::io::ErrorKind::UnexpectedEof)?;
                 let request: serde_json::Value = serde_json::from_str(&line)?;
                 assert_eq!(
-                    request["params"]["arguments"]["id"],
+                    request["params"]["arguments"]["fqdn"],
                     "rift://symbol/local/rust/app#load"
                 );
                 assert_eq!(request["params"]["arguments"]["revision"], HEAD);
                 assert_eq!(request["params"]["arguments"]["exclude"], json!(["source"]));
                 let answer = json!({"content":[],"structuredContent":{"symbols":[{
-                    "symbol":{"id":"rift://symbol/local/rust/app#load", "language":"rust", "name":"load", "kind":"function"},
+                    "symbol":{"fqdn":"rift://symbol/local/rust/app#load", "language":"rust", "name":"load", "kind":"function"},
                     "revision":COMMIT_REVISION,"pagination":{"page":1,"pages":1,"max_results":10,"total":1},
                     "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
                 }]}});
@@ -4410,7 +4419,7 @@ mod tests {
             }
             Ok::<_, std::io::Error>(count)
         });
-        let arguments = json!({"id":"rift://symbol/local@cloud/rust/app#load","revision":HEAD,"exclude":["source"]});
+        let arguments = json!({"fqdn":"rift://symbol/local@sample/rust/app#load","revision":HEAD,"exclude":["source"]});
         let request = CallToolRequestParams::new("symbols")
             .with_arguments(serde_json::from_value(arguments.clone())?);
         let first_response = proxy
@@ -4429,7 +4438,7 @@ mod tests {
             .with_arguments(serde_json::from_value(arguments.clone())?);
         // Keep the same accepted startup root even after the configured symlink changes.
         assert_eq!(
-            proxy.backends["cloud"].accepted_root.as_deref(),
+            proxy.backends["sample"].accepted_root.as_deref(),
             Some(first.path().canonicalize()?.as_path())
         );
         let repeated_response = proxy
@@ -4468,7 +4477,7 @@ mod tests {
         let registration_path = primary.path().join("walk");
         symlink(first.path(), &registration_path)?;
         let mut proxy = named_proxy(primary.path(), &registration_path)?;
-        let backend = proxy.backends.get("cloud").ok_or("accepted backend")?;
+        let backend = proxy.backends.get("sample").ok_or("accepted backend")?;
         let (running, upstream) = direct_upstream();
         {
             let mut slot = backend.upstream.lock().await;
@@ -4494,7 +4503,7 @@ mod tests {
                     query.contains("<rift://symbol/local/rust/app#load>"),
                     "{query}"
                 );
-                assert!(!query.contains("local@cloud"), "{query}");
+                assert!(!query.contains("local@sample"), "{query}");
                 let rows: Vec<_> = ["zulu", "alpha"].into_iter().map(|name| json!({
                     "symbol":{"type":"iri", "value":format!("rift://symbol/local/rust/app#{name}")}
                 })).collect();
@@ -4511,7 +4520,7 @@ mod tests {
             Ok::<_, std::io::Error>(2)
         });
         let initial = CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
-            "query":"SELECT ?symbol { ?symbol :references <rift://symbol/local@cloud/rust/app#load> } ORDER BY DESC(?symbol)"
+            "query":"SELECT ?symbol { ?symbol :references <rift://symbol/local@sample/rust/app#load> } ORDER BY DESC(?symbol)"
         }))?);
         let CallToolResponse::Complete(initial) = proxy
             .routed_read(&initial)
@@ -4527,7 +4536,7 @@ mod tests {
         symlink(second.path(), &registration_path)?;
         let held =
             CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
-                "query":"SELECT ?symbol { ?symbol :references <rift://symbol/local@cloud/rust/app#load> } ORDER BY DESC(?symbol)","page":1
+                "query":"SELECT ?symbol { ?symbol :references <rift://symbol/local@sample/rust/app#load> } ORDER BY DESC(?symbol)","page":1
             }))?);
         let CallToolResponse::Complete(continued) =
             proxy.routed_read(&held).await?.ok_or("held walk")??
@@ -4536,7 +4545,7 @@ mod tests {
         };
         assert_eq!(continued.structured_content.ok_or("held result")?, initial);
         assert_eq!(
-            proxy.backends["cloud"].accepted_root.as_deref(),
+            proxy.backends["sample"].accepted_root.as_deref(),
             Some(first.path().canonicalize()?.as_path())
         );
         assert_eq!(answering.await??, 2);
@@ -4550,15 +4559,17 @@ mod tests {
         let primary = tempfile::tempdir()?;
         let extra = tempfile::tempdir()?;
         let proxy = named_proxy(primary.path(), extra.path())?;
-        let id = rift_protocol::identity::SymbolIdentity::new(
+        let id = rift_protocol::identity::SymbolFqdn::new(
             rift_protocol::identity::SymbolOwner::Local,
-            rift_protocol::read::Language::from_identity_segment("rust").expect("fixture language"),
-            rift_protocol::identity::SymbolPath::module(vec!["beacon".into()]),
+            &rift_protocol::read::Language::from_identity_segment("rust")
+                .expect("fixture language"),
+            &rift_protocol::identity::SymbolPath::module(vec!["beacon".into()]),
         )?
-        .wire_identity();
+        .as_str()
+        .to_owned();
         for arguments in [
             json!({"scope":"local@unknown"}),
-            json!({"scope":"local@cloud", "id":id}),
+            json!({"scope":"local@sample", "fqdn":id}),
         ] {
             let request = CallToolRequestParams::new("search")
                 .with_arguments(serde_json::from_value(arguments)?);
@@ -4570,7 +4581,7 @@ mod tests {
         assert_eq!(proxy.backends.len(), 1);
         assert_eq!(proxy.upstream.lock().await.generation_next, 0);
         assert_eq!(
-            proxy.backends["cloud"]
+            proxy.backends["sample"]
                 .upstream
                 .lock()
                 .await
@@ -4587,7 +4598,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let other = tempfile::tempdir()?;
         let owner = rift_protocol::identity::SymbolOwner::NamedLocal {
-            name: "cloud".to_owned(),
+            name: "sample".to_owned(),
         };
         for (recorded_root, recorded_owner) in [
             (

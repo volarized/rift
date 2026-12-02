@@ -1,6 +1,6 @@
 use rift_core::{ContributionOrigin, ProjectPath, SourceKind, SourceLocation};
 use rift_protocol::{
-    identity::{SymbolIdentity, SymbolOwner},
+    identity::{SymbolFqdn, SymbolOwner},
     read::RuntimeIdentity,
 };
 
@@ -68,7 +68,12 @@ fn assert_runtime_library_root(name: &str) {
         .find(|object| object.kind.0 == "module")
         .expect("the file declares its module");
     assert_eq!(
-        module.id.as_ref().expect("canonical module object").0,
+        module
+            .fqdn
+            .as_ref()
+            .expect("canonical module object")
+            .as_str()
+            .to_owned(),
         format!("rift://symbol/stdlib/{name}/python/json")
     );
     assert_eq!(module.name, "json");
@@ -81,12 +86,12 @@ fn assert_runtime_library_root(name: &str) {
             .iter()
             .find(|object| object.name == declaration_name)
             .expect("original declaration");
-        let id = object.id.as_ref().expect("canonical runtime object");
+        let id = object.fqdn.as_ref().expect("canonical runtime object");
         assert_eq!(
             id.as_str(),
             format!("rift://symbol/stdlib/{name}/python/json#{declaration_name}")
         );
-        let identity = SymbolIdentity::parse(id.as_str()).expect("canonical runtime address");
+        let identity = SymbolFqdn::parse(id.as_str()).expect("canonical runtime address");
         assert!(identity.matches_owner(&owner));
         assert_eq!(identity.path().namespace(), ["json"]);
         assert_eq!(identity.path().declarations(), [declaration_name]);
@@ -95,7 +100,7 @@ fn assert_runtime_library_root(name: &str) {
             publication
                 .declarations
                 .iter()
-                .any(|declaration| Some(&declaration.symbol) == object.id.as_ref())
+                .any(|declaration| Some(&declaration.symbol) == object.fqdn.as_ref())
         );
     }
 }
@@ -223,7 +228,12 @@ fn unknown_runtime_layout_retains_original_declarations_without_identity() {
     let publication = analysis.publication();
     assert_eq!(publication.units[0].source, text);
     assert_eq!(publication.objects.len(), 3);
-    assert!(publication.objects.iter().all(|object| object.id.is_none()));
+    assert!(
+        publication
+            .objects
+            .iter()
+            .all(|object| object.fqdn.is_none())
+    );
     assert!(publication.declarations.is_empty());
 }
 
@@ -390,7 +400,12 @@ fn explicit_python_reexports_alias_the_defining_declaration() {
     let alias = publication
         .objects
         .iter()
-        .find(|object| object.id.as_ref().is_some_and(|id| id.as_str() == decoder))
+        .find(|object| {
+            object
+                .fqdn
+                .as_ref()
+                .is_some_and(|id| id.as_str() == decoder)
+        })
         .expect("the alias is an addressable symbol");
     assert_eq!(alias.name, "JSONDecoder");
 }

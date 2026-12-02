@@ -1,7 +1,7 @@
 //! Identities and visibility of npm package files that no entry names.
 
 use super::*;
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::EdgeKind;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,7 +23,7 @@ pub(super) fn analyze(manifest: &str, files: &[(&str, &str)]) -> PackageAnalysis
 }
 
 fn spelled(identity: &str) -> Vec<String> {
-    let identity = SymbolIdentity::parse(identity).expect("published identity");
+    let identity = SymbolFqdn::parse(identity).expect("published identity");
     let path = identity.path();
     std::iter::once(path.specifier())
         .chain(path.declarations().iter().cloned())
@@ -521,7 +521,7 @@ fn a_name_declared_in_several_scopes_takes_no_identity() {
                 .publication()
                 .objects
                 .iter()
-                .any(|object| object.name == name && object.id.is_none()),
+                .any(|object| object.name == name && object.fqdn.is_none()),
             "{name} keeps its object"
         );
     }
@@ -909,7 +909,7 @@ fn non_entry_lexical_declarations_keep_separate_object_slot_names() {
                 let object = result
                     .objects
                     .iter()
-                    .find(|object| object.id.as_ref() == Some(&member.symbol))
+                    .find(|object| object.fqdn.as_ref() == Some(&member.symbol))
                     .expect("class member");
                 assert_eq!(object.container.as_ref(), Some(&class.symbol));
             }
@@ -987,7 +987,8 @@ fn dual_commonjs_getter_keys_keep_checked_bindings_and_children() {
         (written("found: void 0", "pair"), &flags.symbol),
     ] {
         assert!(publication.objects.iter().any(|symbol| {
-            symbol.id.as_ref() == Some(&member.symbol) && symbol.container.as_ref() == Some(parent)
+            symbol.fqdn.as_ref() == Some(&member.symbol)
+                && symbol.container.as_ref() == Some(parent)
         }));
     }
     assert!(publication.declarations.iter().any(|row| {
@@ -1050,11 +1051,11 @@ fn restored_esm_callable_keeps_its_exact_argument_members_and_local_binding() {
         .iter()
         .find(|row| row.source.starts_with("function visit(") && row.source_complete)
         .expect("checked visit owner");
-    let container = |symbol: &rift_protocol::read::SymbolId| {
+    let container = |symbol: &rift_protocol::read::SymbolFqdn| {
         graph
             .objects
             .iter()
-            .find(|row| row.id.as_ref() == Some(symbol))
+            .find(|row| row.fqdn.as_ref() == Some(symbol))
             .and_then(|row| row.container.as_ref())
     };
     let direct = graph
@@ -1177,7 +1178,7 @@ fn checked_object_method_returns_keep_both_written_binding_and_shorthand() {
             first + u64::try_from(name.len()).expect("name length")
         );
         assert!(graph.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&property.symbol)
+            object.fqdn.as_ref() == Some(&property.symbol)
                 && object.container.as_ref() == Some(&method.symbol)
         }));
         assert!(graph.edges.iter().any(|edge| {
@@ -1234,7 +1235,7 @@ fn checked_method_return_pairs_survive_same_named_unproved_call_arguments() {
         let start = u64::try_from(SOURCE.find(property).expect("written property")).expect("start");
         assert_eq!(declaration.range.start, start);
         assert!(graph.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&declaration.symbol)
+            object.fqdn.as_ref() == Some(&declaration.symbol)
                 && object.container.as_ref() == Some(&method.symbol)
         }));
     }
@@ -1321,7 +1322,7 @@ fn repeated_typescript_bindings_keep_their_admitted_callback_scopes() {
     let markers = publication
         .objects
         .iter()
-        .filter(|object| object.name == "marker" && object.id.is_some())
+        .filter(|object| object.name == "marker" && object.fqdn.is_some())
         .collect::<Vec<_>>();
     assert_eq!(markers.len(), 2);
     let mut owners = BTreeSet::new();
@@ -1334,14 +1335,14 @@ fn repeated_typescript_bindings_keep_their_admitted_callback_scopes() {
         let object = markers
             .iter()
             .find(|object| {
-                spelled(object.id.as_ref().expect("placed local").as_str()).last()
+                spelled(object.fqdn.as_ref().expect("placed local").as_str()).last()
                     == Some(&expected)
             })
             .expect("separate lexical identity");
         let binding = publication
             .declarations
             .iter()
-            .find(|row| Some(&row.symbol) == object.id.as_ref())
+            .find(|row| Some(&row.symbol) == object.fqdn.as_ref())
             .expect("written binding facet");
         assert_eq!(
             binding.range.start,
@@ -1394,7 +1395,7 @@ suite(() => {
         .iter()
         .filter_map(|object| {
             (object.name == "marker")
-                .then_some(object.id.as_ref())
+                .then_some(object.fqdn.as_ref())
                 .flatten()
                 .map(|id| (object, id))
         })
@@ -1477,7 +1478,7 @@ fn repeated_typescript_bindings_refuse_incomplete_callback_groups() {
                 .publication()
                 .objects
                 .iter()
-                .all(|object| object.name != "marker" || object.id.is_none())
+                .all(|object| object.name != "marker" || object.fqdn.is_none())
         );
     }
 }
@@ -1529,7 +1530,7 @@ fn checked_callable_initializers_keep_written_argument_shorthands() {
                 u64::try_from(source.rfind(name).expect("written key")).expect("source offset")
             );
             assert!(graph.objects.iter().any(|object| {
-                object.id.as_ref() == Some(&property.symbol)
+                object.fqdn.as_ref() == Some(&property.symbol)
                     && object.container.as_ref() == Some(&owner.symbol)
             }));
             assert!(graph.edges.iter().any(|edge| {
@@ -1554,7 +1555,7 @@ fn checked_callable_initializers_keep_written_argument_shorthands() {
                 ["width", "height"].contains(&row.source.as_str())
                     && row.syntax_element_kind.as_deref() == Some("shorthand_property_identifier")
                     && publication.objects.iter().any(|object| {
-                        object.id.as_ref() == Some(&row.symbol)
+                        object.fqdn.as_ref() == Some(&row.symbol)
                             && object.container.as_ref() == Some(&owner.symbol)
                     })
             }));
@@ -1613,7 +1614,7 @@ fn checked_commonjs_argument_pair_keeps_the_written_key_beside_its_binding() {
         .expect("written argument pair");
     assert_ne!(binding.symbol, property.symbol);
     assert!(graph.objects.iter().any(|object| {
-        object.id.as_ref() == Some(&property.symbol)
+        object.fqdn.as_ref() == Some(&property.symbol)
             && object.container.as_ref() == Some(&owner.symbol)
     }));
     let read =
@@ -1639,7 +1640,7 @@ fn checked_commonjs_argument_pair_keeps_the_written_key_beside_its_binding() {
         assert!(!publication.declarations.iter().any(|row| {
             row.source == "values: values"
                 && publication.objects.iter().any(|object| {
-                    object.id.as_ref() == Some(&row.symbol)
+                    object.fqdn.as_ref() == Some(&row.symbol)
                         && object.container.as_ref() == Some(&owner.symbol)
                 })
         }));
@@ -1691,7 +1692,7 @@ fn checked_instance_method_keeps_distinct_return_property_and_local_identities()
         for (property, occurrence) in properties.into_iter().zip(["width };", "width: width };"]) {
             assert_ne!(binding.symbol, property.symbol);
             assert!(graph.objects.iter().any(|object| {
-                object.id.as_ref() == Some(&property.symbol)
+                object.fqdn.as_ref() == Some(&property.symbol)
                     && object.container.as_ref() == Some(&owner.symbol)
             }));
             let start = source.find(occurrence).expect("written value occurrence")
@@ -1720,7 +1721,7 @@ fn checked_instance_method_keeps_distinct_return_property_and_local_identities()
         row.syntax_element_kind.as_deref() == Some("shorthand_property_identifier")
             && row.source == "width"
             && graph.objects.iter().any(|object| {
-                object.id.as_ref() == Some(&row.symbol)
+                object.fqdn.as_ref() == Some(&row.symbol)
                     && object.container.as_ref() == Some(&method.symbol)
             })
     }));
@@ -1771,7 +1772,7 @@ fn checked_compound_argument_preserves_the_property_and_bare_value_read() {
             .expect("written compound pair");
         assert_ne!(property.symbol, binding.symbol);
         assert!(graph.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&property.symbol)
+            object.fqdn.as_ref() == Some(&property.symbol)
                 && object.container.as_ref() == Some(&owner.symbol)
         }));
         let start = source.find(&text).expect("pair source")

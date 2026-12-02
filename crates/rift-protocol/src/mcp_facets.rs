@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::facets_read::FacetDeclaration;
 use crate::mcp_edges::SymbolEdge;
-use crate::read::{Pagination, ReadWarning, SymbolId, UnavailableFacets};
+use crate::read::{Pagination, ReadWarning, SymbolFqdn, UnavailableFacets};
 use crate::revision::Revision;
 use crate::symbol_read::SymbolUnavailableReason;
 
@@ -26,8 +26,8 @@ pub struct Facet {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = facet_examples)]
 pub struct SymbolFacets {
-    /// The symbol ID whose declarations were read.
-    pub symbol: SymbolId,
+    /// The symbol FQDN whose declarations were read.
+    pub fqdn: SymbolFqdn,
     /// Declarations in symbol order.
     pub declarations: Vec<Facet>,
     /// The requested page and complete declaration count.
@@ -50,18 +50,18 @@ pub enum FacetsEntry {
 }
 
 impl FacetsEntry {
-    /// The answer for `symbol` when its read failed with `reason`.
+    /// The answer for `fqdn` when its read failed with `reason`.
     #[must_use]
-    pub const fn unavailable(symbol: SymbolId, reason: SymbolUnavailableReason) -> Self {
-        Self::Unavailable(UnavailableFacets { symbol, reason })
+    pub const fn unavailable(fqdn: SymbolFqdn, reason: SymbolUnavailableReason) -> Self {
+        Self::Unavailable(UnavailableFacets { fqdn, reason })
     }
 
-    /// The requested symbol ID.
+    /// The requested symbol FQDN.
     #[must_use]
-    pub const fn symbol(&self) -> &SymbolId {
+    pub const fn fqdn(&self) -> &SymbolFqdn {
         match self {
-            Self::Read(facets) => &facets.symbol,
-            Self::Unavailable(unavailable) => &unavailable.symbol,
+            Self::Read(facets) => &facets.fqdn,
+            Self::Unavailable(unavailable) => &unavailable.fqdn,
         }
     }
 }
@@ -72,7 +72,7 @@ impl FacetsEntry {
 #[schemars(transform = crate::schema::wrap_symbol_facets_examples)]
 pub struct FacetsResult {
     /// The declarations of each requested symbol, in request order.
-    #[schemars(length(min = 1, max = crate::symbol_read::SYMBOL_IDS_MAX))]
+    #[schemars(length(min = 1, max = crate::symbol_read::SYMBOL_FQDNS_MAX))]
     pub symbols: Vec<FacetsEntry>,
 }
 
@@ -98,7 +98,7 @@ impl From<crate::read::FacetsResult> for FacetsResult {
 impl From<crate::read::SymbolFacets> for SymbolFacets {
     fn from(result: crate::read::SymbolFacets) -> Self {
         Self {
-            symbol: result.symbol,
+            fqdn: result.fqdn,
             declarations: result
                 .declarations
                 .into_iter()

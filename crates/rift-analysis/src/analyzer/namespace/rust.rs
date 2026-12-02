@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use rift_core::{FileDigest, ProjectPath, SymbolId};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner, SymbolPath};
+use rift_core::{FileDigest, ProjectPath};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_protocol::read::Language;
 use rift_syntax::{ShippedLanguage, SyntaxFacts, SyntaxLimits};
@@ -223,7 +223,7 @@ fn place_implementations(
     admitted: &BTreeMap<String, Option<bool>>,
     shared: &BTreeMap<String, Vec<SharedRustModule>>,
     anchors: &mut super::Anchors,
-) -> BTreeMap<String, SymbolId> {
+) -> BTreeMap<String, SymbolFqdn> {
     let modules = Modules {
         configurations,
         admitted,
@@ -253,10 +253,10 @@ fn queue_module_children(
     for (child, local, child_scope) in children {
         let mut child_namespace = parent.to_vec();
         child_namespace.extend(local);
-        if SymbolIdentity::new(
+        if SymbolFqdn::new(
             owner.clone(),
-            language.clone(),
-            SymbolPath::module(child_namespace.clone()),
+            language,
+            &SymbolPath::module(child_namespace.clone()),
         )
         .is_err()
         {
@@ -287,14 +287,13 @@ fn queue_module_children(
     true
 }
 
-fn module_identity(input: &NamespaceInput<'_>, module: &[String]) -> Option<SymbolId> {
-    let identity = SymbolIdentity::new(
+fn module_identity(input: &NamespaceInput<'_>, module: &[String]) -> Option<SymbolFqdn> {
+    SymbolFqdn::new(
         input.owner().clone(),
-        ShippedLanguage::Rust.language(),
-        SymbolPath::module(module.to_vec()),
+        &ShippedLanguage::Rust.language(),
+        &SymbolPath::module(module.to_vec()),
     )
-    .ok()?;
-    SymbolId::new(identity.wire_identity()).ok()
+    .ok()
 }
 
 /// Retains the accepted Cargo root namespace for package imports.
@@ -311,12 +310,11 @@ fn retain_root_anchor(
         && file.syntax.left_out_declaration_count() == 0
         && prepared.anchors.contains_key(&path)
         && let Some(namespace) = assigned.get(&path)
-        && let Ok(identity) = SymbolIdentity::new(
+        && let Ok(identity) = SymbolFqdn::new(
             input.owner().clone(),
-            file.syntax.language().clone(),
-            SymbolPath::module(namespace.clone()),
+            file.syntax.language(),
+            &SymbolPath::module(namespace.clone()),
         )
-        && let Ok(identity) = SymbolId::new(identity.wire_identity())
     {
         prepared.rust_package_root = Some((path, identity));
     }
@@ -547,10 +545,10 @@ fn library_root(
     name: String,
 ) -> Option<(Vec<String>, String, bool)> {
     let namespace = vec![name];
-    if SymbolIdentity::new(
+    if SymbolFqdn::new(
         input.owner().clone(),
-        ShippedLanguage::Rust.language(),
-        SymbolPath::module(namespace.clone()),
+        &ShippedLanguage::Rust.language(),
+        &SymbolPath::module(namespace.clone()),
     )
     .is_err()
     {
@@ -736,7 +734,7 @@ fn file_anchors(
     syntax: &SyntaxFacts,
     namespace: &[String],
     admitted: &std::collections::BTreeSet<rift_syntax::ByteRange>,
-) -> BTreeMap<String, SymbolId> {
+) -> BTreeMap<String, SymbolFqdn> {
     let supported = |symbol: &rift_syntax::SyntaxSymbol| {
         let Some(invocations) = syntax.macro_invocations() else {
             return true;
@@ -775,10 +773,7 @@ fn file_anchors(
             }
             names.push(component.to_owned());
             let path = rust_symbol_path(namespace, &modules, &names);
-            if let Ok(identity) =
-                SymbolIdentity::new(input.owner().clone(), syntax.language().clone(), path)
-                && let Ok(identity) = SymbolId::new(identity.wire_identity())
-            {
+            if let Ok(identity) = SymbolFqdn::new(input.owner().clone(), syntax.language(), &path) {
                 anchors.insert(symbol.qualified_name.clone(), identity);
             }
             continue;
@@ -813,14 +808,10 @@ fn file_anchors(
             modules.insert(names.clone());
         }
         let path = rust_symbol_path(namespace, &modules, &names);
-        let Ok(identity) =
-            SymbolIdentity::new(input.owner().clone(), syntax.language().clone(), path)
-        else {
+        let Ok(identity) = SymbolFqdn::new(input.owner().clone(), syntax.language(), &path) else {
             continue;
         };
-        if let Ok(identity) = SymbolId::new(identity.wire_identity()) {
-            anchors.insert(symbol.qualified_name.clone(), identity);
-        }
+        anchors.insert(symbol.qualified_name.clone(), identity);
     }
     anchors
 }
@@ -1246,8 +1237,8 @@ impl Modules<'_, '_> {
 
 fn export_binding(
     request: &(Vec<String>, macros::Export),
-    identity: SymbolId,
-    target: (SymbolId, String, String),
+    identity: SymbolFqdn,
+    target: (SymbolFqdn, String, String),
 ) -> super::ExportBinding {
     let (_, (path, range, name, _, _)) = request;
     let (target, target_path, target_qualified_name) = target;
@@ -1274,44 +1265,33 @@ fn export_binding(
 /// The first export binding at each qualified path, in the order the bindings were added.
 ///
 /// Every request of every pass asks which earlier binding its target path names. Reading
-/// each binding's identity again for each question made one pass cost the requests times
-/// the bindings; the bindings only grow, so each identity is parsed once, when it joins.
+/// each binding's FQDN again for each question made one pass cost the requests times the
+/// bindings. The bindings only grow, so each qualified path is read once, when it joins.
 #[derive(Default)]
 struct ExportPaths {
     first: BTreeMap<Vec<String>, usize>,
-    /// The first binding whose identity does not parse; a scan stops there.
-    unparsed: Option<usize>,
     indexed: usize,
 }
 
 impl ExportPaths {
     /// The first binding at `path` and the bindings a scan in order reads to answer:
-    /// up to and including the match or the first unparsed identity, else all of them.
+    /// through the match, or all bindings when none matches.
     fn first(
         &mut self,
         exports: &[super::ExportBinding],
         path: &[String],
     ) -> (Option<usize>, usize) {
         for (index, export) in exports.iter().enumerate().skip(self.indexed) {
-            match SymbolIdentity::parse(export.identity.as_str()) {
-                Ok(identity) => {
-                    self.first
-                        .entry(identity.qualified_path().to_vec())
-                        .or_insert(index);
-                }
-                Err(_) => {
-                    self.unparsed.get_or_insert(index);
-                }
-            }
+            self.first
+                .entry(export.identity.qualified_path())
+                .or_insert(index);
         }
         self.indexed = exports.len();
         let found = self.first.get(path).copied();
-        let last = match (found, self.unparsed) {
-            (Some(found), Some(unparsed)) => found.min(unparsed),
-            (Some(last), None) | (None, Some(last)) => last,
-            (None, None) => return (None, exports.len()),
-        };
-        (found.filter(|found| *found == last), last.saturating_add(1))
+        (
+            found,
+            found.map_or(exports.len(), |index| index.saturating_add(1)),
+        )
     }
 }
 
@@ -1323,7 +1303,7 @@ fn export_target(
     request: &(Vec<String>, macros::Export),
     work: &mut usize,
     work_max: usize,
-) -> Option<(SymbolId, String, String)> {
+) -> Option<(SymbolFqdn, String, String)> {
     let (namespace, (_, _, _, target, _)) = request;
     let local = requested_path(namespace, target).and_then(|target_path| {
         // The charge is what reading the bindings in order costs, so the bound holds
@@ -1339,9 +1319,6 @@ fn export_target(
                 export.target_path.clone(),
                 export.target_qualified_name.clone(),
             ));
-        }
-        if export_paths.unparsed.is_some() {
-            return None;
         }
         local_target(
             declarations,
@@ -1393,15 +1370,14 @@ fn export_identity(
     input: &NamespaceInput<'_>,
     namespace: &[String],
     name: &str,
-) -> Option<SymbolId> {
+) -> Option<SymbolFqdn> {
     let path = SymbolPath::declaration(namespace.to_vec(), vec![name.to_owned()]);
-    let identity = SymbolIdentity::new(
+    SymbolFqdn::new(
         input.owner().clone(),
-        ShippedLanguage::Rust.language(),
-        path,
+        &ShippedLanguage::Rust.language(),
+        &path,
     )
-    .ok()?;
-    SymbolId::new(identity.wire_identity()).ok()
+    .ok()
 }
 
 fn conflicting_requests(
@@ -1409,7 +1385,7 @@ fn conflicting_requests(
     files: &BTreeMap<&str, &super::SelectedFile<'_>>,
     requested: &[(Vec<String>, macros::Export)],
     modules: &Modules<'_, '_>,
-) -> std::collections::BTreeSet<SymbolId> {
+) -> std::collections::BTreeSet<SymbolFqdn> {
     let mut seen = std::collections::BTreeSet::new();
     let mut refused = std::collections::BTreeSet::new();
     for (namespace, (path, range, name, _, _)) in requested {
@@ -1435,7 +1411,7 @@ fn external_target(
     path: &[String],
     work: &mut usize,
     work_max: usize,
-) -> Option<(SymbolId, String, String)> {
+) -> Option<(SymbolFqdn, String, String)> {
     let mut found = None;
     for dependency in input.dependencies() {
         *work = work.checked_add(1)?;
@@ -1447,7 +1423,7 @@ fn external_target(
         }
         let (identity, declaration, unit) =
             dependency.target(path, &ShippedLanguage::Rust.language(), work, work_max)?;
-        let name = SymbolIdentity::parse(identity.as_str())
+        let name = SymbolFqdn::parse(identity.as_str())
             .ok()?
             .qualified_path()
             .last()?
@@ -1497,7 +1473,7 @@ fn is_path_keyword(target: &[String]) -> bool {
 type LocalDeclaration<'input> = (
     &'input super::SelectedFile<'input>,
     &'input rift_syntax::SyntaxSymbol,
-    &'input SymbolId,
+    &'input SymbolFqdn,
 );
 
 /// Cached declarations by identity, plus every established anchor for local-name checks.
@@ -1519,7 +1495,7 @@ fn local_declarations<'input>(
         identities: anchors
             .values()
             .flat_map(|anchors| anchors.values())
-            .map(SymbolId::as_str)
+            .map(SymbolFqdn::as_str)
             .collect(),
     };
     for file in selected {
@@ -1541,10 +1517,10 @@ fn local_declarations<'input>(
                 declarations
                     .by_path
                     .entry(
-                        SymbolIdentity::parse(identity.as_str())
+                        SymbolFqdn::parse(identity.as_str())
                             .ok()?
                             .qualified_path()
-                            .to_vec(),
+                            .clone(),
                     )
                     .or_default()
                     .push((file, symbol, identity));

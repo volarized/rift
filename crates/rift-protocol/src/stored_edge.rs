@@ -1,7 +1,7 @@
 //! Stored producer rows, before read projection.
 
 use crate::read::{
-    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitSpan, SymbolId,
+    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitSpan, SymbolFqdn,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 #[schemars(transform = crate::schema::declare_edge_empty_defaults)]
 pub struct StoredEdge {
     /// The symbol the edge starts at.
-    pub from: SymbolId,
+    pub from: SymbolFqdn,
     /// What the edge is in this provider's vocabulary, such as `import`, `use`, or
     /// `implements`.
     pub kind: ExactKind,
@@ -22,7 +22,7 @@ pub struct StoredEdge {
     pub kinds: Vec<EdgeKind>,
     /// The symbol the edge points at. One Rift cannot read carries the `external` origin;
     /// the edge is the same either way.
-    pub to: SymbolId,
+    pub to: SymbolFqdn,
     /// Exact physical occurrence when this edge was read from source, independent of
     /// whether the provider supplied a source syntax element.
     #[serde(default, skip_serializing_if = "Option::is_none")]

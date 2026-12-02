@@ -13,8 +13,8 @@ from rift_dev.check_artifact import (
     check_reads,
     incoming_references,
     lay_out_workspace,
+    symbol_fqdn,
     symbol_hit,
-    symbol_id,
 )
 from rift_dev.log_records import parse_line
 from rift_dev.nextest_run import retained_collector
@@ -69,7 +69,7 @@ retry = { attempts = 12, delay = "250ms", delay_limit = "2s" }
 
 async def check_embedded_references(client: Client, root: Path) -> None:
     """Compare language-engine references and usage locations with authored bytes."""
-    seed = symbol_id(await symbol_hit(client, "serve", "python"))
+    seed = symbol_fqdn(await symbol_hit(client, "serve", "python"))
     answer = await incoming_references(client, seed)
     callers = bindings(answer)
     require(
@@ -99,15 +99,15 @@ async def check_mixed_references(client: Client) -> None:
     """
     expected = {
         (
-            symbol_id(await symbol_hit(client, caller, language)),
-            symbol_id(await symbol_hit(client, target, language)),
+            symbol_fqdn(await symbol_hit(client, caller, language)),
+            symbol_fqdn(await symbol_hit(client, target, language)),
         )
         for caller, target, language in (
             ("caller", "serve", "python"),
             ("beacon_two", "beacon_one", "rust"),
         )
     } | {
-        (symbol_id(await symbol_hit(client, caller, "python")), STANDARD_INT)
+        (symbol_fqdn(await symbol_hit(client, caller, "python")), STANDARD_INT)
         for caller in ("caller", "serve")
     }
     answer = await client.call(
@@ -194,11 +194,11 @@ async def check_resources(client: Client) -> None:
 async def declaration_facet(client: Client, name: str) -> str:
     """Prove symbols and elements answer the searched declaration at one revision."""
     hit = await symbol_hit(client, name)
-    identity = symbol_id(hit)
-    answer = only_symbol(await client.call("symbols", {"id": identity}))
+    identity = symbol_fqdn(hit)
+    answer = only_symbol(await client.call("symbols", {"fqdn": identity}))
     require(
-        object_value(answer.get("symbol"), "symbol").get("id") == identity,
-        f"symbol identity changed: {answer}",
+        object_value(answer.get("symbol"), "symbol").get("fqdn") == identity,
+        f"symbol FQDN changed: {answer}",
     )
     declarations = array_value(answer.get("declarations"), "symbol declarations")
     require(len(declarations) == 1, f"expected one declaration: {answer}")
@@ -224,7 +224,7 @@ async def declaration_facet(client: Client, name: str) -> str:
     )
     revision = string_value(answer.get("revision"), "symbol.revision")
     listing = only_symbol(
-        await client.call("facets", {"symbol": identity, "revision": revision})
+        await client.call("facets", {"fqdn": identity, "revision": revision})
     )
     require(
         listing.get("revision") == revision,

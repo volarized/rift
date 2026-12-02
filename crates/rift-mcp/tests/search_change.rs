@@ -429,7 +429,7 @@ async fn search_change_pairs_a_declaration_moved_between_paths() -> TestResult {
         "{structured}"
     );
     assert_eq!(
-        results(&structured)[0]["hit"]["symbol"]["id"],
+        results(&structured)[0]["hit"]["symbol"]["fqdn"],
         json!(captured_seed(&client, "travelled", "src/to.rs").await?),
         "{structured}"
     );

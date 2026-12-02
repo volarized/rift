@@ -54,14 +54,14 @@ pub(crate) fn exact_symbols(
 /// states that the global API holds no declaration of that symbol.
 pub(crate) fn facets(
     response: RawResponse,
-    symbols: &rift_protocol::symbol_read::SymbolIds,
+    symbols: &rift_protocol::symbol_read::SymbolFqdns,
 ) -> Result<Parsed<rift_protocol::read::FacetsResult>, RiftError> {
     if response.status == reqwest::StatusCode::NOT_FOUND
         && crate::is_media(&response.meta, "application/problem+json")
         && let [symbol] = symbols.as_slice()
     {
         return Err(rift_error::errors::server::read_symbol_not_found()
-            .id(symbol.as_str())
+            .fqdn(symbol.as_str())
             .error());
     }
     exact_response(

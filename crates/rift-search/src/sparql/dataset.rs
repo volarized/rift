@@ -5,7 +5,7 @@ use oxrdf::{
     BlankNode, Dataset, Graph, GraphNameRef, Literal, NamedNode, NamedOrBlankNode, Term, Triple,
 };
 use rift_error::{RiftError, errors};
-use rift_protocol::read::{Language, SourceUnitId, SymbolId, TextRange};
+use rift_protocol::read::{Language, SourceUnitId, SymbolFqdn, TextRange};
 use sha2::{Digest as _, Sha256};
 
 use super::limits::GraphLimits;
@@ -16,7 +16,7 @@ mod retrieval;
 
 pub use flows::{FlowCallSite, QueryFlows};
 
-/// IRI prefix of a symbol identity.
+/// IRI prefix of a symbol FQDN.
 const SYMBOL_PREFIX: &str = "rift://symbol/";
 /// IRI prefix of a source unit identity.
 const SOURCE_UNIT_PREFIX: &str = "rift://source/";
@@ -60,7 +60,7 @@ pub enum SyntaxAddress<'a> {
     /// A syntax element inside one declaration of a symbol.
     Declaration {
         /// The symbol the declaration belongs to.
-        symbol: &'a SymbolId,
+        symbol: &'a SymbolFqdn,
         /// The declaration's position among the symbol's declarations.
         declaration: u64,
         /// The syntax element's preorder position inside the declaration, its own syntax element at 0.
@@ -147,7 +147,7 @@ pub enum HistoryEvent {
 #[derive(Clone, Copy, Debug)]
 pub enum SymbolAddress<'a> {
     /// An established canonical symbol address.
-    Established(&'a SymbolId),
+    Established(&'a SymbolFqdn),
     /// The original contribution of a symbol without an established identity.
     Unestablished(&'a rift_core::ContributionReference),
 }
@@ -158,8 +158,8 @@ pub enum SymbolAddress<'a> {
 pub enum GraphFact<'a> {
     /// A symbol with its kind and language.
     Symbol {
-        /// The symbol identity.
-        symbol: &'a SymbolId,
+        /// The symbol FQDN.
+        symbol: &'a SymbolFqdn,
         /// The declaration kind.
         kind: &'a str,
         /// The symbol's language.
@@ -183,16 +183,16 @@ pub enum GraphFact<'a> {
     /// An edge between two symbols.
     Relation {
         /// The edge's source symbol.
-        source: &'a SymbolId,
+        source: &'a SymbolFqdn,
         /// What the edge states.
         relation: SymbolRelation,
         /// The edge's target symbol.
-        target: &'a SymbolId,
+        target: &'a SymbolFqdn,
     },
     /// A syntax element that uses a symbol.
     Usage {
         /// The used symbol.
-        symbol: &'a SymbolId,
+        symbol: &'a SymbolFqdn,
         /// The syntax element using it.
         syntax_element: SyntaxAddress<'a>,
     },
@@ -208,7 +208,7 @@ pub enum GraphFact<'a> {
     /// A revision's effect on a symbol.
     History {
         /// The symbol.
-        symbol: &'a SymbolId,
+        symbol: &'a SymbolFqdn,
         /// What the revision did.
         event: HistoryEvent,
         /// The revision.
@@ -217,9 +217,9 @@ pub enum GraphFact<'a> {
     /// Two symbols changed in the same commits.
     CoChange {
         /// One symbol.
-        symbol: &'a SymbolId,
+        symbol: &'a SymbolFqdn,
         /// The symbol it changed with.
-        other: &'a SymbolId,
+        other: &'a SymbolFqdn,
         /// How many commits changed both.
         commit_count: u64,
     },
@@ -368,7 +368,7 @@ impl GraphDatasetBuilder {
     /// Returns a graph admission refusal for an invalid or oversized syntax element.
     pub fn insert_declared_syntax_element(
         &mut self,
-        symbol: &SymbolId,
+        symbol: &SymbolFqdn,
         syntax_element: &rift_protocol::read::SyntaxElement,
         include_source: bool,
     ) -> Result<(), RiftError> {
@@ -401,7 +401,7 @@ impl GraphDatasetBuilder {
     /// Returns an identity or graph admission refusal.
     pub fn insert_declaration_excerpt(
         &mut self,
-        id: &SymbolId,
+        id: &SymbolFqdn,
         position: usize,
         location: SyntaxLocation<'_>,
         source: Option<&str>,
@@ -655,8 +655,8 @@ impl TripleWriter {
         Ok(self.typed(iri, VocabularyClass::SourceUnit))
     }
 
-    fn symbol(&mut self, symbol: &SymbolId) -> Result<NamedNode, RiftError> {
-        let iri = identity_iri(&symbol.0, SYMBOL_PREFIX)?;
+    fn symbol(&mut self, symbol: &SymbolFqdn) -> Result<NamedNode, RiftError> {
+        let iri = identity_iri(symbol.as_str(), SYMBOL_PREFIX)?;
         Ok(self.typed(iri, VocabularyClass::Symbol))
     }
 

@@ -1,6 +1,6 @@
 use super::*;
-use rift_protocol::read::{FACETS_SOURCE_BYTES_MAX, FacetsParams, SymbolFacets, SymbolId};
-use rift_protocol::symbol_read::SymbolIds;
+use rift_protocol::read::{FACETS_SOURCE_BYTES_MAX, FacetsParams, SymbolFacets, SymbolFqdn};
+use rift_protocol::symbol_read::SymbolFqdns;
 use serde_json::{Value, json};
 
 const SYMBOL: &str = "rift://symbol/cargo/demo/rust/demo#beacon";
@@ -12,7 +12,7 @@ fn revision(value: &str) -> rift_protocol::revision::Revision {
 }
 
 pub(super) fn facets_request() -> FacetsParams {
-    FacetsParams::of(SymbolId(SYMBOL.to_owned()))
+    FacetsParams::of(SymbolFqdn::parse(SYMBOL).expect("canonical symbol FQDN"))
 }
 
 fn syntax_element_json(index: u64, kind: &str, start: u64, source: &str) -> Value {
@@ -52,7 +52,7 @@ fn facet_response(syntax: &[Value]) -> Value {
         "source": {"span": {"unit": root["unit"], "range": root["range"]}, "text": root["source"]},
         "syntax": syntax,
     })).into_iter().collect::<Vec<_>>();
-    json!({"symbol": SYMBOL, "revision": RELEASE, "pagination": {"page":1,"pages":u64::from(!declarations.is_empty()),"max_results":10,"total":declarations.len()}, "declarations": declarations})
+    json!({"fqdn": SYMBOL, "revision": RELEASE, "pagination": {"page":1,"pages":u64::from(!declarations.is_empty()),"max_results":10,"total":declarations.len()}, "declarations": declarations})
 }
 
 /// Sets the declaration's ordinal and every syntax element's owner together.
@@ -107,7 +107,7 @@ async fn test_fixture_facets_list_a_package_symbol_from_its_symbol_alone() {
         .map(|request| request.body.clone())
         .expect("facets request");
     let sent = serde_json::from_slice::<Value>(&body).expect("request JSON");
-    assert_eq!(sent, json!({"symbol": SYMBOL,"page":1,"max_results":10}));
+    assert_eq!(sent, json!({"fqdn": SYMBOL,"page":1,"max_results":10}));
 }
 
 /// The global API serves the facets of one package or runtime symbol: a request in any other
@@ -116,8 +116,11 @@ async fn test_fixture_facets_list_a_package_symbol_from_its_symbol_alone() {
 async fn facets_requests_outside_the_served_form_refuse_before_any_request() {
     let cases = [
         (
-            "symbol",
-            FacetsParams::of(SymbolId("rift://symbol/local/rust/demo#beacon".to_owned())),
+            "fqdn",
+            FacetsParams::of(
+                SymbolFqdn::parse("rift://symbol/local/rust/demo#beacon")
+                    .expect("canonical symbol FQDN"),
+            ),
         ),
         (
             "revision",
@@ -168,9 +171,10 @@ async fn a_single_facet_read_refuses_a_symbol_list_before_any_request() {
     ))
     .await;
     let request = FacetsParams {
-        symbol: SymbolIds::new(vec![
-            SymbolId(SYMBOL.to_owned()),
-            SymbolId("rift://symbol/cargo/demo/rust/demo#helper_beacon".to_owned()),
+        fqdn: SymbolFqdns::new(vec![
+            SymbolFqdn::parse(SYMBOL).expect("canonical symbol FQDN"),
+            SymbolFqdn::parse("rift://symbol/cargo/demo/rust/demo#helper_beacon")
+                .expect("canonical symbol FQDN"),
         ])
         .expect("two distinct symbols"),
         ..facets_request()
@@ -179,7 +183,7 @@ async fn a_single_facet_read_refuses_a_symbol_list_before_any_request() {
         .symbol_facets(&request)
         .await
         .expect_err("a single facet read names one symbol");
-    assert_registered_field(&error, "rift.client.request_invalid", "symbol");
+    assert_registered_field(&error, "rift.client.request_invalid", "fqdn");
     assert_eq!(server.state.requests.load(Ordering::SeqCst), 0);
 }
 
@@ -195,7 +199,7 @@ async fn a_symbol_the_release_does_not_declare_refuses_symbol_not_found() {
         error.slug(),
         rift_error::errors::server::read_symbol_not_found::SLUG
     );
-    assert_eq!(error_text_field(&error, "id"), SYMBOL);
+    assert_eq!(error_text_field(&error, "fqdn"), SYMBOL);
 }
 
 #[tokio::test]
@@ -205,7 +209,7 @@ async fn unavailable_facets_name_the_requested_symbol_and_refuse_a_single_read()
         (SYMBOL, rift_error::errors::server::read_unavailable::SLUG),
         (another, rift_error::errors::client::response_invalid::SLUG),
     ] {
-        let value = json!({"symbol": symbol, "reason": "insufficient_coverage"});
+        let value = json!({"fqdn": symbol, "reason": "insufficient_coverage"});
         let (_server, client) =
             operation_client(OperationFixture::Facets(value, StatusCode::OK)).await;
         let error = client
@@ -272,7 +276,7 @@ async fn facets_breaking_the_contract_refuse_as_invalid_responses() {
                 json!("rift://source/cargo/crates.io/other/src/lib.rs");
         }),
         ("another symbol", |answer| {
-            answer["symbol"] = json!("rift://symbol/cargo/demo/rust/demo#helper_beacon");
+            answer["fqdn"] = json!("rift://symbol/cargo/demo/rust/demo#helper_beacon");
         }),
         ("source shorter than its range", |answer| {
             answer["declarations"][0]["syntax"][1]["source"] = json!("beaco");
@@ -281,7 +285,7 @@ async fn facets_breaking_the_contract_refuse_as_invalid_responses() {
             answer["declarations"][0]["syntax"][1]["source"] = json!("BEACON");
         }),
         ("result count beside no facets", |answer| {
-            *answer = json!({"symbol": SYMBOL, "revision": RELEASE, "declarations": [], "max_results": "1.ab"});
+            *answer = json!({"fqdn": SYMBOL, "revision": RELEASE, "declarations": [], "max_results": "1.ab"});
         }),
         ("empty result count", |answer| {
             answer["max_results"] = json!("");
@@ -335,7 +339,7 @@ async fn a_page_over_the_advertised_declaration_bound_refuses() {
         })
         .collect::<Vec<_>>();
     let error =
-        facets_answer(json!({"symbol": SYMBOL, "revision": RELEASE, "pagination": {"page":1,"pages":u64::from(!declarations.is_empty()),"max_results":10,"total":declarations.len()}, "declarations": declarations}))
+        facets_answer(json!({"fqdn": SYMBOL, "revision": RELEASE, "pagination": {"page":1,"pages":u64::from(!declarations.is_empty()),"max_results":10,"total":declarations.len()}, "declarations": declarations}))
             .await
             .expect_err("page over the declaration bound");
     assert_registered_field(&error, "rift.client.response_invalid", "body");

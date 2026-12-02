@@ -4,11 +4,11 @@ use rift_protocol::index::StoredEdge;
 use std::collections::BTreeSet;
 
 use lsp_types::{Location, Range};
-use rift_core::{ProjectPath, SymbolId as CoreSymbolId};
+use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
 use rift_lsp::{EngineSession, LineIndex, PositionEncoding, TreeRoot};
 use rift_protocol::read::{
-    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, ReadWarning, SymbolId,
+    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, ReadWarning, SymbolFqdn,
     TraversalDirection,
 };
 use tokio::time::Instant;
@@ -62,7 +62,7 @@ pub async fn graph_heritage_inventory(
             if targets.len() == maximum {
                 return Err(graph_reference_coverage());
             }
-            targets.push(SymbolId(identity.as_str().to_owned()));
+            targets.push(SymbolFqdn::parse(identity.as_str())?);
         }
     }
     let mut edges = Vec::new();
@@ -98,12 +98,12 @@ pub async fn graph_heritage_inventory(
 pub async fn graph_heritage_edges(
     reads: &ReadService,
     engines: &EnginePool,
-    seed: &SymbolId,
+    seed: &SymbolFqdn,
     kind: EdgeKind,
     direction: TraversalDirection,
     deadline: Instant,
 ) -> Result<(Vec<StoredEdge>, Vec<ReadWarning>), RiftError> {
-    let identity = CoreSymbolId::new(seed.as_str())?;
+    let identity = SymbolFqdn::parse(seed.as_str())?;
     let Some(declaration) = super::edge_declarations(reads, &identity)?
         .into_iter()
         .next()
@@ -176,11 +176,11 @@ pub(super) fn implementation_kind(symbol: &rift_syntax::SyntaxSymbol) -> Option<
 fn edge_locations(
     reads: &ReadService,
     slot: &EngineSlot,
-    seed: &SymbolId,
+    seed: &SymbolFqdn,
     (kind, direction): (EdgeKind, TraversalDirection),
     report: EdgeEngineReport,
 ) -> Result<Vec<StoredEdge>, RiftError> {
-    let identity = CoreSymbolId::new(seed.as_str())?;
+    let identity = SymbolFqdn::parse(seed.as_str())?;
     let roots = [
         TreeRoot::new(slot.workspace_root())?,
         TreeRoot::new(reads.index().root())?,
@@ -237,8 +237,8 @@ fn edge_locations(
 }
 
 pub(super) fn edge_protocol(
-    from: SymbolId,
-    to: SymbolId,
+    from: SymbolFqdn,
+    to: SymbolFqdn,
     kind: EdgeKind,
     provider: EdgeProvider,
 ) -> StoredEdge {
@@ -259,10 +259,10 @@ pub(super) fn edge_protocol(
 /// Keeps implementation replies only where the captured header establishes a direct edge.
 pub(super) fn edge_implementation(
     reads: &ReadService,
-    target: &CoreSymbolId,
+    target: &SymbolFqdn,
     path: &ProjectPath,
     (range, encoding): (Range, PositionEncoding),
-    neighbor: Option<SymbolId>,
+    neighbor: Option<SymbolFqdn>,
     provider: EdgeProvider,
     edges: &mut Vec<StoredEdge>,
 ) -> Result<(), RiftError> {
@@ -280,7 +280,7 @@ pub(super) fn edge_implementation(
         return Ok(());
     }
     let Some(from) = neighbor else { return Ok(()) };
-    let identity = CoreSymbolId::new(from.as_str())?;
+    let identity = SymbolFqdn::parse(from.as_str())?;
     let direct = reads
         .edges()
         .outgoing(&identity)
@@ -289,7 +289,7 @@ pub(super) fn edge_implementation(
     if direct {
         edges.push(edge_protocol(
             from,
-            SymbolId(target.as_str().to_owned()),
+            SymbolFqdn::parse(target.as_str())?,
             EdgeKind::Implements,
             provider,
         ));
@@ -299,7 +299,7 @@ pub(super) fn edge_implementation(
 
 pub(super) fn edge_impl_header(
     reads: &ReadService,
-    target: &CoreSymbolId,
+    target: &SymbolFqdn,
     path: &ProjectPath,
     (range, encoding): (Range, PositionEncoding),
     kind: EdgeKind,

@@ -29,7 +29,7 @@ fn context() -> Value {
     json!({
         "documentation_revision":"0123abcd","truncated":false,
         "references":[{"reference":{"identity":"5".repeat(64),"block":"1".repeat(64),
-            "target":symbol_request().id,"evidence":"unique_name",
+            "target":symbol_request().fqdn,"evidence":"unique_name",
             "authored":"demo","range":{"start":1,"end":5}},"documentation":hit(),"excerpt":"guide"}]
     })
 }

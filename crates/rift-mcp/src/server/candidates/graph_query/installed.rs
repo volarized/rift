@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rift_analysis::{PackageImportRoot, PackageImportRootOrigin};
 use rift_error::RiftError;
-use rift_protocol::read::{SourceUnitId, Symbol, SymbolId, SyntaxElement};
+use rift_protocol::read::{SourceUnitId, Symbol, SymbolFqdn, SyntaxElement};
 use rift_protocol::revision::Revision;
 use rift_search::sparql::{GraphDatasetBuilder, GraphFact, RevisionIri, SymbolAddress};
 use rift_server::{CalleePackage, CalleeRoots, PackageCallee};
@@ -154,7 +154,7 @@ impl InstalledTarget {
         let symbol = publication
             .objects
             .iter()
-            .find(|symbol| symbol.id.as_ref() == Some(&selected.symbol))
+            .find(|symbol| symbol.fqdn.as_ref() == Some(&selected.symbol))
             .ok_or_else(coverage_failure)?
             .clone();
         let declarations = publication
@@ -177,8 +177,8 @@ impl InstalledTarget {
         })
     }
 
-    pub(super) fn id(&self) -> Result<&SymbolId, RiftError> {
-        self.symbol.id.as_ref().ok_or_else(coverage_failure)
+    pub(super) fn id(&self) -> Result<&SymbolFqdn, RiftError> {
+        self.symbol.fqdn.as_ref().ok_or_else(coverage_failure)
     }
 
     pub(super) fn retained_bytes(&self) -> usize {

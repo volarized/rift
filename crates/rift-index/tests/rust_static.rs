@@ -2,7 +2,7 @@
 
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::{WorkspaceIndex, WorkspaceIndexLimits};
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::EdgeKind;
 
 #[test]
@@ -270,8 +270,10 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
             ("task#Task", "struct", 4),
             ("task#Task/size", "field_declaration", 2),
         ] {
-            let id = rift_core::SymbolId::new(format!("rift://symbol/local/rust/fixture/{name}"))
-                .expect("identity");
+            let id = rift_protocol::identity::SymbolFqdn::parse(&format!(
+                "rift://symbol/local/rust/fixture/{name}"
+            ))
+            .expect("identity");
             let object = view
                 .object_by_identity(&id)
                 .expect("object")
@@ -1431,7 +1433,7 @@ fn test_rust_alternative_path_modules_keep_every_declaration_identity() {
         assert!(!symbols.is_empty(), "{file}");
         assert!(
             (0..symbols.len())
-                .all(|position| view.symbol_identity_at(declared.path(), position).is_some()),
+                .all(|position| view.symbol_fqdn_at(declared.path(), position).is_some()),
             "{file} declarations lack identities"
         );
     }
@@ -1524,7 +1526,7 @@ fn test_rust_associated_types_stay_outside_lexical_scope() {
     );
     assert!(
         !read.iter().any(|to| {
-            let identity = SymbolIdentity::parse(to).expect("identity");
+            let identity = SymbolFqdn::parse(to).expect("identity");
             identity
                 .path()
                 .declarations()
@@ -1577,8 +1579,8 @@ fn test_rust_inactive_alternative_modules_are_never_endpoints() {
         "/fixture#run",
         "/local#Flush"
     ));
-    let in_alternative = |id: &rift_core::SymbolId| {
-        SymbolIdentity::parse(id.as_str())
+    let in_alternative = |id: &rift_protocol::identity::SymbolFqdn| {
+        SymbolFqdn::parse(id.as_str())
             .expect("identity")
             .path()
             .namespace()
@@ -1852,7 +1854,7 @@ fn test_rust_modules_declared_by_a_conditional_chain_keep_identities() {
         let symbols = declared.syntax().symbols();
         assert!(
             (0..symbols.len())
-                .all(|position| view.symbol_identity_at(declared.path(), position).is_some()),
+                .all(|position| view.symbol_fqdn_at(declared.path(), position).is_some()),
             "{file} declarations lack identities"
         );
     }
@@ -1868,7 +1870,7 @@ fn test_rust_modules_declared_by_a_conditional_chain_keep_identities() {
             !unit.ends_with("group/alt.rs") && !unit.contains("src/chain/"),
             "fact from a branch the configuration does not select: {edge:?}"
         );
-        let target = SymbolIdentity::parse(edge.to().as_str()).expect("identity");
+        let target = SymbolFqdn::parse(edge.to().as_str()).expect("identity");
         assert!(
             !matches!(
                 target.path().namespace(),

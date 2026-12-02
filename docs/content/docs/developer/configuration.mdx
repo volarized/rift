@@ -574,7 +574,7 @@ failure_ttl = "30s"
   default `1mb`. The client applies the smaller of this value and the source bound the global
   API advertises. Documentation excerpts also keep their separate response bound
 - `max_symbols` and `max_sources` cap original symbol and source records per edge page
-- `max_ids` and `max_kinds` cap the symbol IDs and kinds one edge request names
+- `max_ids` and `max_kinds` cap the symbol FQDNs and kinds one edge request names
 - `max_edges` and `max_occurrences` cap edge and occurrence projections per group.
   The client applies the smaller of each positive count and the bound the global API returns
 - `resolution_ttl` defaults to `"15m"` and accepts `1m` to `24h`. It bounds how long the client
@@ -837,7 +837,7 @@ each source once.
 
 <VersionBadge version="v0.0.72" />
 
-Search selects the profile with `scope: "local:docs"`. Its symbol identities carry the
+Search selects the profile with `scope: "local:docs"`. Its symbol FQDNs carry the
 `local:docs` owner, for example `rift://symbol/local:docs/typescript/@file/page.ts#beacon`.
 The primary project's symbols keep the `local` owner. A ranked search with `:scope "all"` in `SERVICE :search`
 includes the primary project, profiles, registered [extra projects](#extra-projects) with their
@@ -1010,7 +1010,7 @@ One that crash-loops does: once the budget is spent, requests for its languages 
 The first process a workspace starts is the start, not a replacement, and a refused `command`
 program, empty or an absolute path, is reported at once rather than started again.
 
-A symbol identity carries its exact language, including the dialect for a declaration in a
+A symbol FQDN carries its exact language, including the dialect for a declaration in a
 `.tsx` file. The server looks the language entry up by that exact identity, so the bare language
 and the dialect are two independent
 entries, each selecting its own process, and both may select the same named one. Each dialect needs its own entry.

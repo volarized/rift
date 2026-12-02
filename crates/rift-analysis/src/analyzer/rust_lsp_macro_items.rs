@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, SourceRange, SourceUnitId};
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner, SymbolPath};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner, SymbolPath};
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol};
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{
     Digest, ExactKind, ExtensionKey, ExtensionValue, Extensions, SourceKind,
-    SourceUnitId as PublishedUnitId, Symbol, SymbolId, SymbolKind, TextRange,
+    SourceUnitId as PublishedUnitId, Symbol, SymbolKind, TextRange,
 };
 use rift_protocol::revision::Revision;
 use rift_syntax::{
@@ -382,7 +382,7 @@ impl PackageAnalyzer {
         let objects = publication
             .objects
             .iter()
-            .filter_map(|row| Some((row.id.as_ref()?, row)))
+            .filter_map(|row| Some((row.fqdn.as_ref()?, row)))
             .collect::<BTreeMap<_, _>>();
         let mut declarations = BTreeMap::<&str, Vec<_>>::new();
         for declaration in &publication.declarations {
@@ -437,7 +437,7 @@ impl PackageAnalyzer {
             publication.objects.extend(objects);
             publication
                 .objects
-                .sort_by(|left, right| left.id.cmp(&right.id));
+                .sort_by(|left, right| left.fqdn.cmp(&right.fqdn));
             publication.declarations.extend(declarations);
             publication.declarations.sort_by(|left, right| {
                 (&left.symbol, &left.unit, left.range.start, left.range.end).cmp(&(
@@ -888,16 +888,16 @@ struct Definition<'publication> {
     item_end: u64,
     unit: &'publication PackageSourceUnit,
     digest: FileDigest,
-    identity: SymbolIdentity,
+    identity: SymbolFqdn,
     revision: &'publication Revision,
 }
 
 type Definitions<'publication> =
     BTreeMap<&'publication str, BTreeMap<SourceRange, Definition<'publication>>>;
-type Objects<'publication> = BTreeMap<&'publication SymbolId, &'publication Symbol>;
+type Objects<'publication> = BTreeMap<&'publication SymbolFqdn, &'publication Symbol>;
 type DefinitionRequests<'source> =
     BTreeMap<&'source str, BTreeMap<SourceRange, BTreeSet<FileDigest>>>;
-type Observations<'source> = BTreeMap<(bool, SymbolId), Option<Observed<'source>>>;
+type Observations<'source> = BTreeMap<(bool, SymbolFqdn), Option<Observed<'source>>>;
 
 fn selected_macro_definitions<'publication, 'source>(
     publication: &'publication PackagePublication,
@@ -1024,11 +1024,11 @@ fn unit_definitions<'publication>(
         let Some(retained) = retained_macro(existing, symbol) else {
             continue;
         };
-        let Ok(identity) = SymbolIdentity::parse(retained.symbol.as_str()) else {
+        let Ok(identity) = SymbolFqdn::parse(retained.symbol.as_str()) else {
             continue;
         };
         if !identity.matches_owner(&publication.owner)
-            || identity.language() != &unit.language
+            || identity.language() != unit.language
             || identity.qualified_path().last() != Some(&symbol.name)
         {
             continue;
@@ -1062,8 +1062,8 @@ struct Observed<'a> {
     definition_unit: &'a PackageSourceUnit,
     dependency_definition: Option<(&'a Revision, FileDigest)>,
     expansion_digest: FileDigest,
-    parent: SymbolId,
-    symbol: SymbolId,
+    parent: SymbolFqdn,
+    symbol: SymbolFqdn,
     only_type_witness: bool,
     needs_type_witness: bool,
 }
@@ -1116,10 +1116,10 @@ fn collect_file<'a>(
         let Some(owner) = owner else {
             continue;
         };
-        let Ok(module) = SymbolIdentity::parse(owner.symbol.as_str()) else {
+        let Ok(module) = SymbolFqdn::parse(owner.symbol.as_str()) else {
             continue;
         };
-        if !module.matches_owner(&publication.owner) || module.language() != &unit.language {
+        if !module.matches_owner(&publication.owner) || module.language() != unit.language {
             continue;
         }
         let scope = ObservedScope {
@@ -1209,7 +1209,7 @@ fn expansion_candidates(
     path: &ProjectPath,
     original: &SyntaxDocument,
     observation: &RustLspMacroItems<'_>,
-    module: &SymbolIdentity,
+    module: &SymbolFqdn,
     scope: ObservedScope<'_, '_>,
     inventory: (&ExpansionLabels<'_>, &[&PackageSymbol], &Objects<'_>),
     limits: SyntaxLimits,
@@ -1419,7 +1419,7 @@ fn collect_names<'a>(
     output: &mut Observations<'a>,
     mut names: BTreeMap<SourceRange, Candidate>,
     observation: &RustLspMacroItems<'_>,
-    module: &SymbolIdentity,
+    module: &SymbolFqdn,
     objects: &Objects<'_>,
     scope: ObservedScope<'a, '_>,
 ) {
@@ -1511,7 +1511,7 @@ fn selected_in_scope(
     invocation_unit: &PackageSourceUnit,
     original: &SyntaxDocument,
     site: &RustLspMacroSite,
-    module: &SymbolIdentity,
+    module: &SymbolFqdn,
     dependency: bool,
 ) -> bool {
     let bare = site.name.start() == site.invocation.start();
@@ -1524,7 +1524,8 @@ fn selected_in_scope(
     if definition.unit.unit == invocation_unit.unit {
         return definition.item_end <= site.invocation.start();
     }
-    let Some((_, declaring_module)) = definition.identity.qualified_path().split_last() else {
+    let qualified_path = definition.identity.qualified_path();
+    let Some((_, declaring_module)) = qualified_path.split_last() else {
         return false;
     };
     let invoking_module = module.qualified_path();
@@ -1551,7 +1552,7 @@ fn module_owner<'a>(
     original: &SyntaxDocument,
     invocation: SourceRange,
     existing: &[&'a PackageSymbol],
-    objects: &BTreeMap<&SymbolId, &Symbol>,
+    objects: &BTreeMap<&SymbolFqdn, &Symbol>,
 ) -> Option<&'a PackageSymbol> {
     let nearest = original
         .facts()
@@ -1584,20 +1585,17 @@ fn module_owner<'a>(
     matches.next().is_none().then_some(first)
 }
 
-fn item_identity(owner: &SymbolIdentity, relative: &[String]) -> Option<(SymbolId, SymbolId)> {
+fn item_identity(owner: &SymbolFqdn, relative: &[String]) -> Option<(SymbolFqdn, SymbolFqdn)> {
     let (item, parent) = relative.split_last()?;
     let parent_path = parent
         .iter()
         .cloned()
         .fold(owner.path().clone(), SymbolPath::child);
     let symbol = owner
-        .with_path(parent_path.clone().child(item.clone()))
+        .with_path(&parent_path.clone().child(item.clone()))
         .ok()?;
-    let parent = owner.with_path(parent_path).ok()?;
-    Some((
-        SymbolId::from_identity(&symbol),
-        SymbolId::from_identity(&parent),
-    ))
+    let parent = owner.with_path(&parent_path).ok()?;
+    Some((symbol.clone(), parent.clone()))
 }
 
 fn records(
@@ -1609,7 +1607,7 @@ fn records(
     let mut known = publication
         .objects
         .iter()
-        .filter_map(|row| row.id.clone())
+        .filter_map(|row| row.fqdn.clone())
         .collect::<BTreeSet<_>>();
     let mut declarations = Vec::new();
     let mut objects = Vec::new();
@@ -1711,7 +1709,7 @@ fn ordered_records(output: Observations<'_>) -> Vec<Observed<'_>> {
 fn retained_variant_anchors(
     publication: &PackagePublication,
     has_fields: bool,
-) -> BTreeSet<(SymbolId, PublishedUnitId, SourceRange)> {
+) -> BTreeSet<(SymbolFqdn, PublishedUnitId, SourceRange)> {
     if !has_fields {
         return BTreeSet::new();
     }
@@ -1719,7 +1717,7 @@ fn retained_variant_anchors(
         .objects
         .iter()
         .filter(|object| object.kinds.contains(&SymbolKind::Variant))
-        .filter_map(|object| object.id.as_ref())
+        .filter_map(|object| object.fqdn.as_ref())
         .collect::<BTreeSet<_>>();
     publication
         .declarations
@@ -1743,7 +1741,7 @@ fn append(
     row: Observed<'_>,
     declarations: &mut Vec<PackageSymbol>,
     objects: &mut Vec<Symbol>,
-    known: &mut BTreeSet<SymbolId>,
+    known: &mut BTreeSet<SymbolFqdn>,
 ) -> Result<(), RiftError> {
     let mut declaration = PackageSymbol {
         symbol: row.symbol.clone(),
@@ -1791,7 +1789,7 @@ fn append(
     }
     objects.push(Symbol {
         registry: publication.owner.registry(),
-        id: Some(row.symbol),
+        fqdn: Some(row.symbol),
         language: row.unit.language.clone(),
         name: row.name.name,
         kind: ExactKind(row.name.kind.exact.to_owned()),
@@ -2374,7 +2372,7 @@ pub mod shadow {
             let object = accepted
                 .objects
                 .iter()
-                .find(|object| object.id.as_ref() == Some(&declaration.symbol))
+                .find(|object| object.fqdn.as_ref() == Some(&declaration.symbol))
                 .expect("consumer object");
             let provenance =
                 &object.extensions.0[&ExtensionKey("org.lsp.rust-macro-name".to_owned())].data;
@@ -2629,7 +2627,7 @@ mod shadow {
                     .objects
                     .iter()
                     .find(|row| {
-                        row.id
+                        row.fqdn
                             .as_ref()
                             .is_some_and(|symbol| symbol.as_str().ends_with(&name))
                     })
@@ -3048,7 +3046,7 @@ mod shadow {
             if let Some(object) = graph
                 .objects
                 .iter()
-                .find(|object| object.id.as_ref() == Some(&row.symbol))
+                .find(|object| object.fqdn.as_ref() == Some(&row.symbol))
             {
                 assert_eq!(object.kind.0, "constant");
                 assert!(object.kinds.contains(&SymbolKind::Value));
@@ -3305,7 +3303,7 @@ mod shadow {
         let owner = accepted
             .objects
             .iter()
-            .find(|row| row.id.as_ref() == Some(&created.symbol))
+            .find(|row| row.fqdn.as_ref() == Some(&created.symbol))
             .expect("type object");
         assert!(
             owner

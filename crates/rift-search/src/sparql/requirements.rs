@@ -1,7 +1,7 @@
 //! Projection proofs for the facts a graph query needs.
 
 use oxrdf::vocab::{rdf, xsd};
-use rift_protocol::read::{EdgeKind, SymbolId, TraversalDirection};
+use rift_protocol::read::{EdgeKind, SymbolFqdn, TraversalDirection};
 use spargebra::Query;
 use spargebra::algebra::{Expression, PropertyPathExpression, QueryExpression};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
@@ -29,8 +29,9 @@ impl HistoryRequirements {
     pub(super) fn include_patterns(&mut self, patterns: &[TriplePattern]) {
         self.required |= patterns.iter().any(history_property);
         self.supported &= history_patterns(patterns).is_some_and(|selection| match selection {
-            SymbolSelection::Identified(id) => rift_protocol::identity::SymbolIdentity::parse(id)
-                .is_ok_and(|id| id.owner().is_local()),
+            SymbolSelection::Identified(id) => {
+                rift_protocol::identity::SymbolFqdn::parse(id).is_ok_and(|id| id.owner().is_local())
+            }
             _ => true,
         });
     }
@@ -67,7 +68,7 @@ pub struct ReachedFacets {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdjacencySelection {
     /// Canonical start of the walk.
-    pub seed: SymbolId,
+    pub seed: SymbolFqdn,
     first_step: AdjacencyStep,
     steps: Vec<AdjacencyStep>,
     /// Maximum number of hops, or a walk to exhaustion.
@@ -164,7 +165,7 @@ impl GraphQuery {
                 ..
             } = &query.pattern
             && matches!(inner.as_ref(), QueryExpression::Bgp { patterns } if patterns.is_empty())
-            && rift_protocol::identity::SymbolIdentity::parse(target.as_str()).is_ok()
+            && rift_protocol::identity::SymbolFqdn::parse(target.as_str()).is_ok()
         {
             return Some(SymbolSelection::Identified(target.as_str()));
         }
@@ -225,7 +226,7 @@ impl GraphQuery {
             }
         }
         let symbols = if let TermPattern::NamedNode(syntax_element) = &owner.object {
-            rift_protocol::identity::SymbolIdentity::parse(syntax_element.as_str()).ok()?;
+            rift_protocol::identity::SymbolFqdn::parse(syntax_element.as_str()).ok()?;
             SymbolSelection::Identified(syntax_element.as_str())
         } else if let Some(name) = name {
             SymbolSelection::Named(name)
@@ -439,11 +440,11 @@ fn kind(name: &str) -> Option<EdgeKind> {
     }
 }
 
-fn symbol(term: &TermPattern) -> Option<SymbolId> {
+fn symbol(term: &TermPattern) -> Option<SymbolFqdn> {
     let TermPattern::NamedNode(name) = term else {
         return None;
     };
-    SymbolId::parse(name.as_str()).ok()
+    SymbolFqdn::parse(name.as_str()).ok()
 }
 
 fn adjacency(
@@ -537,7 +538,7 @@ fn adjacency_patterns(triples: &[&TriplePattern]) -> Option<AdjacencySelection> 
     None
 }
 
-fn layered_adjacency(seed: SymbolId, steps: Vec<AdjacencyStep>) -> Option<AdjacencySelection> {
+fn layered_adjacency(seed: SymbolFqdn, steps: Vec<AdjacencyStep>) -> Option<AdjacencySelection> {
     Some(AdjacencySelection {
         seed,
         first_step: *steps.first()?,
@@ -688,7 +689,7 @@ fn usage_selection(
     }
     let kind = if call_kind
         && !other_kind
-        && rift_protocol::identity::SymbolIdentity::parse(seed.as_str())
+        && rift_protocol::identity::SymbolFqdn::parse(seed.as_str())
             .is_ok_and(|identity| identity.owner().is_local())
     {
         EdgeKind::Calls
@@ -782,7 +783,7 @@ pub(super) fn symbol_patterns(patterns: &[TriplePattern]) -> Option<SymbolSelect
     });
     for pattern in patterns {
         if let TermPattern::NamedNode(subject) = &pattern.subject
-            && let Ok(parsed) = rift_protocol::identity::SymbolIdentity::parse(subject.as_str())
+            && let Ok(parsed) = rift_protocol::identity::SymbolFqdn::parse(subject.as_str())
         {
             released |= !parsed.owner().is_local();
             identity = Some(subject.as_str());
@@ -865,7 +866,7 @@ pub(super) fn history_patterns(patterns: &[TriplePattern]) -> Option<SymbolSelec
         let TermPattern::NamedNode(subject) = subject else {
             continue;
         };
-        let parsed = rift_protocol::identity::SymbolIdentity::parse(subject.as_str()).ok()?;
+        let parsed = rift_protocol::identity::SymbolFqdn::parse(subject.as_str()).ok()?;
         if !single_subject && !parsed.owner().is_local() {
             return None;
         }

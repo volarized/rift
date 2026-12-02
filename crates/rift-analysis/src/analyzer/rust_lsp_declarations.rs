@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, SourceRange, SourceUnitId};
 use rift_error::RiftError;
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol};
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{
-    Digest, ExactKind, ExtensionKey, ExtensionValue, Extensions, SourceKind, Symbol, SymbolId,
-    SymbolKind, TextRange,
+    Digest, ExactKind, ExtensionKey, ExtensionValue, Extensions, SourceKind, Symbol, SymbolKind,
+    TextRange,
 };
 use rift_syntax::{ByteRange, SyntaxElement, SyntaxSource, registry::provider_for_language};
 
@@ -134,7 +134,7 @@ impl PackageAnalyzer {
         let mut known = publication
             .objects
             .iter()
-            .filter_map(|object| object.id.as_ref())
+            .filter_map(|object| object.fqdn.as_ref())
             .cloned()
             .collect::<BTreeSet<_>>();
         for (path, observation) in files {
@@ -158,7 +158,7 @@ impl PackageAnalyzer {
             publication.objects.extend(output.objects);
             publication
                 .objects
-                .sort_by(|left, right| left.id.cmp(&right.id));
+                .sort_by(|left, right| left.fqdn.cmp(&right.fqdn));
             publication.declarations.extend(output.declarations);
             publication.declarations.sort_by(|left, right| {
                 (&left.symbol, &left.unit, left.range.start, left.range.end).cmp(&(
@@ -245,7 +245,7 @@ impl<'a> Supplement<'a> {
         file: &RustLspDeclarationFile<'_>,
         unit: &PackageSourceUnit,
         existing: &[&PackageSymbol],
-        known: &mut BTreeSet<SymbolId>,
+        known: &mut BTreeSet<SymbolFqdn>,
     ) -> Result<(), RiftError> {
         let Some(provider) = provider_for_language(&unit.language) else {
             return Ok(());
@@ -289,11 +289,10 @@ impl<'a> Supplement<'a> {
             else {
                 continue;
             };
-            let Ok(callable) = SymbolIdentity::parse(owner.symbol.as_str()) else {
+            let Ok(callable) = SymbolFqdn::parse(owner.symbol.as_str()) else {
                 continue;
             };
-            if !callable.matches_owner(&publication.owner) || callable.language() != &unit.language
-            {
+            if !callable.matches_owner(&publication.owner) || callable.language() != unit.language {
                 continue;
             }
             let start = usize::try_from(range.start()).unwrap_or(usize::MAX);
@@ -311,10 +310,10 @@ impl<'a> Supplement<'a> {
             if ranges.contains(&(range.start(), range.end())) {
                 continue;
             }
-            let Ok(identity) = callable.with_path(callable.path().clone().child(component)) else {
+            let Ok(identity) = callable.with_path(&callable.path().clone().child(component)) else {
                 continue;
             };
-            let symbol = SymbolId::from_identity(&identity);
+            let symbol = identity.clone();
             if !known.insert(symbol.clone()) {
                 continue;
             }
@@ -390,7 +389,7 @@ impl<'a> Supplement<'a> {
         );
         self.objects.push(Symbol {
             registry: publication.owner.registry(),
-            id: Some(symbol),
+            fqdn: Some(symbol),
             language: unit.language.clone(),
             name: name.to_owned(),
             kind: ExactKind(kind.to_owned()),
@@ -520,7 +519,7 @@ struct Binding<'a> {
     name: &'a str,
     kind: &'static str,
     observation: &'a RustLspDeclaration,
-    symbol: SymbolId,
+    symbol: SymbolFqdn,
 }
 
 fn syntax_callable(

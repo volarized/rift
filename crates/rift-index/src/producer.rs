@@ -16,7 +16,7 @@ use rift_protocol::producer::{
     FactCoverage, FactKind, FactProducer, PRODUCER_FACTS_FORMAT_REVISION, ProducerEdge,
     ProducerFacts, ProducerOccurrence,
 };
-use rift_protocol::read::{SourceUnitId, SourceUnitSpan, SymbolId};
+use rift_protocol::read::{SourceUnitId, SourceUnitSpan, SymbolFqdn};
 use rift_syntax::{ByteRange, SyntaxDocument, SyntaxLimits, SyntaxMatch, SyntaxSource};
 
 use crate::located_syntax_element::{LocatedSyntax, SyntaxAddress};
@@ -33,7 +33,7 @@ pub const PRODUCER_FACTS_MAX: u32 = PACKAGE_SYMBOLS_CEILING;
 struct ParsedUnit<'publication> {
     source: &'publication str,
     document: Option<SyntaxDocument>,
-    declarations: Vec<Option<(rift_core::SymbolId, usize)>>,
+    declarations: Vec<Option<(rift_protocol::identity::SymbolFqdn, usize)>>,
 }
 
 /// Resolves byte ranges inside a publication's source units to syntax element addresses.
@@ -44,7 +44,7 @@ struct ParsedUnit<'publication> {
 pub struct PublicationSyntax<'publication> {
     publication: &'publication PackagePublication,
     limits: SyntaxLimits,
-    addresses: BTreeMap<(&'publication str, u64, u64), (&'publication SymbolId, usize)>,
+    addresses: BTreeMap<(&'publication str, u64, u64), (&'publication SymbolFqdn, usize)>,
     parsed: BTreeMap<SourceUnitId, ParsedUnit<'publication>>,
 }
 
@@ -61,7 +61,7 @@ impl<'publication> PublicationSyntax<'publication> {
     /// Prepares resolution over `publication`'s units, parsed under `limits`.
     #[must_use]
     pub fn new(publication: &'publication PackagePublication, limits: SyntaxLimits) -> Self {
-        let mut ordinals = BTreeMap::<&SymbolId, usize>::new();
+        let mut ordinals = BTreeMap::<&SymbolFqdn, usize>::new();
         let mut addresses = BTreeMap::new();
         for declaration in &publication.declarations {
             let ordinal = ordinals.entry(&declaration.symbol).or_default();
@@ -143,7 +143,6 @@ impl<'publication> PublicationSyntax<'publication> {
         let declarations = document
             .as_ref()
             .map(|document| self.declarations_of(unit, document))
-            .transpose()?
             .unwrap_or_default();
         Ok(ParsedUnit {
             source: &record.source,
@@ -158,7 +157,7 @@ impl<'publication> PublicationSyntax<'publication> {
         &self,
         unit: &SourceUnitId,
         document: &SyntaxDocument,
-    ) -> Result<Vec<Option<(rift_core::SymbolId, usize)>>, RiftError> {
+    ) -> Vec<Option<(rift_protocol::identity::SymbolFqdn, usize)>> {
         document
             .symbols()
             .iter()
@@ -170,10 +169,7 @@ impl<'publication> PublicationSyntax<'publication> {
                 );
                 self.addresses
                     .get(&key)
-                    .map(|(identity, ordinal)| {
-                        rift_core::SymbolId::new(identity.as_str()).map(|id| (id, *ordinal))
-                    })
-                    .transpose()
+                    .map(|(identity, ordinal)| ((*identity).clone(), *ordinal))
             })
             .collect()
     }
@@ -330,7 +326,7 @@ fn resolve_edge(
                 address: SyntaxAddress::Declaration { symbol, .. },
                 ..
             }),
-        ) => SymbolId(symbol.as_str().to_owned()),
+        ) => SymbolFqdn::parse(symbol.as_str()).expect("canonical symbol FQDN"),
         (None, Some(_)) => return Err(invalid("edges.occurrence", "outside_declaration")),
         (None, None) => return Err(invalid("edges.from", "missing")),
     };

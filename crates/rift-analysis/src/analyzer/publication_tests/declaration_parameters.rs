@@ -92,7 +92,7 @@ fn declaration_keyof_index_recovers_every_checked_nested_member() {
                     let expected = ["Routes".to_owned(), route.to_owned(), member.to_owned()];
                     assert!(
                         references.iter().any(|target| {
-                            rift_protocol::identity::SymbolIdentity::parse(target)
+                            rift_protocol::identity::SymbolFqdn::parse(target)
                                 .expect("checked member identity")
                                 .qualified_path()
                                 .ends_with(&expected)
@@ -357,7 +357,7 @@ fn checked_named_declaration_parameters_survive_a_separate_import_type() {
                 let object = publication
                     .objects
                     .iter()
-                    .find(|object| object.id.as_ref() == Some(&row.symbol))?;
+                    .find(|object| object.fqdn.as_ref() == Some(&row.symbol))?;
                 object.kinds.contains(&SymbolKind::Parameter).then_some(row)
             })
             .collect::<Vec<_>>();
@@ -452,7 +452,7 @@ fn checked_local_export_selectors_survive_a_separate_import_type() {
             .find(|declaration| {
                 declaration.unit == unit.unit
                     && publication.objects.iter().any(|object| {
-                        object.id.as_ref() == Some(&declaration.symbol)
+                        object.fqdn.as_ref() == Some(&declaration.symbol)
                             && object.kinds.contains(&SymbolKind::Module)
                     })
             })
@@ -602,7 +602,7 @@ fn mapped_type_parameters_keep_their_exact_alias_and_distinct_bodies() {
                 let object = publication
                     .objects
                     .iter()
-                    .find(|object| object.id.as_ref() == Some(&row.symbol))
+                    .find(|object| object.fqdn.as_ref() == Some(&row.symbol))
                     .expect("mapped parameter object");
                 assert!(object.kinds.contains(&SymbolKind::TypeParameter));
                 let owner = object.container.as_ref().expect("type alias owner");
@@ -719,7 +719,7 @@ fn callable_type_rest_parameters_keep_their_written_signatures() {
             let object = publication
                 .objects
                 .iter()
-                .find(|object| object.id.as_ref() == Some(&row.symbol))
+                .find(|object| object.fqdn.as_ref() == Some(&row.symbol))
                 .expect("parameter object");
             assert!(object.kinds.contains(&SymbolKind::Parameter));
             row.symbol.clone()
@@ -819,7 +819,7 @@ fn callable_type_object_patterns_keep_their_written_bindings() {
                 })
                 .expect("authored binding");
             assert!(full.objects.iter().any(|object| {
-                object.id.as_ref() == Some(&row.symbol)
+                object.fqdn.as_ref() == Some(&row.symbol)
                     && object.kinds.contains(&SymbolKind::Parameter)
             }));
             assert!(

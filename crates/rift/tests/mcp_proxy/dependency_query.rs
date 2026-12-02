@@ -85,7 +85,7 @@ async fn proxy_keeps_dependency_call_paths_and_original_source_bytes() -> TestRe
     let identity = projected["symbol"]["value"]
         .as_str()
         .ok_or("canonical package declaration")?;
-    let parsed = rift_protocol::identity::SymbolIdentity::parse(identity)?;
+    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
     assert!(
         matches!(parsed.owner(), rift_protocol::identity::SymbolOwner::Package { manager, name, .. } if manager == "pypi" && name == "greeting")
     );

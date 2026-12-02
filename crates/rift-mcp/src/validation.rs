@@ -6374,7 +6374,6 @@ pub(crate) mod tests {
 
     use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind};
     use notify::{Event, EventKind};
-    use rift_core::SymbolId;
     use rift_index::{LexicalChange, LexicalIndexLimits, WorkspaceIndexLimits};
     use rift_protocol::configuration::{GlobalConfiguration, ServerConfiguration};
     use rift_protocol::map::WorkspaceMap;
@@ -13520,7 +13519,6 @@ pub(crate) mod tests {
             .iter()
             .filter(|document| document.kind() == DocumentKind::Symbol)
         {
-            ids.insert(SymbolId::new(document.identity().as_str())?);
             if let Some(name) = document.fields().get(SearchableField::Name) {
                 names.insert(name.to_owned());
             }
@@ -13539,6 +13537,7 @@ pub(crate) mod tests {
                     "page": page,
                 }))?;
                 let result = reads.lookup_symbol(&params)?;
+                ids.extend(result.hits.iter().filter_map(|hit| hit.symbol.fqdn.clone()));
                 if !result.warnings.is_empty() {
                     return Err(format!(
                         "symbol read is incomplete for {name}: {:?}",
@@ -13575,24 +13574,20 @@ pub(crate) mod tests {
             .into());
         }
         let mut edges = BTreeSet::new();
-        for id in &ids {
-            for edge in store.outgoing(id).iter().chain(store.incoming(id)) {
-                let occurrence = edge.occurrence();
-                let range = occurrence.range();
-                edges.insert((
-                    edge.from().as_str().to_owned(),
-                    edge.to().as_str().to_owned(),
-                    serde_json::to_string(&edge.kind())?,
-                    occurrence.unit().to_string(),
-                    range.start(),
-                    range.end(),
-                ));
+        for edge in store.edges() {
+            if !ids.contains(edge.from()) || !ids.contains(edge.to()) {
+                return Err("edge names a symbol absent from the declaration reads".into());
             }
-        }
-        if edges.iter().any(|(from, to, ..)| {
-            !ids.iter().any(|id| id.as_str() == from) || !ids.iter().any(|id| id.as_str() == to)
-        }) {
-            return Err("edge edge names a symbol absent from index documents".into());
+            let occurrence = edge.occurrence();
+            let range = occurrence.range();
+            edges.insert((
+                edge.from().as_str().to_owned(),
+                edge.to().as_str().to_owned(),
+                serde_json::to_string(&edge.kind())?,
+                occurrence.unit().to_string(),
+                range.start(),
+                range.end(),
+            ));
         }
 
         let mut map = reads.workspace_map();

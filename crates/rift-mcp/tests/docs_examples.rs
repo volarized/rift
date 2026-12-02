@@ -11,7 +11,7 @@ use std::path::Path;
 
 use global_api::{FixtureOptions, GlobalFixture, NAMED_POSITIONS, SymbolFixture};
 use rift_history::fixture::{commit_all_at, git, init};
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rmcp::{RoleClient, model::ReadResourceRequestParams, service::RunningService};
 use serde_json::{Map, Value, json};
 use workspace_client::{
@@ -29,7 +29,7 @@ const PACKAGE_QUERIES: &[(&str, &str)] = &[
     ?hit :query "beacon"; :target "symbol"; :scope "global";
          :packages '[{"manager":"cargo","registry":"crates.io","name":"demo"}]'^^rdf:JSON;
          :symbol ?symbol; :index ?index .
-    ?symbol :id ?id; :registry ?registry; :name ?name
+    ?symbol :fqdn ?id; :registry ?registry; :name ?name
   }
 }
 ORDER BY ?index
@@ -42,7 +42,7 @@ LIMIT 5"#,
     ?hit :query "beacon"; :target "symbol"; :scope "all";
          :packages '[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]'^^rdf:JSON;
          :symbol ?symbol; :index ?index .
-    ?symbol :id ?id; :name ?name .
+    ?symbol :fqdn ?id; :name ?name .
     OPTIONAL { ?symbol :registry ?registry }
   }
 }
@@ -420,25 +420,25 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
         (
             "global-symbol-documentation",
             json!({
-                "id": collected,
+                "fqdn": collected,
                 "revision": "rift://revision/cargo/crates.io/demo@1.0.0",
             }),
         ),
         (
             "global-symbol-history",
-            json!({"id": collected, "registry": "crates.io", "include": ["history"]}),
+            json!({"fqdn": collected, "registry": "crates.io", "include": ["history"]}),
         ),
         (
             "runtime-symbol",
             json!({
-                "id": global_api::named_identity(&NAMED_POSITIONS[0]),
+                "fqdn": global_api::named_identity(&NAMED_POSITIONS[0]),
                 "revision": global_api::named_release(&NAMED_POSITIONS[0]),
             }),
         ),
     ] {
         let example = capture_tool(&client, "symbols", arguments, false).await?;
         assert_eq!(
-            example["json"]["symbols"][0]["symbol"]["id"], example["arguments"]["id"],
+            example["json"]["symbols"][0]["symbol"]["fqdn"], example["arguments"]["fqdn"],
             "{name}: {example}"
         );
         examples.insert(name.to_owned(), example);
@@ -466,12 +466,12 @@ async fn capture_paged_examples(
     examples: &mut Map<String, Value>,
 ) -> TestResult<()> {
     let id = captured_seed(client, "data_dir", "lib.rs").await?;
-    let all = capture_tool(client, "symbols", json!({"id": id}), false).await?;
+    let all = capture_tool(client, "symbols", json!({"fqdn": id}), false).await?;
     assert_eq!(all["json"]["symbols"][0]["pagination"]["total"], 2, "{all}");
     let first = capture_tool(
         client,
         "symbols",
-        json!({"id": id, "page": 1, "max_results": 1}),
+        json!({"fqdn": id, "page": 1, "max_results": 1}),
         false,
     )
     .await?;
@@ -481,7 +481,7 @@ async fn capture_paged_examples(
     let next = capture_tool(
         client,
         "symbols",
-        json!({"id": id, "page": 2, "max_results": 1, "revision": revision}),
+        json!({"fqdn": id, "page": 2, "max_results": 1, "revision": revision}),
         false,
     )
     .await?;
@@ -513,17 +513,18 @@ async fn capture_missing_examples(
     workspace: &Path,
     examples: &mut Map<String, Value>,
 ) -> TestResult<()> {
-    let identity = SymbolIdentity::parse(anchor)?;
+    let identity = SymbolFqdn::parse(anchor)?;
     let missing_id = identity
-        .with_path(identity.path().with_declarations(vec!["beacn".to_owned()]))?
-        .wire_identity();
-    let missing = capture_tool(client, "symbols", json!({"id": missing_id}), false).await?;
-    let missing_symbol = &missing["json"]["symbols"][0]["symbol_not_found"];
-    let requested = missing["arguments"]["id"]
+        .with_path(&identity.path().with_declarations(vec!["beacn".to_owned()]))?
         .as_str()
-        .ok_or("missing symbol ID")?;
+        .to_owned();
+    let missing = capture_tool(client, "symbols", json!({"fqdn": missing_id}), false).await?;
+    let missing_symbol = &missing["json"]["symbols"][0]["symbol_not_found"];
+    let requested = missing["arguments"]["fqdn"]
+        .as_str()
+        .ok_or("missing symbol FQDN")?;
     let message = format!("Symbol {requested} not found.");
-    assert_eq!(missing_symbol["id"], requested, "{missing}");
+    assert_eq!(missing_symbol["fqdn"], requested, "{missing}");
     assert_eq!(missing_symbol["message"], message, "{missing}");
     let alternatives = missing_symbol["alternatives"]
         .as_array()
@@ -532,7 +533,7 @@ async fn capture_missing_examples(
     assert!(
         alternatives
             .iter()
-            .any(|candidate| candidate["id"] == anchor),
+            .any(|candidate| candidate["fqdn"] == anchor),
         "{missing}"
     );
     let mut lines = missing["text"]
@@ -556,7 +557,7 @@ async fn capture_missing_examples(
     let mut unavailable = capture_tool(
         client,
         "symbols",
-        json!({"id": anchor, "revision": "rift://revision/git/main"}),
+        json!({"fqdn": anchor, "revision": "rift://revision/git/main"}),
         true,
     )
     .await?;
@@ -612,19 +613,19 @@ async fn capture_local_symbol_examples(
 ) -> TestResult<()> {
     let symbol = captured_seed(client, "load_config", "src/config.rs").await?;
     for (name, tool, arguments, expected_error) in [
-        ("local-symbol", "symbols", json!({"id": symbol}), false),
-        ("local-edges", "edges", json!({"id": symbol}), false),
+        ("local-symbol", "symbols", json!({"fqdn": symbol}), false),
+        ("local-edges", "edges", json!({"fqdn": symbol}), false),
         (
             "local-symbol-selection",
             "symbols",
-            json!({"id": symbol, "exclude": ["source"]}),
+            json!({"fqdn": symbol, "exclude": ["source"]}),
             false,
         ),
-        ("symbol-facets", "facets", json!({"symbol": symbol}), false),
+        ("symbol-facets", "facets", json!({"fqdn": symbol}), false),
         (
             "malformed-symbol",
             "symbols",
-            json!({"id": "load_config"}),
+            json!({"fqdn": "load_config"}),
             true,
         ),
     ] {

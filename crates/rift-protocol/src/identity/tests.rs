@@ -1,5 +1,5 @@
 use super::{
-    Registry, SYMBOL_ID_BYTES_MAX, SymbolIdentity, SymbolOwner, SymbolPath, source_unit_is_project,
+    Registry, SYMBOL_FQDN_BYTES_MAX, SymbolFqdn, SymbolOwner, SymbolPath, source_unit_is_project,
 };
 use crate::read::Language;
 
@@ -107,7 +107,7 @@ fn test_source_unit_boundary_keeps_resolvers_paths_and_released_owners_distinct(
 }
 
 pub(super) fn error_violation(error: &rift_error::RiftError) -> String {
-    assert_eq!(error.slug().as_str(), "rift.core.symbol_identity_invalid");
+    assert_eq!(error.slug().as_str(), "rift.core.symbol_fqdn_invalid");
     error
         .context()
         .find(|(key, _)| *key == "violation")
@@ -122,16 +122,14 @@ fn test_source_unit_boundary_checks_decoded_and_encoded_limits() {
     assert!(SourceUnitId::parse(&exact_path).is_ok());
     assert!(SourceUnitId::parse(&format!("{exact_path}a")).is_err());
     let overhead = "rift://source/project/".len();
-    let budget = SYMBOL_ID_BYTES_MAX - overhead;
+    let budget = SYMBOL_FQDN_BYTES_MAX - overhead;
     let encoded = format!("{}{}", "%25".repeat(budget / 3), "a".repeat(budget % 3));
     let exact_wire = format!("rift://source/project/{encoded}");
-    assert_eq!(exact_wire.len(), SYMBOL_ID_BYTES_MAX);
+    assert_eq!(exact_wire.len(), SYMBOL_FQDN_BYTES_MAX);
     assert!(SourceUnitId::parse(&exact_wire).is_ok());
-    assert_eq!(
-        super::parse_source_unit_identity(&format!("{exact_wire}a"))
-            .map_err(|error| error_violation(&error)),
-        Err("Length".to_owned())
-    );
+    let error = super::parse_source_unit_identity(&format!("{exact_wire}a"))
+        .expect_err("encoded address exceeds the byte limit");
+    assert_eq!(error.slug().as_str(), "rift.core.source_unit_id_too_long");
 }
 
 #[test]
@@ -214,6 +212,39 @@ fn source_unit_project_scope_uses_the_canonical_resolver() {
 }
 
 #[test]
+fn source_unit_refusals_name_the_physical_address() {
+    use crate::read::SourceUnitId;
+
+    for (value, slug) in [
+        (
+            "rift://source/project/../lib.rs",
+            "rift.core.source_unit_id_invalid_address",
+        ),
+        (
+            "rift://source/project/%FF.rs",
+            "rift.core.source_unit_id_invalid_encoding",
+        ),
+        (
+            "rift://source/project/src%2Flib.rs",
+            "rift.core.source_unit_id_non_canonical",
+        ),
+        (
+            "rift://source/cargo/crates.io/demo@1.0.0/lib.rs",
+            "rift.core.source_unit_id_invalid_address",
+        ),
+    ] {
+        let error = SourceUnitId::parse(value).expect_err("invalid physical address");
+        assert_eq!(error.slug().as_str(), slug, "{value}");
+    }
+    let oversized = format!(
+        "rift://source/project/{}",
+        "x".repeat(SYMBOL_FQDN_BYTES_MAX)
+    );
+    let error = SourceUnitId::parse(&oversized).expect_err("source address exceeds the byte limit");
+    assert_eq!(error.slug().as_str(), "rift.core.source_unit_id_too_long");
+}
+
+#[test]
 fn test_source_digest_requires_full_lowercase_sha256() {
     let digest = super::SourceDigest::parse(&"a".repeat(64)).expect("full digest");
     assert_eq!(digest.as_str(), "a".repeat(64));
@@ -232,7 +263,8 @@ fn test_source_digest_requires_full_lowercase_sha256() {
         &"A".repeat(64),
         &"g".repeat(64),
     ] {
-        assert!(super::SourceDigest::parse(value).is_err());
+        let error = super::SourceDigest::parse(value).expect_err("invalid digest");
+        assert_eq!(error.slug(), rift_error::errors::core::digest_invalid::SLUG);
         assert!(serde_json::from_value::<super::SourceDigest>(serde_json::json!(value)).is_err());
     }
     let schema = schemars::schema_for!(super::SourceDigest);
@@ -241,15 +273,15 @@ fn test_source_digest_requires_full_lowercase_sha256() {
 }
 
 #[test]
-fn test_typed_symbol_identity_conversion_preserves_wire_and_rejects_incomplete_owners() {
+fn test_typed_symbol_fqdn_conversion_preserves_wire_and_rejects_incomplete_owners() {
     let identity =
-        SymbolIdentity::parse("rift://symbol/local/rust/app#parse").expect("logical identity");
-    let wire = crate::read::SymbolId::from_identity(&identity);
+        SymbolFqdn::parse("rift://symbol/local/rust/app#parse").expect("logical identity");
+    let wire = identity.clone();
     assert_eq!(
-        SymbolIdentity::parse(wire.as_str()).expect("validated identity"),
+        SymbolFqdn::parse(wire.as_str()).expect("validated identity"),
         identity
     );
-    assert_eq!(wire.into_string(), identity.wire_identity());
+    assert_eq!(wire.into_string(), identity.as_str().to_owned());
     for (registry, name) in [(":", "demo"), ("npmjs.org", "@scope")] {
         let owner = SymbolOwner::Package {
             manager: "npm".into(),
@@ -257,8 +289,7 @@ fn test_typed_symbol_identity_conversion_preserves_wire_and_rejects_incomplete_o
             name: name.into(),
         };
         assert!(
-            SymbolIdentity::new(owner, language(), SymbolPath::module(vec!["demo".into()]))
-                .is_err()
+            SymbolFqdn::new(owner, &language(), &SymbolPath::module(vec!["demo".into()])).is_err()
         );
     }
 }
@@ -271,9 +302,9 @@ fn test_released_source_full_encoded_bound() {
         name: "example".to_owned(),
     };
     let prefix = "rift://source/npm/registry.example/example/";
-    let path = "x".repeat(SYMBOL_ID_BYTES_MAX - prefix.len());
+    let path = "x".repeat(SYMBOL_FQDN_BYTES_MAX - prefix.len());
     let value = super::released_source_identity(&owner, &path).expect("encoded ceiling");
-    assert_eq!(value.len(), SYMBOL_ID_BYTES_MAX);
+    assert_eq!(value.len(), SYMBOL_FQDN_BYTES_MAX);
     assert!(super::parse_released_source_identity(&value).is_ok());
     assert!(super::released_source_identity(&owner, &(path + "x")).is_err());
     assert!(super::parse_released_source_identity(&(value + "x")).is_err());
@@ -299,11 +330,11 @@ fn test_canonical_owners_round_trip_without_losing_hierarchy() {
         "rift://symbol/local@service/kotlin/org/example#Parser/parse",
     ] {
         let identity =
-            SymbolIdentity::parse(value).unwrap_or_else(|error| panic!("{value}: {error:?}"));
-        assert_eq!(identity.wire_identity(), value);
+            SymbolFqdn::parse(value).unwrap_or_else(|error| panic!("{value}: {error:?}"));
+        assert_eq!(identity.as_str().to_owned(), value);
         let json = serde_json::to_string(&identity).expect("serialize identity");
         assert_eq!(
-            serde_json::from_str::<SymbolIdentity>(&json).expect("deserialize identity"),
+            serde_json::from_str::<SymbolFqdn>(&json).expect("deserialize identity"),
             identity
         );
     }
@@ -312,7 +343,7 @@ fn test_canonical_owners_round_trip_without_losing_hierarchy() {
 #[test]
 fn scoped_package_symbol_binds_distinct_registries() {
     let address = "rift://symbol/npm/@scope/parser/typescript/@scope/parser/sub#default";
-    let symbol = SymbolIdentity::parse(address).expect("scoped package symbol");
+    let symbol = SymbolFqdn::parse(address).expect("scoped package symbol");
     assert_eq!(symbol.path().namespace(), ["@scope", "parser", "sub"]);
     assert_eq!(symbol.path().declarations(), ["default"]);
     assert_eq!(symbol.language().name, "typescript");
@@ -332,9 +363,8 @@ fn scoped_package_symbol_binds_distinct_registries() {
     for owner in [public, other.clone()] {
         assert!(symbol.matches_owner(&owner));
         let constructed =
-            SymbolIdentity::new(owner, symbol.language().clone(), symbol.path().clone())
-                .expect("canonical symbol");
-        assert_eq!(constructed.wire_identity(), address);
+            SymbolFqdn::new(owner, &symbol.language(), &symbol.path()).expect("canonical symbol");
+        assert_eq!(constructed.as_str().to_owned(), address);
     }
     let source = super::released_source_identity(&other, "src/sub.ts").expect("source identity");
     assert_eq!(
@@ -354,7 +384,7 @@ fn scoped_package_symbol_binds_distinct_registries() {
     );
     assert!(release.answers_for(&other));
     assert!(
-        SymbolIdentity::parse(
+        SymbolFqdn::parse(
             "rift://symbol/npm/npmjs.org/@scope/parser/typescript/@scope%2Fparser%2Fsub/default"
         )
         .is_err()
@@ -453,26 +483,29 @@ fn test_full_endpoint_width_obeys_final_encoded_identity_bound() {
         name: "demo".into(),
     };
     owner.validate().expect("owner at endpoint bound");
-    let base = SymbolIdentity::new(
+    let base = SymbolFqdn::new(
         owner.clone(),
-        language(),
-        SymbolPath::module(vec!["demo".into()]),
+        &language(),
+        &SymbolPath::module(vec!["demo".into()]),
     )
     .expect("short path");
-    assert_eq!(base.wire_identity(), "rift://symbol/cargo/demo/rust/demo");
-    let remaining = super::SYMBOL_ID_BYTES_MAX - base.wire_identity().len();
-    let at = SymbolIdentity::new(
+    assert_eq!(
+        base.as_str().to_owned(),
+        "rift://symbol/cargo/demo/rust/demo"
+    );
+    let remaining = super::SYMBOL_FQDN_BYTES_MAX - base.as_str().to_owned().len();
+    let at = SymbolFqdn::new(
         owner.clone(),
-        language(),
-        SymbolPath::module(vec![format!("demo{}", "x".repeat(remaining))]),
+        &language(),
+        &SymbolPath::module(vec![format!("demo{}", "x".repeat(remaining))]),
     )
     .expect("final width");
-    assert_eq!(at.wire_identity().len(), super::SYMBOL_ID_BYTES_MAX);
+    assert_eq!(at.as_str().to_owned().len(), super::SYMBOL_FQDN_BYTES_MAX);
     assert!(
-        SymbolIdentity::new(
+        SymbolFqdn::new(
             owner,
-            language(),
-            SymbolPath::module(vec![format!("demo{}", "x".repeat(remaining + 1))]),
+            &language(),
+            &SymbolPath::module(vec![format!("demo{}", "x".repeat(remaining + 1))]),
         )
         .is_err()
     );
@@ -480,16 +513,16 @@ fn test_full_endpoint_width_obeys_final_encoded_identity_bound() {
 
 #[test]
 fn test_component_escaping_preserves_data_and_rejects_alternate_spellings() {
-    let identity = SymbolIdentity::new(
+    let identity = SymbolFqdn::new(
         SymbolOwner::Local,
-        language(),
-        SymbolPath::declaration(vec!["app".into()], vec!["café/part%~2#1".into()]),
+        &language(),
+        &SymbolPath::declaration(vec!["app".into()], vec!["café/part%~2#1".into()]),
     )
     .expect("escaped names");
     let expected = "rift://symbol/local/rust/app#caf%C3%A9%2Fpart%25%7E2%231";
-    assert_eq!(identity.wire_identity(), expected);
+    assert_eq!(identity.as_str().to_owned(), expected);
     assert_eq!(
-        SymbolIdentity::parse(expected).expect("canonical names"),
+        SymbolFqdn::parse(expected).expect("canonical names"),
         identity
     );
     for value in [
@@ -504,7 +537,7 @@ fn test_component_escaping_preserves_data_and_rejects_alternate_spellings() {
     ] {
         let value = format!("rift://symbol/local/rust/app#{value}");
         assert_eq!(
-            SymbolIdentity::parse(&value)
+            SymbolFqdn::parse(&value)
                 .err()
                 .map(|error| error_violation(&error)),
             Some("Noncanonical".to_owned()),
@@ -512,7 +545,7 @@ fn test_component_escaping_preserves_data_and_rejects_alternate_spellings() {
         );
     }
     assert_eq!(
-        SymbolIdentity::parse("rift://symbol/local/rust/app#%FF")
+        SymbolFqdn::parse("rift://symbol/local/rust/app#%FF")
             .err()
             .map(|error| error_violation(&error)),
         Some("Encoding".to_owned())
@@ -521,18 +554,18 @@ fn test_component_escaping_preserves_data_and_rejects_alternate_spellings() {
 
 #[test]
 fn test_occurrence_suffixes_are_refused_as_noncanonical_names() {
-    let literal = SymbolIdentity::new(
+    let literal = SymbolFqdn::new(
         SymbolOwner::Local,
-        language(),
-        SymbolPath::declaration(vec!["app".into()], vec!["anonymous~2".into()]),
+        &language(),
+        &SymbolPath::declaration(vec!["app".into()], vec!["anonymous~2".into()]),
     )
     .expect("literal tilde");
     assert_eq!(
-        literal.wire_identity(),
+        literal.as_str().to_owned(),
         "rift://symbol/local/rust/app#anonymous%7E2"
     );
     assert_eq!(
-        SymbolIdentity::parse(&literal.wire_identity()).expect("encoded tilde"),
+        SymbolFqdn::parse(literal.as_str()).expect("encoded tilde"),
         literal
     );
     for suffix in [
@@ -544,14 +577,14 @@ fn test_occurrence_suffixes_are_refused_as_noncanonical_names() {
     ] {
         let value = format!("rift://symbol/local/rust/app#anonymous{suffix}");
         assert_eq!(
-            SymbolIdentity::parse(&value)
+            SymbolFqdn::parse(&value)
                 .err()
                 .map(|error| error_violation(&error)),
             Some("Noncanonical".to_owned()),
             "{value}"
         );
         assert!(
-            serde_json::from_value::<SymbolIdentity>(serde_json::json!(value)).is_err(),
+            serde_json::from_value::<SymbolFqdn>(serde_json::json!(value)).is_err(),
             "{value}"
         );
     }
@@ -586,9 +619,9 @@ fn test_invalid_structure_names_owners_and_versions_are_refused() {
         "rift://symbol/npm/scope%2Fname/javascript/name#Name",
         "rift://symbol/stdlib/cpython@3.12.9/python/builtins#Name",
     ] {
-        assert!(SymbolIdentity::parse(value).is_err(), "{value}");
+        assert!(SymbolFqdn::parse(value).is_err(), "{value}");
         assert!(
-            serde_json::from_value::<SymbolIdentity>(serde_json::json!(value)).is_err(),
+            serde_json::from_value::<SymbolFqdn>(serde_json::json!(value)).is_err(),
             "{value}"
         );
     }
@@ -597,29 +630,32 @@ fn test_invalid_structure_names_owners_and_versions_are_refused() {
 #[test]
 fn test_length_bound_applies_before_decode_and_after_encoding() {
     let prefix = "rift://symbol/local/rust/";
-    let exact = format!("{prefix}{}", "a".repeat(SYMBOL_ID_BYTES_MAX - prefix.len()));
-    assert!(SymbolIdentity::parse(&exact).is_ok());
+    let exact = format!(
+        "{prefix}{}",
+        "a".repeat(SYMBOL_FQDN_BYTES_MAX - prefix.len())
+    );
+    assert!(SymbolFqdn::parse(&exact).is_ok());
     assert_eq!(
-        SymbolIdentity::parse(&(exact.clone() + "a"))
+        SymbolFqdn::parse(&(exact.clone() + "a"))
             .err()
             .map(|error| error_violation(&error)),
         Some("Length".to_owned())
     );
     assert_eq!(
-        SymbolIdentity::new(
+        SymbolFqdn::new(
             SymbolOwner::Local,
-            language(),
-            SymbolPath::module(vec!["é".repeat(SYMBOL_ID_BYTES_MAX / 3)]),
+            &language(),
+            &SymbolPath::module(vec!["é".repeat(SYMBOL_FQDN_BYTES_MAX / 3)]),
         )
         .err()
         .map(|error| error_violation(&error)),
         Some("Length".to_owned())
     );
     assert_eq!(
-        SymbolIdentity::new(
+        SymbolFqdn::new(
             SymbolOwner::Local,
-            language(),
-            SymbolPath::module(vec!["a".into(); SYMBOL_ID_BYTES_MAX + 1]),
+            &language(),
+            &SymbolPath::module(vec!["a".into(); SYMBOL_FQDN_BYTES_MAX + 1]),
         )
         .err()
         .map(|error| error_violation(&error)),
@@ -632,15 +668,15 @@ fn test_parsing_checks_encoded_length_before_canonical_spelling() {
     let prefix = "rift://symbol/local/rust/";
     let raw = format!("{prefix}é");
     assert_eq!(
-        SymbolIdentity::parse(&raw)
+        SymbolFqdn::parse(&raw)
             .err()
             .map(|error| error_violation(&error)),
         Some("Noncanonical".to_owned())
     );
-    let expanded = format!("{prefix}{}", "é".repeat(SYMBOL_ID_BYTES_MAX / 3));
-    assert!(expanded.len() < SYMBOL_ID_BYTES_MAX);
+    let expanded = format!("{prefix}{}", "é".repeat(SYMBOL_FQDN_BYTES_MAX / 3));
+    assert!(expanded.len() < SYMBOL_FQDN_BYTES_MAX);
     assert_eq!(
-        SymbolIdentity::parse(&expanded)
+        SymbolFqdn::parse(&expanded)
             .err()
             .map(|error| error_violation(&error)),
         Some("Length".to_owned())
@@ -657,23 +693,23 @@ fn test_construction_and_registration_use_same_acceptance() {
     ] {
         assert!(!super::valid_registration_name(name));
     }
-    let named = SymbolIdentity::new(
+    let named = SymbolFqdn::new(
         SymbolOwner::NamedLocal {
             name: "service".into(),
         },
-        language(),
-        SymbolPath::module(vec!["app".into()]),
+        &language(),
+        &SymbolPath::module(vec!["app".into()]),
     )
     .expect("named identity");
     assert_eq!(
-        named.wire_identity(),
+        named.as_str().to_owned(),
         "rift://symbol/local@service/rust/app"
     );
     assert_eq!(
-        SymbolIdentity::new(
+        SymbolFqdn::new(
             SymbolOwner::Local,
-            language(),
-            SymbolPath::module(Vec::new())
+            &language(),
+            &SymbolPath::module(Vec::new())
         )
         .err()
         .map(|error| error_violation(&error)),
@@ -684,10 +720,10 @@ fn test_construction_and_registration_use_same_acceptance() {
         dialect: None,
     };
     assert_eq!(
-        SymbolIdentity::new(
+        SymbolFqdn::new(
             SymbolOwner::Local,
-            malformed_language,
-            SymbolPath::module(vec!["Name".into()]),
+            &malformed_language,
+            &SymbolPath::module(vec!["Name".into()]),
         )
         .err()
         .map(|error| error_violation(&error)),

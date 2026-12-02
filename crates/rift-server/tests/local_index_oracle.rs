@@ -7,12 +7,13 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use rift_core::{SourceVisibility, SymbolId, TextFileInclusion};
+use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::DatabaseName;
 use rift_index::{
     DatabasePool, LexicalIndexLimits, LexicalSearchIndex, LexicalStamp, PathChanges,
     WorkspaceDatabase, WorkspaceIndex, WorkspaceIndexLimits, capture_changes,
 };
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::{
     configuration::HistoryConfiguration,
     map::WorkspaceMap,
@@ -81,7 +82,7 @@ fn updated(previous: &ReadService, root: &Path) -> TestResult<ReadService> {
     Ok(previous.rebuilt(&changes)?)
 }
 
-fn symbol_facts(root: &Path) -> TestResult<(BTreeSet<SymbolId>, BTreeSet<String>)> {
+fn symbol_facts(root: &Path) -> TestResult<(BTreeSet<SymbolFqdn>, BTreeSet<String>)> {
     let index = WorkspaceIndex::build(
         root,
         WorkspaceIndexLimits::default(),
@@ -120,7 +121,7 @@ fn case_source_paths(root: &Path) -> TestResult<BTreeSet<String>> {
         .collect())
 }
 
-fn edge_rows(service: &ReadService, ids: &BTreeSet<SymbolId>) -> TestResult<BTreeSet<EdgeRow>> {
+fn edge_rows(service: &ReadService, ids: &BTreeSet<SymbolFqdn>) -> TestResult<BTreeSet<EdgeRow>> {
     let edges = service.edges();
     if !edges.is_complete() || edges.dropped_edges() != 0 {
         return Err(format!(
@@ -150,7 +151,7 @@ fn edge_rows(service: &ReadService, ids: &BTreeSet<SymbolId>) -> TestResult<BTre
 fn symbol_pages(
     service: &ReadService,
     name: &str,
-    current_ids: &BTreeSet<SymbolId>,
+    current_ids: &BTreeSet<SymbolFqdn>,
     current_names: &BTreeSet<String>,
 ) -> TestResult<Vec<serde_json::Value>> {
     let mut pages = Vec::new();
@@ -184,7 +185,7 @@ fn symbol_pages(
 fn validate_symbol_page(
     result: &SymbolLookupResult,
     name: &str,
-    current_ids: &BTreeSet<SymbolId>,
+    current_ids: &BTreeSet<SymbolFqdn>,
     current_names: &BTreeSet<String>,
 ) -> TestResult {
     match result.warnings.as_slice() {
@@ -204,7 +205,7 @@ fn validate_symbol_page(
         {
             let distinct = alternatives
                 .iter()
-                .map(|id| id.0.as_str())
+                .map(rift_protocol::identity::SymbolFqdn::as_str)
                 .collect::<BTreeSet<_>>();
             let expected = current_ids.len().min(SYMBOL_ALTERNATIVES_MAX);
             if alternatives.len() != expected
@@ -252,19 +253,20 @@ fn symbol_page_validation_rejects_incomplete_or_invalid_misses() -> TestResult {
         serde_json::json!("closest alternatives unavailable at the work bound");
     let mut unknown = wire["warnings"].clone();
     unknown[0]["alternatives"][0] = serde_json::json!(
-        rift_protocol::identity::SymbolIdentity::new(
+        rift_protocol::identity::SymbolFqdn::new(
             rift_protocol::identity::SymbolOwner::Local,
-            rift_protocol::read::Language {
+            &rift_protocol::read::Language {
                 name: "rust".to_owned(),
                 dialect: None
             },
-            rift_protocol::identity::SymbolPath::declaration(
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec!["beacon".into()],
                 vec!["Unknown".into()]
             ),
         )
         .expect("canonical unknown fixture identity")
-        .wire_identity()
+        .as_str()
+        .to_owned()
     );
     let mut repeated = wire["warnings"].clone();
     repeated[0]["alternatives"][1] = repeated[0]["alternatives"][0].clone();
@@ -313,7 +315,7 @@ fn symbol_page_validation_rejects_incomplete_or_invalid_misses() -> TestResult {
 fn symbol_rows(
     service: &ReadService,
     names: &BTreeSet<String>,
-    current_ids: &BTreeSet<SymbolId>,
+    current_ids: &BTreeSet<SymbolFqdn>,
     current_names: &BTreeSet<String>,
 ) -> TestResult<BTreeSet<String>> {
     names
@@ -330,7 +332,7 @@ fn symbol_rows(
 fn assert_matches_cold(
     incremental: &ReadService,
     root: &Path,
-    symbol_ids: &BTreeSet<SymbolId>,
+    symbol_fqdns: &BTreeSet<SymbolFqdn>,
     symbol_names: &BTreeSet<String>,
 ) -> TestResult {
     let cold = build(root)?;
@@ -369,8 +371,8 @@ fn assert_matches_cold(
         "incremental documentation blocks, links, and references must equal a cold build"
     );
     assert_eq!(
-        edge_rows(incremental, symbol_ids)?,
-        edge_rows(&cold, symbol_ids)?,
+        edge_rows(incremental, symbol_fqdns)?,
+        edge_rows(&cold, symbol_fqdns)?,
         "incremental semantic edges must equal a cold build"
     );
     Ok(())
@@ -381,20 +383,20 @@ fn an_incremental_read_service_matches_cold_workspace_facts() -> TestResult {
     let directory = TempDir::new()?;
     let root = directory.path();
     write_tree_a(root)?;
-    let (mut symbol_ids, mut symbol_names) = symbol_facts(root)?;
+    let (mut symbol_fqdns, mut symbol_names) = symbol_facts(root)?;
     let mut service = build(root)?;
-    assert_matches_cold(&service, root, &symbol_ids, &symbol_names)?;
+    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)?;
 
     write_tree_b(root)?;
     let (ids_b, names_b) = symbol_facts(root)?;
-    symbol_ids.extend(ids_b);
+    symbol_fqdns.extend(ids_b);
     symbol_names.extend(names_b);
     service = updated(&service, root)?;
-    assert_matches_cold(&service, root, &symbol_ids, &symbol_names)?;
+    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)?;
 
     write_tree_a(root)?;
     service = updated(&service, root)?;
-    assert_matches_cold(&service, root, &symbol_ids, &symbol_names)
+    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)
 }
 
 #[test]
@@ -402,9 +404,9 @@ fn case_distinct_read_service_matches_cold_workspace_facts() -> TestResult {
     let directory = TempDir::new()?;
     let root = directory.path();
     write_tree_a(root)?;
-    let (mut symbol_ids, mut symbol_names) = symbol_facts(root)?;
+    let (mut symbol_fqdns, mut symbol_names) = symbol_facts(root)?;
     let mut service = build(root)?;
-    assert_matches_cold(&service, root, &symbol_ids, &symbol_names)?;
+    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)?;
 
     let source_directory = root.join("src");
     let upper = source_directory.join("Case.rs");
@@ -417,10 +419,10 @@ fn case_distinct_read_service_matches_cold_workspace_facts() -> TestResult {
         "upper-case fixture path is visible"
     );
     let (ids, names) = symbol_facts(root)?;
-    symbol_ids.extend(ids);
+    symbol_fqdns.extend(ids);
     symbol_names.extend(names);
     service = updated(&service, root)?;
-    assert_matches_cold(&service, root, &symbol_ids, &symbol_names)?;
+    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)?;
 
     fs::write(&lower, "pub struct LowerBeacon;\n")?;
     let paths = case_source_paths(root)?;
@@ -432,10 +434,10 @@ fn case_distinct_read_service_matches_cold_workspace_facts() -> TestResult {
     );
     eprintln!("case-distinct fixture retains both paths: {both_paths_coexist}");
     let (ids, names) = symbol_facts(root)?;
-    symbol_ids.extend(ids);
+    symbol_fqdns.extend(ids);
     symbol_names.extend(names);
     service = updated(&service, root)?;
-    assert_matches_cold(&service, root, &symbol_ids, &symbol_names)?;
+    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)?;
 
     fs::write(&lower, "pub struct EditedBeacon;\n")?;
     assert_eq!(
@@ -444,10 +446,10 @@ fn case_distinct_read_service_matches_cold_workspace_facts() -> TestResult {
         "editing the lower-case spelling preserves observed path entries"
     );
     let (ids, names) = symbol_facts(root)?;
-    symbol_ids.extend(ids);
+    symbol_fqdns.extend(ids);
     symbol_names.extend(names);
     service = updated(&service, root)?;
-    assert_matches_cold(&service, root, &symbol_ids, &symbol_names)?;
+    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)?;
 
     fs::remove_file(&lower)?;
     let remaining_paths = case_source_paths(root)?;
@@ -461,10 +463,10 @@ fn case_distinct_read_service_matches_cold_workspace_facts() -> TestResult {
         "removal follows the path entries observed on this filesystem"
     );
     let (ids, names) = symbol_facts(root)?;
-    symbol_ids.extend(ids);
+    symbol_fqdns.extend(ids);
     symbol_names.extend(names);
     service = updated(&service, root)?;
-    assert_matches_cold(&service, root, &symbol_ids, &symbol_names)
+    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)
 }
 
 /// Ordered complete stored values; row ids are checked through FTS integrity instead.

@@ -1476,16 +1476,17 @@ fn restored_signatures_keep_syntax_shape() {
     let document = parsed(ShippedLanguage::Rust, text);
     let original = parts(document.facts());
     let limits = SyntaxLimits::new(text.len(), 100, 8).expect("source limits");
-    let identity = rift_protocol::identity::SymbolIdentity::new(
+    let identity = rift_protocol::identity::SymbolFqdn::new(
         rift_protocol::identity::SymbolOwner::Local,
-        ShippedLanguage::Rust.language(),
-        rift_protocol::identity::SymbolPath::declaration(
+        &ShippedLanguage::Rust.language(),
+        &rift_protocol::identity::SymbolPath::declaration(
             vec!["fixture".to_owned()],
             vec!["run".to_owned()],
         ),
     )
     .expect("canonical fixture identity")
-    .wire_identity();
+    .as_str()
+    .to_owned();
     for (field, value) in [
         ("language", serde_json::json!("python")),
         (

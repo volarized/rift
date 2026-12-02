@@ -20,7 +20,7 @@ use rift_protocol::documentation::{
     DocumentationSourceIdentity, DocumentationWarningKind,
 };
 use rift_protocol::read::{
-    Language, ProjectPath, SourceKind, SourceLocationKind, SymbolId, SymbolOrigin, TextRange,
+    Language, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin, TextRange,
 };
 use rift_ranking::{
     DocumentFields, DocumentKind, IDENTIFIER_TERMS_BYTES_MAX, IndexDocument,
@@ -86,7 +86,7 @@ struct FileDeclarations {
     source: Arc<DocumentationContentIdentity>,
     rows: Vec<Option<Arc<ReadableIdentity>>>,
     count: usize,
-    examples: Vec<rift_core::SymbolId>,
+    examples: Vec<rift_protocol::identity::SymbolFqdn>,
     attaches: bool,
     attachment_candidate_rows: usize,
 }
@@ -177,7 +177,10 @@ pub(crate) fn declarations<'source>(
     owner: &rift_protocol::identity::SymbolOwner,
     selection: AttachmentSelection,
     previous: Option<&DeclarationFiles>,
-) -> (AcceptedDeclarations<'source>, Vec<rift_core::SymbolId>) {
+) -> (
+    AcceptedDeclarations<'source>,
+    Vec<rift_protocol::identity::SymbolFqdn>,
+) {
     let mut count = 0usize;
     let mut examples = Vec::new();
     // Declarations sharing one identity share one record. Assembling the record once per
@@ -343,7 +346,7 @@ fn physical_symbol(symbol: &rift_syntax::SyntaxSymbol) -> PhysicalDeclaration<'_
 /// One record's established identity, parsed once for every declaration the record holds.
 #[derive(Debug)]
 struct ReadableIdentity {
-    canonical: rift_core::SymbolId,
+    canonical: rift_protocol::identity::SymbolFqdn,
     symbol: Arc<DocumentationSymbol>,
     language: Arc<Language>,
     /// Whether the identity's owner is the workspace owner.
@@ -357,8 +360,10 @@ impl ReadableIdentity {
         owner: &rift_protocol::identity::SymbolOwner,
     ) -> Option<Self> {
         let canonical = semantics.readable_identity_at(position)?;
-        let symbol = DocumentationSymbol::new(SymbolId(canonical.as_str().to_owned()));
-        let (identity_owner, language) = symbol.scope()?;
+        let symbol = DocumentationSymbol::new(
+            SymbolFqdn::parse(canonical.as_str()).expect("canonical symbol FQDN"),
+        );
+        let (identity_owner, language) = symbol.scope();
         Some(Self {
             canonical: canonical.clone(),
             language: Arc::new(language.clone()),
@@ -904,9 +909,6 @@ type AttachedSymbols<'declarations> =
 fn attached_symbols<'a>(declarations: &'a [DeclarationFacts<'_>]) -> AttachedSymbols<'a> {
     let mut by_source = BTreeMap::new();
     for declaration in declarations {
-        if SymbolId::parse(&declaration.symbol.wire().0).is_err() {
-            continue;
-        }
         by_source
             .entry(declaration.source.as_ref())
             .or_insert_with(BTreeSet::new)
@@ -1072,7 +1074,7 @@ impl<'source> DeclarationFacts<'source> {
     fn new(
         file: &'source IndexedFile,
         symbol: &'source rift_syntax::SyntaxSymbol,
-        identity: SymbolId,
+        identity: SymbolFqdn,
     ) -> Self {
         Self::from_source(
             file.path(),
@@ -1708,16 +1710,15 @@ mod tests {
     }
 
     fn documentation_symbol(
-        language: rift_protocol::read::Language,
+        language: &rift_protocol::read::Language,
         name: &str,
-    ) -> rift_protocol::read::SymbolId {
-        let identity = rift_protocol::identity::SymbolIdentity::new(
+    ) -> rift_protocol::read::SymbolFqdn {
+        rift_protocol::identity::SymbolFqdn::new(
             rift_protocol::identity::SymbolOwner::Local,
             language,
-            rift_protocol::identity::SymbolPath::module(vec![name.to_owned()]),
+            &rift_protocol::identity::SymbolPath::module(vec![name.to_owned()]),
         )
-        .expect("established local fixture identity");
-        rift_protocol::read::SymbolId::parse(&identity.wire_identity()).expect("canonical identity")
+        .expect("established local fixture identity")
     }
 
     #[test]
@@ -1750,7 +1751,7 @@ mod tests {
             .iter()
             .find(|symbol| symbol.qualified_name == "plain")
             .expect("plain declaration");
-        let canonical = |name: &str| documentation_symbol(file.syntax().language().clone(), name);
+        let canonical = |name: &str| documentation_symbol(file.syntax().language(), name);
         let accepted_facts = super::DeclarationFacts::new(file, accepted, canonical("accepted"));
         accepted_facts.validated().expect("canonical declaration");
         let mut unrelated_language =
@@ -1804,18 +1805,13 @@ mod tests {
             &attached,
         ));
 
-        let mut other_symbol_facts =
-            super::DeclarationFacts::new(file, accepted, canonical("accepted"));
-        other_symbol_facts.symbol = Arc::new(super::DocumentationSymbol::new(
-            rift_protocol::read::SymbolId("other-symbol".into()),
-        ));
-        let other_symbol = super::attached_symbols(std::slice::from_ref(&other_symbol_facts));
-        assert!(!super::has_attached_declaration(
-            file,
-            &path,
-            &owner,
-            &other_symbol
-        ));
+        assert!(
+            serde_json::from_value::<rift_protocol::read::SymbolFqdn>(serde_json::json!(
+                "other-symbol"
+            ))
+            .is_err(),
+            "an invalid symbol FQDN cannot enter attached declarations"
+        );
 
         let plain_facts = super::DeclarationFacts::new(file, plain, canonical("plain"));
         let no_comment = super::attached_symbols(std::slice::from_ref(&plain_facts));

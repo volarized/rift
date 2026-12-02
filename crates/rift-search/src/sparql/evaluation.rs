@@ -53,7 +53,7 @@ impl std::fmt::Debug for QueryCancellation {
 /// One RDF term of an answer.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum GraphTerm {
-    /// An IRI, such as a symbol identity.
+    /// An IRI, such as a symbol FQDN.
     Iri(String),
     /// A blank node label, stable within one answer.
     BlankNode(String),

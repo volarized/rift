@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, Weak};
 
 use get_size2::{GetSize as _, GetSizeTracker};
-use rift_core::{ProjectPath, SymbolId};
+use rift_core::ProjectPath;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::identity::SymbolOwner;
 use rift_syntax::{ScopedIdentityAnchors, SyntaxFacts};
 
@@ -24,7 +25,7 @@ struct File {
 #[derive(Debug)]
 struct FileNamespace {
     reexport_work: OnceLock<usize>,
-    anchors: Arc<BTreeMap<String, SymbolId>>,
+    anchors: Arc<BTreeMap<String, SymbolFqdn>>,
     scoped: Option<Arc<ScopedIdentityAnchors>>,
     common_scope_end: Option<u16>,
     exports: Vec<ExportBinding>,
@@ -90,7 +91,7 @@ impl FileNamespace {
         }
     }
 
-    fn common_scope<'a>(&'a self, current: &Arc<BTreeMap<String, SymbolId>>) -> Option<&'a str> {
+    fn common_scope<'a>(&'a self, current: &Arc<BTreeMap<String, SymbolFqdn>>) -> Option<&'a str> {
         if !Arc::ptr_eq(&self.anchors, current) {
             return None;
         }

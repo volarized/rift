@@ -76,7 +76,7 @@ fn facets_text_states(text: &str, structured: &serde_json::Value) -> Result<(), 
     }
     let mut lines = text.lines();
     for entry in entries {
-        let symbol = entry["symbol"].as_str().ok_or("$.symbols[].symbol")?;
+        let symbol = entry["fqdn"].as_str().ok_or("$.symbols[].fqdn")?;
         if !lines.any(|line| line.ends_with(symbol)) {
             return Err(format!("missing the block of {symbol}"));
         }
@@ -89,7 +89,7 @@ fn syntax_elements_summary_text_states(
     text: &str,
     structured: &serde_json::Value,
 ) -> Result<(), String> {
-    token(text, &structured["symbol"], "symbol")?;
+    token(text, &structured["fqdn"], "fqdn")?;
     let declarations = structured["declarations"]
         .as_array()
         .ok_or("declarations")?;
@@ -98,7 +98,7 @@ fn syntax_elements_summary_text_states(
             .as_u64()
             .ok_or("facet ordinal")?
             .saturating_add(1);
-        let symbol = structured["symbol"].as_str().ok_or("symbol ID")?;
+        let symbol = structured["fqdn"].as_str().ok_or("symbol FQDN")?;
         if !text
             .lines()
             .any(|line| line == format!("facet {ordinal} of {symbol}"))
@@ -158,7 +158,7 @@ fn edges_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
     let entries = structured["symbols"].as_array().ok_or("$.symbols")?;
     let mut lines = text.lines();
     for entry in entries {
-        let id = entry["id"].as_str().ok_or("$.symbols[].id")?;
+        let id = entry["fqdn"].as_str().ok_or("$.symbols[].fqdn")?;
         let missing = format!("symbol not found: {id}");
         if !lines.any(|line| line == id || line == missing) {
             return Err(format!("missing the block of {id}"));
@@ -200,11 +200,11 @@ fn symbols_text_states(text: &str, structured: &serde_json::Value) -> Result<(),
     }
     let mut lines = text.lines();
     for entry in entries {
-        let opening = entry["symbol"]["id"]
+        let opening = entry["symbol"]["fqdn"]
             .as_str()
             .or_else(|| entry["symbol_not_found"]["message"].as_str())
-            .or_else(|| entry["id"].as_str())
-            .ok_or("$.symbols[].symbol.id")?;
+            .or_else(|| entry["fqdn"].as_str())
+            .ok_or("$.symbols[].symbol.fqdn")?;
         if !lines.any(|line| line == opening) {
             return Err(format!("missing the block of {opening}"));
         }
@@ -217,7 +217,7 @@ fn canonical_text_states(text: &str, structured: &serde_json::Value) -> Result<(
     if structured.get("outcome").is_some() || structured.get("warnings").is_some() {
         return Err("symbol diagnostics or outcome tag in the response".to_owned());
     }
-    if let Some(id) = structured["symbol"]["id"].as_str() {
+    if let Some(id) = structured["symbol"]["fqdn"].as_str() {
         if text.lines().next() != Some(id) {
             return Err("compact symbol must begin with its exact identity".to_owned());
         }
@@ -289,10 +289,14 @@ fn canonical_text_states(text: &str, structured: &serde_json::Value) -> Result<(
             .as_array()
             .ok_or("$.symbol_not_found.alternatives")?
         {
-            token(text, &candidate["id"], "$.symbol_not_found.alternatives.id")?;
+            token(
+                text,
+                &candidate["fqdn"],
+                "$.symbol_not_found.alternatives.fqdn",
+            )?;
         }
     } else {
-        token(text, &structured["id"], "$.id")?;
+        token(text, &structured["fqdn"], "$.fqdn")?;
         if !structured["reason"].is_string()
             || (!text.contains("unavailable") && !text.contains("Indexing in progress,"))
         {
@@ -702,7 +706,7 @@ mod tests {
         let syntax_elements = result_of(
             "rift://symbol/local/rust/app#beacon\nNo declaration source available.\n",
             json!({"symbols": [{
-                "symbol": "rift://symbol/local/rust/app#beacon",
+                "fqdn": "rift://symbol/local/rust/app#beacon",
                 "declarations": [],
                 "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1"
             }]}),

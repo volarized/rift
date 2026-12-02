@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::configuration::{CONFIGURATION_PATTERNS_MAX, LANGUAGES_MAX};
 use crate::dependencies::PackageContextEntry;
-use crate::read::{Digest, ExactKind, Language, ProjectPath, ReadWarning, SymbolId, TreeRevision};
+use crate::read::{
+    Digest, ExactKind, Language, ProjectPath, ReadWarning, SymbolFqdn, TreeRevision,
+};
 use crate::schema;
 use crate::search::PathPattern;
 
@@ -72,7 +74,7 @@ pub struct WorkspaceMap {
     /// Symbols carrying the `entrypoint` facet, in identity order. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 50))]
-    pub entry_points: Vec<SymbolId>,
+    pub entry_points: Vec<SymbolFqdn>,
     /// Markdown-language files, in path order. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 100))]
@@ -243,7 +245,7 @@ pub struct MapModule {
 #[serde(deny_unknown_fields)]
 pub struct MapHub {
     /// The referenced symbol.
-    pub symbol: SymbolId,
+    pub symbol: SymbolFqdn,
     /// What the symbol is in its provider's vocabulary, such as `trait` or `function`.
     pub kind: ExactKind,
     /// References this symbol's declaration received across the workspace.
@@ -280,13 +282,15 @@ mod tests {
                 }],
             }],
             hubs: vec![MapHub {
-                symbol: SymbolId(
-                    "rift://symbol/local/rust/rift_server/read#ReadService".to_owned(),
-                ),
+                symbol: SymbolFqdn::parse("rift://symbol/local/rust/rift_server/read#ReadService")
+                    .expect("canonical symbol FQDN"),
                 kind: ExactKind("struct".to_owned()),
                 references: 87,
             }],
-            entry_points: vec![SymbolId("rift://symbol/local/rust/rift#main".to_owned())],
+            entry_points: vec![
+                SymbolFqdn::parse("rift://symbol/local/rust/rift#main")
+                    .expect("canonical symbol FQDN"),
+            ],
             docs: vec![ProjectPath("README.md".to_owned())],
             module_edges: vec![MapModuleEdge {
                 from: ProjectPath("crates/rift-server".to_owned()),

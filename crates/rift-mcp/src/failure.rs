@@ -369,7 +369,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.mcp.http_serve_failed",
                 "rift.mcp.project_hit_identity_missing",
                 "rift.mcp.project_hit_identity_refused",
-                "rift.mcp.project_hit_identity_undecodable",
                 "rift.mcp.project_hit_name_unmatched",
                 "rift.mcp.project_hit_unit_invalid",
                 "rift.mcp.proxy_identity_failed",
@@ -421,8 +420,9 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.core.contribution_too_many_namespaced_facts",
                 "rift.core.contribution_too_much_evidence",
                 "rift.core.contribution_unbound_identity",
+                "rift.core.digest_invalid",
                 "rift.core.identity_invalid",
-                "rift.core.symbol_identity_invalid",
+                "rift.core.symbol_fqdn_invalid",
                 "rift.core.resolver_id_empty",
                 "rift.core.resolver_id_invalid_character",
                 "rift.core.resolver_id_too_long",
@@ -753,7 +753,12 @@ mod tests {
         use wire::{ErrorCode as Code, RetryDirective as Retry};
         for (slug, code, retry) in [
             (
-                "rift.core.symbol_identity_invalid",
+                "rift.core.digest_invalid",
+                Code::InvalidRequest,
+                Retry::Never,
+            ),
+            (
+                "rift.core.symbol_fqdn_invalid",
                 Code::InvalidRequest,
                 Retry::Never,
             ),

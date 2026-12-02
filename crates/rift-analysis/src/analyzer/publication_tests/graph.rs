@@ -258,7 +258,7 @@ fn package_stores_python_function_parameter_names_and_reads() {
         assert!(
             result.objects.iter().any(|object| {
                 object
-                    .id
+                    .fqdn
                     .as_ref()
                     .is_some_and(|symbol| symbol.as_str() == id(&target))
                     && object.kinds.contains(&SymbolKind::Parameter)
@@ -299,7 +299,7 @@ fn package_stores_python_function_parameter_names_and_reads() {
     assert_eq!(declarations[0].source, "parameter = 3");
     assert!(!result.objects.iter().any(|object| {
         object.kinds.contains(&SymbolKind::Parameter)
-            && object.id.as_ref().is_some_and(|id| id.as_str() == rebind)
+            && object.fqdn.as_ref().is_some_and(|id| id.as_str() == rebind)
     }));
 }
 
@@ -353,7 +353,7 @@ fn package_retains_python_method_receiver_declarations() {
         );
         assert!(
             complete.objects.iter().any(|object| {
-                object.id.as_ref().is_some_and(|id| id.as_str() == symbol)
+                object.fqdn.as_ref().is_some_and(|id| id.as_str() == symbol)
                     && object.kinds.contains(&SymbolKind::Parameter)
             }),
             "{symbol}"
@@ -1163,7 +1163,7 @@ fn package_collects_python_generic_aliases_in_their_own_scope() {
             result
                 .objects
                 .iter()
-                .any(|object| { object.id.as_ref().is_some_and(|id| id.as_str() == name) }),
+                .any(|object| { object.fqdn.as_ref().is_some_and(|id| id.as_str() == name) }),
             "{alias}"
         );
         assert!(
@@ -1360,13 +1360,13 @@ fn package_stores_typescript_ordinary_parameters_and_their_body_reads() {
             .iter()
             .find(|object| {
                 object
-                    .id
+                    .fqdn
                     .as_ref()
                     .is_some_and(|id| id.as_str().ends_with(&path))
             })
             .expect("physical parameter");
         assert!(parameter.kinds.contains(&SymbolKind::Parameter));
-        let id = parameter.id.as_ref().expect("established identity");
+        let id = parameter.fqdn.as_ref().expect("established identity");
         assert!(publication.declarations.iter().any(|declaration| {
             declaration.symbol == *id
                 && declaration.range.start == offset
@@ -1422,7 +1422,7 @@ fn package_typescript_parameter_keeps_defaults_blocks_and_constructor_properties
         .iter()
         .find(|object| {
             object
-                .id
+                .fqdn
                 .as_ref()
                 .is_some_and(|id| id.as_str().ends_with("/beacon#defaults/parameter"))
         })
@@ -1433,7 +1433,7 @@ fn package_typescript_parameter_keeps_defaults_blocks_and_constructor_properties
         .iter()
         .find(|object| {
             object
-                .id
+                .fqdn
                 .as_ref()
                 .is_some_and(|id| id.as_str().ends_with("/beacon#Holder/name"))
         })
@@ -1480,7 +1480,7 @@ fn package_stores_typescript_imported_type_uses_at_each_written_site() {
                 assert_eq!(&source[start..end], "Imported");
                 assert_eq!(edge.provider, EdgeProvider::Static);
                 assert_eq!(edge.derivation, EdgeDerivation::Syntax);
-                (edge.from.0.clone(), start)
+                (edge.from.as_str().to_owned(), start)
             })
             .collect::<Vec<_>>();
         rows.sort();
@@ -2713,20 +2713,21 @@ impl GraphFixture {
         }
     }
 
-    fn identity(&self, name: &str) -> rift_core::SymbolId {
-        let identity = rift_protocol::identity::SymbolIdentity::new(
+    fn identity(&self, name: &str) -> rift_protocol::identity::SymbolFqdn {
+        let identity = rift_protocol::identity::SymbolFqdn::new(
             self.owner.clone(),
-            self.anchor_language
+            &self
+                .anchor_language
                 .as_ref()
                 .unwrap_or(&self.language)
                 .clone(),
-            rift_protocol::identity::SymbolPath::declaration(
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec!["beacon".to_owned()],
                 vec![name.to_owned()],
             ),
         )
         .expect("current logical identity");
-        rift_core::SymbolId::new(identity.wire_identity()).expect("symbol address")
+        rift_protocol::identity::SymbolFqdn::parse(identity.as_str()).expect("symbol address")
     }
 
     fn reference(&self, name: &str) -> ContributionReference {
@@ -2908,7 +2909,7 @@ fn artifact_name_bytes_and_public_name_characters_keep_distinct_bounds() {
             .find(|object| object.name == name)
             .expect("original normalized object");
         assert_eq!(object.name_is_public(), public);
-        assert!(object.id.is_some());
+        assert!(object.fqdn.is_some());
         assert_eq!(object.signatures.len(), 2);
         assert_eq!(
             publication.warnings.iter().any(|warning| matches!(warning,
@@ -2964,7 +2965,7 @@ fn source_less_wide_objects_roundtrip_all_facts_and_edge_occurrences() {
             .iter()
             .find(|object| object.name == name)
             .expect("full source-less object");
-        assert_eq!(object.id.is_some(), established);
+        assert_eq!(object.fqdn.is_some(), established);
         assert!(!object.name_is_public());
         assert_eq!(
             object
@@ -3044,7 +3045,10 @@ fn public_name_omission_retains_original_source_binding_and_artifact_object() {
         .iter()
         .find(|object| object.name == name)
         .expect("full artifact object");
-    let id = object.id.as_ref().expect("established canonical identity");
+    let id = object
+        .fqdn
+        .as_ref()
+        .expect("established canonical identity");
     assert!(!object.name_is_public());
     let bindings = publication
         .declarations
@@ -3099,8 +3103,8 @@ fn source_less_objects_keep_logical_runtime_origin() {
     assert_eq!(publication.objects.len(), 2);
     assert!(publication.declarations.is_empty());
     for object in &publication.objects {
-        let identity = rift_protocol::identity::SymbolIdentity::parse(
-            object.id.as_ref().expect("established identity").as_str(),
+        let identity = rift_protocol::identity::SymbolFqdn::parse(
+            object.fqdn.as_ref().expect("established identity").as_str(),
         )
         .expect("canonical runtime identity");
         assert!(identity.matches_owner(&fixture.owner));
@@ -3197,7 +3201,12 @@ fn foreign_logical_owner_cannot_receive_publication_origin() {
 
 fn assert_foreign_facts_retained(publication: &PackagePublication) {
     assert_eq!(publication.objects.len(), 2);
-    assert!(publication.objects.iter().all(|object| object.id.is_none()));
+    assert!(
+        publication
+            .objects
+            .iter()
+            .all(|object| object.fqdn.is_none())
+    );
     assert_eq!(
         publication
             .objects
@@ -3259,8 +3268,14 @@ fn portable_edges_keep_two_original_call_sites_without_syntax_elements() {
         .edges
         .iter()
         .map(|edge| {
-            assert_eq!(edge.from.0, fixture.identity("start").as_str());
-            assert_eq!(edge.to.0, fixture.identity("finish").as_str());
+            assert_eq!(
+                edge.from.as_str().to_owned(),
+                fixture.identity("start").as_str()
+            );
+            assert_eq!(
+                edge.to.as_str().to_owned(),
+                fixture.identity("finish").as_str()
+            );
             assert_eq!(edge.derivation, EdgeDerivation::Syntax);
             assert_eq!(edge.kinds, [EdgeKind::References]);
             assert!(edge.confidence.is_none());
@@ -3374,7 +3389,7 @@ fn four_byte_names_keep_full_artifact_facts_and_neighbor_publication() {
             .iter()
             .find(|object| object.name == name)
             .expect("full omitted object");
-        assert!(object.id.is_none());
+        assert!(object.fqdn.is_none());
         assert_eq!(object.name_is_public(), characters <= 4096);
         assert_eq!(object.signatures.len(), 1);
         assert!(object.signatures[0].display.contains(&name));
@@ -3386,7 +3401,7 @@ fn four_byte_names_keep_full_artifact_facts_and_neighbor_publication() {
             publication
                 .objects
                 .iter()
-                .any(|object| object.name == "finish" && object.id.is_some())
+                .any(|object| object.name == "finish" && object.fqdn.is_some())
         );
         assert!(
             publication
@@ -3673,7 +3688,7 @@ unknown('w', function () {
     assert_ne!(first.symbol, other.symbol);
     assert_ne!(second.symbol, other.symbol);
     for (row, scopes) in [(second, "helper#1"), (other, "helper#3")] {
-        let identity = SymbolIdentity::parse(row.symbol.as_str()).expect("scoped identity");
+        let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("scoped identity");
         assert_eq!(identity.path().namespace(), ["beacon"]);
         assert_eq!(identity.path().declarations(), [scopes]);
     }
@@ -3681,7 +3696,7 @@ unknown('w', function () {
         let symbol = publication
             .objects
             .iter()
-            .find(|object| object.id.as_ref() == Some(&row.symbol))
+            .find(|object| object.fqdn.as_ref() == Some(&row.symbol))
             .expect("object for scope");
         assert_eq!(symbol.name, "helper");
         assert_eq!(symbol.kinds.contains(&SymbolKind::Callable), callable);
@@ -3730,11 +3745,11 @@ fn package_stores_javascript_named_function_parameters_and_reads() {
             .find(|object| {
                 object.kinds.contains(&SymbolKind::Parameter)
                     && object
-                        .id
+                        .fqdn
                         .as_ref()
                         .is_some_and(|id| id.as_str().ends_with(&format!("#{function}/value")))
             })
-            .and_then(|object| object.id.as_ref())
+            .and_then(|object| object.fqdn.as_ref())
             .expect("function-owned value parameter");
         assert!(publication.declarations.iter().any(|site| {
             site.symbol == *binding
@@ -3848,7 +3863,7 @@ fn package_retains_typescript_method_parameters_and_body_reads() {
             .objects
             .iter()
             .filter(|object| object.kinds.contains(&SymbolKind::Parameter))
-            .filter_map(|object| object.id.as_ref())
+            .filter_map(|object| object.fqdn.as_ref())
             .find(|id| id.as_str().ends_with(&identity))
             .expect("method-owned value parameter");
         assert!(publication.declarations.iter().any(|site| {

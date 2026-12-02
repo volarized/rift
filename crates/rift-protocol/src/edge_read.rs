@@ -2,9 +2,9 @@
 
 use crate::read::{
     Edge, EdgeKind, PackageIdentity, RuntimeIdentity, SourceUnitId, SourceUnitSpan, Symbol,
-    SymbolId, TraversalDirection,
+    SymbolFqdn, TraversalDirection,
 };
-use crate::symbol_read::{CapturedView, CapturedViewId, SymbolDeclaration, SymbolIds};
+use crate::symbol_read::{CapturedView, CapturedViewId, SymbolDeclaration, SymbolFqdns};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +15,7 @@ pub const EDGE_IDS_MAX: usize = 64;
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeBounds {
-    /// Most symbol IDs one request's `id` names.
+    /// Most symbol FQDNs one request's `fqdn` names.
     #[schemars(range(min = 1))]
     pub max_ids: u64,
     /// Most selected kinds in one request.
@@ -118,7 +118,7 @@ pub struct EdgeOccurrence {
 pub struct EdgeSelection {
     /// One established subject or a list of distinct subjects whose complete adjacency is
     /// required. The answer holds one group per subject, in request order.
-    pub id: SymbolIds,
+    pub fqdn: SymbolFqdns,
     /// Direction relative to each selected subject.
     pub direction: TraversalDirection,
     /// Portable edge kinds. Empty selects every available kind.
@@ -152,10 +152,10 @@ impl EdgeInclude {
 #[serde(deny_unknown_fields)]
 pub struct QueryOccurrence {
     /// The canonical symbol referenced at this location.
-    pub target: SymbolId,
+    pub target: SymbolFqdn,
     /// The enclosing declaration, when the provider can establish it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enclosing: Option<SymbolId>,
+    pub enclosing: Option<SymbolFqdn>,
     /// The exact source unit and UTF-8 byte range of the occurrence.
     pub source: SourceUnitSpan,
     /// The edge established by this occurrence.
@@ -213,7 +213,7 @@ pub struct EdgeSearchRequest {
 #[serde(deny_unknown_fields)]
 pub struct EdgeGroup {
     /// Requested canonical subject, including when its adjacency is empty.
-    pub seed: SymbolId,
+    pub seed: SymbolFqdn,
     /// Merged records, preserving distinct kinds and physical occurrences. Producer rows of the same edge consume one slot.
     pub edges: Vec<EdgeRecord>,
     /// Physical usages, including recursive and file-level locations without a caller symbol.

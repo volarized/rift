@@ -201,7 +201,7 @@ impl GetSize for ReferenceState {
 mod tests {
     use get_size2::GetSize as _;
     use rift_protocol::documentation::DocumentationReferenceEvidence;
-    use rift_protocol::read::SymbolId;
+    use rift_protocol::read::SymbolFqdn;
 
     use super::{
         DependencyKey, DependencyState, FragmentKey, LanguageKey, NameState, ReferenceState,
@@ -227,8 +227,9 @@ mod tests {
         };
         assert_eq!(bare.get_heap_size(), 0);
 
-        let symbol = SymbolId("rift://symbol/local/rust/app/Client/open".to_owned());
-        let held = symbol.0.capacity();
+        let symbol = SymbolFqdn::parse("rift://symbol/local/rust/app/Client/open")
+            .expect("canonical symbol FQDN");
+        let held = symbol.get_heap_size();
         let matched = DependencyState::Reference(ReferenceState::Match(
             symbol,
             DocumentationReferenceEvidence::UniqueName,

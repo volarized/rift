@@ -120,21 +120,21 @@ impl GraphDatasetBuilder {
             }
             match &hit.hit {
                 SearchHitTarget::Symbol { symbol } => {
-                    let symbol_id: NamedOrBlankNode = match (&symbol.id, &symbol.registry) {
+                    let symbol_fqdn: NamedOrBlankNode = match (&symbol.fqdn, &symbol.registry) {
                         (Some(identity), Some(registry)) => {
                             content_blank_node(&[identity.as_str(), registry.as_str()]).into()
                         }
                         (Some(identity), None) => named(identity.as_str())?.into(),
                         (None, _) => content_blank_node(&[id.as_str(), "symbol"]).into(),
                     };
-                    triples.push(Triple::new(id, vocabulary("symbol"), symbol_id.clone()));
+                    triples.push(Triple::new(id, vocabulary("symbol"), symbol_fqdn.clone()));
                     triples.push(Triple::new(
-                        symbol_id.clone(),
+                        symbol_fqdn.clone(),
                         rdf::TYPE,
                         vocabulary("Symbol"),
                     ));
                     let fields = serde_json::to_value(symbol).map_err(|_| projection_failure())?;
-                    project_fields(symbol_id, fields, &mut triples, self.limits.triples_max())?;
+                    project_fields(symbol_fqdn, fields, &mut triples, self.limits.triples_max())?;
                 }
                 SearchHitTarget::Commit { commit } => {
                     let commit_id = named(&format!(
@@ -253,7 +253,8 @@ fn emit(
             if value.starts_with("rift://")
                 && matches!(
                     key,
-                    "id" | "unit"
+                    "fqdn"
+                        | "unit"
                         | "container"
                         | "symbol"
                         | "syntax_element"
@@ -313,7 +314,7 @@ mod tests {
         let query = GraphQuery::parse(
             "SELECT ?id ?name ?registry { SERVICE :search { \
              ?hit :query 'parse'; :scope 'global'; :symbol ?symbol . \
-             ?symbol :id ?id; :name ?name; :registry ?registry } } ORDER BY ?registry",
+             ?symbol :fqdn ?id; :name ?name; :registry ?registry } } ORDER BY ?registry",
             &limits,
         )?;
         let [selection] = query.retrieval_requests() else {
@@ -322,7 +323,7 @@ mod tests {
         let id = "rift://symbol/npm/@scope/parser/typescript/@scope/parser/sub#default";
         let hit = |registry: &str, name: &str| {
             json!({"hit": {"target": "symbol", "symbol": {
-                "id": id, "registry": registry, "name": name, "kind": "function",
+                "fqdn": id, "registry": registry, "name": name, "kind": "function",
                 "language": "typescript"
             }}})
         };

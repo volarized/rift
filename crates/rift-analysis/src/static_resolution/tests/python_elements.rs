@@ -1,7 +1,7 @@
 //! Python receivers taken from the declared element type of an iterated container.
 
 use super::{WORK_MAX, calls, resolution, source_of, target};
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 
 const HEADER: &str = "import typing\nimport typing as t\nfrom typing import List, Sequence\nclass Item:\n    def read(self) -> int: return 1\nclass Other:\n    def read(self) -> int: return 2\n";
 
@@ -15,7 +15,7 @@ fn readers(body: &str) -> Vec<String> {
         })
         .filter_map(|edge| edge.edge_from.as_ref())
         .map(|from| {
-            let identity = SymbolIdentity::parse(from.as_str()).expect("canonical caller");
+            let identity = SymbolFqdn::parse(from.as_str()).expect("canonical caller");
             assert!(identity.owner().is_local());
             assert_eq!(identity.path().namespace(), ["main"]);
             identity.path().declarations().join("/")

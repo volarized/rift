@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::read::{ExactKind, ReadWarning, SourceUnitId, SymbolId};
+use crate::read::{ExactKind, ReadWarning, SourceUnitId, SymbolFqdn};
 use crate::revision::Revision;
 use crate::symbol_read::SymbolUnavailableReason;
 
@@ -63,12 +63,10 @@ pub enum DeclarationPositionResult {
         /// Submitted position, unchanged.
         position: SourcePosition,
         /// Canonical logical object, including proved runtime or stub mappings.
-        #[serde(deserialize_with = "crate::symbol_read::deserialize_symbol_id")]
-        #[schemars(with = "crate::identity::SymbolIdentity")]
-        id: SymbolId,
+        fqdn: SymbolFqdn,
         /// Declaration kind in the provider's vocabulary.
         kind: ExactKind,
-        /// The release of the declaration's owner that `id` answers in. It differs from
+        /// The release of the declaration's owner that `fqdn` answers in. It differs from
         /// the position's release when a proved stub mapping names a runtime declaration.
         revision: Revision,
     },
@@ -155,10 +153,12 @@ impl FindDeclarationsResult {
                 result.position() == position
                     && match result {
                         DeclarationPositionResult::Found {
-                            id, kind, revision, ..
+                            fqdn: id,
+                            kind,
+                            revision,
+                            ..
                         } => {
-                            crate::identity::SymbolIdentity::parse(id.as_str())
-                                .is_ok_and(|identity| revision.answers_for_symbol(&identity, None))
+                            revision.answers_for_symbol(id, None)
                                 && ExactKind::try_from(kind.0.clone()).is_ok()
                         }
                         _ => true,

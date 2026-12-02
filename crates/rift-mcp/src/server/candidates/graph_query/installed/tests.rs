@@ -2,7 +2,7 @@ use rift_analysis::{
     ExactPackageInput, ExactPackageLimits, PackageAnalyzer, PackageImportRoot, PackageSource,
 };
 use rift_core::{ContributionOrigin, PackageIdentity, ProjectPath, SourceKind, SourceLocation};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
 use rift_protocol::read::RuntimeIdentity;
 
 use super::declaration_at;
@@ -222,7 +222,7 @@ fn an_unnamed_declaration_never_selects_the_named_enclosing_module() -> TestResu
             let selected = declaration_at(&analysis, &path, u64::try_from(offset)?)
                 .ok()
                 .map(|found| {
-                    SymbolIdentity::parse(found.symbol.as_str())
+                    SymbolFqdn::parse(found.symbol.as_str())
                         .map(|identity| identity.qualified_path().join("/"))
                 })
                 .transpose()?;

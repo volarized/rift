@@ -731,7 +731,7 @@ mod tests {
             .expect_err("an invalid owner must refuse before launching");
         assert_eq!(
             error.slug(),
-            rift_error::errors::core::symbol_identity_invalid::SLUG
+            rift_error::errors::core::symbol_fqdn_invalid::SLUG
         );
         assert!(!directory.path().join(".rift").exists());
         let mut spawns = StartSpawns::<StartupCapture>::default();
@@ -741,7 +741,7 @@ mod tests {
                 .expect_err("an invalid captured owner must retain the registered refusal");
             assert_eq!(
                 error.slug(),
-                rift_error::errors::core::symbol_identity_invalid::SLUG
+                rift_error::errors::core::symbol_fqdn_invalid::SLUG
             );
             assert_eq!(spawns.spawn_count, count);
         }

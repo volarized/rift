@@ -71,7 +71,7 @@ async fn test_collection_documentation_source_uses_smaller_configured_and_advert
     value["documentation"] = json!({
         "documentation_revision": "0123abcd", "truncated": false,
         "references": [{"reference": {"identity": "5".repeat(64), "block": "1".repeat(64),
-            "target": request.id, "evidence": "unique_name", "authored": "demo", "range": {"start": 1, "end": 5}},
+            "target": request.fqdn, "evidence": "unique_name", "authored": "demo", "range": {"start": 1, "end": 5}},
             "documentation": documentation, "excerpt": "guide"}]
     });
     let mut request = request;

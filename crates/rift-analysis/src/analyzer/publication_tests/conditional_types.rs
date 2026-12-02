@@ -108,7 +108,7 @@ fn assert_branch_properties(
         .objects
         .iter()
         .find(|row| row.name == alias && row.kind.0 == "type_alias")
-        .and_then(|row| row.id.as_ref())
+        .and_then(|row| row.fqdn.as_ref())
         .expect("checked alias owner");
     let mut identities = BTreeSet::new();
     for spelling in spellings {
@@ -123,7 +123,7 @@ fn assert_branch_properties(
             let object = found
                 .objects
                 .iter()
-                .find(|row| row.id.as_ref() == Some(&member.symbol))
+                .find(|row| row.fqdn.as_ref() == Some(&member.symbol))
                 .expect("placed property object");
             assert_eq!(object.container.as_ref(), Some(owner));
             assert_eq!(object.kind.0, "property");

@@ -67,7 +67,7 @@ impl AdmittedSources {
         &self,
         owner: &rift_protocol::identity::SymbolOwner,
         file: &SelectedFile<'_>,
-    ) -> Option<Arc<BTreeMap<String, rift_core::SymbolId>>> {
+    ) -> Option<Arc<BTreeMap<String, rift_protocol::identity::SymbolFqdn>>> {
         // An errorful document may need validation under the current syntax limits.
         if file.syntax.has_errors() || self.owner.as_ref() != Some(owner) {
             return None;

@@ -2,7 +2,7 @@
 
 use super::{
     BTreeMap, BTreeSet, ByteRange, FileScopes, LiteralOwners, Scope, ScopedIdentityAnchors,
-    SelectedFile, StaticBindingKind, StaticBodyMember, StaticCallee, SymbolId, SyntaxSymbol,
+    SelectedFile, StaticBindingKind, StaticBodyMember, StaticCallee, SymbolFqdn, SyntaxSymbol,
     local_group_identity, ordinary_private_property, private_variable_declaration,
 };
 
@@ -12,7 +12,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         repeated: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolId>,
+        anchors: &BTreeMap<String, SymbolFqdn>,
         placed: &mut ScopedIdentityAnchors,
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| {

@@ -1,5 +1,5 @@
 use super::{
-    ReadableSymbol, SymbolDeclarations, SymbolId, TextSourceFile, WorkspaceIndex,
+    ReadableSymbol, SymbolDeclarations, SymbolFqdn, TextSourceFile, WorkspaceIndex,
     WorkspaceSymbolView,
 };
 use get_size2::{GetSize, GetSizeTracker, StandardTracker};
@@ -90,7 +90,7 @@ impl GetSize for SymbolDeclarations {
         let (part, mut tracker) = map(&self.facts, tracker);
         bytes = bytes.saturating_add(part);
         bytes = bytes.saturating_add(rift_protocol::btree_material_bytes::<
-            SymbolId,
+            SymbolFqdn,
             Result<ReadableSymbol, rift_error::RiftError>,
         >(self.assembled.len()));
         for (identity, result) in &self.assembled {

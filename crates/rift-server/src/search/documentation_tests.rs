@@ -137,7 +137,10 @@ fn hit_identity(hit: &SearchHit) -> Option<String> {
         SearchHitTarget::Documentation { documentation } => {
             Some(documentation.block.identity.0.clone())
         }
-        SearchHitTarget::Symbol { symbol } => symbol.id.as_ref().map(|identity| identity.0.clone()),
+        SearchHitTarget::Symbol { symbol } => symbol
+            .fqdn
+            .as_ref()
+            .map(|identity| identity.as_str().to_owned()),
         SearchHitTarget::File { .. } => hit.path.as_ref().map(|path| path.0.clone()),
         SearchHitTarget::Commit { commit } => Some(commit.revision.0.clone()),
     }
@@ -337,7 +340,7 @@ fn documentation_include_reads_exact_reverse_references_and_is_optional() -> Tes
     assert_eq!(context.references.len(), 1);
     assert_eq!(
         Some(&context.references[0].reference.target),
-        result.hits[0].symbol.id.as_ref()
+        result.hits[0].symbol.fqdn.as_ref()
     );
     assert_eq!(
         context.references[0].excerpt.as_deref(),
@@ -521,7 +524,10 @@ async fn assert_document_question(
                         .expect("the hit retains its exact physical declaration range");
                     assert_eq!(symbol.name, declaration.name);
                     assert_eq!(
-                        symbol.id.as_ref().map(|id| id.0.as_str()),
+                        symbol
+                            .fqdn
+                            .as_ref()
+                            .map(rift_protocol::identity::SymbolFqdn::as_str),
                         Some(
                             crate::read::tests::local_identity(
                                 "markdown",

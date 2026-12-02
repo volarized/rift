@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::SymbolId;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::identity::SymbolOwner;
 use rift_syntax::{ByteRange, RustModulePath};
 
@@ -17,9 +17,9 @@ type Inventory<'a> = BTreeMap<&'a str, &'a SelectedFile<'a>>;
 /// One logical module projection of a single checked physical source.
 #[derive(Clone, Debug)]
 pub(crate) struct SharedRustModule {
-    module: SymbolId,
+    module: SymbolFqdn,
     provider_suffix: String,
-    anchors: BTreeMap<String, SymbolId>,
+    anchors: BTreeMap<String, SymbolFqdn>,
 }
 
 impl SharedRustModule {

@@ -144,7 +144,7 @@ fn declaration_bound_keeps_original_units_and_reports_incomplete_coverage() {
     let id = "rift://symbol/pypi/click/python/click/core";
     assert_eq!(result.objects.len(), 1);
     assert_eq!(
-        result.objects[0].id.as_ref().map(SymbolId::as_str),
+        result.objects[0].fqdn.as_ref().map(SymbolFqdn::as_str),
         Some(id)
     );
     assert_eq!(result.declarations.len(), 1);
@@ -206,18 +206,23 @@ fn same_module_keeps_implementation_and_stub_bindings_on_one_object() {
     assert_eq!(result.format_revision, PACKAGE_PUBLICATION_FORMAT_REVISION);
     assert_eq!(
         result.identity_format,
-        rift_protocol::identity::SYMBOL_IDENTITY_FORMAT_REVISION
+        rift_protocol::identity::SYMBOL_FQDN_FORMAT_REVISION
     );
     let objects = result
         .objects
         .iter()
-        .filter(|object| object.id.as_ref().is_some_and(|actual| actual.0 == id))
+        .filter(|object| {
+            object
+                .fqdn
+                .as_ref()
+                .is_some_and(|actual| actual.as_str() == id)
+        })
         .collect::<Vec<_>>();
     assert_eq!(objects.len(), 1);
     let bindings = result
         .declarations
         .iter()
-        .filter(|binding| binding.symbol.0 == id)
+        .filter(|binding| binding.symbol.as_str() == id)
         .collect::<Vec<_>>();
     assert_eq!(bindings.len(), 2);
     assert!(
@@ -265,7 +270,7 @@ fn unproved_namespace_keeps_object_facts_and_refuses_directory_binding() {
         .iter()
         .find(|object| object.name == "echo")
         .expect("retained facts");
-    assert!(object.id.is_none());
+    assert!(object.fqdn.is_none());
     assert!(!object.signatures.is_empty());
     assert!(
         object
@@ -299,7 +304,7 @@ fn malformed_and_omitted_declarations_cannot_prove_complete_coverage() {
                 .filter(|object| object.name == name)
                 .collect::<Vec<_>>();
             assert_eq!(objects.len(), 1);
-            assert!(objects[0].id.is_none());
+            assert!(objects[0].fqdn.is_none());
             assert_eq!(result.declarations.len(), 1);
             assert_eq!(
                 result.declarations[0].symbol.as_str(),
@@ -436,9 +441,9 @@ fn logical_runtime_object_keeps_released_physical_binding() {
         .iter()
         .find(|object| object.name == "open")
         .expect("logical object");
-    let id = object.id.as_ref().expect("established runtime identity");
+    let id = object.fqdn.as_ref().expect("established runtime identity");
     let parsed =
-        rift_protocol::identity::SymbolIdentity::parse(id.as_str()).expect("canonical identity");
+        rift_protocol::identity::SymbolFqdn::parse(id.as_str()).expect("canonical identity");
     assert!(parsed.matches_owner(&owner));
     assert_eq!(object.origin.runtime, Some(runtime));
     assert!(object.origin.package.is_none());
@@ -558,10 +563,10 @@ fn assert_archive_script_facts(publication: &PackagePublication, text: &str) {
         .iter()
         .find(|row| row.symbol.as_str().ends_with("#greet"))
         .expect("script declaration");
-    let identity = SymbolIdentity::parse(greet.symbol.as_str()).expect("file-based identity");
+    let identity = SymbolFqdn::parse(greet.symbol.as_str()).expect("file-based identity");
     assert_eq!(
         identity.path(),
-        &rift_protocol::identity::SymbolPath::file("bin/demo", vec!["greet".into()],)
+        rift_protocol::identity::SymbolPath::file("bin/demo", vec!["greet".into()],)
     );
     assert_eq!(
         greet.range.start,
@@ -637,7 +642,7 @@ fn a_selected_python_script_under_an_import_root_retains_its_written_path() {
                 .iter()
                 .find(|row| row.unit == unit.unit && row.symbol.as_str().ends_with(name))
                 .expect("written function declaration");
-            let identity = SymbolIdentity::parse(row.symbol.as_str()).expect("function identity");
+            let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("function identity");
             assert_eq!(
                 identity.path().specifier(),
                 if owner.starts_with("./") {

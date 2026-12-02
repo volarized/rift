@@ -27,7 +27,7 @@ pub use file_identity::{FileIdentity, FileStat, GitBlobId};
 pub use identity::{
     CompositionId, CompositionRevision, IndexRevision, ModelId, ModelRevision,
     ParsedSymbolIdentity, ProviderId, ProviderRevision, ProviderSymbolId, SourceResolverId,
-    SourceRevision, SourceUnitId, SymbolId, SymbolIdentityError, TreeRevision, WorkspaceId,
+    SourceRevision, SourceUnitId, SymbolIdentityError, TreeRevision, WorkspaceId,
     declaration_address, encode_path, parse_symbol_identity, symbol_identity,
 };
 pub use limits::{BudgetExhausted, LoopBudget};

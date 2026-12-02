@@ -502,6 +502,12 @@ error_namespace! {
         },
     }
 
+    digest_invalid {
+        message = "digest is not a complete lowercase SHA-256",
+        action = "supply the complete lowercase SHA-256 digest",
+        fields = {},
+    }
+
     identity_invalid {
         message = "identity is empty or contains a control character",
         action = "correct the reported field and resend the request",
@@ -660,8 +666,8 @@ error_namespace! {
         },
     }
 
-    symbol_identity_invalid {
-        message = "symbol identity is not canonical: {violation}",
+    symbol_fqdn_invalid {
+        message = "symbol FQDN is not canonical: {violation}",
         action = "supply a canonical rift://symbol/ address",
         fields = {
             violation: required(string),

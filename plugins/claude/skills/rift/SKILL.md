@@ -1,6 +1,6 @@
 ---
 name: rift
-description: "Use when preparing a workspace for Rift or reading code through Rift: check the map and configuration, search declarations and source text, read exact symbol IDs, and inspect facets."
+description: "Use when preparing a workspace for Rift or reading code through Rift: check the map and configuration, search declarations and source text, read exact symbol FQDNs, and inspect facets."
 ---
 
 # Rift
@@ -19,26 +19,26 @@ After creating a named profile, reconnect MCP to use its `local:name` scope. Pro
 | --- | --- |
 | The target is unknown. | `search` |
 | Every match of a regex in the project's text is needed. | `search` (with `:pattern` in `SERVICE :search`) |
-| The exact symbol ID is known. | `symbols` |
-| A package or runtime declaration is needed. | `search` (with `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol ID with `symbols`) |
-| A package version the project does not use, or a package it lacks, is needed. | `search` (with `:packages` and `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol ID with `symbols`, naming the hit's release as `revision`) |
-| The symbols that one known symbol calls, references, or is referenced by are needed. | `edges` (with `id`; each edge names its direction, `in` or `out`) |
-| The source and syntax structure of a symbol's declarations are needed. | `facets` (with `symbol`; send `page` with the same symbol and revision to continue) |
+| The exact symbol FQDN is known. | `symbols` |
+| A package or runtime declaration is needed. | `search` (with `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol FQDN with `symbols`) |
+| A package version the project does not use, or a package it lacks, is needed. | `search` (with `:packages` and `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol FQDN with `symbols`, naming the hit's release as `revision`) |
+| The symbols that one known symbol calls, references, or is referenced by are needed. | `edges` (with `fqdn`; each edge names its direction, `in` or `out`) |
+| The source and syntax structure of a symbol's declarations are needed. | `facets` (with `fqdn`. Send `page` with the same FQDN and revision to continue) |
 | The declarations that reference a symbol, its impact (what changes when it does), or a path between two symbols is needed. | `search` (with SPARQL property paths) |
 | The declarations two revisions, or a revision and the working tree, hold differently are needed. | `search` (with `:change` in `SERVICE :search`) |
 | The commit that made a change, found by its message, is needed. | `search` (with `:target "commit"` in `SERVICE :search`) |
 
 ## Search queries
 
-`search` takes required `query` text and optional `language`, default `sparql`. Replace `<symbol-id>` with a symbol ID returned by Rift.
+`search` takes required `query` text and optional `language`, default `sparql`. Replace `<symbol-fqdn>` with a symbol FQDN returned by Rift.
 
 - Name: `SELECT ?s {?s a :Symbol; :name "load_config"}`
-- Usages: `SELECT ?u {<symbol-id> :usages ?u}`
-- Locations: `SELECT * {<symbol-id> :usages/:range [:unit ?u; :start ?s; :end ?e]}`
-- Distinct callers: `SELECT DISTINCT ?s {?s :references <symbol-id>}`
-- Third-level callees: `SELECT ?s {<symbol-id> :calls/:calls/:calls ?s}`
+- Usages: `SELECT ?u {<symbol-fqdn> :usages ?u}`
+- Locations: `SELECT * {<symbol-fqdn> :usages/:range [:unit ?u; :start ?s; :end ?e]}`
+- Distinct callers: `SELECT DISTINCT ?s {?s :references <symbol-fqdn>}`
+- Third-level callees: `SELECT ?s {<symbol-fqdn> :calls/:calls/:calls ?s}`
 - Regex: `SELECT ?p {SERVICE :search {?h :pattern "TODO|FIXME"; :target "file"; :path ?p}}`
-- Count: `SELECT (COUNT(?u) AS ?n) {<symbol-id> :usages ?u}`
+- Count: `SELECT (COUNT(?u) AS ?n) {<symbol-fqdn> :usages ?u}`
 
 Pass `page` and `max_results` to read another page at the same `revision`. Read exact symbols and facets with the selected `revision`. Missing required facts return a typed unavailable outcome.
 

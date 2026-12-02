@@ -182,7 +182,7 @@ impl Layout {
                     && !self.moved_units.contains(shared.unit)
                     && shared.anchors.is_none_or(|(min, max)| {
                         changed_anchors
-                            .range::<&rift_core::SymbolId, _>(min..=max)
+                            .range::<&rift_protocol::identity::SymbolFqdn, _>(min..=max)
                             .next()
                             .is_none()
                     })
@@ -396,10 +396,7 @@ fn singleton(
     let row = provider
         .template(index)
         .expect("added ordinal from checked current publication");
-    let anchor = row
-        .identity_anchor()
-        .filter(|id| rift_protocol::identity::SymbolIdentity::parse(id.as_str()).is_ok())
-        .cloned();
+    let anchor = row.identity_anchor().cloned();
     let resolution = if anchor.is_some() {
         SymbolResolution::Established
     } else {

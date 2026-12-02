@@ -338,8 +338,8 @@ async fn repository_workspace_reads(
             .any(|hit| hit["name"]["value"] == name),
         "{search}"
     );
-    let symbol_id = workspace_client::captured_seed(client, name, "lib.rs").await?;
-    let syntax_elements = proxied_call(client, "facets", &json!({"symbol":symbol_id}))
+    let symbol_fqdn = workspace_client::captured_seed(client, name, "lib.rs").await?;
+    let syntax_elements = proxied_call(client, "facets", &json!({"fqdn":symbol_fqdn}))
         .await
         .map_err(|error| format!("kinds: {error:?}"))?;
     assert!(
@@ -1897,11 +1897,11 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
                 .filter(|id| id.ends_with("#total"))
         })
         .ok_or_else(|| format!("incoming references must reach total: {result}"))?;
-    let exact = proxied_call(&client, "symbols", &json!({"id":caller})).await?;
+    let exact = proxied_call(&client, "symbols", &json!({"fqdn":caller})).await?;
     let syntax_elements = proxied_call(
         &client,
         "facets",
-        &json!({"symbol":caller,"revision":exact["revision"]}),
+        &json!({"fqdn":caller,"revision":exact["revision"]}),
     )
     .await?;
     let declaration = &exact["declarations"][0];
@@ -1981,12 +1981,12 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
         .get(start..end)
         .ok_or("original syntax element range")?;
     assert_eq!(query::literal(syntax_element, "source")?, source);
-    let exact = proxied_call(&client, "symbols", &json!({"id":symbol})).await?;
-    assert_eq!(exact["symbol"]["id"], symbol);
+    let exact = proxied_call(&client, "symbols", &json!({"fqdn":symbol})).await?;
+    assert_eq!(exact["symbol"]["fqdn"], symbol);
     let syntax_elements = proxied_call(
         &client,
         "facets",
-        &json!({"symbol":symbol,"revision":exact["revision"]}),
+        &json!({"fqdn":symbol,"revision":exact["revision"]}),
     )
     .await?;
     assert_eq!(syntax_elements["declarations"][0]["source"]["text"], source);

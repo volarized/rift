@@ -50,7 +50,7 @@ fn row(
         SourceRange::new(start, start + 1).expect("range"),
     ));
     if let Some(anchor) = anchor {
-        row = row.identity_anchor(SymbolId::new(anchor).expect("identity"));
+        row = row.identity_anchor(SymbolFqdn::parse(anchor).expect("identity"));
     }
     if let Some(target) = target {
         row = row.edges(vec![ContributionEdge::new(
@@ -674,7 +674,7 @@ fn portable_unit_resolves_positive_ordinals_after_a_global_offset_change() {
     assert_eq!(a.symbol().as_str(), "first");
     assert_eq!(
         established,
-        NormalizedTarget::Symbol(SymbolId::new(ANCHOR).expect("identity"))
+        NormalizedTarget::Symbol(SymbolFqdn::parse(ANCHOR).expect("canonical FQDN"))
     );
     assert_eq!(binding.range().start(), 1);
     let (b, unresolved, _) = verified.positive(1).expect("bound unresolved");

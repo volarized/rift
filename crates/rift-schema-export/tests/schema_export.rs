@@ -109,10 +109,10 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
             "{source}"
         );
     }
-    let symbol_schema = &package_schema["$defs"]["SymbolId"];
+    let symbol_schema = &package_schema["$defs"]["SymbolFqdn"];
     assert!(
         symbol_schema.is_object(),
-        "the publication defines symbol IDs"
+        "the publication defines symbol FQDNs"
     );
     let symbol_validator = jsonschema::validator_for(symbol_schema)?;
     assert!(symbol_validator.is_valid(&serde_json::json!(
@@ -231,7 +231,7 @@ fn global_contract_write_restores_shared_models_and_keeps_route_examples() -> Te
     assert_eq!(generated["paths"], routes);
     assert_eq!(
         generated["components"]["schemas"]["FacetsParams"]["required"],
-        serde_json::json!(["symbol"])
+        serde_json::json!(["fqdn"])
     );
     Ok(())
 }

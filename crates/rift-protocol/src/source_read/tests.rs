@@ -118,7 +118,7 @@ fn position_results_keep_order_without_conflating_physical_and_logical_owner() {
         results: vec![
             DeclarationPositionResult::Found {
                 position: request.positions[0].clone(),
-                id: SymbolId::parse("rift://symbol/stdlib/cpython/python/pathlib#Path")
+                fqdn: SymbolFqdn::parse("rift://symbol/stdlib/cpython/python/pathlib#Path")
                     .expect("runtime symbol"),
                 kind: ExactKind("class".to_owned()),
                 revision: revision(RUNTIME_RELEASE),
@@ -158,7 +158,7 @@ fn position_results_keep_order_without_conflating_physical_and_logical_owner() {
     result.results.swap(0, 1);
     assert!(!result.is_valid_for(&request));
     result.results.swap(0, 1);
-    let legacy = json!({"outcome":"found","position":{"unit":PACKAGE,"revision":PACKAGE_RELEASE,"line":0,"character":0},"id":"rift://symbol/rust/src/lib.rs/beacon#","kind":"function","revision":PACKAGE_RELEASE});
+    let legacy = json!({"outcome":"found","position":{"unit":PACKAGE,"revision":PACKAGE_RELEASE,"line":0,"character":0},"fqdn":"rift://symbol/rust/src/lib.rs/beacon#","kind":"function","revision":PACKAGE_RELEASE});
     assert!(serde_json::from_value::<DeclarationPositionResult>(legacy).is_err());
     let viewed = json!({"outcome":"missing","position":{"unit":PACKAGE,"revision":PACKAGE_RELEASE,"line":0,"character":0},"view":{"id":"payload.signature","expires_at":"2026-10-10T03:00:00Z"}});
     assert!(serde_json::from_value::<DeclarationPositionResult>(viewed).is_err());

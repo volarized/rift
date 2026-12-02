@@ -26,7 +26,7 @@ use rift_index::{SymbolMatch, WorkspaceIndex};
 use rift_protocol::configuration::{HISTORY_REVISIONS_MAX, HistoryConfiguration, HistoryStrategy};
 use rift_protocol::read::{
     CO_CHANGE_COMMIT_DECLARATIONS_MAX, CommitAuthor, HistoryCommit, HistoryEdge,
-    ProjectPath as WireProjectPath, ReadWarning, RevisionId, SymbolHistory, SymbolId,
+    ProjectPath as WireProjectPath, ReadWarning, RevisionId, SymbolFqdn, SymbolHistory,
     SymbolVersionKind,
 };
 use rift_protocol::revision::Revision;
@@ -326,7 +326,7 @@ impl SymbolTimelines {
         &mut self,
         index: &WorkspaceIndex,
         bindings: &[SymbolMatch<'_>],
-        identity: SymbolId,
+        identity: SymbolFqdn,
     ) -> Result<SymbolHistory, RiftError> {
         let mut composed = BTreeSet::new();
         let mut merged = PathTimeline::complete();
@@ -355,7 +355,7 @@ impl SymbolTimelines {
         index: &WorkspaceIndex,
         provider: &dyn SyntaxProvider,
         matched: SymbolMatch<'_>,
-        identity: SymbolId,
+        identity: SymbolFqdn,
     ) -> Result<SymbolHistory, RiftError> {
         let timeline = self.path_timeline(provider, matched)?;
         self.answer(index, identity, timeline)
@@ -379,7 +379,7 @@ impl SymbolTimelines {
     fn answer(
         &self,
         index: &WorkspaceIndex,
-        identity: SymbolId,
+        identity: SymbolFqdn,
         timeline: PathTimeline,
     ) -> Result<SymbolHistory, RiftError> {
         let PathTimeline {
@@ -558,8 +558,8 @@ impl StoredTimelines {
         touched: &[StoredCommit],
         tally: &mut CoChangeTally,
     ) -> Result<(), RiftError> {
-        let mut bound: HashMap<DeclarationKey, Option<SymbolId>> = HashMap::new();
-        let mut resolve = |key: &DeclarationKey| -> Result<Option<SymbolId>, RiftError> {
+        let mut bound: HashMap<DeclarationKey, Option<SymbolFqdn>> = HashMap::new();
+        let mut resolve = |key: &DeclarationKey| -> Result<Option<SymbolFqdn>, RiftError> {
             if let Some(symbol) = bound.get(key) {
                 return Ok(symbol.clone());
             }
@@ -583,7 +583,7 @@ impl StoredTimelines {
 fn served_symbol(
     index: &WorkspaceIndex,
     key: &DeclarationKey,
-) -> Result<Option<SymbolId>, RiftError> {
+) -> Result<Option<SymbolFqdn>, RiftError> {
     let Ok(path) = ProjectPath::new(key.path.clone()) else {
         return Ok(None);
     };
@@ -608,9 +608,10 @@ fn served_symbol(
         return Ok(None);
     };
     let assembled = index.assembled_symbol(matched)?;
-    Ok(assembled
+    assembled
         .identity()
-        .map(|identity| SymbolId(identity.as_str().to_owned())))
+        .map(|identity| SymbolFqdn::parse(identity.as_str()))
+        .transpose()
 }
 
 /// The commit one held commit names, at the path the declaration lived at in it.
@@ -1224,10 +1225,10 @@ mod tests {
     fn timeline_identity(
         service: &ReadService,
         matched: rift_index::SymbolMatch<'_>,
-    ) -> TestResult<rift_protocol::read::SymbolId> {
+    ) -> TestResult<rift_protocol::read::SymbolFqdn> {
         let assembled = service.index().assembled_symbol(matched)?;
         let identity = assembled.identity().ok_or("fixture identity absent")?;
-        Ok(rift_protocol::read::SymbolId(identity.as_str().to_owned()))
+        Ok(SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN"))
     }
 
     /// Each edge as one line: its wire tag, its change, and the path its commit names, or
@@ -1633,7 +1634,7 @@ mod tests {
         )?;
         let matched = service.index().symbols("tick", 1)?[0];
         let mut request = ExactSymbolParams {
-            id: timeline_identity(&service, matched)?,
+            fqdn: timeline_identity(&service, matched)?,
             registry: None,
             include: rift_protocol::read::SymbolInclude {
                 history: true,
@@ -1655,7 +1656,9 @@ mod tests {
             ["changed_in body_changed lib.rs", "introduced_in lib.rs"]
         );
         assert!(history.complete);
-        request.id = rift_protocol::read::SymbolId("rift://symbol/local/rust/beacon#absent".into());
+        request.fqdn =
+            rift_protocol::read::SymbolFqdn::parse("rift://symbol/local/rust/beacon#absent")
+                .expect("canonical symbol FQDN");
         assert!(
             matches!(
                 service.exact_symbol(&request, true)?,
@@ -1678,7 +1681,7 @@ mod tests {
         service.attach_history_store(&stored);
         let matched = service.index().symbols("beacon_one", 1)?[0];
         let request = ExactSymbolParams {
-            id: timeline_identity(&service, matched)?,
+            fqdn: timeline_identity(&service, matched)?,
             registry: None,
             include: rift_protocol::read::SymbolInclude {
                 history: true,

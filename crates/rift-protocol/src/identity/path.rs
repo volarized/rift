@@ -1,8 +1,7 @@
 use rift_error::RiftError;
 
 use super::{
-    SYMBOL_ID_BYTES_MAX, SymbolIdentityViolation, decode_component, encode_component,
-    valid_component,
+    SYMBOL_FQDN_BYTES_MAX, SymbolFqdnViolation, decode_component, encode_component, valid_component,
 };
 
 const FILE_NAMESPACE: &str = "@file";
@@ -125,8 +124,8 @@ impl SymbolPath {
     }
 
     pub(super) fn parse(path: &str) -> Result<Self, RiftError> {
-        if path.len() > SYMBOL_ID_BYTES_MAX {
-            return Err(SymbolIdentityViolation::Length.into());
+        if path.len() > SYMBOL_FQDN_BYTES_MAX {
+            return Err(SymbolFqdnViolation::Length.into());
         }
         let (namespace, fragment) = path
             .split_once('#')
@@ -153,7 +152,7 @@ impl SymbolPath {
             file,
         };
         if parsed.wire()? != path {
-            return Err(SymbolIdentityViolation::Noncanonical.into());
+            return Err(SymbolFqdnViolation::Noncanonical.into());
         }
         Ok(parsed)
     }
@@ -162,7 +161,7 @@ impl SymbolPath {
         let (first, namespace_tail) = self
             .namespace()
             .split_first()
-            .ok_or(SymbolIdentityViolation::QualifiedPath)?;
+            .ok_or(SymbolFqdnViolation::QualifiedPath)?;
         let prefix = if self.file { FILE_NAMESPACE_PREFIX } else { "" };
         let input_bytes = namespace_tail
             .iter()
@@ -170,8 +169,8 @@ impl SymbolPath {
             .try_fold(prefix.len().saturating_add(first.len()), |bytes, part| {
                 bytes.checked_add(1)?.checked_add(part.len())
             })
-            .filter(|bytes| *bytes <= SYMBOL_ID_BYTES_MAX)
-            .ok_or(SymbolIdentityViolation::Length)?;
+            .filter(|bytes| *bytes <= SYMBOL_FQDN_BYTES_MAX)
+            .ok_or(SymbolFqdnViolation::Length)?;
         if self.components.iter().any(|part| !valid_component(part))
             || (self.file
                 && self
@@ -179,7 +178,7 @@ impl SymbolPath {
                     .iter()
                     .any(|part| part.contains(['/', '\\'])))
         {
-            return Err(SymbolIdentityViolation::QualifiedPath.into());
+            return Err(SymbolFqdnViolation::QualifiedPath.into());
         }
 
         let mut wire = String::with_capacity(input_bytes);
@@ -197,8 +196,8 @@ impl SymbolPath {
                 delimiter = '/';
             }
         }
-        if wire.len() > SYMBOL_ID_BYTES_MAX {
-            return Err(SymbolIdentityViolation::Length.into());
+        if wire.len() > SYMBOL_FQDN_BYTES_MAX {
+            return Err(SymbolFqdnViolation::Length.into());
         }
         Ok(wire)
     }
@@ -256,9 +255,9 @@ mod tests {
             assert!(SymbolPath::parse(invalid).is_err(), "{invalid}");
         }
         assert!(SymbolPath::module(Vec::new()).wire().is_err());
-        assert!(SymbolPath::parse(&"a".repeat(SYMBOL_ID_BYTES_MAX + 1)).is_err());
+        assert!(SymbolPath::parse(&"a".repeat(SYMBOL_FQDN_BYTES_MAX + 1)).is_err());
         assert!(
-            SymbolPath::module(vec!["é".repeat(SYMBOL_ID_BYTES_MAX / 3)])
+            SymbolPath::module(vec!["é".repeat(SYMBOL_FQDN_BYTES_MAX / 3)])
                 .wire()
                 .is_err()
         );

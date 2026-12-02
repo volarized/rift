@@ -741,7 +741,7 @@ fn direct_incoming(hit: &Value, seed: &str) -> TestResult<Value> {
     let hop = &path[0];
     assert_eq!(hop["direction"], "in", "{hit}");
     assert_eq!(
-        hop["edge"]["from"], hit["hit"]["symbol"]["id"],
+        hop["edge"]["from"], hit["hit"]["symbol"]["fqdn"],
         "the reached declaration holds the reference: {hit}"
     );
     assert_eq!(hop["edge"]["to"], seed, "{hit}");
@@ -854,16 +854,16 @@ async fn live_seed(
     });
     let hit = exact.next().ok_or("captured seed declaration")?;
     assert!(exact.next().is_none(), "one exact fixture seed: {answer}");
-    let identity = hit["hit"]["symbol"]["id"]
+    let identity = hit["hit"]["symbol"]["fqdn"]
         .as_str()
         .ok_or("captured seed has an established identity")?;
-    let parsed = rift_protocol::identity::SymbolIdentity::parse(identity)?;
+    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
     assert_eq!(
         parsed.owner(),
-        &rift_protocol::identity::SymbolOwner::Local,
+        rift_protocol::identity::SymbolOwner::Local,
         "fixture owner: {answer}"
     );
-    assert_eq!(parsed.wire_identity(), identity);
+    assert_eq!(parsed.as_str(), identity);
     Ok(identity.to_owned())
 }
 
@@ -2060,13 +2060,13 @@ async fn read_dependency_hit(
 ) -> TestResult {
     let symbol = call_retrying_acceptance(
         client,
-        tool_request("symbols", &json!({"id":hit["hit"]["symbol"]["id"]})),
+        tool_request("symbols", &json!({"fqdn":hit["hit"]["symbol"]["fqdn"]})),
     )
     .await?;
     let symbol = &symbol["symbols"][0];
     assert!(symbol.get("outcome").is_none(), "{symbol}");
     assert_eq!(
-        symbol["symbol"]["id"], hit["hit"]["symbol"]["id"],
+        symbol["symbol"]["fqdn"], hit["hit"]["symbol"]["fqdn"],
         "{symbol}"
     );
     let declaration = &symbol["declarations"][0];
@@ -2117,7 +2117,7 @@ async fn search_traversal_outgoing_names_a_standard_library_callee_by_its_global
     );
     let len = callee_hit(&counted, "len")?;
     let id = global_api::named_identity(&global_api::NAMED_POSITIONS[0]);
-    assert_eq!(len["hit"]["symbol"]["id"], json!(id), "{len}");
+    assert_eq!(len["hit"]["symbol"]["fqdn"], json!(id), "{len}");
     assert_eq!(len["hit"]["symbol"]["kind"], json!("function"), "{len}");
     assert_eq!(
         len["hit"]["symbol"]["origin"],
@@ -2161,7 +2161,7 @@ async fn search_traversal_outgoing_names_a_standard_library_callee_by_its_global
         .into_iter()
         .filter(|request| request.uri.ends_with("/facets"))
         .filter_map(|request| request.body)
-        .filter(|body| body["symbol"] == json!(runtime_id))
+        .filter(|body| body["fqdn"] == json!(runtime_id))
         .collect();
     assert_eq!(
         stub_requests.len(),
@@ -2239,7 +2239,7 @@ async fn search_traversal_outgoing_names_a_dependency_callee_and_counts_one_answ
     let greet = callee_hit(&hello, "greet")?;
     read_dependency_hit(&client, &greet).await?;
     assert_eq!(
-        greet["hit"]["symbol"]["id"],
+        greet["hit"]["symbol"]["fqdn"],
         json!(global_api::named_identity(&global_api::NAMED_POSITIONS[1])),
         "{greet}"
     );
@@ -2345,7 +2345,7 @@ async fn search_traversal_outgoing_names_a_callee_installed_after_the_first_walk
     assert_eq!(symbol_names(&second), ["greet"], "{second}");
     let greet = callee_hit(&second, "greet")?;
     assert_eq!(
-        greet["hit"]["symbol"]["id"],
+        greet["hit"]["symbol"]["fqdn"],
         json!(global_api::named_identity(&global_api::NAMED_POSITIONS[1])),
         "{greet}"
     );
@@ -2581,7 +2581,7 @@ async fn search_traversal_outgoing_asks_a_utf16_engines_dependency_callee_in_utf
     assert_eq!(symbol_names(&hello), ["greet"], "{hello}");
     let greet = callee_hit(&hello, "greet")?;
     assert_eq!(
-        greet["hit"]["symbol"]["id"],
+        greet["hit"]["symbol"]["fqdn"],
         json!(global_api::named_identity(&global_api::NAMED_POSITIONS[1])),
         "{greet}"
     );

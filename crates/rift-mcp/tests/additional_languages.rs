@@ -1,7 +1,7 @@
 //! Additional source languages reach workspace reads with original source bytes.
 
-#[path = "symbol_ids/mod.rs"]
-mod symbol_ids;
+#[path = "symbol_fqdns/mod.rs"]
+mod symbol_fqdns;
 use crate::workspace_client;
 
 use serde_json::{Value, json};
@@ -174,7 +174,7 @@ async fn assert_workspace_symbol(client: &Client, case: &SourceCase, name: &str)
     let hit = matching[0];
     let symbol = &hit["hit"]["symbol"];
     assert!(
-        symbol["id"].is_null(),
+        symbol["fqdn"].is_null(),
         "fixture has no captured namespace context: {hit}"
     );
     assert_eq!(symbol["language"], case.language, "{hit}");
@@ -198,7 +198,7 @@ async fn assert_workspace_symbol(client: &Client, case: &SourceCase, name: &str)
         results.iter().any(|result| {
             result["path"] == case.path
                 && result["hit"]["symbol"]["name"] == name
-                && result["hit"]["symbol"]["id"] == symbol["id"]
+                && result["hit"]["symbol"]["fqdn"] == symbol["fqdn"]
                 && result["range"] == hit["range"]
         }),
         "{name} declaration missing from search: {search}"
@@ -235,7 +235,7 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
     let symbol = "rift://symbol/local/javascript/beacon#open";
     let default = call_retrying_acceptance(
         &client,
-        tool_request("facets", &json!({"symbol":symbol,"max_results":4})),
+        tool_request("facets", &json!({"fqdn":symbol,"max_results":4})),
     )
     .await?;
     let default = default["symbols"][0].clone();
@@ -244,7 +244,7 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
         &client,
         tool_request(
             "facets",
-            &json!({"symbol":symbol, "page":2,"max_results":4,"revision":revision}),
+            &json!({"fqdn":symbol, "page":2,"max_results":4,"revision":revision}),
         ),
     )
     .await?;
@@ -270,7 +270,7 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
     let refused = client
         .call_tool(tool_request(
             "facets",
-            &json!({"symbol":symbol, "page":2,"max_results":4,"revision":revision, "syntax":true}),
+            &json!({"fqdn":symbol, "page":2,"max_results":4,"revision":revision, "syntax":true}),
         ))
         .await?;
     assert_eq!(refused.is_error, Some(true), "{refused:?}");

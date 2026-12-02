@@ -37,7 +37,7 @@ pub(super) fn hit(lines: &mut Lines<'_>, hit: &SymbolLookupHit) -> Result<(), Te
     lines.head(&described.declaration)?;
     lines.line(0, &location(path.as_ref(), unit.as_ref(), Some(*line)))?;
     match described.id {
-        Some(id) => lines.line(0, &id.0)?,
+        Some(id) => lines.line(0, id.as_str())?,
         None => lines.line(0, &format!("{}..{}", range.start, range.end))?,
     }
     lines.line(0, described.facts.as_str())?;
@@ -261,13 +261,13 @@ pub(super) fn canonical(
             if !symbol_not_found.alternatives.is_empty() {
                 out.raw_line(0, "Here are some closest matches:")?;
                 for candidate in &symbol_not_found.alternatives {
-                    out.raw_line(0, &format!("- {}", candidate.id.as_str()))?;
+                    out.raw_line(0, &format!("- {}", candidate.fqdn.as_str()))?;
                 }
             }
             Ok(())
         }
         SymbolResult::Unavailable {
-            id,
+            fqdn: id,
             revision,
             reason,
             ..
@@ -286,7 +286,7 @@ fn found_symbol(
 ) -> Result<(), TextError> {
     let id = found
         .symbol
-        .id
+        .fqdn
         .as_ref()
         .ok_or(TextError::Unsupported("exact symbol without an identity"))?;
     out.raw_line(0, id.as_str())?;
@@ -369,11 +369,13 @@ pub(super) fn edges(
     use rift_protocol::mcp_edges::SymbolEdges;
 
     match symbol {
-        SymbolEdges::Found { .. } => out.raw_line(0, symbol.id().as_str())?,
-        SymbolEdges::Missing { id, .. } => {
+        SymbolEdges::Found { .. } => out.raw_line(0, symbol.fqdn().as_str())?,
+        SymbolEdges::Missing { fqdn: id, .. } => {
             out.raw_line(0, &format!("symbol not found: {}", id.as_str()))?;
         }
-        SymbolEdges::Unavailable { id, reason, .. } => {
+        SymbolEdges::Unavailable {
+            fqdn: id, reason, ..
+        } => {
             out.raw_line(0, &super::unavailable::line(*reason))?;
             out.raw_line(0, id.as_str())?;
         }

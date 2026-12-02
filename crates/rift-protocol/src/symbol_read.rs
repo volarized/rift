@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     documentation::DocumentationContext,
-    identity::{Registry, SymbolIdentity},
+    identity::{Registry, SymbolFqdn},
     read::{
-        PAGE_LIMIT_MAX, ProjectPath, ReadWarning, SourceUnitId, Symbol, SymbolHistory, SymbolId,
+        PAGE_LIMIT_MAX, ProjectPath, ReadWarning, SourceUnitId, Symbol, SymbolHistory,
         SymbolInclude, SymbolOrigin, TextRange,
     },
     revision::Revision,
@@ -117,7 +117,7 @@ pub struct CapturedView {
 #[schemars(extend("rift:since" = "v0.0.4"))]
 #[schemars(extend("examples" = [
     {
-        "id": "rift://symbol/local/rust/app/parser#parse",
+        "fqdn": "rift://symbol/local/rust/app/parser#parse",
         "include": {
             "documentation": true
         }
@@ -125,19 +125,17 @@ pub struct CapturedView {
 ]))]
 pub struct ExactSymbolParams {
     /// Canonical symbol address.
-    #[serde(deserialize_with = "deserialize_symbol_id")]
-    #[schemars(with = "crate::identity::SymbolIdentity")]
-    pub id: SymbolId,
+    pub fqdn: SymbolFqdn,
     /// Selects the defining registry of a package symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<Registry>,
     /// Requested projections. Omitted requests none. A declaration's source is read by
-    /// `facets` with `symbol`.
+    /// `facets` with `fqdn`.
     #[serde(default, skip_serializing_if = "SymbolInclude::is_empty")]
     pub include: SymbolInclude,
     /// The revision to read. A git revision reads that commit of a project, a tree
     /// revision reads the served working tree, and a release revision selects the release
-    /// of a package or runtime `id`'s owner. Omitted reads the served working tree, or for
+    /// of a package or runtime `fqdn`'s owner. Omitted reads the served working tree, or for
     /// a package the version the workspace's dependencies pin, else the newest collected
     /// release. The server refuses a tree revision once the index serves another tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,12 +157,12 @@ pub struct ExactSymbolParams {
 #[schemars(extend("rift:since" = "v0.0.109"))]
 #[schemars(extend("examples" = [
     {
-        "id": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+        "fqdn": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
         "registry": "crates.io",
         "revision": "rift://revision/cargo/crates.io/itoa@1.0.18"
     },
     {
-        "id": [
+        "fqdn": [
             "rift://symbol/cargo/itoa/rust/itoa#Buffer",
             "rift://symbol/cargo/itoa/rust/itoa#Integer"
         ],
@@ -175,14 +173,14 @@ pub struct ExactSymbolParams {
 pub struct ExactSymbolsParams {
     /// Canonical symbol address, or a list of distinct addresses. The answer holds one entry
     /// per address, in request order.
-    pub id: SymbolIds,
+    pub fqdn: SymbolFqdns,
     /// Selects the defining registry of each package symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<Registry>,
     /// Requested projections. Omitted requests none.
     #[serde(default, skip_serializing_if = "SymbolInclude::is_empty")]
     pub include: SymbolInclude,
-    /// The release to read, of the owner of every `id`. Omitted reads each symbol at the newest
+    /// The release to read, of the owner of every `fqdn`. Omitted reads each symbol at the newest
     /// collected release of its owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
@@ -197,11 +195,11 @@ pub struct ExactSymbolsParams {
 }
 
 impl ExactSymbolsParams {
-    /// The read of the one symbol `id` of this request.
+    /// The read of the one symbol `fqdn` of this request.
     #[must_use]
-    pub fn exact(&self, id: &SymbolId) -> ExactSymbolParams {
+    pub fn exact(&self, fqdn: &SymbolFqdn) -> ExactSymbolParams {
         ExactSymbolParams {
-            id: id.clone(),
+            fqdn: fqdn.clone(),
             registry: self.registry.clone(),
             include: self.include,
             revision: self.revision.clone(),
@@ -214,7 +212,7 @@ impl ExactSymbolsParams {
 impl From<ExactSymbolParams> for ExactSymbolsParams {
     fn from(request: ExactSymbolParams) -> Self {
         Self {
-            id: SymbolIds::one(request.id),
+            fqdn: SymbolFqdns::one(request.fqdn),
             registry: request.registry,
             include: request.include,
             revision: request.revision,
@@ -229,100 +227,92 @@ impl From<ExactSymbolParams> for ExactSymbolsParams {
 #[serde(deny_unknown_fields)]
 pub struct ExactSymbolsResult {
     /// The answer for each requested address, in request order.
-    #[schemars(length(min = 1, max = SYMBOL_IDS_MAX))]
+    #[schemars(length(min = 1, max = SYMBOL_FQDNS_MAX))]
     pub symbols: Vec<ExactSymbolResult>,
 }
 
-pub(crate) fn deserialize_symbol_id<'de, D>(deserializer: D) -> Result<SymbolId, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = String::deserialize(deserializer)?;
-    SymbolId::parse(&value).map_err(serde::de::Error::custom)
-}
+/// Most symbol FQDNs one request names.
+pub const SYMBOL_FQDNS_MAX: usize = 100;
 
-/// Most symbol IDs one request names.
-pub const SYMBOL_IDS_MAX: usize = 100;
-
-/// Why a list of symbol IDs is refused.
+/// Why a list of symbol FQDNs is refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SymbolIdsViolation {
-    /// The list names no symbol ID.
+pub enum SymbolFqdnsViolation {
+    /// The list names no symbol FQDN.
     Empty,
-    /// The list names more than [`SYMBOL_IDS_MAX`] symbol IDs.
+    /// The list names more than [`SYMBOL_FQDNS_MAX`] symbol FQDNs.
     TooMany,
-    /// The list names one symbol ID twice.
+    /// The list names one symbol FQDN twice.
     Repeated,
 }
 
-impl std::fmt::Display for SymbolIdsViolation {
+impl std::fmt::Display for SymbolFqdnsViolation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Empty => formatter.write_str("a symbol list names at least one symbol ID"),
+            Self::Empty => formatter.write_str("a symbol list names at least one symbol FQDN"),
             Self::TooMany => write!(
                 formatter,
-                "a symbol list names at most {SYMBOL_IDS_MAX} symbol IDs"
+                "a symbol list names at most {SYMBOL_FQDNS_MAX} symbol FQDNs"
             ),
-            Self::Repeated => formatter.write_str("a symbol list names each symbol ID once"),
+            Self::Repeated => formatter.write_str("a symbol list names each symbol FQDN once"),
         }
     }
 }
 
-impl std::error::Error for SymbolIdsViolation {}
+impl std::error::Error for SymbolFqdnsViolation {}
 
-/// One symbol ID or a list of distinct symbol IDs, at most [`SYMBOL_IDS_MAX`]. A single ID
-/// and a one-element list name the same request; it serializes as the single ID.
+/// One symbol FQDN or a list of distinct symbol FQDNs, at most [`SYMBOL_FQDNS_MAX`]. A single FQDN
+/// and a one-element list name the same request; it serializes as the single FQDN.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SymbolIds(Vec<SymbolId>);
+pub struct SymbolFqdns(Vec<SymbolFqdn>);
 
-impl SymbolIds {
+impl SymbolFqdns {
     /// Selects one symbol.
     #[must_use]
-    pub fn one(id: SymbolId) -> Self {
-        Self(vec![id])
+    pub fn one(fqdn: SymbolFqdn) -> Self {
+        Self(vec![fqdn])
     }
 
-    /// Selects every ID of `ids`, in order.
+    /// Selects every FQDN of `fqdns`, in order.
     ///
     /// # Errors
     ///
-    /// Returns the [`SymbolIdsViolation`] `ids` breaks.
-    pub fn new(ids: Vec<SymbolId>) -> Result<Self, SymbolIdsViolation> {
-        if ids.is_empty() {
-            return Err(SymbolIdsViolation::Empty);
+    /// Returns the [`SymbolFqdnsViolation`] `fqdns` breaks.
+    pub fn new(fqdns: Vec<SymbolFqdn>) -> Result<Self, SymbolFqdnsViolation> {
+        if fqdns.is_empty() {
+            return Err(SymbolFqdnsViolation::Empty);
         }
-        if ids.len() > SYMBOL_IDS_MAX {
-            return Err(SymbolIdsViolation::TooMany);
+        if fqdns.len() > SYMBOL_FQDNS_MAX {
+            return Err(SymbolFqdnsViolation::TooMany);
         }
-        let distinct = ids.iter().collect::<std::collections::BTreeSet<_>>();
-        if distinct.len() != ids.len() {
-            return Err(SymbolIdsViolation::Repeated);
+        let distinct = fqdns.iter().collect::<std::collections::BTreeSet<_>>();
+        if distinct.len() != fqdns.len() {
+            return Err(SymbolFqdnsViolation::Repeated);
         }
-        Ok(Self(ids))
+        Ok(Self(fqdns))
     }
 
-    /// The selected IDs in request order.
+    /// The selected FQDNs in request order.
     #[must_use]
-    pub fn as_slice(&self) -> &[SymbolId] {
+    pub fn as_slice(&self) -> &[SymbolFqdn] {
         &self.0
     }
 
-    /// The selected IDs in request order.
-    pub fn iter(&self) -> std::slice::Iter<'_, SymbolId> {
+    /// The selected FQDNs in request order.
+    pub fn iter(&self) -> std::slice::Iter<'_, SymbolFqdn> {
         self.0.iter()
     }
 }
 
-impl<'a> IntoIterator for &'a SymbolIds {
-    type Item = &'a SymbolId;
-    type IntoIter = std::slice::Iter<'a, SymbolId>;
+impl<'a> IntoIterator for &'a SymbolFqdns {
+    type Item = &'a SymbolFqdn;
+    type IntoIter = std::slice::Iter<'a, SymbolFqdn>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.iter()
     }
 }
 
-impl Serialize for SymbolIds {
+impl Serialize for SymbolFqdns {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0.as_slice() {
             [one] => one.serialize(serializer),
@@ -331,79 +321,83 @@ impl Serialize for SymbolIds {
     }
 }
 
-/// One canonical symbol ID inside a list.
-struct ListedSymbolId(SymbolId);
+/// One canonical symbol FQDN inside a list.
+struct ListedSymbolFqdn(SymbolFqdn);
 
-impl<'de> Deserialize<'de> for ListedSymbolId {
+impl<'de> Deserialize<'de> for ListedSymbolFqdn {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Visitor;
         impl serde::de::Visitor<'_> for Visitor {
-            type Value = ListedSymbolId;
+            type Value = ListedSymbolFqdn;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a symbol ID")
+                formatter.write_str("a symbol FQDN")
             }
 
-            fn visit_str<E: serde::de::Error>(self, id: &str) -> Result<ListedSymbolId, E> {
-                SymbolId::parse(id).map(ListedSymbolId).map_err(E::custom)
+            fn visit_str<E: serde::de::Error>(self, fqdn: &str) -> Result<ListedSymbolFqdn, E> {
+                SymbolFqdn::parse(fqdn)
+                    .map(ListedSymbolFqdn)
+                    .map_err(E::custom)
             }
         }
         deserializer.deserialize_str(Visitor)
     }
 }
 
-impl<'de> Deserialize<'de> for SymbolIds {
+impl<'de> Deserialize<'de> for SymbolFqdns {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Visitor;
         impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = SymbolIds;
+            type Value = SymbolFqdns;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a symbol ID or a list of distinct symbol IDs")
+                formatter.write_str("a symbol FQDN or a list of distinct symbol FQDNs")
             }
 
-            fn visit_str<E: serde::de::Error>(self, id: &str) -> Result<SymbolIds, E> {
-                SymbolId::parse(id).map(SymbolIds::one).map_err(E::custom)
+            fn visit_str<E: serde::de::Error>(self, fqdn: &str) -> Result<SymbolFqdns, E> {
+                SymbolFqdn::parse(fqdn)
+                    .map(SymbolFqdns::one)
+                    .map_err(E::custom)
             }
 
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut listed: A,
-            ) -> Result<SymbolIds, A::Error> {
-                let mut ids = Vec::new();
-                while let Some(ListedSymbolId(id)) = listed.next_element()? {
-                    if ids.len() == SYMBOL_IDS_MAX {
-                        return Err(serde::de::Error::custom(SymbolIdsViolation::TooMany));
+            ) -> Result<SymbolFqdns, A::Error> {
+                let mut fqdns = Vec::new();
+                while let Some(ListedSymbolFqdn(fqdn)) = listed.next_element()? {
+                    if fqdns.len() == SYMBOL_FQDNS_MAX {
+                        return Err(serde::de::Error::custom(SymbolFqdnsViolation::TooMany));
                     }
-                    ids.push(id);
+                    fqdns.push(fqdn);
                 }
-                SymbolIds::new(ids).map_err(serde::de::Error::custom)
+                SymbolFqdns::new(fqdns).map_err(serde::de::Error::custom)
             }
         }
         deserializer.deserialize_any(Visitor)
     }
 }
 
-impl JsonSchema for SymbolIds {
+impl JsonSchema for SymbolFqdns {
     fn inline_schema() -> bool {
         true
     }
 
     fn schema_name() -> std::borrow::Cow<'static, str> {
-        "SymbolIds".into()
+        "SymbolFqdns".into()
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let id = generator.subschema_for::<SymbolIdentity>();
+        let fqdn = generator.subschema_for::<SymbolFqdn>();
         schemars::json_schema!({
             "oneOf": [
-                id,
+                fqdn,
                 {
                     "type": "array",
                     "minItems": 1,
-                    "maxItems": SYMBOL_IDS_MAX,
+                    "maxItems": SYMBOL_FQDNS_MAX,
                     "uniqueItems": true,
-                    "items": id
+                    "items": fqdn
                 }
             ]
         })
@@ -489,9 +483,7 @@ pub enum SymbolMatchContext {
 #[serde(deny_unknown_fields)]
 pub struct SymbolAlternative {
     /// The candidate's actual canonical identity, including its exact owner and version.
-    #[serde(deserialize_with = "deserialize_symbol_id")]
-    #[schemars(with = "crate::identity::SymbolIdentity")]
-    pub id: SymbolId,
+    pub fqdn: SymbolFqdn,
     /// Defining registry of a package alternative.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<crate::identity::Registry>,
@@ -507,9 +499,7 @@ pub struct SymbolAlternative {
 #[serde(deny_unknown_fields)]
 pub struct SymbolNotFound {
     /// The valid exact identity requested by the caller.
-    #[serde(deserialize_with = "deserialize_symbol_id")]
-    #[schemars(with = "crate::identity::SymbolIdentity")]
-    pub id: SymbolId,
+    pub fqdn: SymbolFqdn,
     /// Actual structural candidates, never substitutions for the requested object.
     #[schemars(length(max = 3))]
     pub alternatives: Vec<SymbolAlternative>,
@@ -545,14 +535,14 @@ pub enum SymbolUnavailableReason {
 #[schemars(extend("examples" = [
     {
         "outcome": "unavailable",
-        "id": "rift://symbol/local/rust/app/parser#parse",
+        "fqdn": "rift://symbol/local/rust/app/parser#parse",
         "reason": "insufficient_coverage"
     }
 ]))]
 pub enum ExactSymbolResult {
     /// The exact identity was established, even when it has no source declarations.
     Found {
-        /// One logical symbol. Its established `id` is required by read validation.
+        /// One logical symbol. Its established `fqdn` is required by read validation.
         symbol: Box<Symbol>,
         /// The revision this answer was read at: a commit, a release, or a working tree.
         revision: Revision,
@@ -584,9 +574,7 @@ pub enum ExactSymbolResult {
     /// The exact selection cannot establish presence or absence.
     Unavailable {
         /// The requested exact canonical identity.
-        #[serde(deserialize_with = "deserialize_symbol_id")]
-        #[schemars(with = "crate::identity::SymbolIdentity")]
-        id: SymbolId,
+        fqdn: SymbolFqdn,
         /// The revision the read selected, when it established one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<Revision>,
@@ -612,23 +600,20 @@ impl ExactSymbolResult {
     /// Checks exact identity, revision, declaration associations, and the attached history at a
     /// serving boundary.
     #[must_use]
-    pub fn is_valid_for(&self, requested: &SymbolId) -> bool {
+    pub fn is_valid_for(&self, requested: &SymbolFqdn) -> bool {
         self.is_valid_for_selection(requested, None)
     }
 
     /// Checks an exact answer against its requested address and defining registry.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &ExactSymbolParams) -> bool {
-        self.is_valid_for_selection(&request.id, request.registry.as_ref())
+        self.is_valid_for_selection(&request.fqdn, request.registry.as_ref())
     }
 
-    fn is_valid_for_selection(&self, requested: &SymbolId, registry: Option<&Registry>) -> bool {
-        let Ok(identity) = SymbolIdentity::parse(requested.as_str()) else {
-            return false;
-        };
+    fn is_valid_for_selection(&self, requested: &SymbolFqdn, registry: Option<&Registry>) -> bool {
         let answered = self
             .revision()
-            .is_none_or(|revision| revision.answers_for_symbol(&identity, registry));
+            .is_none_or(|revision| revision.answers_for_symbol(requested, registry));
         answered
             && match self {
                 Self::Found {
@@ -637,11 +622,11 @@ impl ExactSymbolResult {
                     history,
                     ..
                 } => {
-                    symbol.id.as_ref() == Some(requested)
+                    symbol.fqdn.as_ref() == Some(requested)
                         && history
                             .as_ref()
                             .is_none_or(|history| history.is_valid_for(requested))
-                        && identity.language() == &symbol.language
+                        && requested.language() == symbol.language
                         && u64::try_from(declarations.len())
                             .is_ok_and(|length| length <= PAGE_LIMIT_MAX)
                         && declarations
@@ -651,17 +636,9 @@ impl ExactSymbolResult {
                 Self::Missing {
                     symbol_not_found, ..
                 } => {
-                    symbol_not_found.id == *requested
-                        && SymbolId::parse(requested.as_str()).is_ok()
-                        && symbol_not_found.alternatives.len() <= 3
-                        && symbol_not_found
-                            .alternatives
-                            .iter()
-                            .all(|candidate| SymbolId::parse(candidate.id.as_str()).is_ok())
+                    symbol_not_found.fqdn == *requested && symbol_not_found.alternatives.len() <= 3
                 }
-                Self::Unavailable { id, .. } => {
-                    id == requested && SymbolId::parse(id.as_str()).is_ok()
-                }
+                Self::Unavailable { fqdn, .. } => fqdn == requested,
             }
     }
 }

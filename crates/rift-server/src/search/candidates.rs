@@ -296,7 +296,7 @@ mod tests {
         let SearchHitTarget::Symbol { symbol } = &row.hit.hit else {
             panic!("the physical symbol remains a symbol");
         };
-        assert_eq!(symbol.id, None);
+        assert_eq!(symbol.fqdn, None);
     }
 
     #[test]

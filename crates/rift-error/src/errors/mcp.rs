@@ -132,14 +132,6 @@ error_namespace! {
         },
     }
 
-    project_hit_identity_undecodable {
-        message = "project hit identity is not a qualified name",
-        action = "report this internal failure with its full context",
-        fields = {
-            hit: required(string),
-        },
-    }
-
     project_hit_name_unmatched {
         message = "project hit name does not match requested name",
         action = "report this internal failure with its full context",

@@ -2,8 +2,8 @@
 
 use super::{
     BTreeMap, BTreeSet, ByteRange, FileScopes, LiteralOwners, Scope, ScopedIdentityAnchors,
-    SelectedFile, StaticBindingKind, StaticCallee, StaticFacts, SymbolId, SymbolKind, SyntaxSymbol,
-    local_group_identity, ordinary_private_property, unique_declarations,
+    SelectedFile, StaticBindingKind, StaticCallee, StaticFacts, SymbolFqdn, SymbolKind,
+    SyntaxSymbol, local_group_identity, ordinary_private_property, unique_declarations,
 };
 
 impl<'source> FileScopes<'source> {
@@ -12,9 +12,9 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         repeated: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolId>,
+        anchors: &BTreeMap<String, SymbolFqdn>,
         owners: &LiteralOwners<'source>,
-        occupied: &mut BTreeSet<SymbolId>,
+        occupied: &mut BTreeSet<SymbolFqdn>,
         scoped: &mut ScopedIdentityAnchors,
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| !repeated.is_empty()) else {
@@ -108,7 +108,7 @@ impl<'source> FileScopes<'source> {
 fn exact_initializer_scopes<'source>(
     file: &SelectedFile<'source>,
     facts: &StaticFacts,
-    anchors: &BTreeMap<String, SymbolId>,
+    anchors: &BTreeMap<String, SymbolFqdn>,
 ) -> BTreeMap<ByteRange, &'source str> {
     let named = named_function_scopes(file, facts);
     let mut values = BTreeMap::new();

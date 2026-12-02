@@ -33,7 +33,7 @@ use crate::analyzer::namespace::python::{importable_namespace, python_import_tar
 pub(super) struct PythonImportQualifier<'source> {
     pub(super) module: ByteRange,
     terminal: Target<'source>,
-    from: rift_core::SymbolId,
+    from: rift_protocol::identity::SymbolFqdn,
 }
 
 impl<'source> PythonImportQualifier<'source> {
@@ -79,7 +79,8 @@ impl EdgePythonModules {
             else {
                 continue;
             };
-            let Some(module) = importable_namespace(identity.path()) else {
+            let logical_path = identity.path();
+            let Some(module) = importable_namespace(&logical_path) else {
                 continue;
             };
             let path = file.document.path.as_str();
@@ -116,7 +117,8 @@ impl EdgePythonModules {
 
     fn name(from: &File<'_>, module: &str) -> Option<String> {
         let identity = from.qualified_target(".")?.admitted_identity()?;
-        let anchor = importable_namespace(identity.path()).unwrap_or_default();
+        let logical_path = identity.path();
+        let anchor = importable_namespace(&logical_path).unwrap_or_default();
         let package = from
             .document
             .path
@@ -836,7 +838,7 @@ impl<'source> Index<'source> {
                 return None;
             }
             let identity = file.qualified_target(".")?.admitted_identity()?;
-            let module = importable_namespace(identity.path())?.join(".");
+            let module = importable_namespace(&identity.path())?.join(".");
             let Some(bindings) = file.by_name.get(name) else {
                 return self.module_value(&format!("{module}.{name}"));
             };

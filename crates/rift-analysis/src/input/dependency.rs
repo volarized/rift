@@ -1,7 +1,6 @@
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol};
-use rift_protocol::read::SymbolId;
 use rift_protocol::revision::{Revision, RevisionPoint};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -112,7 +111,7 @@ impl<'input> PackageDependency<'input> {
             || self.publication.format_revision
                 != rift_protocol::index::PACKAGE_PUBLICATION_FORMAT_REVISION
             || self.publication.identity_format
-                != rift_protocol::identity::SYMBOL_IDENTITY_FORMAT_REVISION
+                != rift_protocol::identity::SYMBOL_FQDN_FORMAT_REVISION
             || self.publication.analyzer_revision != crate::analyzer_revision()
         {
             return Err(invalid());
@@ -147,7 +146,7 @@ impl<'input> PackageDependency<'input> {
         work: &mut usize,
         work_max: usize,
     ) -> Option<(
-        rift_core::SymbolId,
+        rift_protocol::identity::SymbolFqdn,
         &'input PackageSymbol,
         &'input PackageSourceUnit,
     )> {
@@ -157,14 +156,13 @@ impl<'input> PackageDependency<'input> {
         let mut found = None;
         for object in &self.publication.objects {
             charge(work, 1, work_max)?;
-            let Some(identity) = object.id.as_ref() else {
+            let Some(identity) = object.fqdn.as_ref() else {
                 continue;
             };
             charge(work, identity.as_str().len(), work_max)?;
-            let parsed = SymbolIdentity::parse(identity.as_str()).ok()?;
-            if parsed.matches_owner(&self.publication.owner)
-                && parsed.language() == language
-                && parsed.qualified_path().get(1..) == path.get(1..)
+            if identity.matches_owner(&self.publication.owner)
+                && identity.language() == *language
+                && identity.qualified_path().get(1..) == path.get(1..)
                 && found.replace(identity).is_some()
             {
                 return None;
@@ -172,11 +170,7 @@ impl<'input> PackageDependency<'input> {
         }
         let wire = found?;
         let (declaration, unit) = self.declaration(wire, work, work_max)?;
-        Some((
-            rift_core::SymbolId::new(wire.as_str()).ok()?,
-            declaration,
-            unit,
-        ))
+        Some((wire.clone(), declaration, unit))
     }
 
     /// Follows `aliases` edges of the admitted publication from `identity` to the identity
@@ -191,10 +185,10 @@ impl<'input> PackageDependency<'input> {
     /// [`StoredEdge::stored_order`]: rift_protocol::index::StoredEdge::stored_order
     pub(crate) fn defining(
         self,
-        mut identity: rift_core::SymbolId,
+        mut identity: rift_protocol::identity::SymbolFqdn,
         work: &mut usize,
         work_max: usize,
-    ) -> rift_core::SymbolId {
+    ) -> rift_protocol::identity::SymbolFqdn {
         let rank = |edge: &rift_protocol::index::StoredEdge| {
             (
                 edge.producer.is_some(),
@@ -219,7 +213,7 @@ impl<'input> PackageDependency<'input> {
                     next = Some(edge);
                 }
             }
-            match next.and_then(|edge| rift_core::SymbolId::new(edge.to.as_str()).ok()) {
+            match next.map(|edge| edge.to.clone()) {
                 Some(next) => identity = next,
                 None => break,
             }
@@ -233,11 +227,11 @@ impl<'input> PackageDependency<'input> {
     /// Missing, duplicate, private, truncated, or changed witnesses return `None`.
     pub(crate) fn declaration(
         self,
-        identity: &SymbolId,
+        identity: &SymbolFqdn,
         work: &mut usize,
         work_max: usize,
     ) -> Option<(&'input PackageSymbol, &'input PackageSourceUnit)> {
-        let parsed = SymbolIdentity::parse(identity.as_str()).ok()?;
+        let parsed = SymbolFqdn::parse(identity.as_str()).ok()?;
         if !parsed.matches_owner(&self.publication.owner)
             || parsed.language().name != "rust"
             || parsed.language().dialect.is_some()
@@ -245,9 +239,9 @@ impl<'input> PackageDependency<'input> {
             return None;
         }
         let object = unique(self.publication.objects.iter(), work, work_max, |object| {
-            object.id.as_ref() == Some(identity)
+            object.fqdn.as_ref() == Some(identity)
         })?;
-        if object.language != *parsed.language()
+        if object.language != parsed.language()
             || parsed.qualified_path().last() != Some(&object.name)
         {
             return None;
@@ -264,7 +258,7 @@ impl<'input> PackageDependency<'input> {
         let unit = unique(self.publication.units.iter(), work, work_max, |unit| {
             unit.unit == declaration.unit
         })?;
-        if !unit.source_complete || unit.language != *parsed.language() {
+        if !unit.source_complete || unit.language != parsed.language() {
             return None;
         }
         let source = unique(self.sources.iter(), work, work_max, |source| {
@@ -494,7 +488,7 @@ mod tests {
         Revision::release(input.owner(), version).expect("release revision")
     }
 
-    fn identity(dependency: PackageDependency<'_>) -> &SymbolId {
+    fn identity(dependency: PackageDependency<'_>) -> &SymbolFqdn {
         &dependency
             .publication
             .declarations
@@ -504,7 +498,7 @@ mod tests {
             .symbol
     }
 
-    fn declaration_index(publication: &PackagePublication, target: &SymbolId) -> usize {
+    fn declaration_index(publication: &PackagePublication, target: &SymbolFqdn) -> usize {
         publication
             .declarations
             .iter()
@@ -528,10 +522,10 @@ mod tests {
             assert_eq!(declaration.source, TARGET);
             assert_eq!(unit.source, TARGET);
             assert_eq!(
-                SymbolIdentity::parse(declaration.symbol.as_str())
+                SymbolFqdn::parse(declaration.symbol.as_str())
                     .expect("identity")
                     .owner(),
-                &dependency.publication.owner.address_owner()
+                dependency.publication.owner.address_owner()
             );
             assert!(work > 0);
         });
@@ -636,7 +630,7 @@ mod tests {
                         let object = publication
                             .objects
                             .iter()
-                            .find(|row| row.id.as_ref() == Some(&target))
+                            .find(|row| row.fqdn.as_ref() == Some(&target))
                             .expect("observed object");
                         publication.objects.push(object.clone());
                     }

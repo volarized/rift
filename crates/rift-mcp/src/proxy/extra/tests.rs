@@ -489,7 +489,7 @@ fn primary_profile_overlapping_an_extra_project_or_its_profile_is_refused() -> T
 
 #[test]
 fn extra_profile_scope_past_the_identity_bound_is_refused() -> TestResult {
-    let bound = rift_protocol::identity::SYMBOL_ID_BYTES_MAX;
+    let bound = rift_protocol::identity::SYMBOL_FQDN_BYTES_MAX;
     let project = "p".repeat(bound / 2);
     let profile = "d".repeat(bound - "local@:".len() - project.len());
     let (_directory, primary, _cloud) =
@@ -511,7 +511,7 @@ fn extra_profile_scope_past_the_identity_bound_is_refused() -> TestResult {
     assert_profile_refusal(
         &refused,
         &format!("{project}:{longer}"),
-        "extra project profile scope exceeds the symbol identity byte bound",
+        "extra project profile scope exceeds the symbol FQDN byte bound",
     );
     Ok(())
 }

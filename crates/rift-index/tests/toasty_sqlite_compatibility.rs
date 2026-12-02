@@ -129,7 +129,7 @@ fn require_single_row(context: &str, actual: &[Value], expected: &[Value]) -> to
 
 async fn create_fts(executor: &mut dyn Executor) -> toasty::Result<()> {
     toasty::sql::statement(
-        "CREATE VIRTUAL TABLE symbol_fts USING fts5(symbol_id UNINDEXED, name, content)",
+        "CREATE VIRTUAL TABLE symbol_fts USING fts5(symbol_fqdn UNINDEXED, name, content)",
     )
     .exec(executor)
     .await?;
@@ -138,22 +138,24 @@ async fn create_fts(executor: &mut dyn Executor) -> toasty::Result<()> {
 
 async fn insert_fts(
     executor: &mut dyn Executor,
-    symbol_id: &str,
+    symbol_fqdn: &str,
     name: &str,
     content: &str,
 ) -> toasty::Result<()> {
-    toasty::sql::statement("INSERT INTO symbol_fts(symbol_id, name, content) VALUES (?1, ?2, ?3)")
-        .bind(symbol_id)
-        .bind(name)
-        .bind(content)
-        .exec(executor)
-        .await?;
+    toasty::sql::statement(
+        "INSERT INTO symbol_fts(symbol_fqdn, name, content) VALUES (?1, ?2, ?3)",
+    )
+    .bind(symbol_fqdn)
+    .bind(name)
+    .bind(content)
+    .exec(executor)
+    .await?;
     Ok(())
 }
 
 async fn search_fts(executor: &mut dyn Executor, query: &str) -> toasty::Result<Vec<Value>> {
     toasty::sql::query(
-        "SELECT symbol_id, name FROM symbol_fts WHERE symbol_fts MATCH ?1 ORDER BY rank LIMIT ?2",
+        "SELECT symbol_fqdn, name FROM symbol_fts WHERE symbol_fts MATCH ?1 ORDER BY rank LIMIT ?2",
     )
     .bind(query)
     .bind(FTS_QUERY_ROWS_MAX)

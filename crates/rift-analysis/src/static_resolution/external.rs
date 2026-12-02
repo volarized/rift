@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner, SymbolPath};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner, SymbolPath};
 use rift_protocol::read::{EdgeKind, Language};
 use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee};
 
@@ -51,11 +51,11 @@ pub(crate) struct ExternalOccurrence {
     #[serde(with = "super::replay::codec::binding")]
     pub(crate) binding: rift_core::DeclarationBinding,
     #[serde(with = "super::replay::codec::symbol")]
-    pub(crate) target: rift_core::SymbolId,
+    pub(crate) target: rift_protocol::identity::SymbolFqdn,
     pub(crate) callee_range: ByteRange,
     pub(crate) role: ReferenceRole,
     #[serde(with = "super::replay::codec::optional_symbol")]
-    pub(crate) edge_from: Option<rift_core::SymbolId>,
+    pub(crate) edge_from: Option<rift_protocol::identity::SymbolFqdn>,
     pub(crate) edge_kind: Option<EdgeKind>,
     /// Whether an admitted dependency publication declares the target.
     pub(crate) declared: bool,
@@ -229,16 +229,16 @@ impl<'source> Owners<'source> {
         prelude: bool,
         role: ReferenceRole,
         work: &mut Work,
-    ) -> Option<rift_core::SymbolId> {
+    ) -> Option<rift_protocol::identity::SymbolFqdn> {
         if spelled.len() == 1 {
-            return self.identity(owner, language, SymbolPath::module(spelled));
+            return self.identity(owner, language, &SymbolPath::module(spelled));
         }
         if matches!(owner, SymbolOwner::Runtime { .. }) {
             let namespace_len = match (prelude, spelled.len(), role) {
                 (true, 3.., _) | (false, 3, _) => 2,
                 (false, 4, ReferenceRole::Call) if names::rust_formatting_trait(&spelled) => 2,
                 (false, 2, ReferenceRole::Import) => {
-                    return self.identity(owner, language, SymbolPath::module(spelled));
+                    return self.identity(owner, language, &SymbolPath::module(spelled));
                 }
                 (false, 2, _) => 1,
                 _ => return None,
@@ -247,7 +247,7 @@ impl<'source> Owners<'source> {
             return self.identity(
                 owner,
                 language,
-                SymbolPath::declaration(namespace.to_vec(), declarations.to_vec()),
+                &SymbolPath::declaration(namespace.to_vec(), declarations.to_vec()),
             );
         }
         let maximum = work.budget.remaining();
@@ -287,7 +287,7 @@ impl<'source> Owners<'source> {
                 return self.identity(
                     owner,
                     language,
-                    SymbolPath::declaration(vec![root.clone()], vec![name.clone()]),
+                    &SymbolPath::declaration(vec![root.clone()], vec![name.clone()]),
                 );
             }
             None
@@ -298,8 +298,8 @@ impl<'source> Owners<'source> {
         &self,
         owner: SymbolOwner,
         language: &Language,
-        path: SymbolPath,
-    ) -> Option<rift_core::SymbolId> {
+        path: &SymbolPath,
+    ) -> Option<rift_protocol::identity::SymbolFqdn> {
         if owner == self.owner {
             return None;
         }
@@ -307,8 +307,7 @@ impl<'source> Owners<'source> {
             name: language.name.clone(),
             dialect: None,
         };
-        let identity = SymbolIdentity::new(owner, language, path).ok()?;
-        rift_core::SymbolId::new(identity.wire_identity()).ok()
+        SymbolFqdn::new(owner, &language, path).ok()
     }
 }
 
@@ -589,7 +588,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
-    ) -> Option<rift_core::SymbolId> {
+    ) -> Option<rift_protocol::identity::SymbolFqdn> {
         if file.blocked(call.range.start, work) {
             return None;
         }
@@ -616,7 +615,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         binding: &StaticBinding,
         work: &mut Work,
-    ) -> Option<rift_core::SymbolId> {
+    ) -> Option<rift_protocol::identity::SymbolFqdn> {
         if file.blocked(binding.name.start, work) {
             return None;
         }
@@ -629,7 +628,7 @@ impl<'source> Index<'source> {
             StaticBindingKind::PythonImport { .. } | StaticBindingKind::PythonModule { .. } => {
                 let path = python_binding_path(file, binding, work)?;
                 let owner = self.owners.python(path.namespace())?;
-                self.owners.identity(owner, language, path)
+                self.owners.identity(owner, language, &path)
             }
             StaticBindingKind::JavaScriptImport { .. }
             | StaticBindingKind::JavaScriptEdgeNamespace { .. }
@@ -642,7 +641,7 @@ impl<'source> Index<'source> {
                     &module,
                     export.map(str::to_owned).into_iter().collect(),
                 );
-                self.owners.identity(owner, language, path)
+                self.owners.identity(owner, language, &path)
             }
             _ => None,
         }
@@ -654,7 +653,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-    ) -> Option<rift_core::SymbolId> {
+    ) -> Option<rift_protocol::identity::SymbolFqdn> {
         if file.blocked(range.start, work) {
             return None;
         }
@@ -675,7 +674,7 @@ impl<'source> Index<'source> {
         position: u64,
         value: bool,
         work: &mut Work,
-    ) -> Option<rift_core::SymbolId> {
+    ) -> Option<rift_protocol::identity::SymbolFqdn> {
         let text = file.text(range)?;
         let text = without_generic_arguments(text, work)?;
         let parts = self
@@ -695,7 +694,7 @@ impl<'source> Index<'source> {
         parts: &[String],
         role: ReferenceRole,
         work: &mut Work,
-    ) -> Option<rift_core::SymbolId> {
+    ) -> Option<rift_protocol::identity::SymbolFqdn> {
         let (owner, spelled) = self.owners.rust(file.document.path.as_str(), parts)?;
         let prelude = owner == runtime("rust")
             && parts.first().is_some_and(|head| {
@@ -721,7 +720,7 @@ impl<'source> Index<'source> {
         text: &str,
         position: u64,
         work: &mut Work,
-    ) -> Option<rift_core::SymbolId> {
+    ) -> Option<rift_protocol::identity::SymbolFqdn> {
         let parts = identifier_path(text, ".", work)?;
         let (head, tail) = parts.split_first()?;
         if file.javascript_reassigned(head, None) {
@@ -762,7 +761,7 @@ impl<'source> Index<'source> {
                             return self.owners.identity(
                                 owner,
                                 file.document.facts.language(),
-                                SymbolPath::declaration(module.to_vec(), vec![name.clone()]),
+                                &SymbolPath::declaration(module.to_vec(), vec![name.clone()]),
                             );
                         }
                     }
@@ -782,7 +781,7 @@ impl<'source> Index<'source> {
         self.owners.identity(
             owner,
             file.document.facts.language(),
-            SymbolPath::declaration(namespace, declarations),
+            &SymbolPath::declaration(namespace, declarations),
         )
     }
 
@@ -792,7 +791,7 @@ impl<'source> Index<'source> {
         text: &str,
         position: u64,
         work: &mut Work,
-    ) -> Option<rift_core::SymbolId> {
+    ) -> Option<rift_protocol::identity::SymbolFqdn> {
         let parts = identifier_path(text, ".", work)?;
         let (head, tail) = parts.split_first()?;
         if file.javascript_reassigned(head, tail.first().map(String::as_str)) {
@@ -860,7 +859,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         (specifier, export): (&str, Option<&str>),
         tail: &[String],
-    ) -> Option<rift_core::SymbolId> {
+    ) -> Option<rift_protocol::identity::SymbolFqdn> {
         let (owner, module) = self
             .owners
             .javascript(file.document.path.as_str(), specifier)?;
@@ -871,7 +870,7 @@ impl<'source> Index<'source> {
             .collect();
         let path = SymbolPath::module_specifier(&module, declarations);
         self.owners
-            .identity(owner, file.document.facts.language(), path)
+            .identity(owner, file.document.facts.language(), &path)
     }
 
     /// Module specifier and exported name one import binding spells.
@@ -943,19 +942,19 @@ pub(super) fn admit_declared(
     }
     let mut work = 0usize;
     for occurrence in occurrences {
-        let Ok(identity) = SymbolIdentity::parse(occurrence.target.as_str()) else {
+        let Ok(identity) = SymbolFqdn::parse(occurrence.target.as_str()) else {
             continue;
         };
         for dependency in namespace.dependencies() {
             if !identity.matches_owner(&dependency.publication().owner) {
                 continue;
             }
-            let mut path = identity.qualified_path().to_vec();
+            let mut path = identity.qualified_path().clone();
             if let Some(root) = path.first_mut() {
                 dependency.name().clone_into(root);
             }
             let Some((target, _, _)) =
-                dependency.target(&path, identity.language(), &mut work, work_max)
+                dependency.target(&path, &identity.language(), &mut work, work_max)
             else {
                 continue;
             };

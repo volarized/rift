@@ -57,16 +57,16 @@ pub(crate) fn package_candidate_pool(
                     super::candidate_fields(&candidate.hit),
                     query.as_ref(),
                     &candidate.hit,
-                )?;
+                );
                 if let Some(class) = candidate.match_class {
                     ranked = ranked.with_identifier_match(class.into());
                 }
-                Ok(rift_server::SearchCandidateItem {
+                rift_server::SearchCandidateItem {
                     ranked,
                     hit: candidate.hit,
-                })
+                }
             })
-            .collect::<Result<Vec<_>, RiftError>>()
+            .collect::<Vec<_>>()
     };
     Ok(Some(SearchCandidatePool {
         backend: "global".to_owned(),
@@ -77,11 +77,11 @@ pub(crate) fn package_candidate_pool(
         inputs: rift_server::SearchCandidateInputs {
             precise: vec![rift_server::SearchCandidateInput {
                 kind: RankingInputKind::Lexical,
-                order: project(captured.candidates.precise)?,
+                order: project(captured.candidates.precise),
             }],
             broad: vec![rift_server::SearchCandidateInput {
                 kind: RankingInputKind::Lexical,
-                order: project(captured.candidates.broad)?,
+                order: project(captured.candidates.broad),
             }],
             warnings: captured.candidates.warnings,
         },
@@ -168,7 +168,7 @@ fn captured_identity(
 ) -> Result<DocumentIdentity, RiftError> {
     let object = match &hit.hit {
         SearchHitTarget::Symbol { symbol } => {
-            if let Some(id) = &symbol.id {
+            if let Some(id) = &symbol.fqdn {
                 serde_json::json!(["symbol", id])
             } else {
                 if hit.range.is_none() || (hit.path.is_none() && hit.unit.is_none()) {
@@ -209,7 +209,7 @@ mod tests {
     fn pool(backend: &str, start: u64, id: Option<&str>) -> SearchCandidatePool {
         let mut symbol = serde_json::json!({"language":"rust","name":"beacon","kind":"function"});
         if let Some(id) = id {
-            symbol["id"] = serde_json::json!(id);
+            symbol["fqdn"] = serde_json::json!(id);
         }
         let hit: SearchHit = serde_json::from_value(serde_json::json!({
             "hit":{"target":"symbol","symbol":symbol},"path":"lib.rs",
@@ -246,16 +246,17 @@ mod tests {
     fn captured_pool_merge_keeps_identical_local_ids_from_distinct_backends() {
         let params: SearchParams =
             serde_json::from_value(serde_json::json!({"query":"beacon"})).expect("query");
-        let id = rift_protocol::identity::SymbolIdentity::new(
+        let id = rift_protocol::identity::SymbolFqdn::new(
             rift_protocol::identity::SymbolOwner::Local,
-            serde_json::from_value(serde_json::json!("rust")).expect("language"),
-            rift_protocol::identity::SymbolPath::declaration(
+            &serde_json::from_value(serde_json::json!("rust")).expect("language"),
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".into()],
                 vec!["beacon".into()],
             ),
         )
         .expect("modeled logical identity")
-        .wire_identity();
+        .as_str()
+        .to_owned();
         let pools = [pool("local", 0, Some(&id)), pool("extra", 0, Some(&id))];
         let result = merge_candidate_pools(
             &params,
@@ -282,7 +283,7 @@ mod tests {
         )
         .expect("raw facts");
         assert_eq!(result.results.len(), 2);
-        assert!(result.results.iter().all(|hit| matches!(&hit.hit, rift_protocol::read::SearchHitTarget::Symbol { symbol } if symbol.id.is_none())));
+        assert!(result.results.iter().all(|hit| matches!(&hit.hit, rift_protocol::read::SearchHitTarget::Symbol { symbol } if symbol.fqdn.is_none())));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! The exact `symbols` read of one project symbol at the revision a service serves.
 
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::SymbolIdentity;
-use rift_protocol::read::{ReadWarning, SymbolHistory, SymbolId};
+use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::read::{ReadWarning, SymbolHistory};
 use rift_protocol::symbol_read::{
     ExactSymbolParams, ExactSymbolResult, SymbolAlternative, SymbolDeclaration, SymbolMatchContext,
     SymbolNotFound, SymbolUnavailableReason,
@@ -76,9 +76,12 @@ impl ReadService {
     /// Reads the history of a symbol addressed in this snapshot.
     ///
     /// # Errors
-    /// Returns an invalid identity or a history read refusal.
-    pub fn exact_symbol_history(&self, id: &SymbolId) -> Result<Option<SymbolHistory>, RiftError> {
-        self.exact_history(id, &rift_core::SymbolId::new(id.as_str())?)
+    /// Returns a history read refusal.
+    pub fn exact_symbol_history(
+        &self,
+        id: &SymbolFqdn,
+    ) -> Result<Option<SymbolHistory>, RiftError> {
+        self.exact_history(id)
     }
 
     fn read_exact_symbol(
@@ -93,7 +96,7 @@ impl ReadService {
                 .violation("registry selects a package symbol")
                 .fail();
         }
-        let identity = SymbolIdentity::parse(request.id.as_str())?;
+        let key = &request.fqdn;
         let limit = super::accepted_max_results(
             request.max_results,
             rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
@@ -111,9 +114,8 @@ impl ReadService {
                 warnings,
             ));
         }
-        let key = rift_core::SymbolId::new(request.id.as_str())?;
         let direct = (allow_direct && request.revision.is_none() && offset == 0)
-            .then(|| self.index.exact_relative_singleton(&key))
+            .then(|| self.index.exact_relative_singleton(key))
             .flatten();
         let (readable, direct_declaration) = match direct {
             Some((readable, declaration)) => {
@@ -124,21 +126,21 @@ impl ReadService {
                 );
                 (Some(readable), Some(declaration))
             }
-            None => (self.index.object_by_identity(&key)?, None),
+            None => (self.index.object_by_identity(key)?, None),
         };
         let Some(readable) = readable else {
             let index = self.index.symbol_view()?;
-            if !covers_exact_identity(&index, &identity) {
+            if !covers_exact_identity(&index, key) {
                 return Ok(unavailable(
                     request,
                     SymbolUnavailableReason::InsufficientCoverage,
                     warnings,
                 ));
             }
-            let (alternatives, detail) = symbol_alternatives(&index, &identity)?;
+            let (alternatives, detail) = symbol_alternatives(&index, key)?;
             return Ok(ExactSymbolResult::Missing {
                 symbol_not_found: SymbolNotFound {
-                    id: request.id.clone(),
+                    fqdn: request.fqdn.clone(),
                     alternatives,
                     detail,
                 },
@@ -152,7 +154,7 @@ impl ReadService {
             offset,
             limit,
         };
-        self.found_symbol(request, &readable, &key, page, warnings, direct_declaration)
+        self.found_symbol(request, &readable, key, page, warnings, direct_declaration)
     }
 
     /// The answer for a symbol the index holds: its facts, one page of its declarations, and
@@ -161,7 +163,7 @@ impl ReadService {
         &self,
         request: &ExactSymbolParams,
         readable: &rift_index::ReadableSymbol,
-        key: &rift_core::SymbolId,
+        key: &rift_protocol::identity::SymbolFqdn,
         page: DeclarationPage,
         mut warnings: Vec<ReadWarning>,
         direct_declaration: Option<SymbolDeclaration>,
@@ -180,7 +182,7 @@ impl ReadService {
             ));
         }
         let history = if request.include.history {
-            let Some(history) = self.exact_history(&request.id, key)? else {
+            let Some(history) = self.exact_history(key)? else {
                 return Ok(unavailable(
                     request,
                     SymbolUnavailableReason::InsufficientCoverage,
@@ -217,14 +219,10 @@ impl ReadService {
 
     /// The version-control timeline of the symbol `key` binds, absent when no declaration
     /// binds it.
-    fn exact_history(
-        &self,
-        id: &SymbolId,
-        key: &rift_core::SymbolId,
-    ) -> Result<Option<SymbolHistory>, RiftError> {
-        let (bindings, _) =
-            self.index
-                .symbols_by_identity_page(key, 0, self.index.results_max())?;
+    fn exact_history(&self, id: &SymbolFqdn) -> Result<Option<SymbolHistory>, RiftError> {
+        let (bindings, _) = self
+            .index
+            .symbols_by_identity_page(id, 0, self.index.results_max())?;
         if bindings.is_empty() {
             return Ok(None);
         }
@@ -235,8 +233,8 @@ impl ReadService {
     }
 }
 
-fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolIdentity) -> bool {
-    if !index.identity_coverage_complete(identity.language()) {
+fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolFqdn) -> bool {
+    if !index.identity_coverage_complete(&identity.language()) {
         return false;
     }
     if identity.language().name != "javascript" || !identity.owner().is_local() {
@@ -245,10 +243,10 @@ fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolIdentity)
     if identity.path().is_file() {
         return true;
     }
-    let Ok(namespace) = identity.with_path(identity.path().with_declarations(Vec::new())) else {
+    let Ok(namespace) = identity.with_path(&identity.path().with_declarations(Vec::new())) else {
         return false;
     };
-    let namespace = namespace.wire_identity();
+    let namespace = namespace.as_str().to_owned();
     let prefix = format!("{namespace}#");
     index.objects().any(|(candidate, _)| {
         candidate.as_str() == namespace || candidate.as_str().starts_with(&prefix)
@@ -263,7 +261,7 @@ fn exact_documentation(
     let mut bytes_left = rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize;
     rift_index::documentation_context_with_budget(
         index.documentation(),
-        &request.id,
+        &request.fqdn,
         |source| index.documentation_content(source),
         &mut bytes_left,
     )
@@ -273,7 +271,7 @@ fn exact_documentation(
 /// search for them.
 fn symbol_alternatives(
     index: &WorkspaceSymbolView,
-    identity: &SymbolIdentity,
+    identity: &SymbolFqdn,
 ) -> Result<(Vec<SymbolAlternative>, Option<String>), RiftError> {
     let keys = match crate::alternatives::captured_symbols(index, identity) {
         Ok(keys) => keys,
@@ -286,8 +284,7 @@ fn symbol_alternatives(
     };
     let mut alternatives = Vec::with_capacity(keys.len());
     for key in keys {
-        let key_value = rift_core::SymbolId::new(key.as_str())?;
-        let Some(symbol) = index.object_by_identity(&key_value)? else {
+        let Some(symbol) = index.object_by_identity(&key)? else {
             continue;
         };
         let name = symbol.facts().qualified_name();
@@ -296,7 +293,7 @@ fn symbol_alternatives(
         }
         alternatives.push(SymbolAlternative {
             registry: None,
-            id: key,
+            fqdn: key,
             name: name.to_owned(),
             match_context: vec![
                 SymbolMatchContext::Owner,
@@ -323,7 +320,7 @@ fn unavailable(
     warnings: Vec<ReadWarning>,
 ) -> ExactSymbolResult {
     ExactSymbolResult::Unavailable {
-        id: request.id.clone(),
+        fqdn: request.fqdn.clone(),
         revision: None,
         reason,
         warnings,
@@ -335,7 +332,7 @@ mod tests;
 
 fn declarations_page(
     index: &WorkspaceIndex,
-    key: &rift_core::SymbolId,
+    key: &rift_protocol::identity::SymbolFqdn,
     offset: usize,
     max_results: usize,
 ) -> Result<(Vec<rift_protocol::symbol_read::SymbolDeclaration>, usize), RiftError> {

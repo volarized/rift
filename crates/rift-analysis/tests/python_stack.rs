@@ -89,7 +89,7 @@ fn edge_pairs(edges: &[StoredEdge]) -> Vec<String> {
                     .map_or(identity, |(_, name)| name)
                     .to_owned()
             };
-            format!("{} -> {}", name(&edge.from.0), name(&edge.to.0))
+            format!("{} -> {}", name(edge.from.as_str()), name(edge.to.as_str()))
         })
         .collect::<Vec<_>>();
     edges.sort();

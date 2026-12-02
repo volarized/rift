@@ -3,8 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rift_core::SymbolId;
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
     ByteRange, RustSyntaxProvider, SyntaxElement, SyntaxLimits, SyntaxProvider, SyntaxSource,
@@ -161,11 +160,11 @@ impl<'source> Tokens<'source> {
 
 fn collect(
     file: &SelectedFile<'_>,
-    anchors: &BTreeMap<String, SymbolId>,
-    nominal: &BTreeSet<SymbolId>,
+    anchors: &BTreeMap<String, SymbolFqdn>,
+    nominal: &BTreeSet<SymbolFqdn>,
     modules: &Modules<'_, '_>,
     limits: SyntaxLimits,
-) -> Vec<(SyntaxSymbol, SymbolId)> {
+) -> Vec<(SyntaxSymbol, SymbolFqdn)> {
     let Ok(document) = RustSyntaxProvider::default().analyze(
         SyntaxSource {
             path: file.path,
@@ -280,16 +279,16 @@ fn method_owners(symbols: &[SyntaxSymbol]) -> MethodOwners<'_> {
 fn method_owner(
     kind: OwnerKind,
     symbol: &SyntaxSymbol,
-    anchors: &BTreeMap<String, SymbolId>,
-    nominal: &BTreeSet<SymbolId>,
-) -> Option<SymbolIdentity> {
+    anchors: &BTreeMap<String, SymbolFqdn>,
+    nominal: &BTreeSet<SymbolFqdn>,
+) -> Option<SymbolFqdn> {
     let owner = anchors.get(&symbol.qualified_name)?;
     let supported = match kind {
         OwnerKind::Trait => symbol.kinds.contains(&SymbolKind::MemberContainer),
         OwnerKind::Impl => nominal.contains(owner),
     };
     supported
-        .then(|| SymbolIdentity::parse(owner.as_str()).ok())
+        .then(|| SymbolFqdn::parse(owner.as_str()).ok())
         .flatten()
 }
 
@@ -457,12 +456,12 @@ fn method_output(
 
 fn retain_methods<'source>(
     member_scope: (OwnerKind, &SyntaxSymbol),
-    owner: &SymbolIdentity,
+    owner: &SymbolFqdn,
     tree: (&[SyntaxElement], &[Vec<usize>]),
     index: usize,
     definitions: &BTreeMap<&'source str, Option<Rule<'source>>>,
     tokens: &mut Tokens<'source>,
-    mut publish: impl FnMut(SyntaxSymbol, SymbolId),
+    mut publish: impl FnMut(SyntaxSymbol, SymbolFqdn),
 ) {
     let (kind, member_scope) = member_scope;
     let (rows, children) = tree;
@@ -528,8 +527,8 @@ fn retain_methods<'source>(
                 continue;
             };
             let Ok(identity) = owner
-                .with_path(owner.path().clone().child(name.clone()))
-                .and_then(|identity| SymbolId::new(identity.wire_identity()))
+                .with_path(&owner.path().clone().child(name.clone()))
+                .and_then(|identity| SymbolFqdn::parse(identity.as_str()))
             else {
                 continue;
             };

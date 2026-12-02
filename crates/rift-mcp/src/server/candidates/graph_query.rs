@@ -71,7 +71,7 @@ impl RiftMcp {
                     reads.accept_revision(params.revision.as_ref())?;
                     let mut warnings = Vec::new();
                     let flows =
-                        edges::stored_flows(reads, &params.from, &params.to, limit, &mut warnings)?;
+                        edges::stored_flows(reads, &params.from, &params.to, limit, &mut warnings);
                     Ok(FlowsResult {
                         revision: reads.served_revision()?,
                         flows: flows.into_iter().map(|steps| Flow { steps }).collect(),
@@ -496,8 +496,7 @@ fn project_local_endpoints(
         return Ok(());
     }
     for endpoint in acquired.local_endpoints() {
-        let identity = rift_protocol::identity::SymbolIdentity::parse(endpoint.as_str())?;
-        if identity.owner().is_local() {
+        if endpoint.owner().is_local() {
             let symbols = rift_search::sparql::SymbolSelection::Identified(endpoint.as_str());
             if let Some(syntax_elements) = selected.syntax_elements {
                 input.project_syntax_elements(
@@ -564,7 +563,7 @@ const fn reads_inventory(selection: rift_search::sparql::SymbolSelection<'_>) ->
     )
 }
 
-/// Whether the selected projection needs the inventory of local symbol identities.
+/// Whether the selected projection needs the inventory of local symbol FQDNs.
 fn needs_local_symbol_inventory(query: &GraphQuery, semantics: Option<SemanticInventory>) -> bool {
     if let Some(required) = semantics {
         return required.symbols;
@@ -1496,7 +1495,7 @@ mod tests {
             .lookup_symbol(&params)?
             .hits
             .into_iter()
-            .find_map(|hit| hit.symbol.id)
+            .find_map(|hit| hit.symbol.fqdn)
             .ok_or("canonical beacon declaration")?;
         let params = QueryParams {
             query: format!(
@@ -1617,14 +1616,11 @@ mod tests {
     }
 
     fn graph_fixture_symbol(id: &str, source: bool) -> (Value, Option<Value>) {
-        let name = id
-            .split_once('#')
-            .expect("declaration in symbol identity")
-            .1;
+        let name = id.split_once('#').expect("declaration in symbol FQDN").1;
         if !source {
             return (
                 json!({
-                    "symbol":{"id":id,"registry":"crates.io","name":name,"language":"rust","kind":"function",
+                    "symbol":{"fqdn":id,"registry":"crates.io","name":name,"language":"rust","kind":"function",
                         "origin":{"source_kind":"synthetic"}},
                     "declarations":[]
                 }),
@@ -1647,7 +1643,7 @@ mod tests {
             data_encoding::HEXLOWER.encode(rift_core::FileDigest::of(text.as_bytes()).as_bytes());
         (
             json!({
-                "symbol":{"id":id,"registry":"crates.io","name":name,"language":"rust","kind":"function","origin":origin},
+                "symbol":{"fqdn":id,"registry":"crates.io","name":name,"language":"rust","kind":"function","origin":origin},
                 "declarations":[{
                     "origin":origin,"unit":unit,"range":{"start":prefix.len(),"end":text.len()},"line":2,
                     "signature_indices":[],"type_indices":[],"documentation_indices":[]
@@ -1677,7 +1673,7 @@ mod tests {
                 async move {
                     let request: Value = serde_json::from_slice(&bytes).expect("valid raw edge request");
                     let facet = request["edges"]["kinds"][0].as_str().unwrap_or_default();
-                    let seed = request["edges"]["id"].as_str().unwrap_or_default();
+                    let seed = request["edges"]["fqdn"].as_str().unwrap_or_default();
                     let (next, number) = match seed {
                         ROOT => (A, 1_u64),
                         A => (B, 2),
@@ -1729,7 +1725,7 @@ mod tests {
                 assert_eq!(request["edges"]["direction"], "in");
                 assert_eq!(request["edges"]["kinds"], json!(["calls"]));
                 assert_eq!(request["packages"].as_array().expect("exact domain").len(), 2);
-                let (seed, caller, id) = match request["edges"]["id"].as_str() {
+                let (seed, caller, id) = match request["edges"]["fqdn"].as_str() {
                     Some(PACKAGE_GREETING) => (PACKAGE_GREETING, PACKAGE_BRIDGE, 1),
                     Some(PACKAGE_BRIDGE) => (PACKAGE_BRIDGE, PACKAGE_ENTRY, 2),
                     Some(PACKAGE_ENTRY) => {
@@ -1739,7 +1735,7 @@ mod tests {
                     _ => return json_response(&json!({"outcome":"unavailable","reason":"insufficient_coverage"})),
                 };
                 let symbol = |id: &str| json!({
-                    "symbol": {"id":id,"registry":"pypi.org","name":id.split_once('#').expect("declaration").1,"language":"python",
+                    "symbol": {"fqdn":id,"registry":"pypi.org","name":id.split_once('#').expect("declaration").1,"language":"python",
                         "kind":"function","origin":{"source_kind":"synthetic"}}, "declarations":[]
                 });
                 json_response(&json!({
@@ -1953,11 +1949,11 @@ mod tests {
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
         let published = Arc::clone(&server.published.read().await.current);
-        let identity = rift_protocol::identity::SymbolIdentity::parse(ROOT)?;
+        let identity = rift_protocol::identity::SymbolFqdn::parse(ROOT)?;
         assert!(
             crate::global::workspace_release(
                 published.reads.dependency_context(),
-                identity.owner(),
+                &identity.owner(),
                 None
             )
             .is_some(),
@@ -2190,7 +2186,7 @@ mod tests {
         )
         .route("/rift/v1/symbols", axum::routing::post(|bytes: axum::body::Bytes| async move {
             let request: Value = serde_json::from_slice(&bytes).expect("exact symbol request");
-            assert_eq!(request["id"], ROOT);
+            assert_eq!(request["fqdn"], ROOT);
             assert_eq!(request["revision"], RELEASE);
             let origin = json!({
                 "source_kind":"authored", "location":"dependency",
@@ -2198,7 +2194,7 @@ mod tests {
             });
             json_response(&json!({"symbols": [{
                 "outcome":"found", "revision":RELEASE, "pagination":{"page":1,"pages":1,"max_results":1,"total":1},
-                "symbol":{"id":ROOT,"registry":"crates.io","name":"root","language":"rust","kind":"function","origin":origin},
+                "symbol":{"fqdn":ROOT,"registry":"crates.io","name":"root","language":"rust","kind":"function","origin":origin},
                 "declarations":[{"origin":origin,"unit":UNIT,"range":{"start":0,"end":12},"line":1,
                     "signature_indices":[],"type_indices":[],"documentation_indices":[]}]
             }]}))
@@ -2207,7 +2203,7 @@ mod tests {
             let observed = Arc::clone(&observed);
             async move {
                 let request: Value = serde_json::from_slice(&bytes).expect("exact syntax element request");
-                assert_eq!(request["symbol"], ROOT);
+                assert_eq!(request["fqdn"], ROOT);
                 assert_eq!(request["revision"], RELEASE);
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let page_number = request["page"].as_u64().expect("page");
@@ -2226,7 +2222,7 @@ mod tests {
                 }).collect::<Vec<_>>();
                 let pagination = rift_protocol::read::Pagination::new(page_number, max_results, 2);
                 let selected = declarations.into_iter().skip(pagination.offset()).take(usize::try_from(max_results).expect("fixture count")).collect::<Vec<_>>();
-                let page = json!({"symbol":ROOT,"revision":RELEASE,"declarations":selected,"pagination":pagination});
+                let page = json!({"fqdn":ROOT,"revision":RELEASE,"declarations":selected,"pagination":pagination});
                 json_response(&json!({"symbols":[page]}))
             }
         }));

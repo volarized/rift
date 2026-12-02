@@ -48,17 +48,17 @@ fn analysis(javascript: &str, captured_metadata: bool) -> PackageAnalysis {
     PackageAnalyzer::analyze(input, 1).expect("normalized entry declarations")
 }
 
-fn identity(owner: &SymbolOwner, names: &[&str]) -> SymbolId {
-    let identity = rift_protocol::identity::SymbolIdentity::new(
+fn identity(owner: &SymbolOwner, names: &[&str]) -> SymbolFqdn {
+    let identity = rift_protocol::identity::SymbolFqdn::new(
         owner.clone(),
-        Language::from_identity_segment("javascript").expect("language"),
-        rift_protocol::identity::SymbolPath::module_specifier(
+        &Language::from_identity_segment("javascript").expect("language"),
+        &rift_protocol::identity::SymbolPath::module_specifier(
             names.first().expect("fixture module"),
             names[1..].iter().map(|name| (*name).to_owned()).collect(),
         ),
     )
     .expect("logical defining identity");
-    SymbolId::parse(&identity.wire_identity()).expect("canonical wire identity")
+    SymbolFqdn::parse(identity.as_str()).expect("canonical wire identity")
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn explicit_alias_keeps_defining_object_and_original_export_span() {
     let object = publication
         .objects
         .iter()
-        .find(|object| object.id.as_ref() == Some(&definition))
+        .find(|object| object.fqdn.as_ref() == Some(&definition))
         .expect("defining formatter object");
     assert_eq!(object.name, "format2");
     assert_eq!(object.language.name, "javascript");
@@ -80,7 +80,7 @@ fn explicit_alias_keeps_defining_object_and_original_export_span() {
         publication
             .objects
             .iter()
-            .filter(|object| object.id.as_ref() == Some(&definition))
+            .filter(|object| object.fqdn.as_ref() == Some(&definition))
             .count(),
         1
     );
@@ -88,7 +88,7 @@ fn explicit_alias_keeps_defining_object_and_original_export_span() {
         publication
             .objects
             .iter()
-            .any(|object| object.id.as_ref() == Some(&nested))
+            .any(|object| object.fqdn.as_ref() == Some(&nested))
     );
     let bindings = publication
         .declarations
@@ -164,7 +164,12 @@ fn missing_entry_contract_keeps_both_physical_languages_unresolved() {
             .iter()
             .any(|object| object.name == "format")
     );
-    assert!(publication.objects.iter().all(|object| object.id.is_none()));
+    assert!(
+        publication
+            .objects
+            .iter()
+            .all(|object| object.fqdn.is_none())
+    );
     assert!(publication.declarations.is_empty());
     assert!(publication.edges.is_empty());
     assert!(
@@ -189,13 +194,13 @@ fn alias_collision_retains_definitions_without_arbitrary_target() {
         publication
             .objects
             .iter()
-            .any(|object| object.id.as_ref() == Some(&lexical))
+            .any(|object| object.fqdn.as_ref() == Some(&lexical))
     );
     assert!(
         publication
             .objects
             .iter()
-            .any(|object| object.id.as_ref() == Some(&other))
+            .any(|object| object.fqdn.as_ref() == Some(&other))
     );
     assert!(
         !publication
@@ -273,7 +278,7 @@ fn public_alias_keeps_original_export_binding_and_incoming_target() {
     let alias_object = publication
         .objects
         .iter()
-        .find(|object| object.id.as_ref() == Some(&alias))
+        .find(|object| object.fqdn.as_ref() == Some(&alias))
         .expect("established alias object");
     assert!(
         alias_object

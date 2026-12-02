@@ -2,8 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::SymbolId;
-use rift_protocol::{identity::SymbolIdentity, read::SymbolKind};
+use rift_protocol::{identity::SymbolFqdn, read::SymbolKind};
 use rift_syntax::{
     ByteRange, ScopedIdentityAnchors, StaticBodyMember, StaticCall, StaticCallee, StaticFacts,
     SyntaxSymbol,
@@ -22,7 +21,7 @@ impl<'source> FileScopes<'source> {
         file: &SelectedFile<'source>,
         facts: &'source StaticFacts,
         restored: &BTreeMap<&str, &SyntaxSymbol>,
-        anchors: &BTreeMap<String, SymbolId>,
+        anchors: &BTreeMap<String, SymbolFqdn>,
         fallback: &ScopedIdentityAnchors,
         placed: &mut ScopedIdentityAnchors,
     ) {
@@ -51,7 +50,7 @@ impl<'source> FileScopes<'source> {
                 members.insert(property.item_range, (property, member));
             }
         }
-        let mut nested = BTreeMap::<ByteRange, (&SyntaxSymbol, SymbolId)>::new();
+        let mut nested = BTreeMap::<ByteRange, (&SyntaxSymbol, SymbolFqdn)>::new();
         let mut occupied = anchors
             .values()
             .chain(placed.values().flat_map(|ordinals| ordinals.values()))
@@ -72,7 +71,7 @@ impl<'source> FileScopes<'source> {
                     continue;
                 }
                 current.cloned().or_else(|| {
-                    let owner = SymbolIdentity::parse(owner.as_str()).ok()?;
+                    let owner = SymbolFqdn::parse(owner.as_str()).ok()?;
                     literal_property_identity(&owner, &property.name)
                 })
             } else {

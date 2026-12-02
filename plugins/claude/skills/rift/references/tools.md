@@ -4,15 +4,15 @@ Generated from the served tool surface.
 
 ## edges
 
-Reads the known edges of one symbol by its canonical `id`, or of each symbol of a list
-of IDs, and reports the `revision` each was read at. The answer holds one entry per ID,
-in request order; each edge names its `direction` (`in` or `out`), its `kind`, and the
+Reads the known edges of one symbol by its canonical `fqdn`, or of each symbol of a list
+of FQDNs, and reports the `revision` each was read at. The answer holds one entry per
+FQDN in request order. Each edge names its `direction` (`in` or `out`), its `kind`, and the
 symbol at its other end. Use `symbols` to read a symbol's declarations and `search` for
 walks over several edges.
 
 Parameters:
 
-- `id` (required) - Canonical symbol address, or a list of distinct addresses.
+- `fqdn` (required) - Canonical symbol address, or a list of distinct addresses.
 - `registry` - Selects the defining registry of a package symbol.
 - `revision` - Selects a commit, release, or served tree.
 
@@ -26,7 +26,7 @@ Use `revision` to read a commit or release, or to pin the served working tree.
 
 Parameters:
 
-- `symbol` (required) - The symbol whose declarations the server reads, or a list of distinct symbols.
+- `fqdn` (required) - The symbol whose declarations the server reads, or a list of distinct symbols.
 - `registry` - Defining registry of a package symbol.
 - `max_results` - Results per page, at most 100.
 - `page` - The 1-based page to read.
@@ -80,16 +80,16 @@ Parameters:
 
 ## symbols
 
-Reads one logical symbol by its canonical `id`, or each symbol of a list of IDs, and
-reports the selected `revision`. The answer holds one entry per ID, in request order.
+Reads one logical symbol by its canonical `fqdn`, or each symbol of a list of FQDNs, and
+reports the selected `revision`. The answer holds one entry per FQDN, in request order.
 `page` selects declarations at that revision. Documentation and declaration source are
 selected by default. `include` adds sections and `exclude` removes them. A complete miss
 returns no content. An unavailable selection returns its typed cause. Use `search` to
-discover identities and `facets` to read syntax structure.
+discover FQDNs and `facets` to read syntax structure.
 
 Parameters:
 
-- `id` (required) - Canonical symbol address, or a list of distinct addresses.
+- `fqdn` (required) - Canonical symbol address, or a list of distinct addresses.
 - `registry` - Selects the defining registry of a package symbol.
 - `include` - Sections to add to the default `documentation` and `source` selections.
 - `exclude` - Sections to remove after applying the defaults and `include`.

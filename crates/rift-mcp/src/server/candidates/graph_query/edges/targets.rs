@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use rift_error::RiftError;
-use rift_protocol::identity::SymbolIdentity;
-use rift_protocol::read::{EdgeKind, ReadWarning, SymbolId, SymbolKind};
+use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::read::{EdgeKind, ReadWarning, SymbolKind};
 use rift_protocol::revision::Revision;
 use rift_search::sparql::RevisionIri;
 use rift_server::{CalleePackage, PackageCallee};
@@ -40,7 +40,7 @@ impl AdjacencyWalk<'_> {
         callees: &[PackageCallee],
         kind: EdgeKind,
         lookup_details: bool,
-    ) -> Result<Vec<Option<SymbolId>>, RiftError> {
+    ) -> Result<Vec<Option<SymbolFqdn>>, RiftError> {
         let named = self
             .name_package_targets_unreported(callees, kind, lookup_details)
             .await?;
@@ -56,7 +56,7 @@ impl AdjacencyWalk<'_> {
         callees: &[PackageCallee],
         kind: EdgeKind,
         lookup_details: bool,
-    ) -> Result<Vec<Option<SymbolId>>, RiftError> {
+    ) -> Result<Vec<Option<SymbolFqdn>>, RiftError> {
         if callees.is_empty() {
             return Ok(Vec::new());
         }
@@ -93,7 +93,7 @@ impl AdjacencyWalk<'_> {
         callees: &[PackageCallee],
         kind: EdgeKind,
         lookup_details: bool,
-    ) -> Result<Vec<Option<SymbolId>>, RiftError> {
+    ) -> Result<Vec<Option<SymbolFqdn>>, RiftError> {
         let client = self.server.global.client(&self.configuration).await?;
         let declarations = crate::global::callee_declarations_bounded(
             &client,
@@ -170,7 +170,7 @@ impl AdjacencyWalk<'_> {
         &mut self,
         callees: &[PackageCallee],
         kind: EdgeKind,
-    ) -> Result<Vec<Option<SymbolId>>, RiftError> {
+    ) -> Result<Vec<Option<SymbolFqdn>>, RiftError> {
         let (_, roots) = self.local.as_ref().ok_or_else(coverage_failure)?;
         let roots = roots.clone();
         let tree = self.server.root.clone();
@@ -281,11 +281,11 @@ fn type_target(kind: EdgeKind) -> bool {
 
 fn release_matches(
     callee: &PackageCallee,
-    identity: &SymbolId,
+    identity: &SymbolFqdn,
     revision: &Revision,
     context: &rift_dependency::DependencyContext,
 ) -> Result<bool, RiftError> {
-    let identity = SymbolIdentity::parse(identity.as_str())?;
+    let identity = SymbolFqdn::parse(identity.as_str())?;
     let observed = match callee.package() {
         CalleePackage::Installed(package) if identity.matches_owner(&package.owner()?) => {
             Some(package.release()?)
@@ -293,7 +293,7 @@ fn release_matches(
         CalleePackage::Runtime(runtime) if identity.matches_owner(&runtime.owner()?) => {
             Some(runtime.release()?)
         }
-        _ => selected_release(context, identity.owner()),
+        _ => selected_release(context, &identity.owner()),
     };
     Ok(observed.as_ref() == Some(revision))
 }

@@ -16,7 +16,8 @@ use super::{
 };
 use crate::static_resolution::{ExternalOccurrence, StaticOccurrence};
 use get_size2::{GetSize as _, GetSizeTracker};
-use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId, SymbolId};
+use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId};
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::EdgeDerivation;
 use rift_protocol::read::EdgeKind;
 use rift_provider::NormalizedTarget;
@@ -55,7 +56,7 @@ impl Attributes {
         }
     }
 
-    fn edge(self, from: &SymbolId, to: &SymbolId, occurrence: DeclarationBinding) -> Edge {
+    fn edge(self, from: &SymbolFqdn, to: &SymbolFqdn, occurrence: DeclarationBinding) -> Edge {
         Edge {
             from: from.clone(),
             to: to.clone(),
@@ -71,8 +72,8 @@ impl Attributes {
 
 #[derive(Clone, Copy)]
 pub(super) struct View<'a> {
-    pub(super) from: &'a SymbolId,
-    to: &'a SymbolId,
+    pub(super) from: &'a SymbolFqdn,
+    to: &'a SymbolFqdn,
     binding: &'a DeclarationBinding,
     attributes: Attributes,
 }
@@ -97,7 +98,7 @@ impl<'a> View<'a> {
         occurrence: &'a StaticOccurrence,
         definitions: &mut DefinitionCursor<'a>,
         spans: &'a DefinitionSpans,
-        modules: &'a BTreeMap<SourceUnitId, SymbolId>,
+        modules: &'a BTreeMap<SourceUnitId, SymbolFqdn>,
         mode: FileModuleReference,
     ) -> Option<Self> {
         if occurrence.edge_kind.is_some() && occurrence.edge_from.is_none() {
@@ -133,7 +134,7 @@ impl<'a> View<'a> {
         occurrence: &'a ExternalOccurrence,
         definitions: &mut DefinitionCursor<'a>,
         spans: &'a DefinitionSpans,
-        modules: &'a BTreeMap<SourceUnitId, SymbolId>,
+        modules: &'a BTreeMap<SourceUnitId, SymbolFqdn>,
     ) -> Option<Self> {
         Some(Self {
             from: occurrence
@@ -167,8 +168,8 @@ impl<'a> View<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Candidate {
     lane: u8,
-    from: SymbolId,
-    to: SymbolId,
+    from: SymbolFqdn,
+    to: SymbolFqdn,
     range: SourceRange,
     attributes: Attributes,
 }
@@ -182,7 +183,7 @@ impl Candidate {
             && self.attributes == view.attributes
     }
 
-    fn key(&self) -> (&SymbolId, &SymbolId, EdgeKind, SourceRange) {
+    fn key(&self) -> (&SymbolFqdn, &SymbolFqdn, EdgeKind, SourceRange) {
         (&self.from, &self.to, self.attributes.kind, self.range)
     }
 
@@ -198,8 +199,8 @@ impl Candidate {
 #[derive(Debug)]
 struct Unit {
     inputs: Box<[Candidate]>,
-    from: Vec<SymbolId>,
-    to: Vec<SymbolId>,
+    from: Vec<SymbolFqdn>,
+    to: Vec<SymbolFqdn>,
     static_count: usize,
 }
 
@@ -249,8 +250,8 @@ impl Cursor<'_> {
 #[derive(Default)]
 struct Changes {
     units: BTreeSet<SourceUnitId>,
-    outgoing: BTreeMap<SymbolId, Vec<Edge>>,
-    incoming: BTreeMap<SymbolId, Vec<Edge>>,
+    outgoing: BTreeMap<SymbolFqdn, Vec<Edge>>,
+    incoming: BTreeMap<SymbolFqdn, Vec<Edge>>,
 }
 
 impl Changes {
@@ -304,7 +305,7 @@ impl Changes {
 
 fn update(
     prior: Option<&Adjacency>,
-    patches: BTreeMap<SymbolId, Vec<Edge>>,
+    patches: BTreeMap<SymbolFqdn, Vec<Edge>>,
     changed: &BTreeSet<SourceUnitId>,
     deduplicate: bool,
 ) -> Adjacency {
@@ -619,28 +620,29 @@ impl Snapshot {
 mod tests {
     use rift_core::{
         DeclarationBinding, FileDigest, ReferenceRole, SourcePath, SourceRange, SourceResolverId,
-        SourceUnitId, SymbolId,
+        SourceUnitId,
     };
+    use rift_protocol::identity::SymbolFqdn;
     use rift_protocol::read::EdgeKind;
     use rift_provider::NormalizedTarget;
 
     use super::{Candidate, INPUT_BYTES_MAX, candidate_material_fits};
     use crate::static_resolution::{StaticOccurrence, StaticResolution};
 
-    fn callee() -> SymbolId {
-        let identity = rift_protocol::identity::SymbolIdentity::new(
+    fn callee() -> SymbolFqdn {
+        let identity = rift_protocol::identity::SymbolFqdn::new(
             rift_protocol::identity::SymbolOwner::Local,
-            rift_core::Language {
+            &rift_core::Language {
                 name: "rust".to_owned(),
                 dialect: None,
             },
-            rift_protocol::identity::SymbolPath::declaration(
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".to_owned()],
                 vec!["callee".to_owned()],
             ),
         )
         .expect("canonical fixture identity");
-        SymbolId::new(identity.wire_identity()).expect("fixture symbol")
+        SymbolFqdn::parse(identity.as_str()).expect("fixture symbol")
     }
 
     fn occurrence(start: u64, edge_kind: Option<EdgeKind>) -> StaticOccurrence {

@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
 use rift_protocol::read::{
-    ReadWarning, SearchParams, SearchParamsTarget, SearchResult, SearchScope, SymbolId,
+    ReadWarning, SearchParams, SearchParamsTarget, SearchResult, SearchScope,
 };
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
@@ -184,9 +184,7 @@ impl RiftProxy {
         deadline: tokio::time::Instant,
     ) -> Result<Response, RiftError> {
         if let Some(adjacency) = query.adjacency_selection() {
-            let owner = SymbolIdentity::parse(adjacency.seed.as_str())?
-                .owner()
-                .clone();
+            let owner = SymbolFqdn::parse(adjacency.seed.as_str())?.owner().clone();
             if let Some(backend) = identity::backend_key(&owner) {
                 let local = identity::dispatch_id(&adjacency.seed, &backend)?;
                 let mut dispatched = request.clone();
@@ -691,7 +689,7 @@ fn qualify_answer(answer: &mut QueryAnswer, backend: &str) -> Result<(), RiftErr
 fn qualify_term(term: &mut RdfTerm, backend: &str) -> Result<(), RiftError> {
     if let RdfTerm::Iri { value } = term
         && value.starts_with("rift://symbol/local/")
-        && let Ok(mut id) = SymbolId::parse(value)
+        && let Ok(mut id) = SymbolFqdn::parse(value)
     {
         identity::qualify_id(&mut id, backend)?;
         value.clear();

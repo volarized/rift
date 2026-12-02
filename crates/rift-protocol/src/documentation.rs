@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::configuration::{ByteSize, ConfigurationViolation, first_out_of_range};
 use crate::read::{
-    Digest, Language, PathPattern, ProjectPath, SourceUnitId, SymbolId, SymbolOrigin, TextRange,
+    Digest, Language, PathPattern, ProjectPath, SourceUnitId, SymbolFqdn, SymbolOrigin, TextRange,
 };
 use crate::source::pattern_list_violation;
 
@@ -286,7 +286,7 @@ pub struct DocumentationBlock {
     pub chunks: Vec<DocumentationChunk>,
     /// Owning declaration for an attached comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub symbol: Option<SymbolId>,
+    pub symbol: Option<SymbolFqdn>,
 }
 
 /// An authored link's resolved destination.
@@ -308,7 +308,7 @@ pub enum DocumentationTarget {
     /// One exact declaration.
     Symbol {
         /// Target declaration identity.
-        symbol: SymbolId,
+        symbol: SymbolFqdn,
     },
 }
 
@@ -383,7 +383,7 @@ pub struct DocumentationReference {
     /// Block containing this reference.
     pub block: DocumentationDigest,
     /// Exact declaration this reference describes.
-    pub target: SymbolId,
+    pub target: SymbolFqdn,
     /// Reference range in its content owner.
     pub range: TextRange,
     /// Exact authored spelling.

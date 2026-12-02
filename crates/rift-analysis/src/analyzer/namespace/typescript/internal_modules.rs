@@ -3,8 +3,8 @@
 use super::entry::{Entry, PackageFiles};
 use super::{
     BTreeMap, BTreeSet, Exports, NamespaceInput, PackageMetadata, PreparedNamespace, ProjectPath,
-    SelectedFile, SymbolId, SymbolIdentity, SymbolOwner, binding_name, declaration_anchors,
-    observations, prepare_anchors, selected_source_is_valid,
+    SelectedFile, SymbolFqdn, SymbolOwner, binding_name, declaration_anchors, observations,
+    prepare_anchors, selected_source_is_valid,
 };
 use crate::static_resolution::is_declaration_file;
 use rift_syntax::ScopedIdentityAnchors;
@@ -113,8 +113,8 @@ pub(super) fn prepare(
 fn module_scoped_anchors(
     input: &NamespaceInput<'_>,
     file: &SelectedFile<'_>,
-    anchors: &mut BTreeMap<String, SymbolId>,
-    ambient: &BTreeMap<String, SymbolId>,
+    anchors: &mut BTreeMap<String, SymbolFqdn>,
+    ambient: &BTreeMap<String, SymbolFqdn>,
     class_members: &ScopedIdentityAnchors,
 ) -> ScopedIdentityAnchors {
     let scopes = scopes::FileScopes::new(file.syntax, file.source);
@@ -308,7 +308,7 @@ fn held_modules(prepared: &PreparedNamespace) -> BTreeMap<(String, String), Opti
     let mut modules = BTreeMap::new();
     for (path, anchors) in &prepared.anchors {
         for anchor in anchors.values() {
-            let Ok(identity) = SymbolIdentity::parse(anchor.as_str()) else {
+            let Ok(identity) = SymbolFqdn::parse(anchor.as_str()) else {
                 continue;
             };
             let module = identity.path().specifier();

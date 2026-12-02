@@ -104,7 +104,7 @@ fn dependency_and_assigned_member_rows_restore_after_restart() {
     );
     assert_eq!(restored_rows(&artifacts), SOURCES.len());
 
-    // A stored dependency target that is no symbol identity refuses only its own row.
+    // A stored dependency target that is no symbol FQDN refuses only its own row.
     let main = ProjectPath::new("main.ts").expect("fixture path");
     let text = String::from_utf8(artifacts[&main].to_vec()).expect("textual row");
     assert!(text.contains("rift://symbol/npm/zod/typescript/zod#z/string"));

@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{
     Contribution, ContributionKey, ContributionOrigin, Extensions, IndexRevision,
-    PortableSymbolFacts, ProviderId, SymbolId, SymbolRecord, SymbolResolution,
+    PortableSymbolFacts, ProviderId, SymbolRecord, SymbolResolution,
 };
-use rift_protocol::read::{SourceLocationKind, Symbol, SymbolId as WireSymbolId, SymbolOrigin};
+use rift_protocol::read::{SourceLocationKind, Symbol, SymbolFqdn, SymbolOrigin};
 
 use crate::NormalizedGraph;
 
@@ -54,12 +54,12 @@ impl PresentationDisagreement {
 #[derive(Debug, Clone)]
 pub struct AssembledSymbol {
     index_revision: IndexRevision,
-    identity: Option<SymbolId>,
+    identity: Option<SymbolFqdn>,
     resolution: SymbolResolution,
     contributions: Vec<ContributionKey>,
     facts: Option<PortableSymbolFacts>,
     origin: ContributionOrigin,
-    container: Option<SymbolId>,
+    container: Option<SymbolFqdn>,
     references: Vec<crate::NormalizedReference>,
     edges: Vec<crate::NormalizedEdge>,
     namespaced: Vec<(ProviderId, Extensions)>,
@@ -92,7 +92,7 @@ impl AssembledSymbol {
 
     /// Returns established identity when available.
     #[must_use]
-    pub const fn identity(&self) -> Option<&SymbolId> {
+    pub const fn identity(&self) -> Option<&SymbolFqdn> {
         self.identity.as_ref()
     }
 
@@ -120,9 +120,9 @@ impl AssembledSymbol {
         &self.origin
     }
 
-    /// Returns normalized containing symbol identity.
+    /// Returns normalized containing symbol FQDN.
     #[must_use]
-    pub const fn container(&self) -> Option<&SymbolId> {
+    pub const fn container(&self) -> Option<&SymbolFqdn> {
         self.container.as_ref()
     }
 
@@ -162,14 +162,8 @@ impl AssembledSymbol {
             }
         }
         let mut symbol = Self::wire_facts(facts, &self.origin);
-        symbol.id = self
-            .identity
-            .as_ref()
-            .map(|identity| WireSymbolId(identity.as_str().to_owned()));
-        symbol.container = self
-            .container
-            .as_ref()
-            .map(|container| WireSymbolId(container.as_str().to_owned()));
+        symbol.fqdn.clone_from(&self.identity);
+        symbol.container.clone_from(&self.container);
         symbol.extensions = Extensions(extension_values);
         symbol
     }
@@ -185,7 +179,7 @@ impl AssembledSymbol {
             .filter(|_| origin.location == Some(SourceLocationKind::Dependency))
             .and_then(|package| rift_protocol::identity::Registry::parse(&package.registry).ok());
         Symbol {
-            id: None,
+            fqdn: None,
             registry,
             language: facts.language().clone(),
             name: facts.name().to_owned(),
@@ -754,12 +748,13 @@ mod tests {
         Contribution, ContributionKey, ContributionOrigin, ContributionReference, ExactKind,
         IndexRevision, PortableSymbolFacts, ProviderId, ProviderRevision, ProviderSymbolId,
         SourceApplicability, SourceKind, SourceLocation, SourceRange, SourceRevision, SourceUnitId,
-        SymbolId, SymbolKind, TreeRevision,
+        SymbolKind, TreeRevision,
     };
     use rift_core::{
         ContributionEdge, DeclarationBinding, Documentation, DocumentationFormat, EdgeKind,
         Extensions, Language, ReferenceRole, SemanticReference,
     };
+    use rift_protocol::identity::SymbolFqdn;
 
     use super::{AssemblySources, PresentationField, SymbolAssembler};
     use crate::{Normalizer, ProviderPublication, PublicationLimits, PublicationSet};
@@ -826,7 +821,7 @@ mod tests {
                         .expect("source unit"),
                     SourceRange::new(0, 8).expect("range"),
                 ))
-                .identity_anchor(SymbolId::new(identity).expect("identity"));
+                .identity_anchor(SymbolFqdn::parse(identity).expect("identity"));
         }
         builder.build().expect("contribution")
     }
@@ -930,7 +925,7 @@ mod tests {
                 "raw facts cannot bypass portable admission"
             );
             let symbol = super::AssembledSymbol::wire_facts(&facts, &origin);
-            assert_eq!(symbol.id, None);
+            assert_eq!(symbol.fqdn, None);
             assert_eq!(symbol.container, None);
             assert_eq!(symbol.name, name);
             assert_eq!(symbol.name_is_public(), characters <= 4096);
@@ -1130,7 +1125,7 @@ mod tests {
                 unit.clone(),
                 SourceRange::new(start, start + 8).expect("declaration range"),
             ))
-            .identity_anchor(SymbolId::new(identity).expect("identity"))
+            .identity_anchor(SymbolFqdn::parse(identity).expect("identity"))
             .build()
             .expect("alternate contribution");
             let contributions = [(alternate.key().clone(), &alternate)];
@@ -1188,7 +1183,7 @@ mod tests {
                 .expect("unit"),
             SourceRange::new(start, start + 1).expect("range"),
         ))
-        .identity_anchor(SymbolId::new(identity).expect("identity"))
+        .identity_anchor(SymbolFqdn::parse(identity).expect("identity"))
         .build()
         .expect("contribution")
     }
@@ -1289,7 +1284,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 order
             );
-            assert_eq!(assembled.container().map(SymbolId::as_str), container);
+            assert_eq!(assembled.container().map(SymbolFqdn::as_str), container);
             assert_eq!(facts.visibility_spelling(), visibility);
         }
     }
@@ -1305,7 +1300,7 @@ mod tests {
         let lsp_first = SymbolAssembler::assemble(&graph, record, &[provider("lsp")])
             .expect("assembled symbol");
         assert_eq!(
-            lsp_first.identity().map(SymbolId::as_str),
+            lsp_first.identity().map(SymbolFqdn::as_str),
             Some("rift://symbol/local/rust/app#Beacon")
         );
         assert_eq!(lsp_first.facts().expect("portable facts").name(), "beacon");
@@ -1465,7 +1460,7 @@ mod tests {
         let graph = graph();
         let record = rift_core::SymbolRecord::new(
             IndexRevision::new(2).expect("index"),
-            Some(SymbolId::new("symbol:other").expect("identity")),
+            Some(SymbolFqdn::parse("rift://symbol/local/rust/fixture#other").expect("identity")),
             rift_core::SymbolResolution::Established,
             vec![graph.records()[0].contributions()[0].clone()],
         )

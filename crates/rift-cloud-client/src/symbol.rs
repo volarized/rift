@@ -2,8 +2,8 @@ use rift_core::SourceUnitId;
 use rift_error::RiftError;
 
 use rift_protocol::{
-    identity::{Registry, SymbolIdentity, SymbolOwner},
-    read::{Language, SourceKind, SourceLocationKind, SymbolId, SymbolOrigin},
+    identity::{Registry, SymbolFqdn, SymbolOwner},
+    read::{Language, SourceKind, SourceLocationKind, SymbolOrigin},
     revision::{Revision, RevisionPoint},
     symbol_read::{ExactSymbolParams, ExactSymbolResult, ExactSymbolsParams, ExactSymbolsResult},
 };
@@ -109,8 +109,8 @@ impl GlobalClient {
                 self.inner.config.max_source,
             );
             let entries_valid =
-                value.symbols.len() == request.id.as_slice().len()
-                    && value.symbols.iter().zip(&request.id).all(|(entry, id)| {
+                value.symbols.len() == request.fqdn.as_slice().len()
+                    && value.symbols.iter().zip(&request.fqdn).all(|(entry, id)| {
                         valid_result(&request.exact(id), entry, source_bytes_max)
                     });
             if !entries_valid {
@@ -130,10 +130,10 @@ impl GlobalClient {
 }
 
 fn validate_request(request: &ExactSymbolsParams) -> Result<(), RiftError> {
-    for id in &request.id {
+    for id in &request.fqdn {
         validate_release_selector(
             id,
-            "id",
+            "fqdn",
             request.registry.as_ref(),
             request.revision.as_ref(),
         )?;
@@ -157,14 +157,14 @@ fn validate_request(request: &ExactSymbolsParams) -> Result<(), RiftError> {
 
 /// Admits a package or runtime address with its optional registry and release selectors.
 pub(crate) fn validate_release_selector(
-    id: &SymbolId,
+    id: &SymbolFqdn,
     id_field: &'static str,
     registry: Option<&Registry>,
     revision: Option<&Revision>,
-) -> Result<SymbolIdentity, RiftError> {
+) -> Result<SymbolFqdn, RiftError> {
     let invalid =
         |field| failure::request_invalid("validate_request", field, "field failed validation");
-    let identity = SymbolIdentity::parse(id.as_str())?;
+    let identity = SymbolFqdn::parse(id.as_str())?;
     match identity.owner() {
         SymbolOwner::Package { .. } => {}
         SymbolOwner::Runtime { .. } if registry.is_none() => {}
@@ -185,7 +185,7 @@ fn valid_result(
     if !result.is_valid_for_request(request) {
         return false;
     }
-    let Ok(identity) = SymbolIdentity::parse(request.id.as_str()) else {
+    let Ok(identity) = SymbolFqdn::parse(request.fqdn.as_str()) else {
         return false;
     };
     let answered = result.revision();
@@ -235,7 +235,7 @@ fn valid_result(
                         SourceUnitId::parse(unit.as_str()).is_ok_and(|unit| {
                             (unit.source_owner() == Some(owner)
                                 && valid_origin(&declaration.origin, owner, version))
-                                || (typeshed_stdlib_unit(&unit, owner, identity.language())
+                                || (typeshed_stdlib_unit(&unit, owner, &identity.language())
                                     && declaration.origin.location
                                         == Some(SourceLocationKind::External)
                                     && declaration.origin.source_kind == SourceKind::Authored
@@ -249,7 +249,7 @@ fn valid_result(
                     request.include.documentation
                         && valid_documentation(
                             context,
-                            &request.id,
+                            &request.fqdn,
                             (owner, &symbol.origin),
                             source_bytes_max,
                         )
@@ -322,7 +322,7 @@ pub(crate) fn valid_origin(
 /// the answered symbol's `origin`.
 fn valid_documentation(
     context: &rift_protocol::documentation::DocumentationContext,
-    target: &rift_protocol::read::SymbolId,
+    target: &rift_protocol::read::SymbolFqdn,
     (owner, origin): (&SymbolOwner, &SymbolOrigin),
     source_bytes_max: usize,
 ) -> bool {

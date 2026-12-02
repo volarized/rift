@@ -37,7 +37,7 @@ fn publication() -> PackagePublication {
     let call = SOURCE.find("len").expect("call occurrence");
     let mut publication = serde_json::from_value(json!({
         "format_revision": PACKAGE_PUBLICATION_FORMAT_REVISION,
-        "identity_format": rift_protocol::identity::SYMBOL_IDENTITY_FORMAT_REVISION,
+        "identity_format": rift_protocol::identity::SYMBOL_FQDN_FORMAT_REVISION,
         "analyzer_revision": "00000000", "owner": owner, "source_digest": "00000000",
         "revision": "rift://revision/pypi/pypi.org/demo@1.0.0",
         "units": [{
@@ -46,9 +46,9 @@ fn publication() -> PackagePublication {
             "digest": "00000000"
         }],
         "objects": [
-            {"id": MODULE, "name": "demo", "language": "python", "kind": "module",
+            {"fqdn": MODULE, "name": "demo", "language": "python", "kind": "module",
              "kinds": ["module"], "origin": authored},
-            {"id": LEAF, "name": "leaf", "language": "python", "kind": "function",
+            {"fqdn": LEAF, "name": "leaf", "language": "python", "kind": "function",
              "kinds": ["callable"], "container": MODULE}
         ],
         "declarations": [

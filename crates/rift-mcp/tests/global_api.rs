@@ -140,11 +140,11 @@ pub(crate) struct GlobalFixture {
 /// What the symbol and search endpoints answer.
 #[derive(Clone, Copy)]
 pub(crate) enum SymbolFixture {
-    /// Hits whose symbol identities name the unit they sit in.
+    /// Hits whose symbol FQDNs name the unit they sit in.
     Valid,
     /// Declarations differing only in case, with their original source.
     CasePairs,
-    /// Hits whose symbol identities name another file, which the client refuses.
+    /// Hits whose symbol FQDNs name another file, which the client refuses.
     InvalidIdentity,
 }
 
@@ -428,7 +428,7 @@ async fn global_handler(
         state.hold_read().await;
         if options.refused_symbol.is_some_and(|named| {
             let id = json!(named_identity(named));
-            requested_ids(&body["id"]).contains(&id)
+            requested_ids(&body["fqdn"]).contains(&id)
         }) {
             return problem_response(StatusCode::BAD_REQUEST);
         }
@@ -541,11 +541,11 @@ fn requested_ids(selection: &Value) -> Vec<Value> {
 
 /// One group per requested subject, each with one `contains` edge to `helper_beacon`.
 fn symbol_edges(request: &Value) -> Value {
-    let seeds = requested_ids(&request["edges"]["id"]);
+    let seeds = requested_ids(&request["edges"]["fqdn"]);
     let target = collected_identity(SymbolFixture::Valid, "helper_beacon");
     let symbol = |id: &Value, name: &str| {
         json!({
-            "symbol": {"id": id, "name": name, "language": "rust", "kind": "function", "registry": "crates.io",
+            "symbol": {"fqdn": id, "name": name, "language": "rust", "kind": "function", "registry": "crates.io",
                        "origin": {"source_kind": "synthetic"}},
             "declarations": []
         })
@@ -675,7 +675,7 @@ pub(crate) fn named_unit(named: &NamedPosition) -> String {
 }
 
 pub(crate) fn named_identity(named: &NamedPosition) -> String {
-    use rift_protocol::identity::SymbolIdentity;
+    use rift_protocol::identity::SymbolFqdn;
     let owner = named_owner(named);
     let namespace = named
         .path
@@ -685,14 +685,15 @@ pub(crate) fn named_identity(named: &NamedPosition) -> String {
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let declarations = named.qualified_name.split('.').map(str::to_owned).collect();
-    SymbolIdentity::new(
+    SymbolFqdn::new(
         owner,
-        rift_protocol::read::Language::from_identity_segment("python")
+        &rift_protocol::read::Language::from_identity_segment("python")
             .expect("fixture language is supported"),
-        rift_protocol::identity::SymbolPath::declaration(namespace, declarations),
+        &rift_protocol::identity::SymbolPath::declaration(namespace, declarations),
     )
     .expect("fixture logical declaration")
-    .wire_identity()
+    .as_str()
+    .to_owned()
 }
 
 /// The declaration answer for `request`: each position [`NAMED_POSITIONS`] lists names its
@@ -714,7 +715,7 @@ fn declarations(request: &Value) -> Value {
                     json!({
                         "outcome": "found",
                         "position": position,
-                        "id": named_identity(named),
+                        "fqdn": named_identity(named),
                         "kind": named.kind,
                         "revision": named_release(named)
                     })
@@ -736,7 +737,7 @@ fn page(items: &[Value], warnings: &Value) -> Value {
         "corpus_revision": "corpus-v1",
         "documentation_revision": "0123abcd",
         "view": {
-            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "fqdn": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "expires_at": "2099-10-10T10:05:00Z"
         }
     })
@@ -745,11 +746,11 @@ fn page(items: &[Value], warnings: &Value) -> Value {
 /// The `/v1/symbols` answer to `body`: one entry per requested symbol, in request order, a
 /// found symbol with its page of declarations.
 fn symbols_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) -> Response {
-    let entries = requested_ids(&body["id"])
+    let entries = requested_ids(&body["fqdn"])
         .into_iter()
         .map(|id| {
             let mut single = body.clone();
-            single["id"] = id;
+            single["fqdn"] = id;
             numbered_result(
                 symbols(fixture, &single),
                 "declarations",
@@ -764,7 +765,7 @@ fn symbols_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) 
 /// The exact result for the canonical object named by `request`, retaining its original
 /// location.
 fn symbols(fixture: SymbolFixture, request: &Value) -> Value {
-    let id = request["id"].as_str().unwrap_or_default();
+    let id = request["fqdn"].as_str().unwrap_or_default();
     let declaration = fixture_declarations(fixture)
         .iter()
         .copied()
@@ -776,7 +777,7 @@ fn symbols(fixture: SymbolFixture, request: &Value) -> Value {
         return greeting_symbol();
     }
     let Some(declaration) = declaration else {
-        return json!({"outcome":"missing", "symbol_not_found":{"id":id,"alternatives":[]},"revision":release_revision(id)});
+        return json!({"outcome":"missing", "symbol_not_found":{"fqdn":id,"alternatives":[]},"revision":release_revision(id)});
     };
     let hit = collected_hit(fixture, declaration, false);
     let binding = json!({"origin":hit["symbol"]["origin"],"unit":hit["unit"],"range":hit["range"],"line":hit["line"],"signature_indices":[],"type_indices":[],"documentation_indices":[]});
@@ -794,7 +795,7 @@ fn symbols(fixture: SymbolFixture, request: &Value) -> Value {
     found
 }
 
-/// The release history of a collected `demo` symbol `id`: [`COLLECTED`] changed its body,
+/// The release history of a collected `demo` symbol `fqdn`: [`COLLECTED`] changed its body,
 /// and [`INTRODUCING_RELEASE`], the oldest release the fixture collected, introduced it.
 fn release_history(id: &str) -> Value {
     let (manager, name, version) = COLLECTED;
@@ -812,10 +813,10 @@ fn release_history(id: &str) -> Value {
     })
 }
 
-/// The release revision the global API answers a package or runtime symbol `id` at: the one
+/// The release revision the global API answers a package or runtime symbol `fqdn` at: the one
 /// release the fixture collected of its owner.
 fn release_revision(id: &str) -> Value {
-    let Ok(identity) = rift_protocol::identity::SymbolIdentity::parse(id) else {
+    let Ok(identity) = rift_protocol::identity::SymbolFqdn::parse(id) else {
         return json!("");
     };
     let (manager, name, version) = COLLECTED;
@@ -841,12 +842,12 @@ fn release_revision(id: &str) -> Value {
 
 /// The facet pages in request order. One absent symbol refuses a read of that symbol alone.
 fn facets_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) -> Response {
-    let ids = requested_ids(&body["symbol"]);
+    let ids = requested_ids(&body["fqdn"]);
     let mut entries = Vec::with_capacity(ids.len());
     let single = ids.len() == 1;
     for id in ids {
         let mut request = body.clone();
-        request["symbol"] = id;
+        request["fqdn"] = id;
         let entry = match symbol_kinds(fixture, &request) {
             Some(facets) => numbered_result(
                 facets,
@@ -855,7 +856,7 @@ fn facets_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) -
                 body["max_results"].as_u64().unwrap_or(10),
             ),
             None if single => return problem_response(StatusCode::NOT_FOUND),
-            None => json!({"symbol": request["symbol"], "reason": "read_failed"}),
+            None => json!({"fqdn": request["fqdn"], "reason": "read_failed"}),
         };
         entries.push(entry);
     }
@@ -866,7 +867,7 @@ fn facets_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) -
 /// [`COLLECTED_SOURCE`] lists them: the item syntax element, then its visibility, name, parameters,
 /// and body, in the fixture's view when the request names one. `None` for any other symbol.
 fn symbol_kinds(fixture: SymbolFixture, request: &Value) -> Option<Value> {
-    let id = request["symbol"].as_str()?;
+    let id = request["fqdn"].as_str()?;
     if id == named_identity(&NAMED_POSITIONS[0]) {
         return Some(runtime_facets(request));
     }
@@ -925,7 +926,7 @@ fn symbol_kinds(fixture: SymbolFixture, request: &Value) -> Option<Value> {
 
 fn facet_answer(id: &str, revision: &Value, syntax: &[Value]) -> Value {
     let root = &syntax[0];
-    json!({"symbol":id,"revision":revision,"declarations":[{
+    json!({"fqdn":id,"revision":revision,"declarations":[{
         "declaration":root["declaration"],"kind":root["kind"],"range":root["range"],
         "source":{"span":{"unit":root["unit"],"range":root["range"]},"text":root["source"]},
         "syntax":syntax
@@ -984,7 +985,7 @@ fn runtime_symbol() -> Value {
         "outcome":"found",
         "revision":release_revision(&named_identity(&NAMED_POSITIONS[0])),
         "symbol":{
-            "id":named_identity(&NAMED_POSITIONS[0]), "language":"python",
+            "fqdn":named_identity(&NAMED_POSITIONS[0]), "language":"python",
             "name":"len", "kind":"function", "origin":origin
         },
         "declarations":[declaration]
@@ -1009,7 +1010,7 @@ fn greeting_symbol() -> Value {
         "outcome":"found",
         "revision":release_revision(&named_identity(&NAMED_POSITIONS[1])),
         "symbol":{
-            "id":named_identity(&NAMED_POSITIONS[1]), "language":"python", "registry":origin["package"]["registry"],
+            "fqdn":named_identity(&NAMED_POSITIONS[1]), "language":"python", "registry":origin["package"]["registry"],
             "name":"greet", "kind":"function", "origin":origin
         },
         "declarations":[declaration]
@@ -1226,7 +1227,7 @@ pub(crate) fn collected_identity(fixture: SymbolFixture, declaration: &str) -> S
     } else {
         name
     };
-    rift_protocol::identity::SymbolIdentity::new(
+    rift_protocol::identity::SymbolFqdn::new(
         rift_protocol::identity::SymbolOwner::Package {
             manager: manager.to_owned(),
             registry: "crates.io".to_owned(),
@@ -1236,15 +1237,16 @@ pub(crate) fn collected_identity(fixture: SymbolFixture, declaration: &str) -> S
                 name.to_owned()
             },
         },
-        rift_protocol::read::Language::from_identity_segment("rust")
+        &rift_protocol::read::Language::from_identity_segment("rust")
             .expect("fixture language is supported"),
-        rift_protocol::identity::SymbolPath::declaration(
+        &rift_protocol::identity::SymbolPath::declaration(
             vec![root.into()],
             vec![declaration.into()],
         ),
     )
     .expect("fixture package and literal public declaration are canonical")
-    .wire_identity()
+    .as_str()
+    .to_owned()
 }
 
 /// One original declaration with its canonical package identity and physical source unit.
@@ -1260,7 +1262,7 @@ fn collected_hit(fixture: SymbolFixture, declaration: &str, with_source: bool) -
     let mut hit = json!({
         "package": package,
         "symbol": {
-            "id": collected_identity(fixture, declaration),
+            "fqdn": collected_identity(fixture, declaration),
             "registry": package["registry"],
             "kind": "function",
             "language": "rust",

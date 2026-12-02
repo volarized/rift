@@ -15,11 +15,13 @@ use rift_protocol::mcp_symbol::{
 };
 use rift_protocol::read::{
     ExactKind, FACETS_DECLARATIONS_MAX, FACETS_SOURCE_BYTES_MAX, FacetsParams, PackageIdentity,
-    RuntimeIdentity, SourceExcerpt, SourceUnitId, SourceUnitSpan, SymbolHistory, SymbolId,
+    RuntimeIdentity, SourceExcerpt, SourceUnitId, SourceUnitSpan, SymbolFqdn, SymbolHistory,
     SymbolInclude, TextRange, TraversalDirection,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
-use rift_protocol::symbol_read::{CapturedViewId, ExactSymbolParams, ExactSymbolResult, SymbolIds};
+use rift_protocol::symbol_read::{
+    CapturedViewId, ExactSymbolParams, ExactSymbolResult, SymbolFqdns,
+};
 use rift_server::ReadService;
 
 use super::{super::ToolFailure, within_deadline};
@@ -42,7 +44,7 @@ pub(super) fn project_symbol(
             project_sources(reads, &mut found.declarations);
         }
         if sections.contains(&SymbolSection::History) {
-            found.history = match reads.exact_symbol_history(&params.id) {
+            found.history = match reads.exact_symbol_history(&params.fqdn) {
                 Ok(history) => history,
                 Err(error) => {
                     section_warning("history", &error.to_string());
@@ -54,15 +56,15 @@ pub(super) fn project_symbol(
     Ok(answer)
 }
 
-/// The edges of `id` in the project tree `reads` serves, at the `revision` the request
+/// The edges of `fqdn` in the project tree `reads` serves, at the `revision` the request
 /// names, if any.
 pub(super) fn project_symbol_edges(
     reads: &ReadService,
-    id: &SymbolId,
+    id: &SymbolFqdn,
     revision: Option<&Revision>,
 ) -> Result<SymbolEdges, RiftError> {
     let exact = ExactSymbolParams {
-        id: id.clone(),
+        fqdn: id.clone(),
         registry: None,
         include: SymbolInclude::default(),
         revision: revision.cloned(),
@@ -71,20 +73,20 @@ pub(super) fn project_symbol_edges(
     };
     Ok(match reads.exact_symbol(&exact, true)? {
         ExactSymbolResult::Found { revision, .. } => SymbolEdges::Found {
-            id: id.clone(),
+            fqdn: id.clone(),
             revision,
-            edges: project_edges(reads, id)?,
+            edges: project_edges(reads, id),
             warnings: Vec::new(),
         },
         ExactSymbolResult::Missing { revision, .. } => SymbolEdges::Missing {
-            id: id.clone(),
+            fqdn: id.clone(),
             revision,
             warnings: Vec::new(),
         },
         ExactSymbolResult::Unavailable {
             revision, reason, ..
         } => SymbolEdges::Unavailable {
-            id: id.clone(),
+            fqdn: id.clone(),
             revision,
             reason,
             warnings: Vec::new(),
@@ -163,15 +165,14 @@ fn local_endpoint(direction: TraversalDirection, record: &rift_analysis::Edge) -
     (direction, record.kind().into(), symbol.as_str())
 }
 
-fn project_edges(reads: &ReadService, id: &SymbolId) -> Result<Vec<SymbolEdge>, RiftError> {
-    let key = rift_core::SymbolId::new(id.as_str())?;
+fn project_edges(reads: &ReadService, id: &SymbolFqdn) -> Vec<SymbolEdge> {
     let store = reads.edges();
     if !store.is_complete() {
         section_warning("edges", "the captured index omits some edges");
     }
-    let edges = adjacent_records(store.incoming(&key), store.outgoing(&key))
+    let edges = adjacent_records(store.incoming(id), store.outgoing(id))
         .map(|(direction, record)| local_endpoint(direction, record));
-    Ok(bounded_edges(edges))
+    bounded_edges(edges)
 }
 
 struct EdgeBudget {
@@ -233,7 +234,7 @@ fn edge_endpoints(edges: BTreeSet<EdgeEndpoint<'_>>) -> Vec<SymbolEdge> {
         .map(|(direction, kind, symbol)| SymbolEdge {
             direction,
             kind: ExactKind(kind.to_owned()),
-            symbol: SymbolId(symbol.to_owned()),
+            symbol: SymbolFqdn::parse(symbol).expect("canonical symbol FQDN"),
         })
         .collect()
 }
@@ -246,7 +247,7 @@ pub(in crate::server) fn project_facets(
     if answer.declarations.is_empty() {
         return Ok(answer);
     }
-    let key = rift_core::SymbolId::new(answer.symbol.as_str())?;
+    let key = answer.fqdn.clone();
     let store = reads.edges();
     if !store.is_complete() {
         section_warning("edges", "the captured index omits some edges");
@@ -306,7 +307,7 @@ pub(super) async fn release_sections(
     client: &GlobalClient,
     deadline: RequestDeadline,
     sections: &SymbolSections,
-    id: &SymbolId,
+    id: &SymbolFqdn,
     found: &mut FoundSymbol,
 ) {
     let revision = &found.revision;
@@ -334,7 +335,7 @@ pub(super) async fn release_sections(
 pub(super) async fn release_symbol_edges(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    ids: &SymbolIds,
+    ids: &SymbolFqdns,
     revision: &Revision,
 ) -> Option<Vec<Vec<SymbolEdge>>> {
     release_edge_inventories(client, deadline, ids, revision)
@@ -350,7 +351,7 @@ pub(super) async fn release_symbol_edges(
 async fn attach_release_sources(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    id: &SymbolId,
+    id: &SymbolFqdn,
     revision: &Revision,
     offset: usize,
     declarations: &mut [SymbolDeclaration],
@@ -372,7 +373,7 @@ async fn attach_release_sources(
 async fn release_sources(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    id: &SymbolId,
+    id: &SymbolFqdn,
     revision: &Revision,
     offset: usize,
     declarations: &mut [SymbolDeclaration],
@@ -386,7 +387,7 @@ async fn release_sources(
     let mut remaining = FACETS_SOURCE_BYTES_MAX;
     let mut request = FacetsParams {
         registry: None,
-        symbol: rift_protocol::symbol_read::SymbolIds::one(id.clone()),
+        fqdn: rift_protocol::symbol_read::SymbolFqdns::one(id.clone()),
         revision: Some(revision.clone()),
         page: first as u64,
         max_results: per_page as u64,
@@ -430,12 +431,12 @@ fn release_excerpt(
 async fn release_history(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    id: &SymbolId,
+    id: &SymbolFqdn,
     revision: &Revision,
 ) -> Option<SymbolHistory> {
     let request = ExactSymbolParams {
         registry: None,
-        id: id.clone(),
+        fqdn: id.clone(),
         revision: Some(revision.clone()),
         page: 1,
         max_results: 1,
@@ -475,7 +476,7 @@ struct ReleaseAdjacency {
 async fn release_edge_inventories(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    ids: &SymbolIds,
+    ids: &SymbolFqdns,
     revision: &Revision,
 ) -> Option<Vec<ReleaseAdjacency>> {
     let outgoing = Box::pin(release_edges(
@@ -579,7 +580,7 @@ pub(super) async fn attach_release_facet_edges<'a>(
         }
     }
     for (revision, members) in releases {
-        let Ok(ids) = SymbolIds::new(members.iter().map(|symbol| symbol.symbol.clone()).collect())
+        let Ok(ids) = SymbolFqdns::new(members.iter().map(|symbol| symbol.fqdn.clone()).collect())
         else {
             section_warning("edges", "the answer names one symbol twice");
             continue;
@@ -600,7 +601,7 @@ pub(super) async fn attach_release_facet_edges<'a>(
 async fn release_edges(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    ids: &SymbolIds,
+    ids: &SymbolFqdns,
     revision: &Revision,
     direction: TraversalDirection,
     view: Option<CapturedViewId>,
@@ -633,7 +634,7 @@ async fn release_edges(
     };
     let request = EdgeSearchRequest {
         edges: EdgeSelection {
-            id: ids.clone(),
+            fqdn: ids.clone(),
             direction,
             kinds: Vec::new(),
         },
@@ -713,16 +714,16 @@ mod tests {
             .hits
             .iter()
             .find(|hit| hit.symbol.name == "helper")
-            .and_then(|hit| hit.symbol.id.clone())
+            .and_then(|hit| hit.symbol.fqdn.clone())
             .ok_or("an identified helper")?;
-        let key = rift_core::SymbolId::new(target.as_str())?;
+        let key = rift_protocol::identity::SymbolFqdn::parse(target.as_str())?;
 
-        let edges = project_edges(&reads, &target)?;
+        let edges = project_edges(&reads, &target);
         assert_eq!(
             edges.len(),
             store.incoming(&key).len() + store.outgoing(&key).len()
         );
-        let params: FacetsParams = serde_json::from_value(json!({"symbol": target.as_str()}))?;
+        let params: FacetsParams = serde_json::from_value(json!({"fqdn": target.as_str()}))?;
         let facets = project_facets(&reads, &params)?;
         assert!(!facets.declarations.is_empty());
         drop(recorder);
@@ -766,7 +767,7 @@ mod tests {
     fn occurrences_outside_a_facet_do_not_spend_its_budget() -> Result<(), serde_json::Error> {
         let unit = SourceUnitId::project("lib.rs");
         let mut facets: SymbolFacets = serde_json::from_value(json!({
-            "symbol": SYMBOL,
+            "fqdn": SYMBOL,
             "declarations": [{
                 "declaration":0, "kind":"function_item", "range":{"start":0,"end":2},
                 "source":{"span":{"unit":unit,"range":{"start":0,"end":2}},"text":"fn"},

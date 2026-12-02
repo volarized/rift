@@ -85,7 +85,7 @@ fn named_arrow_initializer_keeps_wrapped_parameters_in_its_written_scope() {
             let owner = publication
                 .objects
                 .iter()
-                .find(|object| object.id.as_ref() == Some(&declaration.symbol))
+                .find(|object| object.fqdn.as_ref() == Some(&declaration.symbol))
                 .filter(|object| object.kinds.contains(&SymbolKind::Parameter))
                 .and_then(|object| object.container.as_ref())
                 .expect("checked parameter owner");

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::SymbolId;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{ByteRange, SyntaxLimits, SyntaxSource};
 
@@ -10,8 +10,8 @@ use crate::NamespaceInput;
 pub(super) fn retain_valid_declarations(
     input: &NamespaceInput<'_>,
     file: &SelectedFile<'_>,
-    mut anchors: BTreeMap<String, SymbolId>,
-) -> BTreeMap<String, SymbolId> {
+    mut anchors: BTreeMap<String, SymbolFqdn>,
+) -> BTreeMap<String, SymbolFqdn> {
     if !file.syntax.has_errors() {
         return anchors;
     }

@@ -51,15 +51,13 @@ pub fn encode_path(value: &str) -> String {
     utf8_percent_encode(value, RIFT_PATH_ESCAPE_SET).to_string()
 }
 
-/// Mints the wire identity for one symbol declaration:
+/// Mints the provider-local address for one symbol declaration:
 /// `rift://symbol/{language_segment}/{escaped_path}/{escaped_qualified_name}`.
 ///
 /// `language_segment` is the declaring language's address spelling - `name`, or
-/// `name:dialect` - as `Language::identity_segment` mints it. The read service mints this as
-/// a declaration's `SymbolId`, and the lexical index mints the same spelling as a symbol
-/// lexical unit's identity, so a lexical hit's identity equals the id `symbols` returns
-/// for that declaration. The qualified name is one segment: its slashes are escaped
-/// so the final literal slash always separates the project path from the name.
+/// `name:dialect` - as `Language::identity_segment` mints it. The address keeps the language,
+/// source path and qualified name for provider and lexical lookups. Its qualified name is one
+/// segment, with escaped slashes, so the final literal slash separates the path and name.
 #[must_use]
 pub fn symbol_identity(language_segment: &str, path: &str, qualified_name: &str) -> String {
     format!(
@@ -98,7 +96,7 @@ pub fn declaration_address(
     format!("{address}{DECLARATION_ORDINAL_MARKER}{ordinal}")
 }
 
-/// Parsed parts of a canonical wire symbol identity.
+/// Parsed parts of a provider-local symbol address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSymbolIdentity {
     language_segment: String,
@@ -107,7 +105,7 @@ pub struct ParsedSymbolIdentity {
 }
 
 impl ParsedSymbolIdentity {
-    /// Returns language segment from wire identity.
+    /// Returns the language segment from the provider-local address.
     #[must_use]
     pub fn language_segment(&self) -> &str {
         &self.language_segment
@@ -119,13 +117,13 @@ impl ParsedSymbolIdentity {
         &self.path
     }
 
-    /// Returns decoded qualified name from wire identity.
+    /// Returns the decoded qualified name from the provider-local address.
     #[must_use]
     pub fn qualified_name(&self) -> &str {
         &self.qualified_name
     }
 
-    /// Returns canonical wire identity.
+    /// Returns the canonical spelling of the provider-local address.
     #[must_use]
     pub fn wire_identity(&self) -> String {
         symbol_identity(
@@ -136,27 +134,27 @@ impl ParsedSymbolIdentity {
     }
 }
 
-/// Failure to parse a canonical wire symbol identity.
+/// Failure to parse a provider-local symbol address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SymbolIdentityError;
 
 impl std::fmt::Display for SymbolIdentityError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("symbol identity is not canonical")
+        formatter.write_str("provider-local symbol address is not canonical")
     }
 }
 
 impl std::error::Error for SymbolIdentityError {}
 
-/// Parses one canonical `rift://symbol/` identity.
+/// Parses one provider-local `rift://symbol/` address.
 ///
 /// # Errors
 ///
 /// Returns [`SymbolIdentityError`] for invalid structure, language, path, encoding, or spelling.
 pub fn parse_symbol_identity(value: &str) -> Result<ParsedSymbolIdentity, SymbolIdentityError> {
-    const SYMBOL_ID_BYTES_MAX: usize = 8_192;
+    use rift_protocol::identity::SYMBOL_FQDN_BYTES_MAX;
 
-    if value.len() > SYMBOL_ID_BYTES_MAX {
+    if value.len() > SYMBOL_FQDN_BYTES_MAX {
         return Err(SymbolIdentityError);
     }
     let remainder = value
@@ -257,7 +255,6 @@ macro_rules! define_id {
 }
 
 define_id!(WorkspaceId, "Canonical workspace identity.");
-define_id!(SymbolId, "Language-qualified symbol identity.");
 define_id!(ProviderId, "Provider component identity.");
 define_id!(ProviderSymbolId, "Provider-local symbol identity.");
 
@@ -266,7 +263,7 @@ impl ProviderSymbolId {
     ///
     /// Addresses within the provider bound keep their spelling. A longer address uses
     /// its complete SHA-256 digest. This key identifies the provider Contribution,
-    /// independently of its logical symbol identity and physical source binding.
+    /// independently of its logical symbol FQDN and physical source binding.
     ///
     /// # Errors
     ///
@@ -677,6 +674,7 @@ impl get_size2::GetSize for SourceUnitId {
 #[cfg(test)]
 mod tests {
     use rift_error::RiftError;
+    use rift_protocol::identity::SymbolFqdn;
     use std::fmt::Write as _;
     use std::hash::{Hash as _, Hasher as _};
     use std::str::FromStr as _;
@@ -684,8 +682,8 @@ mod tests {
     use super::{
         CompositionId, CompositionRevision, IndexRevision, ModelId, ModelRevision, ProviderId,
         ProviderRevision, ProviderSymbolId, SourceResolverId, SourceRevision, SourceUnitId,
-        SymbolId, TreeRevision, WorkspaceId, declaration_address, encode_path,
-        parse_symbol_identity, symbol_identity,
+        TreeRevision, WorkspaceId, declaration_address, encode_path, parse_symbol_identity,
+        symbol_identity,
     };
     use crate::constants::{
         SOURCE_RESOLVER_ID_BYTES_MAX, SOURCE_UNIT_ID_BYTES_MAX, SOURCE_UNIT_URI_PREFIX,
@@ -757,14 +755,17 @@ mod tests {
     #[test]
     fn parse_symbol_identity_accepts_only_canonical_wire_spelling() {
         let identity = symbol_identity("rust", "src/café mod.rs", "Rift::separated name");
-        let parsed = parse_symbol_identity(&identity).expect("canonical symbol identity");
+        let parsed = parse_symbol_identity(&identity).expect("canonical provider-local address");
         assert_eq!(parsed.language_segment(), "rust");
         assert_eq!(parsed.path(), "src/café mod.rs");
         assert_eq!(parsed.qualified_name(), "Rift::separated name");
         assert_eq!(parsed.wire_identity(), identity);
         let oversized = format!("rift://symbol/rust/src/lib.rs/{}", "x".repeat(8192));
         let error = parse_symbol_identity(&oversized).expect_err("identity exceeds byte bound");
-        assert_eq!(error.to_string(), "symbol identity is not canonical");
+        assert_eq!(
+            error.to_string(),
+            "provider-local symbol address is not canonical"
+        );
 
         for invalid in [
             "invalid",
@@ -787,7 +788,7 @@ mod tests {
         let path = format!("cargo/crates.io/beacon/{}lib.rs", "a/".repeat(490));
         assert!(ProjectPath::new(&path).is_err());
         let identity = symbol_identity("rust", &path, "serve");
-        let parsed = parse_symbol_identity(&identity).expect("package symbol identity");
+        let parsed = parse_symbol_identity(&identity).expect("package provider-local address");
         assert_eq!(parsed.path(), path);
         assert_eq!(parsed.qualified_name(), "serve");
         assert_eq!(parsed.wire_identity(), identity);
@@ -829,7 +830,7 @@ mod tests {
         assert!(ProviderSymbolId::for_symbol(&second).is_ok());
     }
 
-    /// Pins a shipped rust `SymbolId` byte-for-byte: generalizing the minting
+    /// Pins a shipped rust `SymbolFqdn` byte-for-byte: generalizing the minting
     /// function over the language segment must not move any published rust
     /// identity.
     #[test]
@@ -1242,11 +1243,12 @@ mod tests {
             "workspace"
         );
         assert_eq!(
-            SymbolId::new("python:rift.main")
-                .expect("valid id")
+            SymbolFqdn::parse("rift://symbol/local/python/rift#main")
+                .expect("canonical FQDN")
                 .to_string(),
-            "python:rift.main"
+            "rift://symbol/local/python/rift#main"
         );
+        assert!(SymbolFqdn::parse("beacon").is_err());
         assert_eq!(
             ProviderId::new("syntax").expect("valid id").to_string(),
             "syntax"

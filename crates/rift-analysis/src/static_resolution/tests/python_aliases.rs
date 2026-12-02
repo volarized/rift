@@ -13,7 +13,9 @@ fn test_python_callable_aliases_resolve_functions_and_classes() {
     let observed = calls(&result, "main.py")
         .map(|edge| {
             (
-                edge.edge_from.as_ref().map(rift_core::SymbolId::as_str),
+                edge.edge_from
+                    .as_ref()
+                    .map(rift_protocol::identity::SymbolFqdn::as_str),
                 source_of(edge, source),
                 target(edge),
             )
@@ -80,7 +82,9 @@ fn test_python_class_bases_follow_aliases_and_refuse_other_values() {
         .filter(|edge| edge.edge_kind == Some(rift_protocol::read::EdgeKind::Extends))
         .map(|edge| {
             (
-                edge.edge_from.as_ref().map(rift_core::SymbolId::as_str),
+                edge.edge_from
+                    .as_ref()
+                    .map(rift_protocol::identity::SymbolFqdn::as_str),
                 source_of(edge, source),
                 target(edge),
             )
@@ -111,7 +115,9 @@ fn test_python_class_alias_bases_keep_inherited_members() {
     assert_eq!(
         calls(&result, "main.py")
             .map(|edge| (
-                edge.edge_from.as_ref().map(rift_core::SymbolId::as_str),
+                edge.edge_from
+                    .as_ref()
+                    .map(rift_protocol::identity::SymbolFqdn::as_str),
                 target(edge)
             ))
             .collect::<Vec<_>>(),

@@ -85,7 +85,8 @@ pub struct BuiltSemantics {
 #[must_use]
 pub struct PreparedSemantics {
     publications: Arc<PublicationSet>,
-    modules: std::collections::BTreeMap<rift_core::SourceUnitId, rift_core::SymbolId>,
+    modules:
+        std::collections::BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolFqdn>,
     revision: u64,
     previous_static: Option<Arc<StaticReplay>>,
     previous_usages: Option<Arc<crate::static_resolution::UsageOrder>>,
@@ -209,8 +210,8 @@ impl PreparedSemantics {
     }
 }
 
-type ExternalTarget<'input> =
-    dyn Fn(&rift_core::ContributionReference) -> Option<rift_core::SymbolId> + 'input;
+type ExternalTarget<'input> = dyn Fn(&rift_core::ContributionReference) -> Option<rift_protocol::identity::SymbolFqdn>
+    + 'input;
 type StaticInputs<'call, 'source> = (
     &'call [StaticSource<'source>],
     &'call [StaticSource<'source>],
@@ -666,7 +667,7 @@ impl WorkspaceSemantics {
     /// Resolved occurrences for one canonical target in this captured publication.
     pub fn static_usages(
         &self,
-        target: &rift_core::SymbolId,
+        target: &rift_protocol::identity::SymbolFqdn,
     ) -> impl Iterator<
         Item = (
             &rift_core::DeclarationBinding,
@@ -772,7 +773,10 @@ impl WorkspaceSemantics {
     /// Answers what [`Self::assembled`] followed by its portable facts and identity answers,
     /// without assembling the record's references, edges, and presentation.
     #[must_use]
-    pub fn readable_identity_at(&self, position: usize) -> Option<&rift_core::SymbolId> {
+    pub fn readable_identity_at(
+        &self,
+        position: usize,
+    ) -> Option<&rift_protocol::identity::SymbolFqdn> {
         let identity = self.graph.record_state(position)?.1?;
         self.graph
             .record_assembles_facts(position)
@@ -943,18 +947,19 @@ mod tests {
     }
 
     #[test]
-    fn syntax_graph_assembles_existing_symbol_identity() {
+    fn syntax_graph_assembles_existing_symbol_fqdn() {
         let document = document();
-        let identity = rift_protocol::identity::SymbolIdentity::new(
+        let identity = rift_protocol::identity::SymbolFqdn::new(
             rift_protocol::identity::SymbolOwner::Local,
-            document.language().clone(),
-            rift_protocol::identity::SymbolPath::declaration(
+            document.language(),
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".to_owned()],
                 vec!["beacon".to_owned()],
             ),
         )
         .expect("canonical fixture identity");
-        let identity = rift_core::SymbolId::new(identity.wire_identity()).expect("fixture symbol");
+        let identity =
+            rift_protocol::identity::SymbolFqdn::parse(identity.as_str()).expect("fixture symbol");
         let placement = DocumentPlacement::project(&document)
             .expect("physical project placement")
             .with_identity_anchors(std::collections::BTreeMap::from([(
@@ -976,7 +981,9 @@ mod tests {
             .assembled("rift://symbol/rust/src/lib.rs/beacon")
             .expect("assembled symbol");
         assert_eq!(
-            assembled.identity().map(rift_core::SymbolId::as_str),
+            assembled
+                .identity()
+                .map(rift_protocol::identity::SymbolFqdn::as_str),
             Some(identity.as_str())
         );
         assert_eq!(assembled.index_revision().get(), 7);

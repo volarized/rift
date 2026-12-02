@@ -395,8 +395,10 @@ fn placement_digest_covers_every_alias_field() {
     let alias = |target: &str| PlacedAlias {
         name: "Job".to_owned(),
         qualified_name: "Job".to_owned(),
-        identity: rift_core::SymbolId::new("rift://symbol/local/rust/fixture/facade/Job")
-            .expect("alias identity"),
+        identity: rift_protocol::identity::SymbolFqdn::parse(
+            "rift://symbol/local/rust/fixture/facade/Job",
+        )
+        .expect("alias identity"),
         target_identity: format!("rift://symbol/rust/src/{target}.rs/Job"),
         range: ByteRange { start: 0, end: 10 },
         visibility: None,

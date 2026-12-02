@@ -2,8 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::SymbolId;
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_syntax::{
     ByteRange, ScopedIdentityAnchors, StaticAssignedObject, StaticBinding, StaticBindingKind,
     StaticBodyMember, StaticFacts, SyntaxSymbol,
@@ -20,7 +19,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolId>,
+        anchors: &BTreeMap<String, SymbolFqdn>,
         placed: &mut ScopedIdentityAnchors,
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|facts| {
@@ -92,7 +91,7 @@ impl<'source> FileScopes<'source> {
             let receiver =
                 checked_module_receiver(file, facts, self.source, write, &declarations, &bindings)
                     .and_then(|name| anchors.get(name))
-                    .and_then(|id| SymbolIdentity::parse(id.as_str()).ok());
+                    .and_then(|id| SymbolFqdn::parse(id.as_str()).ok());
             let Some((local_id, property_id)) =
                 local_group_identity(&anchors[name], local.declaration_ordinal)
                     .zip(receiver.and_then(|id| literal_property_identity(&id, &property.name)))
@@ -136,12 +135,12 @@ fn initializer_members<'source>(
 fn place_initializer_members(
     file: &SelectedFile<'_>,
     local: &SyntaxSymbol,
-    identity: &SymbolId,
+    identity: &SymbolFqdn,
     members: &[(&SyntaxSymbol, &StaticBodyMember)],
-    occupied: &mut BTreeSet<SymbolId>,
+    occupied: &mut BTreeSet<SymbolFqdn>,
     placed: &mut ScopedIdentityAnchors,
 ) {
-    let Ok(owner) = SymbolIdentity::parse(identity.as_str()) else {
+    let Ok(owner) = SymbolFqdn::parse(identity.as_str()) else {
         return;
     };
     let mut unique = BTreeMap::<&str, Option<&SyntaxSymbol>>::new();

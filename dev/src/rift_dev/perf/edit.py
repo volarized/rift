@@ -217,7 +217,7 @@ async def read_edit(
     while True:
         try:
             result = only_symbol(
-                await client.call("facets", {"symbol": symbol, "max_results": 10})
+                await client.call("facets", {"fqdn": symbol, "max_results": 10})
             )
             break
         except ToolFailure as failure:

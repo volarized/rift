@@ -357,7 +357,7 @@ impl SymbolInclude {
     }
 ]))]
 pub struct SymbolLookupParams {
-    /// The declaration name to look up - a name, not a full `SymbolId` or free-text
+    /// The declaration name to look up - a name, not a full `SymbolFqdn` or free-text
     /// query; `search` takes free text. The server ranks exact original name or qualified-name
     /// spelling first, followed by case-insensitive exact, prefix, and qualified-name substring
     /// matches. Every tier joins the result set, so a substring match still answers after
@@ -383,7 +383,7 @@ pub struct SymbolLookupParams {
     #[schemars(length(max = 64))]
     pub packages: Vec<RequestedPackage>,
     /// Optional hit fields to attach. Omitted attaches neither `history` nor
-    /// `documentation`. A declaration's source is read by `facets` with `symbol`.
+    /// `documentation`. A declaration's source is read by `facets` with `fqdn`.
     #[serde(default, skip_serializing_if = "SymbolInclude::is_empty")]
     pub include: SymbolInclude,
     /// Most hits to return in one page, at most 10,000; the server refuses a larger
@@ -419,7 +419,7 @@ fn default_symbol_lookup_params_page() -> u64 {
         "hits": [
             {
                 "symbol": {
-                    "id": "rift://symbol/local/rust/app/config#load_config",
+                    "fqdn": "rift://symbol/local/rust/app/config#load_config",
                     "language": "rust",
                     "name": "load_config",
                     "kind": "function",
@@ -567,10 +567,10 @@ pub struct Language {
 }
 
 impl Language {
-    /// The segment a `SymbolId` files this identity under.
+    /// The segment a `SymbolFqdn` files this identity under.
     ///
     /// `name` alone, or `name:dialect` when a dialect is set - the two
-    /// spellings the `SymbolId` pattern advertises after its `rift://symbol/` prefix.
+    /// spellings the `SymbolFqdn` pattern advertises after its `rift://symbol/` prefix.
     #[must_use]
     pub fn identity_segment(&self) -> String {
         match &self.dialect {
@@ -813,10 +813,10 @@ pub struct FacetRegion {
 #[schemars(extend("rift:since" = "v0.0.4"))]
 #[schemars(extend("examples" = [
     {
-        "symbol": "rift://symbol/local/rust/app/config#load_config"
+        "fqdn": "rift://symbol/local/rust/app/config#load_config"
     },
     {
-        "symbol": [
+        "fqdn": [
             "rift://symbol/local/rust/app/config#load_config",
             "rift://symbol/local/rust/app/config#parse_config"
         ]
@@ -826,7 +826,7 @@ pub struct FacetsParams {
     /// The symbol whose declarations the server reads, or a list of distinct symbols. The
     /// answer holds one entry per symbol, in request order. A package or runtime symbol is
     /// read through the global API.
-    pub symbol: crate::symbol_read::SymbolIds,
+    pub fqdn: crate::symbol_read::SymbolFqdns,
     /// Defining registry of a package symbol. A release revision can also select it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<crate::identity::Registry>,
@@ -845,11 +845,11 @@ pub struct FacetsParams {
 }
 
 impl FacetsParams {
-    /// Reads every declaration of `symbol`.
+    /// Reads every declaration of `fqdn`.
     #[must_use]
-    pub fn of(symbol: SymbolId) -> Self {
+    pub fn of(fqdn: SymbolFqdn) -> Self {
         Self {
-            symbol: crate::symbol_read::SymbolIds::one(symbol),
+            fqdn: crate::symbol_read::SymbolFqdns::one(fqdn),
             registry: None,
             page: PAGE_DEFAULT,
             max_results: MAX_RESULTS_DEFAULT,
@@ -878,7 +878,7 @@ fn default_page() -> u64 {
 #[schemars(transform = schema::declare_facets_result_empty_defaults)]
 #[schemars(extend("examples" = [
     {
-        "symbol": "rift://symbol/local/rust/app/config#Config",
+        "fqdn": "rift://symbol/local/rust/app/config#Config",
         "declarations": [
             {
                 "declaration": 0,
@@ -1075,7 +1075,7 @@ fn default_page() -> u64 {
 ]))]
 pub struct SymbolFacets {
     /// The symbol whose declarations this answer carries.
-    pub symbol: SymbolId,
+    pub fqdn: SymbolFqdn,
     /// Declarations in symbol order, with each declaration's syntax elements in pre-order.
     pub declarations: Vec<crate::facets_read::FacetDeclaration>,
     /// The requested page and complete declaration count.
@@ -1091,10 +1091,8 @@ pub struct SymbolFacets {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnavailableFacets {
-    /// The requested symbol ID.
-    #[serde(deserialize_with = "crate::symbol_read::deserialize_symbol_id")]
-    #[schemars(with = "crate::identity::SymbolIdentity")]
-    pub symbol: SymbolId,
+    /// The requested symbol FQDN.
+    pub fqdn: SymbolFqdn,
     /// The cause of unavailability.
     pub reason: crate::symbol_read::SymbolUnavailableReason,
 }
@@ -1110,12 +1108,12 @@ pub enum FacetsEntry {
 }
 
 impl FacetsEntry {
-    /// The requested symbol ID.
+    /// The requested symbol FQDN.
     #[must_use]
-    pub const fn symbol(&self) -> &SymbolId {
+    pub const fn fqdn(&self) -> &SymbolFqdn {
         match self {
-            Self::Read(facets) => &facets.symbol,
-            Self::Unavailable(unavailable) => &unavailable.symbol,
+            Self::Read(facets) => &facets.fqdn,
+            Self::Unavailable(unavailable) => &unavailable.fqdn,
         }
     }
 }
@@ -1126,7 +1124,7 @@ impl FacetsEntry {
 #[schemars(transform = schema::wrap_symbol_facets_examples)]
 pub struct FacetsResult {
     /// One entry per requested symbol, in request order.
-    #[schemars(length(min = 1, max = crate::symbol_read::SYMBOL_IDS_MAX))]
+    #[schemars(length(min = 1, max = crate::symbol_read::SYMBOL_FQDNS_MAX))]
     pub symbols: Vec<FacetsEntry>,
 }
 
@@ -1174,7 +1172,7 @@ impl PackageIdentity {
             || self.name.len() > 4096
             || self.version.len() > 4096
         {
-            return Err(crate::identity::SymbolIdentityViolation::Length.into());
+            return Err(crate::identity::SymbolFqdnViolation::Length.into());
         }
         let owner = crate::identity::SymbolOwner::Package {
             manager: self.manager.clone(),
@@ -1183,7 +1181,7 @@ impl PackageIdentity {
         };
         owner.validate()?;
         if !owner.accepts_release(&self.version) {
-            return Err(crate::identity::SymbolIdentityViolation::Owner.into());
+            return Err(crate::identity::SymbolFqdnViolation::Owner.into());
         }
         Ok(owner)
     }
@@ -1229,14 +1227,14 @@ impl RuntimeIdentity {
     /// not a canonical release of this runtime.
     pub fn owner(&self) -> Result<crate::identity::SymbolOwner, rift_error::RiftError> {
         if self.runtime.len() > 128 || self.version.len() > 4096 {
-            return Err(crate::identity::SymbolIdentityViolation::Length.into());
+            return Err(crate::identity::SymbolFqdnViolation::Length.into());
         }
         let owner = crate::identity::SymbolOwner::Runtime {
             runtime: self.runtime.clone(),
         };
         owner.validate()?;
         if !owner.accepts_release(&self.version) {
-            return Err(crate::identity::SymbolIdentityViolation::Owner.into());
+            return Err(crate::identity::SymbolFqdnViolation::Owner.into());
         }
         Ok(owner)
     }
@@ -1472,7 +1470,7 @@ pub enum ReadWarning {
         name: String,
         /// Project declaration identities the caller can use to select another name.
         #[schemars(length(max = 3))]
-        alternatives: Vec<SymbolId>,
+        alternatives: Vec<SymbolFqdn>,
         /// Why closest declarations could not be selected within the work bound.
         /// Absent when every selected declaration was compared or scope is `global`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1678,7 +1676,7 @@ pub enum ReadWarning {
     /// field. The answer carries what normalization selected.
     SymbolDisagreement {
         /// The symbol whose presentation facts disagree.
-        symbol: SymbolId,
+        symbol: SymbolFqdn,
         /// Providers whose Contribution carries a differing value for at least one
         /// presentation field, sorted and deduplicated.
         #[schemars(length(min = 1))]
@@ -1956,7 +1954,7 @@ pub enum RegionRole {
 #[schemars(transform = schema::declare_edge_empty_defaults)]
 pub struct Edge {
     /// The symbol the edge starts at.
-    pub from: SymbolId,
+    pub from: SymbolFqdn,
     /// What the edge is in this provider's vocabulary, such as `import`, `use`, or
     /// `implements`.
     pub kind: ExactKind,
@@ -1966,7 +1964,7 @@ pub struct Edge {
     pub kinds: Vec<EdgeKind>,
     /// The symbol the edge points at. One Rift cannot read carries the `external` origin;
     /// the edge is the same either way.
-    pub to: SymbolId,
+    pub to: SymbolFqdn,
     /// Exact physical occurrence when this edge was read from source, independent of
     /// whether the provider supplied a source syntax element.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2310,7 +2308,7 @@ impl JsonSchema for SearchScope {
     fn json_schema(_: &mut schemars::SchemaGenerator) -> Schema {
         schemars::json_schema!({
             "type": "string",
-            "maxLength": crate::identity::SYMBOL_ID_BYTES_MAX,
+            "maxLength": crate::identity::SYMBOL_FQDN_BYTES_MAX,
             "anyOf": [
                 {"enum": ["local", "global", "all"]},
                 {
@@ -2369,7 +2367,7 @@ pub struct Signature {
     /// The generic parameters this form declares, each as the symbol that declares it.
     /// Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub type_parameters: Vec<SymbolId>,
+    pub type_parameters: Vec<SymbolFqdn>,
     /// Types this form declares it can raise. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub throws: Vec<TypeExpression>,
@@ -2391,7 +2389,7 @@ pub struct SignatureLink {
     /// Offsets into the rendered string in `Signature.display`.
     pub range: TextRange,
     /// The symbol that stretch of text names.
-    pub symbol: SymbolId,
+    pub symbol: SymbolFqdn,
 }
 
 /// A copy of source from the catalog. The unit may belong to the project, a dependency, or
@@ -2497,7 +2495,7 @@ impl JsonSchema for SourceUnitId {
         schemars::json_schema!({
             "type": "string",
             "minLength": 17,
-            "maxLength": crate::identity::SYMBOL_ID_BYTES_MAX,
+            "maxLength": crate::identity::SYMBOL_FQDN_BYTES_MAX,
             "pattern": crate::identity::SOURCE_UNIT_ID_PATTERN,
             "if": {"pattern": "^rift://source/(?:cargo|npm|pypi|stdlib)/"},
             "then": {"pattern": crate::identity::RELEASED_SOURCE_UNIT_ID_PATTERN},
@@ -2590,7 +2588,7 @@ pub struct Symbol {
     /// unestablished symbol: no accepted evidence, or more than one, established its
     /// identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<SymbolId>,
+    pub fqdn: Option<SymbolFqdn>,
     /// Defining registry of a package symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<crate::identity::Registry>,
@@ -2618,7 +2616,7 @@ pub struct Symbol {
     /// a function. Ownership is not lexical: a Go method sits beside its type and a Rust
     /// method inside an `impl` block, both naming the type here; absent at the top level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub container: Option<SymbolId>,
+    pub container: Option<SymbolFqdn>,
     /// Language keywords qualifying the declaration: `export`, `async`, `const`. Absent
     /// when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2780,7 +2778,7 @@ pub const CO_CHANGE_SYMBOLS_MAX: usize = 32;
 #[serde(deny_unknown_fields)]
 pub struct SymbolHistory {
     /// The symbol the history is for.
-    pub symbol: SymbolId,
+    pub symbol: SymbolFqdn,
     /// The commit edges newest first, then the `co_changes` edges, most shared commits
     /// first. A package or runtime symbol's release edges come newest release first.
     pub edges: Vec<HistoryEdge>,
@@ -2833,7 +2831,7 @@ pub enum HistoryEdge {
     /// history lists.
     CoChanges {
         /// The other symbol, as the served tree identifies it.
-        symbol: SymbolId,
+        symbol: SymbolFqdn,
         /// How many listed commits changed both symbols.
         commits: u64,
     },
@@ -2881,11 +2879,8 @@ impl SymbolHistory {
     /// carries only release edges naming releases of the symbol's owner and no
     /// `co_changes_truncated`.
     #[must_use]
-    pub fn is_valid_for(&self, requested: &SymbolId) -> bool {
-        let Ok(identity) = crate::identity::SymbolIdentity::parse(requested.as_str()) else {
-            return false;
-        };
-        let owner = identity.owner();
+    pub fn is_valid_for(&self, requested: &SymbolFqdn) -> bool {
+        let owner = requested.owner();
         if self.symbol != *requested {
             return false;
         }
@@ -2895,7 +2890,7 @@ impl SymbolHistory {
         self.co_changes_truncated.is_none()
             && self.edges.iter().all(|edge| {
                 edge.release().is_some_and(|revision| {
-                    revision.answers_for_symbol(&identity, None)
+                    revision.answers_for_symbol(requested, None)
                         && revision.release_version().is_some()
                 })
             })
@@ -2948,63 +2943,7 @@ pub struct CoChangeTruncation {
     pub symbols_past_bound: u64,
 }
 
-/// Canonical logical symbol identity with local, profile, registered local, package or runtime ownership.
-/// The shared codec validates ownership, hierarchy and encoding at the read boundary.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct SymbolId(pub String);
-
-impl JsonSchema for SymbolId {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "SymbolId".into()
-    }
-
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        crate::identity::SymbolIdentity::json_schema(generator)
-    }
-}
-
-impl Serialize for SymbolId {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let identity = crate::identity::SymbolIdentity::parse(self.as_str())
-            .map_err(serde::ser::Error::custom)?;
-        identity.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for SymbolId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        crate::identity::SymbolIdentity::deserialize(deserializer)
-            .map(|identity| Self::from_identity(&identity))
-    }
-}
-
-impl SymbolId {
-    /// Parses one canonical logical symbol identity without lookup or I/O.
-    ///
-    /// # Errors
-    /// Returns the codec violation when ownership, hierarchy or encoding is invalid.
-    pub fn parse(value: &str) -> Result<Self, rift_error::RiftError> {
-        crate::identity::SymbolIdentity::parse(value).map(|identity| Self(identity.wire_identity()))
-    }
-
-    /// Builds a wire identifier from an already validated logical identity.
-    #[must_use]
-    pub fn from_identity(identity: &crate::identity::SymbolIdentity) -> Self {
-        Self(identity.wire_identity())
-    }
-
-    /// The canonical wire spelling of this identifier.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Takes the canonical wire spelling of this identifier.
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.0
-    }
-}
+pub use crate::identity::SymbolFqdn;
 
 /// Where a symbol belongs and how its declaration came to exist. Source location and
 /// generation are separate: generated code can belong to the project or to a dependency.
@@ -3171,7 +3110,7 @@ pub struct TypeExpression {
     /// The symbol that declares this type, where one does. Absent for a structural type,
     /// which has a spelling and nothing to open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved: Option<SymbolId>,
+    pub resolved: Option<SymbolFqdn>,
     /// Type facts the model has no field for, namespaced by the provider that emitted them.
     /// Absent when empty.
     #[serde(default, skip_serializing_if = "Extensions::is_empty")]
@@ -3186,7 +3125,7 @@ mod tests {
         Digest, Duration, EdgeKind, GLOBAL_WARNING_DETAIL_CHARS_MAX, GlobalFailureClass,
         GlobalPageWarningCode, LANGUAGE_IDENTITY_PATTERN, Language, PAGE_DEFAULT, PAGE_LIMIT_MAX,
         PackageIdentity, REVISION_ID_BYTES_MAX, ReadWarning, RevisionId, RevisionIdViolation,
-        SOURCE_WARNINGS_MAX, SearchScope, SourceUnitId, Symbol, SymbolId, SymbolLookupParams,
+        SOURCE_WARNINGS_MAX, SearchScope, SourceUnitId, Symbol, SymbolFqdn, SymbolLookupParams,
     };
     use schemars::schema_for;
     use serde_json::json;
@@ -3357,7 +3296,7 @@ mod tests {
             String::new(),
             "global".to_owned(),
             "Cloud".to_owned(),
-            "x".repeat(crate::identity::SYMBOL_ID_BYTES_MAX + 1),
+            "x".repeat(crate::identity::SYMBOL_FQDN_BYTES_MAX + 1),
         ] {
             assert!(serde_json::to_value(SearchScope::NamedLocal { name: name.clone() }).is_err());
             assert!(
@@ -3380,7 +3319,7 @@ mod tests {
 
     #[test]
     fn search_scope_named_bound_matches_the_shared_codec_and_schema() {
-        let name = "x".repeat(crate::identity::SYMBOL_ID_BYTES_MAX - "local@".len());
+        let name = "x".repeat(crate::identity::SYMBOL_FQDN_BYTES_MAX - "local@".len());
         let scope = SearchScope::NamedLocal { name };
         let wire = serde_json::to_value(&scope).expect("exact bound serializes");
         assert_eq!(
@@ -3392,7 +3331,7 @@ mod tests {
         let schema = serde_json::to_value(schema_for!(SearchScope)).expect("schema serializes");
         assert_eq!(
             schema["maxLength"],
-            json!(crate::identity::SYMBOL_ID_BYTES_MAX)
+            json!(crate::identity::SYMBOL_FQDN_BYTES_MAX)
         );
         assert_eq!(
             schema["anyOf"][1]["pattern"],
@@ -3439,9 +3378,9 @@ mod tests {
 
     #[test]
     fn search_extra_profile_scope_bound_matches_the_shared_codec_and_schema() {
-        let name = "x".repeat(crate::identity::SYMBOL_ID_BYTES_MAX - "local@cloud:".len());
+        let name = "x".repeat(crate::identity::SYMBOL_FQDN_BYTES_MAX - "local@sample:".len());
         let scope = SearchScope::NamedProfileLocal {
-            project: "cloud".to_owned(),
+            project: "sample".to_owned(),
             name: name.clone(),
         };
         let wire = serde_json::to_value(&scope).expect("exact extra profile bound serializes");
@@ -3453,13 +3392,13 @@ mod tests {
         let schema = serde_json::to_value(schema_for!(SearchScope)).expect("scope schema");
         let validator = jsonschema::validator_for(&schema).expect("scope schema compiles");
         assert!(validator.is_valid(&wire));
-        let overbound = json!(format!("local@cloud:{name}x"));
+        let overbound = json!(format!("local@sample:{name}x"));
         assert!(!validator.is_valid(&overbound));
         assert!(serde_json::from_value::<SearchScope>(overbound).is_err());
         assert_eq!(
             scope.project_owner(),
             Some(crate::identity::SymbolOwner::NamedProfileLocal {
-                project: "cloud".to_owned(),
+                project: "sample".to_owned(),
                 name,
             })
         );
@@ -3475,7 +3414,7 @@ mod tests {
             serde_json::from_value::<SearchScope>(json!("local:docs")).expect("profile scope"),
             serde_json::from_value::<SearchScope>(json!("local@docs")).expect("extra scope"),
         );
-        let name = "x".repeat(crate::identity::SYMBOL_ID_BYTES_MAX - "local:".len());
+        let name = "x".repeat(crate::identity::SYMBOL_FQDN_BYTES_MAX - "local:".len());
         let scope = SearchScope::ProfileLocal { name: name.clone() };
         let wire = serde_json::to_value(&scope).expect("exact profile bound serializes");
         assert_eq!(
@@ -3821,7 +3760,7 @@ mod tests {
         let symbol: Symbol =
             serde_json::from_value(value.clone()).expect("unestablished Symbol decodes");
         assert_eq!(
-            symbol.id, None,
+            symbol.fqdn, None,
             "no accepted evidence established an identity"
         );
         assert_eq!(symbol.modifiers, Vec::<String>::new());
@@ -3937,7 +3876,7 @@ mod tests {
                 "rift://source/project/packages/@scope/name/package.json",
             ),
             (
-                serde_json::to_value(schema_for!(SymbolId)).expect("symbol schema"),
+                serde_json::to_value(schema_for!(SymbolFqdn)).expect("symbol schema"),
                 "rift://symbol/local/json/packages/@scope/name/name",
             ),
         ];
@@ -4029,7 +3968,8 @@ mod tests {
             ),
             (
                 ReadWarning::SymbolDisagreement {
-                    symbol: SymbolId("rift://symbol/local/rust/app/Beacon".to_owned()),
+                    symbol: SymbolFqdn::parse("rift://symbol/local/rust/app/Beacon")
+                        .expect("canonical symbol FQDN"),
                     providers: vec!["history".to_owned(), "syntax".to_owned()],
                     detail: "normalization selected one presentation for this symbol; \
                              history, syntax disagree on at least one field"
@@ -4468,15 +4408,15 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_symbol_id_serde_and_schema_use_the_canonical_codec() {
-        let schema = serde_json::to_value(schema_for!(SymbolId)).expect("symbol schema");
+    fn ordinary_symbol_fqdn_serde_and_schema_use_the_canonical_codec() {
+        let schema = serde_json::to_value(schema_for!(SymbolFqdn)).expect("symbol schema");
         let validator = jsonschema::validator_for(&schema).expect("symbol validator");
         for value in [
             "rift://symbol/local/python/app#member",
             "rift://symbol/cargo/example/rust/example#member",
             "rift://symbol/stdlib/python/python/sys#version",
         ] {
-            let parsed: SymbolId = serde_json::from_value(json!(value)).expect("canonical ID");
+            let parsed: SymbolFqdn = serde_json::from_value(json!(value)).expect("canonical ID");
             assert_eq!(
                 serde_json::to_value(parsed).expect("symbol serialization"),
                 json!(value)
@@ -4489,18 +4429,15 @@ mod tests {
             "rift://symbol/local/python/app/../member",
         ] {
             assert!(
-                serde_json::from_value::<SymbolId>(json!(value)).is_err(),
+                serde_json::from_value::<SymbolFqdn>(json!(value)).is_err(),
                 "{value}"
             );
-            assert!(
-                serde_json::to_value(SymbolId(value.to_owned())).is_err(),
-                "{value}"
-            );
+            assert!(SymbolFqdn::parse(value).is_err(), "{value}");
             assert!(!validator.is_valid(&json!(value)), "{value}");
         }
         let overbound = format!("rift://symbol/local/python/app/{}", "S".repeat(8192));
-        assert!(serde_json::from_value::<SymbolId>(json!(overbound)).is_err());
-        assert!(serde_json::to_value(SymbolId(overbound.clone())).is_err());
+        assert!(serde_json::from_value::<SymbolFqdn>(json!(overbound)).is_err());
+        assert!(SymbolFqdn::parse(&overbound).is_err());
         assert!(!validator.is_valid(&json!(overbound)));
     }
 

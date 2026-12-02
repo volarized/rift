@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::{CapturedViewId, ExactSymbolParams, ExactSymbolResult, SymbolDeclaration};
-use crate::read::{Symbol, SymbolId, SymbolInclude};
+use crate::read::{Symbol, SymbolFqdn, SymbolInclude};
 
 const ID: &str = "rift://symbol/local/rust/app/parser/parse";
 const VIEW: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -9,7 +9,7 @@ const COMMIT_REVISION: &str = "rift://revision/git/1f2080e49da12fee4431e68726305
 
 fn symbol() -> Value {
     json!({
-        "id": ID,
+        "fqdn": ID,
         "language": "rust",
         "name": "parse",
         "kind": "function",
@@ -34,17 +34,17 @@ fn declaration(path: &str, signature: u64, documentation: u64) -> Value {
 #[test]
 fn exact_requests_validate_identity_and_reject_removed_fields() {
     let request: ExactSymbolParams =
-        serde_json::from_value(json!({"id": ID})).expect("valid fixture");
-    assert_eq!(request.id.as_str(), ID);
+        serde_json::from_value(json!({"fqdn": ID})).expect("valid fixture");
+    assert_eq!(request.fqdn.as_str(), ID);
     assert!(request.include.is_empty());
     assert_eq!(request.max_results, 10);
     assert_eq!(request.page, 1);
     assert_eq!(request.revision, None);
     let empty: ExactSymbolParams =
-        serde_json::from_value(json!({"id": ID, "include": {}})).expect("valid fixture");
+        serde_json::from_value(json!({"fqdn": ID, "include": {}})).expect("valid fixture");
     assert!(empty.include.is_empty());
     let history: ExactSymbolParams =
-        serde_json::from_value(json!({"id": ID, "include": {"history": true}}))
+        serde_json::from_value(json!({"fqdn": ID, "include": {"history": true}}))
             .expect("valid fixture");
     assert_eq!(
         history.include,
@@ -53,18 +53,21 @@ fn exact_requests_validate_identity_and_reject_removed_fields() {
             ..SymbolInclude::default()
         }
     );
-    let source =
-        serde_json::from_value::<ExactSymbolParams>(json!({"id": ID, "include": {"source": true}}))
-            .expect_err("a declaration's source is read by `facets`, never through `include`");
+    let source = serde_json::from_value::<ExactSymbolParams>(
+        json!({"fqdn": ID, "include": {"source": true}}),
+    )
+    .expect_err("a declaration's source is read by `facets`, never through `include`");
     assert!(
         source.to_string().contains("unknown field `source`"),
         "{source}"
     );
-    serde_json::from_value::<ExactSymbolParams>(json!({"id": ID, "include": ["history"]}))
+    serde_json::from_value::<ExactSymbolParams>(json!({"fqdn": ID, "include": ["history"]}))
         .expect_err("`include` is an object, never an array");
 
-    for field in ["name", "scope", "packages", "language", "limit", "view"] {
-        let mut value = json!({"id": ID});
+    for field in [
+        "id", "name", "scope", "packages", "language", "limit", "view",
+    ] {
+        let mut value = json!({"fqdn": ID});
         value[field] = json!("removed");
         assert!(
             serde_json::from_value::<ExactSymbolParams>(value).is_err(),
@@ -76,7 +79,7 @@ fn exact_requests_validate_identity_and_reject_removed_fields() {
         "rift://symbol/rust/src/lib.rs/parse#",
         "rift://symbol/local/rust/app/%70arse",
     ] {
-        assert!(serde_json::from_value::<ExactSymbolParams>(json!({"id": malformed})).is_err());
+        assert!(serde_json::from_value::<ExactSymbolParams>(json!({"fqdn": malformed})).is_err());
     }
     assert!(serde_json::from_value::<ExactSymbolParams>(json!({})).is_err());
 }
@@ -108,7 +111,8 @@ fn captured_view_requires_complete_key_and_unknown_fields_are_refused() {
         assert!(serde_json::from_value::<CapturedViewId>(json!(refused)).is_err());
     }
     assert!(
-        serde_json::from_value::<ExactSymbolParams>(json!({"id": ID, "view": "01234567"})).is_err()
+        serde_json::from_value::<ExactSymbolParams>(json!({"fqdn": ID, "view": "01234567"}))
+            .is_err()
     );
 }
 
@@ -213,7 +217,7 @@ fn declaration_projection_references_one_object() {
 
 #[test]
 fn source_less_success_stays_distinct_from_missing_and_unavailable() {
-    let requested = SymbolId::parse(ID).expect("valid fixture");
+    let requested = SymbolFqdn::parse(ID).expect("valid fixture");
     let found = json!({
         "outcome": "found",
         "symbol": symbol(),
@@ -225,7 +229,7 @@ fn source_less_success_stays_distinct_from_missing_and_unavailable() {
     assert_eq!(serde_json::to_value(result).expect("valid fixture"), found);
     for altered in [Value::Null, json!("rift://symbol/local/rust/app/other")] {
         let mut value = found.clone();
-        value["symbol"]["id"] = altered;
+        value["symbol"]["fqdn"] = altered;
         let result: ExactSymbolResult = serde_json::from_value(value).expect("valid fixture");
         assert!(!result.is_valid_for(&requested));
     }
@@ -237,12 +241,9 @@ fn source_less_success_stays_distinct_from_missing_and_unavailable() {
             .is_valid_for(&requested),
         "a project answer never reports a release revision"
     );
-    let unparsed = SymbolId("rift://symbol/local".to_owned());
     assert!(
-        !serde_json::from_value::<ExactSymbolResult>(found.clone())
-            .expect("valid fixture")
-            .is_valid_for(&unparsed),
-        "an unparsed request identity"
+        SymbolFqdn::parse("rift://symbol/local").is_err(),
+        "an unparsed request identity is refused before selection"
     );
     let mut wrong_language = found;
     wrong_language["symbol"]["language"] = json!("typescript");
@@ -254,8 +255,8 @@ fn source_less_success_stays_distinct_from_missing_and_unavailable() {
 
     let missing = json!({
         "outcome": "missing",
-        "symbol_not_found": {"id": ID, "alternatives": [{
-            "id": "rift://symbol/local/rust/app/parser/read",
+        "symbol_not_found": {"fqdn": ID, "alternatives": [{
+            "fqdn": "rift://symbol/local/rust/app/parser/read",
             "name": "read",
             "match_context": ["module", "name"]
         }]},
@@ -267,7 +268,7 @@ fn source_less_success_stays_distinct_from_missing_and_unavailable() {
         serde_json::to_value(result).expect("valid fixture"),
         missing
     );
-    let unavailable = json!({"outcome": "unavailable", "id": ID, "reason": "index_preparing"});
+    let unavailable = json!({"outcome": "unavailable", "fqdn": ID, "reason": "index_preparing"});
     let result: ExactSymbolResult =
         serde_json::from_value(unavailable.clone()).expect("valid fixture");
     assert!(result.is_valid_for(&requested));
@@ -290,15 +291,15 @@ fn exact_request_schema_advertises_codec_owners_and_declaration_bounds() {
         "rift://symbol/stdlib/cpython/python/builtins#len",
         "rift://symbol/cargo/demo/rust/demo#run",
     ] {
-        SymbolId::parse(id).expect("canonical fixture");
-        assert!(validator.is_valid(&json!({"id": id})), "{id}");
+        SymbolFqdn::parse(id).expect("canonical fixture");
+        assert!(validator.is_valid(&json!({"fqdn": id})), "{id}");
     }
     for value in [
-        json!({"id": "rift://symbol/rust/src/lib.rs/parse#"}),
-        json!({"id": ID, "max_results": 0}),
-        json!({"id": ID, "max_results": 10001}),
-        json!({"id": ID, "declaration_cursor": ""}),
-        json!({"id": ID, "name": "parse"}),
+        json!({"fqdn": "rift://symbol/rust/src/lib.rs/parse#"}),
+        json!({"fqdn": ID, "max_results": 0}),
+        json!({"fqdn": ID, "max_results": 10001}),
+        json!({"fqdn": ID, "declaration_cursor": ""}),
+        json!({"fqdn": ID, "name": "parse"}),
     ] {
         assert!(!validator.is_valid(&value), "{value}");
     }
@@ -314,7 +315,7 @@ const PACKAGE_ID: &str = "rift://symbol/cargo/demo/rust/demo#run";
 /// A found package symbol whose history lists three release edges, newest release first.
 fn released_symbol() -> Value {
     let mut symbol = symbol();
-    symbol["id"] = json!(PACKAGE_ID);
+    symbol["fqdn"] = json!(PACKAGE_ID);
     symbol["name"] = json!("run");
     json!({
         "outcome": "found",
@@ -340,7 +341,7 @@ fn released_symbol() -> Value {
 
 #[test]
 fn release_history_round_trips_in_the_served_schema() {
-    let requested = SymbolId::parse(PACKAGE_ID).expect("valid fixture");
+    let requested = SymbolFqdn::parse(PACKAGE_ID).expect("valid fixture");
     let found = released_symbol();
     let schema = serde_json::to_value(schemars::schema_for!(ExactSymbolResult)).expect("schema");
     let validator = jsonschema::validator_for(&schema).expect("schema compiles");
@@ -365,7 +366,7 @@ fn release_history_round_trips_in_the_served_schema() {
 
 #[test]
 fn release_history_answers_only_for_its_package_owner() {
-    let requested = SymbolId::parse(PACKAGE_ID).expect("valid fixture");
+    let requested = SymbolFqdn::parse(PACKAGE_ID).expect("valid fixture");
     let altered = |member: &str, value: Value| {
         let mut altered = released_symbol();
         altered["history"][member] = value;
@@ -417,9 +418,9 @@ fn release_history_answers_only_for_its_package_owner() {
 
 #[test]
 fn a_project_history_carries_no_release_edge() {
-    let project = SymbolId::parse(ID).expect("valid fixture");
+    let project = SymbolFqdn::parse(ID).expect("valid fixture");
     let mut local = released_symbol();
-    local["symbol"]["id"] = json!(ID);
+    local["symbol"]["fqdn"] = json!(ID);
     local["revision"] = json!(COMMIT_REVISION);
     local["history"]["symbol"] = json!(ID);
     assert!(
@@ -436,13 +437,13 @@ fn a_project_history_carries_no_release_edge() {
 }
 
 #[test]
-fn symbol_ids_name_the_refused_field_and_the_broken_rule() {
-    use super::{SYMBOL_IDS_MAX, SymbolIds, SymbolIdsViolation};
+fn symbol_fqdns_name_the_refused_field_and_the_broken_rule() {
+    use super::{SYMBOL_FQDNS_MAX, SymbolFqdns, SymbolFqdnsViolation};
 
     #[derive(Debug, serde::Deserialize)]
     struct Selection {
         #[expect(dead_code, reason = "the test reads only refusals")]
-        id: SymbolIds,
+        fqdn: SymbolFqdns,
     }
 
     const ID: &str = "rift://symbol/local/rust/app/parser#parse";
@@ -451,41 +452,44 @@ fn symbol_ids_name_the_refused_field_and_the_broken_rule() {
             .expect_err("the selection is refused");
         (refused.path().to_string(), refused.into_inner().to_string())
     };
-    for value in [json!({"id": 5}), json!({"id": {"one": ID}})] {
+    for value in [json!({"fqdn": 5}), json!({"fqdn": {"one": ID}})] {
         let (field, text) = refusal(value);
-        assert_eq!(field, "id");
+        assert_eq!(field, "fqdn");
         assert!(
-            text.contains("a symbol ID or a list of distinct symbol IDs"),
+            text.contains("a symbol FQDN or a list of distinct symbol FQDNs"),
             "{text}"
         );
         assert!(!text.contains("untagged"), "{text}");
     }
-    let (field, text) = refusal(json!({"id": [ID, 5]}));
-    assert_eq!(field, "id[1]");
-    assert!(text.contains("expected a symbol ID"), "{text}");
+    let (field, text) = refusal(json!({"fqdn": [ID, 5]}));
+    assert_eq!(field, "fqdn[1]");
+    assert!(text.contains("expected a symbol FQDN"), "{text}");
     for (value, violation) in [
-        (json!({"id": []}), SymbolIdsViolation::Empty),
-        (json!({"id": [ID, ID]}), SymbolIdsViolation::Repeated),
+        (json!({"fqdn": []}), SymbolFqdnsViolation::Empty),
+        (json!({"fqdn": [ID, ID]}), SymbolFqdnsViolation::Repeated),
     ] {
         let (field, text) = refusal(value);
-        assert_eq!(field, "id");
+        assert_eq!(field, "fqdn");
         assert_eq!(
             text.split(" at line").next(),
             Some(violation.to_string().as_str())
         );
     }
-    let many = (0..=SYMBOL_IDS_MAX)
+    let many = (0..=SYMBOL_FQDNS_MAX)
         .map(|index| format!("{ID}{index}"))
         .collect::<Vec<_>>();
-    let (_, text) = refusal(json!({"id": many}));
+    let (_, text) = refusal(json!({"fqdn": many}));
     assert!(
-        text.starts_with(&SymbolIdsViolation::TooMany.to_string()),
+        text.starts_with(&SymbolFqdnsViolation::TooMany.to_string()),
         "{text}"
     );
-    let id = SymbolId::parse(ID).expect("a symbol ID");
+    let id = SymbolFqdn::parse(ID).expect("a symbol FQDN");
     assert_eq!(
-        SymbolIds::new(vec![id.clone(), id]),
-        Err(SymbolIdsViolation::Repeated)
+        SymbolFqdns::new(vec![id.clone(), id]),
+        Err(SymbolFqdnsViolation::Repeated)
     );
-    assert_eq!(SymbolIds::new(Vec::new()), Err(SymbolIdsViolation::Empty));
+    assert_eq!(
+        SymbolFqdns::new(Vec::new()),
+        Err(SymbolFqdnsViolation::Empty)
+    );
 }

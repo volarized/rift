@@ -557,7 +557,7 @@ fn test_typescript_newline_separated_generic_signatures_store_identities() {
                 .expect("identity coverage"),
             "{path}"
         );
-        let view = index.symbol_view().expect("symbol identities");
+        let view = index.symbol_view().expect("symbol FQDNs");
         for name in ["#Handler", "#Container", "#Container/listen"] {
             assert!(
                 view.normalized_graph().records().iter().any(|record| {

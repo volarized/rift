@@ -5,7 +5,7 @@ use rift_protocol::documentation::{
     DocumentationContentIdentity, DocumentationContext, DocumentationHit,
     DocumentationReferenceHit, DocumentationStage, DocumentationWarning, DocumentationWarningKind,
 };
-use rift_protocol::read::SymbolId;
+use rift_protocol::read::SymbolFqdn;
 
 use super::DocumentationCollection;
 
@@ -17,7 +17,7 @@ use super::DocumentationCollection;
 #[must_use]
 pub fn documentation_context<'content>(
     collection: &DocumentationCollection,
-    symbol: &SymbolId,
+    symbol: &SymbolFqdn,
     content: impl FnMut(&DocumentationContentIdentity) -> Option<&'content str>,
 ) -> DocumentationContext {
     documentation_context_with_budget(
@@ -35,7 +35,7 @@ pub fn documentation_context<'content>(
 #[must_use]
 pub fn documentation_context_with_budget<'content>(
     collection: &DocumentationCollection,
-    symbol: &SymbolId,
+    symbol: &SymbolFqdn,
     mut content: impl FnMut(&DocumentationContentIdentity) -> Option<&'content str>,
     bytes_left: &mut usize,
 ) -> DocumentationContext {

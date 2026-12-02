@@ -5,8 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use rift_error::{RiftError, errors};
 
 use super::{PackageCoverage, PackageOccurrence, PackagePublication, PackageSourceUnit};
-use crate::identity::SymbolIdentity;
-use crate::index::StoredEdge;
 use crate::producer::{FactKind, FactProducer};
 use crate::read::Language;
 
@@ -23,8 +21,6 @@ enum FactViolation {
     Range,
     /// Occurrences are not in strict unit, range, symbol, and producer order.
     Order,
-    /// An edge starts at a symbol whose identity does not parse.
-    Symbol,
 }
 
 impl FactViolation {
@@ -35,7 +31,6 @@ impl FactViolation {
             Self::Unit => "unit",
             Self::Range => "range",
             Self::Order => "order",
-            Self::Symbol => "symbol",
         }
     }
 
@@ -64,7 +59,7 @@ impl PackagePublication {
                 .any(|coverage| &coverage.language == language && coverage.covers(kind, producer))
         };
         for edge in &self.edges {
-            let language = edge_language(edge)?;
+            let language = edge.from.language();
             if !covered(&language, FactKind::Edges, edge.producer.as_ref()) {
                 return Err(FactViolation::Uncovered.error("edges"));
             }
@@ -108,12 +103,6 @@ fn validate_coverage(coverage: &[PackageCoverage]) -> Result<(), RiftError> {
         }
     }
     Ok(())
-}
-
-fn edge_language(edge: &StoredEdge) -> Result<Language, RiftError> {
-    SymbolIdentity::parse(edge.from.as_str())
-        .map(|identity| identity.language().clone())
-        .map_err(|_| FactViolation::Symbol.error("edges.from"))
 }
 
 fn occurrence_key(occurrence: &PackageOccurrence) -> (&str, u64, u64, &str, Option<&FactProducer>) {

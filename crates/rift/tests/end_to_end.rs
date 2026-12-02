@@ -282,10 +282,10 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         let answer = proxied_call(
             &client,
             "symbols",
-            &json!({"id":id, "page":1, "max_results":10}),
+            &json!({"fqdn":id, "page":1, "max_results":10}),
         )
         .await?;
-        assert_eq!(answer["symbol"]["id"], id, "{answer}");
+        assert_eq!(answer["symbol"]["fqdn"], id, "{answer}");
         assert_eq!(answer["symbol"]["kind"], kind, "{answer}");
         let expected = container.map(|path| format!("rift://symbol/local/{path}"));
         assert_eq!(
@@ -314,7 +314,7 @@ async fn declaration_pages(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
     let id = "rift://symbol/local/rust/rift_live_fixture#Point/x";
-    let request = json!({"id":id, "page":1, "max_results":1});
+    let request = json!({"fqdn":id, "page":1, "max_results":1});
     let symbol = proxied_call(client, "symbols", &request).await?;
     let revision = symbol["revision"].as_str().ok_or("symbol revision")?;
     assert_eq!(
@@ -327,12 +327,12 @@ async fn declaration_pages(
             .ok_or("symbol kinds")?
             .contains(&json!("member"))
     );
-    let request = json!({"symbol":id,"revision":revision,"page":1,"max_results":1});
+    let request = json!({"fqdn":id,"revision":revision,"page":1,"max_results":1});
     let facets = proxied_call(client, "facets", &request).await?;
     assert_eq!(facets["pagination"], symbol["pagination"]);
     assert_eq!(facets["revision"], revision);
     assert_eq!(facets["declarations"][0]["kind"], "field_declaration");
-    for (tool, selector) in [("symbols", "id"), ("facets", "symbol")] {
+    for (tool, selector) in [("symbols", "fqdn"), ("facets", "fqdn")] {
         let request = json!({selector:id,"revision":revision,"page":2,"max_results":1});
         let answer = proxied_call(client, tool, &request).await?;
         assert_eq!(answer["declarations"], json!([]), "{answer}");

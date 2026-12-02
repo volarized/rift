@@ -359,7 +359,7 @@ fn target_language(owner: &SymbolOwner, extension: &str) -> Result<&'static str,
 
 #[cfg(test)]
 mod tests {
-    use rift_protocol::identity::SymbolIdentity;
+    use rift_protocol::identity::SymbolFqdn;
 
     use super::*;
 
@@ -404,7 +404,7 @@ mod tests {
         ["native", "other"].map(|callee| {
             analysis.publication().edges.iter().any(|edge| {
                 edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls)
-                    && SymbolIdentity::parse(edge.to.as_str()).is_ok_and(|identity| {
+                    && SymbolFqdn::parse(edge.to.as_str()).is_ok_and(|identity| {
                         identity.path().declarations().last().map(String::as_str) == Some(callee)
                     })
             })

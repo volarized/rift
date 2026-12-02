@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use rift_core::{LoopBudget, SymbolId};
+use rift_core::LoopBudget;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{GraphHop, SearchTraversal, TraversalDirection};
 
 /// One traversal walk's outcome: each discovered symbol with its shortest path, and whether
@@ -10,7 +11,7 @@ use rift_protocol::read::{GraphHop, SearchTraversal, TraversalDirection};
 #[derive(Debug)]
 pub struct TraversalWalk {
     /// Each discovered symbol and its shortest path, in adjacency order.
-    pub discovered: Vec<(SymbolId, Vec<GraphHop>)>,
+    pub discovered: Vec<(SymbolFqdn, Vec<GraphHop>)>,
     /// Whether the syntax element bound prevented discovery of a reachable symbol.
     pub truncated: bool,
 }
@@ -23,13 +24,13 @@ pub struct TraversalWalk {
 /// discovered symbol. One `symbols_max` budget covers the whole walk.
 #[must_use]
 pub fn walk_traversal_capped<Edges>(
-    seed: &SymbolId,
+    seed: &SymbolFqdn,
     traversal: &SearchTraversal,
     symbols_max: usize,
-    mut edges: impl FnMut(&SymbolId, TraversalDirection) -> Edges,
+    mut edges: impl FnMut(&SymbolFqdn, TraversalDirection) -> Edges,
 ) -> TraversalWalk
 where
-    Edges: IntoIterator<Item = (SymbolId, GraphHop)>,
+    Edges: IntoIterator<Item = (SymbolFqdn, GraphHop)>,
 {
     let mut state = TraversalState::new(seed, symbols_max);
     while let Some((current, path)) = state.next(traversal.depth) {
@@ -46,13 +47,13 @@ where
 /// # Errors
 /// Returns the callback's registered error unchanged. No partial walk is returned.
 pub async fn walk_traversal_capped_async<Edges, Read>(
-    seed: &SymbolId,
+    seed: &SymbolFqdn,
     traversal: &SearchTraversal,
     symbols_max: usize,
-    mut edges: impl FnMut(SymbolId, TraversalDirection) -> Read,
+    mut edges: impl FnMut(SymbolFqdn, TraversalDirection) -> Read,
 ) -> Result<TraversalWalk, rift_error::RiftError>
 where
-    Edges: IntoIterator<Item = (SymbolId, GraphHop)>,
+    Edges: IntoIterator<Item = (SymbolFqdn, GraphHop)>,
     Read: std::future::Future<Output = Result<Edges, rift_error::RiftError>>,
 {
     let mut state = TraversalState::new(seed, symbols_max);
@@ -64,15 +65,15 @@ where
 }
 
 struct TraversalState {
-    enqueued: BTreeSet<SymbolId>,
-    recorded: BTreeSet<SymbolId>,
+    enqueued: BTreeSet<SymbolFqdn>,
+    recorded: BTreeSet<SymbolFqdn>,
     budget: LoopBudget,
-    queue: VecDeque<(SymbolId, Vec<GraphHop>)>,
+    queue: VecDeque<(SymbolFqdn, Vec<GraphHop>)>,
     walk: TraversalWalk,
 }
 
 impl TraversalState {
-    fn new(seed: &SymbolId, symbols_max: usize) -> Self {
+    fn new(seed: &SymbolFqdn, symbols_max: usize) -> Self {
         Self {
             enqueued: BTreeSet::from([seed.clone()]),
             recorded: BTreeSet::from([seed.clone()]),
@@ -85,7 +86,7 @@ impl TraversalState {
         }
     }
 
-    fn next(&mut self, depth: u64) -> Option<(SymbolId, Vec<GraphHop>)> {
+    fn next(&mut self, depth: u64) -> Option<(SymbolFqdn, Vec<GraphHop>)> {
         while let Some((current, path)) = self.queue.pop_front() {
             if (path.len() as u64) < depth {
                 return Some((current, path));
@@ -94,7 +95,11 @@ impl TraversalState {
         None
     }
 
-    fn record(&mut self, path: &[GraphHop], edges: impl IntoIterator<Item = (SymbolId, GraphHop)>) {
+    fn record(
+        &mut self,
+        path: &[GraphHop],
+        edges: impl IntoIterator<Item = (SymbolFqdn, GraphHop)>,
+    ) {
         for (next, hop) in edges {
             if self.recorded.contains(&next) {
                 continue;
@@ -124,30 +129,29 @@ mod tests {
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
 
-    use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+    use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
     use rift_protocol::read::{
         Edge, EdgeDerivation, EdgeKind, ExactKind, Extensions, HopDirection, Language,
-        SymbolId as WireSymbolId,
     };
 
     use super::*;
 
-    fn identity(name: &str) -> SymbolId {
-        let identity = SymbolIdentity::new(
+    fn identity(name: &str) -> SymbolFqdn {
+        let identity = SymbolFqdn::new(
             SymbolOwner::Local,
-            Language::from_identity_segment("rust").expect("fixture language"),
-            rift_protocol::identity::SymbolPath::declaration(
+            &Language::from_identity_segment("rust").expect("fixture language"),
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec!["beacon".to_owned()],
                 vec![name.to_owned()],
             ),
         )
         .expect("fixture identity");
-        SymbolId::new(identity.wire_identity()).expect("checked identity")
+        SymbolFqdn::parse(identity.as_str()).expect("checked identity")
     }
 
-    fn request(seed: &SymbolId, depth: u64) -> SearchTraversal {
+    fn request(seed: &SymbolFqdn, depth: u64) -> SearchTraversal {
         SearchTraversal {
-            seed: Some(WireSymbolId(seed.as_str().to_owned())),
+            seed: Some(SymbolFqdn::parse(seed.as_str()).expect("canonical symbol FQDN")),
             direction: TraversalDirection::Out,
             kinds: vec![EdgeKind::Calls],
             depth,
@@ -155,12 +159,12 @@ mod tests {
         }
     }
 
-    fn hop(from: &SymbolId, to: &SymbolId) -> GraphHop {
+    fn hop(from: &SymbolFqdn, to: &SymbolFqdn) -> GraphHop {
         GraphHop {
             edge: Edge {
                 producer: None,
-                from: WireSymbolId(from.as_str().to_owned()),
-                to: WireSymbolId(to.as_str().to_owned()),
+                from: SymbolFqdn::parse(from.as_str()).expect("canonical symbol FQDN"),
+                to: SymbolFqdn::parse(to.as_str()).expect("canonical symbol FQDN"),
                 kind: ExactKind("calls".to_owned()),
                 kinds: vec![EdgeKind::Calls],
                 occurrence: None,
@@ -204,8 +208,8 @@ mod tests {
         );
         let path = &walk.discovered[2].1;
         assert_eq!(path.len(), 2);
-        assert_eq!(path[0].edge.to.0, first.as_str());
-        assert_eq!(path[1].edge.to.0, last.as_str());
+        assert_eq!(path[0].edge.to.as_str().to_owned(), first.as_str());
+        assert_eq!(path[1].edge.to.as_str().to_owned(), last.as_str());
         assert!(path.iter().all(|hop| hop.edge.occurrence.is_none()));
         assert!(
             path.iter()
@@ -264,7 +268,7 @@ mod tests {
         let first = identity("first");
         let second = identity("second");
         let last = identity("last");
-        let adjacency = |current: &SymbolId, direction| {
+        let adjacency = |current: &SymbolFqdn, direction| {
             assert_eq!(direction, TraversalDirection::Out);
             let neighbors = if current == &seed {
                 vec![first.clone(), second.clone()]
@@ -353,7 +357,7 @@ mod tests {
             let guard = ReadDrop(&dropped);
             async move {
                 let _guard = guard;
-                std::future::pending::<Result<Vec<(SymbolId, GraphHop)>, rift_error::RiftError>>()
+                std::future::pending::<Result<Vec<(SymbolFqdn, GraphHop)>, rift_error::RiftError>>()
                     .await
             }
         }));
@@ -370,7 +374,7 @@ mod tests {
         let calls = Cell::new(0);
         let mut walk = Box::pin(walk_traversal_capped_async(&seed, &request, 5, |_, _| {
             calls.set(calls.get() + 1);
-            std::future::ready(Err::<Vec<(SymbolId, GraphHop)>, _>(
+            std::future::ready(Err::<Vec<(SymbolFqdn, GraphHop)>, _>(
                 rift_error::errors::server::read_cancelled().error(),
             ))
         }));

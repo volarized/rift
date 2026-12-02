@@ -1,6 +1,6 @@
 //! A syntax element located in one held file, addressed by its place inside its symbol or unit.
 
-use rift_core::SymbolId;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::FILE_SYNTAX_ELEMENT_KIND;
 use rift_syntax::{ByteRange, SyntaxDocument, SyntaxHolder, SyntaxMatch, SyntaxPlace};
 
@@ -11,7 +11,7 @@ pub enum SyntaxAddress {
     /// declaration's item syntax element at 0.
     Declaration {
         /// The symbol the declaration binds.
-        symbol: SymbolId,
+        symbol: SymbolFqdn,
         /// Ordinal of the declaration among the symbol's declarations, in the order a symbol
         /// read lists them.
         declaration: usize,
@@ -49,7 +49,7 @@ impl LocatedSyntax {
     pub fn in_document(
         document: &SyntaxDocument,
         source: &str,
-        declarations: &[Option<(SymbolId, usize)>],
+        declarations: &[Option<(SymbolFqdn, usize)>],
         range: ByteRange,
         matching: SyntaxMatch,
     ) -> Option<Self> {
@@ -92,7 +92,7 @@ impl LocatedSyntax {
 
 impl SyntaxAddress {
     /// The address `place` names, given the address of each declaration of its file.
-    fn of(place: SyntaxPlace, declarations: &[Option<(SymbolId, usize)>]) -> Self {
+    fn of(place: SyntaxPlace, declarations: &[Option<(SymbolFqdn, usize)>]) -> Self {
         let held = match place.holder {
             SyntaxHolder::Declaration(position) => {
                 declarations.get(position).and_then(Option::as_ref)

@@ -6,7 +6,7 @@ use crate::workspace_client::{
 use serde_json::json;
 
 #[tokio::test]
-async fn local_symbol_ids_answer_reads_for_each_language() -> TestResult {
+async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
     let cases = [
         (
             "main.ts",
@@ -56,15 +56,15 @@ async fn local_symbol_ids_answer_reads_for_each_language() -> TestResult {
     for (path, source, name) in cases {
         let id = captured_seed(&client, name, path).await?;
         let symbol =
-            call_retrying_acceptance(&client, tool_request("symbols", &json!({"id": id}))).await?;
+            call_retrying_acceptance(&client, tool_request("symbols", &json!({"fqdn": id})))
+                .await?;
         let symbol = &symbol["symbols"][0];
         assert_eq!(symbol["symbol"]["name"], name, "{symbol}");
-        assert_eq!(symbol["symbol"]["id"], id, "{symbol}");
+        assert_eq!(symbol["symbol"]["fqdn"], id, "{symbol}");
         let facets =
-            call_retrying_acceptance(&client, tool_request("facets", &json!({"symbol": id})))
-                .await?;
+            call_retrying_acceptance(&client, tool_request("facets", &json!({"fqdn": id}))).await?;
         let facets = &facets["symbols"][0];
-        assert_eq!(facets["symbol"], id, "{facets}");
+        assert_eq!(facets["fqdn"], id, "{facets}");
         assert_eq!(facets["pagination"]["total"], 1, "{facets}");
         let declarations = facets["declarations"].as_array().ok_or("declarations")?;
         assert_eq!(declarations.len(), 1, "{facets}");

@@ -21,7 +21,7 @@ enum Name<'source> {
     Refused,
     Declared(Target<'source>),
     /// A declaration of a dependency or the standard library.
-    External(rift_core::SymbolId),
+    External(rift_protocol::identity::SymbolFqdn),
 }
 
 impl Name<'_> {
@@ -754,7 +754,7 @@ impl<'source> Index<'source> {
         let bindings = file.python_held_bindings(name);
         if bindings.is_empty() {
             let identity = file.qualified_target(".")?.admitted_identity()?;
-            let module = super::importable_namespace(identity.path())?.join(".");
+            let module = super::importable_namespace(&identity.path())?.join(".");
             return self.python_module_target(&format!("{module}.{name}"));
         }
         let imported = bindings.iter().copied().any(imports);
@@ -773,7 +773,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         range: ByteRange,
-        target: rift_core::SymbolId,
+        target: rift_protocol::identity::SymbolFqdn,
     ) -> Option<ExternalOccurrence> {
         let mut external =
             Self::external_occurrence(file, range, range, ReferenceRole::Read, target)?;

@@ -3,7 +3,7 @@ use rift_error::RiftError;
 use std::collections::HashSet;
 
 use rift_protocol::{
-    identity::{SymbolIdentity, SymbolOwner, parse_source_unit_identity},
+    identity::{SymbolFqdn, SymbolOwner, parse_source_unit_identity},
     source_read::{DeclarationPositionResult, FindDeclarationsParams, FindDeclarationsResult},
 };
 
@@ -73,8 +73,8 @@ impl GlobalClient {
                 let parsed = self.observed(response::source_declarations(raw)).await?;
                 if !parsed.value.is_valid_for(request)
                     || !parsed.value.results.iter().all(|result| match result {
-                        DeclarationPositionResult::Found { id, .. } => {
-                            SymbolIdentity::parse(id.as_str()).is_ok_and(|identity| {
+                        DeclarationPositionResult::Found { fqdn: id, .. } => {
+                            SymbolFqdn::parse(id.as_str()).is_ok_and(|identity| {
                                 matches!(
                                     identity.owner(),
                                     SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }

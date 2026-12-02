@@ -59,7 +59,7 @@ fn rust_sites_name_registry_crates_and_the_standard_library() {
                 occurrence
                     .edge_from
                     .as_ref()
-                    .map(rift_core::SymbolId::as_str),
+                    .map(rift_protocol::identity::SymbolFqdn::as_str),
                 occurrence.target.as_str(),
             )
         })

@@ -292,7 +292,7 @@ async fn rust_analyzer_supplies_a_call_on_an_inferred_receiver() -> TestResult {
             &rift_core::TextFileInclusion::default(),
             rift_protocol::configuration::HistoryConfiguration::default(),
         )?;
-        let seed = rift_core::SymbolId::new(root.as_str())?;
+        let seed = rift_protocol::identity::SymbolFqdn::parse(root.as_str())?;
         let outgoing = captured.edges().outgoing(&seed);
         assert!(
             outgoing
@@ -582,7 +582,7 @@ async fn embedded_edge_provider_filters_inferred_python_calls() -> TestResult {
         &rift_core::TextFileInclusion::default(),
         rift_protocol::configuration::HistoryConfiguration::default(),
     )?;
-    let root = rift_core::SymbolId::new(identity(&client, "root").await?)?;
+    let root = rift_protocol::identity::SymbolFqdn::parse(&identity(&client, "root").await?)?;
     let outgoing = captured.edges().outgoing(&root);
     assert!(
         outgoing

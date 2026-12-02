@@ -17,8 +17,9 @@ fn commit(path: &str) -> HistoryCommit {
     }
 }
 
-fn symbol(name: &str) -> SymbolId {
-    SymbolId(format!("rift://symbol/local/rust/app/{name}"))
+fn symbol(name: &str) -> SymbolFqdn {
+    SymbolFqdn::parse(&(format!("rift://symbol/local/rust/app/{name}")))
+        .expect("canonical symbol FQDN")
 }
 
 fn key(path: &str, qualified_name: &str) -> DeclarationKey {
@@ -29,7 +30,7 @@ fn key(path: &str, qualified_name: &str) -> DeclarationKey {
 }
 
 /// Binds `<name>.rs:<name>` to the symbol `<name>`; every other key binds nothing.
-fn by_file(key: &DeclarationKey) -> Option<SymbolId> {
+fn by_file(key: &DeclarationKey) -> Option<SymbolFqdn> {
     let bound = key.path.strip_suffix(".rs") == Some(key.qualified_name.as_str());
     bound.then(|| symbol(&key.qualified_name))
 }
@@ -202,7 +203,7 @@ fn a_tally_at_the_symbol_bound_answers_every_partner_in_symbol_order() -> Result
 #[test]
 fn a_binding_failure_ends_the_count() {
     let mut tally = CoChangeTally::new(symbol("a"));
-    let mut failing = |_: &DeclarationKey| -> Result<Option<SymbolId>, RiftError> {
+    let mut failing = |_: &DeclarationKey| -> Result<Option<SymbolFqdn>, RiftError> {
         Err(errors::history_store::database()
             .operation("bind")
             .detail("refused")

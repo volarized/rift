@@ -108,7 +108,7 @@ fn named_commonjs_forwarding_places_the_declaration_and_exact_export_edge() {
     assert_eq!(cold.publication(), cached.publication());
     let root = symbol_at(&cold, "lib/request.js", "requestRoot")
         .expect("named forwarding admits the exact local declaration");
-    let root_id = rift_protocol::identity::SymbolIdentity::parse(root.symbol.as_str())
+    let root_id = rift_protocol::identity::SymbolFqdn::parse(root.symbol.as_str())
         .expect("defining package identity");
     assert_eq!(
         root_id.qualified_path(),
@@ -120,7 +120,7 @@ fn named_commonjs_forwarding_places_the_declaration_and_exact_export_edge() {
         .iter()
         .find(|row| row.symbol.as_str().ends_with("#request"))
         .expect("named forward published");
-    let alias_id = rift_protocol::identity::SymbolIdentity::parse(alias.symbol.as_str())
+    let alias_id = rift_protocol::identity::SymbolFqdn::parse(alias.symbol.as_str())
         .expect("forwarded package identity");
     assert_eq!(
         alias_id.qualified_path(),
@@ -195,10 +195,10 @@ fn named_commonjs_forwarding_refuses_unproved_or_colliding_owners() {
         // Without a forward the file is named by its path, unless another file's entry has
         // that name.
         let root = symbol_at(&result, "lib/request.js", "requestRoot").map(|row| {
-            rift_protocol::identity::SymbolIdentity::parse(row.symbol.as_str())
+            rift_protocol::identity::SymbolFqdn::parse(row.symbol.as_str())
                 .expect("package identity")
                 .qualified_path()
-                .to_vec()
+                .clone()
         });
         assert_eq!(
             root,
@@ -375,7 +375,7 @@ fn object_for<'publication>(
         .publication()
         .objects
         .iter()
-        .filter(|object| object.id.as_ref() == Some(&declaration.symbol));
+        .filter(|object| object.fqdn.as_ref() == Some(&declaration.symbol));
     let object = objects
         .next()
         .expect("a declaration refers to one logical object");
@@ -424,21 +424,26 @@ fn assert_unique_identities(analysis: &super::PackageAnalysis) {
     let identities: BTreeSet<&str> = publication
         .objects
         .iter()
-        .filter_map(|symbol| symbol.id.as_ref().map(|id| id.0.as_str()))
+        .filter_map(|symbol| {
+            symbol
+                .fqdn
+                .as_ref()
+                .map(rift_protocol::identity::SymbolFqdn::as_str)
+        })
         .collect();
     assert_eq!(
         identities.len(),
         publication
             .objects
             .iter()
-            .filter(|object| object.id.is_some())
+            .filter(|object| object.fqdn.is_some())
             .count(),
         "no two records share one identity"
     );
     for object in publication
         .objects
         .iter()
-        .filter(|object| object.id.is_none())
+        .filter(|object| object.fqdn.is_none())
     {
         let coverage = publication
             .coverage
@@ -508,7 +513,7 @@ fn test_a_python_stub_joins_its_module_into_one_symbol_per_name() {
         .publication()
         .documents
         .iter()
-        .find(|document| document.identity == joined.symbol.0)
+        .find(|document| document.identity == joined.symbol.as_str())
         .expect("the joined symbol ranks under one document");
     assert_eq!(document.signature.as_deref(), Some("def f(x: int) -> int:"));
     for form in [("f", 0), ("f", 1)] {
@@ -1186,7 +1191,10 @@ fn test_a_joined_declaration_records_its_stub_forms_and_ranges() {
         "pypi/pypi.org/beacon/mod.pyi"
     );
 
-    let identities: Vec<String> = forms.iter().map(|form| form.identity().0.clone()).collect();
+    let identities: Vec<String> = forms
+        .iter()
+        .map(|form| form.identity().as_str().to_owned())
+        .collect();
     assert_eq!(
         identities,
         [
@@ -1396,7 +1404,7 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
 
     let start = symbol_at(&analysis, "beacon/__init__.py", "start").expect("start joins");
     assert_eq!(
-        start.symbol.0,
+        start.symbol.as_str().to_owned(),
         "rift://symbol/pypi/beacon/python/beacon#start"
     );
     assert_eq!(

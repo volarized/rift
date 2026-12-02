@@ -199,7 +199,12 @@ fn files_without_local_named_exports_keep_unresolved_external_bindings() {
 
 #[test]
 fn scoped_owners_recheck_collisions_outside_the_candidate_path() {
-    let id = |name| SymbolId::new(name).expect("identity");
+    let id = |name| {
+        SymbolFqdn::parse(&format!(
+            "rift://symbol/local/typescript/@file/file.ts#{name}"
+        ))
+        .expect("FQDN")
+    };
     let anchor = id("original");
     let private = id("physical");
     let mut base = PreparedNamespace::default();
@@ -285,7 +290,7 @@ fn scoped_identities_are_carried_with_their_file_and_counted_once() {
         .values()
         .flat_map(BTreeMap::values)
         .chain(namespace.anchors.values())
-        .map(SymbolId::as_str)
+        .map(SymbolFqdn::as_str)
         .collect::<std::collections::BTreeSet<_>>();
     let text = identities
         .iter()

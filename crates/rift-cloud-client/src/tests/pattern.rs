@@ -15,7 +15,7 @@ const FILE_SIZE: u64 = 64;
 
 fn pattern_hit_json(unit: &str, start: u64) -> Value {
     let mut symbol = symbol_json("demo", "first");
-    symbol["id"] = json!(pattern_symbol_identity("demo", "rust"));
+    symbol["fqdn"] = json!(pattern_symbol_fqdn("demo", "rust"));
     json!({
         "package": package_json("demo"), "unit": unit,
         "range": {"start": start, "end": start + 4}, "line": 2, "size": FILE_SIZE,
@@ -23,21 +23,22 @@ fn pattern_hit_json(unit: &str, start: u64) -> Value {
     })
 }
 
-fn pattern_symbol_identity(package: &str, language: &str) -> String {
-    rift_protocol::identity::SymbolIdentity::new(
+fn pattern_symbol_fqdn(package: &str, language: &str) -> String {
+    rift_protocol::identity::SymbolFqdn::new(
         rift_protocol::identity::SymbolOwner::Package {
             manager: "cargo".to_owned(),
             registry: "crates.io".to_owned(),
             name: package.to_owned(),
         },
-        rift_protocol::read::Language::from_identity_segment(language).expect("fixture language"),
-        rift_protocol::identity::SymbolPath::declaration(
+        &rift_protocol::read::Language::from_identity_segment(language).expect("fixture language"),
+        &rift_protocol::identity::SymbolPath::declaration(
             vec!["library".into()],
             vec!["demo".into()],
         ),
     )
     .expect("canonical declaration identity")
-    .wire_identity()
+    .as_str()
+    .to_owned()
 }
 
 /// The pattern [`pattern_request`] names and the fixture's pages answer.
@@ -428,39 +429,42 @@ fn test_pattern_declarations_validate_canonical_owner_and_language() {
         panic!("declaration retains symbol");
     };
     assert_eq!(
-        symbol.id.as_ref().map(|id| id.0.as_str()),
+        symbol
+            .fqdn
+            .as_ref()
+            .map(rift_protocol::identity::SymbolFqdn::as_str),
         hit.declaration
             .as_ref()
-            .and_then(|declaration| declaration.symbol.id.as_deref())
+            .and_then(|declaration| declaration.symbol.fqdn.as_deref())
     );
 
     let invalid_identities = [
-        ("symbol_identity", "not-an-identity".to_owned(), "crates.io"),
+        ("symbol.fqdn", "not-an-identity".to_owned(), "crates.io"),
         (
-            "symbol_identity",
+            "symbol.fqdn",
             "rift://symbol/rust/cargo/demo/src/first.rs/demo".to_owned(),
             "crates.io",
         ),
         (
-            "symbol_identity",
-            pattern_symbol_identity("other", "rust"),
+            "symbol.fqdn",
+            pattern_symbol_fqdn("other", "rust"),
             "crates.io",
         ),
         (
             "registry",
-            pattern_symbol_identity("demo", "rust"),
+            pattern_symbol_fqdn("demo", "rust"),
             "other.example",
         ),
         (
-            "symbol_identity",
-            pattern_symbol_identity("demo", "typescript"),
+            "symbol.fqdn",
+            pattern_symbol_fqdn("demo", "typescript"),
             "crates.io",
         ),
     ];
     for (field, id, registry) in invalid_identities {
         let mut invalid_page = page.clone();
         let symbol = &mut invalid_page["items"][0]["declaration"]["symbol"];
-        symbol["id"] = json!(id);
+        symbol["fqdn"] = json!(id);
         symbol["registry"] = json!(registry);
         assert_registered_field(
             &check(&request, &capabilities, invalid_page.clone(), None)
@@ -480,11 +484,11 @@ fn test_pattern_declarations_validate_canonical_owner_and_language() {
     missing["items"][0]["declaration"]["symbol"]
         .as_object_mut()
         .expect("symbol object")
-        .remove("id");
+        .remove("fqdn");
     assert_registered_field(
         &check(&request, &capabilities, missing, None).expect_err("missing identity refused"),
         "rift.client.response_invalid",
-        "symbol_identity",
+        "symbol.fqdn",
     );
 }
 

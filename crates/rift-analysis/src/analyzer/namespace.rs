@@ -6,8 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use rift_core::SymbolId;
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner, SymbolPath};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_syntax::{ScopedIdentityAnchors, SyntaxFacts};
 
@@ -31,20 +30,20 @@ pub(crate) struct SelectedFile<'source> {
 }
 
 /// Original file paths and exact provider declaration names mapped to established IDs.
-pub(super) type Anchors = BTreeMap<String, Arc<BTreeMap<String, SymbolId>>>;
+pub(super) type Anchors = BTreeMap<String, Arc<BTreeMap<String, SymbolFqdn>>>;
 
 #[cfg(test)]
 mod digest_tests;
 #[cfg(test)]
-mod symbol_ids;
+mod symbol_fqdns;
 
 /// One export binding whose defining declaration and logical owner are established.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExportBinding {
     pub(crate) path: String,
     pub(crate) binding: rift_syntax::SyntaxExportBinding,
-    pub(crate) identity: SymbolId,
-    pub(crate) target: SymbolId,
+    pub(crate) identity: SymbolFqdn,
+    pub(crate) target: SymbolFqdn,
     pub(crate) target_path: String,
     pub(crate) target_qualified_name: String,
     pub(crate) name: String,
@@ -57,9 +56,9 @@ pub(crate) struct PreparedNamespace {
     pub(crate) anchors: Anchors,
     pub(crate) scoped_anchors: BTreeMap<String, Arc<ScopedIdentityAnchors>>,
     /// The source path and accepted crate namespace of a Cargo library root.
-    pub(crate) rust_package_root: Option<(String, SymbolId)>,
+    pub(crate) rust_package_root: Option<(String, SymbolFqdn)>,
     /// The module of each Rust file a captured library's module tree reaches.
-    pub(crate) rust_modules: BTreeMap<String, SymbolId>,
+    pub(crate) rust_modules: BTreeMap<String, SymbolFqdn>,
     /// Rust units with an authored module declaration and a unique checked source.
     pub(crate) rust_module_sources: BTreeSet<String>,
     /// Written method names selected by a local Rust macro.
@@ -71,7 +70,7 @@ pub(crate) struct PreparedNamespace {
     pub(crate) commonjs_modules: BTreeSet<String>,
     pub(crate) mappings: BTreeMap<String, BTreeMap<String, rift_syntax::LogicalDeclaration>>,
     pub(crate) exports: Vec<ExportBinding>,
-    pub(crate) alias_visibilities: BTreeMap<SymbolId, String>,
+    pub(crate) alias_visibilities: BTreeMap<SymbolFqdn, String>,
     pub(crate) unresolved_exports: bool,
     /// Files whose declarations require an export alias or an ambient module name to be
     /// public, with the names of their ambient modules.
@@ -153,11 +152,7 @@ pub(crate) fn placed_aliases(
         if bytes.is_none() {
             return Err(invalid());
         }
-        let owner = rift_protocol::identity::SymbolIdentity::parse(export.identity.as_str())
-            .map_err(|_| invalid())?;
-        let target_owner = rift_protocol::identity::SymbolIdentity::parse(export.target.as_str())
-            .map_err(|_| invalid())?;
-        let target_identity = if owner.owner() == target_owner.owner() {
+        let target_identity = if export.identity.owner() == export.target.owner() {
             let target = *positions
                 .get(export.target_path.as_str())
                 .ok_or_else(&invalid)?;
@@ -239,7 +234,7 @@ fn prepare_partitions<T: Send, R: Send>(
 }
 
 type HeldDocumentAnchors<'a> =
-    dyn Fn(&SelectedFile<'_>) -> Option<Arc<BTreeMap<String, SymbolId>>> + 'a;
+    dyn Fn(&SelectedFile<'_>) -> Option<Arc<BTreeMap<String, SymbolFqdn>>> + 'a;
 
 fn finish_context(
     input: &NamespaceInput<'_>,
@@ -368,9 +363,7 @@ fn prepare_documents(
                 .filter_map(|symbol| {
                     let path =
                         SymbolPath::file(file.path.as_str(), vec![symbol.qualified_name.clone()]);
-                    let identity =
-                        SymbolIdentity::new(input.owner().clone(), language.clone(), path).ok()?;
-                    let identity = SymbolId::new(identity.wire_identity()).ok()?;
+                    let identity = SymbolFqdn::new(input.owner().clone(), language, &path).ok()?;
                     Some((symbol.qualified_name.clone(), identity))
                 })
                 .collect();
@@ -395,7 +388,7 @@ fn identity_anchors_with_roots(
     source: crate::PackageSource<'_>,
     roots: &[PackageImportRoot],
     ordinary_python_paths: &BTreeSet<&str>,
-) -> BTreeMap<String, SymbolId> {
+) -> BTreeMap<String, SymbolFqdn> {
     if syntax.language().name != "python" || syntax.language().dialect.is_some() {
         return BTreeMap::new();
     }
@@ -466,14 +459,10 @@ fn identity_anchors_with_roots(
         } else {
             SymbolPath::declaration(module.clone(), declarations)
         };
-        let Ok(identity) =
-            SymbolIdentity::new(input.owner().clone(), syntax.language().clone(), path)
-        else {
+        let Ok(identity) = SymbolFqdn::new(input.owner().clone(), syntax.language(), &path) else {
             continue;
         };
-        if let Ok(identity) = SymbolId::new(identity.wire_identity()) {
-            anchors.insert(symbol.qualified_name.clone(), identity);
-        }
+        anchors.insert(symbol.qualified_name.clone(), identity);
     }
     let file = SelectedFile {
         path: source.path(),

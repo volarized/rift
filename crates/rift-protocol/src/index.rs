@@ -32,7 +32,7 @@ use crate::documentation::DocumentationIndex;
 use crate::identity::SymbolOwner;
 use crate::producer::{FactCoverage, FactKind, FactProducer};
 use crate::read::{
-    Digest, EdgeKind, Language, ProjectPath, SourceUnitId, Symbol, SymbolId, SymbolOrigin,
+    Digest, EdgeKind, Language, ProjectPath, SourceUnitId, Symbol, SymbolFqdn, SymbolOrigin,
     TextRange,
 };
 use crate::revision::Revision;
@@ -81,13 +81,13 @@ pub struct PackagePublication {
     /// not know.
     #[schemars(range(min = 1_u32))]
     pub format_revision: u32,
-    /// Canonical symbol identity format supported by this publication.
+    /// Canonical symbol FQDN format supported by this publication.
     pub identity_format: u32,
     /// The analyzer that produced it: the digest of the grammar versions and extraction
     /// source the run depended on. Two publications with equal package bytes and equal
     /// `analyzer_revision` are equal.
     pub analyzer_revision: Digest,
-    /// Defining package, runtime, or compiler owner. It names no version: every symbol id
+    /// Defining package, runtime, or compiler owner. It names no version: every symbol FQDN
     /// and source unit of the publication carries this owner across releases.
     pub owner: SymbolOwner,
     /// The one release this publication analyzed, a release revision of `owner`, as
@@ -172,7 +172,7 @@ impl PackageCoverage {
 #[serde(deny_unknown_fields)]
 pub struct PackageOccurrence {
     /// The symbol the source names at `range`.
-    pub symbol: SymbolId,
+    pub symbol: SymbolFqdn,
     /// The unit carrying the occurrence.
     pub unit: SourceUnitId,
     /// The occurrence's byte range inside its unit. It resolves to a syntax element of the
@@ -225,7 +225,7 @@ pub struct PackageSourceUnit {
 #[serde(deny_unknown_fields)]
 pub struct PackageSymbol {
     /// The declaration's identity.
-    pub symbol: SymbolId,
+    pub symbol: SymbolFqdn,
     /// Where the declaration came from: the package, and whether it was authored.
     pub origin: SymbolOrigin,
     /// The unit the declaration was read from.
@@ -276,7 +276,7 @@ pub enum PackageDocumentKind {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageDocument {
-    /// The document's stable key: the symbol identity for a declaration, the unit
+    /// The document's stable key: the symbol FQDN for a declaration, the unit
     /// identity for a file.
     pub identity: String,
     /// What the document ranks.

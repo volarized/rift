@@ -938,10 +938,8 @@ fn facets_preparing_failure(resolved: &ResolvedWorkspace) -> ToolFailure {
 
 /// Whether `symbol` belongs to a package or a runtime release, whose facets the global API
 /// serves: the project index holds no facts of such a symbol.
-fn is_release_symbol(symbol: &rift_protocol::read::SymbolId) -> Result<bool, ToolFailure> {
-    let identity = rift_protocol::identity::SymbolIdentity::parse(symbol.as_str())
-        .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
-    Ok(!identity.owner().is_local())
+fn is_release_symbol(symbol: &rift_protocol::read::SymbolFqdn) -> bool {
+    !symbol.owner().is_local()
 }
 
 fn facets_preparing_warnings(resolved: &ResolvedWorkspace) -> Vec<ReadWarning> {
@@ -2531,12 +2529,12 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Submit))
     }
 
-    /// Reads one logical symbol by its canonical `id`, or each symbol of a list of IDs, and
-    /// reports the selected `revision`. The answer holds one entry per ID, in request order.
+    /// Reads one logical symbol by its canonical `fqdn`, or each symbol of a list of FQDNs, and
+    /// reports the selected `revision`. The answer holds one entry per FQDN, in request order.
     /// `page` selects declarations at that revision. Documentation and declaration source are
     /// selected by default. `include` adds sections and `exclude` removes them. A complete miss
     /// returns no content. An unavailable selection returns its typed cause. Use `search` to
-    /// discover identities and `facets` to read syntax structure.
+    /// discover FQDNs and `facets` to read syntax structure.
     #[tool]
     async fn symbols(
         &self,
@@ -2552,9 +2550,9 @@ impl RiftMcp {
         result
     }
 
-    /// Reads the known edges of one symbol by its canonical `id`, or of each symbol of a list
-    /// of IDs, and reports the `revision` each was read at. The answer holds one entry per ID,
-    /// in request order; each edge names its `direction` (`in` or `out`), its `kind`, and the
+    /// Reads the known edges of one symbol by its canonical `fqdn`, or of each symbol of a list
+    /// of FQDNs, and reports the `revision` each was read at. The answer holds one entry per
+    /// FQDN in request order. Each edge names its `direction` (`in` or `out`), its `kind`, and the
     /// symbol at its other end. Use `symbols` to read a symbol's declarations and `search` for
     /// walks over several edges.
     #[tool]
@@ -3667,15 +3665,15 @@ impl RiftMcp {
         Parameters(params): Parameters<FacetsParams>,
     ) -> Result<Json<rift_protocol::mcp_facets::FacetsResult>, ToolFailure> {
         use rift_protocol::mcp_facets::{FacetsEntry, FacetsResult};
-        use rift_protocol::symbol_read::{SymbolIds, SymbolUnavailableReason};
+        use rift_protocol::symbol_read::{SymbolFqdns, SymbolUnavailableReason};
 
-        let several = params.symbol.as_slice().len() > 1;
+        let several = params.fqdn.as_slice().len() > 1;
         self.under_one_deadline(Box::pin(async {
-            let mut symbols: Vec<Option<FacetsEntry>> = vec![None; params.symbol.as_slice().len()];
+            let mut symbols: Vec<Option<FacetsEntry>> = vec![None; params.fqdn.as_slice().len()];
             let lists = self
                 .release_lists(
                     "facets",
-                    &params.symbol,
+                    &params.fqdn,
                     params.registry.as_ref(),
                     params.revision.as_ref(),
                 )
@@ -3702,10 +3700,10 @@ impl RiftMcp {
                     Err(failure) => return Err(failure),
                 }
             }
-            for (slot, id) in symbols.iter_mut().zip(&params.symbol) {
+            for (slot, id) in symbols.iter_mut().zip(&params.fqdn) {
                 if slot.is_none() {
                     let mut single = params.clone();
-                    single.symbol = SymbolIds::one(id.clone());
+                    single.fqdn = SymbolFqdns::one(id.clone());
                     let read = Box::pin(self.read_symbol_facets(single)).await;
                     *slot = Some(match read {
                         Ok(Json(facets)) => FacetsEntry::Read(facets),
@@ -3735,15 +3733,15 @@ impl RiftMcp {
         &self,
         params: FacetsParams,
     ) -> Result<Json<SymbolFacets>, ToolFailure> {
-        let [symbol] = params.symbol.as_slice() else {
+        let [symbol] = params.fqdn.as_slice() else {
             return Err(errors::server::read_invalid()
-                .field("symbol")
+                .field("fqdn")
                 .violation("one read names one symbol")
                 .error()
                 .mcp()
                 .tool_failure(wire::ErrorPhase::Read));
         };
-        if is_release_symbol(symbol)? {
+        if is_release_symbol(symbol) {
             return self.global_facets(&params).await;
         }
         let git = params.revision.as_ref().and_then(Revision::git_revision);
@@ -5615,7 +5613,7 @@ done
         client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     ) -> TestResult<CallToolResult> {
         let request = CallToolRequestParams::new("facets").with_arguments(arguments(
-            &json!({"symbol": "rift://symbol/local/rust/beacon"}),
+            &json!({"fqdn": "rift://symbol/local/rust/beacon"}),
         )?);
         Ok(client.call_tool(request).await?)
     }
@@ -5904,19 +5902,17 @@ done
     }
 
     #[test]
-    fn package_and_runtime_symbols_are_release_symbols_and_project_symbols_are_not() -> TestResult {
+    fn package_and_runtime_symbols_are_release_symbols_and_project_symbols_are_not() {
         for (id, released) in [
-            ("rift://symbol/cargo/crates.io/demo/rust/demo/beacon", true),
+            ("rift://symbol/cargo/demo/rust/demo/beacon", true),
             ("rift://symbol/stdlib/cpython/python/builtins/len", true),
             ("rift://symbol/local@sdk/rust/app/beacon", false),
             ("rift://symbol/local/rust/app/beacon", false),
         ] {
-            let symbol = rift_protocol::read::SymbolId(id.to_owned());
-            assert_eq!(super::is_release_symbol(&symbol)?, released, "{id}");
+            let symbol = rift_protocol::read::SymbolFqdn::parse(id).expect("canonical symbol FQDN");
+            assert_eq!(super::is_release_symbol(&symbol), released, "{id}");
         }
-        let malformed = rift_protocol::read::SymbolId("rift://symbol/".to_owned());
-        assert!(super::is_release_symbol(&malformed).is_err());
-        Ok(())
+        assert!(rift_protocol::read::SymbolFqdn::parse("rift://symbol/").is_err());
     }
 
     /// Waits for background discovery or preparation to publish its refusal.
@@ -6211,13 +6207,13 @@ done
 
     /// Captures one declared Cargo library and returns its established beacon identity.
     async fn canonical_fixture()
-    -> TestResult<(tempfile::TempDir, RiftMcp, rift_protocol::read::SymbolId)> {
+    -> TestResult<(tempfile::TempDir, RiftMcp, rift_protocol::read::SymbolFqdn)> {
         canonical_fixture_with_configuration("").await
     }
 
     pub(super) async fn canonical_fixture_with_configuration(
         configuration: &str,
-    ) -> TestResult<(tempfile::TempDir, RiftMcp, rift_protocol::read::SymbolId)> {
+    ) -> TestResult<(tempfile::TempDir, RiftMcp, rift_protocol::read::SymbolFqdn)> {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         fs::write(
@@ -6237,10 +6233,10 @@ done
             }))?)?;
         let id = answer.hits[0]
             .symbol
-            .id
+            .fqdn
             .as_ref()
             .ok_or("declared beacon identity required")?;
-        let id = rift_protocol::read::SymbolId::parse(&id.0)?;
+        let id = rift_protocol::read::SymbolFqdn::parse(id.as_str())?;
         drop(published);
         Ok((directory, server, id))
     }
@@ -7311,7 +7307,7 @@ done
         client
             .call_tool(
                 CallToolRequestParams::new("symbols")
-                    .with_arguments(arguments(&json!({"id": id}))?),
+                    .with_arguments(arguments(&json!({"fqdn": id}))?),
             )
             .await?;
         let refused = client
@@ -7444,7 +7440,7 @@ done
         let symbol = client
             .call_tool(
                 CallToolRequestParams::new("symbols")
-                    .with_arguments(arguments(&json!({"id": id}))?),
+                    .with_arguments(arguments(&json!({"fqdn": id}))?),
             )
             .await?;
         let structured = symbol
@@ -7453,7 +7449,7 @@ done
         let structured = &structured["symbols"][0];
         assert!(structured.get("outcome").is_none());
         assert_eq!(structured["symbol"]["name"], "beacon");
-        assert_eq!(structured["symbol"]["id"], serde_json::to_value(&id)?);
+        assert_eq!(structured["symbol"]["fqdn"], serde_json::to_value(&id)?);
         let declarations = structured["declarations"]
             .as_array()
             .ok_or("declaration array")?;
@@ -7486,7 +7482,7 @@ done
         let facets = client
             .call_tool(
                 CallToolRequestParams::new("facets")
-                    .with_arguments(arguments(&json!({"symbol": id}))?),
+                    .with_arguments(arguments(&json!({"fqdn": id}))?),
             )
             .await?;
         let structured = facets
@@ -7497,13 +7493,13 @@ done
         assert_eq!(item["kind"], json!("function_item"), "{structured}");
         assert_eq!(item["declaration"], json!(0), "{structured}");
         assert_eq!(item["source"]["text"], "pub fn beacon() {}");
-        assert_eq!(structured["symbol"], json!(id), "{structured}");
+        assert_eq!(structured["fqdn"], json!(id), "{structured}");
         assert!(structured.get("facets").is_none());
 
         assert_eq!(item["syntax"][0]["index"], 0, "{structured}");
         assert_eq!(item["syntax"][0]["source"], item["source"]["text"]);
         for field in ["path", "position", "scope", "syntax"] {
-            let request = json!({"symbol": id, field: true});
+            let request = json!({"fqdn": id, field: true});
             let response = client
                 .call_tool(
                     CallToolRequestParams::new("facets").with_arguments(arguments(&request)?),
@@ -7874,7 +7870,7 @@ done
         let result = client
             .call_tool(
                 CallToolRequestParams::new("symbols")
-                    .with_arguments(arguments(&json!({"id": id, "max_results": 0}))?),
+                    .with_arguments(arguments(&json!({"fqdn": id, "max_results": 0}))?),
             )
             .await?;
         client.cancel().await?;
@@ -8039,12 +8035,12 @@ done
         assert!(exact.next().is_none(), "one exact fixture seed");
         let identity = hit
             .symbol
-            .id
+            .fqdn
             .as_ref()
             .ok_or("captured seed has an established identity")?;
-        let parsed = rift_protocol::identity::SymbolIdentity::parse(identity.as_str())?;
-        assert_eq!(parsed.owner(), &rift_protocol::identity::SymbolOwner::Local);
-        assert_eq!(parsed.wire_identity(), identity.as_str());
+        let parsed = rift_protocol::identity::SymbolFqdn::parse(identity.as_str())?;
+        assert_eq!(parsed.owner(), rift_protocol::identity::SymbolOwner::Local);
+        assert_eq!(parsed.as_str(), identity.as_str());
         Ok(identity.as_str().to_owned())
     }
 
@@ -8973,7 +8969,7 @@ done
         let published = current_publication(server).await;
         let id = captured_traversal_seed(&published.reads, "beacon")?;
         let params = serde_json::from_value(json!({
-            "id": id, "include": ["history"]
+            "fqdn": id, "include": ["history"]
         }))?;
         let answer = tokio::time::timeout(
             UNWAITED_READ_MAX,
@@ -8996,9 +8992,9 @@ done
         } = *found;
         assert_eq!(
             symbol
-                .id
+                .fqdn
                 .as_ref()
-                .map(rift_protocol::read::SymbolId::as_str),
+                .map(rift_protocol::read::SymbolFqdn::as_str),
             Some(id.as_str())
         );
         assert_eq!(declarations.len(), 1);
@@ -9544,7 +9540,7 @@ done
 
         let id = captured_traversal_seed(&current.reads, "beacon")?;
         let params: rift_protocol::mcp_symbol::SymbolsParams =
-            serde_json::from_value(json!({"id": id}))?;
+            serde_json::from_value(json!({"fqdn": id}))?;
         let read = || server.symbols(Parameters(params.clone()), rmcp::model::Extensions::new());
         let first = read().await?.0;
         let [rift_protocol::mcp_symbol::SymbolResult::Found(found)] = first.symbols.as_slice()
@@ -9559,9 +9555,9 @@ done
         } = found.as_ref();
         assert_eq!(
             symbol
-                .id
+                .fqdn
                 .as_ref()
-                .map(rift_protocol::read::SymbolId::as_str),
+                .map(rift_protocol::read::SymbolFqdn::as_str),
             Some(id.as_str())
         );
         assert_eq!(declarations.len(), 1);
@@ -9783,7 +9779,7 @@ done
     async fn a_facets_read_whose_tree_keeps_moving_answers_stale() -> TestResult {
         let (directory, server, id) = canonical_fixture().await?;
         capture_a_tree_that_keeps_moving(&server, directory.path());
-        let params = serde_json::from_value(json!({"symbol": id}))?;
+        let params = serde_json::from_value(json!({"fqdn": id}))?;
 
         let answer = tokio::time::timeout(RECONCILED_READ_MAX, server.read_symbol_facets(params))
             .await
@@ -11666,11 +11662,11 @@ done
             }))?)?;
         let id = answer.hits[0]
             .symbol
-            .id
+            .fqdn
             .as_ref()
             .ok_or("declared BLOB identity required")?;
-        let id = rift_protocol::read::SymbolId::parse(&id.0)?;
-        let request = serde_json::from_value(json!({"id": id}))?;
+        let id = rift_protocol::read::SymbolFqdn::parse(id.as_str())?;
+        let request = serde_json::from_value(json!({"fqdn": id}))?;
         drop(published);
         let super::Json(mut symbols) = server
             .symbols(Parameters(request), rmcp::model::Extensions::default())
@@ -11694,7 +11690,7 @@ done
             .read_symbol_facets(rift_protocol::read::FacetsParams::of(id.clone()))
             .await?
             .0;
-        assert_eq!(&facets.symbol, &id, "{facets:?}");
+        assert_eq!(&facets.fqdn, &id, "{facets:?}");
         assert!(
             facets
                 .declarations
@@ -11759,13 +11755,13 @@ done
         let response = client
             .call_tool(
                 CallToolRequestParams::new("symbols")
-                    .with_arguments(arguments(&json!({"id": id}))?),
+                    .with_arguments(arguments(&json!({"fqdn": id}))?),
             )
             .await?;
         assert_ne!(response.is_error, Some(true));
         for parameters in [
-            json!({"id": id, "max_results": 0}),
-            json!({"id": id, "max_results": false}),
+            json!({"fqdn": id, "max_results": 0}),
+            json!({"fqdn": id, "max_results": false}),
         ] {
             let refused = client
                 .call_tool(

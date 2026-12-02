@@ -921,7 +921,7 @@ impl CandidateResponses {
         Some(answer)
     }
 
-    /// Why no row answers `id`: released to admit newer rows, or never retained here.
+    /// Why no row answers `fqdn`: released to admit newer rows, or never retained here.
     fn missing_reason(&self, id: &str) -> rift_protocol::symbol_read::SymbolUnavailableReason {
         use rift_protocol::symbol_read::SymbolUnavailableReason;
         let released = self

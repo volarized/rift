@@ -29,13 +29,13 @@ fn revision(value: &str) -> rift_protocol::revision::Revision {
 }
 
 fn request() -> ExactSymbolParams {
-    serde_json::from_value(json!({"id": ID})).expect("request")
+    serde_json::from_value(json!({"fqdn": ID})).expect("request")
 }
 
 fn found(declarations: Vec<Value>) -> ExactSymbolResult {
     serde_json::from_value(json!({
         "outcome": "found",
-        "symbol": {"id": ID, "registry": "crates.io", "language": "rust", "name": "Beacon", "kind": "struct", "origin": {
+        "symbol": {"fqdn": ID, "registry": "crates.io", "language": "rust", "name": "Beacon", "kind": "struct", "origin": {
             "location": "dependency", "source_kind": "authored", "package": {
                 "manager": "cargo", "registry": "crates.io", "name": "tokio", "version": "1.50.0"
             }
@@ -72,14 +72,14 @@ fn source_less_found_and_typed_absence_remain_distinct() {
     assert!(valid_result(&request, &intrinsic, 100));
     let missing = serde_json::from_value(json!({
         "outcome": "missing", "revision": RELEASE,
-        "symbol_not_found": {"id": ID, "alternatives": [{
-            "id": OTHER_ID, "registry": "crates.io", "name": "Beacon", "match_context": ["version"]
+        "symbol_not_found": {"fqdn": ID, "alternatives": [{
+            "fqdn": OTHER_ID, "registry": "crates.io", "name": "Beacon", "match_context": ["version"]
         }]}
     }))
     .expect("missing");
     assert!(valid_result(&request, &missing, 100));
     let unavailable = serde_json::from_value(json!({
-        "outcome": "unavailable", "id": ID, "reason": "exact_release"
+        "outcome": "unavailable", "fqdn": ID, "reason": "exact_release"
     }))
     .expect("unavailable");
     assert!(valid_result(&request, &unavailable, 100));
@@ -90,7 +90,7 @@ fn exact_answer_rejects_a_different_release_or_captured_view() {
     let mut request = request();
     let mut result = found(Vec::new());
     if let ExactSymbolResult::Found { symbol, .. } = &mut result {
-        symbol.id = Some(rift_protocol::read::SymbolId::parse(OTHER_ID).expect("identity"));
+        symbol.fqdn = Some(rift_protocol::read::SymbolFqdn::parse(OTHER_ID).expect("identity"));
     }
     assert!(!valid_result(&request, &result, 100));
     request.revision = Some(revision("rift://revision/cargo/crates.io/tokio@1.49.0"));
@@ -157,12 +157,12 @@ fn requested_history_names_releases_of_the_symbol_owner() {
 #[test]
 fn request_rejects_local_owners_revision_and_malformed_continuation() {
     let local: ExactSymbolParams = serde_json::from_value(json!({
-        "id": "rift://symbol/local/rust/Beacon"
+        "fqdn": "rift://symbol/local/rust/Beacon"
     }))
     .expect("local request");
     assert_request_field(
         &validate_request(&local.clone().into()).expect_err("local owner"),
-        "id",
+        "fqdn",
     );
     let mut request = request();
     request.page = 0;
@@ -230,8 +230,8 @@ fn exact_response_refuses_legacy_hit_pages() {
 fn exact_response_answers_every_outcome_in_one_list() {
     let listed = json!({"symbols": [
         serde_json::to_value(found(Vec::new())).expect("found"),
-        {"outcome":"missing","symbol_not_found":{"id":ID,"alternatives":[]},"revision":RELEASE},
-        {"outcome":"unavailable","id":ID,"reason":"exact_release"}
+        {"outcome":"missing","symbol_not_found":{"fqdn":ID,"alternatives":[]},"revision":RELEASE},
+        {"outcome":"unavailable","fqdn":ID,"reason":"exact_release"}
     ]});
     for status in [200, 404, 503] {
         let status_code = reqwest::StatusCode::from_u16(status).expect("status");
@@ -403,7 +403,7 @@ fn canonical_runtime_documentation_preserves_exact_runtime_source_owner() {
     let id = "rift://symbol/stdlib/node/javascript/fs#readFileSync";
     let unit = "rift://source/stdlib/node/doc/api/fs.md";
     let mut value = documented_result();
-    value["symbol"]["id"] = json!(id);
+    value["symbol"]["fqdn"] = json!(id);
     value["symbol"]
         .as_object_mut()
         .expect("runtime symbol")
@@ -427,7 +427,7 @@ fn canonical_runtime_documentation_preserves_exact_runtime_source_owner() {
         "location": "stdlib", "source_kind": "authored", "runtime": {"runtime": "node", "version": "26.11.1"}
     });
     let mut request = request();
-    request.id = rift_protocol::read::SymbolId::parse(id).expect("runtime identity");
+    request.fqdn = rift_protocol::read::SymbolFqdn::parse(id).expect("runtime identity");
     request.include.documentation = true;
     let result = serde_json::from_value(value.clone()).expect("runtime result");
     assert!(valid_result(&request, &result, 100));

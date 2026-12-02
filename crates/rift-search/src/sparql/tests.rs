@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use rift_error::{ErrorSlug, RiftError, errors};
 use rift_protocol::read::{
-    EdgeKind, Language, SourceUnitId, SymbolId, TextRange, TraversalDirection,
+    EdgeKind, Language, SourceUnitId, SymbolFqdn, TextRange, TraversalDirection,
 };
 
 use super::{
@@ -19,8 +19,8 @@ const COMMIT: &str = "rift://revision/git/0123456789abcdef0123456789abcdef012345
 const RELEASE: &str = "rift://revision/cargo/crates.io/demo@1.0.0";
 const TREE: &str = "rift://revision/tree/9f86d081884c7d65.1";
 
-fn symbol(id: &str) -> SymbolId {
-    SymbolId(id.to_owned())
+fn symbol(id: &str) -> SymbolFqdn {
+    SymbolFqdn::parse(id).expect("canonical symbol FQDN")
 }
 
 fn rust() -> Language {
@@ -97,7 +97,7 @@ fn model(limits: GraphLimits) -> Result<GraphDataset, RiftError> {
 /// A file syntax element holding `main`'s declaration syntax element, which holds a call that uses `parse`.
 fn insert_syntax_elements(
     graph: &mut GraphDatasetBuilder,
-    main: &SymbolId,
+    main: &SymbolFqdn,
     unit: &SourceUnitId,
     language: &Language,
 ) -> Result<(), RiftError> {
@@ -487,24 +487,17 @@ fn test_graph_dataset_refuses_fact_past_literal_byte_bound() {
 
 #[test]
 fn test_graph_dataset_refuses_identity_outside_its_form() {
-    let language = rust();
-    let mut graph = GraphDataset::builder(GraphLimits::default());
-    let cases = [
-        SymbolId("rift://syntax_element/rust/x".to_owned()),
-        SymbolId("rift://symbol/".to_owned()),
-        SymbolId("not an iri".to_owned()),
-    ];
-    for case in &cases {
-        let fact = GraphFact::Symbol {
-            symbol: case,
-            kind: "function",
-            language: &language,
-        };
+    for case in [
+        "rift://syntax_element/rust/x",
+        "rift://symbol/",
+        "not an iri",
+    ] {
         assert_eq!(
-            refusal(graph.insert(fact)),
-            errors::search::graph_identity_invalid::SLUG,
+            refusal(SymbolFqdn::parse(case)),
+            errors::core::symbol_fqdn_invalid::SLUG,
             "{case:?}"
         );
+        assert!(serde_json::from_value::<SymbolFqdn>(serde_json::json!(case)).is_err());
     }
     assert_eq!(
         refusal(RevisionIri::parse(UNIT)),

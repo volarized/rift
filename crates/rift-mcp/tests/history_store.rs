@@ -73,34 +73,34 @@ async fn travelled_history(
         .ok_or("the original travelled declaration is present")?;
     assert!(rows.next().is_none(), "travelled is unique: {search}");
     assert_eq!(row["hit"]["symbol"]["kind"], "function");
-    let id = row["hit"]["symbol"]["id"]
+    let id = row["hit"]["symbol"]["fqdn"]
         .as_str()
         .ok_or("travelled has an established identity")?;
-    let identity = rift_protocol::identity::SymbolIdentity::parse(id)?;
+    let identity = rift_protocol::identity::SymbolFqdn::parse(id)?;
     assert!(matches!(
         identity.owner(),
         rift_protocol::identity::SymbolOwner::Local
     ));
-    assert_eq!(identity.wire_identity(), id);
+    assert_eq!(identity.as_str(), id);
     let structured = call_retrying_acceptance(
         client,
-        tool_request("symbols", &json!({"id": id, "include": ["history"]})),
+        tool_request("symbols", &json!({"fqdn": id, "include": ["history"]})),
     )
     .await?;
     let structured = structured["symbols"][0].clone();
     assert!(structured.get("outcome").is_none(), "{structured}");
-    assert_eq!(structured["symbol"]["id"], id);
+    assert_eq!(structured["symbol"]["fqdn"], id);
     let repeated = call_retrying_acceptance(
         client,
         tool_request(
             "symbols",
-            &json!({"id": id, "include": ["history"], "revision": structured["revision"]}),
+            &json!({"fqdn": id, "include": ["history"], "revision": structured["revision"]}),
         ),
     )
     .await?;
     let repeated = repeated["symbols"][0].clone();
     assert!(repeated.get("outcome").is_none(), "{repeated}");
-    assert_eq!(repeated["symbol"]["id"], id);
+    assert_eq!(repeated["symbol"]["fqdn"], id);
     assert_eq!(repeated["revision"], structured["revision"]);
     structured
         .get("history")

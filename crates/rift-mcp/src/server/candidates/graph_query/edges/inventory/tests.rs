@@ -79,7 +79,7 @@ async fn a_seeded_readiness_only_walk_keeps_its_accepted_capture()
         .hits
         .into_iter()
         .find(|hit| hit.symbol.name == "caller")
-        .and_then(|hit| hit.symbol.id)
+        .and_then(|hit| hit.symbol.fqdn)
         .ok_or("captured caller")?;
     // The graph reserve consumes the whole engine admission window, independently of the
     // test host's scheduling. Request-time publication acceptance has already run.
@@ -131,9 +131,11 @@ async fn a_seeded_readiness_only_walk_keeps_its_accepted_capture()
     Ok(())
 }
 
-fn references() -> (SymbolId, Vec<QueryOccurrence>) {
-    let target = SymbolId("rift://symbol/local/rust/test/target".to_owned());
-    let caller = SymbolId("rift://symbol/local/rust/test/caller".to_owned());
+fn references() -> (SymbolFqdn, Vec<QueryOccurrence>) {
+    let target =
+        SymbolFqdn::parse("rift://symbol/local/rust/test/target").expect("canonical symbol FQDN");
+    let caller =
+        SymbolFqdn::parse("rift://symbol/local/rust/test/caller").expect("canonical symbol FQDN");
     let occurrences = [10, 30]
         .into_iter()
         .map(|start| QueryOccurrence {
@@ -200,7 +202,7 @@ async fn package_calls_spend_inventory_records_before_naming()
     let engines = server.engine_pool_for(&resolved.published).await;
     let reads = &resolved.published.reads;
     let roots = rift_server::CalleeRoots::read(reads, &engines);
-    let seed = SymbolId("rift://symbol/local/rust/fixture#encode".to_owned());
+    let seed = SymbolFqdn::parse("rift://symbol/local/rust/fixture#encode")?;
     let mut calls = Box::pin(rift_server::graph_calls(
         reads,
         &engines,
@@ -226,7 +228,7 @@ async fn package_calls_spend_inventory_records_before_naming()
     let (callee, occurrences) = calls.packages.pop().ok_or("package target")?;
     calls.name_package_call(
         &callee,
-        SymbolId("rift://symbol/cargo/serde_json/rust/serde_json/ser#to_string".to_owned()),
+        SymbolFqdn::parse("rift://symbol/cargo/serde_json/rust/serde_json/ser#to_string")?,
         occurrences,
     );
     assert_eq!(

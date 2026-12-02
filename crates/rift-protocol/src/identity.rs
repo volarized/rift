@@ -1,4 +1,4 @@
-//! Canonical ownership and logical paths for symbol identities.
+//! Canonical ownership and logical paths for symbol FQDNs.
 
 use rift_error::{RiftError, errors};
 
@@ -13,8 +13,8 @@ mod registry;
 pub use path::SymbolPath;
 pub use registry::{Registry, RegistryFilter, SEARCH_REGISTRIES_MAX};
 
-/// Maximum encoded size of a symbol identity in bytes.
-pub const SYMBOL_ID_BYTES_MAX: usize = 8_192;
+/// Maximum encoded size of a symbol FQDN in bytes.
+pub const SYMBOL_FQDN_BYTES_MAX: usize = 8_192;
 
 /// Structural local scope pattern. The codec also refuses reserved registration names.
 pub const LOCAL_SCOPE_PATTERN: &str = r"^local(?:@[a-z][a-z0-9_-]*)?(?::[a-z][a-z0-9_-]*)?$";
@@ -32,13 +32,13 @@ const LOCAL_SCOPE_PREFIX: &str = "local";
 const REGISTRATION_SEPARATOR: char = '@';
 
 /// The canonical owner and logical path format this codec accepts.
-pub const SYMBOL_IDENTITY_FORMAT_REVISION: u32 = 2;
+pub const SYMBOL_FQDN_FORMAT_REVISION: u32 = 2;
 
 /// Prefix shared by canonical symbol addresses.
 pub const SYMBOL_URI_PREFIX: &str = "rift://symbol/";
 
 /// Structural wire pattern. The codec also validates owner coordinates and canonical spelling.
-pub const SYMBOL_ID_PATTERN: &str = concat!(
+pub const SYMBOL_FQDN_PATTERN: &str = concat!(
     r"^rift://symbol/(?:local(?:@[a-z][a-z0-9_-]*)?(?::[a-z][a-z0-9_-]*)?/",
     r"|stdlib/[a-z][a-z0-9_-]*/",
     r"|[a-z][a-z0-9_-]*/(?:@[a-z0-9._-]+/)?[a-z0-9._-]+/)",
@@ -152,10 +152,10 @@ impl SourceDigest {
     /// Accepts the complete immutable source digest.
     ///
     /// # Errors
-    /// Returns a revision violation for incomplete or noncanonical digests.
+    /// Returns `digest_invalid` for an incomplete or noncanonical digest.
     pub fn parse(value: &str) -> Result<Self, RiftError> {
         if !source_digest_is_valid(value) {
-            return Err(SymbolIdentityViolation::Revision.into());
+            return errors::core::digest_invalid().fail();
         }
         Ok(Self(value.to_owned()))
     }
@@ -200,27 +200,48 @@ fn source_digest_is_valid(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// Validated owner, language and logical hierarchy of one symbol.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SymbolIdentity {
-    owner: SymbolAddressOwner,
-    language: Language,
-    path: SymbolPath,
+/// A symbol's fully qualified name (FQDN), in its canonical spelling.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SymbolFqdn(std::sync::Arc<str>);
+
+impl std::fmt::Display for SymbolFqdn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
 }
 
-impl schemars::JsonSchema for SymbolIdentity {
+impl get_size2::GetSize for SymbolFqdn {
+    fn get_size(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(get_size2::GetSize::get_heap_size(self))
+    }
+
+    fn get_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (heap, tracker) = get_size2::GetSize::get_heap_size_with_tracker(self, tracker);
+        (std::mem::size_of::<Self>().saturating_add(heap), tracker)
+    }
+
+    fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (bytes, tracker) = get_size2::GetSize::get_heap_size_with_tracker(&self.0, tracker);
+        (
+            bytes.saturating_add(2 * std::mem::size_of::<usize>()),
+            tracker,
+        )
+    }
+}
+
+impl schemars::JsonSchema for SymbolFqdn {
     fn schema_name() -> std::borrow::Cow<'static, str> {
-        "SymbolIdentity".into()
+        "SymbolFqdn".into()
     }
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
             "minLength": 1,
-            "maxLength": SYMBOL_ID_BYTES_MAX,
-            "pattern": SYMBOL_ID_PATTERN,
+            "maxLength": SYMBOL_FQDN_BYTES_MAX,
+            "pattern": SYMBOL_FQDN_PATTERN,
             "not": {"pattern": "[/#]\\.{1,2}(?:[/#]|$)"},
-            "description": "Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.",
+            "description": "Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.",
             "examples": [
                 "rift://symbol/local/rust/app/parser#parse",
                 "rift://symbol/local@sdk/rust/app#load",
@@ -233,10 +254,10 @@ impl schemars::JsonSchema for SymbolIdentity {
     }
 }
 
-/// A symbol identity outside its canonical wire form.
+/// A symbol FQDN outside its canonical wire form.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum SymbolIdentityViolation {
+pub(crate) enum SymbolFqdnViolation {
     /// The encoded identity exceeds its byte limit.
     Length,
     /// The address has missing or misplaced components.
@@ -251,54 +272,55 @@ pub(crate) enum SymbolIdentityViolation {
     Encoding,
     /// Rendering the parsed identity changes its spelling.
     Noncanonical,
-    /// A revision is absent or is not a complete lowercase SHA-256 digest.
-    Revision,
 }
 
-impl From<SymbolIdentityViolation> for RiftError {
-    fn from(violation: SymbolIdentityViolation) -> Self {
+impl From<SymbolFqdnViolation> for RiftError {
+    fn from(violation: SymbolFqdnViolation) -> Self {
         let detail = match violation {
-            SymbolIdentityViolation::Length => "Length",
-            SymbolIdentityViolation::Structure => "Structure",
-            SymbolIdentityViolation::Owner => "Owner",
-            SymbolIdentityViolation::Language => "Language",
-            SymbolIdentityViolation::QualifiedPath => "QualifiedPath",
-            SymbolIdentityViolation::Encoding => "Encoding",
-            SymbolIdentityViolation::Noncanonical => "Noncanonical",
-            SymbolIdentityViolation::Revision => "Revision",
+            SymbolFqdnViolation::Length => "Length",
+            SymbolFqdnViolation::Structure => "Structure",
+            SymbolFqdnViolation::Owner => "Owner",
+            SymbolFqdnViolation::Language => "Language",
+            SymbolFqdnViolation::QualifiedPath => "QualifiedPath",
+            SymbolFqdnViolation::Encoding => "Encoding",
+            SymbolFqdnViolation::Noncanonical => "Noncanonical",
         };
-        errors::core::symbol_identity_invalid()
+        errors::core::symbol_fqdn_invalid()
             .violation(detail)
             .error()
     }
 }
 
-impl SymbolIdentity {
+impl SymbolFqdn {
     /// Constructs a canonical address from a defining owner and a logical path.
     ///
     /// # Errors
     /// Returns a violation for invalid components or an encoded address above the byte limit.
     pub fn new(
         owner: SymbolOwner,
-        language: Language,
-        path: SymbolPath,
+        language: &Language,
+        path: &SymbolPath,
     ) -> Result<Self, RiftError> {
         owner.validate()?;
-        Self::from_address(owner.map_registry(|_| ()), language, path)
+        Self::from_address(&owner.map_registry(|_| ()), language, path)
     }
 
     fn from_address(
-        owner: SymbolAddressOwner,
-        language: Language,
-        path: SymbolPath,
+        owner: &SymbolAddressOwner,
+        language: &Language,
+        path: &SymbolPath,
     ) -> Result<Self, RiftError> {
-        let identity = Self {
-            owner,
-            language,
-            path,
-        };
-        identity.validated_wire_identity()?;
-        Ok(identity)
+        owner.validate_coordinates()?;
+        Language::from_identity_segment(&language.identity_segment())
+            .map_err(|_| RiftError::from(SymbolFqdnViolation::Language))?;
+        let owner = owner.wire_owner(|()| None);
+        let language = language.identity_segment();
+        let path = path.wire()?;
+        let spelling = format!("{SYMBOL_URI_PREFIX}{owner}/{language}/{path}");
+        if spelling.len() > SYMBOL_FQDN_BYTES_MAX {
+            return Err(SymbolFqdnViolation::Length.into());
+        }
+        Ok(Self(std::sync::Arc::from(spelling)))
     }
 
     /// Parses a canonical symbol address without selecting a registry or performing lookup.
@@ -306,89 +328,97 @@ impl SymbolIdentity {
     /// # Errors
     /// Returns a violation for malformed ownership, hierarchy, fragment, or encoding.
     pub fn parse(value: &str) -> Result<Self, RiftError> {
-        if value.len() > SYMBOL_ID_BYTES_MAX {
-            return Err(SymbolIdentityViolation::Length.into());
+        if value.len() > SYMBOL_FQDN_BYTES_MAX {
+            return Err(SymbolFqdnViolation::Length.into());
         }
+        let (owner, language, path) = Self::decode(value)?;
+        let fqdn = Self::from_address(&owner, &language, &path)?;
+        if fqdn.as_str() != value {
+            return Err(SymbolFqdnViolation::Noncanonical.into());
+        }
+        Ok(fqdn)
+    }
+
+    fn decode(value: &str) -> Result<(SymbolAddressOwner, Language, SymbolPath), RiftError> {
         let remainder = value
             .strip_prefix(SYMBOL_URI_PREFIX)
-            .ok_or(SymbolIdentityViolation::Structure)?;
+            .ok_or(SymbolFqdnViolation::Structure)?;
         let mut segments = remainder.splitn(6, '/').peekable();
         let scope = next_segment(&mut segments)?;
         let owner = parse_owner(scope, &mut segments, |_| Ok(()))?;
         let language = Language::from_identity_segment(next_segment(&mut segments)?)
-            .map_err(|_| RiftError::from(SymbolIdentityViolation::Language))?;
+            .map_err(|_| RiftError::from(SymbolFqdnViolation::Language))?;
         let body = segments.collect::<Vec<_>>().join("/");
-        let identity = Self {
-            owner,
-            language,
-            path: SymbolPath::parse(&body)?,
-        };
-        if identity.validated_wire_identity()? != value {
-            return Err(SymbolIdentityViolation::Noncanonical.into());
-        }
-        Ok(identity)
+        Ok((owner, language, SymbolPath::parse(&body)?))
     }
 
     /// Returns the owner coordinates the address names.
+    ///
+    /// # Panics
+    /// Panics if the spelling violates the constructor invariant.
     #[must_use]
-    pub fn owner(&self) -> &SymbolAddressOwner {
-        &self.owner
+    #[track_caller]
+    pub fn owner(&self) -> SymbolAddressOwner {
+        Self::decode(self.as_str())
+            .expect("validated symbol FQDN")
+            .0
     }
 
     /// Tests whether a defining owner has the coordinates named by this address.
     #[must_use]
     pub fn matches_owner(&self, owner: &SymbolOwner) -> bool {
-        self.owner == owner.address_owner()
+        self.owner() == owner.address_owner()
     }
 
     /// Returns the semantic language and optional dialect.
+    ///
+    /// # Panics
+    /// Panics if the spelling violates the constructor invariant.
     #[must_use]
-    pub fn language(&self) -> &Language {
-        &self.language
+    #[track_caller]
+    pub fn language(&self) -> Language {
+        Self::decode(self.as_str())
+            .expect("validated symbol FQDN")
+            .1
     }
 
     /// Returns the namespace and declaration hierarchy.
+    ///
+    /// # Panics
+    /// Panics if the spelling violates the constructor invariant.
     #[must_use]
-    pub fn path(&self) -> &SymbolPath {
-        &self.path
+    #[track_caller]
+    pub fn path(&self) -> SymbolPath {
+        Self::decode(self.as_str())
+            .expect("validated symbol FQDN")
+            .2
     }
 
     /// Returns decoded components in namespace and declaration order.
     #[must_use]
-    pub fn qualified_path(&self) -> &[String] {
-        self.path.as_components()
+    pub fn qualified_path(&self) -> Vec<String> {
+        self.path().as_components().to_vec()
     }
 
     /// Replaces the logical path within the same owner and language.
     ///
     /// # Errors
     /// Returns a violation for an invalid path or encoded address above the byte limit.
-    pub fn with_path(&self, path: SymbolPath) -> Result<Self, RiftError> {
-        Self::from_address(self.owner.clone(), self.language.clone(), path)
+    pub fn with_path(&self, path: &SymbolPath) -> Result<Self, RiftError> {
+        let (owner, language, _) = Self::decode(self.as_str())?;
+        Self::from_address(&owner, &language, path)
     }
 
-    /// Serializes the validated address.
-    ///
-    /// # Panics
-    /// Panics if the address violates the invariant established by the constructor.
+    /// Returns the canonical spelling of this FQDN.
     #[must_use]
-    pub fn wire_identity(&self) -> String {
-        self.validated_wire_identity()
-            .expect("validated symbol address")
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 
-    fn validated_wire_identity(&self) -> Result<String, RiftError> {
-        self.owner.validate_coordinates()?;
-        Language::from_identity_segment(&self.language.identity_segment())
-            .map_err(|_| RiftError::from(SymbolIdentityViolation::Language))?;
-        let owner = self.owner.wire_owner(|()| None);
-        let language = self.language.identity_segment();
-        let path = self.path.wire()?;
-        let spelling = format!("{SYMBOL_URI_PREFIX}{owner}/{language}/{path}");
-        if spelling.len() > SYMBOL_ID_BYTES_MAX {
-            return Err(SymbolIdentityViolation::Length.into());
-        }
-        Ok(spelling)
+    /// Takes the canonical spelling of this FQDN.
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0.to_string()
     }
 }
 
@@ -402,9 +432,7 @@ impl SymbolAddressOwner {
             (Self::Package { .. }, Some(registry)) => {
                 Ok(self.clone().map_registry(|()| registry.as_str().to_owned()))
             }
-            (Self::Package { .. }, None) | (_, Some(_)) => {
-                Err(SymbolIdentityViolation::Owner.into())
-            }
+            (Self::Package { .. }, None) | (_, Some(_)) => Err(SymbolFqdnViolation::Owner.into()),
             (_, None) => Ok(self
                 .clone()
                 .map_registry(|()| unreachable!("non-package owner"))),
@@ -444,13 +472,13 @@ impl SymbolOwner {
         self.clone().map_registry(|_| ())
     }
 
-    /// Validates a defining owner before it enters a source or symbol identity.
+    /// Validates a defining owner before it enters a source or symbol FQDN.
     ///
     /// # Errors
     /// Returns the violated owner or length bound.
     pub fn validate(&self) -> Result<(), RiftError> {
-        if self.input_bytes() > SYMBOL_ID_BYTES_MAX {
-            return Err(SymbolIdentityViolation::Length.into());
+        if self.input_bytes() > SYMBOL_FQDN_BYTES_MAX {
+            return Err(SymbolFqdnViolation::Length.into());
         }
         self.validate_coordinates()?;
         if let Self::Package { registry, .. } = self {
@@ -467,12 +495,12 @@ impl SymbolOwner {
     /// Returns the existing owner or length refusal for an invalid local scope.
     pub fn local_scope(&self) -> Result<String, RiftError> {
         if !self.is_local() {
-            return Err(SymbolIdentityViolation::Owner.into());
+            return Err(SymbolFqdnViolation::Owner.into());
         }
         self.validate()?;
         let scope = self.wire_owner(|registry| Some(registry.as_str()));
-        if scope.len() > SYMBOL_ID_BYTES_MAX {
-            return Err(SymbolIdentityViolation::Length.into());
+        if scope.len() > SYMBOL_FQDN_BYTES_MAX {
+            return Err(SymbolFqdnViolation::Length.into());
         }
         Ok(scope)
     }
@@ -521,8 +549,8 @@ impl<R> SymbolOwner<R> {
         )
     }
 
-    /// The text every symbol identity of this owner starts with, through the `/` before the
-    /// language segment: `rift://symbol/pypi/demo/`. A symbol identity names no registry.
+    /// The prefix of every FQDN of this owner, through the `/` before the language segment,
+    /// as in `rift://symbol/pypi/demo/`. Registry selection is independent of the FQDN.
     #[must_use]
     pub fn symbol_prefix(&self) -> String {
         format!("{SYMBOL_URI_PREFIX}{}/", self.wire_owner(|_| None))
@@ -553,12 +581,12 @@ impl<R> SymbolOwner<R> {
         let accepted = match self {
             Self::Local => true,
             Self::NamedLocal { name } | Self::ProfileLocal { name } => {
-                valid_registration_name(name) && name.len() <= SYMBOL_ID_BYTES_MAX
+                valid_registration_name(name) && name.len() <= SYMBOL_FQDN_BYTES_MAX
             }
             Self::NamedProfileLocal { project, name } => {
                 valid_registration_name(project)
                     && valid_registration_name(name)
-                    && project.len().saturating_add(name.len()) <= SYMBOL_ID_BYTES_MAX
+                    && project.len().saturating_add(name.len()) <= SYMBOL_FQDN_BYTES_MAX
             }
             Self::Package { manager, name, .. } => {
                 manager.len() <= 128
@@ -571,7 +599,7 @@ impl<R> SymbolOwner<R> {
         if accepted {
             Ok(())
         } else {
-            Err(SymbolIdentityViolation::Owner.into())
+            Err(SymbolFqdnViolation::Owner.into())
         }
     }
 
@@ -607,13 +635,13 @@ impl<R> SymbolOwner<R> {
     }
 }
 
-impl Serialize for SymbolIdentity {
+impl Serialize for SymbolFqdn {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.wire_identity())
+        serializer.serialize_str(self.as_str())
     }
 }
 
-impl<'de> Deserialize<'de> for SymbolIdentity {
+impl<'de> Deserialize<'de> for SymbolFqdn {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = String::deserialize(deserializer)?;
         Self::parse(&value).map_err(serde::de::Error::custom)
@@ -691,21 +719,21 @@ pub(crate) fn parse_release_owner(value: &str) -> Result<(SymbolOwner, String), 
     let (owner, version) = value
         .rsplit_once('@')
         .filter(|(owner, _)| !owner.ends_with('/'))
-        .ok_or(SymbolIdentityViolation::Structure)?;
+        .ok_or(SymbolFqdnViolation::Structure)?;
     let mut segments = owner.split('/');
     let scope = next_segment(&mut segments)?;
     let owner = parse_owner(scope, &mut segments, |segments| {
         decode_component(next_segment(segments)?)
     })?;
     if owner.is_local() || segments.next().is_some() {
-        return Err(SymbolIdentityViolation::Structure.into());
+        return Err(SymbolFqdnViolation::Structure.into());
     }
     let version = decode_component(version)?;
     if !owner.accepts_release(&version) {
-        return Err(SymbolIdentityViolation::Owner.into());
+        return Err(SymbolFqdnViolation::Owner.into());
     }
     if owner.release_spelling(&version).as_deref() != Some(value) {
-        return Err(SymbolIdentityViolation::Noncanonical.into());
+        return Err(SymbolFqdnViolation::Noncanonical.into());
     }
     Ok((owner, version))
 }
@@ -714,7 +742,7 @@ fn next_segment<'a>(segments: &mut impl Iterator<Item = &'a str>) -> Result<&'a 
     segments
         .next()
         .filter(|value| !value.is_empty())
-        .ok_or(SymbolIdentityViolation::Structure)
+        .ok_or(SymbolFqdnViolation::Structure)
         .map_err(Into::into)
 }
 
@@ -722,7 +750,7 @@ fn decode_component(value: &str) -> Result<String, RiftError> {
     percent_decode_str(value)
         .decode_utf8()
         .map(std::borrow::Cow::into_owned)
-        .map_err(|_| RiftError::from(SymbolIdentityViolation::Encoding))
+        .map_err(|_| RiftError::from(SymbolFqdnViolation::Encoding))
 }
 
 fn encode_component(value: &str) -> std::borrow::Cow<'_, str> {
@@ -759,13 +787,13 @@ pub fn valid_registration_name(value: &str) -> bool {
 /// # Errors
 /// Returns the existing owner or length refusal for an invalid local scope.
 pub fn parse_local_scope(value: &str) -> Result<SymbolOwner, RiftError> {
-    if value.len() > SYMBOL_ID_BYTES_MAX {
-        return Err(SymbolIdentityViolation::Length.into());
+    if value.len() > SYMBOL_FQDN_BYTES_MAX {
+        return Err(SymbolFqdnViolation::Length.into());
     }
-    let owner = local_owner(value).ok_or(SymbolIdentityViolation::Owner)?;
+    let owner = local_owner(value).ok_or(SymbolFqdnViolation::Owner)?;
     owner.validate()?;
     if owner.local_scope()? != value {
-        return Err(SymbolIdentityViolation::Noncanonical.into());
+        return Err(SymbolFqdnViolation::Noncanonical.into());
     }
     Ok(owner)
 }
@@ -809,10 +837,9 @@ fn valid_registry(value: &str) -> bool {
 /// Returns an owner violation for an invalid endpoint, or a length violation at the bound.
 pub fn canonical_registry_endpoint(value: &str) -> Result<String, RiftError> {
     if value.is_empty() || value.len() > 4096 {
-        return Err(SymbolIdentityViolation::Length.into());
+        return Err(SymbolFqdnViolation::Length.into());
     }
-    let url =
-        url::Url::parse(value).map_err(|_| RiftError::from(SymbolIdentityViolation::Owner))?;
+    let url = url::Url::parse(value).map_err(|_| RiftError::from(SymbolFqdnViolation::Owner))?;
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
@@ -821,19 +848,19 @@ pub fn canonical_registry_endpoint(value: &str) -> Result<String, RiftError> {
         || url.host_str().is_none()
         || value.chars().any(char::is_control)
     {
-        return Err(SymbolIdentityViolation::Owner.into());
+        return Err(SymbolFqdnViolation::Owner.into());
     }
     let endpoint = url
         .as_str()
         .strip_prefix("https://")
-        .ok_or(SymbolIdentityViolation::Owner)?;
+        .ok_or(SymbolFqdnViolation::Owner)?;
     let endpoint = if url.path() == "/" {
         endpoint.strip_suffix('/').unwrap_or(endpoint)
     } else {
         endpoint
     };
     if endpoint.len() > 4096 || !valid_registry(endpoint) {
-        return Err(SymbolIdentityViolation::Owner.into());
+        return Err(SymbolFqdnViolation::Owner.into());
     }
     Ok(endpoint.to_owned())
 }
@@ -882,26 +909,26 @@ fn canonical_semver(value: &str) -> bool {
 /// # Errors
 /// Returns a violation for an unresolved owner, invalid relative path or encoded length.
 pub fn released_source_identity(owner: &SymbolOwner, path: &str) -> Result<String, RiftError> {
-    if owner.input_bytes().saturating_add(path.len()) > SYMBOL_ID_BYTES_MAX {
-        return Err(SymbolIdentityViolation::Length.into());
+    if owner.input_bytes().saturating_add(path.len()) > SYMBOL_FQDN_BYTES_MAX {
+        return Err(source_unit_too_long());
     }
-    owner.validate()?;
+    owner.validate().map_err(|_| source_unit_address_error())?;
     if !matches!(
         owner,
         SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
     ) {
-        return Err(SymbolIdentityViolation::Owner.into());
+        return Err(source_unit_address_error());
     }
     if matches!(owner, SymbolOwner::Package { manager, .. } if !released_source_resolver_is_valid(manager))
     {
-        return Err(SymbolIdentityViolation::Owner.into());
+        return Err(source_unit_address_error());
     }
     if path.is_empty()
         || path
             .split('/')
             .any(|part| !valid_component(part) || part.contains('\\'))
     {
-        return Err(SymbolIdentityViolation::QualifiedPath.into());
+        return Err(source_unit_address_error());
     }
     let path = path
         .split('/')
@@ -912,8 +939,8 @@ pub fn released_source_identity(owner: &SymbolOwner, path: &str) -> Result<Strin
         "rift://source/{}/{path}",
         owner.wire_owner(|registry| Some(registry.as_str()))
     );
-    if value.len() > SYMBOL_ID_BYTES_MAX {
-        return Err(SymbolIdentityViolation::Length.into());
+    if value.len() > SYMBOL_FQDN_BYTES_MAX {
+        return Err(source_unit_too_long());
     }
     Ok(value)
 }
@@ -923,32 +950,33 @@ pub fn released_source_identity(owner: &SymbolOwner, path: &str) -> Result<Strin
 /// # Errors
 /// Returns a violation for malformed ownership, source path, encoding or spelling.
 pub fn parse_released_source_identity(value: &str) -> Result<(SymbolOwner, String), RiftError> {
-    if value.len() > SYMBOL_ID_BYTES_MAX {
-        return Err(SymbolIdentityViolation::Length.into());
+    if value.len() > SYMBOL_FQDN_BYTES_MAX {
+        return Err(source_unit_too_long());
     }
     let mut parts = value
         .strip_prefix("rift://source/")
-        .ok_or(SymbolIdentityViolation::Structure)?
+        .ok_or_else(source_unit_address_error)?
         .split('/');
-    let scope = next_segment(&mut parts)?;
+    let scope = next_segment(&mut parts).map_err(|_| source_unit_address_error())?;
     if !released_source_resolver_is_valid(scope) {
-        return Err(SymbolIdentityViolation::Owner.into());
+        return Err(source_unit_address_error());
     }
     let owner = parse_owner(scope, &mut parts, |parts| {
         decode_component(next_segment(parts)?)
-    })?;
+    })
+    .map_err(|_| source_unit_address_error())?;
     let path = parts
         .map(|part| {
-            let decoded = decode_component(part)?;
+            let decoded = decode_component(part).map_err(|_| source_unit_encoding_error())?;
             if decoded.contains('/') {
-                return Err(SymbolIdentityViolation::QualifiedPath.into());
+                return Err(source_unit_address_error());
             }
             Ok(decoded)
         })
         .collect::<Result<Vec<_>, RiftError>>()?
         .join("/");
     if released_source_identity(&owner, &path)? != value {
-        return Err(SymbolIdentityViolation::Noncanonical.into());
+        return Err(source_unit_spelling_error());
     }
     Ok((owner, path))
 }
@@ -981,8 +1009,8 @@ pub fn encode_source_unit_key(value: &str) -> String {
 /// # Errors
 /// Returns a violation for oversized input, malformed escapes or invalid UTF-8.
 pub fn decode_source_unit_key(value: &str) -> Result<String, RiftError> {
-    if value.len() > SYMBOL_ID_BYTES_MAX {
-        return Err(SymbolIdentityViolation::Length.into());
+    if value.len() > SYMBOL_FQDN_BYTES_MAX {
+        return Err(source_unit_too_long());
     }
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -992,22 +1020,22 @@ pub fn decode_source_unit_key(value: &str) -> Result<String, RiftError> {
             let high = bytes
                 .get(index + 1)
                 .and_then(|byte| source_hex_value(*byte))
-                .ok_or(SymbolIdentityViolation::Encoding)?;
+                .ok_or_else(source_unit_encoding_error)?;
             let low = bytes
                 .get(index + 2)
                 .and_then(|byte| source_hex_value(*byte))
-                .ok_or(SymbolIdentityViolation::Encoding)?;
+                .ok_or_else(source_unit_encoding_error)?;
             decoded.push((high << 4) | low);
             index += 3;
         } else {
             if !source_unit_key_byte_is_safe(bytes[index]) {
-                return Err(SymbolIdentityViolation::Encoding.into());
+                return Err(source_unit_encoding_error());
             }
             decoded.push(bytes[index]);
             index += 1;
         }
     }
-    String::from_utf8(decoded).map_err(|_| RiftError::from(SymbolIdentityViolation::Encoding))
+    String::from_utf8(decoded).map_err(|_| source_unit_encoding_error())
 }
 
 fn source_hex_value(byte: u8) -> Option<u8> {
@@ -1058,34 +1086,58 @@ pub fn source_unit_is_project(value: &str) -> Result<bool, RiftError> {
 fn parse_source_unit_components(
     value: &str,
 ) -> Result<(&str, Option<SymbolOwner>, String), RiftError> {
-    if value.len() > SYMBOL_ID_BYTES_MAX {
-        return Err(SymbolIdentityViolation::Length.into());
+    if value.len() > SYMBOL_FQDN_BYTES_MAX {
+        return Err(source_unit_too_long());
     }
     let address = value
         .strip_prefix("rift://source/")
-        .ok_or(SymbolIdentityViolation::Structure)?;
+        .ok_or_else(source_unit_address_error)?;
     let (resolver, encoded) = address
         .split_once('/')
-        .ok_or(SymbolIdentityViolation::Structure)?;
+        .ok_or_else(source_unit_address_error)?;
     if released_source_resolver_is_valid(resolver) {
         let (owner, path) = parse_released_source_identity(value)?;
         if !source_unit_path_is_valid(&path) {
-            return Err(SymbolIdentityViolation::QualifiedPath.into());
+            return Err(source_unit_address_error());
         }
         return Ok((resolver, Some(owner), path));
     }
     if !source_resolver_is_valid(resolver) {
-        return Err(SymbolIdentityViolation::Structure.into());
+        return Err(source_unit_address_error());
     }
     let path = decode_source_unit_key(encoded)?;
     if !source_unit_path_is_valid(&path) {
-        return Err(SymbolIdentityViolation::QualifiedPath.into());
+        return Err(source_unit_address_error());
     }
     let canonical = encode_source_unit_key(&path);
     if canonical != encoded {
-        return Err(SymbolIdentityViolation::Noncanonical.into());
+        return Err(source_unit_spelling_error());
     }
     Ok((resolver, None, path))
+}
+
+fn source_unit_address_error() -> RiftError {
+    errors::core::source_unit_id_invalid_address()
+        .identity("source_unit")
+        .error()
+}
+
+fn source_unit_encoding_error() -> RiftError {
+    errors::core::source_unit_id_invalid_encoding()
+        .identity("source_unit")
+        .error()
+}
+
+fn source_unit_spelling_error() -> RiftError {
+    errors::core::source_unit_id_non_canonical()
+        .identity("source_unit")
+        .error()
+}
+
+fn source_unit_too_long() -> RiftError {
+    errors::core::source_unit_id_too_long()
+        .identity("source_unit")
+        .error()
 }
 
 /// Resolvers with an established released source owner grammar.

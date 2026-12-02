@@ -528,7 +528,7 @@ fn located_states(
         )?;
     }
     let identity = match target {
-        "symbol" => text_at(hit, "/hit/symbol/id"),
+        "symbol" => text_at(hit, "/hit/symbol/fqdn"),
         "documentation" => text_at(hit, "/hit/documentation/block/symbol"),
         _ => None,
     };
@@ -652,8 +652,8 @@ fn symbol_hit(item: &Item<'_>, hit: &Value, at: &str) -> Result<(), String> {
             format!("the second line must be `{place}`, got `{}`", item.plain(1))
         })?;
     }
-    if let Some(id) = text_at(hit, "/symbol/id") {
-        require(item.has_line(id), &format!("{at}.symbol.id"), || {
+    if let Some(id) = text_at(hit, "/symbol/fqdn") {
+        require(item.has_line(id), &format!("{at}.symbol.fqdn"), || {
             format!("no line equals `{id}`")
         })?;
     }
@@ -756,7 +756,7 @@ mod tests {
                 {
                     "hit": {
                         "target": "symbol",
-                        "symbol": { "id": "rift://symbol/rust/src/a.rs/a", "name": "a" }
+                        "symbol": { "fqdn": "rift://symbol/rust/src/a.rs/a", "name": "a" }
                     },
                     "score": 2.0,
                     "matched_by": ["name", "documentation"],
@@ -783,7 +783,7 @@ mod tests {
                 {
                     "hit": {
                         "target": "symbol",
-                        "symbol": { "id": "rift://symbol/rust/src/d.rs/d", "name": "d" }
+                        "symbol": { "fqdn": "rift://symbol/rust/src/d.rs/d", "name": "d" }
                     },
                     "score": 1.5,
                     "matched_by": ["edge", "name"],
@@ -857,7 +857,7 @@ mod tests {
     fn symbol_answer() -> Value {
         json!({
             "hits": [{
-                "symbol": { "id": "rift://symbol/rust/src/a.rs/a", "name": "a" },
+                "symbol": { "fqdn": "rift://symbol/rust/src/a.rs/a", "name": "a" },
                 "path": "src/a.rs",
                 "range": { "start": 0, "end": 12 },
                 "line": 3,
@@ -1026,7 +1026,7 @@ mod tests {
         assert!(failure.contains("src/a.rs:3"), "{failure}");
         let text = edited(SYMBOL_TEXT, "\trift://symbol", "\t\trift://symbol")?;
         let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("$.hits[0].symbol.id"), "{failure}");
+        assert!(failure.contains("$.hits[0].symbol.fqdn"), "{failure}");
         Ok(())
     }
 
@@ -1057,7 +1057,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_symbol_id_is_refused() -> Result<(), String> {
+    fn a_missing_symbol_fqdn_is_refused() -> Result<(), String> {
         search_refusal(
             "\t\trift://symbol/rust/src/a.rs/a\n",
             "",
@@ -1065,7 +1065,7 @@ mod tests {
         )?;
         let text = edited(SYMBOL_TEXT, "\trift://symbol/rust/src/a.rs/a\n", "")?;
         let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("$.hits[0].symbol.id"), "{failure}");
+        assert!(failure.contains("$.hits[0].symbol.fqdn"), "{failure}");
         Ok(())
     }
 
@@ -1106,7 +1106,7 @@ mod tests {
     /// A symbol hit for `name` at line `line`, a walk hit when `hops` is not empty.
     fn named_hit(name: &str, line: u64, matched: &[&str], hops: Vec<Value>) -> Value {
         let mut hit = json!({
-            "hit": { "target": "symbol", "symbol": { "id": id_of(name), "name": name } },
+            "hit": { "target": "symbol", "symbol": { "fqdn": id_of(name), "name": name } },
             "matched_by": matched,
             "path": format!("src/{name}.rs"),
             "line": line

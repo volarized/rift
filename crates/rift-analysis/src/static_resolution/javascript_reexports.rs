@@ -5,8 +5,8 @@ pub(super) mod directory;
 use directory::{Directory, Row};
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::{ProjectPath, ReferenceRole, SymbolId};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_core::{ProjectPath, ReferenceRole};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
 use rift_syntax::{DocumentPlacement, StaticBindingKind, SyntaxExportBinding, SyntaxExportKind};
 
 use super::javascript::{ModuleMode, PackageModes, builtin_commonjs_name, js_binding};
@@ -194,8 +194,8 @@ fn sources<'source>(
 struct CommonJsModules<'input> {
     package_name: &'input str,
     physical_paths: BTreeSet<&'input ProjectPath>,
-    module_owners: BTreeMap<SymbolId, Option<String>>,
-    alias_ids: BTreeSet<SymbolId>,
+    module_owners: BTreeMap<SymbolFqdn, Option<String>>,
+    alias_ids: BTreeSet<SymbolFqdn>,
 }
 
 impl CommonJsModules<'_> {
@@ -236,7 +236,7 @@ impl CommonJsModules<'_> {
         let Some(module_identity) = identity_for(
             input.owner(),
             imported.document.facts.language(),
-            rift_protocol::identity::SymbolPath::module_specifier(&label, Vec::new()),
+            &rift_protocol::identity::SymbolPath::module_specifier(&label, Vec::new()),
         ) else {
             return;
         };
@@ -305,7 +305,7 @@ fn collect_commonjs_modules(
         physical_paths.insert(source.path());
     }
     let root_files = std::mem::take(&mut prepared.commonjs_modules);
-    let mut module_owners = BTreeMap::<SymbolId, Option<String>>::new();
+    let mut module_owners = BTreeMap::<SymbolFqdn, Option<String>>::new();
     for (path, anchors) in &prepared.anchors {
         if !work.charge() {
             return;
@@ -707,7 +707,7 @@ fn own_export<'source>(
         .or_else(|| resolver.resolve_file(file, name, ModuleMode::Esm, ReferenceRole::Read, work))
 }
 
-fn module_id(file: &StaticSource<'_>, prepared: &PreparedNamespace) -> Option<SymbolId> {
+fn module_id(file: &StaticSource<'_>, prepared: &PreparedNamespace) -> Option<SymbolFqdn> {
     prepared.anchors.get(file.path.as_str())?.get(".").cloned()
 }
 
@@ -722,16 +722,18 @@ fn placed(
     placed_target(file, binding, name, identity, resolved, prepared)
 }
 
-fn export_identity(file: &File<'_>, name: &str, prepared: &PreparedNamespace) -> Option<SymbolId> {
+fn export_identity(
+    file: &File<'_>,
+    name: &str,
+    prepared: &PreparedNamespace,
+) -> Option<SymbolFqdn> {
     if !rift_core::is_portable_name(name) {
         return None;
     }
     let source = module_id(file.document, prepared)?;
-    let source = SymbolIdentity::parse(source.as_str()).ok()?;
     let identity = source
-        .with_path(source.path().clone().child(name.to_owned()))
+        .with_path(&source.path().child(name.to_owned()))
         .ok()?;
-    let identity = SymbolId::new(identity.wire_identity()).ok()?;
     if prepared
         .anchors
         .get(file.document.path.as_str())?
@@ -746,17 +748,16 @@ fn export_identity(file: &File<'_>, name: &str, prepared: &PreparedNamespace) ->
 fn identity_for(
     owner: &SymbolOwner,
     language: &rift_protocol::read::Language,
-    path: rift_protocol::identity::SymbolPath,
-) -> Option<SymbolId> {
-    let identity = SymbolIdentity::new(owner.clone(), language.clone(), path).ok()?;
-    SymbolId::new(identity.wire_identity()).ok()
+    path: &rift_protocol::identity::SymbolPath,
+) -> Option<SymbolFqdn> {
+    SymbolFqdn::new(owner.clone(), language, path).ok()
 }
 
 fn placed_target(
     file: &File<'_>,
     binding: &SyntaxExportBinding,
     name: &str,
-    identity: SymbolId,
+    identity: SymbolFqdn,
     resolved: ResolvedExport<'_>,
     prepared: &PreparedNamespace,
 ) -> Option<ExportBinding> {

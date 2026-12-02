@@ -2,7 +2,7 @@ use super::{
     Arc, BTreeMap, DocumentationCollection, DocumentationContentIdentity,
     DocumentationSourceIdentity, EdgeStore, IdentifierMatcher, IndexDocument, IndexedFile,
     Language, NormalizedGraph, NotebookFiles, Path, PathBuf, ProjectPath, ReadableSymbol,
-    RiftError, SymbolDeclarations, SymbolId, SymbolMatch, SymbolOwner, TextSourceFile,
+    RiftError, SymbolDeclarations, SymbolFqdn, SymbolMatch, SymbolOwner, TextSourceFile,
     WorkspaceIndex, WorkspaceIndexLimits, WorkspaceSemantics, errors, symbol_rank,
 };
 
@@ -84,7 +84,7 @@ impl WorkspaceIndex {
 impl SymbolDeclarations {
     pub(super) fn page(
         &self,
-        identity: &SymbolId,
+        identity: &SymbolFqdn,
         offset: usize,
         limit: usize,
     ) -> (&[(ProjectPath, usize)], usize) {
@@ -158,7 +158,7 @@ impl WorkspaceSymbolView {
 
     /// Returns the established identity at one captured declaration position.
     #[must_use]
-    pub fn symbol_identity_at(&self, path: &ProjectPath, position: usize) -> Option<&SymbolId> {
+    pub fn symbol_fqdn_at(&self, path: &ProjectPath, position: usize) -> Option<&SymbolFqdn> {
         self.declarations
             .address(path, position)
             .map(|(identity, _)| identity)
@@ -172,7 +172,7 @@ impl WorkspaceSymbolView {
         &self,
         path: &ProjectPath,
         position: usize,
-    ) -> Option<(&SymbolId, usize)> {
+    ) -> Option<(&SymbolFqdn, usize)> {
         self.declarations.address(path, position)
     }
 
@@ -189,7 +189,7 @@ impl WorkspaceSymbolView {
         &self,
         path: &ProjectPath,
         range: rift_syntax::ByteRange,
-    ) -> Option<&SymbolId> {
+    ) -> Option<&SymbolFqdn> {
         let position = self
             .file(path)?
             .syntax()
@@ -306,7 +306,7 @@ impl WorkspaceSymbolView {
     /// Returns the original provider failure when the object could not be assembled.
     pub fn object_by_identity(
         &self,
-        identity: &SymbolId,
+        identity: &SymbolFqdn,
     ) -> Result<Option<ReadableSymbol>, RiftError> {
         self.declarations
             .assembled
@@ -316,7 +316,9 @@ impl WorkspaceSymbolView {
     }
 
     /// Iterates established objects without cloning their captured presentation.
-    pub fn objects(&self) -> impl Iterator<Item = (&SymbolId, Result<&ReadableSymbol, RiftError>)> {
+    pub fn objects(
+        &self,
+    ) -> impl Iterator<Item = (&SymbolFqdn, Result<&ReadableSymbol, RiftError>)> {
         self.declarations
             .assembled
             .iter()
@@ -364,7 +366,7 @@ impl WorkspaceSymbolView {
     /// Returns the existing result-limit refusal or missing captured binding failure.
     pub fn declarations_by_identity_page(
         &self,
-        identity: &SymbolId,
+        identity: &SymbolFqdn,
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<rift_protocol::symbol_read::SymbolDeclaration>, usize), RiftError> {
@@ -389,7 +391,7 @@ impl WorkspaceSymbolView {
     /// Returns the existing result-limit refusal.
     pub fn symbols_by_identity_page(
         &self,
-        identity: &SymbolId,
+        identity: &SymbolFqdn,
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {

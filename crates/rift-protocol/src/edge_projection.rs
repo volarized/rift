@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use crate::read::{Edge, ExactKind, SourceUnitId, SymbolId};
+use crate::read::{Edge, ExactKind, SourceUnitId, SymbolFqdn};
 
 type EdgeIdentity = (
-    SymbolId,
+    SymbolFqdn,
     ExactKind,
-    SymbolId,
+    SymbolFqdn,
     Option<(SourceUnitId, u64, u64)>,
 );
 

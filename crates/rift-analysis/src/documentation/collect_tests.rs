@@ -1,7 +1,7 @@
 use super::*;
 use rift_protocol::documentation::*;
 use rift_protocol::read::{
-    Digest, Language, ProjectPath, SourceKind, SourceLocationKind, SymbolId, SymbolOrigin,
+    Digest, Language, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin,
     TextRange,
 };
 use rift_syntax::{
@@ -9,18 +9,22 @@ use rift_syntax::{
     SyntaxSource,
 };
 
-pub(super) fn canonical_symbol(language: &str, namespace: &str, qualified_name: &str) -> SymbolId {
+pub(super) fn canonical_symbol(
+    language: &str,
+    namespace: &str,
+    qualified_name: &str,
+) -> SymbolFqdn {
     let language = Language::from_identity_segment(language).expect("fixture language");
-    let identity = rift_protocol::identity::SymbolIdentity::new(
+    let identity = rift_protocol::identity::SymbolFqdn::new(
         rift_protocol::identity::SymbolOwner::Local,
-        language,
-        rift_protocol::identity::SymbolPath::declaration(
+        &language,
+        &rift_protocol::identity::SymbolPath::declaration(
             vec![namespace.to_owned()],
             vec![qualified_name.to_owned()],
         ),
     )
     .expect("fixture identity");
-    SymbolId::parse(&identity.wire_identity()).expect("canonical fixture symbol")
+    SymbolFqdn::parse(identity.as_str()).expect("canonical fixture symbol")
 }
 
 fn source(path: &str, text: &str) -> DocumentationSource {
@@ -551,7 +555,7 @@ fn package_input_at<'a>(
         .expect("package source chunks")
 }
 
-fn compass_collection(text: &str) -> (DocumentationCollection, rift_protocol::read::SymbolId) {
+fn compass_collection(text: &str) -> (DocumentationCollection, rift_protocol::read::SymbolFqdn) {
     let symbol = canonical_symbol("rust", "lib.rs", "Compass");
     let owner = source("lib.rs", "pub struct Compass;").identity;
     let language = rift_protocol::read::Language::from_identity_segment("rust").expect("language");
@@ -1191,7 +1195,7 @@ fn attached_comment_blocks_keep_original_bytes_and_exact_symbol() {
         .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
         .expect("Rust syntax");
     let symbol = &syntax.symbols()[0];
-    let symbol_id = canonical_symbol(
+    let symbol_fqdn = canonical_symbol(
         &syntax.language().identity_segment(),
         path.as_str(),
         &symbol.qualified_name,
@@ -1203,7 +1207,7 @@ fn attached_comment_blocks_keep_original_bytes_and_exact_symbol() {
         cell: None,
     };
     let declaration = DocumentationDeclaration::new(
-        &symbol_id,
+        &symbol_fqdn,
         syntax.language(),
         &symbol.name,
         &symbol.qualified_name,
@@ -1227,7 +1231,7 @@ fn attached_comment_blocks_keep_original_bytes_and_exact_symbol() {
         .blocks
         .first()
         .expect("attached comment block");
-    assert_eq!(block.symbol.as_ref(), Some(&symbol_id));
+    assert_eq!(block.symbol.as_ref(), Some(&symbol_fqdn));
     assert_eq!(exact_text(text, &block.range), "/// Answers one request.\n");
     assert!(!block.chunks.is_empty());
 }
@@ -1258,12 +1262,12 @@ fn attached_comment_blocks_keep_each_source_declaration() {
         .expect("second Rust syntax");
     let first_symbol = &first_syntax.symbols()[0];
     let second_symbol = &second_syntax.symbols()[0];
-    let first_symbol_id = canonical_symbol(
+    let first_symbol_fqdn = canonical_symbol(
         &first_syntax.language().identity_segment(),
         first_path.as_str(),
         &first_symbol.qualified_name,
     );
-    let second_symbol_id = canonical_symbol(
+    let second_symbol_fqdn = canonical_symbol(
         &second_syntax.language().identity_segment(),
         second_path.as_str(),
         &second_symbol.qualified_name,
@@ -1271,7 +1275,7 @@ fn attached_comment_blocks_keep_each_source_declaration() {
     let first_identity = source("src/first.rs", first_text).identity;
     let second_identity = source("src/second.rs", second_text).identity;
     let first_declaration = DocumentationDeclaration::new(
-        &first_symbol_id,
+        &first_symbol_fqdn,
         first_syntax.language(),
         &first_symbol.name,
         &first_symbol.qualified_name,
@@ -1283,7 +1287,7 @@ fn attached_comment_blocks_keep_each_source_declaration() {
     )
     .expect("first declaration");
     let second_declaration = DocumentationDeclaration::new(
-        &second_symbol_id,
+        &second_symbol_fqdn,
         second_syntax.language(),
         &second_symbol.name,
         &second_symbol.qualified_name,
@@ -1309,11 +1313,11 @@ fn attached_comment_blocks_keep_each_source_declaration() {
     assert_eq!(collection.index().blocks.len(), 2);
     assert_eq!(
         collection.index().blocks[0].symbol.as_ref(),
-        Some(&first_symbol_id)
+        Some(&first_symbol_fqdn)
     );
     assert_eq!(
         collection.index().blocks[1].symbol.as_ref(),
-        Some(&second_symbol_id)
+        Some(&second_symbol_fqdn)
     );
     assert_eq!(
         exact_text(first_text, &collection.index().blocks[0].range),
@@ -1337,14 +1341,14 @@ fn python_docstring_blocks_keep_exact_content_range_and_symbol() {
         .iter()
         .find(|symbol| symbol.qualified_name == "serve")
         .expect("function symbol");
-    let symbol_id = canonical_symbol(
+    let symbol_fqdn = canonical_symbol(
         &syntax.language().identity_segment(),
         path.as_str(),
         &symbol.qualified_name,
     );
     let identity = source("src/app.py", text).identity;
     let declaration = DocumentationDeclaration::new(
-        &symbol_id,
+        &symbol_fqdn,
         syntax.language(),
         &symbol.name,
         &symbol.qualified_name,
@@ -1364,7 +1368,7 @@ fn python_docstring_blocks_keep_exact_content_range_and_symbol() {
 
     let collection = collect_documentation(&sources, &[declaration]).expect("collection");
     let block = collection.index().blocks.first().expect("docstring block");
-    assert_eq!(block.symbol.as_ref(), Some(&symbol_id));
+    assert_eq!(block.symbol.as_ref(), Some(&symbol_fqdn));
     assert_eq!(exact_text(text, &block.range), "Answers one request.");
 }
 

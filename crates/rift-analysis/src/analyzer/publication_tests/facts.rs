@@ -153,11 +153,9 @@ fn uncovered_producer_facts_are_refused() {
     let mut edges = click();
     edges.edges.push(edge(ECHO, Some(producer())));
     assert!(refusal(&edges).contains("field edges, violation uncovered"));
-    let mut malformed = click();
-    let mut unparsed = edge(ECHO, None);
-    unparsed.from = rift_protocol::read::SymbolId("rift://symbol/".to_owned());
-    malformed.edges.push(unparsed);
-    assert!(refusal(&malformed).contains("field edges.from, violation symbol"));
+    let mut malformed = serde_json::to_value(edge(ECHO, None)).expect("stored edge wire");
+    malformed["from"] = serde_json::json!("rift://symbol/");
+    assert!(serde_json::from_value::<rift_protocol::index::StoredEdge>(malformed).is_err());
 }
 
 #[test]

@@ -15,19 +15,20 @@ use serde_json::{Value, json};
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn identity(namespace: &[&str], declaration: &str) -> String {
-    rift_protocol::identity::SymbolIdentity::new(
+    rift_protocol::identity::SymbolFqdn::new(
         rift_protocol::identity::SymbolOwner::Local,
-        rift_protocol::read::Language {
+        &rift_protocol::read::Language {
             name: "rust".to_owned(),
             dialect: None,
         },
-        rift_protocol::identity::SymbolPath::declaration(
+        &rift_protocol::identity::SymbolPath::declaration(
             namespace.iter().map(|name| (*name).to_owned()).collect(),
             vec![declaration.to_owned()],
         ),
     )
     .expect("canonical fixture identity")
-    .wire_identity()
+    .as_str()
+    .to_owned()
 }
 
 fn fixture(source: &str) -> TestResult<(tempfile::TempDir, ReadService)> {
@@ -67,7 +68,7 @@ fn alternatives(result: &SymbolLookupResult) -> TestResult<Vec<&str>> {
         .ok_or("symbol_not_found absent")?;
     Ok(alternatives
         .iter()
-        .map(|identity| identity.0.as_str())
+        .map(rift_protocol::identity::SymbolFqdn::as_str)
         .collect())
 }
 
@@ -151,10 +152,10 @@ fn miss_compares_qualified_names_and_orders_equal_names_by_path() -> TestResult 
     let exact = lookup(&service, json!({"name": "Tower::load"}))?;
     let identity = exact.hits[0]
         .symbol
-        .id
+        .fqdn
         .as_ref()
         .ok_or("declaration identity absent")?;
-    assert_eq!(alternatives(&qualified)?[0], identity.0);
+    assert_eq!(alternatives(&qualified)?[0], identity.as_str().to_owned());
     Ok(())
 }
 

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rift_core::SymbolId;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::identity::SymbolOwner;
 use rift_syntax::ByteRange;
 
@@ -10,7 +10,7 @@ use super::{Declaring, source_is_valid};
 use crate::NamespaceInput;
 use crate::analyzer::namespace::{PreparedNamespace, SelectedFile};
 
-type ItemOwners<'a> = BTreeMap<ByteRange, &'a SymbolId>;
+type ItemOwners<'a> = BTreeMap<ByteRange, &'a SymbolFqdn>;
 
 pub(super) fn retain(
     input: &NamespaceInput<'_>,

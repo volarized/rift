@@ -2,8 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::SymbolId;
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_syntax::{ByteRange, ScopedIdentityAnchors, StaticBindingKind, SyntaxSymbol};
 
 use super::{FileScopes, SelectedFile, literal_property_identity, ordinary_private_property};
@@ -14,7 +13,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolId>,
+        anchors: &BTreeMap<String, SymbolFqdn>,
         scoped: &mut ScopedIdentityAnchors,
     ) {
         if file.syntax.language().name != "javascript" {
@@ -34,7 +33,7 @@ impl<'source> FileScopes<'source> {
             .filter(|b| b.kind == StaticBindingKind::Local)
             .map(|b| (b.name, b.scope))
             .collect::<BTreeSet<_>>();
-        let mut holders = BTreeMap::<ByteRange, (&SyntaxSymbol, ByteRange, SymbolIdentity)>::new();
+        let mut holders = BTreeMap::<ByteRange, (&SyntaxSymbol, ByteRange, SymbolFqdn)>::new();
         for symbol in file.syntax.symbols() {
             if symbol.kind != "variable"
                 || symbol.syntax_element_kind != Some("variable_declarator")
@@ -54,7 +53,7 @@ impl<'source> FileScopes<'source> {
             else {
                 continue;
             };
-            let Ok(identity) = SymbolIdentity::parse(physical.as_str()) else {
+            let Ok(identity) = SymbolFqdn::parse(physical.as_str()) else {
                 continue;
             };
             if scope.encloses(symbol.item_range)

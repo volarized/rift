@@ -3,7 +3,7 @@
 use rapidfuzz::distance::levenshtein::{Args, BatchComparator};
 use rift_error::{RiftError, errors};
 use rift_index::{IndexedFile, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceSymbolView};
-use rift_protocol::read::{SYMBOL_ALTERNATIVES_MAX, SymbolId};
+use rift_protocol::read::{SYMBOL_ALTERNATIVES_MAX, SymbolFqdn};
 use rift_syntax::SyntaxSymbol;
 
 /// One candidate retained while selecting the nearest declarations.
@@ -11,7 +11,7 @@ use rift_syntax::SyntaxSymbol;
 struct Alternative<'source> {
     file: &'source IndexedFile,
     symbol: &'source SyntaxSymbol,
-    identity: SymbolId,
+    identity: SymbolFqdn,
     distance: usize,
 }
 
@@ -101,7 +101,7 @@ pub(crate) fn symbols<'source>(
     name: &str,
     language: Option<&rift_protocol::read::Language>,
     limits: WorkspaceIndexLimits,
-) -> Result<Vec<SymbolId>, RiftError> {
+) -> Result<Vec<SymbolFqdn>, RiftError> {
     rank(
         index,
         files,
@@ -117,14 +117,14 @@ pub(crate) fn symbols<'source>(
 /// Returns captured alternatives under the publication's original work policy.
 pub(crate) fn captured_symbols(
     view: &WorkspaceSymbolView,
-    identity: &rift_protocol::identity::SymbolIdentity,
-) -> Result<Vec<SymbolId>, RiftError> {
+    identity: &rift_protocol::identity::SymbolFqdn,
+) -> Result<Vec<SymbolFqdn>, RiftError> {
     let limits = view.limits();
     rank_from(
         RankingSource::Captured(view, identity),
         view.files(),
         identity.qualified_path().last().map_or("", String::as_str),
-        Some(identity.language()),
+        Some(&identity.language()),
         Work::new(
             limits.symbol_alternatives_work_max(),
             limits.symbol_alternatives_lowercase_work(),
@@ -137,7 +137,7 @@ enum RankingSource<'index> {
     Current(&'index WorkspaceIndex),
     Captured(
         &'index WorkspaceSymbolView,
-        &'index rift_protocol::identity::SymbolIdentity,
+        &'index rift_protocol::identity::SymbolFqdn,
     ),
 }
 
@@ -147,23 +147,24 @@ impl RankingSource<'_> {
         file: &IndexedFile,
         symbol: &SyntaxSymbol,
         position: usize,
-    ) -> Result<Option<SymbolId>, RiftError> {
+    ) -> Result<Option<SymbolFqdn>, RiftError> {
         match self {
-            Self::Current(index) => Ok(index
+            Self::Current(index) => index
                 .assembled_symbol(crate::search::declared(file, symbol))?
                 .identity()
-                .map(|identity| SymbolId(identity.as_str().to_owned()))),
+                .map(|identity| SymbolFqdn::parse(identity.as_str()))
+                .transpose(),
             Self::Captured(view, requested) => {
                 if !rift_protocol::read::symbol_name_is_public(&symbol.qualified_name) {
                     return Ok(None);
                 }
-                let Some(key) = view.symbol_identity_at(file.path(), position) else {
+                let Some(key) = view.symbol_fqdn_at(file.path(), position) else {
                     return Ok(None);
                 };
-                let identity = rift_protocol::identity::SymbolIdentity::parse(key.as_str())?;
+                let identity = rift_protocol::identity::SymbolFqdn::parse(key.as_str())?;
                 Ok((identity.owner() == requested.owner()
                     && identity.language() == requested.language())
-                .then(|| SymbolId(key.as_str().to_owned())))
+                .then_some(identity))
             }
         }
     }
@@ -176,7 +177,7 @@ fn rank<'source>(
     name: &str,
     language: Option<&rift_protocol::read::Language>,
     work: Work,
-) -> Result<Vec<SymbolId>, RiftError> {
+) -> Result<Vec<SymbolFqdn>, RiftError> {
     rank_from(RankingSource::Current(index), files, name, language, work)
 }
 
@@ -186,7 +187,7 @@ fn rank_from<'source>(
     name: &str,
     language: Option<&rift_protocol::read::Language>,
     mut work: Work,
-) -> Result<Vec<SymbolId>, RiftError> {
+) -> Result<Vec<SymbolFqdn>, RiftError> {
     let name = work.lowercase(name)?;
     let query_characters = name.chars().count();
     work.claim(query_characters as u128)?;
@@ -305,7 +306,7 @@ mod tests {
         name: &str,
         language: Option<&rift_protocol::read::Language>,
         allowance: usize,
-    ) -> Result<Vec<rift_protocol::read::SymbolId>, rift_error::RiftError> {
+    ) -> Result<Vec<rift_protocol::read::SymbolFqdn>, rift_error::RiftError> {
         super::rank(index, files, name, language, Work::new(allowance, 12))
     }
 
@@ -544,7 +545,7 @@ mod tests {
         let accepted = limits.with_symbol_alternatives_configuration(&accepted)?;
         let complete = super::symbols(&index, rust_files(&index), "x", None, accepted)?;
         assert_eq!(complete.len(), 1);
-        assert!(complete[0].0.ends_with("#beacon"));
+        assert!(complete[0].as_str().to_owned().ends_with("#beacon"));
         Ok(())
     }
 
@@ -557,7 +558,7 @@ mod tests {
         assert!(symbols_with_work(&index, rust_files(&index), "x", None, 132).is_err());
         let complete = symbols_with_work(&index, rust_files(&index), "x", None, 1_000)
             .map_err(|_| "complete ranking refused")?;
-        assert!(complete[0].0.ends_with("#x"));
+        assert!(complete[0].as_str().to_owned().ends_with("#x"));
         Ok(())
     }
 
@@ -612,7 +613,7 @@ mod tests {
         let matched = index.symbols("parent::x", 1)?;
         let assembled = index.assembled_symbol(matched[0])?;
         assert_eq!(
-            complete[0].0,
+            complete[0].as_str().to_owned(),
             assembled
                 .identity()
                 .ok_or("fixture identity absent")?

@@ -2,8 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::SymbolId;
-use rift_protocol::{identity::SymbolIdentity, read::SymbolKind};
+use rift_protocol::{identity::SymbolFqdn, read::SymbolKind};
 use rift_syntax::{
     ByteRange, ScopedIdentityAnchors, StaticAssignedObject, StaticBinding, StaticBindingKind,
     StaticFacts,
@@ -15,7 +14,7 @@ use crate::EnclosingDefinitions;
 /// Places source-complete properties below the checked local their literal writes.
 pub(super) fn place(
     file: &SelectedFile<'_>,
-    anchors: &BTreeMap<String, SymbolId>,
+    anchors: &BTreeMap<String, SymbolFqdn>,
     scoped: &mut ScopedIdentityAnchors,
 ) {
     if file.syntax.language().name != "javascript"
@@ -89,11 +88,11 @@ pub(super) fn place(
         {
             continue;
         }
-        let Ok(identity) = owner.with_path(owner.path().clone().child(property.name.clone()))
+        let Ok(identity) = owner.with_path(&owner.path().clone().child(property.name.clone()))
         else {
             continue;
         };
-        let Ok(id) = SymbolId::new(identity.wire_identity()) else {
+        let Ok(id) = SymbolFqdn::parse(identity.as_str()) else {
             continue;
         };
         if occupied.insert(id.clone()) {
@@ -108,9 +107,9 @@ pub(super) fn place(
 fn assigned_literal_owners(
     file: &SelectedFile<'_>,
     facts: &StaticFacts,
-    anchors: &BTreeMap<String, SymbolId>,
+    anchors: &BTreeMap<String, SymbolFqdn>,
     scoped: &ScopedIdentityAnchors,
-) -> BTreeMap<ByteRange, SymbolIdentity> {
+) -> BTreeMap<ByteRange, SymbolFqdn> {
     if facts.assigned_objects().is_empty() {
         return BTreeMap::new();
     }
@@ -170,7 +169,7 @@ fn assigned_literal_owners(
                 .get(&declared.qualified_name)
                 .and_then(|rows| rows.get(&declared.declaration_ordinal))
                 .or_else(|| anchors.get(&declared.qualified_name))?;
-            Some((write.object, SymbolIdentity::parse(owner.as_str()).ok()?))
+            Some((write.object, SymbolFqdn::parse(owner.as_str()).ok()?))
         })
         .collect()
 }

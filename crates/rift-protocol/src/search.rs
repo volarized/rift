@@ -5,7 +5,7 @@
 use crate::dependencies::RequestedPackage;
 use crate::read::{
     CommitAuthor, Edge, EdgeKind, Language, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination, ProjectPath,
-    ReadWarning, RevisionId, SearchScope, SourceUnitId, Symbol, SymbolId, SymbolVersionKind,
+    ReadWarning, RevisionId, SearchScope, SourceUnitId, Symbol, SymbolFqdn, SymbolVersionKind,
     TextRange,
 };
 use crate::schema;
@@ -702,7 +702,7 @@ pub enum SearchParamsTarget {
                 "hit": {
                     "target": "symbol",
                     "symbol": {
-                        "id": "rift://symbol/local/rust/app/config#load_config",
+                        "fqdn": "rift://symbol/local/rust/app/config#load_config",
                         "language": "rust",
                         "name": "load_config",
                         "kind": "function",
@@ -892,7 +892,7 @@ pub const SEARCH_TRAVERSAL_KINDS_MAX: usize = EdgeKind::VARIANTS.len();
 pub struct SearchTraversal {
     /// The declaration the walk starts at. The seed itself is never a hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<SymbolId>,
+    pub seed: Option<SymbolFqdn>,
     /// Which edges the walk follows from each visited symbol: `in` reaches the
     /// declarations referencing it, `out` the declarations it calls. Omitted, `in`.
     #[serde(default = "default_search_traversal_direction")]
@@ -912,7 +912,7 @@ pub struct SearchTraversal {
     /// path is the shortest one the walk found. A `to` the walk cannot reach within `depth`
     /// answers empty, not refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<SymbolId>,
+    pub to: Option<SymbolFqdn>,
 }
 
 fn default_search_traversal_direction() -> TraversalDirection {

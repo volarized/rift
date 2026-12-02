@@ -5,9 +5,7 @@ use rift_protocol::documentation::{
     DocumentationSourceFormat, DocumentationSourceIdentity, DocumentationStage,
     DocumentationTarget, DocumentationWarning, DocumentationWarningKind,
 };
-use rift_protocol::read::{
-    ProjectPath, SourceKind, SourceLocationKind, SymbolId, SymbolOrigin, TextRange,
-};
+use rift_protocol::read::{ProjectPath, SourceKind, SourceLocationKind, SymbolOrigin, TextRange};
 
 fn source(path: &str, text: &str, format: DocumentationSourceFormat) -> DocumentationSource {
     DocumentationSource {
@@ -183,6 +181,11 @@ fn initial_publication_reports_added_source_blocks_and_links() {
 
 #[test]
 fn malformed_publication_facts_are_refused_at_boundary() {
+    let mut wire = serde_json::to_value(candidate()).expect("publication wire");
+    wire["blocks"][0]["symbol"] = serde_json::json!("invalid");
+    assert!(
+        serde_json::from_value::<rift_protocol::documentation::DocumentationIndex>(wire).is_err()
+    );
     let mut cases = invalid_source_and_block_cases();
     cases.extend(invalid_chunk_cases());
     cases.extend(invalid_link_and_order_cases());
@@ -215,7 +218,7 @@ struct InvalidPublicationCase {
 
 fn invalid_source_and_block_cases() -> Vec<InvalidPublicationCase> {
     use super::DocumentationViolation as Violation;
-    let cases: [InvalidPublicationFacts; 8] = [
+    let cases: [InvalidPublicationFacts; 7] = [
         (
             "selection digest",
             |index| index.selection_digest = content_digest(b"wrong"),
@@ -239,11 +242,6 @@ fn invalid_source_and_block_cases() -> Vec<InvalidPublicationCase> {
             "block identity",
             |index| index.blocks[0].identity = DocumentationDigest("bad".to_owned()),
             Violation::Digest,
-        ),
-        (
-            "block symbol",
-            |index| index.blocks[0].symbol = Some(SymbolId("invalid".to_owned())),
-            Violation::Identity,
         ),
         (
             "block language",

@@ -7,8 +7,8 @@ use rift_protocol::read::{
     CommitAuthor, DiagnosticContext, Documentation, DocumentationFormat, EdgeKind, ExactKind,
     Extensions, HistoryChange, HistoryCommit, HistoryEdge, Language, PackageIdentity, Pagination,
     ProjectPath, ReadWarning, RevisionId, Signature, SourceKind, SourceLocationKind, SourceUnitId,
-    Symbol, SymbolFacets, SymbolHistory, SymbolId, SymbolKind, SymbolLookupHit, SymbolLookupResult,
-    SymbolOrigin, SymbolVersionKind, TextRange,
+    Symbol, SymbolFacets, SymbolFqdn, SymbolHistory, SymbolKind, SymbolLookupHit,
+    SymbolLookupResult, SymbolOrigin, SymbolVersionKind, TextRange,
 };
 use rift_protocol::revision::Revision;
 use rift_protocol::search::{
@@ -102,7 +102,7 @@ fn pagination(page: u64, pages: u64) -> Pagination {
 
 fn symbol(id: Option<&str>, name: &str) -> Symbol {
     Symbol {
-        id: id.map(|id| SymbolId(id.to_owned())),
+        fqdn: id.map(|id| SymbolFqdn::parse(id).expect("canonical symbol FQDN")),
         registry: None,
         language: rust(),
         name: name.to_owned(),
@@ -921,8 +921,8 @@ fn deprecated_test_and_document_local_are_written_only_when_they_hold() {
     assert_eq!(facts_line(symbol), "deprecated | test | document local");
 }
 
-fn fixture_symbol_id(at: &str) -> String {
-    use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+fn fixture_symbol_fqdn(at: &str) -> String {
+    use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
 
     let (owner, path) = match at {
         LOAD_CONFIG => (SymbolOwner::Local, vec!["app", "config", "load_config"]),
@@ -942,26 +942,27 @@ fn fixture_symbol_id(at: &str) -> String {
         _ => panic!("the fixture supplies no canonical identity for {at}"),
     };
     let (&name, namespace) = path.split_last().expect("fixture declaration");
-    SymbolIdentity::new(
+    SymbolFqdn::new(
         owner,
-        rust(),
-        rift_protocol::identity::SymbolPath::declaration(
+        &rust(),
+        &rift_protocol::identity::SymbolPath::declaration(
             namespace.iter().map(|name| (*name).to_owned()).collect(),
             vec![name.into()],
         ),
     )
     .expect("the fixture supplies a valid canonical identity")
-    .wire_identity()
+    .as_str()
+    .to_owned()
 }
 
 /// A hop over the edge `from` to `to` with the given kinds, followed in `direction`.
 fn edge(direction: &str, (from, to): (&str, &str), kinds: &[&str], derivation: &str) -> GraphHop {
     serde_json::from_value(json!({
         "edge": {
-            "from": fixture_symbol_id(from),
+            "from": fixture_symbol_fqdn(from),
             "kind": "edge",
             "kinds": kinds,
-            "to": fixture_symbol_id(to),
+            "to": fixture_symbol_fqdn(to),
             "providers": ["static"], "derivation": derivation
         },
         "direction": direction
@@ -984,7 +985,7 @@ fn walked_hit(at: &str, display: &str, line: u64, hops: Vec<GraphHop>) -> Search
         path: Some(project_path(file)),
         traversal_path: Some(hops),
         ..search_hit(SearchHitTarget::Symbol {
-            symbol: Box::new(signed_symbol(Some(&fixture_symbol_id(at)), name, display)),
+            symbol: Box::new(signed_symbol(Some(&fixture_symbol_fqdn(at)), name, display)),
         })
     }
 }
@@ -2501,7 +2502,7 @@ fn warnings_leave_symbol_page_text_unchanged() {
 #[test]
 fn a_symbol_without_an_identity_shows_its_range_and_a_dependency_hit_its_unit() {
     let mut anonymous = symbol_hit();
-    anonymous.symbol.id = None;
+    anonymous.symbol.fqdn = None;
     let mut dependency = symbol_hit();
     dependency.path = None;
     dependency.unit = Some(source_unit("rift://source/cargo/crates.io/serde/lib.rs"));
@@ -2849,7 +2850,7 @@ fn version(
 
 fn history(edges: Vec<HistoryEdge>, complete: bool) -> SymbolHistory {
     SymbolHistory {
-        symbol: SymbolId(A_ID.to_owned()),
+        symbol: SymbolFqdn::parse(A_ID).expect("canonical symbol FQDN"),
         edges,
         complete,
         co_changes_truncated: None,
@@ -2937,7 +2938,8 @@ fn a_truncated_co_change_count_writes_one_line_after_the_edges() {
     let mut hit = symbol_hit();
     let mut truncated = history(
         vec![HistoryEdge::CoChanges {
-            symbol: SymbolId("rift://symbol/local/rust/app/b#B".to_owned()),
+            symbol: SymbolFqdn::parse("rift://symbol/local/rust/app/b#B")
+                .expect("canonical symbol FQDN"),
             commits: 3,
         }],
         true,
@@ -3293,32 +3295,32 @@ fn diagnostics_follow_the_message_and_the_limit_one_compiler_style_line_each() {
 
 #[test]
 fn identities_are_written_whole_and_hashes_are_cut() {
-    let symbol_id = "rift://symbol/local/rust/rift_server/read#ReadService/facets";
+    let symbol_fqdn = "rift://symbol/local/rust/rift_server/read#ReadService/facets";
     let unit = "rift://source/project/packages/@scope/name/package.json";
-    let mut hit = search_hit(symbol_target(Some(symbol_id), "ReadService"));
+    let mut hit = search_hit(symbol_target(Some(symbol_fqdn), "ReadService"));
     hit.unit = Some(source_unit(unit));
     let search = rendered(&only_page(vec![hit]));
     let entry = |text: &str| format!("\t{text}");
     assert!(
-        search.lines().any(|line| line == entry(symbol_id)),
+        search.lines().any(|line| line == entry(symbol_fqdn)),
         "{search}"
     );
     assert!(search.lines().any(|line| line == entry(unit)), "{search}");
     let mut symbols = symbol_hit();
-    symbols.symbol.id = Some(SymbolId(symbol_id.to_owned()));
+    symbols.symbol.fqdn = Some(SymbolFqdn::parse(symbol_fqdn).expect("canonical symbol FQDN"));
     let symbols = rendered(&symbol_result(vec![symbols], pagination(0, 1)));
     assert!(
-        symbols.lines().any(|line| line == entry(symbol_id)),
+        symbols.lines().any(|line| line == entry(symbol_fqdn)),
         "{symbols}"
     );
     let mut answer = example::<SymbolFacets>(0);
-    answer.symbol = SymbolId(symbol_id.to_owned());
+    answer.fqdn = SymbolFqdn::parse(symbol_fqdn).expect("canonical symbol FQDN");
     let facets = rendered(&answer);
     assert!(
         facets
             .lines()
             .next()
-            .is_some_and(|title| title.ends_with(symbol_id)),
+            .is_some_and(|title| title.ends_with(symbol_fqdn)),
         "{facets}"
     );
     let mut commit = commit_hit();
@@ -3526,7 +3528,7 @@ fn output_allocation_cost() {
 #[test]
 fn canonical_symbol_render_keeps_source_less_object_without_physical_bindings() {
     use rift_protocol::mcp_symbol::{FoundSymbol, SymbolResult};
-    let id = SymbolId::parse("rift://symbol/local/rust/app/a#A").expect("modeled local identity");
+    let id = SymbolFqdn::parse("rift://symbol/local/rust/app/a#A").expect("modeled local identity");
     let answer = SymbolResult::Found(Box::new(FoundSymbol {
         symbol: Box::new(symbol(Some(id.as_str()), "A")),
         revision: tree_revision(),
@@ -3600,12 +3602,12 @@ fn edges_render_groups_each_symbol_under_in_and_out() {
     let edge = |direction, kind: &str, symbol: &str| SymbolEdge {
         direction,
         kind: ExactKind(kind.to_owned()),
-        symbol: SymbolId(symbol.to_owned()),
+        symbol: SymbolFqdn::parse(symbol).expect("canonical symbol FQDN"),
     };
     let answer = EdgesResult {
         symbols: vec![
             SymbolEdges::Found {
-                id: SymbolId(id.to_owned()),
+                fqdn: SymbolFqdn::parse(id).expect("canonical symbol FQDN"),
                 revision: tree_revision(),
                 edges: vec![
                     edge(TraversalDirection::In, "references", second),
@@ -3615,18 +3617,18 @@ fn edges_render_groups_each_symbol_under_in_and_out() {
                 warnings: Vec::new(),
             },
             SymbolEdges::Found {
-                id: SymbolId(other.to_owned()),
+                fqdn: SymbolFqdn::parse(other).expect("canonical symbol FQDN"),
                 revision: tree_revision(),
                 edges: Vec::new(),
                 warnings: Vec::new(),
             },
             SymbolEdges::Missing {
-                id: SymbolId(missing.to_owned()),
+                fqdn: SymbolFqdn::parse(missing).expect("canonical symbol FQDN"),
                 revision: tree_revision(),
                 warnings: Vec::new(),
             },
             SymbolEdges::unavailable(
-                SymbolId(unread.to_owned()),
+                SymbolFqdn::parse(unread).expect("canonical symbol FQDN"),
                 rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed,
             ),
         ],
@@ -3643,18 +3645,18 @@ fn edges_render_groups_each_symbol_under_in_and_out() {
 fn canonical_read_render_keeps_missing_and_unavailable_distinct() {
     use rift_protocol::mcp_symbol::SymbolResult;
     use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let id = SymbolId::parse("rift://symbol/local/rust/app/a#A").expect("modeled local identity");
+    let id = SymbolFqdn::parse("rift://symbol/local/rust/app/a#A").expect("modeled local identity");
     let missing = SymbolResult::Missing {
         symbol_not_found: rift_protocol::mcp_symbol::MissingSymbol {
             message: format!("Symbol {} not found.", id.as_str()),
-            id: id.clone(),
+            fqdn: id.clone(),
             alternatives: Vec::new(),
         },
         revision: tree_revision(),
         warnings: Vec::new(),
     };
     let unavailable = SymbolResult::Unavailable {
-        id,
+        fqdn: id,
         revision: None,
         reason: SymbolUnavailableReason::IndexPreparing,
         warnings: Vec::new(),
@@ -3705,7 +3707,8 @@ fn a_preparing_symbol_read_keeps_the_reason_and_clears_progress_warnings() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let progress = local_preparation(2048, Some(3951));
     let mut unavailable = SymbolResult::Unavailable {
-        id: SymbolId::parse("rift://symbol/local/rust/app/a#A").expect("modeled local identity"),
+        fqdn: SymbolFqdn::parse("rift://symbol/local/rust/app/a#A")
+            .expect("modeled local identity"),
         revision: None,
         reason: SymbolUnavailableReason::IndexPreparing,
         warnings: vec![ReadWarning::GlobalAccessDisabled, progress],

@@ -584,13 +584,13 @@ async fn repository_beacon(
     let Some(RdfTerm::Iri { value: identity }) = row.get("symbol") else {
         return Err("captured canonical identity".into());
     };
-    let parsed = rift_protocol::identity::SymbolIdentity::parse(identity)?;
+    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
     assert_eq!(
         parsed.owner(),
-        &rift_protocol::identity::SymbolOwner::Local,
+        rift_protocol::identity::SymbolOwner::Local,
         "fixture owner: {answer}"
     );
-    assert_eq!(parsed.wire_identity(), identity.as_str());
+    assert_eq!(parsed.as_str(), identity.as_str());
     assert_eq!(parsed.language().name, "rust", "{answer}");
     assert!(
         matches!(row.get("kind"), Some(RdfTerm::Literal { value, .. }) if value == "function"),
@@ -602,11 +602,11 @@ async fn repository_beacon(
     let lookup = proxied_call(
         client,
         "symbols",
-        &serde_json::json!({"id":identity,"revision":revision}),
+        &serde_json::json!({"fqdn":identity,"revision":revision}),
     )
     .await?;
     assert!(lookup.get("outcome").is_none(), "{lookup}");
-    assert_eq!(lookup["symbol"]["id"], identity.as_str(), "{lookup}");
+    assert_eq!(lookup["symbol"]["fqdn"], identity.as_str(), "{lookup}");
     assert_eq!(lookup["symbol"]["name"], "beacon", "{lookup}");
     assert_eq!(lookup["revision"], revision.as_str(), "{lookup}");
     let declarations = lookup["declarations"]
@@ -636,7 +636,7 @@ async fn repository_beacon(
     let syntax_elements = proxied_call(
         client,
         "facets",
-        &serde_json::json!({"symbol":identity,"revision":revision}),
+        &serde_json::json!({"fqdn":identity,"revision":revision}),
     )
     .await?;
     assert_eq!(

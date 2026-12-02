@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rift_core::{FileDigest, ProjectPath, SourceRange};
 use rift_protocol::{
     index::{PackagePublication, PackageSourceUnit, PackageSymbol},
-    read::{SourceKind, SymbolId, SymbolKind},
+    read::{SourceKind, SymbolFqdn, SymbolKind},
 };
 use rift_syntax::{ByteRange, SyntaxElement, SyntaxLimits};
 
@@ -303,8 +303,8 @@ struct Outline<'a> {
 
 #[derive(Default)]
 pub(super) struct ImportedOwners<'a> {
-    outlines: BTreeMap<&'a SymbolId, Option<Outline<'a>>>,
-    files: BTreeSet<(&'a SymbolId, &'a str)>,
+    outlines: BTreeMap<&'a SymbolFqdn, Option<Outline<'a>>>,
+    files: BTreeSet<(&'a SymbolFqdn, &'a str)>,
 }
 
 impl<'a> ImportedOwners<'a> {
@@ -404,10 +404,10 @@ impl<'a> ImportedOwners<'a> {
             return false;
         }
         let namespace = definition.identity.path().with_declarations(Vec::new());
-        let Ok(defining_module) = definition.identity.with_path(namespace) else {
+        let Ok(defining_module) = definition.identity.with_path(&namespace) else {
             return false;
         };
-        let defining_module = SymbolId::from_identity(&defining_module);
+        let defining_module = defining_module.clone();
         if !self
             .files
             .contains(&(&defining_module, definition.unit.unit.as_str()))

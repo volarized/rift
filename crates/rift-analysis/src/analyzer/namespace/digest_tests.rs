@@ -6,7 +6,7 @@ use rift_protocol::read::{SourceKind, SourceLocation};
 use rift_syntax::{PythonSyntaxProvider, SyntaxProvider, SyntaxSource};
 use sha2::{Digest as _, Sha256};
 
-fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolId> {
+fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolFqdn> {
     let path = ProjectPath::new("main.py").expect("selected source");
     let original = SourcePath::new("captured/main.py").expect("original member");
     let unit = SourceUnitId::new(
@@ -76,8 +76,8 @@ fn python_captured_and_uncaptured_digest_keep_identical_unique_identity() {
     let ordinary = anchors(text, text, false);
     assert_eq!(ordinary.len(), 2);
     assert_eq!(anchors(text, text, true), ordinary);
-    let identity = SymbolIdentity::parse(ordinary["beacon"].as_str()).expect("canonical identity");
-    assert_eq!(identity.owner(), &SymbolOwner::Local);
+    let identity = SymbolFqdn::parse(ordinary["beacon"].as_str()).expect("canonical identity");
+    assert_eq!(identity.owner(), SymbolOwner::Local);
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn python_repeated_declarations_share_one_identity() {
     assert_eq!(
         identities
             .into_iter()
-            .map(SymbolId::as_str)
+            .map(SymbolFqdn::as_str)
             .collect::<Vec<_>>(),
         [
             "rift://symbol/local/python/main",

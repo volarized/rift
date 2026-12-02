@@ -11,7 +11,7 @@ use rift_protocol::documentation::{
 };
 use rift_protocol::read::{
     CommitAuthor, Documentation, PackageIdentity, ProjectPath, Signature, SourceKind,
-    SourceLocationKind, SourceUnitId, Symbol, SymbolId, SymbolKind, SymbolOrigin,
+    SourceLocationKind, SourceUnitId, Symbol, SymbolFqdn, SymbolKind, SymbolOrigin,
 };
 use serde::Serialize;
 
@@ -226,7 +226,7 @@ pub(super) struct Block<'a> {
     /// The headings of the block joined by a greater-than sign, empty without headings.
     pub(super) headings: String,
     /// The symbol an attached comment documents.
-    pub(super) symbol: Option<&'a SymbolId>,
+    pub(super) symbol: Option<&'a SymbolFqdn>,
 }
 
 /// The place, headings, and symbol of `block`.
@@ -271,8 +271,8 @@ fn headings(path: &[DocumentationHeading]) -> String {
 pub(super) struct Described<'a> {
     /// The signature display with visibility, or the visibility, kind, and name.
     pub(super) declaration: String,
-    /// The symbol identity, when the symbol has one.
-    pub(super) id: Option<&'a SymbolId>,
+    /// The symbol FQDN, when the symbol has one.
+    pub(super) id: Option<&'a SymbolFqdn>,
     /// The first non-empty line of the first documentation text.
     pub(super) summary: Option<&'a str>,
     /// Every documentation text, in order.
@@ -288,7 +288,7 @@ pub(super) struct Described<'a> {
 /// Fails when an enum field has no unit wire name.
 pub(super) fn describe(symbol: &Symbol) -> Result<Described<'_>, TextError> {
     let Symbol {
-        id,
+        fqdn: id,
         registry,
         language: _,
         name,

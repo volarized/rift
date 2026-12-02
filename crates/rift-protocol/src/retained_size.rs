@@ -76,8 +76,8 @@ impl GetSize for crate::read::SourceUnitId {
 
 use crate::read::{
     Documentation, ExactKind, ExtensionKey, Extensions, Language, PackageIdentity, Parameter,
-    RuntimeIdentity, Signature, SignatureLink, Symbol, SymbolId, SymbolKind, SymbolOrigin,
-    TypeBinding, TypeExpression,
+    RuntimeIdentity, Signature, SignatureLink, Symbol, SymbolKind, SymbolOrigin, TypeBinding,
+    TypeExpression,
 };
 
 macro_rules! heap_field {
@@ -285,7 +285,7 @@ impl GetSize for crate::documentation::DocumentationLinkResolution {
 heap_fields!(Language, name, dialect);
 heap_fields!(Documentation, text);
 heap_fields!(ExactKind, 0);
-heap_fields!(SymbolId, 0);
+
 heap_fields!(ExtensionKey, 0);
 heap_fields!(PackageIdentity, manager, registry, name, version);
 heap_fields!(RuntimeIdentity, runtime, version);
@@ -309,7 +309,7 @@ heap_fields!(
 );
 heap_fields!(
     Symbol,
-    id,
+    fqdn,
     language,
     name,
     kind,
@@ -520,6 +520,7 @@ impl GetSize for crate::read::EdgeKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::SymbolFqdn;
 
     #[test]
     fn local_owner_material_counts_name_capacity() {
@@ -583,10 +584,12 @@ mod tests {
         let mut kinds = Vec::with_capacity(32);
         kinds.push(crate::read::EdgeKind::Calls);
         let edge = crate::read::Edge {
-            from: SymbolId("rift://symbol/local/rust/app/caller".to_owned()),
+            from: SymbolFqdn::parse("rift://symbol/local/rust/app/caller")
+                .expect("canonical symbol FQDN"),
             kind: ExactKind(kind),
             kinds,
-            to: SymbolId("rift://symbol/local/rust/app/callee".to_owned()),
+            to: SymbolFqdn::parse("rift://symbol/local/rust/app/callee")
+                .expect("canonical symbol FQDN"),
             occurrence: Some(crate::read::SourceUnitSpan {
                 unit: crate::read::SourceUnitId("rift://source/project/src/lib.rs".to_owned()),
                 range: crate::read::TextRange { start: 0, end: 12 },
@@ -606,8 +609,8 @@ mod tests {
             + producer.revision.as_str().len()
             + edge.kinds.capacity() * std::mem::size_of::<crate::read::EdgeKind>()
             + btree_material_bytes::<crate::read::EdgeProvider, ()>(edge.providers.len())
-            + edge.from.0.capacity()
-            + edge.to.0.capacity();
+            + edge.from.get_heap_size()
+            + edge.to.get_heap_size();
         let hop = crate::search::GraphHop {
             edge,
             direction: crate::search::HopDirection::Out,

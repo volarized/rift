@@ -448,8 +448,9 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
         "#/components/schemas/ExactSymbolsResult" => {
             let result =
                 serde_json::from_value::<rift_protocol::symbol_read::ExactSymbolsResult>(value)?;
-            let identity =
-                rift_protocol::read::SymbolId::parse("rift://symbol/cargo/itoa/rust/itoa#Buffer")?;
+            let identity = rift_protocol::read::SymbolFqdn::parse(
+                "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+            )?;
             assert!(
                 result
                     .symbols

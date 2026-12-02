@@ -6,18 +6,18 @@ use std::collections::btree_map::Entry;
 use rift_core::ProjectPath as CoreProjectPath;
 use rift_error::{RiftError, errors};
 use rift_index::{IndexedFile, SymbolMatch, WorkspaceIndex, WorkspaceSymbolView};
-use rift_protocol::read::{Extensions, FACETS_SOURCE_BYTES_MAX, SymbolId, SyntaxElement};
+use rift_protocol::read::{Extensions, FACETS_SOURCE_BYTES_MAX, SymbolFqdn, SyntaxElement};
 use rift_syntax::{ByteRange, SyntaxDocument, SyntaxHolder, SyntaxPlace};
 
 /// The address of each declaration of one file, by its position in the file's symbols: the
 /// symbol it binds and its ordinal among that symbol's declarations.
-pub(crate) type DeclarationAddresses = [Option<(rift_core::SymbolId, usize)>];
+pub(crate) type DeclarationAddresses = [Option<(rift_protocol::identity::SymbolFqdn, usize)>];
 
 /// One page of an answer's facets and its complete result count.
 #[derive(Debug)]
 pub(crate) struct FacetsPage {
     /// The symbol whose declarations hold the facets.
-    pub(crate) symbol: SymbolId,
+    pub(crate) symbol: SymbolFqdn,
     /// Declarations of this page, in binding order.
     pub(crate) declarations: Vec<rift_protocol::facets_read::FacetDeclaration>,
     /// Total declarations of this symbol.
@@ -43,11 +43,11 @@ pub(crate) trait FacetIndex {
         &self,
         path: &CoreProjectPath,
         position: usize,
-    ) -> Result<Option<(rift_core::SymbolId, usize)>, RiftError>;
+    ) -> Result<Option<(rift_protocol::identity::SymbolFqdn, usize)>, RiftError>;
     /// A bounded page of declarations and the complete binding count.
     fn bindings(
         &self,
-        key: &rift_core::SymbolId,
+        key: &rift_protocol::identity::SymbolFqdn,
         offset: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError>;
 }
@@ -61,13 +61,13 @@ impl FacetIndex for WorkspaceIndex {
         &self,
         path: &CoreProjectPath,
         position: usize,
-    ) -> Result<Option<(rift_core::SymbolId, usize)>, RiftError> {
+    ) -> Result<Option<(rift_protocol::identity::SymbolFqdn, usize)>, RiftError> {
         self.declaration_address(path, position)
     }
 
     fn bindings(
         &self,
-        key: &rift_core::SymbolId,
+        key: &rift_protocol::identity::SymbolFqdn,
         offset: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
         self.symbols_by_identity_page(key, offset, self.limits().results_max())
@@ -83,7 +83,7 @@ impl FacetIndex for WorkspaceSymbolView {
         &self,
         path: &CoreProjectPath,
         position: usize,
-    ) -> Result<Option<(rift_core::SymbolId, usize)>, RiftError> {
+    ) -> Result<Option<(rift_protocol::identity::SymbolFqdn, usize)>, RiftError> {
         Ok(self
             .declaration_address(path, position)
             .map(|(identity, ordinal)| (identity.clone(), ordinal)))
@@ -91,7 +91,7 @@ impl FacetIndex for WorkspaceSymbolView {
 
     fn bindings(
         &self,
-        key: &rift_core::SymbolId,
+        key: &rift_protocol::identity::SymbolFqdn,
         offset: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
         self.symbols_by_identity_page(key, offset, self.results_max())
@@ -185,7 +185,7 @@ impl PlacedDocument {
 
 fn relative_singleton_binding<'index>(
     index: &'index WorkspaceIndex,
-    key: &rift_core::SymbolId,
+    key: &rift_protocol::identity::SymbolFqdn,
 ) -> Option<(&'index IndexedFile, usize)> {
     let (_, binding) = index.exact_relative_singleton(key)?;
     let path = CoreProjectPath::new(binding.path?.0).ok()?;
@@ -199,11 +199,11 @@ fn relative_singleton_binding<'index>(
 /// First page of a symbol whose full physical declaration is established in one file.
 pub(crate) fn direct_singleton_page(
     index: &WorkspaceIndex,
-    (id, key): (&SymbolId, &rift_core::SymbolId),
+    id: &SymbolFqdn,
     bounds: PageBounds,
 ) -> Result<Option<FacetsPage>, RiftError> {
     let Some((file, position)) =
-        relative_singleton_binding(index, key).or_else(|| index.exact_rust_facet_binding(key))
+        relative_singleton_binding(index, id).or_else(|| index.exact_rust_facet_binding(id))
     else {
         return Ok(None);
     };
@@ -245,16 +245,16 @@ pub(crate) fn direct_singleton_page(
 /// A declaration's syntax tree stays with its source when the page reaches its bound.
 pub(crate) fn symbol_page(
     index: &impl FacetIndex,
-    (id, key): (&SymbolId, &rift_core::SymbolId),
+    id: &SymbolFqdn,
     offset: usize,
     bounds: PageBounds,
 ) -> Result<Option<FacetsPage>, RiftError> {
-    let (mut bindings, total) = index.bindings(key, offset)?;
+    let (mut bindings, total) = index.bindings(id, offset)?;
     for _ in 0..bounds.facets_max {
         if bindings.len() >= bounds.facets_max || offset.saturating_add(bindings.len()) >= total {
             break;
         }
-        let (next, _) = index.bindings(key, offset.saturating_add(bindings.len()))?;
+        let (next, _) = index.bindings(id, offset.saturating_add(bindings.len()))?;
         if next.is_empty() {
             break;
         }

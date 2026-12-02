@@ -57,7 +57,7 @@ fn test_rust_captured_configuration_selects_stored_facts_without_guessing() {
                 .publication()
                 .objects
                 .iter()
-                .all(|object| object.id.is_some()),
+                .all(|object| object.fqdn.is_some()),
             "every declaration keeps its identity"
         );
         for (kind, from, to) in [
@@ -71,8 +71,8 @@ fn test_rust_captured_configuration_selects_stored_facts_without_guessing() {
                 .iter()
                 .filter(|edge| {
                     edge.kinds.contains(&kind)
-                        && edge.from.0.ends_with(from)
-                        && edge.to.0.ends_with(to)
+                        && edge.from.as_str().to_owned().ends_with(from)
+                        && edge.to.as_str().to_owned().ends_with(to)
                 })
                 .collect::<Vec<_>>();
             assert_eq!(
@@ -275,7 +275,7 @@ fn test_rust_target_conditions_follow_the_selected_target() {
                 publication
                     .objects
                     .iter()
-                    .any(|object| object.name == method && object.id.is_some()),
+                    .any(|object| object.name == method && object.fqdn.is_some()),
                 "{flags:?} {target:?}: {method} keeps its declaration and identity"
             );
             let from = format!("#Item/{method}");
@@ -286,8 +286,8 @@ fn test_rust_target_conditions_follow_the_selected_target() {
             ] {
                 let found = publication.edges.iter().any(|edge| {
                     edge.kinds.contains(&kind)
-                        && edge.from.0.ends_with(from)
-                        && edge.to.0.ends_with(to)
+                        && edge.from.as_str().to_owned().ends_with(from)
+                        && edge.to.as_str().to_owned().ends_with(to)
                 });
                 assert_eq!(
                     found,

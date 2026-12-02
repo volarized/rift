@@ -2,8 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::SymbolId;
-use rift_protocol::identity::{SymbolIdentity, SymbolPath};
+use rift_protocol::identity::{SymbolFqdn, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{ByteRange, StaticBindingKind, StaticFacts, SyntaxSymbol};
 
@@ -91,11 +90,11 @@ pub(super) fn place(
 
 /// The identities of `name` and its members under `owner`, or none when one is invalid.
 fn moved_anchors(
-    anchors: &BTreeMap<String, SymbolId>,
+    anchors: &BTreeMap<String, SymbolFqdn>,
     name: &str,
     owner: &SymbolPath,
-) -> Option<Vec<(String, SymbolId)>> {
-    let implementation = SymbolIdentity::parse(anchors.get(name)?.as_str()).ok()?;
+) -> Option<Vec<(String, SymbolFqdn)>> {
+    let implementation = SymbolFqdn::parse(anchors.get(name)?.as_str()).ok()?;
     let depth = implementation.path().declarations().len();
     let member = format!("{name}::");
     std::iter::once(name)
@@ -106,16 +105,13 @@ fn moved_anchors(
                 .take_while(|key| key.starts_with(&member)),
         )
         .map(|key| {
-            let previous = SymbolIdentity::parse(anchors.get(key)?.as_str()).ok()?;
+            let previous = SymbolFqdn::parse(anchors.get(key)?.as_str()).ok()?;
             let mut declarations = owner.declarations().to_vec();
             declarations.extend_from_slice(previous.path().declarations().get(depth..)?);
             let identity = previous
-                .with_path(owner.with_declarations(declarations))
+                .with_path(&owner.with_declarations(declarations))
                 .ok()?;
-            Some((
-                key.to_owned(),
-                SymbolId::new(identity.wire_identity()).ok()?,
-            ))
+            Some((key.to_owned(), SymbolFqdn::parse(identity.as_str()).ok()?))
         })
         .collect()
 }
@@ -180,8 +176,8 @@ fn placements<'source>(
         }
         placed.extend(owners.into_iter().filter_map(|(name, owner)| {
             let owner = owner?;
-            let previous = SymbolIdentity::parse(anchors.get(name)?.as_str()).ok()?;
-            (previous.path() != &owner).then(|| (file.path.as_str(), name, owner))
+            let previous = SymbolFqdn::parse(anchors.get(name)?.as_str()).ok()?;
+            (previous.path() != owner).then(|| (file.path.as_str(), name, owner))
         }));
     }
     Some(placed)
@@ -235,7 +231,7 @@ impl<'source> WrittenOwners<'source> {
     fn path(
         &self,
         file: &SelectedFile<'_>,
-        anchors: &BTreeMap<String, SymbolId>,
+        anchors: &BTreeMap<String, SymbolFqdn>,
         symbol: &SyntaxSymbol,
     ) -> Option<Vec<String>> {
         let range = symbol.item_range;
@@ -266,7 +262,7 @@ impl Types {
         file: &SelectedFile<'_>,
         facts: &StaticFacts,
         module: &[String],
-        anchors: &BTreeMap<String, SymbolId>,
+        anchors: &BTreeMap<String, SymbolFqdn>,
         modules: &Modules<'_, '_>,
         budget: &mut Budget,
     ) -> Option<()> {
@@ -276,11 +272,11 @@ impl Types {
             budget.charge(1)?;
             let Some(identity) = anchors
                 .get(&symbol.qualified_name)
-                .and_then(|id| SymbolIdentity::parse(id.as_str()).ok())
+                .and_then(|id| SymbolFqdn::parse(id.as_str()).ok())
             else {
                 continue;
             };
-            let path = identity.qualified_path().to_vec();
+            let path = identity.qualified_path().clone();
             if symbol.kind == "module" {
                 if let Some(body) = symbol.body_range {
                     scopes.insert(body, path.clone());
@@ -304,7 +300,7 @@ impl Types {
                 admitted: false,
                 path: identity.path().clone(),
             });
-            declared.nominal &= nominal && &declared.path == identity.path();
+            declared.nominal &= nominal && declared.path == identity.path();
             declared.admitted |= admitted == Some(true);
         }
         let bindings = facts
@@ -432,9 +428,9 @@ pub(crate) fn file_scope(source: &str) -> Option<ByteRange> {
     })
 }
 
-fn anchored_path(anchors: &BTreeMap<String, SymbolId>, name: &str) -> Option<Vec<String>> {
-    let identity = SymbolIdentity::parse(anchors.get(name)?.as_str()).ok()?;
-    Some(identity.qualified_path().to_vec())
+fn anchored_path(anchors: &BTreeMap<String, SymbolFqdn>, name: &str) -> Option<Vec<String>> {
+    let identity = SymbolFqdn::parse(anchors.get(name)?.as_str()).ok()?;
+    Some(identity.qualified_path().clone())
 }
 
 /// The crate path one `use` leaf names from `module`.

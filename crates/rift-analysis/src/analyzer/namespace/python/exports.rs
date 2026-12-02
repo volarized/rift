@@ -2,8 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::SymbolId;
-use rift_protocol::identity::{SymbolIdentity, SymbolPath};
+use rift_protocol::identity::{SymbolFqdn, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_syntax::{ShippedLanguage, SyntaxExportBinding, SyntaxExportKind};
 
@@ -11,7 +10,7 @@ use super::super::{ExportBinding, PreparedNamespace, SelectedFile, typescript};
 use crate::{NamespaceInput, PackageImportRoot, PackageSource};
 
 type Target<'source> = (&'source [String], &'source str);
-type Definition = (SymbolId, String, String);
+type Definition = (SymbolFqdn, String, String);
 
 struct PythonReexport<'source> {
     path: &'source str,
@@ -43,8 +42,7 @@ fn established_module(
         return None;
     }
     let identity = prepared.anchors.get(file.path.as_str())?.get(".")?;
-    let identity = SymbolIdentity::parse(identity.as_str()).ok()?;
-    Some(importable_namespace(identity.path())?.to_vec())
+    Some(importable_namespace(&identity.path())?.to_vec())
 }
 
 /// The logical module components that Python imports can name.
@@ -186,20 +184,20 @@ fn export(
     input: &NamespaceInput<'_>,
     request: &PythonReexport<'_>,
     defined: Definition,
-    anchors: &BTreeSet<&SymbolId>,
+    anchors: &BTreeSet<&SymbolFqdn>,
 ) -> Option<ExportBinding> {
     let (target, target_path, target_qualified_name) = defined;
     let alias_path = rift_protocol::identity::SymbolPath::declaration(
         request.module.clone(),
         vec![request.name.clone()],
     );
-    let identity = SymbolIdentity::new(
+    let identity = SymbolFqdn::new(
         input.owner().clone(),
-        ShippedLanguage::Python.language(),
-        alias_path,
+        &ShippedLanguage::Python.language(),
+        &alias_path,
     )
     .ok()?;
-    let identity = SymbolId::new(identity.wire_identity()).ok()?;
+    let identity = SymbolFqdn::parse(identity.as_str()).ok()?;
     if identity == target || anchors.contains(&identity) {
         return None;
     }

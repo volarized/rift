@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lsp_types::{Position, Uri};
-use rift_core::{PackageIdentity, ProjectPath, SymbolId as CoreSymbolId};
+use rift_core::{PackageIdentity, ProjectPath};
 use rift_dependency::{
     DependencyContext, InstallFolder, InstallLocation, STANDARD_LIBRARY_MANAGER, StandardLibrary,
 };
@@ -24,7 +24,7 @@ use rift_error::{RiftError, errors};
 use rift_lsp::capabilities::PositionEncoding;
 use rift_lsp::uri::{EngineAddress, EngineRoots, PackageRoot, TreeRoot};
 use rift_protocol::read::{
-    ExactKind, SourceKind, SourceLocationKind, SourceUnitId, Symbol, SymbolId, SymbolOrigin,
+    ExactKind, SourceKind, SourceLocationKind, SourceUnitId, Symbol, SymbolFqdn, SymbolOrigin,
 };
 
 use crate::engine::EnginePool;
@@ -560,7 +560,7 @@ impl CalleePackage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackageCallee {
     provider: rift_protocol::read::EdgeProvider,
-    caller: CoreSymbolId,
+    caller: SymbolFqdn,
     package: CalleePackage,
     path: ProjectPath,
     position: Position,
@@ -574,13 +574,13 @@ pub struct PackageCallee {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalleeDeclaration {
     /// The declaration's identity, the one `symbols` reads under `scope: "global"`.
-    pub id: SymbolId,
+    pub id: SymbolFqdn,
     /// What the declaration is in its provider's vocabulary, as package analysis stored
     /// it, such as `function`.
     pub kind: ExactKind,
     /// The defining package or runtime release holding the declaration.
     pub origin: rift_core::SourceLocation,
-    /// The release of the declaration's own owner that `id` answers in.
+    /// The release of the declaration's own owner that `fqdn` answers in.
     pub revision: rift_protocol::revision::Revision,
 }
 
@@ -635,7 +635,7 @@ impl PackageCallee {
     }
 
     /// The declaration whose call the engine named.
-    pub(crate) const fn caller(&self) -> &CoreSymbolId {
+    pub(crate) const fn caller(&self) -> &SymbolFqdn {
         &self.caller
     }
 
@@ -652,7 +652,7 @@ impl PackageCallee {
             origin: _,
             revision,
         } = declaration;
-        let parsed = rift_protocol::identity::SymbolIdentity::parse(id.as_str()).ok()?;
+        let parsed = rift_protocol::identity::SymbolFqdn::parse(id.as_str()).ok()?;
         let language = parsed.language().clone();
         let rift_protocol::revision::RevisionPoint::Release(owner, version) = revision.point()
         else {
@@ -690,7 +690,7 @@ impl PackageCallee {
             _ => return None,
         };
         Some(Symbol {
-            id: Some(id.clone()),
+            fqdn: Some(id.clone()),
             registry: owner.registry(),
             kind: kind.clone(),
             language,
@@ -746,7 +746,7 @@ pub(crate) enum CalleeFile {
 pub(crate) fn callee_file(
     roots: &CalleeRoots,
     trees: &[&Path],
-    caller: &CoreSymbolId,
+    caller: &SymbolFqdn,
     call: NamedCallee<'_>,
 ) -> Result<CalleeFile, RiftError> {
     let held = |package: CalleePackage, path: ProjectPath| {
@@ -818,11 +818,11 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use lsp_types::{Position, Uri};
-    use rift_core::{PackageIdentity, ProjectPath, SymbolId as CoreSymbolId};
+    use rift_core::{PackageIdentity, ProjectPath};
     use rift_dependency::{InstallFolder, InstallLocation, StandardLibrary};
     use rift_lsp::capabilities::PositionEncoding;
     use rift_lsp::uri::{EngineAddress, PackageRoot, TreeRoot};
-    use rift_protocol::read::{ExactKind, SymbolId};
+    use rift_protocol::read::{ExactKind, SymbolFqdn};
 
     use super::{
         CalleeDeclaration, CalleeFile, CalleePackage, CalleeRoots, NamedCallee, PackageCallee,
@@ -1212,7 +1212,7 @@ mod tests {
     fn callee(package: CalleePackage, path: &str) -> PackageCallee {
         PackageCallee {
             provider: rift_protocol::read::EdgeProvider::Engine,
-            caller: CoreSymbolId::new("rift://symbol/local/python/app#hello").expect("caller id"),
+            caller: SymbolFqdn::parse("rift://symbol/local/python/app#hello").expect("caller id"),
             package,
             path: ProjectPath::new(path).expect("callee path"),
             position: Position {
@@ -1383,7 +1383,7 @@ mod tests {
 
     fn declaration(id: &str, kind: &str, package: &PackageIdentity) -> CalleeDeclaration {
         CalleeDeclaration {
-            id: SymbolId(id.to_owned()),
+            id: SymbolFqdn::parse(id).expect("canonical symbol FQDN"),
             kind: ExactKind(kind.to_owned()),
             origin: rift_core::SourceLocation::Dependency {
                 package: package.clone(),
@@ -1412,7 +1412,7 @@ mod tests {
         assert_eq!(
             wire,
             serde_json::json!({
-                "id": id,
+                "fqdn": id,
                 "registry": "pypi.org",
                 "language": "python",
                 "name": "greet",
@@ -1445,7 +1445,7 @@ mod tests {
         let len = "rift://symbol/stdlib/cpython/python/builtins#len";
         let symbol = stub
             .symbol(&CalleeDeclaration {
-                id: SymbolId(len.to_owned()),
+                id: SymbolFqdn::parse(len).expect("canonical symbol FQDN"),
                 kind: ExactKind("class".to_owned()),
                 origin: python.clone(),
                 revision: release("rift://revision/stdlib/cpython@3.12.9"),
@@ -1461,8 +1461,8 @@ mod tests {
         assert_eq!(stub.package().name(), "python");
 
         assert!(
-            held.symbol(&declaration("not an identity", "function", &greeting))
-                .is_none()
+            SymbolFqdn::parse("not an identity").is_err(),
+            "an invalid FQDN is refused before a callee declaration is formed"
         );
         Ok(())
     }
@@ -1477,13 +1477,19 @@ mod tests {
         let runtime_id = "rift://symbol/stdlib/python/python/sys#getsizeof";
         let symbol = held
             .symbol(&CalleeDeclaration {
-                id: SymbolId(runtime_id.to_owned()),
+                id: SymbolFqdn::parse(runtime_id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: physical.clone(),
                 revision: release("rift://revision/stdlib/python@3.14.3"),
             })
             .ok_or("canonical runtime identity")?;
-        assert_eq!(symbol.id.as_ref().map(|id| id.0.as_str()), Some(runtime_id));
+        assert_eq!(
+            symbol
+                .fqdn
+                .as_ref()
+                .map(rift_protocol::identity::SymbolFqdn::as_str),
+            Some(runtime_id)
+        );
         assert_eq!(symbol.language.name, "python");
         assert_eq!(symbol.registry, None);
         assert_eq!(symbol.origin.package, None);
@@ -1505,7 +1511,7 @@ mod tests {
         let package_id = "rift://symbol/pypi/runtime-stubs/python/helpers#size";
         let inverse = held
             .symbol(&CalleeDeclaration {
-                id: SymbolId(package_id.to_owned()),
+                id: SymbolFqdn::parse(package_id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: runtime.clone(),
                 revision: package.release()?,
@@ -1526,7 +1532,8 @@ mod tests {
         );
         assert!(
             held.symbol(&CalleeDeclaration {
-                id: SymbolId("rift://symbol/local/python/helpers#size".to_owned()),
+                id: SymbolFqdn::parse("rift://symbol/local/python/helpers#size")
+                    .expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: runtime.clone(),
                 revision: release("rift://revision/stdlib/python@3.14.3"),
@@ -1535,7 +1542,7 @@ mod tests {
         );
         assert!(
             held.symbol(&CalleeDeclaration {
-                id: SymbolId(runtime_id.to_owned()),
+                id: SymbolFqdn::parse(runtime_id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: runtime,
                 revision: package.release()?,
@@ -1567,7 +1574,7 @@ mod tests {
         let id = "rift://symbol/stdlib/rustc/rust/std/fs#read_to_string";
         let symbol = held
             .symbol(&CalleeDeclaration {
-                id: SymbolId(id.to_owned()),
+                id: SymbolFqdn::parse(id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: rust.clone(),
                 revision: release("rift://revision/stdlib/rustc@1.98.1"),
@@ -1614,7 +1621,7 @@ mod tests {
                 .flat_map(|folder| folder_roots(folder, &[], spellings))
                 .collect(),
         );
-        let caller = CoreSymbolId::new("rift://symbol/local/rust/@file/src/lib.rs#run")?;
+        let caller = SymbolFqdn::parse("rift://symbol/local/rust/@file/src/lib.rs#run")?;
         let trees = [Path::new("/ws")];
         let classify = |path: &str| -> Result<String, Box<dyn std::error::Error>> {
             let uri: Uri = format!("file://{library}/{path}").parse()?;
@@ -1667,7 +1674,7 @@ mod tests {
 
     #[test]
     fn callee_files_split_by_the_root_holding_them() -> TestResult {
-        let caller = CoreSymbolId::new("rift://symbol/local/python/app#hello")?;
+        let caller = SymbolFqdn::parse("rift://symbol/local/python/app#hello")?;
         let roots = CalleeRoots::from_packages(vec![PackageRoot::within(
             &TreeRoot::from_slash_form("/ws/.venv/lib/python3.12/site-packages")?,
             ProjectPath::new("greeting")?,

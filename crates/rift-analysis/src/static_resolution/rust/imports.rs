@@ -290,10 +290,10 @@ impl Imports {
                 else {
                     continue;
                 };
-                let path = rift_protocol::identity::SymbolIdentity::parse(alias.identity.as_str())
+                let path = rift_protocol::identity::SymbolFqdn::parse(alias.identity.as_str())
                     .ok()?
                     .qualified_path()
-                    .to_vec();
+                    .clone();
                 aliases.push(Alias {
                     path,
                     file: target.file.path.clone(),

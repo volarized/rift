@@ -942,9 +942,9 @@ async fn test_python_rebindings_share_the_existing_symbol_facets() -> TestResult
             json!({"result":"boolean", "value":true}),
             "{answer}"
         );
-        let params = rift_protocol::read::FacetsParams::of(rift_protocol::read::SymbolId(
-            expected.to_owned(),
-        ));
+        let params = rift_protocol::read::FacetsParams::of(
+            rift_protocol::read::SymbolFqdn::parse(expected).expect("canonical symbol FQDN"),
+        );
         let request = workspace_client::tool_request("facets", &serde_json::to_value(params)?);
         let facets = workspace_client::call_retrying_acceptance(&client, request).await?;
         let facets = &facets["symbols"][0];
@@ -1070,7 +1070,8 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
     };
     let answer = query_after_population(&client, &params).await?;
     assert_eq!(answer["answer"], json!({"result":"boolean", "value":true}));
-    let symbol = rift_protocol::read::SymbolId("rift://symbol/local/python/pkg/empty".to_owned());
+    let symbol = rift_protocol::read::SymbolFqdn::parse("rift://symbol/local/python/pkg/empty")
+        .expect("canonical symbol FQDN");
     let params = rift_protocol::read::FacetsParams::of(symbol);
     let request = workspace_client::tool_request("facets", &serde_json::to_value(params)?);
     let facets = workspace_client::call_retrying_acceptance(&client, request).await?;

@@ -1,5 +1,5 @@
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
 use rift_protocol::read::{SearchParams, SearchScope};
 use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
 use rift_protocol::symbol_read::{CapturedView, CapturedViewId, SymbolUnavailableReason};
@@ -799,11 +799,11 @@ fn validate_inputs(
     for input in inputs.precise.iter().chain(&inputs.broad) {
         for item in &input.order {
             if let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &item.hit.hit {
-                if let Some(id) = &symbol.id {
-                    let identity = SymbolIdentity::parse(&id.0)?;
+                if let Some(id) = &symbol.fqdn {
+                    let identity = SymbolFqdn::parse(id.as_str())?;
                     if !identity.matches_owner(owner) {
                         return Err(invalid(
-                            "symbol.id",
+                            "symbol.fqdn",
                             "candidate owner does not match accepted project",
                         ));
                     }
@@ -825,14 +825,17 @@ fn validate_global_pool(pool: &SearchCandidatePool) -> Result<(), RiftError> {
     for input in pool.inputs.precise.iter().chain(&pool.inputs.broad) {
         for item in &input.order {
             if let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &item.hit.hit {
-                let id = symbol.id.as_ref().ok_or_else(|| {
-                    invalid("symbol.id", "global candidate has no canonical identity")
+                let id = symbol.fqdn.as_ref().ok_or_else(|| {
+                    invalid("symbol.fqdn", "global candidate has no canonical identity")
                 })?;
                 if !matches!(
-                    SymbolIdentity::parse(&id.0)?.owner(),
+                    SymbolFqdn::parse(id.as_str())?.owner(),
                     SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
                 ) {
-                    return Err(invalid("symbol.id", "global candidate has a project owner"));
+                    return Err(invalid(
+                        "symbol.fqdn",
+                        "global candidate has a project owner",
+                    ));
                 }
             }
         }
@@ -922,8 +925,8 @@ mod tests {
         let mut wrong_reason = valid.clone();
         wrong_reason["reason"] = json!("read_failed");
         let wrong_reason =
-            serde_json::from_value(wrong_reason).expect("existing read-failed outcome");
-        assert!(validate_preparing_response(&wrong_reason, false).is_err());
+            &serde_json::from_value(wrong_reason).expect("existing read-failed outcome");
+        assert!(validate_preparing_response(wrong_reason, false).is_err());
         let mut no_warning = valid.clone();
         no_warning["warnings"] = json!([]);
         let no_warning = serde_json::from_value(no_warning).expect("existing empty warnings");
@@ -932,8 +935,8 @@ mod tests {
         let mut complete_warning = valid.clone();
         complete_warning["warnings"][0]["total"] = json!(0);
         let complete_warning =
-            serde_json::from_value(complete_warning).expect("existing complete progress fields");
-        assert!(validate_preparing_response(&complete_warning, false).is_err());
+            &serde_json::from_value(complete_warning).expect("existing complete progress fields");
+        assert!(validate_preparing_response(complete_warning, false).is_err());
         let mut other_warning = valid.clone();
         other_warning["warnings"][0]["code"] = json!("lexical_ranking_unavailable");
         other_warning["warnings"][0]
@@ -941,9 +944,9 @@ mod tests {
             .expect("existing warning object")
             .remove("prepared");
         let other_warning =
-            serde_json::from_value(other_warning).expect("existing lexical warning");
-        assert!(validate_preparing_response(&other_warning, false).is_err());
-        validate_preparing_response(&other_warning, true).expect("strict ranked producer");
+            &serde_json::from_value(other_warning).expect("existing lexical warning");
+        assert!(validate_preparing_response(other_warning, false).is_err());
+        validate_preparing_response(other_warning, true).expect("strict ranked producer");
         let mut with_view = valid;
         with_view["view"] =
             serde_json::to_value(captured().pools[0].view.clone()).expect("existing captured view");
@@ -1012,19 +1015,20 @@ mod tests {
     fn captured_search_project_owner_comes_from_same_root_and_view() {
         let captured = captured();
         let pool = &captured.pools[1];
-        let id = SymbolIdentity::new(
+        let id = SymbolFqdn::new(
             SymbolOwner::Local,
-            serde_json::from_value(json!("rust")).expect("language"),
-            rift_protocol::identity::SymbolPath::declaration(
+            &serde_json::from_value(json!("rust")).expect("language"),
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".into()],
                 vec!["beacon".into()],
             ),
         )
         .expect("modeled logical identity")
-        .wire_identity();
+        .as_str()
+        .to_owned();
         let hit = serde_json::from_value(json!({
             "hit": {"target": "symbol", "symbol": {
-                "id": id, "language": "rust", "name": "beacon", "kind": "function"
+                "fqdn": id, "language": "rust", "name": "beacon", "kind": "function"
             }}, "path": "lib.rs", "line": 1, "range": {"start": 0, "end": 10}
         }))
         .expect("actual modeled physical binding");

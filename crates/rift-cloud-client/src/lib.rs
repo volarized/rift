@@ -75,8 +75,8 @@ pub use generated::{
     PublicationFormat, QueryTerm, ReadBounds, ResolvedRequirement, SearchPackagesRequest,
     SearchPackagesRequestQuery, SearchPackagesResponse, SearchTraversal, SearchUnavailable,
     Signature, SignatureLink, SourceKind, SourceLocationKind, SourceUnitId, Stats, Symbol,
-    SymbolId, SymbolKind, SymbolOrigin, TextRange, TraversalDirection, TypeBinding,
-    TypeBindingOrigin, TypeBindingRole, TypeExpression, Warning, WarningCode,
+    SymbolKind, SymbolOrigin, TextRange, TraversalDirection, TypeBinding, TypeBindingOrigin,
+    TypeBindingRole, TypeExpression, Warning, WarningCode,
 };
 pub mod domain;
 pub use domain::{PackagePatternMatch, PackageSearchCandidate};
@@ -229,7 +229,7 @@ pub struct Config {
     pub max_symbols: usize,
     /// Most original source units in one edge page.
     pub max_sources: usize,
-    /// Most symbol IDs one edge request's `id` names.
+    /// Most symbol FQDNs one edge request's `fqdn` names.
     pub max_ids: usize,
     /// Most selected kinds in one edge request.
     pub max_kinds: usize,
@@ -1856,7 +1856,7 @@ fn validate_search_traversal_request(request: &PackageSearchRequest) -> Result<(
         ("traversal.to", traversal.to.as_deref()),
     ] {
         let Some(value) = value else { continue };
-        let identity = rift_protocol::identity::SymbolIdentity::parse(value).map_err(|source| {
+        let identity = rift_protocol::identity::SymbolFqdn::parse(value).map_err(|source| {
             failure::request_invalid_source(
                 "validate_search_request",
                 field,
@@ -2327,16 +2327,16 @@ fn validate_canonical_hit(
     let invalid = || {
         failure::response_invalid(
             "validate_canonical_hit",
-            "symbol_identity",
+            "symbol.fqdn",
             "field failed validation",
             None,
         )
     };
-    let id = symbol.id.as_deref().ok_or_else(invalid)?;
-    let identity = rift_protocol::identity::SymbolIdentity::parse(id).map_err(|source| {
+    let id = symbol.fqdn.as_deref().ok_or_else(invalid)?;
+    let identity = rift_protocol::identity::SymbolFqdn::parse(id).map_err(|source| {
         failure::response_source(
             "validate_canonical_hit",
-            "symbol_identity",
+            "symbol.fqdn",
             "field failed validation",
             None,
             source,
@@ -2347,7 +2347,7 @@ fn validate_canonical_hit(
         .map_err(|_| invalid())?;
     let language = rift_protocol::read::Language::from_identity_segment(&symbol.language)
         .map_err(|_| invalid())?;
-    if !identity.matches_owner(&owner) || identity.language() != &language {
+    if !identity.matches_owner(&owner) || identity.language() != language {
         return Err(invalid());
     }
     let registry_error = || {
@@ -2468,7 +2468,7 @@ fn package_source_path(package: &PackageIdentity, unit: &str) -> Result<String, 
 
 fn validate_ranked_qualified_name(name: &str) -> Result<(), RiftError> {
     if name.is_empty()
-        || name.len() > rift_protocol::identity::SYMBOL_ID_BYTES_MAX
+        || name.len() > rift_protocol::identity::SYMBOL_FQDN_BYTES_MAX
         || name.chars().any(char::is_control)
     {
         return Err(failure::response_invalid(
@@ -2675,13 +2675,13 @@ fn search_pages(
 fn search_hit_identity(hit: &PackageSearchItem) -> Result<String, RiftError> {
     match hit {
         PackageSearchItem::Search(hit) => {
-            if let Some(id) = hit.symbol.id.as_deref() {
-                return rift_protocol::identity::SymbolIdentity::parse(id)
-                    .map(|identity| identity.wire_identity())
+            if let Some(id) = hit.symbol.fqdn.as_deref() {
+                return rift_protocol::identity::SymbolFqdn::parse(id)
+                    .map(|identity| identity.as_str().to_owned())
                     .map_err(|source| {
                         failure::response_source(
                             "search_hit_identity",
-                            "symbol.id",
+                            "symbol.fqdn",
                             "field failed validation",
                             None,
                             source,
@@ -2692,7 +2692,7 @@ fn search_hit_identity(hit: &PackageSearchItem) -> Result<String, RiftError> {
                 .map_err(|source| {
                     failure::response_source(
                         "search_hit_identity",
-                        "symbol_identity",
+                        "symbol.name",
                         "field failed validation",
                         None,
                         source,

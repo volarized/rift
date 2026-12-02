@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use rift_core::{DeclarationBinding, ReferenceRole, SymbolId};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_core::{DeclarationBinding, ReferenceRole};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
 use rift_protocol::read::SymbolKind;
 use rift_provider::NormalizedTarget;
 use rift_syntax::{ByteRange, StaticCall, StaticPythonInitializer};
@@ -18,7 +18,7 @@ pub(in crate::static_resolution) enum InitializerLibrary {
 
 /// Primary Call targets retained for the later keyword pass.
 #[derive(Debug, Default)]
-pub(crate) struct InitializerCalls(BTreeMap<ByteRange, (SymbolId, DeclarationBinding)>);
+pub(crate) struct InitializerCalls(BTreeMap<ByteRange, (SymbolFqdn, DeclarationBinding)>);
 
 impl InitializerCalls {
     pub(in crate::static_resolution) fn capture(
@@ -252,7 +252,7 @@ impl<'source> Index<'source> {
             return false;
         }
         self.external_type(file, range, work)
-            .and_then(|symbol| SymbolIdentity::parse(symbol.as_str()).ok())
+            .and_then(|symbol| SymbolFqdn::parse(symbol.as_str()).ok())
             .is_some_and(|identity| {
                 matches!(identity.owner(), SymbolOwner::Runtime { runtime } if runtime == "cpython")
                     && identity

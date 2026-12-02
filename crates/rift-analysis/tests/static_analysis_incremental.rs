@@ -10,9 +10,10 @@ use rift_analysis::{
 };
 use rift_core::{
     ContributionOrigin, FileDigest, ProjectPath, ReferenceRole, SourceKind, SourceLocation,
-    SourceUnitId, SymbolId,
+    SourceUnitId,
 };
 use rift_protocol::canonical::canonical_json;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::identity::SymbolOwner;
 use rift_protocol::read::{EdgeKind, Language, PackageIdentity};
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
@@ -96,11 +97,11 @@ fn workspace_edits_match_cold_calls_and_keep_held_evidence() {
     );
     let job = document("job.cjs", "function start() {} module.exports = { start };");
     let jobs_id =
-        SymbolId::new("rift://symbol/local/javascript/@file/jobs.mjs#start").expect("target");
+        SymbolFqdn::parse("rift://symbol/local/javascript/@file/jobs.mjs#start").expect("target");
     let tasks_id =
-        SymbolId::new("rift://symbol/local/javascript/@file/tasks.mjs#start").expect("target");
+        SymbolFqdn::parse("rift://symbol/local/javascript/@file/tasks.mjs#start").expect("target");
     let common_id =
-        SymbolId::new("rift://symbol/local/javascript/@file/job.cjs#start").expect("target");
+        SymbolFqdn::parse("rift://symbol/local/javascript/@file/job.cjs#start").expect("target");
     let held = workspace(&[&main, &barrel, &jobs, &common, &job], "commonjs", 1, None);
     let mut previous = workspace(&[&main, &barrel, &jobs, &common, &job], "commonjs", 1, None);
     for (revision, files, mode, expected) in [

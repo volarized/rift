@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::RiftError;
 use rift_protocol::edge_read::{EdgeSearchPage, EdgeSearchRequest, QuerySource};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner, parse_source_unit_identity};
-use rift_protocol::read::{PAGE_LIMIT_MAX, SourceKind, SourceUnitId, SymbolId};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner, parse_source_unit_identity};
+use rift_protocol::read::{PAGE_LIMIT_MAX, SourceKind, SourceUnitId};
 
 use super::invalid;
 
@@ -29,10 +29,10 @@ pub(super) fn validate_page(
     for symbol in &page.symbols {
         let id = symbol
             .symbol
-            .id
+            .fqdn
             .clone()
-            .ok_or_else(|| invalid("edge symbol identity is absent"))?;
-        let identity = SymbolIdentity::parse(id.as_str())?;
+            .ok_or_else(|| invalid("edge symbol FQDN is absent"))?;
+        let identity = SymbolFqdn::parse(id.as_str())?;
         let origin = &symbol.symbol.origin;
         let package = origin.package.as_ref();
         let runtime = origin.runtime.as_ref();
@@ -66,7 +66,7 @@ pub(super) fn validate_page(
             && origin.location.is_none()
             && package.is_none()
             && runtime.is_none();
-        if identity.language() != &symbol.symbol.language
+        if identity.language() != symbol.symbol.language
             || !(synthetic || crate::symbol::valid_origin(origin, &owner, version))
             || u64::try_from(symbol.declarations.len()).map_or(true, |len| len > PAGE_LIMIT_MAX)
             || !symbol.declarations.iter().all(|declaration| {
@@ -119,14 +119,14 @@ pub(super) fn validate_complete(
     let symbols = page
         .symbols
         .iter()
-        .filter_map(|symbol| symbol.symbol.id.as_ref())
+        .filter_map(|symbol| symbol.symbol.fqdn.as_ref())
         .collect::<BTreeSet<_>>();
     let sources = page
         .sources
         .iter()
         .map(|source| (&source.unit, source))
         .collect::<BTreeMap<_, _>>();
-    for seed in &request.edges.id {
+    for seed in &request.edges.fqdn {
         require_symbol(seed, &symbols)?;
     }
     for group in &page.groups {
@@ -161,9 +161,9 @@ pub(super) fn validate_complete(
     Ok(())
 }
 
-fn require_symbol(id: &SymbolId, symbols: &BTreeSet<&SymbolId>) -> Result<(), RiftError> {
+fn require_symbol(id: &SymbolFqdn, symbols: &BTreeSet<&SymbolFqdn>) -> Result<(), RiftError> {
     if matches!(
-        SymbolIdentity::parse(id.as_str())?.owner(),
+        SymbolFqdn::parse(id.as_str())?.owner(),
         SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
     ) && !symbols.contains(id)
     {

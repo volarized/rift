@@ -268,7 +268,7 @@ fn package_rust_parameter_names_keep_their_callable_and_physical_read() {
         (second, "#alternate", "parameter }"),
     ] {
         assert!(result.objects.iter().any(|symbol| {
-            symbol.id.as_ref() == Some(&parameter.symbol)
+            symbol.fqdn.as_ref() == Some(&parameter.symbol)
                 && symbol.kinds.contains(&SymbolKind::Parameter)
         }));
         let site = position(source, read);
@@ -379,7 +379,7 @@ impl Counter {
         assert!(!receiver.public);
         assert_eq!(receiver.range.end, receiver.range.start + 4);
         assert!(result.objects.iter().any(|symbol| {
-            symbol.id.as_ref() == Some(&receiver.symbol)
+            symbol.fqdn.as_ref() == Some(&receiver.symbol)
                 && symbol.kinds.contains(&SymbolKind::Parameter)
         }));
         assert!(result.edges.iter().any(|edge| {
@@ -493,7 +493,7 @@ pub fn keep<U>(value: U) -> U { value }
         assert!(parameter.symbol.as_str().contains(scope));
         assert!(identities.insert(&parameter.symbol));
         assert!(result.objects.iter().any(|object| {
-            object.id.as_ref() == Some(&parameter.symbol) && object.kinds.contains(&kind)
+            object.fqdn.as_ref() == Some(&parameter.symbol) && object.kinds.contains(&kind)
         }));
     }
     let generic_uses = [
@@ -908,7 +908,7 @@ pub fn choose(pair: (u8, u8)) -> u8 {
         let object = augmented
             .objects
             .iter()
-            .find(|object| object.id.as_ref() == Some(&record.symbol))
+            .find(|object| object.fqdn.as_ref() == Some(&record.symbol))
             .expect("binding object");
         assert!(
             object
@@ -1052,7 +1052,7 @@ fn rust_shared_source_preserves_semantic_bindings_and_refuses_ambiguous_shorthan
         let object = augmented
             .objects
             .iter()
-            .find(|object| object.id.as_ref() == Some(&row.symbol))
+            .find(|object| object.fqdn.as_ref() == Some(&row.symbol))
             .expect("binding object");
         assert_eq!(object.container.as_ref(), Some(&first.symbol));
     }

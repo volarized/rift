@@ -5,7 +5,7 @@ use std::sync::Arc;
 use oxrdf::{BlankNode, Literal, NamedNode, Triple, vocab::rdf};
 use rift_error::RiftError;
 use rift_protocol::edge_read::QueryOccurrence;
-use rift_protocol::read::{EdgeKind, SourceUnitId, SourceUnitSpan, SymbolId, TextRange};
+use rift_protocol::read::{EdgeKind, SourceUnitId, SourceUnitSpan, SymbolFqdn, TextRange};
 
 use super::{GraphDatasetBuilder, GraphFact, TripleWriter, content_blank_node};
 use crate::flow::{FlowPath, FlowResult};
@@ -23,7 +23,7 @@ pub struct FlowCallSite {
 }
 
 /// Paths of call edges and original call sites from one ranked retrieval.
-pub type QueryFlows = FlowResult<Arc<SymbolId>, FlowCallSite>;
+pub type QueryFlows = FlowResult<Arc<SymbolFqdn>, FlowCallSite>;
 
 impl GraphDatasetBuilder {
     /// Projects complete flow records into their service's named graph.
@@ -47,7 +47,7 @@ impl GraphDatasetBuilder {
 fn write_path(
     writer: &mut TripleWriter,
     flows: &QueryFlows,
-    path: &FlowPath<Arc<SymbolId>>,
+    path: &FlowPath<Arc<SymbolFqdn>>,
 ) -> Result<(), RiftError> {
     let parts: Vec<_> = std::iter::once("flow")
         .chain(path.steps.iter().map(|symbol| symbol.as_str()))
@@ -82,8 +82,8 @@ fn write_sites(
     writer: &mut TripleWriter,
     step: &BlankNode,
     flows: &QueryFlows,
-    caller: &Arc<SymbolId>,
-    target: &Arc<SymbolId>,
+    caller: &Arc<SymbolFqdn>,
+    target: &Arc<SymbolFqdn>,
 ) -> Result<(), RiftError> {
     let sites = flows.evidence(Arc::clone(caller), Arc::clone(target));
     for site in sites.into_iter().flatten() {

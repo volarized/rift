@@ -2,7 +2,7 @@ use rift_core::SourceUnitId;
 use rift_error::RiftError;
 
 use rift_protocol::{
-    identity::{SymbolIdentity, SymbolOwner},
+    identity::{SymbolFqdn, SymbolOwner},
     read::{
         FACETS_SOURCE_BYTES_MAX, FacetsEntry, FacetsParams, FacetsResult, Language, SymbolFacets,
         SyntaxElement,
@@ -52,9 +52,7 @@ impl GlobalClient {
                 )
                 .await;
             let raw = self.observed(raw).await?;
-            let parsed = self
-                .observed(response::facets(raw, &request.symbol))
-                .await?;
+            let parsed = self.observed(response::facets(raw, &request.fqdn)).await?;
             let page_items_max = usize::try_from(PAGE_LIMIT_MAX).unwrap_or(usize::MAX);
             let bounds = FacetsPageBounds {
                 facets_max: smaller_bound(capabilities.bounds.page_limit_max, page_items_max),
@@ -68,9 +66,9 @@ impl GlobalClient {
                     .value
                     .symbols
                     .iter()
-                    .zip(request.symbol.iter().zip(&symbols))
+                    .zip(request.fqdn.iter().zip(&symbols))
                     .all(|(entry, (id, symbol))| {
-                        entry.symbol() == id
+                        entry.fqdn() == id
                             && match entry {
                                 FacetsEntry::Read(facets) => {
                                     valid_result(request, symbol, facets, &bounds)
@@ -108,10 +106,10 @@ impl GlobalClient {
     ///
     /// Returns the request, response, and transport failures of [`Self::facets`].
     pub async fn symbol_facets(&self, request: &FacetsParams) -> Result<SymbolFacets, RiftError> {
-        let [_] = request.symbol.as_slice() else {
+        let [_] = request.fqdn.as_slice() else {
             return Err(failure::request_invalid(
                 "facets",
-                "symbol",
+                "fqdn",
                 "one read names one symbol",
             ));
         };
@@ -131,16 +129,16 @@ impl GlobalClient {
 /// The symbols `request` lists the facets of, in request order, once the request holds the
 /// one form the global API serves: package or runtime symbols, and no `revision` other than a
 /// release of each symbol's owner.
-fn validate_request(request: &FacetsParams) -> Result<Vec<SymbolIdentity>, RiftError> {
+fn validate_request(request: &FacetsParams) -> Result<Vec<SymbolFqdn>, RiftError> {
     let invalid =
         |field| failure::request_invalid("validate_request", field, "field failed validation");
     let identities = request
-        .symbol
+        .fqdn
         .iter()
         .map(|symbol| {
             crate::symbol::validate_release_selector(
                 symbol,
-                "symbol",
+                "fqdn",
                 request.registry.as_ref(),
                 request.revision.as_ref(),
             )
@@ -158,7 +156,7 @@ fn validate_request(request: &FacetsParams) -> Result<Vec<SymbolIdentity>, RiftE
 /// Validates the selected symbol, exact release, syntax element sources, page bounds and pagination.
 fn valid_result(
     request: &FacetsParams,
-    symbol: &SymbolIdentity,
+    symbol: &SymbolFqdn,
     result: &SymbolFacets,
     bounds: &FacetsPageBounds,
 ) -> bool {
@@ -191,7 +189,7 @@ fn valid_result(
                     && element.range.start >= root.range.start
                     && element.range.end <= root.range.end
                     && source_matches(root, element)
-                    && valid_syntax_element(element, owner, symbol.language())
+                    && valid_syntax_element(element, owner, &symbol.language())
                     && element.source.len() <= bounds.syntax_element_source_bytes_max
             })
     });

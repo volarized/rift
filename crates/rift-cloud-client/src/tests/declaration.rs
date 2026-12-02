@@ -35,7 +35,7 @@ fn position_json(line: u64) -> Value {
 /// One declaration and one definite absence, in request order.
 pub(super) fn declaration_response_json() -> Value {
     json!({"results":[
-        {"outcome":"found","position":position_json(3),"id":DECLARATION,"kind":"function","revision":RELEASE},
+        {"outcome":"found","position":position_json(3),"fqdn":DECLARATION,"kind":"function","revision":RELEASE},
         {"outcome":"missing","position":position_json(0)}
     ]})
 }
@@ -52,7 +52,7 @@ async fn test_fixture_declarations_answer_each_position_once() {
         .await
         .unwrap_or_else(|error| panic!("declarations: {error:?}"));
     assert!(matches!(&answer.results[..], [
-        DeclarationPositionResult::Found { position, id, kind, revision },
+        DeclarationPositionResult::Found { position, fqdn: id, kind, revision },
         DeclarationPositionResult::Missing { position: missing }
     ] if position.line == 3 && id.as_str() == DECLARATION && kind.0 == "function"
         && revision.to_string() == RELEASE
@@ -248,7 +248,7 @@ async fn test_declaration_responses_carry_a_well_formed_kind_exactly_beside_a_de
     let mut absent_kind = declaration_response_json();
     absent_kind["results"][1]["kind"] = json!("function");
     let mut malformed_id = declaration_response_json();
-    malformed_id["results"][0]["id"] = json!("rift://symbol/rust/src/first.rs/demo");
+    malformed_id["results"][0]["fqdn"] = json!("rift://symbol/rust/src/first.rs/demo");
     for value in [invalid_kind, missing_kind, absent_kind, malformed_id] {
         let (_server, client) =
             operation_client(OperationFixture::SourceDeclarations(value, StatusCode::OK)).await;

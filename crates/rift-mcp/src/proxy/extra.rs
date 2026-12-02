@@ -221,7 +221,7 @@ fn extra_profile_roots(project_root: &Path) -> Result<BTreeMap<String, PathBuf>,
 }
 
 /// The backend key of one extra project's profile, refused when its `local@project:name`
-/// scope exceeds the symbol identity byte bound.
+/// scope exceeds the symbol FQDN byte bound.
 fn checked_profile_key(project: &str, name: &str) -> Result<String, RiftError> {
     let owner = SymbolOwner::NamedProfileLocal {
         project: project.to_owned(),
@@ -232,7 +232,7 @@ fn checked_profile_key(project: &str, name: &str) -> Result<String, RiftError> {
         Err(_) => errors::core::configuration_invalid()
             .field("profiles")
             .name(super::identity::extra_profile_key(project, name))
-            .detail("extra project profile scope exceeds the symbol identity byte bound")
+            .detail("extra project profile scope exceeds the symbol FQDN byte bound")
             .fail(),
     }
 }

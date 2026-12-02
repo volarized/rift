@@ -6,7 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::read::{ProjectPath, SymbolId, TextRange};
+use rift_core::ProviderSymbolId;
+use rift_protocol::read::{ProjectPath, TextRange};
 use rift_syntax::SyntaxSymbol;
 
 use super::AnalyzedFile;
@@ -35,7 +36,7 @@ const CANDIDATES_MAX: usize = 3;
 /// declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StubForm {
-    identity: SymbolId,
+    identity: ProviderSymbolId,
     path: ProjectPath,
     range: TextRange,
 }
@@ -43,7 +44,7 @@ pub struct StubForm {
 impl StubForm {
     /// The identity the stub declaration carries in the semantic build.
     #[must_use]
-    pub const fn identity(&self) -> &SymbolId {
+    pub const fn identity(&self) -> &ProviderSymbolId {
         &self.identity
     }
 
@@ -221,7 +222,9 @@ impl ModulePair {
 }
 
 /// Each current established identity and its last implementation form in source order.
-fn bound_names(implementation: &AnalyzedFile) -> BTreeMap<&rift_core::SymbolId, &SyntaxSymbol> {
+fn bound_names(
+    implementation: &AnalyzedFile,
+) -> BTreeMap<&rift_protocol::identity::SymbolFqdn, &SyntaxSymbol> {
     implementation
         .file
         .syntax()
@@ -237,8 +240,11 @@ fn bound_names(implementation: &AnalyzedFile) -> BTreeMap<&rift_core::SymbolId, 
 }
 
 /// Stub forms grouped only by current established canonical identity.
-fn stub_forms_by_name(stub: &AnalyzedFile) -> BTreeMap<&rift_core::SymbolId, Vec<&SyntaxSymbol>> {
-    let mut forms: BTreeMap<&rift_core::SymbolId, Vec<&SyntaxSymbol>> = BTreeMap::new();
+fn stub_forms_by_name(
+    stub: &AnalyzedFile,
+) -> BTreeMap<&rift_protocol::identity::SymbolFqdn, Vec<&SyntaxSymbol>> {
+    let mut forms: BTreeMap<&rift_protocol::identity::SymbolFqdn, Vec<&SyntaxSymbol>> =
+        BTreeMap::new();
     for symbol in stub.file.syntax().symbols() {
         if let Some(identity) = stub.placement.logical_identity(&symbol.qualified_name) {
             forms.entry(identity).or_default().push(symbol);
@@ -260,11 +266,14 @@ fn stub_form(stub: &AnalyzedFile, form: &SyntaxSymbol) -> StubForm {
 }
 
 /// The provider address one declaration of `held` carries.
-fn identity_of(held: &AnalyzedFile, declaration: &SyntaxSymbol) -> SymbolId {
-    SymbolId(declaration.provider_address(
-        &held.file.syntax().language().identity_segment(),
-        held.placement.identity_path(),
-    ))
+fn identity_of(held: &AnalyzedFile, declaration: &SyntaxSymbol) -> ProviderSymbolId {
+    ProviderSymbolId::for_symbol(
+        &(declaration.provider_address(
+            &held.file.syntax().language().identity_segment(),
+            held.placement.identity_path(),
+        )),
+    )
+    .expect("syntax declaration has a provider address")
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use rift_error::{RiftError, errors};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::identity::{
-    Registry, SYMBOL_ID_BYTES_MAX, SymbolIdentity, SymbolOwner, parse_release_owner,
+    Registry, SYMBOL_FQDN_BYTES_MAX, SymbolFqdn, SymbolOwner, parse_release_owner,
 };
 use crate::read::RevisionId;
 
@@ -14,7 +14,7 @@ use crate::read::RevisionId;
 pub const REVISION_URI_PREFIX: &str = "rift://revision/";
 
 /// Longest revision IRI the wire accepts, in bytes.
-pub const REVISION_BYTES_MAX: usize = SYMBOL_ID_BYTES_MAX;
+pub const REVISION_BYTES_MAX: usize = SYMBOL_FQDN_BYTES_MAX;
 
 /// Structural wire pattern. The codec also validates release coordinates and canonical
 /// spelling.
@@ -202,7 +202,7 @@ impl Revision {
 
     /// Tests whether this revision answers a symbol address and an optional defining registry.
     #[must_use]
-    pub fn answers_for_symbol(&self, symbol: &SymbolIdentity, registry: Option<&Registry>) -> bool {
+    pub fn answers_for_symbol(&self, symbol: &SymbolFqdn, registry: Option<&Registry>) -> bool {
         match &self.0 {
             Point::Release(owner, _) => {
                 symbol.matches_owner(owner)

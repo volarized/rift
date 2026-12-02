@@ -74,7 +74,7 @@ pub(crate) struct StaticOccurrence {
     pub(crate) source_digest: FileDigest,
     pub(crate) callee_range: ByteRange,
     pub(crate) role: ReferenceRole,
-    pub(crate) edge_from: Option<rift_core::SymbolId>,
+    pub(crate) edge_from: Option<rift_protocol::identity::SymbolFqdn>,
     pub(crate) edge_kind: Option<rift_protocol::read::EdgeKind>,
 }
 
@@ -1065,12 +1065,12 @@ impl Target<'_> {
         Some(self.admitted_identity()?.path().as_components().to_vec())
     }
 
-    fn admitted_identity(self) -> Option<rift_protocol::identity::SymbolIdentity> {
+    fn admitted_identity(self) -> Option<rift_protocol::identity::SymbolFqdn> {
         let anchor = self
             .file
             .placement
             .logical_identity_for_symbol(self.symbol)?;
-        rift_protocol::identity::SymbolIdentity::parse(anchor.as_str()).ok()
+        rift_protocol::identity::SymbolFqdn::parse(anchor.as_str()).ok()
     }
 }
 
@@ -3639,7 +3639,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         callee_range: ByteRange,
         role: ReferenceRole,
-        target: rift_core::SymbolId,
+        target: rift_protocol::identity::SymbolFqdn,
     ) -> Option<ExternalOccurrence> {
         file.text(range)?;
         file.text(callee_range)?;

@@ -2,11 +2,10 @@ use super::RiftMcp;
 use super::read_failure;
 use crate::output::Json;
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult, SymbolEdges};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsParams, FlowsResult};
 use rift_protocol::mcp_symbol::{SymbolResult, SymbolSections, SymbolsParams, SymbolsResult};
-use rift_protocol::read::SymbolId;
 use rift_protocol::read::SymbolInclude;
 use rift_protocol::symbol_read::{
     ExactSymbolParams, ExactSymbolResult, ExactSymbolsParams, SymbolUnavailableReason,
@@ -27,13 +26,13 @@ impl RiftMcp {
         params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
         let sections = params.selection();
-        let several = params.id.as_slice().len() > 1;
+        let several = params.fqdn.as_slice().len() > 1;
         self.under_one_deadline(Box::pin(async {
-            let mut symbols: Vec<Option<SymbolResult>> = vec![None; params.id.as_slice().len()];
+            let mut symbols: Vec<Option<SymbolResult>> = vec![None; params.fqdn.as_slice().len()];
             let lists = self
                 .release_lists(
                     "symbols",
-                    &params.id,
+                    &params.fqdn,
                     params.registry.as_ref(),
                     params.revision.as_ref(),
                 )
@@ -42,7 +41,7 @@ impl RiftMcp {
                 let Some(lists) = &lists else { break };
                 let mut request =
                     ExactSymbolsParams::from(params.exact(&group.ids[0].1, &sections));
-                request.id = group.symbol_ids()?;
+                request.fqdn = group.symbol_fqdns()?;
                 request.registry.clone_from(&group.registry);
                 request.revision.clone_from(&group.revision);
                 // The history section cannot refuse an already established symbol.
@@ -68,7 +67,7 @@ impl RiftMcp {
                     Err(_) if several => {
                         for (position, id) in &group.ids {
                             symbols[*position] = Some(SymbolResult::Unavailable {
-                                id: id.clone(),
+                                fqdn: id.clone(),
                                 revision: None,
                                 reason: SymbolUnavailableReason::ReadFailed,
                                 warnings: Vec::new(),
@@ -78,7 +77,7 @@ impl RiftMcp {
                     Err(failure) => return Err(failure),
                 }
             }
-            for (slot, id) in symbols.iter_mut().zip(&params.id) {
+            for (slot, id) in symbols.iter_mut().zip(&params.fqdn) {
                 if slot.is_none() {
                     let read =
                         Box::pin(self.read_mcp_symbol(params.exact(id, &sections), &sections));
@@ -102,13 +101,13 @@ impl RiftMcp {
         &self,
         params: EdgesParams,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
-        let several = params.id.as_slice().len() > 1;
+        let several = params.fqdn.as_slice().len() > 1;
         self.under_one_deadline(Box::pin(async {
-            let mut symbols: Vec<Option<SymbolEdges>> = vec![None; params.id.as_slice().len()];
+            let mut symbols: Vec<Option<SymbolEdges>> = vec![None; params.fqdn.as_slice().len()];
             let lists = self
                 .release_lists(
                     "edges",
-                    &params.id,
+                    &params.fqdn,
                     params.registry.as_ref(),
                     params.revision.as_ref(),
                 )
@@ -132,7 +131,7 @@ impl RiftMcp {
                     Err(failure) => return Err(failure),
                 }
             }
-            for (slot, id) in symbols.iter_mut().zip(&params.id) {
+            for (slot, id) in symbols.iter_mut().zip(&params.fqdn) {
                 if slot.is_none() {
                     *slot = Some(Box::pin(self.symbol_edges(&params, id)).await?);
                 }
@@ -144,24 +143,24 @@ impl RiftMcp {
         .await
     }
 
-    /// Groups the package and runtime symbols of `ids` by the release each reads: the
+    /// Groups the package and runtime symbols of `fqdns` by the release each reads: the
     /// registry and revision the request names, else those the workspace pins. `None` when
-    /// `ids` names no package or runtime symbol.
+    /// `fqdns` names no package or runtime symbol.
     pub(in crate::server) async fn release_lists(
         &self,
         operation: &'static str,
-        ids: &rift_protocol::symbol_read::SymbolIds,
+        fqdns: &rift_protocol::symbol_read::SymbolFqdns,
         registry: Option<&rift_protocol::identity::Registry>,
         revision: Option<&rift_protocol::revision::Revision>,
     ) -> Result<Option<ReleaseLists>, super::ToolFailure> {
         let mut owners = Vec::new();
-        for (position, id) in ids.iter().enumerate() {
-            let identity = SymbolIdentity::parse(id.as_str()).map_err(read_failure)?;
+        for (position, fqdn) in fqdns.iter().enumerate() {
+            let owner = fqdn.owner();
             if matches!(
-                identity.owner(),
+                owner,
                 SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
             ) {
-                owners.push((position, id.clone(), identity.owner().clone()));
+                owners.push((position, fqdn.clone(), owner));
             }
         }
         if owners.is_empty() {
@@ -212,7 +211,7 @@ impl RiftMcp {
     async fn symbol_edges(
         &self,
         params: &EdgesParams,
-        id: &SymbolId,
+        id: &SymbolFqdn,
     ) -> Result<SymbolEdges, super::ToolFailure> {
         let revision = params.revision.clone();
         let git = revision
@@ -241,8 +240,8 @@ impl RiftMcp {
                     .error(),
             ));
         }
-        let from = SymbolIdentity::parse(params.from.as_str()).map_err(read_failure)?;
-        let to = SymbolIdentity::parse(params.to.as_str()).map_err(read_failure)?;
+        let from = SymbolFqdn::parse(params.from.as_str()).map_err(read_failure)?;
+        let to = SymbolFqdn::parse(params.to.as_str()).map_err(read_failure)?;
         if from.owner() != to.owner() {
             return Err(read_failure(
                 errors::server::read_invalid()
@@ -269,7 +268,7 @@ impl RiftMcp {
         select_package_release(
             &configuration.registries,
             resolved.published.reads.dependency_context(),
-            from.owner(),
+            &from.owner(),
             &mut params.registry,
             &mut params.revision,
         );
@@ -330,15 +329,15 @@ impl RiftMcp {
         let lists = self
             .release_lists(
                 "facets",
-                &params.symbol,
+                &params.fqdn,
                 params.registry.as_ref(),
                 params.revision.as_ref(),
             )
             .await?;
-        let (Some(lists), [_]) = (lists, params.symbol.as_slice()) else {
+        let (Some(lists), [_]) = (lists, params.fqdn.as_slice()) else {
             return Err(read_failure(
                 errors::server::read_invalid()
-                    .field("symbol")
+                    .field("fqdn")
                     .violation("one read names one package or runtime symbol")
                     .error(),
             ));
@@ -370,21 +369,21 @@ pub(in crate::server) struct ReleaseLists {
 pub(in crate::server) struct ReleaseGroup {
     pub(in crate::server) registry: Option<rift_protocol::identity::Registry>,
     pub(in crate::server) revision: Option<rift_protocol::revision::Revision>,
-    pub(in crate::server) ids: Vec<(usize, SymbolId)>,
+    pub(in crate::server) ids: Vec<(usize, SymbolFqdn)>,
 }
 
 impl ReleaseGroup {
     /// The symbols of this group as one request's selector.
-    pub(in crate::server) fn symbol_ids(
+    pub(in crate::server) fn symbol_fqdns(
         &self,
-    ) -> Result<rift_protocol::symbol_read::SymbolIds, super::ToolFailure> {
-        rift_protocol::symbol_read::SymbolIds::new(
+    ) -> Result<rift_protocol::symbol_read::SymbolFqdns, super::ToolFailure> {
+        rift_protocol::symbol_read::SymbolFqdns::new(
             self.ids.iter().map(|(_, id)| id.clone()).collect(),
         )
         .map_err(|violation| {
             read_failure(
                 errors::server::read_invalid()
-                    .field("id")
+                    .field("fqdn")
                     .violation(violation.to_string())
                     .error(),
             )
@@ -400,7 +399,7 @@ async fn release_group_edges(
     group: &ReleaseGroup,
 ) -> Result<Vec<SymbolEdges>, super::ToolFailure> {
     let exact = ExactSymbolsParams {
-        id: group.symbol_ids()?,
+        fqdn: group.symbol_fqdns()?,
         registry: group.registry.clone(),
         include: SymbolInclude::default(),
         revision: group.revision.clone(),
@@ -420,7 +419,7 @@ async fn release_group_edges(
             }
             ExactSymbolResult::Missing { revision, .. } => {
                 entries[index] = Some(SymbolEdges::Missing {
-                    id: id.clone(),
+                    fqdn: id.clone(),
                     revision,
                     warnings: Vec::new(),
                 });
@@ -429,7 +428,7 @@ async fn release_group_edges(
                 revision, reason, ..
             } => {
                 entries[index] = Some(SymbolEdges::Unavailable {
-                    id: id.clone(),
+                    fqdn: id.clone(),
                     revision,
                     reason,
                     warnings: Vec::new(),
@@ -438,7 +437,7 @@ async fn release_group_edges(
         }
     }
     for (revision, members) in found {
-        let ids = rift_protocol::symbol_read::SymbolIds::new(
+        let ids = rift_protocol::symbol_read::SymbolFqdns::new(
             members
                 .iter()
                 .map(|index| group.ids[*index].1.clone())
@@ -447,7 +446,7 @@ async fn release_group_edges(
         .map_err(|violation| {
             read_failure(
                 errors::server::read_invalid()
-                    .field("id")
+                    .field("fqdn")
                     .violation(violation.to_string())
                     .error(),
             )
@@ -463,13 +462,13 @@ async fn release_group_edges(
             let id = group.ids[index].1.clone();
             entries[index] = Some(match &edges {
                 Some(edges) => SymbolEdges::Found {
-                    id,
+                    fqdn: id,
                     revision: revision.clone(),
                     edges: edges[position].clone(),
                     warnings: Vec::new(),
                 },
                 None => SymbolEdges::Unavailable {
-                    id,
+                    fqdn: id,
                     revision: Some(revision.clone()),
                     reason: SymbolUnavailableReason::ReadFailed,
                     warnings: Vec::new(),
@@ -490,7 +489,7 @@ pub(in crate::server) async fn release_group_facets(
     use rift_protocol::mcp_facets::{FacetsEntry, FacetsResult};
 
     let mut request = params.clone();
-    request.symbol = group.symbol_ids()?;
+    request.fqdn = group.symbol_fqdns()?;
     request.registry.clone_from(&group.registry);
     request.revision.clone_from(&group.revision);
     let answer = within_deadline(
@@ -585,7 +584,7 @@ mod tests {
         use rift_protocol::configuration::RegistryConfiguration;
         use rift_protocol::identity::Registry;
 
-        let package = SymbolIdentity::parse("rift://symbol/npm/example/typescript/example#parse")?;
+        let package = SymbolFqdn::parse("rift://symbol/npm/example/typescript/example#parse")?;
         let context = rift_dependency::DependencyContext::default();
         let configured = Registry::parse("registry.example/team")?;
         let explicit = Registry::parse("npmjs.org")?;
@@ -598,7 +597,7 @@ mod tests {
             select_package_release(
                 &defaults,
                 &context,
-                package.owner(),
+                &package.owner(),
                 &mut registry,
                 &mut revision,
             );
@@ -624,7 +623,7 @@ mod tests {
 
     fn request() -> TestResult<SymbolsParams> {
         Ok(serde_json::from_value(json!({
-            "id": "rift://symbol/local/typescript/@file/index.ts#known",
+            "fqdn": "rift://symbol/local/typescript/@file/index.ts#known",
             "exclude": ["documentation"]
         }))?)
     }
@@ -652,7 +651,7 @@ mod tests {
         assert!(current.stale.is_none());
         assert!(current.published.preparation.is_none());
         let params = request()?;
-        let [identity] = params.id.as_slice() else {
+        let [identity] = params.fqdn.as_slice() else {
             return Err("the request names one id".into());
         };
         let identity = identity.clone();
@@ -723,18 +722,18 @@ mod tests {
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let refused = serde_json::from_value::<SymbolsParams>(json!({
-            "id": request()?.id, "include": ["edges"]
+            "fqdn": request()?.fqdn, "include": ["edges"]
         }));
         assert!(refused.is_err(), "the symbol read names no edges section");
-        let params: EdgesParams = serde_json::from_value(json!({"id": request()?.id}))?;
+        let params: EdgesParams = serde_json::from_value(json!({"fqdn": request()?.fqdn}))?;
         let Json(mut answer) = server.read_edges(params).await?;
         let entry = answer.symbols.remove(0);
         assert!(answer.symbols.is_empty());
-        assert_eq!(entry.id(), &request()?.id.as_slice()[0]);
+        assert_eq!(entry.fqdn(), &request()?.fqdn.as_slice()[0]);
         assert!(matches!(entry, SymbolEdges::Found { .. }), "{entry:#?}");
         let edges = entry.edges();
-        let absent = format!("{}_absent", request()?.id.as_slice()[0].as_str());
-        let params: EdgesParams = serde_json::from_value(json!({"id": absent}))?;
+        let absent = format!("{}_absent", request()?.fqdn.as_slice()[0].as_str());
+        let params: EdgesParams = serde_json::from_value(json!({"fqdn": absent}))?;
         let Json(missing) = server.read_edges(params).await?;
         assert!(
             matches!(missing.symbols.as_slice(), [SymbolEdges::Missing { .. }]),
@@ -757,7 +756,7 @@ mod tests {
 
         let facets = server
             .read_symbol_facets(rift_protocol::read::FacetsParams::of(
-                request()?.id.as_slice()[0].clone(),
+                request()?.fqdn.as_slice()[0].clone(),
             ))
             .await?
             .0;
@@ -791,12 +790,12 @@ mod tests {
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let id = |name: &str| format!("rift://symbol/local/typescript/@file/index.ts#{name}");
         let one: rift_protocol::read::FacetsParams =
-            serde_json::from_value(json!({"symbol": id("load")}))?;
+            serde_json::from_value(json!({"fqdn": id("load")}))?;
         let listed: rift_protocol::read::FacetsParams =
-            serde_json::from_value(json!({"symbol": [id("load")]}))?;
+            serde_json::from_value(json!({"fqdn": [id("load")]}))?;
         assert_eq!(one, listed);
         let params: rift_protocol::read::FacetsParams =
-            serde_json::from_value(json!({"symbol": [id("load"), id("absent"), id("parse")]}))?;
+            serde_json::from_value(json!({"fqdn": [id("load"), id("absent"), id("parse")]}))?;
         let Json(answer) = server
             .facets(crate::parameters::Parameters(params))
             .await
@@ -804,7 +803,7 @@ mod tests {
         let symbols = answer
             .symbols
             .iter()
-            .map(|entry| entry.symbol().as_str().to_owned())
+            .map(|entry| entry.fqdn().as_str().to_owned())
             .collect::<Vec<_>>();
         assert_eq!(symbols, [id("load"), id("absent"), id("parse")]);
         assert!(matches!(
@@ -864,7 +863,7 @@ mod tests {
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let params = serde_json::from_value(json!({
-            "id": request()?.id, "revision": "rift://revision/git/HEAD"
+            "fqdn": request()?.fqdn, "revision": "rift://revision/git/HEAD"
         }))?;
         let SymbolResult::Found(found) = read_one(&server, params).await? else {
             return Err("the committed function is found".into());

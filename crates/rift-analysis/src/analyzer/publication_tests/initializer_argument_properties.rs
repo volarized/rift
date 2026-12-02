@@ -74,7 +74,7 @@ fn assigned_immediate_javascript_initializers_keep_separate_call_array_propertie
                 })
                 .expect("exact physical property");
             assert!(graph.objects.iter().any(|object| {
-                object.id.as_ref() == Some(&row.symbol)
+                object.fqdn.as_ref() == Some(&row.symbol)
                     && object.container.as_ref() == Some(&owner.symbol)
             }));
             distinct.push(&row.symbol);

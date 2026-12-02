@@ -88,10 +88,10 @@ impl Saved {
             .logical_identity_for_symbol(target.symbol)
             .expect("same syntax, placement, and previously admitted symbol");
         if self.path_start == u16::MAX {
-            return rift_protocol::identity::SymbolIdentity::parse(identity.as_str())
+            return rift_protocol::identity::SymbolFqdn::parse(identity.as_str())
                 .expect("previously checked identity")
                 .qualified_path()
-                .to_vec();
+                .clone();
         }
         identity.as_str()[usize::from(self.path_start)..]
             .split(PATH_DELIMITERS)
@@ -239,11 +239,10 @@ impl<'source> Namespaces<'source> {
                 let Some(id) = file.document.placement.logical_identity_for_symbol(symbol) else {
                     continue;
                 };
-                let Ok(identity) = rift_protocol::identity::SymbolIdentity::parse(id.as_str())
-                else {
+                let Ok(identity) = rift_protocol::identity::SymbolFqdn::parse(id.as_str()) else {
                     continue;
                 };
-                let path = identity.qualified_path().to_vec();
+                let path = identity.qualified_path().clone();
                 let Some(emission) = Self::select(file, target, work) else {
                     continue;
                 };

@@ -2,7 +2,7 @@ use super::*;
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
-use rift_protocol::read::{SymbolId, SymbolInclude};
+use rift_protocol::read::{SymbolFqdn, SymbolInclude};
 use rift_protocol::revision::Revision;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -44,7 +44,7 @@ fn build(directory: &std::path::Path) -> TestResult<ReadService> {
     )?)
 }
 
-fn open_identity(service: &ReadService) -> TestResult<SymbolId> {
+fn open_identity(service: &ReadService) -> TestResult<SymbolFqdn> {
     let matched = service.index.symbols("open", 1)?[0];
     let identity = service
         .index
@@ -53,12 +53,12 @@ fn open_identity(service: &ReadService) -> TestResult<SymbolId> {
         .ok_or("canonical identity")?
         .as_str()
         .to_owned();
-    Ok(SymbolId(identity))
+    Ok(SymbolFqdn::parse(&(identity)).expect("canonical symbol FQDN"))
 }
 
-fn request(id: SymbolId) -> ExactSymbolParams {
+fn request(id: SymbolFqdn) -> ExactSymbolParams {
     ExactSymbolParams {
-        id,
+        fqdn: id,
         registry: None,
         include: SymbolInclude {
             documentation: true,
@@ -76,8 +76,8 @@ fn current_singleton_reads_its_revision_without_initializing_the_directory() -> 
     let path = directory.path().join("index.ts");
     std::fs::write(&path, "export function known(x: number) { return x; }\n")?;
     let held = build(directory.path())?;
-    let id = SymbolId::parse("rift://symbol/local/typescript/@file/index.ts#known")?;
-    let key = rift_core::SymbolId::new(id.as_str())?;
+    let id = SymbolFqdn::parse("rift://symbol/local/typescript/@file/index.ts#known")?;
+    let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
     let mut params = request(id);
     params.include = SymbolInclude::default();
 
@@ -131,10 +131,11 @@ fn singleton_facets_match_the_full_declaration_directory() -> TestResult {
     "#;
     std::fs::write(&path, source)?;
     let reads = build(directory.path())?;
-    let id = SymbolId::parse("rift://symbol/local/typescript/@file/index.ts#known")?;
-    let key = rift_core::SymbolId::new(id.as_str())?;
-    let property =
-        rift_core::SymbolId::new("rift://symbol/local/typescript/@file/index.ts#recursive")?;
+    let id = SymbolFqdn::parse("rift://symbol/local/typescript/@file/index.ts#known")?;
+    let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
+    let property = rift_protocol::identity::SymbolFqdn::parse(
+        "rift://symbol/local/typescript/@file/index.ts#recursive",
+    )?;
     assert!(
         reads
             .index
@@ -147,7 +148,7 @@ fn singleton_facets_match_the_full_declaration_directory() -> TestResult {
     );
     assert!(reads.index.exact_relative_singleton(&property).is_none());
     let mut params = rift_protocol::read::FacetsParams {
-        symbol: rift_protocol::symbol_read::SymbolIds::one(id),
+        fqdn: rift_protocol::symbol_read::SymbolFqdns::one(id),
         registry: None,
         revision: None,
         page: 1,
@@ -186,8 +187,8 @@ fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identi
         directory.path().join("guide.md"),
         "Use [known](rift://symbol/local/typescript/@file/index.ts#known).\n",
     )?;
-    let id = SymbolId::parse("rift://symbol/local/typescript/@file/index.ts#known")?;
-    let key = rift_core::SymbolId::new(id.as_str())?;
+    let id = SymbolFqdn::parse("rift://symbol/local/typescript/@file/index.ts#known")?;
+    let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
 
     let with_docs = build(directory.path())?;
     let mut params = request(id.clone());
@@ -222,7 +223,7 @@ fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identi
     assert!(continued.index.exact_relative_singleton(&key).is_none());
 
     let unavailable = build(directory.path())?;
-    params.id = SymbolId::parse("rift://symbol/local/typescript/@file/unavailable.ts#unknown")?;
+    params.fqdn = SymbolFqdn::parse("rift://symbol/local/typescript/@file/unavailable.ts#unknown")?;
     params.page = 1;
     assert!(matches!(
         unavailable.exact_current_symbol(&params)?,
@@ -355,7 +356,7 @@ fn a_miss_needs_complete_identity_coverage() -> TestResult {
     for metadata in [true, false] {
         let directory = tempfile::tempdir()?;
         let service = service(directory.path(), metadata)?;
-        let params = request(SymbolId::parse(
+        let params = request(SymbolFqdn::parse(
             "rift://symbol/local/javascript/beacon#missing",
         )?);
         let result = service.exact_symbol(&params, true)?;
@@ -410,7 +411,10 @@ fn a_symbol_past_the_public_name_bound_answers_unavailable_with_its_warning() ->
         .ok_or("the long declaration has an established identity")?
         .as_str()
         .to_owned();
-    let answer = service.exact_symbol(&request(SymbolId(identity)), true)?;
+    let answer = service.exact_symbol(
+        &request(SymbolFqdn::parse(&(identity)).expect("canonical symbol FQDN")),
+        true,
+    )?;
     let ExactSymbolResult::Unavailable {
         reason, warnings, ..
     } = answer
@@ -456,7 +460,7 @@ fn rust_package(directory: &std::path::Path, library: &str) -> TestResult {
 }
 
 fn rust_miss(service: &ReadService) -> TestResult<ExactSymbolResult> {
-    let params = request(SymbolId::parse(
+    let params = request(SymbolFqdn::parse(
         "rift://symbol/local/rust/beacon/config#load_confg",
     )?);
     Ok(service.exact_symbol(&params, true)?)
@@ -479,7 +483,7 @@ fn a_rust_miss_beside_binary_targets_answers_missing_with_alternatives() -> Test
         symbol_not_found
             .alternatives
             .iter()
-            .any(|alternative| alternative.id.as_str()
+            .any(|alternative| alternative.fqdn.as_str()
                 == "rift://symbol/local/rust/beacon/config#load_config"),
         "{symbol_not_found:?}"
     );
@@ -562,7 +566,7 @@ fn a_module_a_library_and_a_binary_share_keeps_its_library_identity() -> TestRes
         "mod cli;\nmod config;\n\nfn main() {}\n",
     )?;
     let service = build(directory.path())?;
-    let params = request(SymbolId::parse(
+    let params = request(SymbolFqdn::parse(
         "rift://symbol/local/rust/beacon/config#load_config",
     )?);
     assert!(matches!(

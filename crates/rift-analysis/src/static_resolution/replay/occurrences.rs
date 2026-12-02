@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use get_size2::{GetSize, GetSizeTracker};
 use rift_core::{
-    ContributionReference, DeclarationBinding, FileDigest, ReferenceRole, SourceRange,
-    SourceUnitId, SymbolId,
+    ContributionReference, DeclarationBinding, FileDigest, ReferenceRole, SourceRange, SourceUnitId,
 };
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::EdgeKind;
 use rift_provider::NormalizedTarget;
 use rift_syntax::ByteRange;
@@ -36,7 +36,7 @@ struct Occurrence {
     target: u32,
     role: ReferenceRole,
     #[serde(with = "super::codec::optional_symbol")]
-    edge_from: Option<SymbolId>,
+    edge_from: Option<SymbolFqdn>,
     edge_kind: Option<EdgeKind>,
 }
 
@@ -64,7 +64,7 @@ impl Occurrence {
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum TargetIdentity<'a> {
-    Symbol(&'a SymbolId),
+    Symbol(&'a SymbolFqdn),
     Contribution(&'a ContributionReference),
 }
 
@@ -293,8 +293,9 @@ mod tests {
 
     use rift_core::{
         ContributionReference, DeclarationBinding, FileDigest, ProjectPath, ProviderId,
-        ProviderSymbolId, ReferenceRole, SourceRange, SourceUnitId, SymbolId,
+        ProviderSymbolId, ReferenceRole, SourceRange, SourceUnitId,
     };
+    use rift_protocol::identity::SymbolFqdn;
     use rift_provider::NormalizedTarget;
     use rift_syntax::ByteRange;
 
@@ -308,7 +309,8 @@ mod tests {
         let digest = FileDigest::of(source.as_bytes());
         let source_range = SourceRange::new(0, 1).expect("source range");
         let identity = NormalizedTarget::Symbol(
-            SymbolId::new("rift://symbol/local/typescript/@file/entry.ts#leaf").expect("symbol id"),
+            SymbolFqdn::parse("rift://symbol/local/typescript/@file/entry.ts#leaf")
+                .expect("symbol FQDN"),
         );
         let binding = DeclarationBinding::new(unit.clone(), source_range);
         let other = DeclarationBinding::new(

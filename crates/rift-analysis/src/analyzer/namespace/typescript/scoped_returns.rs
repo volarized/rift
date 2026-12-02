@@ -2,22 +2,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::SymbolId;
-use rift_protocol::{identity::SymbolIdentity, read::SymbolKind};
+use rift_protocol::{identity::SymbolFqdn, read::SymbolKind};
 use rift_syntax::{ByteRange, ScopedIdentityAnchors, StaticFacts, SyntaxSymbol};
 
 use super::{SelectedFile, binding_name};
 
 struct ReturnedOwner<'source> {
     declaration: &'source SyntaxSymbol,
-    identity: SymbolIdentity,
+    identity: SymbolFqdn,
     nested: bool,
 }
 
 /// Gives each returned key the identity of its already placed private function.
 pub(super) fn place(
     file: &SelectedFile<'_>,
-    anchors: &BTreeMap<String, SymbolId>,
+    anchors: &BTreeMap<String, SymbolFqdn>,
     scoped: &mut ScopedIdentityAnchors,
 ) {
     if file.syntax.language().name != "javascript"
@@ -72,11 +71,12 @@ pub(super) fn place(
             continue;
         }
         let identity = &owner.identity;
-        let Ok(identity) = identity.with_path(identity.path().clone().child(property.name.clone()))
+        let Ok(identity) =
+            identity.with_path(&identity.path().clone().child(property.name.clone()))
         else {
             continue;
         };
-        let Ok(id) = SymbolId::new(identity.wire_identity()) else {
+        let Ok(id) = SymbolFqdn::parse(identity.as_str()) else {
             continue;
         };
         if !occupied.insert(id.clone()) {
@@ -133,7 +133,7 @@ fn checked_returns<'source>(
             if !symbol.item_range.encloses(body) {
                 return None;
             }
-            let identity = SymbolIdentity::parse(id.as_str()).ok()?;
+            let identity = SymbolFqdn::parse(id.as_str()).ok()?;
             Some((
                 body,
                 ReturnedOwner {

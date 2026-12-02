@@ -84,7 +84,7 @@ fn retained_refused_heading_keeps_source_inventory_complete() {
         .iter()
         .find(|object| object.name == refused.name)
         .expect("original refused heading retained");
-    assert!(object.id.is_none());
+    assert!(object.fqdn.is_none());
     assert!(publication.coverage[0].inventory_complete);
     assert!(!publication.coverage[0].identity_complete);
     assert!(!publication.coverage[0].applicability_complete);
@@ -248,7 +248,9 @@ fn checked_typescript_variance_completes_package_identities_and_preserves_edges(
     assert_eq!(publication.declarations.len(), 12);
     let stored = |from: &str, kind, to: &str| {
         publication.edges.iter().find(|edge| {
-            edge.from.0.ends_with(from) && edge.kinds.contains(&kind) && edge.to.0.ends_with(to)
+            edge.from.as_str().to_owned().ends_with(from)
+                && edge.kinds.contains(&kind)
+                && edge.to.as_str().to_owned().ends_with(to)
         })
     };
     for (from, kind, to, text) in [

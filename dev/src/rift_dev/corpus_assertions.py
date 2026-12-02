@@ -66,7 +66,7 @@ INDEX_PUBLISHED = "index snapshot published"
 
 
 def map_paths(answer: JsonObject) -> set[str]:
-    """Read exact paths from the map's named fields and escaped symbol identities."""
+    """Read exact paths from the map's named fields and escaped symbol FQDNs."""
     string_value(answer.get("revision"), "map revision")
     found = {
         string_value(value, "map documentation path")
@@ -94,9 +94,9 @@ def map_paths(answer: JsonObject) -> set[str]:
         for value in array_value(answer.get("hubs", []), "map hubs")
     )
     for value in symbols:
-        identity = string_value(value, "map symbol identity")
+        identity = string_value(value, "map symbol FQDN")
         prefix = "rift://symbol/"
-        require(identity.startswith(prefix), f"invalid map symbol identity: {identity}")
+        require(identity.startswith(prefix), f"invalid map symbol FQDN: {identity}")
         language, separator, tail = identity.removeprefix(prefix).partition("/")
         require(
             bool(language and separator), f"map symbol lost its language: {identity}"
@@ -115,7 +115,7 @@ def map_paths(answer: JsonObject) -> set[str]:
 
 
 def symbol_pool(candidates: list[JsonObject]) -> dict[str, JsonObject]:
-    """Keep established symbol identities for exact reads without minting raw IDs."""
+    """Keep established symbol FQDNs for exact reads without minting raw IDs."""
     require(len(candidates) <= SYMBOL_POOL_MAX, "symbol pool exceeded 4000 hits")
     identities: dict[str, JsonObject] = {}
     for candidate in candidates:

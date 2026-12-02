@@ -2,14 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::{SourceKind, SourceUnitId as CoreSourceUnitId, SymbolId as CoreSymbolId};
+use rift_core::{SourceKind, SourceUnitId as CoreSourceUnitId};
 
 use crate::{Edge, WorkspaceSemantics};
 use rift_error::RiftError;
 use rift_protocol::{
-    identity::{SymbolIdentity, SymbolOwner},
+    identity::{SymbolFqdn, SymbolOwner},
     index::{PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageSourceUnit, PackageSymbol},
-    read::{Digest, EdgeKind, SymbolId, SymbolKind, TextRange},
+    read::{Digest, EdgeKind, SymbolKind, TextRange},
 };
 use rift_provider::AssembledSymbol;
 
@@ -218,7 +218,7 @@ impl Records {
             .objects
             .iter()
             .filter(|object| object.kinds.contains(&SymbolKind::Module))
-            .filter_map(|object| object.id.as_ref())
+            .filter_map(|object| object.fqdn.as_ref())
             .collect::<BTreeSet<_>>();
         let units = self
             .units
@@ -365,8 +365,8 @@ impl Records {
             .objects
             .iter()
             .filter(|row| row.kinds.contains(&SymbolKind::Type))
-            .filter_map(|row| row.id.as_ref())
-            .map(SymbolId::as_str)
+            .filter_map(|row| row.fqdn.as_ref())
+            .map(SymbolFqdn::as_str)
             .collect::<BTreeSet<_>>();
         for edge in references {
             let from = edge.from().as_str();
@@ -411,7 +411,7 @@ impl Records {
             .objects
             .iter()
             .filter(|object| object.kinds.contains(&SymbolKind::Module))
-            .filter_map(|object| object.id.as_ref())
+            .filter_map(|object| object.fqdn.as_ref())
             .collect::<BTreeSet<_>>();
         let mut complete = BTreeMap::new();
         for row in &self.declarations {
@@ -594,7 +594,7 @@ impl Records {
             .objects
             .iter()
             .filter(|object| object.kinds.contains(&SymbolKind::Module))
-            .filter_map(|object| object.id.as_ref())
+            .filter_map(|object| object.fqdn.as_ref())
             .collect::<BTreeSet<_>>();
         let declared = self
             .declarations
@@ -609,8 +609,8 @@ impl Records {
         let objects = self
             .objects
             .iter()
-            .filter_map(|object| object.id.as_ref())
-            .map(SymbolId::as_str)
+            .filter_map(|object| object.fqdn.as_ref())
+            .map(SymbolFqdn::as_str)
             .collect::<BTreeSet<_>>();
         for edge in references {
             let unit = edge.occurrence().unit().to_string();
@@ -685,7 +685,7 @@ impl Records {
             .objects
             .iter()
             .enumerate()
-            .filter_map(|(position, row)| Some((row.id.as_ref()?.0.clone(), position)))
+            .filter_map(|(position, row)| Some((row.fqdn.as_ref()?.as_str().to_owned(), position)))
             .collect::<BTreeMap<_, _>>();
         let declaration_limit = declaration_limit.min(bound(self.publication.symbols));
         let checked = modules
@@ -696,18 +696,14 @@ impl Records {
             .filter(|(_, (_, existing))| *existing)
             .chain(checked.filter(|(_, (_, existing))| !*existing));
         for (module, (file, _)) in modules {
-            let Ok(identity) = SymbolIdentity::parse(module.as_str()) else {
-                continue;
-            };
-            if !identity.path().declarations().is_empty() {
+            if !module.path().declarations().is_empty() {
                 continue;
             }
-            let name = identity.path().specifier();
+            let name = module.path().specifier();
             let language = file.file.syntax().language();
-            let id = SymbolId(module.as_str().to_owned());
-            if !identity.matches_owner(owner)
-                || identity.language() != language
-                || declared.contains(&id)
+            if !module.matches_owner(owner)
+                || module.language() != *language
+                || declared.contains(module)
             {
                 continue;
             }
@@ -750,7 +746,7 @@ impl Records {
             let origin = AssembledSymbol::wire_origin(file.placement.origin());
             self.objects[position].origin = origin.clone();
             let mut declaration = PackageSymbol {
-                symbol: id,
+                symbol: module.clone(),
                 origin,
                 unit: wire_unit(file.placement.unit()),
                 range: TextRange {
@@ -785,8 +781,7 @@ impl Records {
     }
 }
 
-type FileModuleCandidates<'file> =
-    BTreeMap<&'file CoreSymbolId, Option<(&'file AnalyzedFile, bool)>>;
+type FileModuleCandidates<'file> = BTreeMap<&'file SymbolFqdn, Option<(&'file AnalyzedFile, bool)>>;
 
 fn commonjs_expression_entries<'file>(
     owner: &SymbolOwner,
@@ -816,11 +811,9 @@ fn commonjs_expression_entries<'file>(
             && matches!(path.rsplit_once('.'), Some((_, "js")))
             && syntax.declaration_syntax_complete()
             && complete.contains(file.placement.unit().to_string().as_str())
-            && SymbolIdentity::parse(module.as_str()).is_ok_and(|identity| {
-                identity.matches_owner(owner)
-                    && identity.path().declarations().is_empty()
-                    && identity.path().specifier() == *name
-            })
+            && module.matches_owner(owner)
+            && module.path().declarations().is_empty()
+            && module.path().specifier() == *name
             && syntax.static_facts().is_some_and(|facts| {
                 facts.has_commonjs_expression_export() && !facts.has_javascript_module_syntax()
             });
@@ -874,11 +867,9 @@ fn checked_relative_require_sources<'file, 'edge>(
             && syntax.declaration_syntax_complete()
             && (existing.is_none() || source_complete)
             && complete.contains(physical.as_str())
-            && SymbolIdentity::parse(module.as_str()).is_ok_and(|identity| {
-                identity.matches_owner(owner)
-                    && identity.path().declarations().is_empty()
-                    && identity.path().specifier() == format!("{name}/{path}")
-            });
+            && module.matches_owner(owner)
+            && module.path().declarations().is_empty()
+            && module.path().specifier() == format!("{name}/{path}");
         let mut loads = BTreeMap::<_, Option<&Edge>>::new();
         if complete_source {
             let ranges = written_relative_require_ranges(file);

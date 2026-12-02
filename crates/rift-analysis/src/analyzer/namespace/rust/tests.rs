@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use rift_core::{ContributionOrigin, ProjectPath};
 use rift_protocol::{
-    identity::{SymbolIdentity, SymbolOwner},
+    identity::{SymbolFqdn, SymbolOwner},
     read::{PackageIdentity, SourceKind, SourceLocation},
 };
 use rift_syntax::{RustSyntaxProvider, SyntaxProvider, SyntaxSource};
@@ -23,7 +23,7 @@ fn anchors(
     metadata: &[(&str, &str)],
     path: &str,
     source: &str,
-) -> BTreeMap<String, rift_core::SymbolId> {
+) -> BTreeMap<String, rift_protocol::identity::SymbolFqdn> {
     anchors_with_qualified_name(metadata, path, source, None)
 }
 
@@ -32,7 +32,7 @@ fn anchors_with_qualified_name(
     path: &str,
     source: &str,
     qualified_name: Option<&str>,
-) -> BTreeMap<String, rift_core::SymbolId> {
+) -> BTreeMap<String, rift_protocol::identity::SymbolFqdn> {
     selected_anchors(metadata, &[(path, source)], qualified_name, false)
         .remove(path)
         .map(std::sync::Arc::unwrap_or_clone)
@@ -305,8 +305,7 @@ fn unicode_source_names_keep_distinct_identities_and_original_ranges() {
         ("r#café", vec!["crate_root", "café"]),
         ("cafe\u{301}", vec!["crate_root", "café"]),
     ] {
-        let identity =
-            SymbolIdentity::parse(found[name].as_str()).expect("canonical Unicode identity");
+        let identity = SymbolFqdn::parse(found[name].as_str()).expect("canonical Unicode identity");
         assert_eq!(identity.qualified_path(), expected);
     }
     let path = ProjectPath::new("src/lib.rs").expect("original path");
@@ -588,8 +587,7 @@ fn helper_uses_exact_package_owner_without_runtime_or_registry_defaults() {
         "src/lib.rs",
         "pub struct Runner;",
     );
-    let identity =
-        SymbolIdentity::parse(found["Runner"].as_str()).expect("canonical logical identity");
+    let identity = SymbolFqdn::parse(found["Runner"].as_str()).expect("canonical logical identity");
     assert!(identity.matches_owner(&crate_owner()));
 }
 
@@ -690,7 +688,7 @@ fn default_module_paths_use_logical_names_and_keep_external_ascii_rules() {
         ),
     ] {
         let identity =
-            SymbolIdentity::parse(found[path][name].as_str()).expect("canonical module identity");
+            SymbolFqdn::parse(found[path][name].as_str()).expect("canonical module identity");
         assert_eq!(identity.qualified_path(), expected);
     }
     assert!(!found.contains_key("src/café.rs"));
@@ -740,7 +738,7 @@ fn path_attributes_and_unknown_inline_attributes_refuse_default_file_mapping() {
         None,
         false,
     );
-    let identity = SymbolIdentity::parse(supported["src/a.rs"]["Sender"].as_str())
+    let identity = SymbolFqdn::parse(supported["src/a.rs"]["Sender"].as_str())
         .expect("original explicitly selected module");
     assert_eq!(identity.qualified_path(), vec!["crate_root", "a", "Sender"]);
     assert!(!supported.contains_key("src/outer/a.rs"));
@@ -796,7 +794,7 @@ fn cyclic_default_module_assignment_refuses_competing_namespaces() {
 fn captured_library_name_above_canonical_identity_bound_stays_unresolved() {
     let metadata = format!(
         "{MANIFEST}\n[lib]\nname = '{}'\n",
-        "x".repeat(rift_protocol::identity::SYMBOL_ID_BYTES_MAX)
+        "x".repeat(rift_protocol::identity::SYMBOL_FQDN_BYTES_MAX)
     );
     let found = selected_anchors(
         &[("Cargo.toml", &metadata)],
@@ -1051,7 +1049,7 @@ fn transparent_item_macros_use_captured_ordered_imports_for_module_roots() {
         ),
     ] {
         let identity =
-            SymbolIdentity::parse(found[path][name].as_str()).expect("captured module identity");
+            SymbolFqdn::parse(found[path][name].as_str()).expect("captured module identity");
         assert_eq!(identity.qualified_path(), expected);
     }
     assert!(found["src/lib.rs"].contains_key("neighbor"));
@@ -1143,8 +1141,8 @@ fn transparent_item_macros_keep_direct_modules_in_mixed_item_bodies() {
             vec!["crate_root", "task", "spawn", "spawn"],
         ),
     ] {
-        let identity = SymbolIdentity::parse(found[path][name].as_str())
-            .expect("captured direct module identity");
+        let identity =
+            SymbolFqdn::parse(found[path][name].as_str()).expect("captured direct module identity");
         assert_eq!(identity.qualified_path(), expected);
     }
     assert!(!found.contains_key("src/task/hidden.rs"));
@@ -1166,7 +1164,7 @@ fn transparent_item_macros_accept_forwarding_to_earlier_definitions() {
         None,
         false,
     );
-    let identity = SymbolIdentity::parse(found["src/runtime.rs"]["Runtime"].as_str())
+    let identity = SymbolFqdn::parse(found["src/runtime.rs"]["Runtime"].as_str())
         .expect("captured forwarding module identity");
     assert_eq!(
         identity.qualified_path(),
@@ -1689,7 +1687,7 @@ fn conditional_documentation_keeps_complete_selected_library_scope() {
         &origin,
         true,
     );
-    let identity = SymbolIdentity::parse(found["src/runtime.rs"]["Runtime"].as_str())
+    let identity = SymbolFqdn::parse(found["src/runtime.rs"]["Runtime"].as_str())
         .expect("captured module identity");
     assert!(identity.matches_owner(&owner));
     assert_eq!(
@@ -1808,7 +1806,7 @@ fn cold_serde_core_original_sources_keep_required_defining_anchors() {
             "required original anchor missing: {path}::{name}"
         );
         let identity =
-            SymbolIdentity::parse(found[path][name].as_str()).expect("original defining identity");
+            SymbolFqdn::parse(found[path][name].as_str()).expect("original defining identity");
         assert!(identity.matches_owner(&owner));
         let module = if name == "Serialize" { "ser" } else { "de" };
         assert_eq!(identity.qualified_path(), ["serde_core", module, name]);
@@ -1849,7 +1847,7 @@ fn documented_module_prefix_keeps_complete_selected_library_scope() {
             &origin,
             true,
         );
-        let identity = SymbolIdentity::parse(found["src/runtime.rs"]["Runtime"].as_str())
+        let identity = SymbolFqdn::parse(found["src/runtime.rs"]["Runtime"].as_str())
             .expect("captured module identity");
         assert!(identity.matches_owner(&owner));
         assert_eq!(
@@ -1996,7 +1994,7 @@ fn transparent_item_macros_validate_original_modules_before_unknown_effects() {
         assert_eq!(found.contains_key("src/runtime.rs"), admitted, "{source}");
         assert!(!found.contains_key("src/hidden.rs"), "{source}");
         if admitted {
-            let identity = SymbolIdentity::parse(found["src/runtime.rs"]["Runtime"].as_str())
+            let identity = SymbolFqdn::parse(found["src/runtime.rs"]["Runtime"].as_str())
                 .expect("original direct module identity");
             assert_eq!(
                 identity.qualified_path(),
@@ -2049,7 +2047,7 @@ fn literal_module_paths_keep_original_sources_and_logical_names() {
             vec!["crate_root", "ordinary", "inline", "child", "from_inline"],
         ),
     ] {
-        let identity = SymbolIdentity::parse(found[path][name].as_str())
+        let identity = SymbolFqdn::parse(found[path][name].as_str())
             .expect("original literal module identity");
         assert_eq!(identity.qualified_path(), expected);
     }
@@ -2114,7 +2112,7 @@ fn literal_macro_function_anchors_require_original_supported_invocations() {
         None,
         false,
     );
-    let identity = SymbolIdentity::parse(found["src/lib.rs"]["spawn"].as_str())
+    let identity = SymbolFqdn::parse(found["src/lib.rs"]["spawn"].as_str())
         .expect("original literal identity");
     assert_eq!(identity.qualified_path(), &["crate_root", "spawn"]);
     assert!(found["src/lib.rs"].contains_key("plain"));
@@ -2190,7 +2188,7 @@ fn literal_function_bodies_keep_local_imports_and_checked_panic() {
         "use crate::runtime::context as local_context; { use crate::runtime::task; } panic!(\"{}\", local_context)",
     ] {
         let found = function_body_anchors("", body, "", true);
-        let identity = SymbolIdentity::parse(found["src/lib.rs"]["spawn"].as_str())
+        let identity = SymbolFqdn::parse(found["src/lib.rs"]["spawn"].as_str())
             .expect("original function identity");
         assert_eq!(identity.qualified_path(), &["crate_root", "spawn"]);
         assert!(found["src/lib.rs"].contains_key("plain"));
@@ -2318,7 +2316,7 @@ fn literal_empty_matcher_definitions_keep_captured_conditional_declaration_sourc
         ("src/de/mod.rs", "Deserialize", "de"),
         ("src/ser/mod.rs", "Serialize", "ser"),
     ] {
-        let identity = SymbolIdentity::parse(found[path][name].as_str())
+        let identity = SymbolFqdn::parse(found[path][name].as_str())
             .expect("original conditional declaration identity");
         assert_eq!(identity.qualified_path(), ["crate_root", module, name]);
     }
@@ -2449,7 +2447,7 @@ fn literal_empty_matcher_modules_keep_references_after_opaque_exported_definitio
             None,
             false,
         );
-        let identity = SymbolIdentity::parse(found["src/de.rs"]["Deserialize"].as_str())
+        let identity = SymbolFqdn::parse(found["src/de.rs"]["Deserialize"].as_str())
             .expect("original declaration after opaque definition");
         assert_eq!(
             identity.qualified_path(),
@@ -2583,7 +2581,7 @@ fn assert_local_alias(
     let object = publication
         .objects
         .iter()
-        .find(|object| object.id.as_ref().is_some_and(|id| id.as_str() == alias))
+        .find(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == alias))
         .expect("source-backed public alias");
     assert!(
         object
@@ -2593,7 +2591,7 @@ fn assert_local_alias(
     let binding = publication
         .declarations
         .iter()
-        .find(|declaration| Some(&declaration.symbol) == object.id.as_ref())
+        .find(|declaration| Some(&declaration.symbol) == object.fqdn.as_ref())
         .expect("original public binding");
     assert!(binding.public && binding.source_complete);
     let unit = publication
@@ -2610,14 +2608,14 @@ fn assert_local_alias(
         Some(binding.source.as_str())
     );
     assert!(binding.source.contains("pub use crate::"));
-    let identity = SymbolIdentity::parse(object.id.as_ref().expect("canonical alias").as_str())
+    let identity = SymbolFqdn::parse(object.fqdn.as_ref().expect("canonical alias").as_str())
         .expect("owner-preserving identity");
     assert!(identity.matches_owner(&publication.owner));
     let edge = publication
         .edges
         .iter()
         .find(|edge| {
-            Some(&edge.from) == object.id.as_ref()
+            Some(&edge.from) == object.fqdn.as_ref()
                 && edge.kind.0 == rift_protocol::read::EdgeKind::Aliases.as_ref()
         })
         .expect("explicit alias target");
@@ -2637,7 +2635,7 @@ fn assert_local_alias(
         binding.range
     );
     assert!(publication.objects.iter().any(|object| {
-        object.id.as_ref().is_some_and(|id| id.as_str() == target)
+        object.fqdn.as_ref().is_some_and(|id| id.as_str() == target)
             && object
                 .kinds
                 .contains(&rift_protocol::read::SymbolKind::Type)
@@ -2675,7 +2673,7 @@ fn literal_root_public_reexports_refuse_missing_and_conflicting_targets() {
     let analysis = local_alias_analysis(&sources, LOCAL_ALIAS_MANIFEST);
     assert!(!analysis.publication().objects.iter().any(|object| {
         object
-            .id
+            .fqdn
             .as_ref()
             .is_some_and(|id| id.as_str().ends_with("/serde_core#Deserialize"))
     }));
@@ -2685,13 +2683,13 @@ fn literal_root_public_reexports_refuse_missing_and_conflicting_targets() {
     let analysis = local_alias_analysis(&sources, LOCAL_ALIAS_MANIFEST);
     assert!(!analysis.publication().objects.iter().any(|object| {
         object
-            .id
+            .fqdn
             .as_ref()
             .is_some_and(|id| id.as_str().ends_with("/serde_core#Shared"))
     }));
     assert!(analysis.publication().objects.iter().any(|object| {
         object
-            .id
+            .fqdn
             .as_ref()
             .is_some_and(|id| id.as_str().ends_with("/serde_core/ser#Serialize"))
     }));
@@ -2708,7 +2706,7 @@ fn literal_root_public_reexports_refuse_opaque_and_unknown_attributes() {
         let analysis = local_alias_analysis(&sources, LOCAL_ALIAS_MANIFEST);
         assert!(
             !analysis.publication().objects.iter().any(|object| object
-                .id
+                .fqdn
                 .as_ref()
                 .is_some_and(|id| id.as_str().ends_with("/serde_core#Serialize"))),
             "opaque or unattested binding: {definition}"
@@ -2868,7 +2866,7 @@ fn assert_external_alias(publication: &rift_protocol::index::PackagePublication,
     let object = publication
         .objects
         .iter()
-        .find(|object| object.id.as_ref().is_some_and(|id| id.as_str() == alias))
+        .find(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == alias))
         .expect("original public reexport");
     assert!(
         object
@@ -2876,15 +2874,15 @@ fn assert_external_alias(publication: &rift_protocol::index::PackagePublication,
             .contains(&rift_protocol::read::SymbolKind::Alias)
     );
     assert_eq!(
-        SymbolIdentity::parse(object.id.as_ref().expect("alias identity").as_str())
+        SymbolFqdn::parse(object.fqdn.as_ref().expect("alias identity").as_str())
             .expect("source owner")
             .owner(),
-        &publication.owner.address_owner()
+        publication.owner.address_owner()
     );
     let binding = publication
         .declarations
         .iter()
-        .find(|row| Some(&row.symbol) == object.id.as_ref())
+        .find(|row| Some(&row.symbol) == object.fqdn.as_ref())
         .expect("source binding");
     assert!(binding.public && binding.source_complete);
     let unit = publication
@@ -2904,7 +2902,7 @@ fn assert_external_alias(publication: &rift_protocol::index::PackagePublication,
         .edges
         .iter()
         .find(|edge| {
-            Some(&edge.from) == object.id.as_ref()
+            Some(&edge.from) == object.fqdn.as_ref()
                 && edge.kind.0 == rift_protocol::read::EdgeKind::Aliases.as_ref()
         })
         .expect("explicit target binding");
@@ -2921,7 +2919,7 @@ fn assert_external_alias(publication: &rift_protocol::index::PackagePublication,
         !publication
             .objects
             .iter()
-            .any(|object| object.id.as_ref().is_some_and(|id| id.as_str() == target))
+            .any(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == target))
     );
     assert!(
         !publication
@@ -3123,7 +3121,7 @@ fn package_edges_reach_dependency_and_standard_library_owners() {
             .filter(|edge| !edge.to.as_str().contains("/serde/rust/"))
             .map(|edge| {
                 (
-                    SymbolIdentity::parse(edge.from.as_str())
+                    SymbolFqdn::parse(edge.from.as_str())
                         .expect("source identity")
                         .qualified_path()
                         .last()
@@ -3508,7 +3506,7 @@ fn ordinary_restricted_reexports_keep_non_public_bindings() {
                     .ends_with("/serde_core/bridge#Serialize")
             })
             .expect("restricted alias identity");
-        let identity = SymbolIdentity::parse(declaration.symbol.as_str()).expect("identity");
+        let identity = SymbolFqdn::parse(declaration.symbol.as_str()).expect("identity");
         assert!(identity.matches_owner(&publication.owner));
         let unit = publication
             .units
@@ -3540,7 +3538,7 @@ fn ordinary_restricted_reexports_keep_non_public_bindings() {
         let object = publication
             .objects
             .iter()
-            .find(|object| object.id.as_ref() == Some(&declaration.symbol))
+            .find(|object| object.fqdn.as_ref() == Some(&declaration.symbol))
             .expect("alias object");
         assert!(
             object
@@ -3587,10 +3585,15 @@ fn partial_library_extraction_keeps_original_source_and_incomplete_coverage() {
         .find(|object| object.name == "Sender")
         .expect("valid module declaration");
     assert_eq!(
-        sender.id.as_ref().expect("library identity").as_str(),
+        sender.fqdn.as_ref().expect("library identity").as_str(),
         "rift://symbol/cargo/serde_core/rust/serde_core/a#Sender"
     );
-    assert!(publication.objects.iter().all(|object| object.id.is_some()));
+    assert!(
+        publication
+            .objects
+            .iter()
+            .all(|object| object.fqdn.is_some())
+    );
     let root = publication
         .units
         .iter()
@@ -3609,7 +3612,7 @@ fn partial_library_extraction_keeps_original_source_and_incomplete_coverage() {
 }
 
 fn export_at(identity: &str) -> super::super::ExportBinding {
-    let identity = rift_core::SymbolId::new(identity).expect("fixture identity");
+    let identity = rift_protocol::identity::SymbolFqdn::parse(identity).expect("fixture identity");
     super::super::ExportBinding {
         path: "src/lib.rs".to_owned(),
         binding: rift_syntax::SyntaxExportBinding {
@@ -3630,17 +3633,13 @@ fn export_at(identity: &str) -> super::super::ExportBinding {
     }
 }
 
-/// The scan the export path index replaces: bindings in order, each identity parsed, ending
-/// at the first binding at `path` or the first identity that does not parse.
+/// The scan the export path index replaces, ending at the first binding at `path`.
 fn scanned_export(
     exports: &[super::super::ExportBinding],
     path: &[String],
 ) -> (Option<usize>, usize) {
     for (index, export) in exports.iter().enumerate() {
-        let Ok(identity) = SymbolIdentity::parse(export.identity.as_str()) else {
-            return (None, index + 1);
-        };
-        if identity.qualified_path() == path {
+        if export.identity.qualified_path() == path {
             return (Some(index), index + 1);
         }
     }
@@ -3654,7 +3653,6 @@ fn export_paths_answer_and_charge_what_a_scan_in_order_does() {
         "rift://symbol/local/rust/root/b#Item",
         "rift://symbol/local/rust/root/a#Item",
         "rift://symbol/local/typescript/root/b#Item",
-        "not a symbol identity",
         "rift://symbol/local/rust/root/c#Item",
         "rift://symbol/local/rust/root/b#Item",
     ];
@@ -3681,7 +3679,8 @@ fn export_paths_answer_and_charge_what_a_scan_in_order_does() {
             );
         }
     }
-    assert_eq!(indexed.first(&exports, &paths[2]), (None, 5));
+    assert_eq!(indexed.first(&exports, &paths[2]), (Some(4), 5));
+    assert!(SymbolFqdn::parse("not a symbol FQDN").is_err());
 }
 
 /// Anchors of one library, as the path after `crate_root/` by file and declared name.
@@ -3692,7 +3691,7 @@ fn placed(files: &[(&str, &str)]) -> BTreeMap<(String, String), String> {
             std::sync::Arc::unwrap_or_clone(anchors)
                 .into_iter()
                 .map(move |(name, identity)| {
-                    let identity = SymbolIdentity::parse(identity.as_str()).expect("identity");
+                    let identity = SymbolFqdn::parse(identity.as_str()).expect("identity");
                     (
                         (path.clone(), name),
                         identity.qualified_path()[1..].join("/"),
@@ -4137,7 +4136,7 @@ fn registry_conditional_chain_admits_the_authored_nested_module() {
         let publication = analysis.publication();
         let found = publication.objects.iter().any(|object| {
             object
-                .id
+                .fqdn
                 .as_ref()
                 .is_some_and(|id| id.as_str().ends_with("/crate_root/engines/chosen#Chosen"))
         });
@@ -5101,7 +5100,7 @@ fn a_file_module_inside_nested_inline_modules_keeps_every_enclosing_name() {
         None,
         false,
     );
-    let identity = SymbolIdentity::parse(found["src/outer/inner/leaf.rs"]["reached"].as_str())
+    let identity = SymbolFqdn::parse(found["src/outer/inner/leaf.rs"]["reached"].as_str())
         .expect("captured module identity");
     assert_eq!(
         identity.qualified_path(),

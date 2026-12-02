@@ -636,7 +636,7 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
         MANIFEST,
     )
     .into_parts();
-    let module = CoreSymbolId::new(ROOT.to_owned()).expect("library identity");
+    let module = SymbolFqdn::parse(ROOT).expect("library identity");
     let source = files
         .iter()
         .find(|source| source.file().path().as_str() == "src/lib.rs")
@@ -647,7 +647,7 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
     let mut objects = publication
         .objects
         .iter()
-        .filter(|object| object.id.as_ref().is_some_and(|id| id.as_str() == ROOT));
+        .filter(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == ROOT));
     let object = objects.next().expect("published library root");
     assert!(objects.next().is_none());
     assert_eq!(object.kinds, [SymbolKind::Module]);
@@ -692,7 +692,7 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
     }));
     assert!(publication.objects.iter().any(|object| {
         object
-            .id
+            .fqdn
             .as_ref()
             .is_some_and(|id| id.as_str() == format!("{ROOT}/sibling"))
             && object.origin.source_kind == SourceKind::Authored
@@ -752,7 +752,7 @@ fn library_root_requires_a_checked_source_even_when_edges_are_available() {
             publication
                 .objects
                 .iter()
-                .any(|object| object.id.as_ref().is_some_and(|id| id.as_str() == ROOT)),
+                .any(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == ROOT)),
             anchored
         );
         assert_eq!(

@@ -68,7 +68,7 @@ const GLOBAL_EXAMPLE_REVISION: &str = "rift://revision/cargo/crates.io/serde_cor
 const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
     "SELECT ?id ?registry ?name { SERVICE :search { ?hit :query \"Serialize\"; :target \"symbol\"; ",
     ":packages '[{\"manager\":\"cargo\",\"registry\":\"crates.io\",\"name\":\"serde_core\"}]'^^rdf:JSON; ",
-    ":symbol ?symbol; :index ?index . ?symbol :id ?id; :registry ?registry; :name ?name } } ORDER BY ?index LIMIT 5"
+    ":symbol ?symbol; :index ?index . ?symbol :fqdn ?id; :registry ?registry; :name ?name } } ORDER BY ?index LIMIT 5"
 );
 
 /// Replaces the examples of `search`, `symbols`, `edges`, `flows`, and `facets` with ones that read a package
@@ -89,20 +89,16 @@ pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
         let examples = match tool.name.as_ref() {
             "search" => json!([{ "query": GLOBAL_EXAMPLE_SEARCH }]),
             "symbols" => json!([
-                { "id": GLOBAL_EXAMPLE_SYMBOL },
-                { "id": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
-                { "id": GLOBAL_EXAMPLE_SYMBOL, "include": ["history"] },
+                { "fqdn": GLOBAL_EXAMPLE_SYMBOL },
+                { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
+                { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "include": ["history"] },
             ]),
-            "edges" => json!([
-                { "id": GLOBAL_EXAMPLE_SYMBOL },
-                { "id": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
+            "edges" | "facets" => json!([
+                { "fqdn": GLOBAL_EXAMPLE_SYMBOL },
+                { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
             ]),
             "flows" => json!([
                 { "from": GLOBAL_EXAMPLE_CALLER, "to": GLOBAL_EXAMPLE_CALLEE },
-            ]),
-            "facets" => json!([
-                { "symbol": GLOBAL_EXAMPLE_SYMBOL },
-                { "symbol": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
             ]),
             _ => continue,
         };
@@ -136,7 +132,7 @@ fn drop_local_examples_in(value: &mut serde_json::Value) {
 /// owner is neither a package nor a runtime, a `@file` module, a revision other than a release,
 /// or a project source unit.
 fn names_a_project(example: &serde_json::Value) -> bool {
-    use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+    use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
     use rift_protocol::revision::{Revision, RevisionPoint};
 
     if has_path_field(example) {
@@ -147,7 +143,7 @@ fn names_a_project(example: &serde_json::Value) -> bool {
     addresses.iter().any(|address| {
         if address.starts_with("rift://symbol/") {
             address.contains("/@file/")
-                || !SymbolIdentity::parse(address).is_ok_and(|identity| {
+                || !SymbolFqdn::parse(address).is_ok_and(|identity| {
                     matches!(
                         identity.owner(),
                         SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }

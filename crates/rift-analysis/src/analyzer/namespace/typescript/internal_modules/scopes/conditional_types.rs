@@ -3,7 +3,7 @@
 use rift_syntax::{ByteRange, SyntaxLimits, SyntaxSource, TypeScriptDialect};
 
 use super::{
-    BTreeMap, BTreeSet, FileScopes, ScopedIdentityAnchors, SelectedFile, SymbolId, SyntaxSymbol,
+    BTreeMap, BTreeSet, FileScopes, ScopedIdentityAnchors, SelectedFile, SymbolFqdn, SyntaxSymbol,
     conflicting_assignment_name, local_group_identity, unique_declarations,
 };
 
@@ -12,7 +12,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolId>,
+        anchors: &BTreeMap<String, SymbolFqdn>,
         earlier: &ScopedIdentityAnchors,
         limits: SyntaxLimits,
     ) -> ScopedIdentityAnchors {

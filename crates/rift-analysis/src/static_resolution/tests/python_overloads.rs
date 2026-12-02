@@ -216,7 +216,9 @@ fn test_python_property_setters_keep_their_member_slot() {
         .map(|edge| {
             (
                 edge.role,
-                edge.edge_from.as_ref().map(rift_core::SymbolId::as_str),
+                edge.edge_from
+                    .as_ref()
+                    .map(rift_protocol::identity::SymbolFqdn::as_str),
                 source_of(edge, source),
             )
         })
