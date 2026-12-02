@@ -1,8 +1,9 @@
 use super::*;
 use serde_json::{Value, json};
 
-fn capabilities() -> Capabilities {
-    let mut value: Capabilities = serde_json::from_str(&capabilities_json()).expect("capabilities");
+fn capabilities() -> ContextBounds {
+    let mut value: ContextBounds =
+        serde_json::from_str(&capabilities_json()).expect("capabilities");
     value.supported_features.extend([
         "documentation_search".to_owned(),
         "symbol_documentation".to_owned(),

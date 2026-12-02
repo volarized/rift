@@ -1224,7 +1224,7 @@ impl<'request> AdjacencyWalk<'request> {
                 return Err(coverage_failure());
             }
             let client = self.server.global.client(&self.configuration).await?;
-            let capabilities = client.get_capabilities().await?;
+            let capabilities = client.capabilities().await?;
             self.acquired.revisions = std::mem::take(&mut domain.revisions);
             self.remote = Some(RemoteSelection {
                 client,
@@ -1448,7 +1448,7 @@ fn claim_request(
 struct RemoteSelection {
     client: rift_cloud_client::GlobalClient,
     domain: ExactDomain,
-    capabilities: rift_cloud_client::Capabilities,
+    capabilities: rift_cloud_client::ContextBounds,
 }
 
 #[derive(Default)]

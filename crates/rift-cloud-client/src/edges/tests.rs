@@ -21,7 +21,7 @@ async fn cached_edge_capability_does_not_retry_an_unsupported_operation() {
     })
     .await;
     client
-        .get_capabilities()
+        .capabilities()
         .await
         .expect("cached supported capability");
     let error = client
@@ -121,7 +121,8 @@ async fn raw_edge_pages_preserve_parallel_records_and_original_selection() {
     assert!(
         !requests
             .iter()
-            .any(|request| request.path.ends_with("/resolutions"))
+            .any(|request| request.path.ends_with("/context")
+                && super::context_entries(&request.body) > 0)
     );
     assert!(
         !requests
@@ -212,7 +213,7 @@ async fn raw_edge_failure_never_exposes_a_partial_batch() {
     let mut partial_warning = page(2, true, None);
     partial_warning["warnings"] = json!([{
         "code": "global_page_warning",
-        "warning_code": "capability_unavailable"
+        "warning_code": "feature_unavailable"
     }]);
     for second in [
         changed_view,
