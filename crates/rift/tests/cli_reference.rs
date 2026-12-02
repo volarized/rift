@@ -253,6 +253,8 @@ struct Workspace {
     _directory: tempfile::TempDir,
     root: PathBuf,
     home: tempfile::TempDir,
+    /// The pid and port of the server a pass left serving, read from its lock document.
+    served: std::cell::Cell<Option<(u32, u16)>>,
 }
 
 impl Workspace {
@@ -289,6 +291,7 @@ impl Workspace {
             _directory: directory,
             root,
             home: tempfile::tempdir()?,
+            served: std::cell::Cell::new(None),
         })
     }
 
@@ -364,6 +367,16 @@ impl Workspace {
             stdin.write_all(example.stdin.unwrap_or_default().as_bytes())?;
         }
         let output = child.wait_with_output()?;
+        let lock = self.root.join(".rift").join("server.json");
+        if let Ok(document) = std::fs::read(&lock)
+            && let Ok(document) = serde_json::from_slice::<serde_json::Value>(&document)
+            && let (Some(pid), Some(port)) = (document["pid"].as_u64(), document["port"].as_u64())
+        {
+            self.served.set(Some((
+                u32::try_from(pid).unwrap_or_default(),
+                u16::try_from(port).unwrap_or_default(),
+            )));
+        }
         let _ = self.rift(&["server", "stop"]).output();
         Ok(output)
     }
@@ -376,6 +389,15 @@ impl Workspace {
             text = text.replace(&home.display().to_string(), "/home/dev");
         }
         text = text.replace(&self.home.path().display().to_string(), "/home/dev");
+        if let Some((pid, port)) = self.served.get() {
+            for (value, replacement) in [(pid.to_string(), PID), (port.to_string(), PORT)] {
+                let pattern = regex::Regex::new(&format!(r"(^|[^0-9]){value}([^0-9]|$)"))
+                    .expect("a number pattern");
+                text = pattern
+                    .replace_all(&text, format!("${{1}}{replacement}${{2}}").as_str())
+                    .into_owned();
+            }
+        }
         for (pattern, replacement) in [
             (
                 r"pid ((?:\x1b\[[0-9;]*m)*)[0-9]+",

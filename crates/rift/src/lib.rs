@@ -123,17 +123,19 @@ impl Cli {
     }
 
     /// Whether this command reads the `rift-tracing` instruments it records while it runs: a
-    /// foreground sync shows its counts, and a prune reads its store sizes.
+    /// foreground sync shows its counts, a prune reads its store sizes, and a foreground server
+    /// answers its status request from its own readings.
     const fn reads_counters(&self) -> bool {
-        matches!(
-            &self.command,
-            Some(CliCommand::Index {
-                command: index::IndexCommand::Sync {
-                    background: false,
-                    ..
-                } | index::IndexCommand::Prune { .. }
-            })
-        )
+        self.records_logs()
+            || matches!(
+                &self.command,
+                Some(CliCommand::Index {
+                    command: index::IndexCommand::Sync {
+                        background: false,
+                        ..
+                    } | index::IndexCommand::Prune { .. }
+                })
+            )
     }
 
     /// Whether this command owns the workspace server's log drain.

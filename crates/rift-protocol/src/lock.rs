@@ -25,6 +25,58 @@ pub const SERVER_PORT_MAX: u16 = 13_000;
 pub const SERVER_PORT_FLOOR: u16 = 1_024;
 /// The lock file's name under the `.rift` state directory.
 pub const SERVER_LOCK_FILE_NAME: &str = "server.json";
+/// The folder below the operator's `~/.rift` holding one registration per running server.
+pub const SERVER_REGISTRY_DIRECTORY: &str = "servers";
+
+/// One running server's entry in `~/.rift/servers/`, written once the server listens and
+/// removed when it stops, so `rift server list` finds every server on the machine.
+///
+/// A registration is current while the lock document at `lock` names the same `pid` and
+/// `port`; any other registration is stale.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerRegistration {
+    /// Process id of the serving `rift server`.
+    pub pid: u32,
+    /// Loopback TCP port the server listens on.
+    pub port: u16,
+    /// Exact identity of the serving process.
+    pub identity: ProductIdentity,
+    /// Canonical root the server serves: a workspace, or a repository's authority root.
+    pub root: PathBuf,
+    /// Whether one process serves the repository's workspaces.
+    pub repository: bool,
+    /// The lock document the server published.
+    pub lock: PathBuf,
+    /// The folders holding the server's state, whose summed size is its disk use.
+    pub state_paths: Vec<PathBuf>,
+}
+
+/// What a server's status request answers.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerStatus {
+    /// The server's work at the time of the request.
+    pub tasks: ServerTasks,
+    /// The server's resident set in bytes, its `process.memory.usage` reading; absent where
+    /// the platform reports none.
+    pub memory_bytes: Option<u64>,
+}
+
+/// A server's work: what runs, and what could run.
+///
+/// `running` counts the requests in flight other than the status request itself, plus the
+/// blocking pool's workers in use, which run index builds and other background work.
+/// `idle` counts the blocking pool's free workers.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerTasks {
+    /// Requests in flight and pool workers in use.
+    pub running: u64,
+    /// Free pool workers.
+    pub idle: u64,
+}
+
 /// Characters a minted bearer token spells: 32 random bytes as unpadded
 /// base64url.
 pub const SERVER_TOKEN_LENGTH: usize = 43;

@@ -19,7 +19,9 @@ use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_error::{ErrorContext, RiftError, causes, errors};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::ServerConfiguration;
-use rift_protocol::lock::{SERVER_LOCK_FILE_NAME, ServerLock, ServerLockViolation};
+use rift_protocol::lock::{
+    SERVER_LOCK_FILE_NAME, ServerLock, ServerLockViolation, ServerRegistration,
+};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -36,6 +38,9 @@ use crate::storage::WorkspaceStorage;
 /// The protocol crate owns only `server.json`'s name; the election file is
 /// this module's implementation detail.
 const SERVER_ELECTION_FILE_NAME: &str = "server.lock";
+/// Most bytes read from one lock or registration document. Both carry only server fields
+/// and paths. Leave room for the longest absolute paths on supported platforms.
+const SERVER_DOCUMENT_BYTES_MAX: u64 = 1_048_576;
 
 /// The lock the claim and each probe of `server.lock` are recorded under, through
 /// [`rift_tracing::lock`]: the claim in exclusive mode, held lifelong for the guard's life,
@@ -556,6 +561,50 @@ pub fn probe_state_directory(state_directory: &Path) -> ServerPresence {
     observe_state_directory(state_directory).presence
 }
 
+/// What a lock document and its election establish about a machine registration.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum RegisteredServer {
+    /// The lock names this server, holds its election, and accepts a loopback connection.
+    Serving(Box<ServerLock>),
+    /// The lock names a different process or port.
+    Changed,
+    /// The lock or the serving process could not be confirmed.
+    Unconfirmed,
+}
+
+/// Reads one bounded registration from a regular file.
+#[doc(hidden)]
+#[must_use]
+pub fn read_server_registration(path: &Path) -> Option<ServerRegistration> {
+    serde_json::from_slice(&read_server_document(path).ok()?).ok()
+}
+
+/// Observes the current lock and election without counting an unanswered probe as a mismatch.
+#[doc(hidden)]
+#[must_use]
+pub fn probe_registered_server(registration: &ServerRegistration) -> RegisteredServer {
+    let Some(directory) = registration
+        .lock
+        .parent()
+        .filter(|_| registration.lock.ends_with(SERVER_LOCK_FILE_NAME))
+    else {
+        return RegisteredServer::Unconfirmed;
+    };
+    let (election, _) = election_state_in(directory);
+    let Ok(lock) = published_document_in(directory) else {
+        return RegisteredServer::Unconfirmed;
+    };
+    if lock.pid != registration.pid || lock.port != registration.port {
+        return RegisteredServer::Changed;
+    }
+    if election == ElectionState::Held && port_answers(lock.port) {
+        RegisteredServer::Serving(Box::new(lock))
+    } else {
+        RegisteredServer::Unconfirmed
+    }
+}
+
 /// One probe of the workspace at `root`, with the reads that decided it.
 #[must_use]
 pub(crate) fn observe(root: &Path) -> ElectionObservation {
@@ -750,13 +799,65 @@ fn published_document_in(state_directory: &Path) -> Result<ServerLock, DocumentM
 
 /// The lock document's bytes, or the read call that failed.
 fn read_document_in(state_directory: &Path) -> Result<Vec<u8>, ReadFailure> {
+    read_server_document(&document_path_in(state_directory))
+}
+
+/// Opens a server file for reading. Unix refuses links and opens without waiting for a pipe.
+/// Windows opens the last reparse point itself so the handle can be checked.
+fn server_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options
+}
+
+/// Opens a regular file, using the opened handle to check its type.
+fn open_regular_file(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(not(any(unix, windows)))]
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    let file = server_file_options().open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+    }
+    Ok(file)
+}
+
+/// Reads one server document, preserving the failing operation for election diagnostics.
+fn read_server_document(path: &Path) -> Result<Vec<u8>, ReadFailure> {
     use std::io::Read as _;
 
-    let mut file = std::fs::File::open(document_path_in(state_directory))
-        .map_err(|error| ReadFailure::of("File::open", &error))?;
+    let file = open_regular_file(path).map_err(|error| ReadFailure::of("File::open", &error))?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    file.take(SERVER_DOCUMENT_BYTES_MAX + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| ReadFailure::of("Read::read_to_end", &error))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > SERVER_DOCUMENT_BYTES_MAX {
+        let error = io::Error::from(io::ErrorKind::InvalidData);
+        return Err(ReadFailure::of("Read::read_to_end", &error));
+    }
     Ok(bytes)
 }
 
@@ -780,7 +881,7 @@ fn restrict_to_owner(_file: &std::fs::File) -> io::Result<()> {
 /// The election file's state, with the read call that failed when one did.
 fn election_state_in(state_directory: &Path) -> (ElectionState, Option<ReadFailure>) {
     let election_path = state_directory.join(SERVER_ELECTION_FILE_NAME);
-    let election_file = match OpenOptions::new().read(true).open(&election_path) {
+    let election_file = match open_regular_file(&election_path) {
         Ok(file) => file,
         Err(error) => {
             let state = if error.kind() == io::ErrorKind::NotFound {
@@ -1298,6 +1399,63 @@ mod tests {
             root: None,
             owner: None,
         }
+    }
+
+    #[test]
+    fn server_document_size_is_checked_before_parsing() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(SERVER_LOCK_FILE_NAME);
+        let mut bytes = serde_json::to_vec(&valid_document())?;
+        fs::write(&path, &bytes)?;
+        assert!(super::published_document_in(directory.path()).is_ok());
+
+        bytes.resize(usize::try_from(super::SERVER_DOCUMENT_BYTES_MAX)? + 1, b' ');
+        assert!(serde_json::from_slice::<ServerLock>(&bytes).is_ok());
+        fs::write(path, bytes)?;
+        assert!(super::published_document_in(directory.path()).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_readers_refuse_a_pipe_and_a_symbolic_link() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let pipe = directory.path().join(SERVER_LOCK_FILE_NAME);
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRUSR)?;
+        assert!(super::read_server_registration(&pipe).is_none());
+        assert!(super::published_document_in(directory.path()).is_err());
+
+        let regular = directory.path().join("regular");
+        fs::write(&regular, serde_json::to_vec(&valid_document())?)?;
+        fs::remove_file(&pipe)?;
+        std::os::unix::fs::symlink(regular, pipe)?;
+        assert!(super::published_document_in(directory.path()).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn server_document_open_checks_the_replacement_link_handle() -> TestResult {
+        use std::os::windows::fs::{MetadataExt as _, symlink_file};
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(SERVER_LOCK_FILE_NAME);
+        let target = directory.path().join("regular");
+        let bytes = serde_json::to_vec(&valid_document())?;
+        fs::write(&path, &bytes)?;
+        assert!(super::published_document_in(directory.path()).is_ok());
+        fs::rename(&path, &target)?;
+        symlink_file(&target, &path)?;
+        assert_eq!(fs::read(&path)?, bytes);
+
+        let file = super::server_file_options().open(&path)?;
+        assert_ne!(
+            file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+            0
+        );
+        assert!(super::published_document_in(directory.path()).is_err());
+        Ok(())
     }
 
     #[test]

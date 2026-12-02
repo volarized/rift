@@ -18,7 +18,7 @@ const DEAD_PROXY: &str = "http://127.0.0.1:9";
 fn rift(root: &Path, arguments: &[&str]) -> std::io::Result<Output> {
     let binary = std::env::var_os("CARGO_BIN_EXE_rift").expect("test runner provides rift binary");
     let mut command = Command::new(binary);
-    test_case::with_test_case_name(&mut command);
+    crate::harness::with_test_home(test_case::with_test_case_name(&mut command));
     command
         .args(arguments)
         .current_dir(root)

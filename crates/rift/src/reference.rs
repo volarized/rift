@@ -346,6 +346,7 @@ fn outcome_schema(path: &[String]) -> Option<schemars::Schema> {
                 crate::server::LogRecordDocument<'static>
             ));
         }
+        ["server", "list"] => Some(schemars::schema_for!(crate::server::ListDocument<'static>)),
         ["server", _] => Some(schemars::schema_for!(crate::server::ServerOutcome)),
         ["update"] => Some(schemars::schema_for!(crate::update::UpdateDocument)),
         ["install"] => Some(schemars::schema_for!(crate::install::InstallDocument)),
@@ -891,7 +892,25 @@ pub fn rendered_examples() -> Result<Vec<(Vec<String>, CliExample)>, String> {
         &UpdateOutcome::Current(latest),
     )?;
     let path = vec!["update".to_owned()];
+    let listing = crate::server::Listing::example();
+    let list = CliExample {
+        id: "list".to_owned(),
+        title: "The servers running on this machine".to_owned(),
+        arguments: vec!["server".to_owned(), "list".to_owned()],
+        source: CliExampleSource::Rendered,
+        exit_code: 0,
+        terminal: terminal(
+            "",
+            &crate::style::rendered(&listing.lines(terminal_style), terminal_style),
+        )?,
+        piped_stdout: crate::style::rendered(
+            &listing.lines(OutputStyle::plain()),
+            OutputStyle::plain(),
+        ),
+        json: Some(json_document("server list", listing.json())),
+    };
     Ok(vec![
+        (vec!["server".to_owned(), "list".to_owned()], list),
         (
             path.clone(),
             CliExample {
@@ -984,9 +1003,20 @@ mod tests {
     #[test]
     fn rendered_update_examples_end_with_their_outcome() {
         let examples = super::rendered_examples().expect("rendered examples");
-        assert_eq!(examples.len(), 2);
-        for (path, example) in &examples {
-            assert_eq!(path, &["update"]);
+        let updates: Vec<_> = examples
+            .iter()
+            .filter(|(path, _)| path == &["update"])
+            .collect();
+        assert_eq!(updates.len(), 2);
+        let listing = examples
+            .iter()
+            .find(|(path, _)| path == &["server", "list"])
+            .expect("a rendered listing");
+        assert!(
+            listing.1.piped_stdout.starts_with("🔍 1 rift server"),
+            "{listing:?}"
+        );
+        for (_, example) in updates {
             let last = example.terminal.last().expect("an outcome line");
             assert!(last.spans[0].text.starts_with('✅'), "{example:?}");
             assert!(example.piped_stdout.starts_with("✅ "), "{example:?}");

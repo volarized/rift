@@ -222,13 +222,29 @@ pub(crate) const CHILD_LOG_FILTER: &str = "rift=info,rift_mcp=info,rift_server=i
 /// Sets [`CHILD_LOG_FILTER`] and `NO_COLOR` on one `rift` child: the traced lines
 /// end up in a test's captured output rather than on a terminal, so they stay plain.
 /// The child also carries the test's [`TEST_CASE_NAME_ATTRIBUTE`]
-/// ([`with_test_case_name`]).
+/// ([`with_test_case_name`]) and runs under the [`test_home`] ([`with_test_home`]).
 pub(crate) fn with_child_log_variables(
     command: &mut std::process::Command,
 ) -> &mut std::process::Command {
-    with_test_case_name(command)
+    with_test_home(with_test_case_name(command))
         .env("RUST_LOG", CHILD_LOG_FILTER)
         .env("NO_COLOR", "1")
+}
+
+/// The home folder `rift` children run under: one folder in the temporary directory, never
+/// the user's own, so a server a test starts registers there and never in the user's
+/// `~/.rift/servers`.
+pub(crate) fn test_home() -> PathBuf {
+    let home = std::env::temp_dir().join("rift-test-home");
+    // A folder that cannot be made fails the child's own home reads, never the user's.
+    let _ = fs::create_dir_all(&home);
+    home
+}
+
+/// Runs one `rift` child under the [`test_home`]; a variable the caller sets later wins.
+pub(crate) fn with_test_home(command: &mut std::process::Command) -> &mut std::process::Command {
+    let home = test_home();
+    command.env("HOME", &home).env("USERPROFILE", &home)
 }
 
 /// Stops the fixture's server when a test unwinds, best effort.

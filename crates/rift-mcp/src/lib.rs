@@ -27,15 +27,16 @@ mod transport;
 mod validation;
 
 pub use election::{
-    ElectedServer, ElectionGuard, ServerPresence, StaleReason, claim, claim_with_owner,
-    document_path, election_claim_blocked, probe, probe_state_directory, probe_with_owner,
-    read_serving, serve_elected, serve_elected_with_storage, serve_elected_with_storage_for_owner,
-    serve_repository_elected, validate_workspace_lock,
+    ElectedServer, ElectionGuard, RegisteredServer, ServerPresence, StaleReason, claim,
+    claim_with_owner, document_path, election_claim_blocked, probe, probe_registered_server,
+    probe_state_directory, probe_with_owner, read_server_registration, read_serving, serve_elected,
+    serve_elected_with_storage, serve_elected_with_storage_for_owner, serve_repository_elected,
+    validate_workspace_lock,
 };
 pub use failure::{McpErrorExt, McpErrorFailExt, McpFailure};
 pub use http::{
     DeferredDatabaseShutdown, HttpServer, STOP_REQUEST_TIMEOUT, StopRequestFailure, TokenCheck,
-    request_stop, serve_http, stop_stage,
+    request_status, request_stop, serve_http, stop_stage,
 };
 pub use identity::{BuildCheckout, product_identity_of};
 pub use logs::logs_configuration;

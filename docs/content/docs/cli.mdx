@@ -85,6 +85,13 @@ The code inside `error[...]` and the `slug` of a JSON failure name the cause in 
 
 <CliCommand path="server restart" />
 
+### rift server list
+
+Each server writes its registration under `~/.rift/servers/` when it starts.
+`rift server list` reads that folder and shows the registered servers that still serve.
+
+<CliCommand path="server list" />
+
 ### rift server status
 
 <CliCommand path="server status" />

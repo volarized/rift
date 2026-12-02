@@ -37,10 +37,10 @@ fn rift_binary() -> TestResult<PathBuf> {
 }
 
 /// A command running [`rift_binary`] that carries the test's
-/// [`test_case::TEST_CASE_NAME_ATTRIBUTE`].
+/// [`test_case::TEST_CASE_NAME_ATTRIBUTE`], under the [`harness::test_home`].
 fn rift_command() -> TestResult<Command> {
     let mut command = Command::new(rift_binary()?);
-    test_case::with_test_case_name(&mut command);
+    harness::with_test_home(test_case::with_test_case_name(&mut command));
     Ok(command)
 }
 
@@ -986,6 +986,98 @@ fn start_serves_stop_shuts_down_and_both_repeat_idempotently() -> TestResult {
         stdout_of(&stopped_again)
     );
     failure_window.passed();
+    Ok(())
+}
+
+/// `rift server list --json` run with `home` as the home folder.
+fn listed(root: &Path, home: &Path) -> TestResult<serde_json::Value> {
+    let home = home.to_str().ok_or("temporary home is UTF-8")?;
+    let output = rift_with_variables(
+        root,
+        &["server", "list", "--json"],
+        &[("HOME", home), ("USERPROFILE", home)],
+    )?;
+    require_success(&output, "server list")?;
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// The roots a listing names.
+fn listed_paths(listing: &serde_json::Value) -> Vec<PathBuf> {
+    listing["servers"]
+        .as_array()
+        .map(|servers| {
+            servers
+                .iter()
+                .filter_map(|server| server["path"].as_str().map(PathBuf::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn list_names_every_serving_server_and_drops_stopped_and_killed_ones() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let home_text = home.path().to_str().ok_or("temporary home is UTF-8")?;
+    let variables = [("HOME", home_text), ("USERPROFILE", home_text)];
+    let first = workspace()?;
+    let second = workspace()?;
+    let _first_cleanup = StopOnDrop::new(first.path());
+    let _second_cleanup = StopOnDrop::new(second.path());
+    for root in [first.path(), second.path()] {
+        let started = rift_with_variables(root, &["server", "start"], &variables)?;
+        require_success(&started, "start")?;
+    }
+    let listing = listed(first.path(), home.path())?;
+    assert_eq!(listing["command"], "server list");
+    assert_eq!(listing["outcome"], "servers");
+    let paths = listed_paths(&listing);
+    for root in [first.path(), second.path()] {
+        assert!(paths.contains(&root.canonicalize()?), "{listing}");
+    }
+    for server in listing["servers"].as_array().ok_or("servers")? {
+        assert!(
+            server["pid"].as_u64().is_some_and(|pid| pid > 0),
+            "{server}"
+        );
+        assert!(
+            server["port"].as_u64().is_some_and(|port| port >= 1_024),
+            "{server}"
+        );
+        assert!(server["tasks"]["idle"].is_u64(), "{server}");
+        assert!(
+            server["disk_bytes"].as_u64().is_some_and(|bytes| bytes > 0),
+            "{server}"
+        );
+        assert!(server["state_paths"].is_array(), "{server}");
+    }
+
+    require_success(&rift(first.path(), &["server", "stop"])?, "stop")?;
+    let killed: ServerLock = serde_json::from_slice(&fs::read(document_path(second.path()))?)?;
+    let status = Command::new(if cfg!(windows) { "taskkill" } else { "kill" })
+        .args(if cfg!(windows) {
+            vec!["/F".to_owned(), "/PID".to_owned(), killed.pid.to_string()]
+        } else {
+            vec!["-9".to_owned(), killed.pid.to_string()]
+        })
+        .status()?;
+    assert!(status.success(), "the server process is killed");
+    wait_until_port_refuses(killed.port)?;
+    let listing = listed(first.path(), home.path())?;
+    let paths = listed_paths(&listing);
+    assert!(
+        !paths.contains(&first.path().canonicalize()?),
+        "a stopped server is not listed: {listing}"
+    );
+    assert!(
+        !paths.contains(&second.path().canonicalize()?),
+        "a killed server is not listed: {listing}"
+    );
+    let registry = home.path().join(".rift").join("servers");
+    assert_eq!(
+        fs::read_dir(&registry)?.count(),
+        0,
+        "the stale registration is removed"
+    );
     Ok(())
 }
 

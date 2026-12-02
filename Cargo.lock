@@ -5030,6 +5030,7 @@ dependencies = [
  "getrandom 0.4.3",
  "jiff 0.2.43",
  "jsonschema",
+ "nix 0.32.0",
  "notify",
  "oxrdf",
  "percent-encoding",
@@ -5067,6 +5068,7 @@ dependencies = [
  "ty_vendored",
  "unicode-width",
  "windows-spawn",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
