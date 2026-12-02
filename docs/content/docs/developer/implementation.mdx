@@ -1506,9 +1506,9 @@ Stub and implementation declarations both count.
 byte, declaration, and edge bounds from [`[source]`](/docs/developer/configuration#source).
 
 The adapter also applies per-file parsing bounds from
-[`[providers.syntax]`](/docs/developer/configuration#providerssyntax), documentation collection
+[`[providers.syntax]`](/docs/developer/configuration#providers), documentation collection
 bounds from [`[documentation]`](/docs/developer/configuration#documentation), and publication
-bounds from [`[package]`](/docs/developer/configuration#package).
+bounds from [`[package]`](/docs/developer/configuration#package-collection).
 Callers accept the configuration through `rift_core::acceptance::accept_configuration` to apply
 the same environment overrides as the local server, such as `RIFT_SOURCE_DECLARATIONS`.
 
