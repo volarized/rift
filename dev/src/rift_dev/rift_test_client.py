@@ -106,7 +106,7 @@ def array_value(value: Json, context: str) -> list[Json]:
 
 
 def only_symbol(answer: JsonObject) -> JsonObject:
-    """Return the one entry a `symbols` answer holds for one requested id."""
+    """Return the one entry the `symbols` field holds for one requested ID."""
     entries = array_value(answer.get("symbols"), "symbols answer")
     if len(entries) != 1:
         raise AssertionError(f"one requested id answers one entry: {answer!r}")

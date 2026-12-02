@@ -21,9 +21,9 @@ use rift_protocol::dependencies::{
 };
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
-    Digest, ExactKind, FacetsParams, FacetsResult, Language, PAGE_LIMIT_MAX, Pagination,
-    ProjectPath, ReadWarning, RevisionId, SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind,
-    SourceUnitId, Symbol, SymbolId, SymbolLookupHit, SymbolLookupParams, SymbolLookupResult,
+    Digest, ExactKind, FacetsParams, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath,
+    ReadWarning, RevisionId, SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind, SourceUnitId,
+    Symbol, SymbolFacets, SymbolId, SymbolLookupHit, SymbolLookupParams, SymbolLookupResult,
     TextRange,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
@@ -1238,12 +1238,13 @@ impl ReadService {
         self.index.chunked_text_files()
     }
 
-    /// Reads every declaration of one symbol with its source and syntax structure.
+    /// Reads every declaration of one symbol with its source and syntax structure. A caller
+    /// reading several symbols reads each one on its own.
     ///
     /// # Errors
     /// Returns [`RiftError`] for an invalid symbol or revision, a `page` or `max_results` outside
-    /// its bounds, or an absent symbol.
-    pub fn facets(&self, params: &FacetsParams) -> Result<FacetsResult, RiftError> {
+    /// its bounds, an absent symbol, or a request naming more than one symbol.
+    pub fn facets(&self, params: &FacetsParams) -> Result<SymbolFacets, RiftError> {
         if params.registry.is_some() {
             return errors::server::read_invalid()
                 .field("registry")
@@ -1251,7 +1252,12 @@ impl ReadService {
                 .fail();
         }
         self.accept_revision(params.revision.as_ref())?;
-        let id = &params.symbol;
+        let [id] = params.symbol.as_slice() else {
+            return errors::server::read_invalid()
+                .field("symbol")
+                .violation("one read names one symbol")
+                .fail();
+        };
         let key = rift_core::SymbolId::new(id.as_str())?;
         accept_page(params.page)?;
         let limit =
@@ -1635,8 +1641,8 @@ fn facets_result(
     warnings: Vec<ReadWarning>,
     requested_page: u64,
     max_results: u64,
-) -> FacetsResult {
-    FacetsResult {
+) -> SymbolFacets {
+    SymbolFacets {
         symbol: page.symbol,
         declarations: page.declarations,
         pagination: Pagination::new(requested_page, max_results, page.total as u64),

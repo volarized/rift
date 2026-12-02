@@ -238,6 +238,7 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
         tool_request("facets", &json!({"symbol":symbol,"max_results":4})),
     )
     .await?;
+    let default = default["symbols"][0].clone();
     let revision = &default["revision"];
     let next = call_retrying_acceptance(
         &client,
@@ -247,6 +248,7 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
         ),
     )
     .await?;
+    let next = next["symbols"][0].clone();
     let declarations = |value: Value| -> TestResult<Vec<u64>> {
         value["declarations"]
             .as_array()

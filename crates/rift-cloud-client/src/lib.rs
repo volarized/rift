@@ -229,8 +229,8 @@ pub struct Config {
     pub max_symbols: usize,
     /// Most original source units in one edge page.
     pub max_sources: usize,
-    /// Most subjects in one edge request.
-    pub max_seeds: usize,
+    /// Most symbol IDs one edge request's `id` names.
+    pub max_ids: usize,
     /// Most selected kinds in one edge request.
     pub max_kinds: usize,
     /// Most edge projections in one edge group.
@@ -260,7 +260,7 @@ impl Default for Config {
             max_source: SOURCE_BYTES_MAX,
             max_symbols: usize::from(rift_protocol::configuration::GLOBAL_SYMBOLS_DEFAULT),
             max_sources: usize::from(rift_protocol::configuration::GLOBAL_SOURCES_DEFAULT),
-            max_seeds: usize::from(rift_protocol::configuration::GLOBAL_SEEDS_DEFAULT),
+            max_ids: usize::from(rift_protocol::configuration::GLOBAL_IDS_DEFAULT),
             max_kinds: usize::from(rift_protocol::configuration::GLOBAL_KINDS_DEFAULT),
             max_edges: usize::from(rift_protocol::configuration::GLOBAL_EDGES_DEFAULT),
             max_occurrences: usize::from(rift_protocol::configuration::GLOBAL_OCCURRENCES_DEFAULT),
@@ -306,8 +306,8 @@ impl TryFrom<&rift_protocol::configuration::GlobalConfiguration> for Config {
             max_sources: usize::try_from(value.max_sources).map_err(|source| {
                 failure::configuration_source("max_sources", "outside configured bounds", source)
             })?,
-            max_seeds: usize::try_from(value.max_seeds).map_err(|source| {
-                failure::configuration_source("max_seeds", "outside configured bounds", source)
+            max_ids: usize::try_from(value.max_ids).map_err(|source| {
+                failure::configuration_source("max_ids", "outside configured bounds", source)
             })?,
             max_kinds: usize::try_from(value.max_kinds).map_err(|source| {
                 failure::configuration_source("max_kinds", "outside configured bounds", source)
@@ -2726,7 +2726,7 @@ fn validate_config(config: &Config) -> Result<(), RiftError> {
     for (field, value) in [
         ("max_symbols", config.max_symbols),
         ("max_sources", config.max_sources),
-        ("max_seeds", config.max_seeds),
+        ("max_ids", config.max_ids),
         ("max_kinds", config.max_kinds),
         ("max_edges", config.max_edges),
         ("max_occurrences", config.max_occurrences),

@@ -2,10 +2,10 @@
 
 use super::layout;
 use crate::output::text::{TextError, TextWriter, quoted, visible};
-use rift_protocol::mcp_facets::{Facet, FacetsResult};
+use rift_protocol::mcp_facets::{Facet, SymbolFacets};
 use rift_protocol::read::SymbolId;
 
-pub(super) fn answer(out: &mut TextWriter, result: &FacetsResult) -> Result<(), TextError> {
+pub(super) fn answer(out: &mut TextWriter, result: &SymbolFacets) -> Result<(), TextError> {
     let page = layout::page_fact(&result.pagination);
     for (index, declaration) in result.declarations.iter().enumerate() {
         declaration_text(
