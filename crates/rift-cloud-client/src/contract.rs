@@ -44,12 +44,13 @@ const ERROR_STATUSES: [StatusCode; 10] = [
     StatusCode::SERVICE_UNAVAILABLE,
 ];
 
-const ENDPOINTS: [Endpoint; 8] = [
+const ENDPOINTS: [Endpoint; 9] = [
     Endpoint::Capabilities,
     Endpoint::Resolutions,
     Endpoint::Search,
     Endpoint::Symbols,
     Endpoint::Edges,
+    Endpoint::Flows,
     Endpoint::Facets,
     Endpoint::Patterns,
     Endpoint::Declarations,
@@ -62,6 +63,7 @@ pub(crate) enum Endpoint {
     Search,
     Symbols,
     Edges,
+    Flows,
     Facets,
     Patterns,
     Declarations,
@@ -75,6 +77,7 @@ impl Endpoint {
             Self::Search => "/v1/search",
             Self::Symbols => "/v1/symbols",
             Self::Edges => "/v1/edges",
+            Self::Flows => "/v1/flows",
             Self::Facets => "/v1/facets",
             Self::Patterns => "/v1/patterns",
             Self::Declarations => "/v1/declarations",
@@ -88,6 +91,7 @@ impl Endpoint {
             | Self::Search
             | Self::Symbols
             | Self::Edges
+            | Self::Flows
             | Self::Facets
             | Self::Patterns
             | Self::Declarations => Method::POST,
@@ -101,6 +105,7 @@ impl Endpoint {
             Self::Search => "searchPackages",
             Self::Symbols => "symbols",
             Self::Edges => "edges",
+            Self::Flows => "flows",
             Self::Facets => "facets",
             Self::Patterns => "searchPackagePatterns",
             Self::Declarations => "findDeclarations",
@@ -891,6 +896,8 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsParams>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsResult>();
 
+    let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsParams>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsResult>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeSearchRequest>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeSearchPage>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeCapability>();

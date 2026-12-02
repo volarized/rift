@@ -246,3 +246,28 @@ impl Render for rift_protocol::mcp_edges::EdgesResult {
         Ok(())
     }
 }
+
+impl Render for rift_protocol::mcp_flows::FlowsResult {
+    fn log_warnings(&mut self) {
+        record_warnings(&mut self.warnings);
+    }
+
+    /// Writes one numbered block per flow, each step on its own line in call order, then the
+    /// release or commit the flows were read at.
+    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
+        out.raw_line(
+            0,
+            &format!("flows from {} to {}", self.from.as_str(), self.to.as_str()),
+        )?;
+        if self.flows.is_empty() {
+            out.raw_line(0, "no flow")?;
+        }
+        for (index, flow) in self.flows.iter().enumerate() {
+            out.raw_line(0, &format!("flow {}:", index.saturating_add(1)))?;
+            for step in &flow.steps {
+                layout::entry(out, 0, step.as_str())?;
+            }
+        }
+        layout::selected_revision(out, Some(&self.revision))
+    }
+}

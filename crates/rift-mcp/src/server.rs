@@ -2529,6 +2529,18 @@ impl RiftMcp {
         Box::pin(self.read_edges(params)).await
     }
 
+    /// Reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
+    /// lead from one to the other, shortest first, each listing its steps in call order. The
+    /// walk is the one `SERVICE :flows` runs, seeded with the pair. Both symbols belong to one
+    /// owner. Use `edges` for the direct edges of one symbol.
+    #[tool]
+    async fn flows(
+        &self,
+        Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsParams>,
+    ) -> Result<Json<rift_protocol::mcp_flows::FlowsResult>, ToolFailure> {
+        Box::pin(self.read_flows(params)).await
+    }
+
     /// Performs search across the index using a query language. `language` names the query
     /// language and defaults to `sparql`.
     ///
@@ -7299,7 +7311,7 @@ done
                 .iter()
                 .map(|tool| tool.name.as_ref())
                 .collect::<Vec<_>>(),
-            ["edges", "facets", "feedback", "search", "symbols"]
+            ["edges", "facets", "feedback", "flows", "search", "symbols"]
         );
         assert!(tools.iter().all(|tool| tool.output_schema.is_some()));
 

@@ -1767,6 +1767,18 @@ async fn operation_failure(
             .edge_page(&edges::request(), OPERATION_PAGE_LIMIT)
             .await
             .err(),
+        Endpoint::Flows => client
+            .flows(
+                &serde_json::from_value(serde_json::json!({
+                    "from": "rift://symbol/cargo/demo/rust/demo#entry",
+                    "to": "rift://symbol/cargo/demo/rust/demo#helper",
+                    "registry": "crates.io",
+                    "revision": "rift://revision/cargo/crates.io/demo@1.0.0"
+                }))
+                .expect("flows request"),
+            )
+            .await
+            .err(),
         Endpoint::Facets => client.facets(&facets::facets_request()).await.err(),
         Endpoint::Patterns => client
             .search_package_patterns(&pattern::pattern_request(), OPERATION_PAGE_LIMIT, 1)

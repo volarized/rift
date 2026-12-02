@@ -5,6 +5,7 @@ pub mod contract;
 pub mod edges;
 mod facets;
 mod failure;
+mod flows;
 mod pattern;
 mod response;
 pub mod search;

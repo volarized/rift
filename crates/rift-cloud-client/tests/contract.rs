@@ -329,7 +329,7 @@ fn every_contract_example_validates_against_its_schema() -> TestResult {
     let mut checked = 0_usize;
     validate_examples(&document, components, &mut checked)?;
     assert_eq!(
-        checked, 21,
+        checked, 23,
         "each request and success response carries an example"
     );
     Ok(())
@@ -341,7 +341,7 @@ fn every_contract_response_example_decodes_through_generated_types() -> TestResu
     let mut checked = 0_usize;
     decode_examples(&document, &mut checked)?;
     assert_eq!(
-        checked, 12,
+        checked, 13,
         "each success response carries a generated response type"
     );
     Ok(())
@@ -444,6 +444,17 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
             let page: rift_protocol::edge_read::EdgeSearchPage = serde_json::from_value(value)?;
             assert!(page.groups.iter().all(|group| group.complete));
         }
+        "#/components/schemas/FlowsResult" => {
+            let result = serde_json::from_value::<rift_protocol::mcp_flows::FlowsResult>(value)?;
+            let request = rift_protocol::mcp_flows::FlowsParams {
+                from: result.from.clone(),
+                to: result.to.clone(),
+                registry: None,
+                revision: Some(result.revision.clone()),
+                max_results: rift_protocol::mcp_flows::FLOWS_MAX_RESULTS,
+            };
+            assert!(result.is_valid_for_request(&request));
+        }
         "#/components/schemas/SearchUnavailable" => {
             serde_json::from_value::<rift_cloud_client::SearchUnavailable>(value)?;
         }
@@ -466,6 +477,7 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
         "#/components/schemas/PackageResolutionRequest"
         | "#/components/schemas/PackageSearchRequest"
         | "#/components/schemas/EdgeSearchRequest"
+        | "#/components/schemas/FlowsParams"
         | "#/components/schemas/PackagePatternRequest"
         | "#/components/schemas/ExactSymbolParams"
         | "#/components/schemas/FacetsParams"

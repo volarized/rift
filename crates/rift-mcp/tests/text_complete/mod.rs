@@ -19,6 +19,8 @@ const SYMBOLS_TOOL: &str = "symbols";
 const FACETS_TOOL: &str = "facets";
 /// Name of the tool whose answer the layout check handles fourth.
 const EDGES_TOOL: &str = "edges";
+/// Name of the tool whose answer the layout check handles fifth.
+const FLOWS_TOOL: &str = "flows";
 
 /// Panics unless the text of a successful `tool` result states what its form promises.
 ///
@@ -58,6 +60,7 @@ fn text_states(tool: &str, result: &CallToolResult) -> Result<(), String> {
         SEARCH_TOOL => layout::text_states(Tool::Search, text, structured),
         SYMBOLS_TOOL => symbols_text_states(text, structured),
         EDGES_TOOL => edges_text_states(text, structured),
+        FLOWS_TOOL => flows_text_states(text, structured),
         FACETS_TOOL if structured.get("declarations").is_some() => {
             syntax_elements_summary_text_states(text, structured)
         }
@@ -107,6 +110,29 @@ fn syntax_elements_summary_text_states(
         && text.contains(revision)
     {
         return Err("working tree revision in compact text".to_owned());
+    }
+    Ok(())
+}
+
+/// Checks a `flows` answer: each flow opens its numbered block and lists its steps in order.
+fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
+    let mut lines = text.lines();
+    for (index, flow) in structured["flows"]
+        .as_array()
+        .ok_or("$.flows")?
+        .iter()
+        .enumerate()
+    {
+        let title = format!("flow {}:", index + 1);
+        if !lines.any(|line| line == title) {
+            return Err(format!("missing `{title}`"));
+        }
+        for step in flow["steps"].as_array().ok_or("$.flows[].steps")? {
+            let step = step.as_str().ok_or("$.flows[].steps[]")?;
+            if !lines.any(|line| line.trim() == step) {
+                return Err(format!("missing the step {step} of `{title}`"));
+            }
+        }
     }
     Ok(())
 }

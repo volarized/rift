@@ -3742,6 +3742,58 @@ impl DeclarationPositionResult {
         })
     }
 }
+/// Reads the paths of call edges that lead from one symbol to another at a selected revision.
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields, default)]
+pub struct FlowsParams {
+    /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_ID"))]
+    pub from: String,
+    /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_ID"))]
+    pub to: String,
+    /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
+    #[validate(length(min = 1u64, max = 4_096u64))]
+    pub registry: Option<String>,
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<digest>` one served working tree. An answer names a commit, a release, or a tree, never a reference.
+    #[validate(
+        length(min = 1u64, max = 8_192u64),
+        regex(path = "REGEX_EXACT_SYMBOL_PARAMS_REVISION")
+    )]
+    pub revision: Option<String>,
+    /// Flows to return, at most 32.
+    #[validate(range(min = 1, max = 32))]
+    #[default(Some(5u64))]
+    pub max_results: Option<u64>,
+}
+/// The flows between a pair of symbols, shortest first.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct FlowsResult {
+    /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    pub from: String,
+    /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    pub to: String,
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<digest>` one served working tree. An answer names a commit, a release, or a tree, never a reference.
+    pub revision: String,
+    /// Distinct flows, shortest first, then in step order.
+    pub flows: Vec<Flow>,
+}
+/// One path of call edges from `from` to `to`.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct Flow {
+    /// The symbols of the path in call order: `from` first, `to` last, each calling the next.
+    pub steps: Vec<String>,
+}
 /// The raw edge request `/v1/edges` answers.
 #[serde_with::skip_serializing_none]
 #[derive(
@@ -5166,6 +5218,137 @@ pub enum EdgesResponse {
     ServiceUnavailableProblemDetails(ProblemDetails),
     ///503: The service is temporarily unavailable.
     ServiceUnavailableSearchUnavailable(SearchUnavailable),
+    ///504: The upstream request timed out.
+    GatewayTimeout(ProblemDetails),
+    ///default: Unknown response
+    Unknown,
+}
+/// Returns the paths of call edges that lead from `from` to `to`, two symbols of one package or runtime owner, in the release `revision` names. Each flow lists its steps in call order, `from` first and `to` last; flows come shortest first.
+#[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
+pub struct FlowsRequest {
+    /// The pair of symbols and the release to read.
+    #[validate(nested)]
+    pub body: FlowsParams,
+}
+impl FlowsRequest {
+    /// Parse the HTTP response into the response enum.
+    pub async fn parse_response(
+        req: reqwest::Response,
+    ) -> anyhow::Result<FlowsResponse> {
+        let status = req.status();
+        if status == http::StatusCode::OK {
+            let data = oas3_gen_support::Diagnostics::<
+                FlowsResult,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(FlowsResponse::Ok(data));
+        }
+        if status == http::StatusCode::BAD_REQUEST {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(FlowsResponse::BadRequest(data));
+        }
+        if status == http::StatusCode::UNAUTHORIZED {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(FlowsResponse::Unauthorized(data));
+        }
+        if status == http::StatusCode::FORBIDDEN {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(FlowsResponse::Forbidden(data));
+        }
+        if status == http::StatusCode::NOT_ACCEPTABLE {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(FlowsResponse::NotAcceptable(data));
+        }
+        if status == http::StatusCode::PAYLOAD_TOO_LARGE {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(FlowsResponse::ContentTooLarge(data));
+        }
+        if status == http::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(FlowsResponse::UnsupportedMediaType(data));
+        }
+        if status == http::StatusCode::TOO_MANY_REQUESTS {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(FlowsResponse::TooManyRequests(data));
+        }
+        if status == http::StatusCode::INTERNAL_SERVER_ERROR {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(FlowsResponse::InternalServerError(data));
+        }
+        if status == http::StatusCode::BAD_GATEWAY {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(FlowsResponse::BadGateway(data));
+        }
+        if status == http::StatusCode::SERVICE_UNAVAILABLE {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(FlowsResponse::ServiceUnavailable(data));
+        }
+        if status == http::StatusCode::GATEWAY_TIMEOUT {
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
+            return Ok(FlowsResponse::GatewayTimeout(data));
+        }
+        let _ = req.bytes().await?;
+        return Ok(FlowsResponse::Unknown);
+    }
+}
+/// Response types for flows
+#[derive(Debug, Clone)]
+pub enum FlowsResponse {
+    ///200: The flows between the pair.
+    Ok(FlowsResult),
+    ///400: Request JSON, query parameters, or field edges are invalid.
+    BadRequest(ProblemDetails),
+    ///401: Authentication is required or credentials are invalid.
+    Unauthorized(ProblemDetails),
+    ///403: Credentials do not permit this operation.
+    Forbidden(ProblemDetails),
+    ///406: The server cannot produce an accepted media type.
+    NotAcceptable(ProblemDetails),
+    ///413: The request body exceeds the request body bound.
+    ContentTooLarge(ProblemDetails),
+    ///415: The request media type is unsupported.
+    UnsupportedMediaType(ProblemDetails),
+    ///429: The request rate limit is exhausted.
+    TooManyRequests(ProblemDetails),
+    ///500: The server encountered an unexpected failure.
+    InternalServerError(ProblemDetails),
+    ///502: The server received an invalid upstream response.
+    BadGateway(ProblemDetails),
+    ///503: The service is temporarily unavailable.
+    ServiceUnavailable(ProblemDetails),
     ///504: The upstream request timed out.
     GatewayTimeout(ProblemDetails),
     ///default: Unknown response

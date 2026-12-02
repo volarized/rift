@@ -3,6 +3,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::identity::{Registry, SymbolAddressOwner, SymbolIdentity};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
 use rift_protocol::mcp_facets::FacetsResult;
+use rift_protocol::mcp_flows::{FlowsParams, FlowsResult};
 use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
 use rift_protocol::read::{FacetsParams, SymbolId};
 use rift_protocol::symbol_read::SymbolIds;
@@ -22,6 +23,7 @@ impl RiftProxy {
         match request.name.as_ref() {
             "symbols" => self.symbol_read(request).await,
             "edges" => self.edge_read(request).await,
+            "flows" => self.flow_read(request).await,
             "search" => self.query_forward(request).await.map(Some),
             "facets" => self.project_facets(request).await,
             _ => Ok(None),
@@ -147,6 +149,66 @@ impl RiftProxy {
                 response
             });
         Ok(Some(bounded_response(response)?))
+    }
+
+    /// Reads the flows between a pair of symbols from the project that owns both, with the
+    /// pair dispatched to that project's own `local` owner.
+    async fn flow_read(
+        &self,
+        request: &CallToolRequestParams,
+    ) -> Result<Option<Result<CallToolResponse, rmcp::ErrorData>>, RiftError> {
+        let arguments = request.arguments.clone().unwrap_or_default();
+        super::super::encode_bounded(&arguments, CANDIDATE_BYTES_MAX)
+            .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+        let Ok(params) = serde_json::from_value::<FlowsParams>(arguments.clone().into()) else {
+            return Ok(Some(self.forward_read(request.clone()).await?));
+        };
+        let from = SymbolIdentity::parse(params.from.as_str())?;
+        let to = SymbolIdentity::parse(params.to.as_str())?;
+        if from.owner() != to.owner() {
+            return Err(invalid("to", "a flow joins symbols of one owner"));
+        }
+        refuse_local_registry(from.owner(), params.registry.as_ref())?;
+        let key = super::super::identity::backend_key(from.owner());
+        let name = key.as_deref().unwrap_or("local");
+        let backend = match key {
+            Some(ref key) => self.project_backend(request, key)?,
+            None => self,
+        };
+        let mut dispatched = params.clone();
+        dispatched.from = super::super::identity::dispatch_id(&params.from, name)?;
+        dispatched.to = super::super::identity::dispatch_id(&params.to, name)?;
+        let mut response = backend
+            .forward_read(request_with_arguments(request, &dispatched)?)
+            .await?;
+        if let Ok(CallToolResponse::Complete(result)) = &response
+            && result.is_error != Some(true)
+        {
+            super::super::encode_bounded(result, CANDIDATE_BYTES_MAX)
+                .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+            let value = result.structured_content.clone().ok_or_else(|| {
+                invalid(
+                    "structuredContent",
+                    "captured response has no structured result",
+                )
+            })?;
+            let mut decoded: FlowsResult = serde_json::from_value(value)
+                .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+            if !decoded.is_valid_for_request(&dispatched) {
+                return Err(invalid("from", "the project answered another pair"));
+            }
+            super::super::identity::qualify_flows(&mut decoded, name)?;
+            let meta = result.meta.clone();
+            response = bounded_response(crate::output::Json(decoded).into_call_tool_result().map(
+                |mut response| {
+                    if let CallToolResponse::Complete(result) = &mut response {
+                        result.meta = meta;
+                    }
+                    response
+                },
+            ))?;
+        }
+        Ok(Some(response))
     }
 
     /// Reads the facets of an accepted project or profile from its own server.

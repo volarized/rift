@@ -125,6 +125,7 @@ fn operation(endpoint: Endpoint) -> Value {
         Endpoint::Search => search(),
         Endpoint::Symbols => symbols(),
         Endpoint::Edges => edges(),
+        Endpoint::Flows => flows(),
         Endpoint::Facets => facets(),
         Endpoint::Patterns => patterns(),
         Endpoint::Declarations => declarations(),
@@ -578,6 +579,57 @@ fn edges() -> Value {
                 "headers": {
                     "Retry-After": {
                         "schema": { "$ref": "#/components/schemas/RetryAfter" },
+                    },
+                },
+            },
+        },
+    })
+}
+
+fn flows() -> Value {
+    json!({
+        "summary": "Read the flows between two package symbols.",
+        "description": "Returns the paths of call edges that lead from `from` to `to`, two symbols of one package or runtime owner, in the release `revision` names. Each flow lists its steps in call order, `from` first and `to` last; flows come shortest first.",
+        "requestBody": {
+            "description": "The pair of symbols and the release to read.",
+            "required": true,
+            "content": {
+                "application/json": {
+                    "schema": { "$ref": "#/components/schemas/FlowsParams" },
+                    "examples": {
+                        "pair": {
+                            "summary": "Flows between two package symbols",
+                            "value": {
+                                "from": "rift://symbol/pypi/idna/python/idna/codec#Codec/encode",
+                                "to": "rift://symbol/pypi/idna/python/idna/core#encode",
+                                "registry": "pypi.org",
+                                "revision": "rift://revision/pypi/pypi.org/idna@3.12",
+                            },
+                        },
+                    },
+                },
+            },
+        },
+        "responses": {
+            "200": {
+                "description": "The flows between the pair.",
+                "content": {
+                    "application/json": {
+                        "schema": { "$ref": "#/components/schemas/FlowsResult" },
+                        "examples": {
+                            "pair": {
+                                "summary": "One flow",
+                                "value": {
+                                    "from": "rift://symbol/pypi/idna/python/idna/codec#Codec/encode",
+                                    "to": "rift://symbol/pypi/idna/python/idna/core#encode",
+                                    "revision": "rift://revision/pypi/pypi.org/idna@3.12",
+                                    "flows": [{"steps": [
+                                        "rift://symbol/pypi/idna/python/idna/codec#Codec/encode",
+                                        "rift://symbol/pypi/idna/python/idna/core#encode",
+                                    ]}],
+                                },
+                            },
+                        },
                     },
                 },
             },

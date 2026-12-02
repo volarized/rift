@@ -4,6 +4,7 @@ use crate::output::Json;
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult, SymbolEdges};
+use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsParams, FlowsResult};
 use rift_protocol::mcp_symbol::{SymbolResult, SymbolSections, SymbolsParams, SymbolsResult};
 use rift_protocol::read::SymbolId;
 use rift_protocol::read::SymbolInclude;
@@ -147,6 +148,57 @@ impl RiftMcp {
         })
     }
 
+    /// Reads the flows from `params.from` to `params.to`: a project pair from the served tree,
+    /// a package or runtime pair from the global API at its selected release.
+    pub(in crate::server) async fn read_flows(
+        &self,
+        mut params: FlowsParams,
+    ) -> Result<Json<FlowsResult>, super::ToolFailure> {
+        if !(1..=FLOWS_MAX_RESULTS).contains(&params.max_results) {
+            return Err(read_failure(
+                errors::server::read_invalid()
+                    .field("max_results")
+                    .violation(format!("a flows read lists 1 to {FLOWS_MAX_RESULTS} flows"))
+                    .error(),
+            ));
+        }
+        let from = SymbolIdentity::parse(params.from.as_str()).map_err(read_failure)?;
+        let to = SymbolIdentity::parse(params.to.as_str()).map_err(read_failure)?;
+        if from.owner() != to.owner() {
+            return Err(read_failure(
+                errors::server::read_invalid()
+                    .field("to")
+                    .violation("a flow joins symbols of one owner")
+                    .error(),
+            ));
+        }
+        if !matches!(
+            from.owner(),
+            SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+        ) {
+            return Box::pin(self.local_flows(&params)).await.map(Json);
+        }
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_workspace(super::wire::ErrorPhase::Read, deadline)
+            .await?;
+        resolved
+            .published
+            .configuration
+            .accepted_for_tool(super::wire::ErrorPhase::Read)?;
+        let configuration = resolved.published.configuration.global_configuration();
+        select_package_release(
+            &configuration.registries,
+            resolved.published.reads.dependency_context(),
+            from.owner(),
+            &mut params.registry,
+            &mut params.revision,
+        );
+        let client = within_deadline(deadline, "flows", self.global.client(&configuration)).await?;
+        let flows = within_deadline(deadline, "flows", client.flows(&params)).await?;
+        Ok(Json(flows))
+    }
+
     /// Reads one symbol and its requested sections from one selected revision.
     pub(in crate::server) async fn read_mcp_symbol(
         &self,
@@ -288,6 +340,12 @@ fn select_package_release(
             *registry = defaults.for_manager(manager);
         }
         *revision = crate::global::workspace_release(context, owner, registry.as_ref());
+    }
+}
+
+impl super::ReadAnswer for FlowsResult {
+    fn warnings_mut(&mut self) -> &mut Vec<super::ReadWarning> {
+        &mut self.warnings
     }
 }
 
@@ -534,6 +592,42 @@ mod tests {
                 .any(|edge| edge.symbol.as_str().ends_with("#caller")),
             "{edges:#?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn flows_lead_from_the_first_caller_to_the_last_callee() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(
+            directory.path().join("index.ts"),
+            "export function parse() { return 1; }\nexport function load() { return parse(); }\nexport function main() { return load(); }\n",
+        )?;
+        let server =
+            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let id = |name: &str| format!("rift://symbol/local/typescript/@file/index.ts#{name}");
+        let params: FlowsParams =
+            serde_json::from_value(json!({"from": id("main"), "to": id("parse")}))?;
+        let Json(answer) = server.read_flows(params.clone()).await?;
+        assert!(answer.is_valid_for_request(&params), "{answer:#?}");
+        let steps = answer
+            .flows
+            .iter()
+            .map(|flow| {
+                flow.steps
+                    .iter()
+                    .map(|step| step.as_str().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            steps,
+            vec![vec![id("main"), id("load"), id("parse")]],
+            "{answer:#?}"
+        );
+        let reversed: FlowsParams =
+            serde_json::from_value(json!({"from": id("parse"), "to": id("main")}))?;
+        assert!(server.read_flows(reversed).await?.0.flows.is_empty());
         Ok(())
     }
 

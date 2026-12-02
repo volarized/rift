@@ -17,12 +17,6 @@ retry = { attempts = 2, delay = \"1ms\", delay_limit = \"1ms\" }\n";
 pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
     let mut requests = vec![
         ("symbols", json!({ "name": "beacon_one" })),
-        ("edges", json!({ "name": "beacon_one" })),
-        // The fixture global API answers the edges of a collected package symbol.
-        (
-            "edges",
-            json!({ "name": "helper_beacon", "scope": "global" }),
-        ),
         ("search", json!({ "query": "beacon", "max_results": 1 })),
         ("search", json!({ "query": "beacon", "include": {} })),
         // The fixture global API's collected package answers these: a package hit
@@ -90,6 +84,7 @@ pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
             json!({ "symbol_name": "escaped_source", "symbol_path": "notes for café.rs" }),
         ),
     ];
+    requests.extend(edge_read_corpus());
     requests.extend(dependency_scope_search_corpus());
     requests.extend(package_argument_corpus());
     requests.extend(revision_read_corpus());
@@ -165,6 +160,15 @@ pub(crate) async fn prepared_corpus(
             object.remove("symbol_name");
             object.remove("symbol_path");
             object.insert("symbol".to_owned(), json!(id));
+        }
+        if *tool == "flows" {
+            for (field, name, path) in [
+                ("from", "calls_callee", "traversal_caller.py"),
+                ("to", "callee", "traversal_callee.py"),
+            ] {
+                request[field] =
+                    json!(crate::workspace_client::captured_seed(client, name, path).await?);
+            }
         }
         if *tool == "search" {
             let query = request["query"]
@@ -380,6 +384,22 @@ pub(crate) const TRAVERSAL_CALLEE: &str = "rift://symbol/local/python/traversal_
 pub(crate) const TRAVERSAL_CALLER: &str =
     "rift://symbol/local/python/traversal_caller#calls_callee";
 
+/// Edge and flow reads: a project symbol, a collected package symbol, and a pair the
+/// traversal fixture joins by one call edge.
+fn edge_read_corpus() -> Vec<(&'static str, Value)> {
+    vec![
+        ("edges", json!({ "name": "beacon_one" })),
+        (
+            "edges",
+            json!({ "name": "helper_beacon", "scope": "global" }),
+        ),
+        (
+            "flows",
+            json!({ "from": TRAVERSAL_CALLER, "to": TRAVERSAL_CALLEE }),
+        ),
+    ]
+}
+
 /// Search requests only the lexical search-index tier can fully answer: a multi-word
 /// prose query merging in hits identifier search alone would not surface, and a query
 /// that only `notes.txt` answers, since identifier search never reaches its content.
@@ -410,6 +430,14 @@ fn revision_read_corpus() -> Vec<(&'static str, Value)> {
         (
             "facets",
             json!({ "symbol_name": "beacon_one", "revision": "rift://revision/git/main" }),
+        ),
+        (
+            "flows",
+            json!({
+                "from": TRAVERSAL_CALLER,
+                "to": TRAVERSAL_CALLEE,
+                "revision": "rift://revision/git/main"
+            }),
         ),
     ]
 }

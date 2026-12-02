@@ -205,6 +205,21 @@ pub(super) fn qualify_symbol_edges(
     qualify_warnings(entry.warnings_mut(), backend)
 }
 
+/// Qualifies the pair and every step of each flow with `backend`.
+pub(super) fn qualify_flows(
+    result: &mut rift_protocol::mcp_flows::FlowsResult,
+    backend: &str,
+) -> Result<(), RiftError> {
+    qualify_id(&mut result.from, backend)?;
+    qualify_id(&mut result.to, backend)?;
+    for flow in &mut result.flows {
+        for step in &mut flow.steps {
+            qualify_id(step, backend)?;
+        }
+    }
+    qualify_warnings(&mut result.warnings, backend)
+}
+
 pub(super) fn qualify_symbol_result(
     result: &mut SymbolResult,
     backend: &str,

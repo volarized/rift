@@ -28,7 +28,7 @@ use super::installed::{InstalledAnalyses, InstalledTarget};
 mod flows;
 mod inventory;
 mod targets;
-pub(super) use flows::{AcquiredFlows, FlowAcquisition};
+pub(super) use flows::{AcquiredFlows, FlowAcquisition, stored_flows};
 pub(crate) use inventory::EngineInventoryCache;
 use inventory::InventoryRead;
 

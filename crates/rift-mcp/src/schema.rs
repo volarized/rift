@@ -51,6 +51,15 @@ impl RiftMcp {
 /// crates.io release the global index holds.
 const GLOBAL_EXAMPLE_SYMBOL: &str = "rift://symbol/cargo/serde_core/rust/serde_core/ser#Serialize";
 
+/// The caller the flow example of a server reading the global scope by default starts at, in
+/// the package of [`GLOBAL_EXAMPLE_SYMBOL`].
+const GLOBAL_EXAMPLE_CALLER: &str =
+    "rift://symbol/cargo/serde_core/rust/serde_core/ser#Serialize/serialize";
+
+/// The callee the flow example of a server reading the global scope by default ends at.
+const GLOBAL_EXAMPLE_CALLEE: &str =
+    "rift://symbol/cargo/serde_core/rust/serde_core/ser#Serializer/serialize_str";
+
 /// The release of [`GLOBAL_EXAMPLE_SYMBOL`]'s package the pinned examples read.
 const GLOBAL_EXAMPLE_REVISION: &str = "rift://revision/cargo/crates.io/serde_core@1.0.229";
 
@@ -62,7 +71,7 @@ const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
     ":symbol ?symbol; :index ?index . ?symbol :id ?id; :registry ?registry; :name ?name } } ORDER BY ?index LIMIT 5"
 );
 
-/// Replaces the examples of `search`, `symbols`, `edges`, and `facets` with ones that read a package
+/// Replaces the examples of `search`, `symbols`, `edges`, `flows`, and `facets` with ones that read a package
 /// release, for a server whose `[search] default_scope` is `global`.
 ///
 /// The declared examples name a project's own symbols and files, which a server holding no
@@ -80,6 +89,9 @@ pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
             "edges" => json!([
                 { "id": GLOBAL_EXAMPLE_SYMBOL },
                 { "id": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
+            ]),
+            "flows" => json!([
+                { "from": GLOBAL_EXAMPLE_CALLER, "to": GLOBAL_EXAMPLE_CALLEE },
             ]),
             "facets" => json!([
                 { "symbol": GLOBAL_EXAMPLE_SYMBOL },
@@ -151,7 +163,7 @@ mod tests {
                 .expect("every tool lists examples");
             if !matches!(
                 served.name.as_ref(),
-                "search" | "symbols" | "edges" | "facets"
+                "search" | "symbols" | "edges" | "flows" | "facets"
             ) {
                 assert_eq!(served, declared, "{} keeps its examples", served.name);
                 continue;
