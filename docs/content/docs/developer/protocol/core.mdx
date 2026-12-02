@@ -93,7 +93,7 @@ paging and the diagnostic records available through `rift server logs`.
 source kind. A synthetic symbol carries neither a location nor a package. Dependency and
 standard-library symbols can carry facts even when their provider cannot return source bytes.
 The declaration's own source-catalog unit, where its location differs from the project, rides on
-a [`get_symbol`](/docs/mcp#tool-get_symbol) declaration binding, addressed by `unit` instead
+a [`symbols`](/docs/mcp#tool-symbols) declaration binding, addressed by `unit` instead
 of the `path` a project declaration carries. The logical symbol identity remains separate from
 that physical source address.
 
@@ -135,5 +135,5 @@ served tree no longer holds answers no `co_changes` edge.
 The walk is bounded by the configured history depth. A commit that changed more than 256
 declarations counts toward no `co_changes` edge, and one history answers at most 32 of them.
 [`CoChangeTruncation`](/docs/developer/protocol/reference#CoChangeTruncation) counts what either
-bound left out. The history rides a [`get_symbol`](/docs/mcp#tool-get_symbol) result when the
+bound left out. The history rides a [`symbols`](/docs/mcp#tool-symbols) result when the
 request asks for it.

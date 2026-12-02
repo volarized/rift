@@ -36,8 +36,8 @@ impl RiftMcp {
                 let output = Arc::make_mut(output);
                 rift_protocol::schema::strip_optional_null_arms(output);
                 rift_protocol::schema::strip_response_warnings(output);
-                if matches!(tool.name.as_ref(), "get_symbol" | "search") {
-                    // These result unions contain only objects. Keep their union constraints
+                if tool.name.as_ref() == "search" {
+                    // This result union contains only objects. Keep its union constraints
                     // while declaring the root type required by earlier MCP clients.
                     output.insert("type".to_owned(), json!("object"));
                 }
@@ -62,7 +62,7 @@ const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
     ":symbol ?symbol; :index ?index . ?symbol :id ?id; :registry ?registry; :name ?name } } ORDER BY ?index LIMIT 5"
 );
 
-/// Replaces the examples of `search`, `get_symbol`, and `facets` with ones that read a package
+/// Replaces the examples of `search`, `symbols`, and `facets` with ones that read a package
 /// release, for a server whose `[search] default_scope` is `global`.
 ///
 /// The declared examples name a project's own symbols and files, which a server holding no
@@ -72,7 +72,7 @@ pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
     for tool in tools {
         let examples = match tool.name.as_ref() {
             "search" => json!([{ "query": GLOBAL_EXAMPLE_SEARCH }]),
-            "get_symbol" => json!([
+            "symbols" => json!([
                 { "id": GLOBAL_EXAMPLE_SYMBOL },
                 { "id": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
                 { "id": GLOBAL_EXAMPLE_SYMBOL, "include": ["history"] },
@@ -145,7 +145,7 @@ mod tests {
             let examples = served.input_schema["examples"]
                 .as_array()
                 .expect("every tool lists examples");
-            if !matches!(served.name.as_ref(), "search" | "get_symbol" | "facets") {
+            if !matches!(served.name.as_ref(), "search" | "symbols" | "facets") {
                 assert_eq!(served, declared, "{} keeps its examples", served.name);
                 continue;
             }
@@ -230,7 +230,7 @@ mod tests {
     fn object_output_unions_keep_their_original_constraints() {
         let declared = RiftMcp::declared_tool_router().list_all();
         let served = tool_listing();
-        for name in ["get_symbol", "search"] {
+        for name in ["symbols", "search"] {
             let original = declared
                 .iter()
                 .find(|tool| tool.name == name)

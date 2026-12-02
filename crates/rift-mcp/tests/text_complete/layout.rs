@@ -32,7 +32,7 @@ const PATHS_TRUNCATED_TAIL: &str = "+ paths | truncated";
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Tool {
     Search,
-    GetSymbol,
+    SymbolLookup,
 }
 
 impl Tool {
@@ -40,14 +40,14 @@ impl Tool {
     fn items_key(self) -> &'static str {
         match self {
             Self::Search => "results",
-            Self::GetSymbol => "hits",
+            Self::SymbolLookup => "hits",
         }
     }
 
     /// What the title of the items section counts.
     fn noun(self) -> &'static str {
         match self {
-            Self::Search | Self::GetSymbol => "result",
+            Self::Search | Self::SymbolLookup => "result",
         }
     }
 }
@@ -159,7 +159,7 @@ fn items_states(tool: Tool, entries: &[&str], items: &[Value]) -> Result<(), Str
         }
     }
     plan.states(&symbols)?;
-    if tool == Tool::GetSymbol {
+    if tool == Tool::SymbolLookup {
         single_symbol_ends_with_source(entries, items)?;
     }
     Ok(())
@@ -210,7 +210,7 @@ fn item_indent(several: bool) -> usize {
     }
 }
 
-/// A single `get_symbol` hit writes its source last, so the items section ends with it.
+/// A single `symbols` hit writes its source last, so the items section ends with it.
 fn single_symbol_ends_with_source(entries: &[&str], items: &[Value]) -> Result<(), String> {
     let source = match items {
         [hit] => hit.get("source").and_then(Value::as_str),
@@ -640,7 +640,7 @@ fn commit_paths_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<(), 
     )
 }
 
-/// Checks one `get_symbol` hit against its lines.
+/// Checks one `symbols` hit against its lines.
 fn symbol_hit(item: &Item<'_>, hit: &Value, at: &str) -> Result<(), String> {
     let place = place_of(
         text_at(hit, "/path"),
@@ -853,7 +853,7 @@ mod tests {
 \t\t\t\t}
 ";
 
-    /// A `get_symbol` answer with an incomplete history and a source.
+    /// A `symbols` answer with an incomplete history and a source.
     fn symbol_answer() -> Value {
         json!({
             "hits": [{
@@ -954,7 +954,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            text_states(Tool::GetSymbol, SYMBOL_TEXT, &symbol_answer()),
+            text_states(Tool::SymbolLookup, SYMBOL_TEXT, &symbol_answer()),
             Ok(())
         );
     }
@@ -987,7 +987,7 @@ mod tests {
     #[test]
     fn a_wrong_count_in_the_title_is_refused() -> Result<(), String> {
         search_refusal("3 results", "4 results", "$.results")?;
-        let failure = refused(Tool::GetSymbol, "2 results\n", &symbol_answer())?;
+        let failure = refused(Tool::SymbolLookup, "2 results\n", &symbol_answer())?;
         assert!(failure.contains("$.hits"), "{failure}");
         Ok(())
     }
@@ -1022,10 +1022,10 @@ mod tests {
         )?;
         search_refusal("\t\tb.rs\n", "\tb.rs\n", "$.results[1]")?;
         let text = edited(SYMBOL_TEXT, "\tsrc/a.rs:3", "src/a.rs:3")?;
-        let failure = refused(Tool::GetSymbol, &text, &symbol_answer())?;
+        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("src/a.rs:3"), "{failure}");
         let text = edited(SYMBOL_TEXT, "\trift://symbol", "\t\trift://symbol")?;
-        let failure = refused(Tool::GetSymbol, &text, &symbol_answer())?;
+        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("$.hits[0].symbol.id"), "{failure}");
         Ok(())
     }
@@ -1051,7 +1051,7 @@ mod tests {
     fn a_missing_location_is_refused() -> Result<(), String> {
         search_refusal("src/a.rs:10", "src/a.rs:11", "$.results[0]")?;
         let text = edited(SYMBOL_TEXT, "src/a.rs:3", "src/a.rs:4")?;
-        let failure = refused(Tool::GetSymbol, &text, &symbol_answer())?;
+        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("$.hits[0]"), "{failure}");
         Ok(())
     }
@@ -1064,7 +1064,7 @@ mod tests {
             "$.results[0].hit",
         )?;
         let text = edited(SYMBOL_TEXT, "\trift://symbol/rust/src/a.rs/a\n", "")?;
-        let failure = refused(Tool::GetSymbol, &text, &symbol_answer())?;
+        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("$.hits[0].symbol.id"), "{failure}");
         Ok(())
     }
@@ -1793,15 +1793,15 @@ mod tests {
     }
 
     #[test]
-    fn single_source_is_unindented_and_ends_a_get_symbol_text() -> Result<(), String> {
+    fn single_source_is_unindented_and_ends_a_symbol_lookup_text() -> Result<(), String> {
         let text = edited(SYMBOL_TEXT, "\tpub fn a() {}\n", "\t\tpub fn a() {}\n")?;
-        let failure = refused(Tool::GetSymbol, &text, &symbol_answer())?;
+        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("$.hits[0].source"), "{failure}");
         let trailing = format!("{SYMBOL_TEXT}\trift://symbol/rust/src/a.rs/a\n");
-        let failure = refused(Tool::GetSymbol, &trailing, &symbol_answer())?;
+        let failure = refused(Tool::SymbolLookup, &trailing, &symbol_answer())?;
         assert!(failure.contains("must end with the source"), "{failure}");
         let after = format!("{SYMBOL_TEXT}rift://symbol/rust/src/a.rs/a\n");
-        let failure = refused(Tool::GetSymbol, &after, &symbol_answer())?;
+        let failure = refused(Tool::SymbolLookup, &after, &symbol_answer())?;
         assert!(failure.contains("$.layout"), "{failure}");
         Ok(())
     }
@@ -1811,7 +1811,7 @@ mod tests {
         let answer = with(symbol_answer(), "/hits/0/source", json!(""));
         let text = SYMBOL_TEXT.replace("\tpub fn a() {}\n", "\n");
         assert_eq!(
-            answer.and_then(|answer| text_states(Tool::GetSymbol, &text, &answer)),
+            answer.and_then(|answer| text_states(Tool::SymbolLookup, &text, &answer)),
             Ok(())
         );
     }
@@ -1853,27 +1853,27 @@ mod tests {
     #[test]
     fn a_history_edge_without_its_entry_is_refused() -> Result<(), String> {
         let text = edited(SYMBOL_TEXT, " | signature changed", " | signature_changed")?;
-        let failure = refused(Tool::GetSymbol, &text, &symbol_answer())?;
+        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(
             failure.contains("$.hits[0].history.edges[0].change"),
             "{failure}"
         );
         let text = edited(SYMBOL_TEXT, "1f2080e5", "1f2080e")?;
-        let failure = refused(Tool::GetSymbol, &text, &symbol_answer())?;
+        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("edges[0].commit.revision"), "{failure}");
         let text = edited(
             SYMBOL_TEXT,
             " | 2b000000 | introduced in",
             " | 2b000000 | introduced",
         )?;
-        let failure = refused(Tool::GetSymbol, &text, &symbol_answer())?;
+        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("edges[1].edge"), "{failure}");
         let text = edited(
             SYMBOL_TEXT,
             "\t\tco changes | rift://symbol/rust/src/b.rs/b | 2 commits\n",
             "",
         )?;
-        let failure = refused(Tool::GetSymbol, &text, &symbol_answer())?;
+        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("edges[2]"), "{failure}");
         Ok(())
     }
@@ -1881,12 +1881,12 @@ mod tests {
     #[test]
     fn the_history_label_follows_the_complete_flag() -> Result<(), String> {
         let text = edited(SYMBOL_TEXT, "history (incomplete):", "history:")?;
-        let failure = refused(Tool::GetSymbol, &text, &symbol_answer())?;
+        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("$.hits[0].history.complete"), "{failure}");
         let complete = with(symbol_answer(), "/hits/0/history/complete", json!(true))?;
-        let failure = refused(Tool::GetSymbol, SYMBOL_TEXT, &complete)?;
+        let failure = refused(Tool::SymbolLookup, SYMBOL_TEXT, &complete)?;
         assert!(failure.contains("$.hits[0].history.complete"), "{failure}");
-        assert_eq!(text_states(Tool::GetSymbol, &text, &complete), Ok(()));
+        assert_eq!(text_states(Tool::SymbolLookup, &text, &complete), Ok(()));
         Ok(())
     }
 

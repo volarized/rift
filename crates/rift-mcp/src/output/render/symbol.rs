@@ -1,11 +1,11 @@
-//! Text of one `get_symbol` hit.
+//! Text of one `symbols` hit.
 
 use rift_protocol::documentation::{
     DocumentationContext, DocumentationHit, DocumentationReferenceHit,
 };
-use rift_protocol::mcp_symbol::{FoundSymbol, GetSymbolResult, SymbolDeclaration};
+use rift_protocol::mcp_symbol::{FoundSymbol, SymbolDeclaration, SymbolResult};
 use rift_protocol::read::{
-    CoChangeTruncation, GetSymbolHit, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory,
+    CoChangeTruncation, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory, SymbolLookupHit,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
 
@@ -22,9 +22,9 @@ const DETAIL_INDENT: usize = 2;
 /// The member a history edge's wire object names its edge kind under.
 const EDGE_TAG: &str = "edge";
 
-/// Writes one `get_symbol` hit: the declaration, its place, then each requested section.
-pub(super) fn hit(lines: &mut Lines<'_>, hit: &GetSymbolHit) -> Result<(), TextError> {
-    let GetSymbolHit {
+/// Writes one `symbols` hit: the declaration, its place, then each requested section.
+pub(super) fn hit(lines: &mut Lines<'_>, hit: &SymbolLookupHit) -> Result<(), TextError> {
+    let SymbolLookupHit {
         symbol,
         path,
         unit,
@@ -249,11 +249,11 @@ fn commit_spelling(revision: &Revision) -> &str {
 
 pub(super) fn canonical(
     out: &mut crate::output::text::TextWriter,
-    result: &GetSymbolResult,
+    result: &SymbolResult,
 ) -> Result<(), TextError> {
     match result {
-        GetSymbolResult::Found(found) => found_symbol(out, found),
-        GetSymbolResult::Missing {
+        SymbolResult::Found(found) => found_symbol(out, found),
+        SymbolResult::Missing {
             symbol_not_found, ..
         } => {
             out.raw_line(0, &symbol_not_found.message)?;
@@ -266,7 +266,7 @@ pub(super) fn canonical(
             }
             Ok(())
         }
-        GetSymbolResult::Unavailable {
+        SymbolResult::Unavailable {
             id,
             revision,
             reason,

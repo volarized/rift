@@ -969,7 +969,7 @@ mod tests {
 
     /// `scope` takes serde's `default`, which reads the enum's own `Default`; this pins
     /// the advertised default to the `project` member that impl selects, the default
-    /// `get_symbol` advertises for the same field.
+    /// `symbols` advertises for the same field.
     #[test]
     fn search_params_schema_scope_default_is_local() {
         let schema = serde_json::to_value(schemars::schema_for!(SearchParams)).expect("schema");
@@ -1131,7 +1131,7 @@ mod tests {
         use crate::dependencies::REQUESTED_PACKAGES_MAX;
         let schemas = [
             serde_json::to_value(schemars::schema_for!(SearchParams)).expect("schema"),
-            serde_json::to_value(schemars::schema_for!(crate::read::GetSymbolParams))
+            serde_json::to_value(schemars::schema_for!(crate::read::SymbolLookupParams))
                 .expect("schema"),
         ];
         for schema in schemas {

@@ -134,9 +134,9 @@ impl AdjacencyWalk<'_> {
                 }
                 claim_request(&mut self.remaining, &mut self.reached)?;
                 let answer = client
-                    .get_symbol(&exact_request(&declaration.id, &declaration.revision))
+                    .symbols(&exact_request(&declaration.id, &declaration.revision))
                     .await?;
-                let rift_protocol::symbol_read::GetSymbolResult::Found {
+                let rift_protocol::symbol_read::ExactSymbolResult::Found {
                     symbol, revision, ..
                 } = answer
                 else {

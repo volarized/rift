@@ -445,9 +445,9 @@ impl GlobalState {
     pub(crate) async fn exact_symbol(
         &self,
         configuration: &GlobalConfiguration,
-        params: &rift_protocol::symbol_read::GetSymbolParams,
-    ) -> Result<rift_protocol::symbol_read::GetSymbolResult, RiftError> {
-        self.client(configuration).await?.get_symbol(params).await
+        params: &rift_protocol::symbol_read::ExactSymbolParams,
+    ) -> Result<rift_protocol::symbol_read::ExactSymbolResult, RiftError> {
+        self.client(configuration).await?.symbols(params).await
     }
 
     /// The facets of one package or runtime symbol, read from the global API.
@@ -1908,8 +1908,8 @@ mod tests {
                 expected
             );
         }
-        let mut params: rift_protocol::symbol_read::GetSymbolParams = authored_example();
-        params.include = rift_protocol::read::GetSymbolInclude {
+        let mut params: rift_protocol::symbol_read::ExactSymbolParams = authored_example();
+        params.include = rift_protocol::read::SymbolInclude {
             documentation: true,
             history: true,
         };

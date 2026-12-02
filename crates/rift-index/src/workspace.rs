@@ -3731,7 +3731,7 @@ impl WorkspaceIndex {
     ///
     /// Each is built once and kept, and a refusal one of them meets is kept for the read
     /// that asks for it. The publication that completes preparation calls this before it
-    /// is published, so its first `search` or `get_symbol` finds them built. The symbol
+    /// is published, so its first `search` or `symbols` finds them built. The symbol
     /// view and the documentation layer both read the declaration inventory, so it is
     /// built first and the two then build side by side on the calling pool.
     pub fn prepare_reads(&self) {
@@ -8368,7 +8368,7 @@ pub fn declaration_identity(matched: SymbolMatch<'_>) -> DocumentIdentity {
 
 /// One index document for a symbol declaration. `identity` is minted by the same
 /// [`rift_core::symbol_identity`] the read service uses for that declaration's wire
-/// `SymbolId`, so a lexical hit's identity equals the id `get_symbol` returns for it.
+/// `SymbolId`, so a lexical hit's identity equals the id `symbols` returns for it.
 ///
 /// Every field a provider published lands in its own column. A provider that publishes
 /// no signature leaves that field absent. The declaration's source stays out: it is a
@@ -8531,7 +8531,7 @@ fn bounded_field(value: &str, bytes_max: usize) -> String {
 ///
 /// Percent-encoding can widen a path or a qualified name past the wire's own address
 /// ceiling, so this is reachable from a legal workspace rather than a programmer error.
-/// The file keeps answering `get_symbol` and identifier search; only its place in the
+/// The file keeps answering `symbols` and identifier search; only its place in the
 /// searchable corpus is absent, and the log says which path lost it.
 pub(crate) fn document(
     identity: String,
@@ -8593,7 +8593,7 @@ impl LeftOut {
             error = error.as_str(),
             "declarations left out of the search index: an address or a field runs past \
              the document shape; the count is this pass's total and the path is the first \
-             of them, and every file still answers get_symbol and identifier search"
+             of them, and every file still answers symbols and identifier search"
         );
     }
 }

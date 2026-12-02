@@ -544,7 +544,7 @@ fn symbols() -> Value {
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": { "$ref": "#/components/schemas/GetSymbolParams" },
+                    "schema": { "$ref": "#/components/schemas/ExactSymbolParams" },
                     "examples": {
                         "exact": {
                             "value": {
@@ -563,7 +563,7 @@ fn symbols() -> Value {
                 "description": "One exact logical symbol.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/GetSymbolResult" },
+                        "schema": { "$ref": "#/components/schemas/ExactSymbolResult" },
                         "examples": {
                             "exact": symbols_200_exact(),
                         },
@@ -577,7 +577,7 @@ fn symbols() -> Value {
                         "schema": { "$ref": "#/components/schemas/ProblemDetails" },
                     },
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/GetSymbolResult" },
+                        "schema": { "$ref": "#/components/schemas/ExactSymbolResult" },
                     },
                 },
                 "headers": {
@@ -590,7 +590,7 @@ fn symbols() -> Value {
                 "description": "The valid identity is absent from the completely searched exact selection.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/GetSymbolResult" },
+                        "schema": { "$ref": "#/components/schemas/ExactSymbolResult" },
                     },
                 },
             },

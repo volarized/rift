@@ -30,24 +30,6 @@ Parameters:
 - `text` (required) - Report text sent verbatim.
 - `include` - Diagnostic fields to send alongside `text`.
 
-## get_symbol
-
-Reads one logical symbol by its canonical `id` and reports the selected `revision`.
-`page` selects declarations at that revision. Documentation and declaration source are
-selected by default. `include` adds sections and `exclude` removes them. A complete miss
-returns no content. An unavailable selection returns its typed cause. Use `search` to
-discover identities and `facets` to read syntax structure.
-
-Parameters:
-
-- `id` (required) - Canonical symbol address.
-- `registry` - Selects the defining registry of a package symbol.
-- `include` - Sections to add to the default `documentation`, `source`, and `edges` selections.
-- `exclude` - Sections to remove after applying the defaults and `include`.
-- `revision` - Selects a commit, release, or served tree.
-- `page` - The 1-based declaration page.
-- `max_results` - Declarations per page, at most 10,000.
-
 ## search
 
 Performs search across the index using a query language. `language` names the query
@@ -65,4 +47,23 @@ Parameters:
 - `page` - The 1-based page to read.
 - `max_results` - Answer rows per page, at most 1000.
 - `revision` - The indexed revision to read.
+
+## symbols
+
+Reads one logical symbol by its canonical `id`, or each symbol of a list of IDs, and
+reports the selected `revision`. The answer holds one entry per ID, in request order.
+`page` selects declarations at that revision. Documentation and declaration source are
+selected by default. `include` adds sections and `exclude` removes them. A complete miss
+returns no content. An unavailable selection returns its typed cause. Use `search` to
+discover identities and `facets` to read syntax structure.
+
+Parameters:
+
+- `id` (required) - Canonical symbol address, or a list of distinct addresses.
+- `registry` - Selects the defining registry of a package symbol.
+- `include` - Sections to add to the default `documentation`, `source`, and `edges` selections.
+- `exclude` - Sections to remove after applying the defaults and `include`.
+- `revision` - Selects a commit, release, or served tree.
+- `page` - The 1-based declaration page.
+- `max_results` - Declarations per page, at most 10,000.
 

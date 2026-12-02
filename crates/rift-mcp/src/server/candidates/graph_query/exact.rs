@@ -7,7 +7,7 @@ use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
 use rift_protocol::read::{FacetsParams, ReadWarning, Symbol, SymbolId, SyntaxElement};
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
-use rift_protocol::symbol_read::{GetSymbolParams, GetSymbolResult, SymbolUnavailableReason};
+use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, SymbolUnavailableReason};
 use rift_search::sparql::{
     GraphDatasetBuilder, GraphFact, GraphLimits, GraphQuery, RevisionIri, SymbolAddress,
     SymbolSelection,
@@ -109,7 +109,7 @@ impl RiftMcp {
             warnings: Vec::new(),
         };
         match answer {
-            GetSymbolResult::Found {
+            ExactSymbolResult::Found {
                 symbol,
                 history,
                 warnings,
@@ -122,11 +122,11 @@ impl RiftMcp {
                 result.symbol = Some(symbol);
                 result.warnings = warnings;
             }
-            GetSymbolResult::Missing { warnings, .. } => {
+            ExactSymbolResult::Missing { warnings, .. } => {
                 result.warnings = warnings;
                 return Ok(Ok(Some(result)));
             }
-            GetSymbolResult::Unavailable {
+            ExactSymbolResult::Unavailable {
                 reason, warnings, ..
             } => {
                 return Ok(Err(SearchUnavailable::Unavailable {
@@ -220,11 +220,11 @@ fn record_facet_cut(bound: &'static str) {
     );
 }
 
-pub(super) fn exact_request(id: &SymbolId, revision: &Revision) -> GetSymbolParams {
-    GetSymbolParams {
+pub(super) fn exact_request(id: &SymbolId, revision: &Revision) -> ExactSymbolParams {
+    ExactSymbolParams {
         registry: None,
         id: id.clone(),
-        include: rift_protocol::read::GetSymbolInclude::default(),
+        include: rift_protocol::read::SymbolInclude::default(),
         revision: Some(revision.clone()),
         max_results: 1,
         page: 1,

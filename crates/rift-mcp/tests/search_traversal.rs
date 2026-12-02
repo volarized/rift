@@ -2072,9 +2072,10 @@ async fn read_dependency_hit(
 ) -> TestResult {
     let symbol = call_retrying_acceptance(
         client,
-        tool_request("get_symbol", &json!({"id":hit["hit"]["symbol"]["id"]})),
+        tool_request("symbols", &json!({"id":hit["hit"]["symbol"]["id"]})),
     )
     .await?;
+    let symbol = &symbol["symbols"][0];
     assert!(symbol.get("outcome").is_none(), "{symbol}");
     assert_eq!(
         symbol["symbol"]["id"], hit["hit"]["symbol"]["id"],

@@ -5,10 +5,10 @@ use rift_protocol::error::{
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     CommitAuthor, DiagnosticContext, Digest, Documentation, DocumentationFormat, EdgeKind,
-    ExactKind, Extensions, FacetsResult, GetSymbolHit, GetSymbolResult, HistoryChange,
-    HistoryCommit, HistoryEdge, Language, PackageIdentity, Pagination, ProjectPath, ReadWarning,
-    RevisionId, Signature, SourceKind, SourceLocationKind, SourceUnitId, Symbol, SymbolHistory,
-    SymbolId, SymbolKind, SymbolOrigin, SymbolVersionKind, TextRange,
+    ExactKind, Extensions, FacetsResult, HistoryChange, HistoryCommit, HistoryEdge, Language,
+    PackageIdentity, Pagination, ProjectPath, ReadWarning, RevisionId, Signature, SourceKind,
+    SourceLocationKind, SourceUnitId, Symbol, SymbolHistory, SymbolId, SymbolKind, SymbolLookupHit,
+    SymbolLookupResult, SymbolOrigin, SymbolVersionKind, TextRange,
 };
 use rift_protocol::revision::Revision;
 use rift_protocol::search::{
@@ -314,8 +314,8 @@ fn graph_hop() -> GraphHop {
     hop("outgoing", "resolution", None)
 }
 
-fn symbol_hit() -> GetSymbolHit {
-    GetSymbolHit {
+fn symbol_hit() -> SymbolLookupHit {
+    SymbolLookupHit {
         symbol: symbol(Some("rift://symbol/local/rust/app/a#A"), "A"),
         path: Some(project_path("a.rs")),
         unit: None,
@@ -326,8 +326,8 @@ fn symbol_hit() -> GetSymbolHit {
     }
 }
 
-fn symbol_result(hits: Vec<GetSymbolHit>, page: Pagination) -> GetSymbolResult {
-    GetSymbolResult {
+fn symbol_result(hits: Vec<SymbolLookupHit>, page: Pagination) -> SymbolLookupResult {
+    SymbolLookupResult {
         hits,
         pagination: page,
         warnings: Vec::new(),
@@ -1624,7 +1624,7 @@ fn the_indent_unit_is_one_tab() {
 fn no_line_of_a_sample_of_each_tool_starts_with_a_space() {
     let mut texts = vec![
         rendered(&example::<SearchResult>(0)),
-        rendered(&example::<GetSymbolResult>(0)),
+        rendered(&example::<SymbolLookupResult>(0)),
         rendered(&example::<FacetsResult>(0)),
         rendered(&error_data(ErrorCode::InternalError, "first")),
         rendered(&search_result(
@@ -2440,18 +2440,18 @@ fn one_path_is_counted_in_the_singular() {
     );
 }
 
-// get_symbol answers.
+// symbols answers.
 
 #[test]
-fn an_empty_get_symbol_answer_writes_the_header_alone() {
+fn an_empty_symbol_lookup_answer_writes_the_header_alone() {
     golden(&symbol_result(Vec::new(), pagination(0, 0)), &["0 results"]);
 }
 
-/// The authored `get_symbol` example, which the owner's example matches.
+/// The authored `symbols` example, which the owner's example matches.
 #[test]
-fn the_owner_get_symbol_example_with_documentation_and_history() {
+fn the_owner_symbol_lookup_example_with_documentation_and_history() {
     golden(
-        &example::<GetSymbolResult>(0),
+        &example::<SymbolLookupResult>(0),
         &[
             "1 result",
             "\tpub fn load_config(path: &Path) -> Result<Config, ConfigError>",
@@ -2521,7 +2521,7 @@ fn a_symbol_without_an_identity_shows_its_range_and_a_dependency_hit_its_unit() 
 }
 
 #[test]
-fn exceptional_facts_of_a_get_symbol_hit_share_one_line_without_score_and_distance() {
+fn exceptional_facts_of_a_symbol_lookup_hit_share_one_line_without_score_and_distance() {
     let mut hit = symbol_hit();
     hit.symbol.origin = origin(
         Some(SourceLocationKind::Dependency),
@@ -2702,7 +2702,7 @@ fn an_empty_documentation_context_with_a_warning_preserves_its_truncation_label(
 }
 
 #[test]
-fn a_get_symbol_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
+fn a_symbol_lookup_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
     let guide = documentation_hit_at("docs/guide.md", 2, &["Step 1: Install", "a | b"], None);
     let mut hit = symbol_hit();
     hit.documentation = Some(context(&json!([reference(&guide, None)]), false));
@@ -3037,7 +3037,7 @@ fn sections_come_in_order_documentation_text_context_history() {
 }
 
 #[test]
-fn several_get_symbol_hits_have_markers_and_indent() {
+fn several_symbol_lookup_hits_have_markers_and_indent() {
     let mut first = symbol_hit();
     first.symbol.documentation = vec![documentation_text("Doc.")];
     let mut second = symbol_hit();
@@ -3060,7 +3060,7 @@ fn several_get_symbol_hits_have_markers_and_indent() {
 }
 
 #[test]
-fn control_characters_in_get_symbol_facts_are_escaped() {
+fn control_characters_in_symbol_lookup_facts_are_escaped() {
     let mut hit = symbol_hit();
     hit.symbol = signed_symbol(Some(A_ID), "A", "fn a()\n\u{1b}");
     hit.history = Some(history(
@@ -3306,10 +3306,10 @@ fn identities_are_written_whole_and_hashes_are_cut() {
     assert!(search.lines().any(|line| line == entry(unit)), "{search}");
     let mut symbols = symbol_hit();
     symbols.symbol.id = Some(SymbolId(symbol_id.to_owned()));
-    let get_symbol = rendered(&symbol_result(vec![symbols], pagination(0, 1)));
+    let symbols = rendered(&symbol_result(vec![symbols], pagination(0, 1)));
     assert!(
-        get_symbol.lines().any(|line| line == entry(symbol_id)),
-        "{get_symbol}"
+        symbols.lines().any(|line| line == entry(symbol_id)),
+        "{symbols}"
     );
     let mut answer = example::<FacetsResult>(0);
     answer.symbol = SymbolId(symbol_id.to_owned());
@@ -3352,7 +3352,7 @@ fn an_answer_over_the_byte_limit_yields_no_text() {
 #[test]
 fn the_compact_text_of_every_authored_example_is_shorter_in_bytes_than_its_json_text() {
     assert_text_shorter_than_json::<SearchResult>();
-    assert_text_shorter_than_json::<GetSymbolResult>();
+    assert_text_shorter_than_json::<SymbolLookupResult>();
     assert_text_shorter_than_json::<FacetsResult>();
 }
 
@@ -3519,15 +3519,15 @@ fn output_allocation_cost() {
     );
 
     measure_allocations::<SearchResult>("search");
-    measure_allocations::<GetSymbolResult>("get_symbol");
+    measure_allocations::<SymbolLookupResult>("symbols");
     measure_allocations::<FacetsResult>("facets");
 }
 
 #[test]
 fn canonical_symbol_render_keeps_source_less_object_without_physical_bindings() {
-    use rift_protocol::mcp_symbol::{FoundSymbol, GetSymbolResult};
+    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolResult};
     let id = SymbolId::parse("rift://symbol/local/rust/app/a#A").expect("modeled local identity");
-    let answer = GetSymbolResult::Found(Box::new(FoundSymbol {
+    let answer = SymbolResult::Found(Box::new(FoundSymbol {
         symbol: Box::new(symbol(Some(id.as_str()), "A")),
         revision: tree_revision(),
         declarations: Vec::new(),
@@ -3542,7 +3542,7 @@ fn canonical_symbol_render_keeps_source_less_object_without_physical_bindings() 
 
 #[test]
 fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation() {
-    use rift_protocol::mcp_symbol::{FoundSymbol, GetSymbolResult, SymbolDeclaration, SymbolEdge};
+    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolDeclaration, SymbolEdge, SymbolResult};
     use rift_protocol::read::{SourceExcerpt, SourceUnitSpan, TraversalDirection};
     let id = "rift://symbol/local/rust/app/a#A";
     let mut logical = symbol(Some(id), "A");
@@ -3554,7 +3554,7 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
     let span = range(0, source.len() as u64);
     let first = "rift://symbol/local/rust/app/b#B";
     let second = "rift://symbol/local/rust/app/c#C";
-    let answer = GetSymbolResult::Found(Box::new(FoundSymbol {
+    let answer = SymbolResult::Found(Box::new(FoundSymbol {
         declarations: vec![SymbolDeclaration {
             binding: rift_protocol::symbol_read::SymbolDeclaration {
                 origin: logical.origin.clone(),
@@ -3609,10 +3609,10 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
 
 #[test]
 fn canonical_read_render_keeps_missing_and_unavailable_distinct() {
-    use rift_protocol::mcp_symbol::GetSymbolResult;
+    use rift_protocol::mcp_symbol::SymbolResult;
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let id = SymbolId::parse("rift://symbol/local/rust/app/a#A").expect("modeled local identity");
-    let missing = GetSymbolResult::Missing {
+    let missing = SymbolResult::Missing {
         symbol_not_found: rift_protocol::mcp_symbol::MissingSymbol {
             message: format!("Symbol {} not found.", id.as_str()),
             id: id.clone(),
@@ -3621,7 +3621,7 @@ fn canonical_read_render_keeps_missing_and_unavailable_distinct() {
         revision: tree_revision(),
         warnings: Vec::new(),
     };
-    let unavailable = GetSymbolResult::Unavailable {
+    let unavailable = SymbolResult::Unavailable {
         id,
         revision: None,
         reason: SymbolUnavailableReason::IndexPreparing,
@@ -3669,10 +3669,10 @@ fn unavailable_search(
 
 #[test]
 fn a_preparing_symbol_read_keeps_the_reason_and_clears_progress_warnings() {
-    use rift_protocol::mcp_symbol::GetSymbolResult;
+    use rift_protocol::mcp_symbol::SymbolResult;
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let progress = local_preparation(2048, Some(3951));
-    let mut unavailable = GetSymbolResult::Unavailable {
+    let mut unavailable = SymbolResult::Unavailable {
         id: SymbolId::parse("rift://symbol/local/rust/app/a#A").expect("modeled local identity"),
         revision: None,
         reason: SymbolUnavailableReason::IndexPreparing,
@@ -3685,7 +3685,7 @@ fn a_preparing_symbol_read_keeps_the_reason_and_clears_progress_warnings() {
         first,
         Some("\tIndexing in progress, please try again in several seconds.")
     );
-    let GetSymbolResult::Unavailable { warnings, .. } = unavailable else {
+    let SymbolResult::Unavailable { warnings, .. } = unavailable else {
         unreachable!("the answer stays unavailable");
     };
     assert!(warnings.is_empty());

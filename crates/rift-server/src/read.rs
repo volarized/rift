@@ -21,9 +21,9 @@ use rift_protocol::dependencies::{
 };
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
-    Digest, ExactKind, FacetsParams, FacetsResult, GetSymbolHit, GetSymbolParams, GetSymbolResult,
-    Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
-    SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind, SourceUnitId, Symbol, SymbolId,
+    Digest, ExactKind, FacetsParams, FacetsResult, Language, PAGE_LIMIT_MAX, Pagination,
+    ProjectPath, ReadWarning, RevisionId, SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind,
+    SourceUnitId, Symbol, SymbolId, SymbolLookupHit, SymbolLookupParams, SymbolLookupResult,
     TextRange,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
@@ -1296,7 +1296,10 @@ impl ReadService {
     /// `local` beside a git `revision`, a `packages`
     /// argument the read cannot send, and symbol history the workspace's version control
     /// cannot serve.
-    pub fn get_symbol(&self, params: &GetSymbolParams) -> Result<GetSymbolResult, RiftError> {
+    pub fn lookup_symbol(
+        &self,
+        params: &SymbolLookupParams,
+    ) -> Result<SymbolLookupResult, RiftError> {
         accept_page(params.page)?;
         accepted_symbol_name(&params.name)?;
         let limit = accepted_limit(params.max_results)?;
@@ -1369,7 +1372,7 @@ impl ReadService {
         if bound_reached {
             warnings.push(results_truncation_warning(results_max));
         }
-        Ok(GetSymbolResult {
+        Ok(SymbolLookupResult {
             hits,
             pagination,
             warnings,
@@ -1377,7 +1380,7 @@ impl ReadService {
     }
 
     /// Names an absent lookup and complete alternatives, or their work-bound failure.
-    fn symbol_not_found(&self, params: &GetSymbolParams) -> Result<ReadWarning, RiftError> {
+    fn symbol_not_found(&self, params: &SymbolLookupParams) -> Result<ReadWarning, RiftError> {
         let proposed = if params.scope == SearchScope::Global {
             Ok(Vec::new())
         } else {
@@ -1407,7 +1410,7 @@ impl ReadService {
 
     /// Refuses a `scope` that reaches packages on a revision read - a git `revision` the
     /// request names, or the commit this snapshot already serves - since package facts
-    /// are served for the current tree alone. `get_symbol` and `search` share the rule.
+    /// are served for the current tree alone. `symbols` and `search` share the rule.
     ///
     /// # Errors
     ///
@@ -1430,14 +1433,14 @@ impl ReadService {
         Ok(())
     }
 
-    /// One `get_symbol` hit from the project index, with the `symbol_disagreement`
+    /// One name lookup hit from the project index, with the `symbol_disagreement`
     /// warning its assembly raised.
     fn project_hit(
         index: &WorkspaceIndex,
         matched: SymbolMatch<'_>,
         assembled: (Symbol, Option<ReadWarning>),
         timelines: Option<&mut SymbolTimelines>,
-    ) -> Result<(GetSymbolHit, Option<ReadWarning>), RiftError> {
+    ) -> Result<(SymbolLookupHit, Option<ReadWarning>), RiftError> {
         let (symbol, disagreement) = assembled;
         let history = match (timelines, symbol.id.as_ref()) {
             (Some(timelines), Some(identity)) => Some(timelines.timeline(
@@ -1449,7 +1452,7 @@ impl ReadService {
             _ => None,
         };
         let (path, unit) = hit_location(symbol.origin.location, matched.file.path());
-        let hit = GetSymbolHit {
+        let hit = SymbolLookupHit {
             symbol,
             path,
             unit,
@@ -1545,7 +1548,7 @@ pub(crate) const CURRENT_TREE_ALONE: &str = "package facts are served for the cu
 /// Why a `local` read refuses a `packages` argument.
 const LOCAL_SCOPE_ALONE: &str = "the local scope reads the project alone";
 
-/// Refuses a `packages` argument no read can send: `get_symbol` and `search` share the
+/// Refuses a `packages` argument no read can send: `symbols` and `search` share the
 /// rule.
 ///
 /// A `local` scope reads the project alone, and a revision read serves no package fact,
@@ -1669,7 +1672,7 @@ fn assembled_wire_symbol(readable: &ReadableSymbol) -> Symbol {
     readable.to_protocol_symbol()
 }
 
-/// A `get_symbol` hit's own location: `path` for a project declaration or a declaration
+/// A name lookup hit's own location: `path` for a project declaration or a declaration
 /// whose location is unestablished, `unit` for one that belongs to a dependency, the
 /// standard library, or source external to the workspace. `matched.file.path()` is the
 /// project-relative path the declaration was indexed at either way; `unit` re-addresses
@@ -2073,9 +2076,8 @@ pub(crate) mod tests {
     use rift_index::{LastCapture, capture_digests_with_languages};
     use rift_protocol::configuration::{LanguageConfiguration, WorkspaceConfiguration};
     use rift_protocol::read::{
-        FacetsParams, GetSymbolParams, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath,
-        ReadWarning, RevisionId, SOURCE_WARNINGS_MAX, SearchScope, SymbolId, SyntaxElement,
-        SyntaxKind,
+        FacetsParams, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
+        SOURCE_WARNINGS_MAX, SearchScope, SymbolId, SymbolLookupParams, SyntaxElement, SyntaxKind,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -2430,7 +2432,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The bytes a `get_symbol` hit's `range` spans in the file its `path` names below `root`.
+    /// The bytes a name lookup hit's `range` spans in the file its `path` names below `root`.
     fn declared_text(root: &Path, hit: &serde_json::Value) -> TestResult<String> {
         let path = hit["path"].as_str().ok_or("hit path")?;
         let start = usize::try_from(hit["range"]["start"].as_u64().ok_or("range start")?)?;
@@ -2442,7 +2444,7 @@ pub(crate) mod tests {
             .to_owned())
     }
 
-    /// The item syntax element `service` lists for the symbol a `get_symbol` hit names.
+    /// The item syntax element `service` lists for the symbol a name lookup hit names.
     fn item_syntax_element(
         service: &ReadService,
         hit: &serde_json::Value,
@@ -2623,10 +2625,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn get_symbol_hit_names_the_declaration_range_and_carries_no_source() -> TestResult {
+    fn symbol_lookup_hit_names_the_declaration_range_and_carries_no_source() -> TestResult {
         let (directory, service) = fixture()?;
-        let params: GetSymbolParams = serde_json::from_value(json!({ "name": "signal" }))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({ "name": "signal" }))?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let hit = &value["hits"][0];
         assert!(
             hit.get("source").is_none() && hit.get("syntax_element").is_none(),
@@ -2692,8 +2694,8 @@ pub(crate) mod tests {
     #[test]
     fn symbol_read_returns_normalized_identity_and_omits_the_common_origin() -> TestResult {
         let (directory, service) = fixture()?;
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "Beacon"}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let symbol = &value["hits"][0]["symbol"];
 
         assert_eq!(symbol["name"], "Beacon");
@@ -2728,10 +2730,10 @@ pub(crate) mod tests {
     }
 
     /// `helper` is exact, `helper_alpha` is a name prefix, and `cafe_helper` is a qualified-
-    /// name substring - the order `GetSymbolParams.name`'s own doc states: "An exact symbol
+    /// name substring - the order `SymbolLookupParams.name`'s own doc states: "An exact symbol
     /// name ranks first, then prefix matches, then qualified-name substrings."
     #[test]
-    fn get_symbol_ranks_exact_then_prefix_then_substring() -> TestResult {
+    fn symbol_lookup_ranks_exact_then_prefix_then_substring() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::create_dir(directory.path().join("src"))?;
         fs::write(
@@ -2745,9 +2747,9 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
-        let params: GetSymbolParams =
+        let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "helper", "max_results": 10}))?;
-        let result = service.get_symbol(&params)?;
+        let result = service.lookup_symbol(&params)?;
         let names: Vec<&str> = result
             .hits
             .iter()
@@ -2763,8 +2765,8 @@ pub(crate) mod tests {
     #[test]
     fn symbol_and_syntax_element_wire_shape_is_unchanged() -> TestResult {
         let (_directory, service) = fixture()?;
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "signal"}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "signal"}))?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
 
         let symbol = &value["hits"][0]["symbol"];
         assert_eq!(symbol["language"], json!("rust"));
@@ -2783,8 +2785,8 @@ pub(crate) mod tests {
             "the declaration's item syntax element is syntax element 0 of its declaration"
         );
 
-        let top_level: GetSymbolParams = serde_json::from_value(json!({"name": "Beacon"}))?;
-        let top_value = serde_json::to_value(service.get_symbol(&top_level)?)?;
+        let top_level: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
+        let top_value = serde_json::to_value(service.lookup_symbol(&top_level)?)?;
         let beacon = &top_value["hits"][0]["symbol"];
         assert_eq!(beacon["kind"], json!("struct"));
         assert_eq!(
@@ -2816,10 +2818,10 @@ pub(crate) mod tests {
     #[test]
     fn symbol_history_on_an_unversioned_workspace_is_a_history_fault() -> TestResult {
         let (_directory, service) = fixture()?;
-        let mut params: GetSymbolParams = serde_json::from_value(json!({"name": "Beacon"}))?;
+        let mut params: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
         params.include.history = true;
         let error = service
-            .get_symbol(&params)
+            .lookup_symbol(&params)
             .expect_err("a workspace without a repository cannot serve history");
         assert_eq!(error.slug(), errors::history::unversioned::SLUG);
         Ok(())
@@ -2838,10 +2840,10 @@ pub(crate) mod tests {
                 ..HistoryConfiguration::default()
             },
         )?;
-        let mut params: GetSymbolParams = serde_json::from_value(json!({"name": "beacon"}))?;
+        let mut params: SymbolLookupParams = serde_json::from_value(json!({"name": "beacon"}))?;
         params.include.history = true;
         let error = service
-            .get_symbol(&params)
+            .lookup_symbol(&params)
             .expect_err("a disabled history provider must refuse");
         assert_eq!(error.slug(), errors::server::read_unsupported::SLUG);
         assert!(error.context().any(|(key, value)| {
@@ -2905,9 +2907,9 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
-        let params: GetSymbolParams =
+        let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "include": {"history": true}}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let history = &value["hits"][0]["history"];
         assert_eq!(
             history["symbol"],
@@ -2960,9 +2962,9 @@ pub(crate) mod tests {
         let directory = timeline_fixture()?;
         rift_history::fixture::git(directory.path(), &["tag", "grown", "main~2"]);
         let service = revision_service(directory.path(), "grown")?;
-        let params: GetSymbolParams =
+        let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "include": {"history": true}}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let edges = value["hits"][0]["history"]["edges"]
             .as_array()
             .ok_or("history must carry edges")?;
@@ -2984,8 +2986,8 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "beacon"}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "beacon"}))?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         assert!(
             value["hits"][0].get("history").is_none(),
             "an unrequested timeline never rides a hit"
@@ -2995,7 +2997,7 @@ pub(crate) mod tests {
 
     /// `include: ["history"]` carries the timeline and nothing of the declaration's source.
     #[test]
-    fn get_symbol_include_history_carries_history_without_source() -> TestResult {
+    fn symbol_lookup_include_history_carries_history_without_source() -> TestResult {
         let directory = timeline_fixture()?;
         let service = ReadService::build(
             directory.path(),
@@ -3004,9 +3006,9 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
-        let params: GetSymbolParams =
+        let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "include": {"history": true}}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let hit = &value["hits"][0];
         assert!(
             !hit["history"].is_null(),
@@ -3021,13 +3023,13 @@ pub(crate) mod tests {
 
     /// An omitted `include` serves exactly what `[]` serves: neither history nor source.
     #[test]
-    fn get_symbol_include_omitted_matches_empty() -> TestResult {
+    fn symbol_lookup_include_omitted_matches_empty() -> TestResult {
         let (_directory, service) = fixture()?;
-        let omitted: GetSymbolParams = serde_json::from_value(json!({"name": "beacon"}))?;
-        let empty: GetSymbolParams =
+        let omitted: SymbolLookupParams = serde_json::from_value(json!({"name": "beacon"}))?;
+        let empty: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "include": {}}))?;
-        let omitted = serde_json::to_value(service.get_symbol(&omitted)?)?;
-        let empty = serde_json::to_value(service.get_symbol(&empty)?)?;
+        let omitted = serde_json::to_value(service.lookup_symbol(&omitted)?)?;
+        let empty = serde_json::to_value(service.lookup_symbol(&empty)?)?;
         assert_eq!(omitted, empty, "an omitted include answers as include: []");
         let hit = &empty["hits"][0];
         assert!(
@@ -3055,7 +3057,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn get_symbol_over_a_workspace_with_an_invalid_utf8_file_still_warns_and_serves_others()
+    fn symbol_lookup_over_a_workspace_with_an_invalid_utf8_file_still_warns_and_serves_others()
     -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::create_dir(directory.path().join("src"))?;
@@ -3063,8 +3065,8 @@ pub(crate) mod tests {
         fs::write(directory.path().join("src/invalid.rs"), [0xff])?;
         let service = facets_service(directory.path(), &SourceVisibility::default())?;
 
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "Beacon"}))?;
-        let result = service.get_symbol(&params)?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
+        let result = service.lookup_symbol(&params)?;
         assert_eq!(
             result.hits.len(),
             1,
@@ -3078,7 +3080,7 @@ pub(crate) mod tests {
                          absent from the index"
                     .to_owned(),
             }),
-            "get_symbol's answer names the skipped file too: {:?}",
+            "the lookup's answer names the skipped file too: {:?}",
             result.warnings
         );
         Ok(())
@@ -3094,8 +3096,8 @@ pub(crate) mod tests {
             fs::write(directory.path().join(format!("invalid-{index}.rs")), [0xff])?;
         }
         let service = facets_service(directory.path(), &SourceVisibility::default())?;
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "Beacon"}))?;
-        let result = service.get_symbol(&params)?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
+        let result = service.lookup_symbol(&params)?;
         assert_eq!(result.hits.len(), 1);
         assert_eq!(result.warnings.len(), SOURCE_WARNINGS_MAX + 1);
         let named: Vec<&str> = result
@@ -3125,7 +3127,7 @@ pub(crate) mod tests {
         let past_the_bound = format!("invalid-{SOURCE_WARNINGS_MAX}.rs");
         fs::remove_file(directory.path().join(past_the_bound))?;
         let service = facets_service(directory.path(), &SourceVisibility::default())?;
-        let result = service.get_symbol(&params)?;
+        let result = service.lookup_symbol(&params)?;
         assert_eq!(result.warnings.len(), SOURCE_WARNINGS_MAX);
         assert!(
             result.warnings.iter().all(|warning| matches!(
@@ -3158,13 +3160,13 @@ pub(crate) mod tests {
 
     /// `scope` is served again: every member parses under its `snake_case` spelling.
     #[test]
-    fn get_symbol_accepts_scope_values() -> TestResult {
+    fn symbol_lookup_accepts_scope_values() -> TestResult {
         for (spelling, scope) in [
             ("local", SearchScope::Local),
             ("global", SearchScope::Global),
             ("all", SearchScope::All),
         ] {
-            let params: GetSymbolParams =
+            let params: SymbolLookupParams =
                 serde_json::from_value(json!({"name": "Beacon", "scope": spelling}))?;
             assert_eq!(params.scope, scope, "scope {spelling}");
         }
@@ -3172,8 +3174,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn get_symbol_scope_defaults_to_local() -> TestResult {
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "Beacon"}))?;
+    fn symbol_lookup_scope_defaults_to_local() -> TestResult {
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
         assert_eq!(params.scope, SearchScope::Local);
         Ok(())
     }
@@ -3204,7 +3206,7 @@ pub(crate) mod tests {
         );
         let (_directory, service) = project_fixture(&source)?;
         let request = serde_json::from_value(json!({"name": retained}))?;
-        let result = service.get_symbol(&request)?;
+        let result = service.lookup_symbol(&request)?;
         assert_eq!(result.hits.len(), 1);
         let hit = &result.hits[0];
         assert_eq!(hit.symbol.name, retained);
@@ -3240,12 +3242,13 @@ pub(crate) mod tests {
         );
         assert!(refused.is_err());
         assert!(
-            serde_json::from_value::<rift_protocol::symbol_read::GetSymbolParams>(
+            serde_json::from_value::<rift_protocol::symbol_read::ExactSymbolParams>(
                 json!({"id": raw_address})
             )
             .is_err()
         );
-        let neighbor = service.get_symbol(&serde_json::from_value(json!({"name": "finish"}))?)?;
+        let neighbor =
+            service.lookup_symbol(&serde_json::from_value(json!({"name": "finish"}))?)?;
         assert_eq!(neighbor.hits.len(), 1);
         assert!(neighbor.hits[0].symbol.id.is_some());
         let symbol = &neighbor.hits[0].symbol;
@@ -3267,7 +3270,7 @@ pub(crate) mod tests {
         project_fixture("pub fn beacon() {}\n")
     }
 
-    fn scoped(name: &str, scope: &str) -> TestResult<GetSymbolParams> {
+    fn scoped(name: &str, scope: &str) -> TestResult<SymbolLookupParams> {
         let request = json!({"name": name, "scope": scope, "max_results": 10});
         Ok(serde_json::from_value(request)?)
     }
@@ -3275,10 +3278,10 @@ pub(crate) mod tests {
     /// An omitted `scope` answers the project index alone, by path, and no dependency
     /// warning rides.
     #[test]
-    fn get_symbol_default_scope_answers_the_project_alone() -> TestResult {
+    fn symbol_lookup_default_scope_answers_the_project_alone() -> TestResult {
         let (_directory, service) = beacon_fixture()?;
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "beacon"}))?;
-        let result = service.get_symbol(&params)?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "beacon"}))?;
+        let result = service.lookup_symbol(&params)?;
 
         assert_eq!(result.hits.len(), 1);
         assert_eq!(
@@ -3298,11 +3301,12 @@ pub(crate) mod tests {
     /// lookup with no hit and an `all` lookup with the project's own, and neither
     /// carries a package warning of its own: the global route adds those.
     #[test]
-    fn get_symbol_global_scope_answers_no_project_hit_and_all_answers_the_project() -> TestResult {
+    fn symbol_lookup_global_scope_answers_no_project_hit_and_all_answers_the_project() -> TestResult
+    {
         let (_directory, service) = beacon_fixture()?;
 
-        let global = service.get_symbol(&scoped("beacon", "global")?)?;
-        let all = service.get_symbol(&scoped("beacon", "all")?)?;
+        let global = service.lookup_symbol(&scoped("beacon", "global")?)?;
+        let all = service.lookup_symbol(&scoped("beacon", "all")?)?;
 
         assert!(global.hits.is_empty(), "{global:?}");
         assert_eq!(global.pagination, Pagination::new(1, 10, 0));
@@ -3321,15 +3325,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn get_symbol_rev_with_a_global_scope_refuses_naming_scope() -> TestResult {
+    fn symbol_lookup_rev_with_a_global_scope_refuses_naming_scope() -> TestResult {
         let (_directory, service) = beacon_fixture()?;
         for scope in ["global", "all"] {
-            let params: GetSymbolParams = serde_json::from_value(
+            let params: SymbolLookupParams = serde_json::from_value(
                 json!({"name": "beacon", "scope": scope, "revision": "rift://revision/git/main"}),
             )?;
 
             let error = service
-                .get_symbol(&params)
+                .lookup_symbol(&params)
                 .expect_err("rev pairs with the project scope alone");
 
             assert!(
@@ -3341,8 +3345,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// One `get_symbol` request, `arguments` laid over `name: "beacon"`.
-    fn lookup(arguments: &serde_json::Value) -> TestResult<GetSymbolParams> {
+    /// One name lookup request, `arguments` laid over `name: "beacon"`.
+    fn lookup(arguments: &serde_json::Value) -> TestResult<SymbolLookupParams> {
         let mut request = json!({"name": "beacon"});
         for (key, value) in arguments.as_object().ok_or("arguments are an object")? {
             request[key] = value.clone();
@@ -3366,7 +3370,7 @@ pub(crate) mod tests {
     /// A `local` read consults no package, so `packages` beside it, spelled or omitted,
     /// refuses naming the field.
     #[test]
-    fn get_symbol_packages_beside_the_local_scope_refuses_naming_packages() -> TestResult {
+    fn symbol_lookup_packages_beside_the_local_scope_refuses_naming_packages() -> TestResult {
         let (_directory, service) = beacon_fixture()?;
         let packages = json!([{"manager": "cargo", "name": "serde"}]);
         for request in [
@@ -3374,7 +3378,7 @@ pub(crate) mod tests {
             json!({"packages": packages, "scope": "local"}),
         ] {
             let error = service
-                .get_symbol(&lookup(&request)?)
+                .lookup_symbol(&lookup(&request)?)
                 .expect_err("a local read names no package");
             assert_eq!(
                 packages_violation(&error),
@@ -3389,7 +3393,7 @@ pub(crate) mod tests {
     /// Package facts follow the current tree alone, so `packages` beside `rev` refuses
     /// naming the field, whatever the scope.
     #[test]
-    fn get_symbol_packages_beside_rev_refuses_naming_packages() -> TestResult {
+    fn symbol_lookup_packages_beside_rev_refuses_naming_packages() -> TestResult {
         let (_directory, service) = beacon_fixture()?;
         for scope in ["local", "global", "all"] {
             let request = json!({
@@ -3398,7 +3402,7 @@ pub(crate) mod tests {
                 "packages": [{"manager": "cargo", "name": "serde", "version": "1.0.228"}]
             });
             let error = service
-                .get_symbol(&lookup(&request)?)
+                .lookup_symbol(&lookup(&request)?)
                 .expect_err("a revision read names no package");
             assert_eq!(
                 packages_violation(&error),
@@ -3625,8 +3629,8 @@ pub(crate) mod tests {
     #[test]
     fn a_documented_declaration_names_its_item_syntax_element() -> TestResult {
         let (directory, service) = documented_fixture()?;
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "Beacon"}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let hit = &value["hits"][0];
         let item = item_syntax_element(&service, hit)?;
         assert_eq!((item.declaration, item.index), (Some(0), 0));
@@ -3674,10 +3678,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn get_symbol_finds_a_typescript_interface_beside_other_languages() -> TestResult {
+    fn symbol_lookup_finds_a_typescript_interface_beside_other_languages() -> TestResult {
         let (directory, service) = multi_language_fixture()?;
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "Route"}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "Route"}))?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let symbol = &value["hits"][0]["symbol"];
         assert_eq!(symbol["language"], json!("typescript"));
         assert_eq!(symbol["kind"], json!("interface"));
@@ -3697,7 +3701,7 @@ pub(crate) mod tests {
     /// One name declared in two languages; the `language` filter narrows the
     /// hits and the pagination counts the filtered set.
     #[test]
-    fn get_symbol_language_filter_narrows_the_hits() -> TestResult {
+    fn symbol_lookup_language_filter_narrows_the_hits() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::create_dir(directory.path().join("src"))?;
         fs::write(directory.path().join("src/lib.rs"), "pub fn beacon() {}\n")?;
@@ -3712,11 +3716,11 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
-        let unfiltered: GetSymbolParams = serde_json::from_value(json!({"name": "beacon"}))?;
-        assert_eq!(service.get_symbol(&unfiltered)?.hits.len(), 2);
-        let filtered: GetSymbolParams =
+        let unfiltered: SymbolLookupParams = serde_json::from_value(json!({"name": "beacon"}))?;
+        assert_eq!(service.lookup_symbol(&unfiltered)?.hits.len(), 2);
+        let filtered: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "language": "rust"}))?;
-        let result = service.get_symbol(&filtered)?;
+        let result = service.lookup_symbol(&filtered)?;
         let value = serde_json::to_value(&result)?;
         assert_eq!(result.hits.len(), 1);
         assert_eq!(value["hits"][0]["symbol"]["language"], json!("rust"));
@@ -3724,12 +3728,12 @@ pub(crate) mod tests {
             value["pagination"],
             json!({"page": 1, "pages": 1, "max_results": 10, "total": 1})
         );
-        let dialect_filtered: GetSymbolParams = serde_json::from_value(json!({
+        let dialect_filtered: SymbolLookupParams = serde_json::from_value(json!({
             "name": "beacon",
             "language": "typescript:tsx"
         }))?;
         assert!(
-            service.get_symbol(&dialect_filtered)?.hits.is_empty(),
+            service.lookup_symbol(&dialect_filtered)?.hits.is_empty(),
             "a dialect-stated filter must not select the dialect-free typescript document"
         );
         Ok(())
@@ -3737,13 +3741,13 @@ pub(crate) mod tests {
 
     /// A filter without a dialect selects every dialect of its name.
     #[test]
-    fn get_symbol_language_filter_without_a_dialect_selects_every_dialect() -> TestResult {
+    fn symbol_lookup_language_filter_without_a_dialect_selects_every_dialect() -> TestResult {
         let (_directory, service) = multi_language_fixture()?;
-        let params: GetSymbolParams = serde_json::from_value(json!({
+        let params: SymbolLookupParams = serde_json::from_value(json!({
             "name": "App",
             "language": "typescript"
         }))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         assert_eq!(
             value["hits"][0]["symbol"]["language"],
             json!("typescript:tsx")
@@ -3776,9 +3780,9 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
-        let params: GetSymbolParams =
+        let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "lookup", "include": {"history": true}}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let history = &value["hits"][0]["history"];
         assert_eq!(
             history["symbol"],
@@ -3797,14 +3801,14 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A markdown heading answers `get_symbol` like any declaration: the
+    /// A markdown heading answers a name lookup like any declaration: the
     /// provider's kind word, empty kinds, physical path, and a range over
     /// the whole section.
     #[test]
-    fn get_symbol_finds_a_markdown_heading_beside_other_languages() -> TestResult {
+    fn symbol_lookup_finds_a_markdown_heading_beside_other_languages() -> TestResult {
         let (directory, service) = multi_language_fixture()?;
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "Beacon Guide"}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon Guide"}))?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let symbol = &value["hits"][0]["symbol"];
         assert_eq!(symbol["language"], json!("markdown"));
         assert_eq!(symbol["kind"], json!("heading"));
@@ -3846,8 +3850,8 @@ pub(crate) mod tests {
         let service =
             ReadService::build(directory.path(), limits, &visibility, &inclusion, history)?;
         let request = json!({"name": "Install", "include": {"history": true}});
-        let params: GetSymbolParams = serde_json::from_value(request)?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let params: SymbolLookupParams = serde_json::from_value(request)?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let hit = &value["hits"][0];
         let identity = local_identity("markdown", &["docs.md", "Install"]);
         assert_eq!(hit["symbol"]["id"], json!(identity));
@@ -3873,14 +3877,15 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A JSON member answers `get_symbol` like any declaration: the
+    /// A JSON member answers a name lookup like any declaration: the
     /// provider's kind word, empty kinds, physical path, and a range over
     /// the whole pair.
     #[test]
-    fn get_symbol_finds_a_json_member_beside_other_languages() -> TestResult {
+    fn symbol_lookup_finds_a_json_member_beside_other_languages() -> TestResult {
         let (directory, service) = multi_language_fixture()?;
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "beacon settings"}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let params: SymbolLookupParams =
+            serde_json::from_value(json!({"name": "beacon settings"}))?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let symbol = &value["hits"][0]["symbol"];
         assert_eq!(symbol["language"], json!("json"));
         assert_eq!(symbol["kind"], json!("member"));
@@ -3901,11 +3906,11 @@ pub(crate) mod tests {
             "\"beacon settings\": {\"port\": 8080}"
         );
 
-        let nested: GetSymbolParams = serde_json::from_value(json!({
+        let nested: SymbolLookupParams = serde_json::from_value(json!({
             "name": "port",
             "language": "json"
         }))?;
-        let value = serde_json::to_value(service.get_symbol(&nested)?)?;
+        let value = serde_json::to_value(service.lookup_symbol(&nested)?)?;
         assert_eq!(
             value["hits"][0]["symbol"]["id"],
             json!(local_identity(
@@ -3934,14 +3939,15 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A YAML mapping entry answers `get_symbol` like any declaration: the
+    /// A YAML mapping entry answers a name lookup like any declaration: the
     /// composed wire kind, empty kinds, physical path, and a range over the
     /// whole pair.
     #[test]
-    fn get_symbol_finds_a_yaml_entry_beside_other_languages() -> TestResult {
+    fn symbol_lookup_finds_a_yaml_entry_beside_other_languages() -> TestResult {
         let (directory, service) = multi_language_fixture()?;
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "beacon pipeline"}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let params: SymbolLookupParams =
+            serde_json::from_value(json!({"name": "beacon pipeline"}))?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let symbol = &value["hits"][0]["symbol"];
         assert_eq!(symbol["language"], json!("yaml"));
         assert_eq!(symbol["kind"], json!("mapping_entry"));
@@ -3988,8 +3994,8 @@ pub(crate) mod tests {
         let service =
             ReadService::build(directory.path(), limits, &visibility, &inclusion, history)?;
         let request = json!({"name": "server", "include": {"history": true}});
-        let params: GetSymbolParams = serde_json::from_value(request)?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let params: SymbolLookupParams = serde_json::from_value(request)?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let hit = &value["hits"][0];
         let identity = local_identity("json", &["settings.json", "server"]);
         assert_eq!(hit["symbol"]["id"], json!(identity));
@@ -4033,8 +4039,8 @@ pub(crate) mod tests {
         let service =
             ReadService::build(directory.path(), limits, &visibility, &inclusion, history)?;
         let request = json!({"name": "retries", "include": {"history": true}});
-        let params: GetSymbolParams = serde_json::from_value(request)?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let params: SymbolLookupParams = serde_json::from_value(request)?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let hit = &value["hits"][0];
         let identity = local_identity("yaml", &["deploy.yml", "retries"]);
         assert_eq!(hit["symbol"]["id"], json!(identity));
@@ -4137,8 +4143,8 @@ pub(crate) mod tests {
     fn revision_read_serves_the_committed_declaration() -> TestResult {
         let directory = committed_fixture()?;
         let service = revision_service(directory.path(), "main")?;
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "beacon"}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "beacon"}))?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         assert_eq!(
             item_syntax_element(&service, &value["hits"][0])?.source,
             "pub fn beacon() {}",
@@ -4146,7 +4152,7 @@ pub(crate) mod tests {
         );
         assert!(
             value.get("warnings").is_none(),
-            "a live get_symbol result must omit warnings when there is nothing to warn about"
+            "a live lookup result must omit warnings when there is nothing to warn about"
         );
         Ok(())
     }
@@ -4163,7 +4169,7 @@ pub(crate) mod tests {
         let first = rift_history::Repository::open(directory.path())?
             .resolve("main~2")?
             .commit_id();
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "beacon"}))?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "beacon"}))?;
 
         for spelling in ["HEAD~2", "HEAD^^", "main^1~1"] {
             let service = revision_service(directory.path(), spelling)?;
@@ -4172,7 +4178,7 @@ pub(crate) mod tests {
                 Some(&RevisionId(first.clone())),
                 "{spelling}"
             );
-            let value = serde_json::to_value(service.get_symbol(&params)?)?;
+            let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
             assert_eq!(
                 item_syntax_element(&service, &value["hits"][0])?.source,
                 "pub fn beacon() {}",
@@ -4183,7 +4189,7 @@ pub(crate) mod tests {
     }
 
     /// A committed file the syntax provider refuses under its depth bound is left out of
-    /// the revision index the way the workspace scan leaves it out, so `get_symbol` at
+    /// the revision index the way the workspace scan leaves it out, so `symbols` at
     /// the revision still answers from the file beside it. A bound left the file out, so
     /// the answer carries nothing for it (D37) while the revision index keeps the omission.
     #[test]
@@ -4200,10 +4206,10 @@ pub(crate) mod tests {
             "commit a source past the syntax depth bound",
         );
         let service = revision_service(directory.path(), "HEAD")?;
-        let params: GetSymbolParams = serde_json::from_value(
+        let params: SymbolLookupParams = serde_json::from_value(
             json!({"name": "beacon", "revision": "rift://revision/git/HEAD"}),
         )?;
-        let result = service.get_symbol(&params)?;
+        let result = service.lookup_symbol(&params)?;
         assert_eq!(
             result.hits.len(),
             1,
@@ -4434,18 +4440,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn get_symbol_pages_walk_the_full_match_set_without_overlap() -> TestResult {
+    fn symbol_lookup_pages_walk_the_full_match_set_without_overlap() -> TestResult {
         let (_directory, service) = fixture()?;
-        let first: GetSymbolParams =
+        let first: SymbolLookupParams =
             serde_json::from_value(json!({"name": "Beacon", "max_results": 1}))?;
-        let first_value = serde_json::to_value(service.get_symbol(&first)?)?;
+        let first_value = serde_json::to_value(service.lookup_symbol(&first)?)?;
         assert_eq!(
             first_value["pagination"],
             json!({"page": 1, "pages": 3, "max_results": 1, "total": 3})
         );
-        let second: GetSymbolParams =
+        let second: SymbolLookupParams =
             serde_json::from_value(json!({"name": "Beacon", "max_results": 1, "page": 2}))?;
-        let second_value = serde_json::to_value(service.get_symbol(&second)?)?;
+        let second_value = serde_json::to_value(service.lookup_symbol(&second)?)?;
         assert_eq!(
             second_value["pagination"],
             json!({"page": 2, "pages": 3, "max_results": 1, "total": 3})
@@ -4459,19 +4465,19 @@ pub(crate) mod tests {
             first_value["hits"][0]["symbol"]["id"], second_value["hits"][0]["symbol"]["id"],
             "the type declaration and its implementation are facets of one symbol"
         );
-        let third: GetSymbolParams =
+        let third: SymbolLookupParams =
             serde_json::from_value(json!({"name": "Beacon", "max_results": 1, "page": 3}))?;
-        let third_value = serde_json::to_value(service.get_symbol(&third)?)?;
+        let third_value = serde_json::to_value(service.lookup_symbol(&third)?)?;
         assert_eq!(third_value["hits"][0]["symbol"]["name"], "signal");
         Ok(())
     }
 
     #[test]
-    fn get_symbol_page_past_the_end_is_empty_with_the_true_page_count() -> TestResult {
+    fn symbol_lookup_page_past_the_end_is_empty_with_the_true_page_count() -> TestResult {
         let (_directory, service) = fixture()?;
-        let params: GetSymbolParams =
+        let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "Beacon", "max_results": 1, "page": 40}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         assert_eq!(value["hits"], json!([]));
         assert_eq!(
             value["pagination"],
@@ -4500,7 +4506,7 @@ pub(crate) mod tests {
     /// Each index's match set is collected up to `results_max`; a set that reached it warns
     /// `results_truncated` naming the bound, and `pages` counts only what fit.
     #[test]
-    fn get_symbol_at_the_result_bound_warns_results_truncated() -> TestResult {
+    fn symbol_lookup_at_the_result_bound_warns_results_truncated() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::create_dir(directory.path().join("src"))?;
         fs::write(
@@ -4514,9 +4520,9 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
-        let params: GetSymbolParams =
+        let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "Beacon", "max_results": 5}))?;
-        let value = serde_json::to_value(service.get_symbol(&params)?)?;
+        let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         assert_eq!(value["hits"].as_array().map(Vec::len), Some(1));
         assert_eq!(
             value["pagination"],
@@ -4533,10 +4539,10 @@ pub(crate) mod tests {
 
     /// A match set under `results_max` carries no `results_truncated` warning.
     #[test]
-    fn get_symbol_under_the_result_bound_carries_no_results_truncated_warning() -> TestResult {
+    fn symbol_lookup_under_the_result_bound_carries_no_results_truncated_warning() -> TestResult {
         let (_directory, service) = fixture()?;
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "Beacon"}))?;
-        let result = service.get_symbol(&params)?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
+        let result = service.lookup_symbol(&params)?;
         assert!(
             !result
                 .warnings
@@ -4578,11 +4584,11 @@ pub(crate) mod tests {
         let _ = super::language_provider(&stub);
     }
 
-    /// `projection` left `GetSymbolParams`'s served fields; a request naming it is refused as
+    /// `projection` left `SymbolLookupParams`'s served fields; a request naming it is refused as
     /// an unknown field, not accepted and silently ignored - whether or not `rev` rides
     /// alongside it.
     #[test]
-    fn get_symbol_rejects_projection_as_an_unknown_field() {
+    fn symbol_lookup_rejects_projection_as_an_unknown_field() {
         let cases = [
             json!({"name": "Beacon", "projection": "rift://projection/my-feature-one"}),
             json!({
@@ -4592,7 +4598,7 @@ pub(crate) mod tests {
             }),
         ];
         for case in cases {
-            let result: Result<GetSymbolParams, _> = serde_json::from_value(case.clone());
+            let result: Result<SymbolLookupParams, _> = serde_json::from_value(case.clone());
             assert!(
                 result.is_err(),
                 "a withdrawn projection field must fail deserialization: {case}"

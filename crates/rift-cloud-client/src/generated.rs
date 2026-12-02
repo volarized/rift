@@ -42,17 +42,17 @@ static REGEX_EDGE_SEARCH_REQUEST_VIEW: std::sync::LazyLock<regex::Regex> = std::
     regex::Regex::new("^(?:[0-9a-f]{64}|[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)$")
         .expect("invalid regex")
 });
-static REGEX_FACT_PRODUCER_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-regex::Regex::new("^[a-z][a-z0-9._-]*$").expect("invalid regex"));
-static REGEX_FACT_PRODUCER_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-regex::Regex::new("^[A-Za-z0-9][A-Za-z0-9._+-]*$").expect("invalid regex"));
-static REGEX_GET_SYMBOL_PARAMS_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+static REGEX_EXACT_SYMBOL_PARAMS_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new(
             "^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*|tree/[0-9a-f]{64}|stdlib/[a-z][a-z0-9_-]*@[^/?#]+|[a-z][a-z0-9_-]*/[^/?#]+/(?:@[a-z0-9._-]+/)?[a-z0-9._-]+@[^/?#]+)$",
         )
         .expect("invalid regex")
 });
+static REGEX_FACT_PRODUCER_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+regex::Regex::new("^[a-z][a-z0-9._-]*$").expect("invalid regex"));
+static REGEX_FACT_PRODUCER_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+regex::Regex::new("^[A-Za-z0-9][A-Za-z0-9._+-]*$").expect("invalid regex"));
 static REGEX_SEARCH_HIT_UNIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new(
@@ -2628,19 +2628,19 @@ impl<'de> serde::Deserialize<'de> for TraversalDirection {
     oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
-pub struct GetSymbolParams {
+pub struct ExactSymbolParams {
     /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_ID"))]
     pub id: String,
     /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
     #[validate(length(min = 1u64, max = 4_096u64))]
     pub registry: Option<String>,
-    /// The optional `get_symbol` projections the caller opts into. An omitted member is `false`.
-    pub include: Option<GetSymbolInclude>,
+    /// The optional `symbols` projections the caller opts into. An omitted member is `false`.
+    pub include: Option<SymbolInclude>,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<digest>` one served working tree. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_GET_SYMBOL_PARAMS_REVISION")
+        regex(path = "REGEX_EXACT_SYMBOL_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
     /// Results per page, at most 10,000.
@@ -2654,11 +2654,11 @@ pub struct GetSymbolParams {
 }
 /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
 pub type SymbolIdentity = String;
-/// The optional `get_symbol` projections the caller opts into. An omitted member is `false`.
+/// The optional `symbols` projections the caller opts into. An omitted member is `false`.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
-pub struct GetSymbolInclude {
+pub struct SymbolInclude {
     /// Attaches bounded documentation referring to the exact declaration.
     pub documentation: Option<bool>,
     /// Attaches the symbol's timeline: the commits that touched a project symbol, or the
@@ -2670,14 +2670,14 @@ pub type Revision = String;
 /// Exactly one logical object, definite absence, or explicit selection unavailability.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
-pub enum GetSymbolResult {
+pub enum ExactSymbolResult {
     /// The exact identity was established, even when it has no source declarations.
     #[default]
-    Object(GetSymbolResultObject),
+    Object(ExactSymbolResultObject),
     /// The valid identity is absent from the completely searched exact selection.
-    Object2(GetSymbolResultObject2),
+    Object2(ExactSymbolResultObject2),
     /// The exact selection cannot establish presence or absence.
-    Object3(GetSymbolResultObject3),
+    Object3(ExactSymbolResultObject3),
 }
 /// One source binding for a logical object. Source-less objects have no bindings.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -3330,7 +3330,7 @@ pub struct FacetsParams {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<digest>` one served working tree. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_GET_SYMBOL_PARAMS_REVISION")
+        regex(path = "REGEX_EXACT_SYMBOL_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
 }
@@ -3702,7 +3702,7 @@ pub struct SourcePosition {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<digest>` one served working tree. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_GET_SYMBOL_PARAMS_REVISION")
+        regex(path = "REGEX_EXACT_SYMBOL_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
     /// Zero-based source line.
@@ -4870,93 +4870,93 @@ pub enum SearchPackagesResponse {
 }
 /// Reads one exact logical symbol obtained from discovery or another read. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `insufficient_coverage` when it cannot establish that history.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
-pub struct GetSymbolRequest {
+pub struct SymbolsRequest {
     /// Reads one exact logical symbol obtained from discovery or another read.
     #[validate(nested)]
-    pub body: GetSymbolParams,
+    pub body: ExactSymbolParams,
 }
-impl GetSymbolRequest {
+impl SymbolsRequest {
     /// Parse the HTTP response into the response enum.
     pub async fn parse_response(
         req: reqwest::Response,
-    ) -> anyhow::Result<GetSymbolResponse> {
+    ) -> anyhow::Result<SymbolsResponse> {
         let status = req.status();
         if status == http::StatusCode::OK {
             let data = oas3_gen_support::Diagnostics::<
-                GetSymbolResult,
+                ExactSymbolResult,
             >::json_with_diagnostics(req)
                 .await?;
-            return Ok(GetSymbolResponse::Ok(data));
+            return Ok(SymbolsResponse::Ok(data));
         }
         if status == http::StatusCode::BAD_REQUEST {
             let data = oas3_gen_support::Diagnostics::<
                 ProblemDetails,
             >::json_with_diagnostics(req)
                 .await?;
-            return Ok(GetSymbolResponse::BadRequest(data));
+            return Ok(SymbolsResponse::BadRequest(data));
         }
         if status == http::StatusCode::UNAUTHORIZED {
             let data = oas3_gen_support::Diagnostics::<
                 ProblemDetails,
             >::json_with_diagnostics(req)
                 .await?;
-            return Ok(GetSymbolResponse::Unauthorized(data));
+            return Ok(SymbolsResponse::Unauthorized(data));
         }
         if status == http::StatusCode::FORBIDDEN {
             let data = oas3_gen_support::Diagnostics::<
                 ProblemDetails,
             >::json_with_diagnostics(req)
                 .await?;
-            return Ok(GetSymbolResponse::Forbidden(data));
+            return Ok(SymbolsResponse::Forbidden(data));
         }
         if status == http::StatusCode::NOT_FOUND {
             let data = oas3_gen_support::Diagnostics::<
-                GetSymbolResult,
+                ExactSymbolResult,
             >::json_with_diagnostics(req)
                 .await?;
-            return Ok(GetSymbolResponse::NotFound(data));
+            return Ok(SymbolsResponse::NotFound(data));
         }
         if status == http::StatusCode::NOT_ACCEPTABLE {
             let data = oas3_gen_support::Diagnostics::<
                 ProblemDetails,
             >::json_with_diagnostics(req)
                 .await?;
-            return Ok(GetSymbolResponse::NotAcceptable(data));
+            return Ok(SymbolsResponse::NotAcceptable(data));
         }
         if status == http::StatusCode::PAYLOAD_TOO_LARGE {
             let data = oas3_gen_support::Diagnostics::<
                 ProblemDetails,
             >::json_with_diagnostics(req)
                 .await?;
-            return Ok(GetSymbolResponse::ContentTooLarge(data));
+            return Ok(SymbolsResponse::ContentTooLarge(data));
         }
         if status == http::StatusCode::UNSUPPORTED_MEDIA_TYPE {
             let data = oas3_gen_support::Diagnostics::<
                 ProblemDetails,
             >::json_with_diagnostics(req)
                 .await?;
-            return Ok(GetSymbolResponse::UnsupportedMediaType(data));
+            return Ok(SymbolsResponse::UnsupportedMediaType(data));
         }
         if status == http::StatusCode::TOO_MANY_REQUESTS {
             let data = oas3_gen_support::Diagnostics::<
                 ProblemDetails,
             >::json_with_diagnostics(req)
                 .await?;
-            return Ok(GetSymbolResponse::TooManyRequests(data));
+            return Ok(SymbolsResponse::TooManyRequests(data));
         }
         if status == http::StatusCode::INTERNAL_SERVER_ERROR {
             let data = oas3_gen_support::Diagnostics::<
                 ProblemDetails,
             >::json_with_diagnostics(req)
                 .await?;
-            return Ok(GetSymbolResponse::InternalServerError(data));
+            return Ok(SymbolsResponse::InternalServerError(data));
         }
         if status == http::StatusCode::BAD_GATEWAY {
             let data = oas3_gen_support::Diagnostics::<
                 ProblemDetails,
             >::json_with_diagnostics(req)
                 .await?;
-            return Ok(GetSymbolResponse::BadGateway(data));
+            return Ok(SymbolsResponse::BadGateway(data));
         }
         if status == http::StatusCode::SERVICE_UNAVAILABLE {
             let content_type_str = req
@@ -4969,14 +4969,14 @@ impl GetSymbolRequest {
                     ProblemDetails,
                 >::json_with_diagnostics(req)
                     .await?;
-                return Ok(GetSymbolResponse::ServiceUnavailableProblemDetails(data));
+                return Ok(SymbolsResponse::ServiceUnavailableProblemDetails(data));
             }
             if content_type_str.contains("json") {
                 let data = oas3_gen_support::Diagnostics::<
-                    GetSymbolResult,
+                    ExactSymbolResult,
                 >::json_with_diagnostics(req)
                     .await?;
-                return Ok(GetSymbolResponse::ServiceUnavailableGetSymbolResult(data));
+                return Ok(SymbolsResponse::ServiceUnavailableExactSymbolResult(data));
             }
         }
         if status == http::StatusCode::GATEWAY_TIMEOUT {
@@ -4984,17 +4984,17 @@ impl GetSymbolRequest {
                 ProblemDetails,
             >::json_with_diagnostics(req)
                 .await?;
-            return Ok(GetSymbolResponse::GatewayTimeout(data));
+            return Ok(SymbolsResponse::GatewayTimeout(data));
         }
         let _ = req.bytes().await?;
-        return Ok(GetSymbolResponse::Unknown);
+        return Ok(SymbolsResponse::Unknown);
     }
 }
-/// Response types for get_symbol
+/// Response types for symbols
 #[derive(Debug, Clone)]
-pub enum GetSymbolResponse {
+pub enum SymbolsResponse {
     ///200: One exact logical symbol.
-    Ok(GetSymbolResult),
+    Ok(ExactSymbolResult),
     ///400: Request JSON, query parameters, or field edges are invalid.
     BadRequest(ProblemDetails),
     ///401: Authentication is required or credentials are invalid.
@@ -5002,7 +5002,7 @@ pub enum GetSymbolResponse {
     ///403: Credentials do not permit this operation.
     Forbidden(ProblemDetails),
     ///404: The valid identity is absent from the completely searched exact selection.
-    NotFound(GetSymbolResult),
+    NotFound(ExactSymbolResult),
     ///406: The server cannot produce an accepted media type.
     NotAcceptable(ProblemDetails),
     ///413: The request body exceeds the request body bound.
@@ -5018,7 +5018,7 @@ pub enum GetSymbolResponse {
     ///503: Typed selection unavailability or service failure.
     ServiceUnavailableProblemDetails(ProblemDetails),
     ///503: Typed selection unavailability or service failure.
-    ServiceUnavailableGetSymbolResult(GetSymbolResult),
+    ServiceUnavailableExactSymbolResult(ExactSymbolResult),
     ///504: The upstream request timed out.
     GatewayTimeout(ProblemDetails),
     ///default: Unknown response
@@ -5611,7 +5611,7 @@ pub struct SearchHitTargetCommitHit {
 /// The exact identity was established, even when it has no source declarations.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct GetSymbolResultObject {
+pub struct ExactSymbolResultObject {
     #[default("found".to_string())]
     pub outcome: String,
     /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
@@ -5640,7 +5640,7 @@ pub struct GetSymbolResultObject {
 /// The valid identity is absent from the completely searched exact selection.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct GetSymbolResultObject2 {
+pub struct ExactSymbolResultObject2 {
     #[default("missing".to_string())]
     pub outcome: String,
     /// Definite absence after a complete exact selection, with bounded alternatives.
@@ -5653,7 +5653,7 @@ pub struct GetSymbolResultObject2 {
 /// The exact selection cannot establish presence or absence.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct GetSymbolResultObject3 {
+pub struct ExactSymbolResultObject3 {
     #[default("unavailable".to_string())]
     pub outcome: String,
     /// Canonical symbol address. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.

@@ -98,7 +98,7 @@ export const GLOBAL_EXAMPLES: Record<string, ToolExample[]> = {
       },
     },
   ],
-  get_symbol: [
+  symbols: [
     {
       label: "Rust struct",
       arguments: {

@@ -97,7 +97,7 @@ where
             |schema| expected_shape(&Value::Object(schema.as_ref().clone()), &steps),
         );
         let field = named_member(&steps[..shape.followed()]);
-        let canonical = tool == "get_symbol" && field.as_deref() == Some("id");
+        let canonical = tool == "symbols" && field.as_deref() == Some("id");
         let accepted = if canonical {
             Some("rift://symbol/<owner>/<language>/<qualified_path>".to_owned())
         } else {

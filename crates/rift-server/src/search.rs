@@ -1510,11 +1510,11 @@ pub(crate) fn build_symbol_hit(
     matched_by: Vec<MatchedField>,
     payloads: HitPayloads,
 ) -> Result<SearchHit, RiftError> {
-    // A retained disagreement surfaces as a `symbol_disagreement` warning on `get_symbol`
+    // A retained disagreement surfaces as a `symbol_disagreement` warning on `symbols`
     // (crates/rift-server/src/read.rs); doing the same for a search hit needs the same
     // warnings accumulator threaded through every collector this file merges hits
     // through, and no shipped provider produces a disagreement today. Scoped out of this
-    // change; `get_symbol` already carries it.
+    // change; `symbols` already carries it.
     let (symbol, _disagreement) = wire_symbol(index, matched)?;
     Ok(assembled_symbol_hit(
         symbol,
@@ -2074,7 +2074,7 @@ mod tests {
         )
     }
 
-    /// One project declaration's ranking identity, the address `get_symbol` answers with.
+    /// One project declaration's ranking identity, the address `symbols` answers with.
     fn declaration_identity(path: &str, qualified_name: &str) -> TestResult<DocumentIdentity> {
         Ok(DocumentIdentity::new(rift_core::symbol_identity(
             "rust",

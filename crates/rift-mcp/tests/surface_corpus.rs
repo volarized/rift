@@ -16,25 +16,25 @@ retry = { attempts = 2, delay = \"1ms\", delay_limit = \"1ms\" }\n";
 /// advertised tool behavior worth proving.
 pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
     let mut requests = vec![
-        ("get_symbol", json!({ "name": "beacon_one" })),
+        ("symbols", json!({ "name": "beacon_one" })),
         ("search", json!({ "query": "beacon", "max_results": 1 })),
         ("search", json!({ "query": "beacon", "include": {} })),
         // The fixture global API's collected package answers these: a package hit
         // carries `unit` in place of `path`.
         (
-            "get_symbol",
+            "symbols",
             json!({ "name": "helper_beacon", "scope": "global" }),
         ),
         // The fixture global API answers a package symbol's history with release edges.
         (
-            "get_symbol",
+            "symbols",
             json!({ "name": "helper_beacon", "scope": "global", "include": ["history"] }),
         ),
         ("search", json!({ "query": "beacon", "scope": "all" })),
         // The fixture's committed baseline serves the timeline: one
         // `introduced` version from the walk's first commit.
         (
-            "get_symbol",
+            "symbols",
             json!({ "name": "beacon_one", "include": ["history"] }),
         ),
         ("search", json!({ "query": "beacon" })),
@@ -122,7 +122,7 @@ pub(crate) async fn prepared_corpus(
 ) -> Result<Vec<(&'static str, Value)>, Box<dyn std::error::Error>> {
     let mut requests = corpus();
     for (tool, request) in &mut requests {
-        if *tool == "get_symbol" {
+        if *tool == "symbols" {
             let name = request["name"]
                 .as_str()
                 .ok_or("corpus declaration name")?
@@ -286,7 +286,7 @@ fn pattern_search_corpus() -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// `scope` on `search` reaches the same collected package `get_symbol`'s scoped requests
+/// `scope` on `search` reaches the same collected package `symbols`'s scoped requests
 /// reach: a package hit carries `unit` in place of `path`, `all` merges it with the
 /// project hits, and a `file` target answers empty from the package side since a package
 /// contributes declarations alone.
@@ -389,12 +389,12 @@ fn lexical_search_corpus() -> Vec<(&'static str, Value)> {
 fn revision_read_corpus() -> Vec<(&'static str, Value)> {
     vec![
         (
-            "get_symbol",
+            "symbols",
             json!({ "name": "beacon_one", "revision": "rift://revision/git/main" }),
         ),
         // An ancestry suffix names the fixture's baseline, one commit below `HEAD`.
         (
-            "get_symbol",
+            "symbols",
             json!({ "name": "beacon_one", "revision": "rift://revision/git/HEAD~1" }),
         ),
         (

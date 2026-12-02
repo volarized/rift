@@ -1,7 +1,7 @@
 //! Checks of the compact text of a tool result against its structured content.
 //!
 //! The text is a curated layout that leaves the normal state implicit, so [`layout`] checks
-//! what the layout promises for each tool: `search`, `get_symbol`, and `facets`. The layout
+//! what the layout promises for each tool: `search`, `symbols`, and `facets`. The layout
 //! rules live in `crates/rift-mcp/src/output/render.rs` and `render/*.rs`.
 
 mod layout;
@@ -14,7 +14,7 @@ use layout::Tool;
 /// Name of the tool whose answer the layout check handles first.
 const SEARCH_TOOL: &str = "search";
 /// Name of the tool whose answer the layout check handles second.
-const GET_SYMBOL_TOOL: &str = "get_symbol";
+const SYMBOLS_TOOL: &str = "symbols";
 /// Name of the tool whose answer the layout check handles third.
 const FACETS_TOOL: &str = "facets";
 
@@ -54,7 +54,7 @@ fn text_states(tool: &str, result: &CallToolResult) -> Result<(), String> {
             query_text_states(text, structured)
         }
         SEARCH_TOOL => layout::text_states(Tool::Search, text, structured),
-        GET_SYMBOL_TOOL => canonical_text_states(text, structured),
+        SYMBOLS_TOOL => symbols_text_states(text, structured),
         FACETS_TOOL if structured.get("declarations").is_some() => {
             syntax_elements_summary_text_states(text, structured)
         }
@@ -109,6 +109,27 @@ fn syntax_elements_summary_text_states(
 }
 
 /// Checks the exact symbol and its original declaration projections in canonical text.
+/// Checks a `symbols` answer: one entry states what an exact read promises, and several
+/// entries each open their own block with their identity, in request order.
+fn symbols_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
+    let entries = structured["symbols"].as_array().ok_or("$.symbols")?;
+    if let [entry] = entries.as_slice() {
+        return canonical_text_states(text, entry);
+    }
+    let mut lines = text.lines();
+    for entry in entries {
+        let opening = entry["symbol"]["id"]
+            .as_str()
+            .or_else(|| entry["symbol_not_found"]["message"].as_str())
+            .or_else(|| entry["id"].as_str())
+            .ok_or("$.symbols[].symbol.id")?;
+        if !lines.any(|line| line == opening) {
+            return Err(format!("missing the block of {opening}"));
+        }
+    }
+    Ok(())
+}
+
 fn canonical_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     if structured.get("outcome").is_some() || structured.get("warnings").is_some() {
         return Err("symbol diagnostics or outcome tag in the response".to_owned());
@@ -593,7 +614,7 @@ mod tests {
         );
         assert_eq!(text_states(SEARCH_TOOL, &search), Ok(()));
         assert!(text_states("other", &search).is_err());
-        assert!(text_states(GET_SYMBOL_TOOL, &search).is_err());
+        assert!(text_states(SYMBOLS_TOOL, &search).is_err());
         assert!(text_states(FACETS_TOOL, &search).is_err());
         let syntax_elements = result_of(
             "rift://symbol/local/rust/app#beacon\nNo declaration source available.\n",

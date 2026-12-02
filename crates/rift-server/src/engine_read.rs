@@ -3041,7 +3041,9 @@ mod tests {
     use rift_lsp::capabilities::PositionEncoding;
     use rift_lsp::uri::TreeRoot;
     use rift_protocol::configuration::{HistoryConfiguration, LspConfiguration};
-    use rift_protocol::read::{EdgeProvider, ExactKind, GetSymbolParams, SearchParams, SymbolId};
+    use rift_protocol::read::{
+        EdgeProvider, ExactKind, SearchParams, SymbolId, SymbolLookupParams,
+    };
     use serde_json::json;
 
     use super::{
@@ -3903,9 +3905,9 @@ pub fn unlocated() {}
     }
 
     fn symbol(reads: &ReadService, name: &str) -> SymbolId {
-        let params: GetSymbolParams =
+        let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": name})).expect("lookup");
-        reads.get_symbol(&params).expect("lookup answer").hits[0]
+        reads.lookup_symbol(&params).expect("lookup answer").hits[0]
             .symbol
             .id
             .clone()
@@ -4272,9 +4274,9 @@ pub fn unlocated() {}
         let reads = reads(directory.path())?;
         let configuration = serde_json::from_value(json!({"command":"/refused-engine"}))?;
         let engines = pool(directory.path(), "toml", configuration);
-        let params: GetSymbolParams = serde_json::from_value(json!({"name": "beacon"}))?;
+        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "beacon"}))?;
         assert_eq!(
-            reads.get_symbol(&params)?.hits[0]
+            reads.lookup_symbol(&params)?.hits[0]
                 .symbol
                 .id
                 .as_ref()

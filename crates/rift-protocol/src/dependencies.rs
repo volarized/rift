@@ -228,7 +228,7 @@ impl ConfiguredPackage {
     }
 }
 
-/// One package a `get_symbol` or `search` request names beside the dependency context.
+/// One package a `symbols` or `search` request names beside the dependency context.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [

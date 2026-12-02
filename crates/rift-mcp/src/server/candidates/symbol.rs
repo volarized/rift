@@ -3,21 +3,37 @@ use super::read_failure;
 use crate::output::Json;
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
-use rift_protocol::mcp_symbol::{GetSymbolParams, GetSymbolResult, SymbolSections};
-use rift_protocol::symbol_read::GetSymbolParams as ExactSymbolParams;
+use rift_protocol::mcp_symbol::{SymbolResult, SymbolSections, SymbolsParams, SymbolsResult};
+use rift_protocol::symbol_read::ExactSymbolParams;
 
 mod projections;
 
 pub(in crate::server) use projections::project_facets;
 
 impl RiftMcp {
-    /// Reads a symbol and its requested sections from one selected revision.
+    /// Reads each requested symbol and its requested sections from one selected revision, in
+    /// request order. The first refused read refuses the request.
+    pub(in crate::server) async fn read_symbols(
+        &self,
+        params: SymbolsParams,
+    ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+        let sections = params.selection();
+        let mut symbols = Vec::with_capacity(params.id.as_slice().len());
+        for id in &params.id {
+            let Json(answer) =
+                Box::pin(self.read_mcp_symbol(params.exact(id, &sections), &sections)).await?;
+            symbols.push(answer);
+        }
+        Ok(Json(SymbolsResult { symbols }))
+    }
+
+    /// Reads one symbol and its requested sections from one selected revision.
     pub(in crate::server) async fn read_mcp_symbol(
         &self,
-        params: GetSymbolParams,
-    ) -> Result<Json<GetSymbolResult>, super::ToolFailure> {
-        let sections = params.selection();
-        let mut exact = params.into_exact(&sections);
+        mut exact: ExactSymbolParams,
+        sections: &SymbolSections,
+    ) -> Result<Json<SymbolResult>, super::ToolFailure> {
+        let sections = sections.clone();
         // The history section cannot refuse an already established symbol.
         exact.include.history = false;
         let owner = SymbolIdentity::parse(exact.id.as_str()).map_err(read_failure)?;
@@ -54,7 +70,7 @@ impl RiftMcp {
         resolved: &super::super::ResolvedWorkspace,
         exact: ExactSymbolParams,
         sections: SymbolSections,
-    ) -> Result<Json<GetSymbolResult>, super::ToolFailure> {
+    ) -> Result<Json<SymbolResult>, super::ToolFailure> {
         let ready = resolved.published.preparation.is_none();
         let verified_current = resolved.verified_current;
         self.current_tree_read(resolved, true, move |reads| {
@@ -101,7 +117,7 @@ impl RiftMcp {
         owner: &rift_protocol::identity::SymbolAddressOwner,
         mut exact: ExactSymbolParams,
         sections: &SymbolSections,
-    ) -> Result<Json<GetSymbolResult>, super::ToolFailure> {
+    ) -> Result<Json<SymbolResult>, super::ToolFailure> {
         let deadline = self.request_deadline().await;
         let resolved = self
             .published_workspace(super::wire::ErrorPhase::Read, deadline)
@@ -120,15 +136,15 @@ impl RiftMcp {
         );
 
         let client =
-            within_deadline(deadline, "get_symbol", self.global.client(&configuration)).await?;
+            within_deadline(deadline, "symbols", self.global.client(&configuration)).await?;
         let answer = within_deadline(
             deadline,
-            "get_symbol",
-            client.get_symbol_with_available_documentation(&exact),
+            "symbols",
+            client.symbols_with_available_documentation(&exact),
         )
         .await?;
-        let mut answer = GetSymbolResult::from_exact(answer, sections);
-        if let GetSymbolResult::Found(found) = &mut answer {
+        let mut answer = SymbolResult::from_exact(answer, sections);
+        if let SymbolResult::Found(found) = &mut answer {
             Box::pin(projections::release_sections(
                 &client, deadline, sections, &exact.id, found,
             ))
@@ -155,7 +171,7 @@ fn select_package_release(
     }
 }
 
-impl super::ReadAnswer for GetSymbolResult {
+impl super::ReadAnswer for SymbolResult {
     fn warnings_mut(&mut self) -> &mut Vec<super::ReadWarning> {
         match self {
             Self::Found(found) => &mut found.warnings,
@@ -226,7 +242,21 @@ mod tests {
         Ok(())
     }
 
-    fn request() -> TestResult<GetSymbolParams> {
+    /// The one entry a single-symbol request answers.
+    async fn read_one(
+        server: &RiftMcp,
+        params: SymbolsParams,
+    ) -> Result<SymbolResult, ToolFailure> {
+        let Json(mut answer) = server.read_symbols(params).await?;
+        assert_eq!(
+            answer.symbols.len(),
+            1,
+            "one requested id answers one entry"
+        );
+        Ok(answer.symbols.remove(0))
+    }
+
+    fn request() -> TestResult<SymbolsParams> {
         Ok(serde_json::from_value(json!({
             "id": "rift://symbol/local/typescript/@file/index.ts#known",
             "exclude": ["documentation"]
@@ -256,17 +286,20 @@ mod tests {
         assert!(current.stale.is_none());
         assert!(current.published.preparation.is_none());
         let params = request()?;
-        let identity = params.id.clone();
+        let [identity] = params.id.as_slice() else {
+            return Err("the request names one id".into());
+        };
+        let identity = identity.clone();
         let sections = params.selection();
         let accepted = server
             .mcp_symbol_in_publication(
                 &current,
-                params.clone().into_exact(&sections),
+                params.exact(&identity, &sections),
                 sections.clone(),
             )
             .await?
             .0;
-        let GetSymbolResult::Found(found) = &accepted else {
+        let SymbolResult::Found(found) = &accepted else {
             return Err("the verified current snapshot must establish the symbol".into());
         };
         assert!(accepted.is_valid_for(&identity));
@@ -287,7 +320,7 @@ mod tests {
         assert_eq!(source.span.range.start, "export ".len() as u64);
         assert_eq!(source.text, "function known(x: number) { return x; }");
         assert!(found.edges.is_some());
-        assert_eq!(accepted, server.read_mcp_symbol(params.clone()).await?.0);
+        assert_eq!(accepted, read_one(&server, params.clone()).await?);
 
         let publication = Arc::clone(&current.published);
         let digests = publication.reads.workspace_digests();
@@ -307,7 +340,7 @@ mod tests {
         assert_eq!(
             accepted,
             server
-                .mcp_symbol_in_publication(&stale, params.into_exact(&sections), sections)
+                .mcp_symbol_in_publication(&stale, params.exact(&identity, &sections), sections)
                 .await?
                 .0
         );
@@ -330,7 +363,7 @@ mod tests {
             "include": ["edges", "source"],
             "exclude": ["documentation", "source"]
         }))?;
-        let GetSymbolResult::Found(found) = server.read_mcp_symbol(params).await?.0 else {
+        let SymbolResult::Found(found) = read_one(&server, params).await? else {
             return Err("the captured function is found".into());
         };
         assert!(found.documentation.is_none());
@@ -352,7 +385,9 @@ mod tests {
         );
 
         let facets = server
-            .read_facets(rift_protocol::read::FacetsParams::of(request()?.id))
+            .read_facets(rift_protocol::read::FacetsParams::of(
+                request()?.id.as_slice()[0].clone(),
+            ))
             .await?
             .0;
         let edges = &facets.declarations[0].edges;
@@ -385,7 +420,7 @@ mod tests {
         let params = serde_json::from_value(json!({
             "id": request()?.id, "revision": "rift://revision/git/HEAD"
         }))?;
-        let GetSymbolResult::Found(found) = server.read_mcp_symbol(params).await?.0 else {
+        let SymbolResult::Found(found) = read_one(&server, params).await? else {
             return Err("the committed function is found".into());
         };
         assert!(matches!(
@@ -403,10 +438,10 @@ mod tests {
     #[tokio::test]
     async fn preparing_exact_read_keeps_its_typed_response() -> TestResult {
         let (_directory, assembled) = crate::server::tests::starting_fixture().await?;
-        let result = assembled.server.read_mcp_symbol(request()?).await?.0;
+        let result = read_one(&assembled.server, request()?).await?;
         assert!(matches!(
             result,
-            GetSymbolResult::Unavailable {
+            SymbolResult::Unavailable {
                 reason: SymbolUnavailableReason::IndexPreparing,
                 ..
             }
@@ -431,7 +466,7 @@ mod tests {
         });
         admitted.await?;
 
-        let mut pending = Box::pin(server.read_mcp_symbol(request()?));
+        let mut pending = Box::pin(server.read_symbols(request()?));
         poll_fn(|context| {
             assert!(pending.as_mut().poll(context).is_pending());
             Poll::Ready(())

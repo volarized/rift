@@ -95,7 +95,7 @@ impl Endpoint {
             Self::Capabilities => "getCapabilities",
             Self::Resolutions => "resolvePackageContext",
             Self::Search => "searchPackages",
-            Self::Symbols => "get_symbol",
+            Self::Symbols => "symbols",
             Self::Facets => "facets",
             Self::Patterns => "searchPackagePatterns",
             Self::Declarations => "findDeclarations",
@@ -435,14 +435,14 @@ fn validate_symbol_contract(document: &Value) -> Result<(), String> {
         return Err("POST /v1/symbols must not declare query selectors".to_owned());
     }
     let request = &operation["requestBody"]["content"]["application/json"]["schema"];
-    if request != &json!({"$ref": "#/components/schemas/GetSymbolParams"}) {
-        return Err("POST /v1/symbols request must use GetSymbolParams".to_owned());
+    if request != &json!({"$ref": "#/components/schemas/ExactSymbolParams"}) {
+        return Err("POST /v1/symbols request must use ExactSymbolParams".to_owned());
     }
     for status in ["200", "404", "503"] {
         let response = &operation["responses"][status]["content"]["application/json"]["schema"];
-        if response != &json!({"$ref": "#/components/schemas/GetSymbolResult"}) {
+        if response != &json!({"$ref": "#/components/schemas/ExactSymbolResult"}) {
             return Err(format!(
-                "POST /v1/symbols {status} response must use GetSymbolResult"
+                "POST /v1/symbols {status} response must use ExactSymbolResult"
             ));
         }
     }
@@ -450,14 +450,14 @@ fn validate_symbol_contract(document: &Value) -> Result<(), String> {
     let max_results_max = rift_protocol::read::PAGE_LIMIT_MAX;
     for (path, actual, expected) in [
         (
-            "GetSymbolResult/found/declarations/maxItems",
-            schemas["GetSymbolResult"]["oneOf"][0]["properties"]["declarations"]["maxItems"]
+            "ExactSymbolResult/found/declarations/maxItems",
+            schemas["ExactSymbolResult"]["oneOf"][0]["properties"]["declarations"]["maxItems"]
                 .as_u64(),
             max_results_max,
         ),
         (
-            "GetSymbolParams/max_results/maximum",
-            schemas["GetSymbolParams"]["properties"]["max_results"]["maximum"].as_u64(),
+            "ExactSymbolParams/max_results/maximum",
+            schemas["ExactSymbolParams"]["properties"]["max_results"]["maximum"].as_u64(),
             max_results_max,
         ),
     ] {
@@ -858,8 +858,8 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<DocumentationContext>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchHit>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchTraversal>();
-    let _ = generator.subschema_for::<rift_protocol::symbol_read::GetSymbolParams>();
-    let _ = generator.subschema_for::<rift_protocol::symbol_read::GetSymbolResult>();
+    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolParams>();
+    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolResult>();
     let _ = generator.subschema_for::<rift_protocol::read::FacetsParams>();
     let _ = generator.subschema_for::<rift_protocol::read::FacetsResult>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsParams>();

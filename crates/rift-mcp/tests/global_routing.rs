@@ -1,4 +1,4 @@
-//! Global package routing through served `get_symbol` and `search` reads: the project hits
+//! Global package routing through served `symbols` and `search` reads: the project hits
 //! come from the served snapshot, the package hits from a fixture global API, and every
 //! context entry no public registry serves has a typed warning in the server log.
 
@@ -68,9 +68,21 @@ async fn call_tool(
         name
     };
     let result = client.call_tool(tool_request(producer, &args)).await?;
-    result
+    let structured = result
         .structured_content
-        .ok_or_else(|| format!("{name} must return structured content").into())
+        .ok_or_else(|| format!("{name} must return structured content"))?;
+    if name == "symbols" {
+        return single_symbol(&structured);
+    }
+    Ok(structured)
+}
+
+/// The one entry a `symbols` answer for one requested id holds.
+fn single_symbol(answer: &Value) -> TestResult<Value> {
+    let Some([entry]) = answer["symbols"].as_array().map(Vec::as_slice) else {
+        return Err(format!("one requested id answers one entry: {answer:#}").into());
+    };
+    Ok(entry.clone())
 }
 
 async fn search_symbols(
@@ -763,7 +775,7 @@ async fn successful_search_uses_remote_phases_without_local_request_fields() -> 
     Ok(())
 }
 
-/// A package `get_symbol` or `facets` read naming no revision reads the release the
+/// A package `symbols` or `facets` read naming no revision reads the release the
 /// workspace's dependencies pin, and its answer reports that release.
 #[tokio::test]
 async fn a_package_symbol_read_names_the_release_the_workspace_pins() -> TestResult {
@@ -777,7 +789,7 @@ async fn a_package_symbol_read_names_the_release_the_workspace_pins() -> TestRes
     let (directory, client, server_task) = workspace.served;
     let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
     let release = "rift://revision/cargo/crates.io/demo@1.0.0";
-    let read = call_tool(&client, "get_symbol", json!({"id": id})).await?;
+    let read = call_tool(&client, "symbols", json!({"id": id})).await?;
     assert_eq!(read["revision"], release, "{read:#}");
     assert_eq!(
         read["declarations"][0]["source"]["text"], "pub fn beacon() {}",
@@ -809,7 +821,7 @@ async fn a_package_symbol_read_names_the_release_the_workspace_pins() -> TestRes
     Ok(())
 }
 
-/// A package `get_symbol` read with `history` in `include` asks the global API for the history
+/// A package `symbols` read with `history` in `include` asks the global API for the history
 /// and answers the release edges it names, newest release first; a read without it carries
 /// no history.
 #[tokio::test]
@@ -825,7 +837,7 @@ async fn a_package_symbol_history_names_the_releases_the_global_api_answers() ->
     let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
     let read = call_tool(
         &client,
-        "get_symbol",
+        "symbols",
         json!({"id": id, "include": ["history"]}),
     )
     .await?;
@@ -855,7 +867,7 @@ async fn a_package_symbol_history_names_the_releases_the_global_api_answers() ->
         asked,
         [json!({"documentation": true}), json!({"history": true})]
     );
-    let without = call_tool(&client, "get_symbol", json!({"id": id})).await?;
+    let without = call_tool(&client, "symbols", json!({"id": id})).await?;
     assert!(without.get("history").is_none(), "{without:#}");
     drop(directory);
     client.cancel().await?;
@@ -879,7 +891,7 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
     let target = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
     let answer = call_tool(
         &client,
-        "get_symbol",
+        "symbols",
         json!({
             "id":id, "include":["edges"], "exclude":["source", "documentation"]
         }),
@@ -2103,7 +2115,7 @@ async fn a_refused_package_scoped_read_makes_no_global_request() -> TestResult {
             "field max_results",
         ),
         (
-            "get_symbol",
+            "symbols",
             json!({"id": id, "max_results": 0}),
             "field max_results",
         ),
@@ -2502,12 +2514,7 @@ async fn an_unadvertised_feature_answers_project_hits_with_capability_unavailabl
         );
     }
     let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    let answer = call_tool(
-        &client,
-        "get_symbol",
-        json!({"id": id, "include":["edges"]}),
-    )
-    .await?;
+    let answer = call_tool(&client, "symbols", json!({"id": id, "include":["edges"]})).await?;
     assert_eq!(answer["symbol"]["id"], id, "{answer:#}");
     assert!(answer.get("documentation").is_none(), "{answer:#}");
     assert!(
@@ -2769,7 +2776,7 @@ async fn assert_original_identifier(
         .ok_or("symbol carries identity")?;
     let identity = rift_protocol::identity::SymbolIdentity::parse(id)?;
     assert_eq!(identity.path().declarations(), [name], "{id}");
-    let answer = call_tool(client, "get_symbol", json!({"id": id})).await?;
+    let answer = call_tool(client, "symbols", json!({"id": id})).await?;
     assert_eq!(answer["symbol"]["id"], id, "{scope}: {answer:#}");
     assert_eq!(answer["symbol"]["name"], name, "{scope}: {answer:#}");
     assert_eq!(

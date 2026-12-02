@@ -73,7 +73,7 @@ async fn a_seeded_readiness_only_walk_keeps_its_accepted_capture()
     let published = Arc::clone(&server.published.read().await.current);
     let seed = published
         .reads
-        .get_symbol(&serde_json::from_value(
+        .lookup_symbol(&serde_json::from_value(
             serde_json::json!({"name":"caller","scope":"local"}),
         )?)?
         .hits

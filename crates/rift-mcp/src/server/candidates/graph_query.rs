@@ -1427,7 +1427,7 @@ mod tests {
         let params = serde_json::from_value(serde_json::json!({"name": "beacon"}))?;
         let id = published
             .reads
-            .get_symbol(&params)?
+            .lookup_symbol(&params)?
             .hits
             .into_iter()
             .find_map(|hit| hit.symbol.id)

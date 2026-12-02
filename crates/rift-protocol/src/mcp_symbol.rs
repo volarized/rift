@@ -1,4 +1,4 @@
-//! The MCP request and result of one exact symbol read.
+//! The MCP request and result of exact symbol reads: one symbol or a list.
 
 use std::collections::BTreeSet;
 
@@ -8,12 +8,14 @@ use serde::{Deserialize, Serialize};
 use crate::documentation::DocumentationContext;
 use crate::identity::{Registry, SymbolIdentity};
 use crate::read::{
-    ExactKind, GetSymbolInclude, MAX_RESULTS_DEFAULT, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination,
-    ReadWarning, SourceExcerpt, SourceUnitId, Symbol, SymbolHistory, SymbolId, TraversalDirection,
+    ExactKind, MAX_RESULTS_DEFAULT, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination, ReadWarning,
+    SourceExcerpt, SourceUnitId, Symbol, SymbolHistory, SymbolId, SymbolInclude,
+    TraversalDirection,
 };
 use crate::revision::Revision;
 use crate::symbol_read::{
-    self, GET_SYMBOL_MAX_RESULTS, SymbolAlternative, SymbolUnavailableReason, deserialize_symbol_id,
+    self, SYMBOL_MAX_RESULTS, SymbolAlternative, SymbolIds, SymbolUnavailableReason,
+    deserialize_symbol_id,
 };
 
 /// Optional sections of an exact symbol read.
@@ -32,19 +34,19 @@ pub enum SymbolSection {
     Edges,
 }
 
-/// Reads one exact logical symbol at a selected revision.
+/// Reads one exact logical symbol, or each of a list, at a selected revision.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("rift:since" = "v0.0.4"))]
 #[schemars(extend("examples" = [
     {"id": "rift://symbol/local/rust/app/parser#parse"},
-    {"id": "rift://symbol/local/rust/app/parser#parse", "include": ["history"], "exclude": ["source"]}
+    {"id": "rift://symbol/local/rust/app/parser#parse", "include": ["history"], "exclude": ["source"]},
+    {"id": ["rift://symbol/local/rust/app/parser#parse", "rift://symbol/local/rust/app/parser#Parser"]}
 ]))]
-pub struct GetSymbolParams {
-    /// Canonical symbol address.
-    #[serde(deserialize_with = "deserialize_symbol_id")]
-    #[schemars(with = "SymbolIdentity")]
-    pub id: SymbolId,
+pub struct SymbolsParams {
+    /// Canonical symbol address, or a list of distinct addresses. The answer holds one
+    /// entry per address, in request order.
+    pub id: SymbolIds,
     /// Selects the defining registry of a package symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<Registry>,
@@ -72,7 +74,7 @@ pub struct GetSymbolParams {
     pub page: u64,
     /// Declarations per page, at most 10,000.
     #[serde(default = "default_max_results")]
-    #[schemars(range(min = 1_u64, max = GET_SYMBOL_MAX_RESULTS))]
+    #[schemars(range(min = 1_u64, max = SYMBOL_MAX_RESULTS))]
     pub max_results: u64,
 }
 
@@ -87,7 +89,7 @@ fn default_max_results() -> u64 {
 /// The effective selection after applying the request's exclusions.
 pub type SymbolSections = BTreeSet<SymbolSection>;
 
-impl GetSymbolParams {
+impl SymbolsParams {
     /// Applies the default sections, additions, and exclusions.
     #[must_use]
     pub fn selection(&self) -> SymbolSections {
@@ -102,17 +104,21 @@ impl GetSymbolParams {
         .collect()
     }
 
-    /// Selects the existing exact-symbol read that supplies the base facts.
+    /// Selects the existing exact-symbol read of `id` that supplies the base facts.
     #[must_use]
-    pub fn into_exact(self, sections: &SymbolSections) -> symbol_read::GetSymbolParams {
-        symbol_read::GetSymbolParams {
-            id: self.id,
-            registry: self.registry,
-            include: GetSymbolInclude {
+    pub fn exact(
+        &self,
+        id: &SymbolId,
+        sections: &SymbolSections,
+    ) -> symbol_read::ExactSymbolParams {
+        symbol_read::ExactSymbolParams {
+            id: id.clone(),
+            registry: self.registry.clone(),
+            include: SymbolInclude {
                 documentation: sections.contains(&SymbolSection::Documentation),
                 history: sections.contains(&SymbolSection::History),
             },
-            revision: self.revision,
+            revision: self.revision.clone(),
             page: self.page,
             max_results: self.max_results,
         }
@@ -215,6 +221,31 @@ fn missing_message(id: &SymbolId) -> String {
     format!("Symbol {} not found.", id.as_str())
 }
 
+/// One entry per requested symbol ID, in request order.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("examples" = [
+    {"symbols": [{"id": "rift://symbol/local/rust/app/parser#parse", "reason": "insufficient_coverage"}]}
+]))]
+pub struct SymbolsResult {
+    /// The answer for each requested symbol ID, in request order.
+    #[schemars(length(min = 1, max = symbol_read::SYMBOL_IDS_MAX))]
+    pub symbols: Vec<SymbolResult>,
+}
+
+impl SymbolsResult {
+    /// Checks that a backend answered each requested address, in request order.
+    #[must_use]
+    pub fn is_valid_for_request(&self, request: &SymbolsParams) -> bool {
+        self.symbols.len() == request.id.as_slice().len()
+            && self
+                .symbols
+                .iter()
+                .zip(&request.id)
+                .all(|(answer, id)| answer.is_valid_for_selection(id, request.registry.as_ref()))
+    }
+}
+
 /// An exact symbol, a definite miss, or a typed cause of unavailability.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -222,7 +253,7 @@ fn missing_message(id: &SymbolId) -> String {
 #[schemars(extend("examples" = [
     {"id": "rift://symbol/local/rust/app/parser#parse", "reason": "insufficient_coverage"}
 ]))]
-pub enum GetSymbolResult {
+pub enum SymbolResult {
     /// The exact identity was established.
     Found(Box<FoundSymbol>),
     /// The exact selection could not establish presence or absence.
@@ -252,12 +283,12 @@ pub enum GetSymbolResult {
     },
 }
 
-impl GetSymbolResult {
+impl SymbolResult {
     /// Adapts the base exact-symbol facts to the public MCP representation.
     #[must_use]
-    pub fn from_exact(result: symbol_read::GetSymbolResult, sections: &SymbolSections) -> Self {
+    pub fn from_exact(result: symbol_read::ExactSymbolResult, sections: &SymbolSections) -> Self {
         match result {
-            symbol_read::GetSymbolResult::Found {
+            symbol_read::ExactSymbolResult::Found {
                 mut symbol,
                 revision,
                 mut declarations,
@@ -290,7 +321,7 @@ impl GetSymbolResult {
                     warnings,
                 }))
             }
-            symbol_read::GetSymbolResult::Missing {
+            symbol_read::ExactSymbolResult::Missing {
                 symbol_not_found,
                 revision,
                 warnings,
@@ -303,7 +334,7 @@ impl GetSymbolResult {
                 revision,
                 warnings,
             },
-            symbol_read::GetSymbolResult::Unavailable {
+            symbol_read::ExactSymbolResult::Unavailable {
                 id,
                 revision,
                 reason,
@@ -325,11 +356,11 @@ impl GetSymbolResult {
 
     /// Checks a backend answer against its requested address and defining registry.
     #[must_use]
-    pub fn is_valid_for_request(&self, request: &GetSymbolParams) -> bool {
-        self.is_valid_for_selection(&request.id, request.registry.as_ref())
-    }
-
-    fn is_valid_for_selection(&self, requested: &SymbolId, registry: Option<&Registry>) -> bool {
+    pub fn is_valid_for_selection(
+        &self,
+        requested: &SymbolId,
+        registry: Option<&Registry>,
+    ) -> bool {
         let Ok(identity) = SymbolIdentity::parse(requested.as_str()) else {
             return false;
         };
@@ -384,7 +415,7 @@ mod tests {
 
     #[test]
     fn section_sets_apply_defaults_then_exclusions() {
-        let defaults: GetSymbolParams = serde_json::from_value(json!({"id":ID})).expect("defaults");
+        let defaults: SymbolsParams = serde_json::from_value(json!({"id":ID})).expect("defaults");
         assert_eq!(
             defaults.selection(),
             SymbolSections::from([
@@ -393,7 +424,7 @@ mod tests {
                 SymbolSection::Edges
             ])
         );
-        let scoped: GetSymbolParams = serde_json::from_value(json!({
+        let scoped: SymbolsParams = serde_json::from_value(json!({
             "id": ID, "include": ["source", "history", "edges"], "exclude": ["source", "history"]
         }))
         .expect("typed sets");
@@ -401,7 +432,7 @@ mod tests {
             scoped.selection(),
             SymbolSections::from([SymbolSection::Documentation, SymbolSection::Edges])
         );
-        let schema = serde_json::to_value(schemars::schema_for!(GetSymbolParams)).expect("schema");
+        let schema = serde_json::to_value(schemars::schema_for!(SymbolsParams)).expect("schema");
         let validator = jsonschema::validator_for(&schema).expect("validator");
         for rejected in [
             json!({"id":ID, "include":{"history":true}}),
@@ -410,14 +441,14 @@ mod tests {
             json!({"id":ID, "exclude":["source","source"]}),
         ] {
             assert!(!validator.is_valid(&rejected), "{rejected}");
-            assert!(serde_json::from_value::<GetSymbolParams>(rejected).is_err());
+            assert!(serde_json::from_value::<SymbolsParams>(rejected).is_err());
         }
     }
 
     #[test]
     fn exact_results_report_definite_misses_with_candidates()
     -> Result<(), Box<dyn std::error::Error>> {
-        let schema = serde_json::to_value(schemars::schema_for!(GetSymbolResult))?;
+        let schema = serde_json::to_value(schemars::schema_for!(SymbolResult))?;
         let validator = jsonschema::validator_for(&schema)?;
         let requested = SymbolId::parse(ID)?;
         for value in [
@@ -430,17 +461,17 @@ mod tests {
             }),
         ] {
             assert!(validator.is_valid(&value), "{value}");
-            let answer: GetSymbolResult = serde_json::from_value(value.clone())?;
+            let answer: SymbolResult = serde_json::from_value(value.clone())?;
             assert!(answer.is_valid_for(&requested), "{answer:?}");
             assert_eq!(
-                matches!(&answer, GetSymbolResult::Missing { .. }),
+                matches!(&answer, SymbolResult::Missing { .. }),
                 value.get("symbol_not_found").is_some()
             );
             assert_eq!(serde_json::to_value(answer)?, value);
         }
         for invalid in [json!({}), json!({"outcome":"missing"}), json!({"id":ID})] {
             assert!(!validator.is_valid(&invalid), "{invalid}");
-            assert!(serde_json::from_value::<GetSymbolResult>(invalid).is_err());
+            assert!(serde_json::from_value::<SymbolResult>(invalid).is_err());
         }
         Ok(())
     }
@@ -449,22 +480,63 @@ mod tests {
     fn exact_answers_match_the_requested_defining_registry()
     -> Result<(), Box<dyn std::error::Error>> {
         const PACKAGE_ID: &str = "rift://symbol/npm/@scope/parser/typescript/@scope/parser#parse";
-        let request: GetSymbolParams =
+        let request: SymbolsParams =
             serde_json::from_value(json!({"id": PACKAGE_ID, "registry": "npmjs.org"}))?;
-        let exact = request.clone().into_exact(&request.selection());
+        let [id] = request.id.as_slice() else {
+            return Err("one requested id".into());
+        };
+        let exact = request.exact(id, &request.selection());
         assert_eq!(exact.registry, request.registry);
         for (registry, answers) in [("npmjs.org", true), ("registry.example", false)] {
-            let answer: symbol_read::GetSymbolResult = serde_json::from_value(json!({
+            let answer: symbol_read::ExactSymbolResult = serde_json::from_value(json!({
                 "outcome": "missing",
                 "symbol_not_found": {"id": PACKAGE_ID, "alternatives": []},
                 "revision": format!("rift://revision/npm/{registry}/@scope/parser@1.2.3")
             }))?;
             assert_eq!(answer.is_valid_for_request(&exact), answers);
-            assert_eq!(
-                GetSymbolResult::from_exact(answer, &request.selection())
-                    .is_valid_for_request(&request),
-                answers
-            );
+            let answer = SymbolsResult {
+                symbols: vec![SymbolResult::from_exact(answer, &request.selection())],
+            };
+            assert_eq!(answer.is_valid_for_request(&request), answers);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_id_and_a_one_element_list_are_the_same_request() -> Result<(), Box<dyn std::error::Error>>
+    {
+        const OTHER: &str = "rift://symbol/local/rust/app/parser#Parser";
+        let one: SymbolsParams = serde_json::from_value(json!({"id": ID}))?;
+        let listed: SymbolsParams = serde_json::from_value(json!({"id": [ID]}))?;
+        assert_eq!(one, listed);
+        assert_eq!(
+            serde_json::to_value(&listed)?,
+            json!({"id": ID, "page": 1, "max_results": 10})
+        );
+        let many: SymbolsParams = serde_json::from_value(json!({"id": [OTHER, ID]}))?;
+        assert_eq!(
+            many.id.as_slice(),
+            [SymbolId::parse(OTHER)?, SymbolId::parse(ID)?]
+        );
+        let schema = serde_json::to_value(schemars::schema_for!(SymbolsParams))?;
+        let validator = jsonschema::validator_for(&schema)?;
+        for accepted in [
+            json!({"id": ID}),
+            json!({"id": [ID]}),
+            json!({"id": [OTHER, ID]}),
+        ] {
+            assert!(validator.is_valid(&accepted), "{accepted}");
+        }
+        let too_many = (0..=symbol_read::SYMBOL_IDS_MAX)
+            .map(|index| format!("rift://symbol/local/rust/app/parser#f{index}"))
+            .collect::<Vec<_>>();
+        for refused in [
+            json!({"id": []}),
+            json!({"id": [ID, ID]}),
+            json!({"id": too_many}),
+        ] {
+            assert!(!validator.is_valid(&refused), "{refused}");
+            assert!(serde_json::from_value::<SymbolsParams>(refused).is_err());
         }
         Ok(())
     }

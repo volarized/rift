@@ -25,6 +25,7 @@ from rift_dev.rift_test_client import (
     collector_line,
     gate_deadline,
     object_value,
+    only_symbol,
     require,
     retain_collector,
     retained_directory,
@@ -78,7 +79,7 @@ def symbol_id(hit: JsonObject) -> str:
 async def symbol_read(client: Client, hit: JsonObject) -> JsonObject:
     """Read the observed identity and retain its original declaration location."""
     identity = symbol_id(hit)
-    answer = await client.call("get_symbol", {"id": identity})
+    answer = only_symbol(await client.call("symbols", {"id": identity}))
     require(
         object_value(answer.get("symbol"), "symbol").get("id") == identity,
         f"symbol identity changed: {answer}",

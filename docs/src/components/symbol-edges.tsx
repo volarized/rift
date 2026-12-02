@@ -121,7 +121,7 @@ export function SymbolEdges() {
           {symbols.map((symbol, index) => (
             <li key={symbol.name} className="relative min-w-0">
               <IconCard
-                href="/docs/mcp#tool-get_symbol"
+                href="/docs/mcp#tool-symbols"
                 icon={BracketsCurlyIcon}
                 title={symbol.name}
                 className="flex h-full flex-col [&>h3]:font-mono [&>div:last-child]:flex [&>div:last-child]:flex-1 [&>div:last-child]:flex-col"

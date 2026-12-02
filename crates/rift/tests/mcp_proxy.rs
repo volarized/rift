@@ -83,7 +83,7 @@ use surface_corpus::SurfaceFixture;
 use tokio::sync::Notify;
 
 /// The tools the workspace server advertises, in served order.
-const SERVED_TOOL_NAMES: [&str; 4] = ["facets", "feedback", "get_symbol", "search"];
+const SERVED_TOOL_NAMES: [&str; 4] = ["facets", "feedback", "search", "symbols"];
 
 #[test]
 fn proxied_engine_bound_covers_two_retry_sequences_and_election() {
@@ -1897,7 +1897,7 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
                 .filter(|id| id.ends_with("#total"))
         })
         .ok_or_else(|| format!("incoming references must reach total: {result}"))?;
-    let exact = proxied_call(&client, "get_symbol", &json!({"id":caller})).await?;
+    let exact = proxied_call(&client, "symbols", &json!({"id":caller})).await?;
     let syntax_elements = proxied_call(
         &client,
         "facets",
@@ -1981,7 +1981,7 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
         .get(start..end)
         .ok_or("original syntax element range")?;
     assert_eq!(query::literal(syntax_element, "source")?, source);
-    let exact = proxied_call(&client, "get_symbol", &json!({"id":symbol})).await?;
+    let exact = proxied_call(&client, "symbols", &json!({"id":symbol})).await?;
     assert_eq!(exact["symbol"]["id"], symbol);
     let syntax_elements = proxied_call(
         &client,

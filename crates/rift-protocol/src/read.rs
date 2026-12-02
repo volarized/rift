@@ -257,11 +257,11 @@ impl Extensions {
     }
 }
 
-/// One declaration a `get_symbol` lookup found.
+/// One declaration a name lookup found.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = schema::get_symbol_hit_addresses_one_location)]
-pub struct GetSymbolHit {
+#[schemars(transform = schema::symbol_lookup_hit_addresses_one_location)]
+pub struct SymbolLookupHit {
     /// The declaration that matched.
     pub symbol: Symbol,
     /// Project-relative path, present for a declaration that belongs to the project.
@@ -285,11 +285,11 @@ pub struct GetSymbolHit {
     pub documentation: Option<crate::documentation::DocumentationContext>,
 }
 
-/// The optional `get_symbol` projections the caller opts into. An omitted member is `false`.
+/// The optional `symbols` projections the caller opts into. An omitted member is `false`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(example = serde_json::json!({"documentation": true}))]
-pub struct GetSymbolInclude {
+pub struct SymbolInclude {
     /// Attaches bounded documentation referring to the exact declaration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub documentation: bool,
@@ -299,7 +299,7 @@ pub struct GetSymbolInclude {
     pub history: bool,
 }
 
-impl GetSymbolInclude {
+impl SymbolInclude {
     /// Whether the caller opted into no projection.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -345,7 +345,7 @@ impl GetSymbolInclude {
         "max_results": 5
     }
 ]))]
-pub struct GetSymbolParams {
+pub struct SymbolLookupParams {
     /// The declaration name to look up - a name, not a full `SymbolId` or free-text
     /// query; `search` takes free text. The server ranks exact original name or qualified-name
     /// spelling first, followed by case-insensitive exact, prefix, and qualified-name substring
@@ -373,8 +373,8 @@ pub struct GetSymbolParams {
     pub packages: Vec<RequestedPackage>,
     /// Optional hit fields to attach. Omitted attaches neither `history` nor
     /// `documentation`. A declaration's source is read by `facets` with `symbol`.
-    #[serde(default, skip_serializing_if = "GetSymbolInclude::is_empty")]
-    pub include: GetSymbolInclude,
+    #[serde(default, skip_serializing_if = "SymbolInclude::is_empty")]
+    pub include: SymbolInclude,
     /// Most hits to return in one page, at most 10,000; the server refuses a larger
     /// `max_results` naming the field. The server's result bound caps the set itself, and an
     /// answer whose set reached it warns `results_truncated`.
@@ -384,7 +384,7 @@ pub struct GetSymbolParams {
     /// 1-based page of the result set to serve, sized by `max_results`. A `page` past
     /// the last page returns an empty page whose `pagination` carries the requested
     /// `page` and the true `pages`.
-    #[serde(default = "default_get_symbol_params_page")]
+    #[serde(default = "default_symbol_lookup_params_page")]
     #[schemars(range(min = 1_u64))]
     pub page: u64,
     /// The revision to read: a git revision reads that commit, a tree revision the served
@@ -395,14 +395,14 @@ pub struct GetSymbolParams {
     pub revision: Option<crate::revision::Revision>,
 }
 
-fn default_get_symbol_params_page() -> u64 {
+fn default_symbol_lookup_params_page() -> u64 {
     PAGE_DEFAULT
 }
 
 /// One page of declarations matching a name.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = schema::declare_get_symbol_result_empty_defaults)]
+#[schemars(transform = schema::declare_symbol_lookup_result_empty_defaults)]
 #[schemars(extend("examples" = [
     {
         "hits": [
@@ -531,9 +531,9 @@ fn default_get_symbol_params_page() -> u64 {
         }
     }
 ]))]
-pub struct GetSymbolResult {
+pub struct SymbolLookupResult {
     /// The declarations on this page, best match first.
-    pub hits: Vec<GetSymbolHit>,
+    pub hits: Vec<SymbolLookupHit>,
     /// Where this page sits in the full result set under the request's `max_results`.
     pub pagination: Pagination,
     /// Warnings attached to this result. Absent when there is nothing to warn about.
@@ -1587,7 +1587,7 @@ pub enum ReadWarning {
     },
     /// Files past `[providers.syntax] max_file` are held as text the syntax provider does
     /// not parse: their text answers `search`, and none of their declarations were
-    /// extracted, so no symbol hit and no `get_symbol` answer comes from them. `files`
+    /// extracted, so no symbol hit and no `symbols` answer comes from them. `files`
     /// names them in project-path order, at most `SOURCE_WARNINGS_MAX` of them. An answer
     /// carries it only for files the request names through `paths.force_include` or a
     /// comparison; `rift server logs` records every other such file. Raising `max_file`
@@ -3123,11 +3123,10 @@ mod tests {
     use crate::dependencies::{PackageAvailability, PackageContextEntry, PackageSelector};
 
     use super::{
-        Digest, Duration, EdgeKind, GLOBAL_WARNING_DETAIL_CHARS_MAX, GetSymbolParams,
-        GlobalFailureClass, GlobalPageWarningCode, LANGUAGE_IDENTITY_PATTERN, Language,
-        PAGE_DEFAULT, PAGE_LIMIT_MAX, PackageIdentity, REVISION_ID_BYTES_MAX, ReadWarning,
-        RevisionId, RevisionIdViolation, SOURCE_WARNINGS_MAX, SearchScope, SourceUnitId, Symbol,
-        SymbolId,
+        Digest, Duration, EdgeKind, GLOBAL_WARNING_DETAIL_CHARS_MAX, GlobalFailureClass,
+        GlobalPageWarningCode, LANGUAGE_IDENTITY_PATTERN, Language, PAGE_DEFAULT, PAGE_LIMIT_MAX,
+        PackageIdentity, REVISION_ID_BYTES_MAX, ReadWarning, RevisionId, RevisionIdViolation,
+        SOURCE_WARNINGS_MAX, SearchScope, SourceUnitId, Symbol, SymbolId, SymbolLookupParams,
     };
     use schemars::schema_for;
     use serde_json::json;
@@ -3509,8 +3508,8 @@ mod tests {
     /// from the schema; this pins the advertised default to the constant the field's
     /// default function returns.
     #[test]
-    fn get_symbol_params_schema_page_default_equals_the_enforced_constant() {
-        let schema = serde_json::to_value(schema_for!(GetSymbolParams)).expect("schema");
+    fn symbol_lookup_params_schema_page_default_equals_the_enforced_constant() {
+        let schema = serde_json::to_value(schema_for!(SymbolLookupParams)).expect("schema");
         assert_eq!(schema["properties"]["page"]["default"], json!(PAGE_DEFAULT));
     }
 
@@ -3534,8 +3533,8 @@ mod tests {
     /// The schema's `maximum` on `max_results` and `accepted_limit`'s refusal both read
     /// `PAGE_LIMIT_MAX`; this pins the advertised maximum to that one constant.
     #[test]
-    fn get_symbol_params_schema_limit_maximum_equals_the_enforced_constant() {
-        let schema = serde_json::to_value(schema_for!(GetSymbolParams)).expect("schema");
+    fn symbol_lookup_params_schema_limit_maximum_equals_the_enforced_constant() {
+        let schema = serde_json::to_value(schema_for!(SymbolLookupParams)).expect("schema");
         assert_eq!(
             schema["properties"]["max_results"]["maximum"],
             json!(PAGE_LIMIT_MAX)
@@ -3545,10 +3544,10 @@ mod tests {
     /// An omitted `include` attaches no projection: the schema advertises no default object,
     /// and the decoded request carries none.
     #[test]
-    fn get_symbol_params_include_omitted_attaches_nothing() {
-        let schema = serde_json::to_value(schema_for!(GetSymbolParams)).expect("schema");
+    fn symbol_lookup_params_include_omitted_attaches_nothing() {
+        let schema = serde_json::to_value(schema_for!(SymbolLookupParams)).expect("schema");
         assert_eq!(schema["properties"]["include"].get("default"), None);
-        let params = serde_json::from_value::<GetSymbolParams>(json!({"name": "Beacon"}))
+        let params = serde_json::from_value::<SymbolLookupParams>(json!({"name": "Beacon"}))
             .expect("a request naming only `name` decodes");
         assert!(params.include.is_empty(), "{:?}", params.include);
     }
@@ -3556,8 +3555,8 @@ mod tests {
     /// `scope` takes serde's `default`, which reads the enum's own `Default`; this pins
     /// the advertised default to the `project` member that impl selects.
     #[test]
-    fn get_symbol_params_schema_scope_default_is_local() {
-        let schema = serde_json::to_value(schema_for!(GetSymbolParams)).expect("schema");
+    fn symbol_lookup_params_schema_scope_default_is_local() {
+        let schema = serde_json::to_value(schema_for!(SymbolLookupParams)).expect("schema");
         assert_eq!(schema["properties"]["scope"]["default"], json!("local"));
         assert_eq!(
             serde_json::to_value(SearchScope::default()).expect("serialize"),
@@ -3565,12 +3564,12 @@ mod tests {
         );
     }
 
-    /// `include: {"source": true}` names no `GetSymbolInclude` member: a declaration's source
+    /// `include: {"source": true}` names no `SymbolInclude` member: a declaration's source
     /// is read by `facets`. A request naming it is refused at deserialization, and the refusal
     /// names the accepted members.
     #[test]
-    fn get_symbol_include_refuses_source_and_names_the_accepted_values() {
-        let error = serde_json::from_value::<GetSymbolParams>(
+    fn symbol_lookup_include_refuses_source_and_names_the_accepted_values() {
+        let error = serde_json::from_value::<SymbolLookupParams>(
             json!({"name": "Beacon", "include": {"source": true}}),
         )
         .expect_err("`source` is no include member");

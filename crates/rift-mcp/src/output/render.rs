@@ -19,7 +19,7 @@ mod walk;
 
 use rift_protocol::error::ErrorData;
 use rift_protocol::mcp_facets::FacetsResult;
-use rift_protocol::read::GetSymbolResult;
+use rift_protocol::read::SymbolLookupResult;
 use rift_protocol::search::SearchResult;
 
 use super::text::{OUTPUT_TEXT_BYTES_MAX, TextError, TextWriter};
@@ -136,7 +136,7 @@ impl Render for rift_protocol::search_read::SearchUnavailable {
     }
 }
 
-impl Render for GetSymbolResult {
+impl Render for SymbolLookupResult {
     fn log_warnings(&mut self) {
         record_warnings(&mut self.warnings);
         for hit in &mut self.hits {
@@ -190,7 +190,7 @@ mod tests;
 #[path = "resource_render_tests.rs"]
 mod resource_tests;
 
-impl Render for rift_protocol::mcp_symbol::GetSymbolResult {
+impl Render for rift_protocol::mcp_symbol::SymbolResult {
     fn log_warnings(&mut self) {
         match self {
             Self::Found(found) => {
@@ -205,5 +205,24 @@ impl Render for rift_protocol::mcp_symbol::GetSymbolResult {
 
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         symbol::canonical(out, self)
+    }
+}
+
+impl Render for rift_protocol::mcp_symbol::SymbolsResult {
+    fn log_warnings(&mut self) {
+        for symbol in &mut self.symbols {
+            symbol.log_warnings();
+        }
+    }
+
+    /// Writes each requested symbol in request order, a blank line between two symbols.
+    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
+        for (index, symbol) in self.symbols.iter().enumerate() {
+            if index > 0 {
+                out.blank_line()?;
+            }
+            symbol.render(out)?;
+        }
+        Ok(())
     }
 }
