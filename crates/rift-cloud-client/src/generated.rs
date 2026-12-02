@@ -4484,6 +4484,8 @@ pub struct PackagePatternPage {
     pub corpus_revision: String,
     /// The immutable serving view and the expiry promised by its owner.
     pub view: Option<CapturedView>,
+    /// The `pattern` of the request this page answers, unchanged. A ranked declaration page never carries it.
+    pub pattern: String,
     /// The requested page and the size of its complete result set.
     pub pagination: Pagination,
     /// The indexed revision this answer read.
@@ -4743,6 +4745,28 @@ pub enum ResolvePackageContextResponse {
     ///default: Unknown response
     Unknown,
 }
+#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum SearchRequestBody {
+    /// A lexical package declaration search or a bounded edge walk.
+    #[default]
+    Search(PackageSearchRequest),
+    /// Regular expression search over the source of selected exact package versions.
+    Pattern(PackagePatternRequest),
+}
+impl SearchRequestBody {
+    /// A lexical package declaration search or a bounded edge walk.
+    pub fn search() -> Self {
+        Self::Search(PackageSearchRequest::default())
+    }
+    /// Regular expression search over the source of selected exact package versions.
+    pub fn pattern(pattern: String) -> Self {
+        Self::Pattern(PackagePatternRequest {
+            pattern,
+            ..Default::default()
+        })
+    }
+}
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
@@ -4762,14 +4786,13 @@ pub struct SearchPackagesRequestQuery {
     #[default(Some(10i64))]
     pub max_results: Option<i64>,
 }
-/// Returns one page of results from the selected exact package versions. The caller pins later pages with the returned `revision`.
+/// Returns one page of results from the selected exact package versions: ranked declarations, or the matches of a request naming `pattern` over package source. The caller pins later pages with the returned `revision`.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct SearchPackagesRequest {
     #[validate(nested)]
     pub query: SearchPackagesRequestQuery,
     /// Structured package search query.
-    #[validate(nested)]
-    pub body: PackageSearchRequest,
+    pub body: SearchRequestBody,
 }
 impl SearchPackagesRequest {
     /// Parse the HTTP response into the response enum.
@@ -4779,7 +4802,7 @@ impl SearchPackagesRequest {
         let status = req.status();
         if status == http::StatusCode::OK {
             let data = oas3_gen_support::Diagnostics::<
-                PackageSearchPage,
+                Search200Response,
             >::json_with_diagnostics(req)
                 .await?;
             return Ok(SearchPackagesResponse::Ok(data));
@@ -4886,8 +4909,8 @@ impl SearchPackagesRequest {
 /// Response types for searchPackages
 #[derive(Debug, Clone)]
 pub enum SearchPackagesResponse {
-    ///200: One ranked package declaration page.
-    Ok(PackageSearchPage),
+    ///200: One ranked package declaration page, or one page of pattern matches.
+    Ok(Search200Response),
     ///400: Request JSON, query parameters, or field edges are invalid.
     BadRequest(ProblemDetails),
     ///401: Authentication is required or credentials are invalid.
@@ -5370,12 +5393,29 @@ pub enum FlowsResponse {
     ///default: Unknown response
     Unknown,
 }
-/// Reads every declaration of one package or runtime symbol with its location, exact source, and syntax structure. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`.
+#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum FacetRequestBody {
+    /// Reads every declaration of one symbol with its location, source, and syntax structure.
+    #[default]
+    Facets(FacetsParams),
+    /// Finds the declarations holding source positions at the releases the positions name.
+    FindDeclarations(FindDeclarationsParams),
+}
+impl FacetRequestBody {
+    /// Reads every declaration of one symbol with its location, source, and syntax structure.
+    pub fn facets(symbol: String) -> Self {
+        Self::Facets(FacetsParams {
+            symbol,
+            ..Default::default()
+        })
+    }
+}
+/// Reads every declaration of one package or runtime symbol with its location, exact source, and syntax structure. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`. A request naming `positions` instead finds the declarations holding source positions at the releases the positions name. It answers each position once, retaining request order. A position in a type stub may name a declaration with a proved runtime or package owner. Complete facts of a position's release with no declaration there return missing; unavailable coverage returns unavailable. The server MUST NOT answer from another version, and MUST NOT move a position past its line or the text, or one inside a character, to a neighboring one.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct FacetsRequest {
-    /// The package or runtime symbol whose facets the request reads.
-    #[validate(nested)]
-    pub body: FacetsParams,
+    /// The package or runtime symbol whose facets the request reads, or source positions to answer, each at the release it names.
+    pub body: FacetRequestBody,
 }
 impl FacetsRequest {
     /// Parse the HTTP response into the response enum.
@@ -5385,7 +5425,7 @@ impl FacetsRequest {
         let status = req.status();
         if status == http::StatusCode::OK {
             let data = oas3_gen_support::Diagnostics::<
-                FacetsResult,
+                Facet200Response,
             >::json_with_diagnostics(req)
                 .await?;
             return Ok(FacetsResponse::Ok(data));
@@ -5481,8 +5521,8 @@ impl FacetsRequest {
 /// Response types for facets
 #[derive(Debug, Clone)]
 pub enum FacetsResponse {
-    ///200: The symbol's declarations with exact source and syntax structure.
-    Ok(FacetsResult),
+    ///200: The symbol's declarations with exact source and syntax structure, or ordered outcomes for every submitted position.
+    Ok(Facet200Response),
     ///400: Request JSON, query parameters, or field edges are invalid.
     BadRequest(ProblemDetails),
     ///401: Authentication is required or credentials are invalid.
@@ -5504,289 +5544,6 @@ pub enum FacetsResponse {
     ///502: The server received an invalid upstream response.
     BadGateway(ProblemDetails),
     ///503: Typed selection unavailability or service failure.
-    ServiceUnavailable(ProblemDetails),
-    ///504: The upstream request timed out.
-    GatewayTimeout(ProblemDetails),
-    ///default: Unknown response
-    Unknown,
-}
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
-pub struct SearchPackagePatternsRequestQuery {
-    /// The 1-based page to read.
-    #[validate(range(min = 1))]
-    #[default(Some(1u64))]
-    pub page: Option<u64>,
-    /// Results per page. The server refuses a value above the advertised maximum.
-    #[validate(range(min = 1i64, max = 1_000i64))]
-    #[default(Some(10i64))]
-    pub max_results: Option<i64>,
-}
-/// Returns one page of results from the selected exact package versions. The caller pins later pages with the returned `revision`.
-#[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
-pub struct SearchPackagePatternsRequest {
-    #[validate(nested)]
-    pub query: SearchPackagePatternsRequestQuery,
-    /// Pattern and selected package versions.
-    #[validate(nested)]
-    pub body: PackagePatternRequest,
-}
-impl SearchPackagePatternsRequest {
-    /// Parse the HTTP response into the response enum.
-    pub async fn parse_response(
-        req: reqwest::Response,
-    ) -> anyhow::Result<SearchPackagePatternsResponse> {
-        let status = req.status();
-        if status == http::StatusCode::OK {
-            let data = oas3_gen_support::Diagnostics::<
-                PackagePatternPage,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(SearchPackagePatternsResponse::Ok(data));
-        }
-        if status == http::StatusCode::BAD_REQUEST {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(SearchPackagePatternsResponse::BadRequest(data));
-        }
-        if status == http::StatusCode::UNAUTHORIZED {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(SearchPackagePatternsResponse::Unauthorized(data));
-        }
-        if status == http::StatusCode::FORBIDDEN {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(SearchPackagePatternsResponse::Forbidden(data));
-        }
-        if status == http::StatusCode::NOT_ACCEPTABLE {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(SearchPackagePatternsResponse::NotAcceptable(data));
-        }
-        if status == http::StatusCode::PAYLOAD_TOO_LARGE {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(SearchPackagePatternsResponse::ContentTooLarge(data));
-        }
-        if status == http::StatusCode::UNSUPPORTED_MEDIA_TYPE {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(SearchPackagePatternsResponse::UnsupportedMediaType(data));
-        }
-        if status == http::StatusCode::TOO_MANY_REQUESTS {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(SearchPackagePatternsResponse::TooManyRequests(data));
-        }
-        if status == http::StatusCode::INTERNAL_SERVER_ERROR {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(SearchPackagePatternsResponse::InternalServerError(data));
-        }
-        if status == http::StatusCode::BAD_GATEWAY {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(SearchPackagePatternsResponse::BadGateway(data));
-        }
-        if status == http::StatusCode::SERVICE_UNAVAILABLE {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(SearchPackagePatternsResponse::ServiceUnavailable(data));
-        }
-        if status == http::StatusCode::GATEWAY_TIMEOUT {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(SearchPackagePatternsResponse::GatewayTimeout(data));
-        }
-        let _ = req.bytes().await?;
-        return Ok(SearchPackagePatternsResponse::Unknown);
-    }
-}
-/// Response types for searchPackagePatterns
-#[derive(Debug, Clone)]
-pub enum SearchPackagePatternsResponse {
-    ///200: One page of pattern matches.
-    Ok(PackagePatternPage),
-    ///400: Request JSON, query parameters, or field edges are invalid.
-    BadRequest(ProblemDetails),
-    ///401: Authentication is required or credentials are invalid.
-    Unauthorized(ProblemDetails),
-    ///403: Credentials do not permit this operation.
-    Forbidden(ProblemDetails),
-    ///406: The server cannot produce an accepted media type.
-    NotAcceptable(ProblemDetails),
-    ///413: The request body exceeds the request body bound.
-    ContentTooLarge(ProblemDetails),
-    ///415: The request media type is unsupported.
-    UnsupportedMediaType(ProblemDetails),
-    ///429: The request rate limit is exhausted.
-    TooManyRequests(ProblemDetails),
-    ///500: The server encountered an unexpected failure.
-    InternalServerError(ProblemDetails),
-    ///502: The server received an invalid upstream response.
-    BadGateway(ProblemDetails),
-    ///503: The service is temporarily unavailable.
-    ServiceUnavailable(ProblemDetails),
-    ///504: The upstream request timed out.
-    GatewayTimeout(ProblemDetails),
-    ///default: Unknown response
-    Unknown,
-}
-/// Finds declarations holding source positions at the releases the positions name. Answers each position once, retaining request order. A position in a type stub may name a declaration with a proved runtime or package owner. Complete facts of a position's release with no declaration there return missing; unavailable coverage returns unavailable. The server MUST NOT answer from another version, and MUST NOT move a position past its line or the text, or one inside a character, to a neighboring one.
-#[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
-pub struct FindDeclarationsRequest {
-    /// Source positions to answer, each at the release it names.
-    #[validate(nested)]
-    pub body: FindDeclarationsParams,
-}
-impl FindDeclarationsRequest {
-    /// Parse the HTTP response into the response enum.
-    pub async fn parse_response(
-        req: reqwest::Response,
-    ) -> anyhow::Result<FindDeclarationsResponse> {
-        let status = req.status();
-        if status == http::StatusCode::OK {
-            let data = oas3_gen_support::Diagnostics::<
-                FindDeclarationsResult,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(FindDeclarationsResponse::Ok(data));
-        }
-        if status == http::StatusCode::BAD_REQUEST {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(FindDeclarationsResponse::BadRequest(data));
-        }
-        if status == http::StatusCode::UNAUTHORIZED {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(FindDeclarationsResponse::Unauthorized(data));
-        }
-        if status == http::StatusCode::FORBIDDEN {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(FindDeclarationsResponse::Forbidden(data));
-        }
-        if status == http::StatusCode::NOT_ACCEPTABLE {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(FindDeclarationsResponse::NotAcceptable(data));
-        }
-        if status == http::StatusCode::PAYLOAD_TOO_LARGE {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(FindDeclarationsResponse::ContentTooLarge(data));
-        }
-        if status == http::StatusCode::UNSUPPORTED_MEDIA_TYPE {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(FindDeclarationsResponse::UnsupportedMediaType(data));
-        }
-        if status == http::StatusCode::TOO_MANY_REQUESTS {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(FindDeclarationsResponse::TooManyRequests(data));
-        }
-        if status == http::StatusCode::INTERNAL_SERVER_ERROR {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(FindDeclarationsResponse::InternalServerError(data));
-        }
-        if status == http::StatusCode::BAD_GATEWAY {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(FindDeclarationsResponse::BadGateway(data));
-        }
-        if status == http::StatusCode::SERVICE_UNAVAILABLE {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(FindDeclarationsResponse::ServiceUnavailable(data));
-        }
-        if status == http::StatusCode::GATEWAY_TIMEOUT {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(FindDeclarationsResponse::GatewayTimeout(data));
-        }
-        let _ = req.bytes().await?;
-        return Ok(FindDeclarationsResponse::Unknown);
-    }
-}
-/// Response types for findDeclarations
-#[derive(Debug, Clone)]
-pub enum FindDeclarationsResponse {
-    ///200: Ordered outcomes for every submitted position.
-    Ok(FindDeclarationsResult),
-    ///400: Request JSON, query parameters, or field edges are invalid.
-    BadRequest(ProblemDetails),
-    ///401: Authentication is required or credentials are invalid.
-    Unauthorized(ProblemDetails),
-    ///403: Credentials do not permit this operation.
-    Forbidden(ProblemDetails),
-    ///406: The server cannot produce an accepted media type.
-    NotAcceptable(ProblemDetails),
-    ///413: The request body exceeds the request body bound.
-    ContentTooLarge(ProblemDetails),
-    ///415: The request media type is unsupported.
-    UnsupportedMediaType(ProblemDetails),
-    ///429: The request rate limit is exhausted.
-    TooManyRequests(ProblemDetails),
-    ///500: The server encountered an unexpected failure.
-    InternalServerError(ProblemDetails),
-    ///502: The server received an invalid upstream response.
-    BadGateway(ProblemDetails),
-    ///503: The service is temporarily unavailable.
     ServiceUnavailable(ProblemDetails),
     ///504: The upstream request timed out.
     GatewayTimeout(ProblemDetails),
@@ -6447,5 +6204,32 @@ pub struct PackageSearchItemVariant2 {
 pub struct PackagePatternRequestInclude {
     /// Attaches the line where each match begins and the source of its enclosing declaration.
     pub source: Option<bool>,
+}
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum Search200Response {
+    /// One page of package declarations. The response carries pagination for the selected declarations. A page above response_body_bytes_max is refused.
+    #[default]
+    Search(PackageSearchPage),
+    /// One page of results at the named revision. A page past the last returns an empty list with the same pagination. The server refuses a page that exceeds the response byte bound.
+    Pattern(PackagePatternPage),
+}
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum Facet200Response {
+    /// Declarations of one symbol, each with its location, source, and syntax structure.
+    #[default]
+    Facets(FacetsResult),
+    /// One answer per submitted position, in request order.
+    FindDeclarations(FindDeclarationsResult),
+}
+impl Facet200Response {
+    /// One answer per submitted position, in request order.
+    pub fn find_declarations(results: Vec<DeclarationPositionResult>) -> Self {
+        Self::FindDeclarations(FindDeclarationsResult {
+            results,
+            ..Default::default()
+        })
+    }
 }
 

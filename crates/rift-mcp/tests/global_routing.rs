@@ -427,7 +427,7 @@ async fn outgoing_walk_past_a_held_global_answer(hold: Hold) -> TestResult {
         json!({"code": "global_api_unavailable", "failure_class": "timeout"}),
         "{answer:#}"
     );
-    let held_route = if runtime { "/declarations" } else { "/context" };
+    let held_route = if runtime { "/facets" } else { "/context" };
     let requests = fixture.requests().await;
     assert!(
         requests
@@ -749,7 +749,13 @@ async fn successful_search_uses_remote_phases_without_local_request_fields() -> 
 
     let searches = requests
         .iter()
-        .filter(|request| request.uri.contains("/v1/search?"))
+        .filter(|request| {
+            request.uri.contains("/v1/search?")
+                && request
+                    .body
+                    .as_ref()
+                    .is_none_or(|body| body.get("pattern").is_none())
+        })
         .collect::<Vec<_>>();
     assert_eq!(searches.len(), 2, "{requests:#?}");
     assert_eq!(
@@ -1182,7 +1188,13 @@ async fn search_requests(fixture: &GlobalFixture) -> Vec<global_api::ObservedReq
         .requests()
         .await
         .into_iter()
-        .filter(|request| request.uri.contains("/v1/search?"))
+        .filter(|request| {
+            request.uri.contains("/v1/search?")
+                && request
+                    .body
+                    .as_ref()
+                    .is_none_or(|body| body.get("pattern").is_none())
+        })
         .collect()
 }
 
@@ -1294,7 +1306,13 @@ async fn pattern_requests(fixture: &GlobalFixture) -> Vec<global_api::ObservedRe
         .requests()
         .await
         .into_iter()
-        .filter(|request| request.uri.contains("/v1/patterns?"))
+        .filter(|request| {
+            request.uri.contains("/v1/search?")
+                && request
+                    .body
+                    .as_ref()
+                    .is_some_and(|body| body.get("pattern").is_some())
+        })
         .collect()
 }
 
@@ -2101,7 +2119,13 @@ async fn the_package_argument_adds_a_package_the_context_lacks() -> TestResult {
         .requests()
         .await
         .into_iter()
-        .filter(|request| request.uri.contains("/v1/search?"))
+        .filter(|request| {
+            request.uri.contains("/v1/search?")
+                && request
+                    .body
+                    .as_ref()
+                    .is_none_or(|body| body.get("pattern").is_none())
+        })
         .filter_map(|request| request.body)
         .collect();
     assert!(!searches.is_empty());

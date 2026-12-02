@@ -581,6 +581,7 @@ fn search() -> [(&'static str, Value); 8] {
             "PackageSearchPage",
             json!({
                 "additionalProperties": true,
+                "not": { "required": ["pattern"] },
                 "description": "One page of package declarations. The response carries pagination for the selected declarations. A page above response_body_bytes_max is refused.",
                 "properties": {
                     "items": {
@@ -857,6 +858,12 @@ fn patterns() -> [(&'static str, Value); 4] {
                         "$ref": "#/components/schemas/CapturedView",
                         "description": "The original immutable serving view and expiry. Older responses can omit it; reads requiring captured source context return unavailable.",
                     },
+                    "pattern": {
+                        "description": "The `pattern` of the request this page answers, unchanged. A ranked declaration page never carries it.",
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": SEARCH_PATTERN_CHARS_MAX,
+                    },
                     "pagination": { "$ref": "#/components/schemas/Pagination" },
                     "revision": {
                         "type": "string",
@@ -866,6 +873,7 @@ fn patterns() -> [(&'static str, Value); 4] {
                     },
                 },
                 "required": [
+                    "pattern",
                     "items",
                     "warnings",
                     "publication_format",

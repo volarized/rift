@@ -393,7 +393,7 @@ async fn global_handler(
         answer["bounds"] = capabilities(&options);
         return json_response(&answer);
     }
-    if path.ends_with("/declarations") {
+    if path.ends_with("/facets") && body.get("positions").is_some() {
         state.hold_declarations().await;
         return state.response(declarations(&body));
     }
@@ -403,6 +403,12 @@ async fn global_handler(
             return state.response(symbol_edges(&body));
         }
         return problem_response(StatusCode::NOT_FOUND);
+    }
+    if path.ends_with("/search") && body.get("pattern").is_some() {
+        return pattern_page(&body).map_or_else(
+            || StatusCode::BAD_REQUEST.into_response(),
+            |page| state.response(numbered_result(page, "items", page_number, max_results)),
+        );
     }
     if path.ends_with("/search") {
         state.hold_read().await;
@@ -431,12 +437,6 @@ async fn global_handler(
                     body["max_results"].as_u64().unwrap_or(10),
                 ))
             },
-        );
-    }
-    if path.ends_with("/patterns") {
-        return pattern_page(&body).map_or_else(
-            || StatusCode::BAD_REQUEST.into_response(),
-            |page| state.response(numbered_result(page, "items", page_number, max_results)),
         );
     }
     StatusCode::NOT_FOUND.into_response()
@@ -1069,6 +1069,7 @@ fn pattern_page(request: &Value) -> Option<Value> {
         .collect();
     let mut answer = page(&items, &json!([]));
     answer.as_object_mut()?.remove("documentation_revision");
+    answer["pattern"] = request["pattern"].clone();
     Some(answer)
 }
 

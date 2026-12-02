@@ -2035,7 +2035,13 @@ async fn declaration_requests(fixture: &global_api::GlobalFixture) -> Vec<Value>
         .requests()
         .await
         .into_iter()
-        .filter(|request| request.uri.ends_with("/declarations"))
+        .filter(|request| {
+            request.uri.ends_with("/facets")
+                && request
+                    .body
+                    .as_ref()
+                    .is_some_and(|body| body.get("positions").is_some())
+        })
         .filter_map(|request| request.body)
         .collect()
 }

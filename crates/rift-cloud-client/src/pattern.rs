@@ -9,16 +9,13 @@ use crate::{
     ContextBounds, GlobalClient, HitLocation, PackagePatternHit, PackagePatternPage,
     PackagePatternRequest, PageMetadata, active_response_body_bytes_max,
     bounded_nonempty_characters, contract, failure, package_key, package_source_path, response,
-    serialize_body, smaller_bound, supports_feature, validate_body_for_capabilities,
-    validate_canonical_hit, validate_packages, validate_read_bounds,
+    serialize_body, smaller_bound, validate_body_for_capabilities, validate_canonical_hit,
+    validate_packages, validate_read_bounds,
 };
 
 /// Most distinct files one pattern page holds matches from. The server verifies candidate files
 /// in path order and refuses a page above this bound.
 pub const PATTERN_PAGE_FILES_MAX: usize = 500;
-
-/// The capability feature a server advertises when it serves pattern search.
-const PATTERN_FEATURE: &str = "patterns";
 
 impl PackagePatternPage {
     /// Returns the original captured view, checking its identity and expiry.
@@ -119,14 +116,14 @@ impl GlobalClient {
                     active_response_body_bytes_max(&capabilities, self.inner.config.max_response);
                 let raw = self
                     .request_with_query(
-                        contract::Endpoint::Patterns,
+                        contract::Endpoint::Search,
                         body,
                         &query,
                         response_body_bytes_max,
                     )
                     .await;
                 let raw = self.observed(raw).await?;
-                let page = response::patterns(raw).await.map(|parsed| parsed.value);
+                let page = response::patterns(raw).map(|parsed| parsed.value);
                 let page = self.observed(page).await?;
                 let checked = PatternPageCheck {
                     request,
@@ -155,12 +152,7 @@ pub(crate) fn validate_pattern_request_for_capabilities(
     _page: u64,
     capabilities: &ContextBounds,
 ) -> Result<(), RiftError> {
-    if !supports_feature(capabilities, PATTERN_FEATURE) {
-        return Err(failure::configuration_invalid(
-            "feature",
-            &format!("global API does not advertise feature: {PATTERN_FEATURE}"),
-        ));
-    }
+    crate::require_feature(capabilities, crate::Feature::Patterns)?;
     validate_read_bounds(
         request.packages.as_ref().map_or(0, Vec::len),
         limit,
@@ -189,6 +181,14 @@ impl PatternPageCheck<'_> {
         }
         .validate(self.capabilities, false)?;
         page.captured_view(None)?;
+        if page.pattern != self.request.pattern {
+            return Err(failure::response_invalid(
+                "validate",
+                "pattern",
+                "the page answers another pattern",
+                None,
+            ));
+        }
         let within_limit = i64::try_from(page.items.len()).is_ok_and(|count| count <= self.limit);
         if !within_limit {
             return Err(failure::response_invalid(

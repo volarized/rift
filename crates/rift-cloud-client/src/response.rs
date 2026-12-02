@@ -3,8 +3,8 @@
 use rift_error::RiftError;
 
 use crate::{
-    ContextResponse, PackagePatternPage, PackageSearchPage, RawResponse, ResponseMeta,
-    SearchPackagePatternsRequest, SearchPackagePatternsResponse, Stats, contract, failure,
+    ContextResponse, PackagePatternPage, PackageSearchPage, RawResponse, ResponseMeta, Stats,
+    contract, failure,
 };
 
 pub(crate) struct Parsed<T> {
@@ -84,7 +84,7 @@ pub(crate) fn source_declarations(
 ) -> Result<Parsed<rift_protocol::source_read::FindDeclarationsResult>, RiftError> {
     exact_response(
         response,
-        contract::Endpoint::Declarations.operation_id(),
+        contract::Endpoint::Facets.operation_id(),
         &[200],
         |_, _| true,
     )
@@ -144,59 +144,12 @@ pub(crate) fn exact_response<T: serde::de::DeserializeOwned>(
     Err(failure::remote(operation, &meta, None))
 }
 
-pub(crate) async fn patterns(
-    response: RawResponse,
-) -> Result<Parsed<PackagePatternPage>, RiftError> {
-    let operation = contract::Endpoint::Patterns.operation_id();
-    let (response, meta) = generated_response(response, operation)?;
-    let status = meta.status;
-    let response = SearchPackagePatternsRequest::parse_response(response)
-        .await
-        .map_err(|error| {
-            failure::response_source(
-                operation,
-                "body",
-                "global response decode failed",
-                Some(status),
-                error,
-            )
-        })?;
-    match response {
-        SearchPackagePatternsResponse::Ok(value) => Ok(Parsed { value, meta }),
-        SearchPackagePatternsResponse::BadRequest(problem)
-        | SearchPackagePatternsResponse::Unauthorized(problem)
-        | SearchPackagePatternsResponse::Forbidden(problem)
-        | SearchPackagePatternsResponse::NotAcceptable(problem)
-        | SearchPackagePatternsResponse::ContentTooLarge(problem)
-        | SearchPackagePatternsResponse::UnsupportedMediaType(problem)
-        | SearchPackagePatternsResponse::TooManyRequests(problem)
-        | SearchPackagePatternsResponse::InternalServerError(problem)
-        | SearchPackagePatternsResponse::BadGateway(problem)
-        | SearchPackagePatternsResponse::ServiceUnavailable(problem)
-        | SearchPackagePatternsResponse::GatewayTimeout(problem) => {
-            Err(failure::remote(operation, &meta, Some(&problem)))
-        }
-        SearchPackagePatternsResponse::Unknown => Err(failure::remote(operation, &meta, None)),
-    }
-}
-
-fn generated_response(
-    response: RawResponse,
-    operation: &'static str,
-) -> Result<(reqwest::Response, ResponseMeta), RiftError> {
-    let RawResponse { status, body, meta } = response;
-    let response = http::Response::builder()
-        .status(status)
-        .body(body)
-        .map(reqwest::Response::from)
-        .map_err(|error| {
-            failure::response_source(
-                operation,
-                "status",
-                "global response construction failed",
-                Some(status.as_u16()),
-                error,
-            )
-        })?;
-    Ok((response, meta))
+/// The pattern page a `/v1/search` answer carries for a request naming `pattern`.
+pub(crate) fn patterns(response: RawResponse) -> Result<Parsed<PackagePatternPage>, RiftError> {
+    exact_response(
+        response,
+        contract::Endpoint::Search.operation_id(),
+        &[200],
+        |_, _| true,
+    )
 }

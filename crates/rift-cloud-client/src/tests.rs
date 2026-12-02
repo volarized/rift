@@ -406,6 +406,9 @@ fn operation_response(
         }
         return operation_resolution_response(mode, request_body);
     }
+    if path.ends_with("/search") && request_names(request_body, "pattern") {
+        return operation_pattern_response(mode, query, request_body);
+    }
     if path.ends_with("/search") || path.ends_with("/edges") {
         return operation_search_response(mode, query, request_number);
     }
@@ -421,7 +424,7 @@ fn operation_response(
         }
         return operation_symbol_response(mode, request_body);
     }
-    if path.ends_with("/declarations") {
+    if path.ends_with("/facets") && request_names(request_body, "positions") {
         if let OperationFixture::SourceDeclarations(value, status) = mode {
             let mut response = json_response(value, None);
             *response.status_mut() = *status;
@@ -453,28 +456,43 @@ fn operation_response(
             ),
         };
     }
-    if path.ends_with("/patterns") {
-        let mut page = pattern::pattern_page_json(query_page(query));
-        if let OperationFixture::CollectionBounds { source_bytes, .. } = mode {
-            page["items"][0]["source"] = serde_json::json!("x".repeat(*source_bytes));
-            page["items"][0]["declaration"]["source"] =
-                serde_json::json!("x".repeat(*source_bytes));
-        }
-        let total = if query.is_some_and(|query| {
-            query.contains("max_results=1&") || query.ends_with("max_results=1")
-        }) {
-            2
-        } else {
-            1
-        };
-        numbered_page(&mut page, query, total);
-        return json_response(&page, None);
-    }
     status_response(StatusCode::NOT_FOUND)
+}
+
+/// The `/v1/search` answer to a request naming `pattern`: one page of pattern matches.
+fn operation_pattern_response(
+    mode: &OperationFixture,
+    query: Option<&str>,
+    request_body: &[u8],
+) -> Response {
+    let mut page = pattern::pattern_page_json(query_page(query));
+    if let Ok(request) = serde_json::from_slice::<serde_json::Value>(request_body) {
+        page["pattern"] = request["pattern"].clone();
+    }
+    if let OperationFixture::CollectionBounds { source_bytes, .. } = mode {
+        page["items"][0]["source"] = serde_json::json!("x".repeat(*source_bytes));
+        page["items"][0]["declaration"]["source"] = serde_json::json!("x".repeat(*source_bytes));
+    }
+    let total = if query
+        .is_some_and(|query| query.contains("max_results=1&") || query.ends_with("max_results=1"))
+    {
+        2
+    } else {
+        1
+    };
+    numbered_page(&mut page, query, total);
+    json_response(&page, None)
 }
 
 /// The `page_limit_max` the pattern fixture advertises, below the client's own bound.
 const PATTERN_PAGE_LIMIT_ADVERTISED: i64 = 200;
+
+/// Whether a request body names `field`: a pattern request on `/v1/search`, a positions
+/// request on `/v1/facets`.
+fn request_names(request_body: &[u8], field: &str) -> bool {
+    serde_json::from_slice::<serde_json::Value>(request_body)
+        .is_ok_and(|request| request.get(field).is_some())
+}
 
 /// The count of entries a `/v1/context` request names; none reads the capabilities alone.
 fn context_entries(request_body: &[u8]) -> usize {
@@ -1788,14 +1806,6 @@ async fn operation_failure(
             .await
             .err(),
         Endpoint::Facets => client.facets(&facets::facets_request()).await.err(),
-        Endpoint::Patterns => client
-            .search_package_patterns(&pattern::pattern_request(), OPERATION_PAGE_LIMIT, 1)
-            .await
-            .err(),
-        Endpoint::Declarations => client
-            .find_declarations(&declaration::declaration_request())
-            .await
-            .err(),
     }
 }
 
@@ -1915,8 +1925,6 @@ async fn test_fixture_every_operation_answers_problem_statuses() {
         Endpoint::Search,
         Endpoint::Symbols,
         Endpoint::Facets,
-        Endpoint::Patterns,
-        Endpoint::Declarations,
     ];
     let statuses = DOCUMENTED_PROBLEM_STATUSES
         .map(|status| (status, true))
@@ -2535,7 +2543,7 @@ async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_o
     let requests = server.state.request_log.lock().await;
     let sent = requests
         .iter()
-        .find(|sent| sent.path.ends_with("/declarations"))
+        .find(|sent| sent.path.ends_with("/facets") && request_names(&sent.body, "positions"))
         .expect("position request");
     assert_eq!(sent.query, None);
     assert_eq!(

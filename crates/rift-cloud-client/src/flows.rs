@@ -3,11 +3,8 @@ use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsParams, FlowsResult};
 
 use crate::{
     GlobalClient, active_response_body_bytes_max, contract, failure, response, serialize_body,
-    supports_feature, validate_body_for_capabilities,
+    validate_body_for_capabilities,
 };
-
-/// The capability feature a global API advertises when it serves `/v1/flows`.
-const FLOWS_FEATURE: &str = "flows";
 
 impl GlobalClient {
     /// Reads the flows from one package or runtime symbol to another of the same owner, in
@@ -27,12 +24,7 @@ impl GlobalClient {
             }
             validate_request(request)?;
             let capabilities = self.capabilities().await?;
-            if !supports_feature(&capabilities, FLOWS_FEATURE) {
-                return Err(failure::configuration_invalid(
-                    "feature",
-                    &format!("global API does not advertise feature: {FLOWS_FEATURE}"),
-                ));
-            }
+            crate::require_feature(&capabilities, crate::Feature::Flows)?;
             let body = serialize_body(request, self.inner.config.max_request)?;
             validate_body_for_capabilities(&body, &capabilities, self.inner.config.max_request)?;
             let raw = self

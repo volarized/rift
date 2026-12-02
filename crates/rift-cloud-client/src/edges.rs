@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use rift_error::RiftError;
 use rift_protocol::edge_read::{
-    EDGES_FEATURE, EdgeBounds, EdgeFeature, EdgeGroup, EdgeSearchPage, EdgeSearchRequest,
-    EdgeSearchResult, EdgeSelection,
+    EdgeBounds, EdgeFeature, EdgeGroup, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult,
+    EdgeSelection,
 };
 use rift_protocol::identity::SymbolIdentity;
 use rift_protocol::read::ReadWarning;
@@ -61,7 +61,7 @@ impl GlobalClient {
         if supported.len() > 2 {
             return Err(invalid("edge capabilities repeat a direction"));
         }
-        if !supported.is_empty() && !crate::supports_feature(capabilities, EDGES_FEATURE) {
+        if !supported.is_empty() && !crate::supports_feature(capabilities, crate::Feature::Edges) {
             return Err(invalid(
                 "edge operation metadata differs from the advertised feature",
             ));

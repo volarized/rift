@@ -59,7 +59,7 @@ async fn test_fixture_declarations_answer_each_position_once() {
         && missing.line == 0));
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
-        Some("/rift/rest/v1/declarations")
+        Some("/rift/rest/v1/facets")
     );
     let body = server
         .state
@@ -208,7 +208,7 @@ async fn test_declaration_requests_stay_within_the_advertised_package_bound() {
             .lock()
             .await
             .iter()
-            .any(|request| request.path.ends_with("/declarations"))
+            .any(|request| request.path.ends_with("/facets"))
     );
 }
 

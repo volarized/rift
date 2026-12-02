@@ -72,8 +72,7 @@ pub use generated::{
     PackageSearchHit, PackageSearchHitContributingField, PackageSearchRequest,
     PackageSearchRequestPhase, PackageSearchRequestTarget, Parameter,
     PositionEncoding as PackageDeclarationRequestPositionEncoding, ProblemDetails,
-    PublicationFormat, QueryTerm, ReadBounds, ResolvedRequirement, SearchPackagePatternsRequest,
-    SearchPackagePatternsRequestQuery, SearchPackagePatternsResponse, SearchPackagesRequest,
+    PublicationFormat, QueryTerm, ReadBounds, ResolvedRequirement, SearchPackagesRequest,
     SearchPackagesRequestQuery, SearchPackagesResponse, SearchTraversal, SearchUnavailable,
     Signature, SignatureLink, SourceKind, SourceLocationKind, SourceUnitId, Stats, Symbol,
     SymbolId, SymbolKind, SymbolOrigin, TextRange, TraversalDirection, TypeBinding,
@@ -121,10 +120,39 @@ pub const PACKAGE_VERSION_CHARS_MAX: usize = 4_096;
 /// Most characters one capability name, package manager name, or revision label in the
 /// capabilities and page metadata carries.
 const LABEL_CHARS_MAX: usize = 128;
-/// The capability feature a server advertises when search answers documentation blocks.
-const DOCUMENTATION_SEARCH_FEATURE: &str = "documentation_search";
-/// The capability feature a server advertises when symbol reads attach documentation.
-const SYMBOL_DOCUMENTATION_FEATURE: &str = "symbol_documentation";
+/// A capability feature a server advertises in `supported_features`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Feature {
+    /// Search answers documentation blocks.
+    DocumentationSearch,
+    /// Symbol reads attach documentation.
+    SymbolDocumentation,
+    /// `/v1/search` answers a request naming `pattern`.
+    Patterns,
+    /// `/v1/facets` answers a request naming `positions`.
+    Declarations,
+    /// `/v1/edges` answers edge reads.
+    Edges,
+    /// `/v1/flows` answers flows between a pair of symbols.
+    Flows,
+    /// `/v1/facets` answers the facets of package and runtime symbols.
+    Facets,
+}
+
+impl Feature {
+    /// The name `supported_features` lists.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::DocumentationSearch => "documentation_search",
+            Self::SymbolDocumentation => "symbol_documentation",
+            Self::Patterns => "patterns",
+            Self::Declarations => "declarations",
+            Self::Edges => "edges",
+            Self::Flows => "flows",
+            Self::Facets => "facets",
+        }
+    }
+}
 /// Most characters one query or symbol `name` carries, the unit the contract's `maxLength`
 /// counts for both, and the ceiling of the advertised `query_bytes_max`, which counts UTF-8
 /// bytes.
@@ -1241,8 +1269,8 @@ fn validate_capabilities(value: &ContextBounds) -> Result<(), RiftError> {
             None,
         ));
     }
-    let documentation_supported = supports_feature(value, DOCUMENTATION_SEARCH_FEATURE)
-        || supports_feature(value, SYMBOL_DOCUMENTATION_FEATURE);
+    let documentation_supported = supports_feature(value, Feature::DocumentationSearch)
+        || supports_feature(value, Feature::SymbolDocumentation);
     if documentation_supported
         != value
             .documentation_revision
@@ -1283,11 +1311,22 @@ fn validate_capabilities(value: &ContextBounds) -> Result<(), RiftError> {
     Ok(())
 }
 
-fn supports_feature(capabilities: &ContextBounds, feature: &str) -> bool {
+fn supports_feature(capabilities: &ContextBounds, feature: Feature) -> bool {
     capabilities
         .supported_features
         .iter()
-        .any(|supported| supported == feature)
+        .any(|supported| supported == feature.name())
+}
+
+/// Refuses a read whose `feature` the capabilities do not advertise.
+fn require_feature(capabilities: &ContextBounds, feature: Feature) -> Result<(), RiftError> {
+    if supports_feature(capabilities, feature) {
+        return Ok(());
+    }
+    Err(failure::configuration_invalid(
+        "feature",
+        &format!("global API does not advertise feature: {}", feature.name()),
+    ))
 }
 
 fn valid_revision_digest(value: &str) -> bool {
@@ -1323,12 +1362,8 @@ fn validate_search_request_for_capabilities(
     if matches!(
         target,
         PackageSearchRequestTarget::Documentation | PackageSearchRequestTarget::All
-    ) && !supports_feature(capabilities, DOCUMENTATION_SEARCH_FEATURE)
-    {
-        return Err(failure::configuration_invalid(
-            "feature",
-            &format!("global API does not advertise feature: {DOCUMENTATION_SEARCH_FEATURE}"),
-        ));
+    ) {
+        require_feature(capabilities, Feature::DocumentationSearch)?;
     }
     let bounds = &capabilities.bounds;
     if request
@@ -1982,7 +2017,7 @@ fn validate_search_documentation_hit(
     )?;
     validate_documentation_bytes(*documentation_bytes)?;
     if !documentation_requested
-        || !supports_feature(capabilities, DOCUMENTATION_SEARCH_FEATURE)
+        || !supports_feature(capabilities, Feature::DocumentationSearch)
         || selection.is_some_and(|packages| !packages.contains(&package_key(&hit.package)))
     {
         return Err(failure::response_invalid(

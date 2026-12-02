@@ -40,10 +40,14 @@ fn pattern_symbol_identity(package: &str, language: &str) -> String {
     .wire_identity()
 }
 
+/// The pattern [`pattern_request`] names and the fixture's pages answer.
+const PATTERN: &str = r"fn\s+demo";
+
 /// The fixture's pattern page: one match per requested page.
 pub(super) fn pattern_page_json(page: Option<&str>) -> Value {
     let start = if page.is_none() { 10 } else { 20 };
     json!({
+        "pattern": PATTERN,
         "items": [pattern_hit_json(UNIT, start)], "warnings": [],
         "publication_format": "rift-package-index-v2",
         "analyzer_revision": "analyzer-v1", "corpus_revision": "corpus-v1",
@@ -106,7 +110,7 @@ pub(super) fn pattern_request() -> PackagePatternRequest {
     PackagePatternRequest {
         revision: None,
         registry: None,
-        pattern: r"fn\s+demo".to_owned(),
+        pattern: PATTERN.to_owned(),
         packages: Some(vec![package_request()]),
         include: None,
     }
@@ -152,7 +156,7 @@ async fn test_fixture_pattern_pages_carry_matches_and_follow_the_callers_page() 
     assert_eq!(declaration.symbol.name, "demo");
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
-        Some("/rift/rest/v1/patterns")
+        Some("/rift/rest/v1/search")
     );
     assert_eq!(
         server.state.last_query.lock().await.as_deref(),
