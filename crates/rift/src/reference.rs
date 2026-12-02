@@ -334,16 +334,18 @@ fn errors(path: &[String]) -> Vec<String> {
     slugs.into_iter().map(str::to_owned).collect()
 }
 
-/// The JSON Schema of the `--json` outcome of the command at `path`.
+/// The JSON Schema of a command's `--json` outcome, or of each `server logs` record.
 fn outcome_schema(path: &[String]) -> Option<schemars::Schema> {
     let command = path.join(" ");
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
     let schema = match path.as_slice() {
         ["config", _] => Some(schemars::schema_for!(crate::config::ConfigDocument)),
         ["index", _] => Some(schemars::schema_for!(crate::index::IndexOutcome)),
-        ["server", "logs"] => Some(schemars::schema_for!(
-            crate::server::LogRecordDocument<'static>
-        )),
+        ["server", "logs"] => {
+            return Some(schemars::schema_for!(
+                crate::server::LogRecordDocument<'static>
+            ));
+        }
         ["server", "list"] => Some(schemars::schema_for!(crate::server::ListDocument<'static>)),
         ["server", _] => Some(schemars::schema_for!(crate::server::ServerOutcome)),
         ["update"] => Some(schemars::schema_for!(crate::update::UpdateDocument)),
@@ -353,8 +355,8 @@ fn outcome_schema(path: &[String]) -> Option<schemars::Schema> {
     Some(with_command(schema, &command))
 }
 
-/// `schema` with the top-level `command` member every `--json` document carries, fixed to
-/// `command`. The outcome's own schema moves to `$defs`, and its references to the
+/// `schema` with the top-level `command` member of a command outcome, fixed to `command`.
+/// The outcome's own schema moves to `$defs`, and its references to the
 /// document root (a recursive outcome, such as a restart holding its stop and start) follow
 /// it there, so a nested outcome carries no `command` member.
 fn with_command(schema: schemars::Schema, command: &str) -> schemars::Schema {
