@@ -1328,6 +1328,22 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_update_archive_prints_one_action() {
+        let error =
+            CliError::Update(rift_error::errors::cli::update_archive_contents_invalid().error());
+        let rendered = error.rendered();
+        assert!(
+            rendered.starts_with("rift: error[update_archive_invalid]: "),
+            "{rendered}"
+        );
+        assert_eq!(
+            rendered.matches("retry `rift update`").count(),
+            1,
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn a_terminal_reads_the_error_glyph_the_failure_role_and_muted_causes() {
         let error = CliError::Server(
             rift_error::errors::mcp::election_storage_failed()

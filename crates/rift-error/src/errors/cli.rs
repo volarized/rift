@@ -145,13 +145,13 @@ error_namespace! {
     }
 
     update_archive_contents_invalid {
-        message = "release archive contents are invalid: expected exactly one binary, README.md, and LICENSE.md member; retry `rift update`",
+        message = "release archive contents are invalid: expected exactly one binary, README.md, and LICENSE.md member",
         action = "retry `rift update`",
         fields = {},
     }
 
     update_archive_extraction_failed {
-        message = "release archive could not be extracted: retry `rift update`; if this persists the download may be corrupted",
+        message = "release archive could not be extracted",
         action = "retry `rift update`; if this persists the download may be corrupted",
         fields = {
             source: required(source),
@@ -159,7 +159,7 @@ error_namespace! {
     }
 
     update_archive_file_inspection_failed {
-        message = "downloaded release file at `{path}` could not be inspected: {source}: retry `rift update`",
+        message = "downloaded release file at `{path}` could not be inspected: {source}",
         action = "retry `rift update`",
         fields = {
             path: required(path),
@@ -168,16 +168,16 @@ error_namespace! {
     }
 
     update_archive_file_not_regular {
-        message = "downloaded release file at `{path}` is not a regular file: retry `rift update` or create an issue at https://github.com/volarized/rift/issues",
-        action = "retry `rift update` or create an issue",
+        message = "downloaded release file at `{path}` is not a regular file",
+        action = "retry `rift update` or create an issue at https://github.com/volarized/rift/issues",
         fields = {
             path: required(path),
         },
     }
 
     update_archive_file_size_invalid {
-        message = "downloaded release file at `{path}` has incorrect size of {size} bytes, expected between 1 and {bytes_max} bytes: retry `rift update` or create an issue at https://github.com/volarized/rift/issues",
-        action = "retry `rift update` or create an issue",
+        message = "downloaded release file at `{path}` has incorrect size of {size} bytes, expected between 1 and {bytes_max} bytes",
+        action = "retry `rift update` or create an issue at https://github.com/volarized/rift/issues",
         fields = {
             bytes_max: required(unsigned),
             path: required(path),
@@ -186,7 +186,7 @@ error_namespace! {
     }
 
     update_archive_member_too_large {
-        message = "release archive member is empty or exceeds {bytes_max} bytes: retry `rift update`; if this persists the release may be malformed",
+        message = "release archive member is empty or exceeds {bytes_max} bytes",
         action = "retry `rift update`; if this persists the release may be malformed",
         fields = {
             bytes_max: required(unsigned),
@@ -194,7 +194,7 @@ error_namespace! {
     }
 
     update_binary_invalid {
-        message = "current Rift executable (invoked as `{invoked_as}`) could not be located: {source}: reinstall Rift if the binary was moved or deleted",
+        message = "current Rift executable (invoked as `{invoked_as}`) could not be located: {source}",
         action = "reinstall Rift if the binary was moved or deleted",
         fields = {
             invoked_as: required(string),
@@ -203,14 +203,14 @@ error_namespace! {
     }
 
     update_checksum_manifest_invalid {
-        message = "release checksum manifest is invalid: expected `sha256sum`-format lines naming the release archive exactly once; retry `rift update`",
+        message = "release checksum manifest is invalid: expected `sha256sum`-format lines naming the release archive exactly once",
         action = "retry `rift update`",
         fields = {},
     }
 
     update_checksum_mismatch {
-        message = "the downloaded release does not match its published checksum: expected {expected}, actual {actual}; retry `rift update`, and raise an issue at https://github.com/volarized/rift/issues if the mismatch repeats",
-        action = "retry `rift update` and raise an issue if mismatch repeats",
+        message = "the downloaded release does not match its published checksum: expected {expected}, actual {actual}",
+        action = "retry `rift update` and raise an issue at https://github.com/volarized/rift/issues if the mismatch repeats",
         fields = {
             actual: required(string),
             expected: required(string),
@@ -218,7 +218,7 @@ error_namespace! {
     }
 
     update_checksum_read_failed {
-        message = "release checksum could not be verified: retry `rift update`",
+        message = "release checksum could not be verified",
         action = "retry `rift update`",
         fields = {
             source: required(source),
@@ -226,7 +226,7 @@ error_namespace! {
     }
 
     update_download_failed {
-        message = "release download failed: check network access to github.com and retry `rift update`",
+        message = "release download failed",
         action = "check network access to github.com and retry `rift update`",
         fields = {
             source: required(source),
@@ -234,7 +234,7 @@ error_namespace! {
     }
 
     update_download_too_large {
-        message = "release download was empty or exceeded {bytes_max} bytes: retry `rift update`; if this persists the release assets may be malformed",
+        message = "release download was empty or exceeded {bytes_max} bytes",
         action = "retry `rift update`; if this persists the release assets may be malformed",
         fields = {
             bytes_max: required(unsigned),
@@ -250,7 +250,7 @@ error_namespace! {
     }
 
     update_publish_copy_failed {
-        message = "Rift update could not be published: copying the downloaded binary into `{path}` failed: ensure the directory is writable and has free space, then retry `rift update`",
+        message = "Rift update could not be published: copying the downloaded binary into `{path}` failed",
         action = "ensure the directory is writable and has free space, then retry `rift update`",
         fields = {
             cause: required(cause),
@@ -259,7 +259,7 @@ error_namespace! {
     }
 
     update_publish_failed {
-        message = "Rift update could not be published: {operation} `{path}` failed: {source}: ensure the directory is writable and retry `rift update`",
+        message = "Rift update could not be published: {operation} `{path}` failed: {source}",
         action = "ensure the directory is writable and retry `rift update`",
         fields = {
             operation: required(string),
@@ -269,7 +269,7 @@ error_namespace! {
     }
 
     update_publish_parent_missing {
-        message = "current executable `{path}` has no parent directory: install Rift in a regular directory before updating",
+        message = "current executable `{path}` has no parent directory",
         action = "install Rift in a regular directory before updating",
         fields = {
             path: required(path),
@@ -277,7 +277,7 @@ error_namespace! {
     }
 
     update_publish_pending_cleanup {
-        message = "another Rift update is pending cleanup: retry after the previous Rift process exits, or delete `{path}`",
+        message = "another Rift update is pending cleanup at `{path}`",
         action = "retry after the previous Rift process exits, or delete the pending file",
         fields = {
             path: required(path),
@@ -285,7 +285,7 @@ error_namespace! {
     }
 
     update_release_file_inspection_failed {
-        message = "downloaded release file at `{path}` could not be inspected: {source}: retry `rift update`",
+        message = "downloaded release file at `{path}` could not be inspected: {source}",
         action = "retry `rift update`",
         fields = {
             path: required(path),
@@ -294,16 +294,16 @@ error_namespace! {
     }
 
     update_release_file_not_regular {
-        message = "downloaded release file at `{path}` is not a regular file: retry `rift update` or create an issue at https://github.com/volarized/rift/issues",
-        action = "retry `rift update` or create an issue",
+        message = "downloaded release file at `{path}` is not a regular file",
+        action = "retry `rift update` or create an issue at https://github.com/volarized/rift/issues",
         fields = {
             path: required(path),
         },
     }
 
     update_release_file_size_invalid {
-        message = "downloaded release file at `{path}` has incorrect size of {size} bytes, expected between 1 and {bytes_max} bytes: retry `rift update` or create an issue at https://github.com/volarized/rift/issues",
-        action = "retry `rift update` or create an issue",
+        message = "downloaded release file at `{path}` has incorrect size of {size} bytes, expected between 1 and {bytes_max} bytes",
+        action = "retry `rift update` or create an issue at https://github.com/volarized/rift/issues",
         fields = {
             bytes_max: required(unsigned),
             path: required(path),
@@ -312,8 +312,8 @@ error_namespace! {
     }
 
     update_release_metadata_invalid {
-        message = "latest release metadata is invalid: retry `rift update` or check https://github.com/volarized/rift/releases",
-        action = "retry `rift update` or check the release page",
+        message = "latest release metadata is invalid",
+        action = "retry `rift update` or check https://github.com/volarized/rift/releases",
         fields = {
             source: required(source),
         },
@@ -329,7 +329,7 @@ error_namespace! {
     }
 
     update_rollback_cleanup_failed {
-        message = "We were not able to clean up the old binary at `{path}`: {source}: delete the file manually",
+        message = "cleanup of the old Rift binary at `{path}` failed: {source}",
         action = "delete the file manually",
         fields = {
             path: required(path),
@@ -338,7 +338,7 @@ error_namespace! {
     }
 
     update_rollback_failed {
-        message = "Rift update publish and rollback of `{path}` both failed: reinstall Rift from an official release",
+        message = "Rift update publish and rollback of `{path}` both failed",
         action = "reinstall Rift from an official release",
         fields = {
             path: required(path),
@@ -347,7 +347,7 @@ error_namespace! {
     }
 
     update_staging_failed {
-        message = "update staging directory could not be created under `{path}` ({space}): {source}: ensure the directory is writable and has free space, then retry `rift update`",
+        message = "update staging directory could not be created under `{path}` ({space}): {source}",
         action = "ensure the directory is writable and has free space, then retry `rift update`",
         fields = {
             path: required(path),
@@ -357,7 +357,7 @@ error_namespace! {
     }
 
     update_version_invalid {
-        message = "installed Rift version `{raw}` at `{path}` is invalid: {source}: reinstall Rift from an official release",
+        message = "installed Rift version `{raw}` at `{path}` is invalid: {source}",
         action = "reinstall Rift from an official release",
         fields = {
             path: required(path),

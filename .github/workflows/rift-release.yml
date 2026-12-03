@@ -153,6 +153,24 @@ jobs:
           uv run --locked --project tools/rift-release rift-release package
           --binary "${{ matrix.binary }}"
           --output dist
+      - name: Verify upgrade from Rift v0.0.83
+        if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          previous=rift-v0.0.83-x86_64-unknown-linux-gnu
+          legacy_dir="$RUNNER_TEMP/rift-upgrade"
+          mkdir -p "$legacy_dir"
+          gh release download v0.0.83 --repo volarized/rift --pattern "$previous.tar.gz" --dir "$legacy_dir"
+          (
+            cd "$legacy_dir"
+            printf '%s  %s.tar.gz\n' afd981d3c374eb43cb4b4ee6e98fc200704a7a20347a859a9dc3ba5a90da65a8 "$previous" | sha256sum --check
+            tar -xzf "$previous.tar.gz" "$previous/rift"
+          )
+          uv run --locked --project tools/rift-release rift-release verify-upgrade \
+            --previous-binary "$legacy_dir/$previous/rift" \
+            --archive "dist/rift-$RIFT_TAG-x86_64-unknown-linux-gnu.tar.gz"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: rift-${{ matrix.target }}

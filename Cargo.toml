@@ -235,6 +235,10 @@ missing_errors_doc = "warn"
 missing_panics_doc = "warn"
 must_use_candidate = "warn"
 
+[profile.release.package.rift]
+# Published binaries must fit the member bound enforced by installed updaters.
+strip = "symbols"
+
 [profile.test]
 debug = "line-tables-only"
 
@@ -244,6 +248,9 @@ inherits = "release"
 debug = "line-tables-only"
 debug-assertions = true
 overflow-checks = true
+
+[profile.corpus.package.rift]
+strip = "none"
 
 # Every capture digests each workspace file's bytes (`rift-core/src/digest.rs`), and a
 # test fixture or a corpus holds thousands of them; sha2 at opt-level 0 hashes several

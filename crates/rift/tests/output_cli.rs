@@ -50,7 +50,14 @@ fn a_json_failure_is_one_document_on_stderr_and_exits_one() -> TestResult {
     assert!(code.starts_with("update_"), "{stderr}");
     let slug = document["error"]["slug"].as_str().unwrap_or_default();
     assert!(slug.starts_with("rift.cli.update_"), "{stderr}");
-    assert!(document["error"]["message"].is_string(), "{stderr}");
+    let message = document["error"]["message"]
+        .as_str()
+        .ok_or("error message")?;
+    assert_eq!(
+        message.matches("retry `rift update`").count(),
+        1,
+        "{stderr}"
+    );
     assert!(document["error"]["causes"].is_array(), "{stderr}");
     assert!(
         stderr.is_ascii(),
@@ -66,6 +73,7 @@ fn a_piped_failure_keeps_the_plain_error_line() -> TestResult {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8(output.stderr)?;
     assert!(stderr.starts_with("rift: error[update_"), "{stderr}");
+    assert_eq!(stderr.matches("retry `rift update`").count(), 1, "{stderr}");
     assert!(!stderr.contains('\u{1b}'), "{stderr}");
     let forced = rift(root.path(), &["update", "--color", "always"])?;
     let stderr = String::from_utf8(forced.stderr)?;

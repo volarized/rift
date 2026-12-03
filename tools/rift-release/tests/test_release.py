@@ -12,6 +12,7 @@ from rift_release import release
 from rift_release.cli import app
 from typer.testing import CliRunner
 
+
 @pytest.mark.parametrize(
     "tag",
     ["1.2.3", "v01.2.3", "v1.2", "v1.2.3-rc.1", "docs-v1.2.3"],
@@ -90,6 +91,51 @@ def test_windows_package_has_exact_files_and_modes(tmp_path: Path) -> None:
         assert members[0].date_time == release.ZIP_DATE
         assert members[0].external_attr >> 16 == 0o755
         assert members[1].external_attr >> 16 == 0o644
+
+
+@pytest.mark.parametrize("target", ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"])
+def test_packaging_refuses_binary_above_installed_updater_bound(
+    tmp_path: Path, target: str
+) -> None:
+    binary = tmp_path / release.binary_name(target)
+    with binary.open("wb") as stream:
+        stream.truncate(128 * 1024 * 1024 + 1)
+    binary.chmod(0o755)
+    output = tmp_path / "dist"
+
+    with pytest.raises(ValueError, match=r"134217729 bytes, expected 1 to 134217728"):
+        release.package_release(tmp_path, "v1.2.3", target, binary, output)
+    assert not output.exists()
+
+
+def test_packaging_refuses_empty_document(tmp_path: Path) -> None:
+    binary = tmp_path / "rift"
+    binary.write_bytes(b"rift")
+    binary.chmod(0o755)
+    (tmp_path / "README.md").touch()
+
+    with pytest.raises(ValueError, match=r"README.md is 0 bytes"):
+        release.package_release(
+            tmp_path, "v1.2.3", "aarch64-apple-darwin", binary, tmp_path / "dist"
+        )
+
+
+def test_packaging_removes_archive_above_download_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(release, "UPDATE_ARCHIVE_BYTES_MAX", 16)
+    binary = tmp_path / "rift"
+    binary.write_bytes(b"rift")
+    binary.chmod(0o755)
+    (tmp_path / "README.md").write_bytes(b"readme")
+    (tmp_path / "LICENSE.md").write_bytes(b"license")
+    output = tmp_path / "dist"
+
+    with pytest.raises(ValueError, match=r"release archive .* exceeds 16"):
+        release.package_release(
+            tmp_path, "v1.2.3", "aarch64-apple-darwin", binary, output
+        )
+    assert not list(output.iterdir())
 
 
 def test_checksum_manifest_requires_every_target(tmp_path: Path) -> None:
