@@ -32,7 +32,7 @@
 //! let GraphAnswer::Solutions(table) = dataset.evaluate(&query, &QueryCancellation::new())? else {
 //!     unreachable!("a SELECT answers solutions");
 //! };
-//! assert_eq!(table.rows, vec![vec![Some(GraphTerm::Iri(parse.0.clone()))]]);
+//! assert_eq!(table.rows, vec![vec![Some(GraphTerm::Iri(parse.as_str().to_owned()))]]);
 //! # Ok::<(), rift_error::RiftError>(())
 //! ```
 
