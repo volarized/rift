@@ -405,7 +405,7 @@ impl<'source> Index<'source> {
                 None
             }
         };
-        result.record_kind(occurrence, EdgeKind::Reads);
+        result.record_unit_kind(file.document.placement.unit(), occurrence, EdgeKind::Reads);
     }
 
     /// The written root name of an already resolved path, when it names a module.
@@ -467,7 +467,7 @@ impl<'source> Index<'source> {
             Name::Declared(target) => self.python_access(file, range, ReferenceRole::Write, target),
             Name::Refused | Name::External(_) => None,
         };
-        result.record_kind(occurrence, EdgeKind::Writes);
+        result.record_unit_kind(file.document.placement.unit(), occurrence, EdgeKind::Writes);
     }
 
     /// The declaration of the name that a module or class holds. An import declares nothing
@@ -775,8 +775,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         target: rift_protocol::identity::SymbolFqdn,
     ) -> Option<ExternalOccurrence> {
-        let mut external =
-            Self::external_occurrence(file, range, range, ReferenceRole::Read, target)?;
+        let mut external = Self::external_site(file, range, range, ReferenceRole::Read, target)?;
         external.edge_from = file
             .enclosing_callable(range)
             .and_then(|caller| self.python_identity(file, range, caller));

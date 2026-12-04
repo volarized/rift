@@ -30,7 +30,7 @@ impl<'source> Index<'source> {
                 .rust()
                 .field_site_target(file, *site, work)
                 .and_then(|target| self.occurrence(file, site.field, site.field, role, target));
-            result.record_kind(occurrence, kind);
+            result.record_unit_kind(file.document.placement.unit(), occurrence, kind);
         }
     }
 }

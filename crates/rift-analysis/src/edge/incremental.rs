@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::{
     Adjacency, DefinitionCursor, DefinitionSpans, Edge, EdgeStore, FileModuleReference,
-    StaticBatch, TargetEvidence, edge_order, role_kind,
+    STATIC_BATCHES, StaticBatch, TargetEvidence, edge_order, role_kind,
 };
 use crate::static_resolution::{ExternalOccurrence, StaticOccurrence};
 use get_size2::{GetSize as _, GetSizeTracker};
@@ -405,7 +405,7 @@ fn update(
 fn collect<'a, 'p>(
     store: &'a EdgeStore,
     spans: &'a DefinitionSpans,
-    batches: &[StaticBatch<'a>; 69],
+    batches: &[StaticBatch<'a>; STATIC_BATCHES],
     previous: Option<&'p Snapshot>,
     receipts: &mut Receipts,
 ) -> BTreeMap<&'a SourceUnitId, Cursor<'p>> {
@@ -469,7 +469,7 @@ fn collect<'a, 'p>(
 
 fn uncapped_row_count(
     store: &EdgeStore,
-    batches: &[StaticBatch<'_>; 69],
+    batches: &[StaticBatch<'_>; STATIC_BATCHES],
     edges_max: usize,
     previous: Option<&Snapshot>,
 ) -> Option<usize> {
@@ -547,7 +547,7 @@ fn candidate_material_fits(
 pub(super) fn build(
     store: &mut EdgeStore,
     spans: &DefinitionSpans,
-    batches: &[StaticBatch<'_>; 69],
+    batches: &[StaticBatch<'_>; STATIC_BATCHES],
     edges_max: usize,
     previous: Option<&Snapshot>,
 ) -> Option<Arc<Snapshot>> {

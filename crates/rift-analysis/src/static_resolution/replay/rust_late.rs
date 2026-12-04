@@ -59,6 +59,7 @@ pub(in crate::static_resolution) struct RustLate {
     external: Vec<ExternalOccurrence>,
     recovered: Recovered,
     omitted: BTreeMap<EdgeKind, u64>,
+    unit_omitted: Vec<(SourceUnitId, EdgeKind, u64)>,
     unresolved_sites: usize,
     starts: Starts,
     /// The work left when the passes started.
@@ -96,6 +97,7 @@ impl Before {
 /// pass that lowers counts.
 pub(in crate::static_resolution) struct AfterExtern {
     omitted: BTreeMap<EdgeKind, u64>,
+    unit_omitted: BTreeMap<SourceUnitId, BTreeMap<EdgeKind, u64>>,
     unresolved_sites: usize,
 }
 
@@ -103,8 +105,43 @@ impl AfterExtern {
     pub(in crate::static_resolution) fn capture(resolution: &StaticResolution) -> Self {
         Self {
             omitted: resolution.omitted.clone(),
+            unit_omitted: resolution
+                .edge_calls
+                .iter()
+                .filter(|(_, coverage)| !coverage.omitted.is_empty())
+                .map(|(unit, coverage)| (unit.clone(), coverage.omitted.clone()))
+                .collect(),
             unresolved_sites: resolution.unresolved_sites,
         }
+    }
+
+    /// Per-unit additions made after the extern pass has applied its recoveries.
+    fn unit_omission_changes(
+        &self,
+        resolution: &StaticResolution,
+    ) -> Option<Vec<(SourceUnitId, EdgeKind, u64)>> {
+        let mut added = Vec::new();
+        for (unit, coverage) in &resolution.edge_calls {
+            let earlier = self.unit_omitted.get(unit);
+            if earlier.is_some_and(|earlier| {
+                earlier
+                    .keys()
+                    .any(|kind| !coverage.omitted.contains_key(kind))
+            }) {
+                return None;
+            }
+            for (&kind, &count) in &coverage.omitted {
+                let earlier = earlier
+                    .and_then(|rows| rows.get(&kind))
+                    .copied()
+                    .unwrap_or_default();
+                let increase = count.checked_sub(earlier)?;
+                if increase != 0 {
+                    added.push((unit.clone(), kind, increase));
+                }
+            }
+        }
+        Some(added)
     }
 }
 
@@ -158,6 +195,7 @@ impl RustLate {
         {
             return None;
         }
+        let unit_omitted = after_extern.unit_omission_changes(resolution)?;
         let unresolved_sites = resolution
             .unresolved_sites
             .checked_sub(after_extern.unresolved_sites)?;
@@ -168,6 +206,7 @@ impl RustLate {
             external: resolution.external.get(before.external..)?.to_vec(),
             recovered,
             omitted,
+            unit_omitted,
             unresolved_sites,
             starts,
             start: before.budget,
@@ -219,6 +258,7 @@ impl RustLate {
                 coverage
                     .unresolved
                     .retain(|range| !resolved.contains(range));
+                coverage.recover(EdgeKind::Calls, resolved.len());
             }
             if let Some(remaining) = resolution.omitted.get_mut(&EdgeKind::Calls) {
                 let recovered = u64::try_from(resolved.len()).unwrap_or(u64::MAX);
@@ -237,6 +277,11 @@ impl RustLate {
         for (&kind, &count) in &self.omitted {
             let total = resolution.omitted.entry(kind).or_default();
             *total = total.saturating_add(count);
+        }
+        for (unit, kind, count) in &self.unit_omitted {
+            if let Some(coverage) = resolution.edge_calls.get_mut(unit) {
+                coverage.add_omission(*kind, *count);
+            }
         }
         resolution.unresolved_sites += self.unresolved_sites;
         let at = |start: Option<usize>| start.map(|start| rows + start);
@@ -274,10 +319,17 @@ impl RustLate {
                 .saturating_mul(std::mem::size_of::<super::super::StaticOccurrence>())
                 .saturating_add(inputs)
         });
+        let unit_omitted = self.unit_omitted.iter().fold(
+            self.unit_omitted
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(SourceUnitId, EdgeKind, u64)>()),
+            |bytes, (unit, _, _)| bytes.saturating_add(get_size2::GetSize::get_heap_size(unit)),
+        );
         rows.saturating_add(
             self.external
                 .capacity()
                 .saturating_mul(std::mem::size_of::<ExternalOccurrence>()),
         )
+        .saturating_add(unit_omitted)
     }
 }

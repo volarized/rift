@@ -92,8 +92,8 @@ fn typescript_bare_node_module_names_select_the_node_runtime() {
     let result = resolution("typescript", &[("src/app.ts", source)], &[], WORK_MAX);
     let targets = external_targets(&result);
     assert!(
-        targets.contains("rift://symbol/stdlib/node/~/typescript/fs#readFileSync"),
+        targets.contains("rift://symbol/stdlib/node/~/javascript/fs#readFileSync"),
         "{targets:?}"
     );
-    assert!(targets.contains("rift://symbol/stdlib/node/~/typescript/path/posix#join"));
+    assert!(targets.contains("rift://symbol/stdlib/node/~/javascript/path/posix#join"));
 }

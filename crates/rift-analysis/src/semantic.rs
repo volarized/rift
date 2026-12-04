@@ -62,6 +62,8 @@ pub struct WorkspaceSemantics {
     syntax_provider: ProviderId,
     static_resolution: StaticResolution,
     static_occurrence_order: Arc<crate::static_resolution::UsageOrder>,
+    /// External occurrences by target, then position.
+    external_occurrence_order: Vec<usize>,
     outside_modules: std::collections::BTreeSet<rift_core::SourceUnitId>,
     captured_sources: captured::AdmittedSources,
     rust_module_cache: Option<Arc<crate::analyzer::module::RustModuleCache>>,
@@ -82,6 +84,8 @@ pub struct StaticUsage<'a> {
     pub role: rift_core::ReferenceRole,
     /// Target declaration address when it was established by the resolver.
     pub target_facet: Option<&'a rift_core::DeclarationBinding>,
+    /// Selected release when an admitted publication named the target.
+    pub target_revision: Option<&'a rift_protocol::revision::Revision>,
 }
 
 /// One build's captured semantics and documents not included in publication.
@@ -210,6 +214,7 @@ impl PreparedSemantics {
             syntax_provider,
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
+            external_occurrence_order: Vec::new(),
             outside_modules: std::collections::BTreeSet::new(),
             captured_sources: captured::AdmittedSources::default(),
             rust_module_cache: None,
@@ -235,18 +240,29 @@ type StaticInputs<'call, 'source> = (
 
 impl StaticResolution {
     fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let external = self
-            .external
-            .capacity()
-            .saturating_mul(std::mem::size_of::<
-                crate::static_resolution::ExternalOccurrence,
-            >())
-            .saturating_add(
-                self.external
-                    .iter()
-                    .map(|occurrence| occurrence.target.as_str().len())
-                    .fold(0, usize::saturating_add),
-            );
+        let external_inline = self.external.capacity().saturating_mul(std::mem::size_of::<
+            crate::static_resolution::ExternalOccurrence,
+        >());
+        let (external, tracker) = self.external.iter().fold(
+            (external_inline, tracker),
+            |(bytes, tracker), occurrence| {
+                let (facet, tracker) = get_size2::GetSize::get_heap_size_with_tracker(
+                    &occurrence.target_binding,
+                    tracker,
+                );
+                let (revision, tracker) = get_size2::GetSize::get_heap_size_with_tracker(
+                    &occurrence.target_revision,
+                    tracker,
+                );
+                (
+                    bytes
+                        .saturating_add(occurrence.target.as_str().len())
+                        .saturating_add(facet)
+                        .saturating_add(revision),
+                    tracker,
+                )
+            },
+        );
         let (rows, tracker) = self
             .occurrences
             .retained_size(tracker, StaticOccurrence::retained_heap);
@@ -255,12 +271,17 @@ impl StaticResolution {
                 let (language, tracker) =
                     get_size2::GetSize::get_heap_size_with_tracker(&coverage.language, tracker);
                 (
-                    language.saturating_add(
-                        coverage
-                            .unresolved
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<rift_syntax::ByteRange>()),
-                    ),
+                    language
+                        .saturating_add(
+                            coverage
+                                .unresolved
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<rift_syntax::ByteRange>()),
+                        )
+                        .saturating_add(rift_protocol::btree_material_bytes::<
+                            rift_protocol::read::EdgeKind,
+                            u64,
+                        >(coverage.omitted.len())),
                     tracker,
                 )
             });
@@ -670,6 +691,9 @@ impl WorkspaceSemantics {
             operation = "analysis.static_usage_index",
             { crate::static_resolution::UsageOrder::build(&resolution.occurrences, previous) }
         );
+        self.external_occurrence_order = (0..resolution.external.len()).collect();
+        self.external_occurrence_order
+            .sort_unstable_by_key(|&index| (&resolution.external[index].target, index));
         self.static_resolution = resolution;
     }
 
@@ -678,6 +702,7 @@ impl WorkspaceSemantics {
     pub(crate) fn defer_static_resolution(&mut self, sources: &[StaticSource<'_>]) {
         self.static_resolution = crate::static_resolution::deferred(sources);
         self.static_occurrence_order = Arc::default();
+        self.external_occurrence_order = Vec::new();
     }
 
     pub(crate) fn static_occurrences(&self) -> impl Iterator<Item = &StaticOccurrence> {
@@ -703,12 +728,13 @@ impl WorkspaceSemantics {
             .map(|usage| (usage.binding, usage.range, usage.digest, usage.role))
     }
 
-    /// Resolved physical usages, including each exact target facet the resolver selected.
+    /// Resolved physical usages, including each exact target coordinate the resolver selected.
     pub fn static_usage_evidence(
         &self,
         target: &rift_protocol::identity::SymbolFqdn,
     ) -> impl Iterator<Item = StaticUsage<'_>> {
-        self.static_occurrence_order
+        let declared = self
+            .static_occurrence_order
             .for_target(&self.static_resolution.occurrences, target)
             .map(|occurrence| StaticUsage {
                 binding: &occurrence.binding,
@@ -716,7 +742,29 @@ impl WorkspaceSemantics {
                 digest: occurrence.source_digest,
                 role: occurrence.role,
                 target_facet: occurrence.target_binding.as_ref(),
-            })
+                target_revision: None,
+            });
+        let external = &self.static_resolution.external;
+        let start = self
+            .external_occurrence_order
+            .partition_point(|index| external[*index].target < *target);
+        let end = self
+            .external_occurrence_order
+            .partition_point(|index| external[*index].target <= *target);
+        let external = self.external_occurrence_order[start..end]
+            .iter()
+            .map(|index| {
+                let occurrence = &external[*index];
+                StaticUsage {
+                    binding: &occurrence.binding,
+                    range: occurrence.callee_range,
+                    digest: occurrence.source_digest,
+                    role: occurrence.role,
+                    target_facet: occurrence.target_binding.as_ref(),
+                    target_revision: occurrence.target_revision.as_ref(),
+                }
+            });
+        declared.chain(external)
     }
 
     /// Sites the static pass left without a target, counted per edge kind. A site counts
@@ -727,6 +775,20 @@ impl WorkspaceSemantics {
         &self,
     ) -> &std::collections::BTreeMap<rift_protocol::read::EdgeKind, u64> {
         &self.static_resolution.omitted
+    }
+
+    /// Sites of one source unit the static pass left without a target, counted per edge
+    /// kind. Absent for a unit whose call coverage is unavailable.
+    #[must_use]
+    pub fn static_targets_omitted_in(
+        &self,
+        unit: &rift_core::SourceUnitId,
+    ) -> Option<&std::collections::BTreeMap<rift_protocol::read::EdgeKind, u64>> {
+        self.static_resolution
+            .edge_calls
+            .get(unit)
+            .filter(|coverage| !coverage.unavailable)
+            .map(|coverage| &coverage.omitted)
     }
 
     /// Number of captured sources that could not supply static evidence.
@@ -748,6 +810,7 @@ impl WorkspaceSemantics {
             syntax_provider,
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
+            external_occurrence_order: Vec::new(),
             outside_modules: std::collections::BTreeSet::new(),
             captured_sources: captured::AdmittedSources::default(),
             rust_module_cache: None,
@@ -926,10 +989,15 @@ impl get_size2::GetSize for WorkspaceSemantics {
             tracker,
             crate::static_resolution::UsageOrder::retained_size,
         );
+        let external_ordering = self
+            .external_occurrence_order
+            .capacity()
+            .saturating_mul(std::mem::size_of::<usize>());
         (
             bytes
                 .saturating_add(static_resolution)
-                .saturating_add(ordering),
+                .saturating_add(ordering)
+                .saturating_add(external_ordering),
             tracker,
         )
     }

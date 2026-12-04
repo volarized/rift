@@ -744,7 +744,7 @@ impl<'source> Index<'source> {
                 && let Some(external) =
                     self.external_type(file, reference.target, work)
                         .and_then(|target| {
-                            Self::external_occurrence(
+                            Self::external_site(
                                 file,
                                 reference.target,
                                 reference.target,
@@ -756,7 +756,7 @@ impl<'source> Index<'source> {
                 result.external.push(external);
                 continue;
             }
-            result.record(occurrence);
+            Self::record_reference(file, reference, (occurrence, false), result);
         }
         for symbol in file.document.facts.symbols() {
             if symbol.is_rust_local_binding() || symbol.is_rust_library_root() {
@@ -798,7 +798,11 @@ impl<'source> Index<'source> {
             };
             let occurrence = target
                 .and_then(|target| self.rust_import_occurrence(file, imported.range, target, work));
-            result.record(occurrence);
+            if imported.glob {
+                self.record_glob_import(file, imported, occurrence, work, result);
+            } else {
+                result.record(occurrence);
+            }
         }
     }
 

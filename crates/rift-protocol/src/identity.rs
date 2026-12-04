@@ -467,6 +467,31 @@ impl SymbolAddressNamespace {
 }
 
 impl SymbolNamespace {
+    /// Returns the registry selected when a manifest names no registry for this manager.
+    #[must_use]
+    pub fn default_registry(manager: &str) -> Option<&'static str> {
+        match manager {
+            "cargo" => Some("crates.io"),
+            "npm" => Some("npmjs.org"),
+            "pypi" => Some("pypi.org"),
+            _ => None,
+        }
+    }
+
+    /// Builds the defining namespace of one package in a registry.
+    ///
+    /// # Errors
+    /// Returns the violated namespace or length bound.
+    pub fn registry_package(manager: &str, registry: &str, name: &str) -> Result<Self, RiftError> {
+        let namespace = Self::Package {
+            manager: manager.to_owned(),
+            registry: registry.to_owned(),
+            name: name.to_owned(),
+        };
+        namespace.validate()?;
+        Ok(namespace)
+    }
+
     fn input_bytes(&self) -> usize {
         match self {
             Self::Local => 0,

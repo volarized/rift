@@ -115,6 +115,17 @@ impl EdgePythonModules {
             || self.stubs.get(right).is_some_and(|stub| stub == left)
     }
 
+    /// Whether a selected module is named `root` or lies in a package named `root`.
+    pub(super) fn declares_root(&self, root: &str) -> bool {
+        let package = format!("{root}.");
+        self.paths.contains_key(root)
+            || self
+                .paths
+                .range(package.clone()..)
+                .next()
+                .is_some_and(|(name, _)| name.starts_with(&package))
+    }
+
     fn name(from: &File<'_>, module: &str) -> Option<String> {
         let identity = from.qualified_target(".")?.admitted_identity()?;
         let logical_path = identity.path();

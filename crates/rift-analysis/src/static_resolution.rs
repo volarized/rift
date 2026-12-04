@@ -270,6 +270,10 @@ pub(crate) struct StaticResolution {
     pub(crate) javascript_wrapped_arrow_read_start: Option<usize>,
     /// Occurrences whose target a dependency or a standard library owns.
     pub(crate) external: Vec<ExternalOccurrence>,
+    /// Unanswered authored references, resolved after the established passes.
+    pub(crate) external_references: BTreeMap<ProjectPath, Vec<rift_syntax::StaticReference>>,
+    /// First new external site after all earlier edge batches.
+    pub(crate) late_external_start: Option<usize>,
     /// Edge kinds of sites left without a target.
     pub(crate) omitted: BTreeMap<rift_protocol::read::EdgeKind, u64>,
     pub(crate) analyzed_sources: usize,
@@ -287,14 +291,31 @@ pub(crate) struct EdgeCallCoverage {
     pub(crate) language: rift_protocol::read::Language,
     pub(crate) unavailable: bool,
     pub(crate) unresolved: Vec<ByteRange>,
+    /// Edge kinds of this unit's sites left without a target.
+    pub(crate) omitted: BTreeMap<rift_protocol::read::EdgeKind, u64>,
 }
 
 impl EdgeCallCoverage {
+    fn add_omission(&mut self, kind: rift_protocol::read::EdgeKind, count: u64) {
+        let total = self.omitted.entry(kind).or_default();
+        *total = total.saturating_add(count);
+    }
+
+    fn recover(&mut self, kind: rift_protocol::read::EdgeKind, count: usize) {
+        if let Some(remaining) = self.omitted.get_mut(&kind) {
+            *remaining = remaining.saturating_sub(u64::try_from(count).unwrap_or(u64::MAX));
+            if *remaining == 0 {
+                self.omitted.remove(&kind);
+            }
+        }
+    }
+
     fn captured(document: &StaticSource<'_>) -> Self {
         let mut coverage = Self {
             language: document.facts.language().clone(),
             unavailable: admitted_facts(document).is_none(),
             unresolved: Vec::new(),
+            omitted: BTreeMap::new(),
         };
         if document.facts.has_errors()
             && matches!(
@@ -690,6 +711,7 @@ fn resolve_late_after_rust(
     let keyof = index.resolve_typescript_property_selectors(&mut work, &mut resolution);
     index.resolve_python_lambda_parameter_reads(&mut work, &mut resolution);
     index.resolve_keyof_members(keyof, &mut work, &mut resolution);
+    index.resolve_external_references(&mut work, &mut resolution);
     resolution.exhausted = work.exhausted || index.edge_python_classes.ended;
     resolution.ended |= resolution.exhausted;
     resolution
@@ -2175,6 +2197,19 @@ impl<'source> File<'source> {
             }
     }
 
+    /// The callable, class or module a Python call runs in.
+    fn python_caller(&self, range: ByteRange) -> Option<Target<'source>> {
+        self.enclosing_callable(range).or_else(|| {
+            self.classes
+                .resolve(range.start, range.end)
+                .map(|symbol| Target {
+                    file: self.document,
+                    symbol,
+                })
+                .or_else(|| self.qualified_target("."))
+        })
+    }
+
     fn parent_callable(&self, symbol: &SyntaxSymbol) -> Option<Target<'source>> {
         self.enclosing_callable(ByteRange {
             start: symbol.range.start.checked_sub(1)?,
@@ -2724,12 +2759,14 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<ExternalOccurrence> {
         let target = self.external_import(file, binding, work)?;
-        let mut external =
-            Self::external_occurrence(file, range, range, ReferenceRole::Import, target)?;
-        if file.document.facts.language().name == "rust" {
-            external.edge_from = self.rust_module_from(file, range, work);
-        }
-        Some(external)
+        let range = match binding.kind {
+            StaticBindingKind::PythonImport {
+                module,
+                export: None,
+            } if file.text(binding.name) == Some("*") => module,
+            _ => range,
+        };
+        self.external_occurrence(file, range, range, ReferenceRole::Import, target, work)
     }
 
     /// Resolves every file and joins the results in path order.
@@ -3264,6 +3301,7 @@ impl<'source> Index<'source> {
                     language: coverage.language.clone(),
                     unavailable: coverage.unavailable,
                     unresolved: Vec::new(),
+                    omitted: BTreeMap::new(),
                 },
             );
         }
@@ -3304,12 +3342,13 @@ impl<'source> Index<'source> {
             }
             if occurrence.is_none()
                 && let Some(external) = self.external_call(file, call, work).and_then(|target| {
-                    Self::external_occurrence(
+                    self.external_occurrence(
                         file,
                         call.range,
                         call.callee_range,
                         ReferenceRole::Call,
                         target,
+                        work,
                     )
                 })
             {
@@ -3553,15 +3592,7 @@ impl<'source> Index<'source> {
             target,
         )?;
         if file.document.facts.language().name == "python"
-            && let Some(caller) = file.enclosing_callable(call.range).or_else(|| {
-                file.classes
-                    .resolve(call.range.start, call.range.end)
-                    .map(|symbol| Target {
-                        file: file.document,
-                        symbol,
-                    })
-                    .or_else(|| file.qualified_target("."))
-            })
+            && let Some(caller) = file.python_caller(call.range)
         {
             let caller = self.occurrence(
                 file,
@@ -3628,13 +3659,13 @@ impl<'source> Index<'source> {
         };
         let target = self.external_type(file, edge.target, work)?;
         let mut occurrence =
-            Self::external_occurrence(file, edge.target, edge.target, ReferenceRole::Type, target)?;
+            Self::external_site(file, edge.target, edge.target, ReferenceRole::Type, target)?;
         occurrence.edge_from = Some(from);
         occurrence.edge_kind = Some(edge.kind);
         Some(occurrence)
     }
 
-    pub(super) fn external_occurrence(
+    fn external_site(
         file: &File<'source>,
         range: ByteRange,
         callee_range: ByteRange,
@@ -3649,6 +3680,7 @@ impl<'source> Index<'source> {
             target_revision: None,
             binding: DeclarationBinding::new(file.document.placement.unit().clone(), range),
             target,
+            source_digest: *file.document.facts.source_digest()?,
             callee_range,
             role,
             edge_from: None,
@@ -3681,7 +3713,7 @@ impl<'source> Index<'source> {
                 continue;
             }
             if let Some(target) = self.external_type(file, reference.target, work)
-                && let Some(external) = Self::external_occurrence(
+                && let Some(external) = Self::external_site(
                     file,
                     reference.target,
                     reference.target,
@@ -3879,6 +3911,8 @@ impl StaticResolution {
         self.rust_call_parent_sites
             .append(&mut apart.rust_call_parent_sites);
         self.external.append(&mut apart.external);
+        self.external_references
+            .append(&mut apart.external_references);
         self.deferred_python_class_qualifiers
             .append(&mut apart.deferred_python_class_qualifiers);
         self.deferred_python_import_qualifiers
@@ -3892,18 +3926,19 @@ impl StaticResolution {
         self.typescript_namespace_type_sites
             .append(&mut apart.typescript_namespace_type_sites);
         self.add_file_counts(
-            apart.omitted,
+            apart.omitted.iter().map(|(&kind, &count)| (kind, count)),
             apart.analyzed_sources,
             apart.unresolved_sites,
             over_share,
         );
         let unit = file.document.placement.unit();
-        if let Some((coverage, apart)) = self
-            .edge_calls
-            .get_mut(unit)
-            .zip(apart.edge_calls.get_mut(unit))
-        {
-            coverage.unresolved.append(&mut apart.unresolved);
+        if let Some(coverage) = self.edge_calls.get_mut(unit) {
+            if let Some(held) = apart.edge_calls.get_mut(unit) {
+                coverage.unresolved.append(&mut held.unresolved);
+            }
+            for (kind, count) in apart.omitted {
+                coverage.add_omission(kind, count);
+            }
             coverage.unavailable |= over_share;
         }
     }
@@ -3938,6 +3973,31 @@ impl StaticResolution {
             *count = count.saturating_add(1);
         }
         self.record(occurrence);
+    }
+
+    /// Counts a site in the source unit when a deferred pass joins it directly.
+    fn record_unit_kind(
+        &mut self,
+        unit: &rift_core::SourceUnitId,
+        occurrence: Option<StaticOccurrence>,
+        kind: rift_protocol::read::EdgeKind,
+    ) {
+        if occurrence.is_none() {
+            self.record_unit_omission(unit, kind);
+        }
+        self.record(occurrence);
+    }
+
+    fn record_unit_omission(
+        &mut self,
+        unit: &rift_core::SourceUnitId,
+        kind: rift_protocol::read::EdgeKind,
+    ) {
+        if let Some(coverage) = self.edge_calls.get_mut(unit) {
+            coverage.add_omission(kind, 1);
+        }
+        let count = self.omitted.entry(kind).or_default();
+        *count = count.saturating_add(1);
     }
 
     fn record(&mut self, occurrence: Option<StaticOccurrence>) {

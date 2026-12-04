@@ -22,7 +22,7 @@ pub(crate) type StaticReplaySource<'a> = dyn Fn(&ProjectPath) -> Option<Arc<[u8]
 
 // The store keeps the artifact bytes; a damaged payload fails to decode, so the format
 // carries no checksum of its own.
-const FORMAT: &[u8] = b"rift-static-replay\x03";
+const FORMAT: &[u8] = b"rift-static-replay\x04";
 const DIGEST_BYTES: usize = 32;
 
 #[derive(Serialize, Deserialize)]
@@ -498,7 +498,7 @@ pub(super) mod graph_read {
     }
 }
 
-pub(super) mod source_digest {
+pub(in crate::static_resolution) mod source_digest {
     use super::{DIGEST_BYTES, Deserialize, Deserializer, FileDigest, Serialize, Serializer};
 
     pub(in crate::static_resolution) fn serialize<S: Serializer>(

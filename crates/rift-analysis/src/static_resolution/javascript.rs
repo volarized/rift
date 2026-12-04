@@ -635,6 +635,7 @@ impl<'source> Index<'source> {
             coverage
                 .unresolved
                 .retain(|range| !resolved.contains(range));
+            coverage.recover(EdgeKind::Calls, resolved.len());
         }
         let resolved = result.occurrences.len() - start;
         result.javascript_lexical_alias_call_start = (resolved > 0).then_some(start);
@@ -764,6 +765,7 @@ impl<'source> Index<'source> {
             coverage
                 .unresolved
                 .retain(|range| !resolved.contains(range));
+            coverage.recover(EdgeKind::Calls, resolved.len());
         }
         let resolved = result.occurrences.len() - start;
         result.javascript_assigned_member_start = (resolved > 0).then_some(start);

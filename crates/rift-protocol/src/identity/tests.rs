@@ -883,3 +883,34 @@ fn test_construction_and_registration_use_same_acceptance() {
         Some("Language".to_owned())
     );
 }
+
+#[test]
+fn registry_packages_are_admitted_under_their_canonical_names_only() {
+    for (manager, registry, name) in [
+        ("cargo", "crates.io", "serde_json"),
+        ("cargo", "crates.io", "Inflector"),
+        ("npm", "npmjs.org", "@types/node"),
+        ("pypi", "pypi.org", "pyyaml"),
+    ] {
+        assert_eq!(SymbolNamespace::default_registry(manager), Some(registry));
+        let owner = SymbolNamespace::registry_package(manager, registry, name).expect("owner");
+        assert_eq!(
+            owner,
+            SymbolNamespace::Package {
+                manager: manager.to_owned(),
+                registry: registry.to_owned(),
+                name: name.to_owned(),
+            }
+        );
+    }
+    assert_eq!(SymbolNamespace::default_registry("unknown"), None);
+    for (manager, name) in [
+        ("cargo", "serde/json"),
+        ("pypi", "PyYAML"),
+        ("npm", "@types"),
+    ] {
+        let error = SymbolNamespace::registry_package(manager, "registry.example", name)
+            .expect_err("a name the grammar does not spell");
+        assert_eq!(error.slug().as_str(), "rift.core.symbol_fqdn_invalid");
+    }
+}

@@ -2311,7 +2311,7 @@ pub fn captured_graph_references(
         }
         occurrences.push(QueryOccurrence {
             target_facet: usage.target_facet.map(Into::into),
-            target_revision: captured_edge.and_then(|edge| edge.target_revision().cloned()),
+            target_revision: usage.target_revision.cloned(),
             target: target.clone(),
             enclosing,
             source: SourceUnitSpan {

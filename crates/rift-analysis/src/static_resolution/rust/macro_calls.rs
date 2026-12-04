@@ -24,6 +24,9 @@ pub(in crate::static_resolution) fn admit_macro_imports(
         if *remaining == 0 {
             result.omitted.remove(&EdgeKind::Imports);
         }
+        if let Some(coverage) = result.edge_calls.get_mut(occurrence.binding.unit()) {
+            coverage.recover(EdgeKind::Imports, 1);
+        }
         result.unresolved_sites = result.unresolved_sites.saturating_sub(1);
         result.record_kind(Some(occurrence), EdgeKind::Imports);
     }
@@ -50,7 +53,7 @@ impl<'source> Index<'source> {
                     .root_macro_target(file, call.range, name, work)?;
                 self.occurrence(file, call.range, call.name, ReferenceRole::Call, target)
             });
-            result.record_kind(occurrence, EdgeKind::Calls);
+            result.record_unit_kind(file.document.placement.unit(), occurrence, EdgeKind::Calls);
         }
     }
     pub(in crate::static_resolution) fn rust_textual_macro_calls(
@@ -90,7 +93,7 @@ impl<'source> Index<'source> {
                 .and_then(|target| {
                     self.occurrence(file, call.range, call.name, ReferenceRole::Call, target)
                 });
-            result.record_kind(occurrence, EdgeKind::Calls);
+            result.record_unit_kind(file.document.placement.unit(), occurrence, EdgeKind::Calls);
         }
     }
     pub(in crate::static_resolution) fn rust_macro_imports(

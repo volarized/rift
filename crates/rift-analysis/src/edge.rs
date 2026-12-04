@@ -503,7 +503,7 @@ fn shared_namespace_len(first: &SymbolFqdn, next: &SymbolFqdn, limit: usize) -> 
 /// store's edges carry. `Unknown` - a provider exposing no sharper role - and every role this
 /// mapping has no sharper kind for falls back to `References`, the kind's general-mention
 /// sense.
-const fn role_kind(role: ReferenceRole) -> EdgeKind {
+pub(crate) const fn role_kind(role: ReferenceRole) -> EdgeKind {
     match role {
         ReferenceRole::Definition => EdgeKind::Declares,
         ReferenceRole::Read => EdgeKind::Reads,
@@ -814,12 +814,18 @@ struct StaticBatch<'a> {
     mode: FileModuleReference,
 }
 
-fn static_batches(resolution: &mut StaticResolution) -> [StaticBatch<'_>; 69] {
+const STATIC_BATCHES: usize = 70;
+
+fn static_batches(resolution: &mut StaticResolution) -> [StaticBatch<'_>; STATIC_BATCHES] {
+    let late_external_start = resolution
+        .late_external_start
+        .take()
+        .unwrap_or(resolution.external.len());
     let supplemental_start = resolution.supplemental_start.take();
     let (value_qualifier, value_qualifier_external) = resolution
         .python_value_qualifier_start
         .take()
-        .map_or((None, resolution.external.len()), |(internal, external)| {
+        .map_or((None, late_external_start), |(internal, external)| {
             (Some(internal), external)
         });
     let (alias, alias_external) = resolution
@@ -829,17 +835,23 @@ fn static_batches(resolution: &mut StaticResolution) -> [StaticBatch<'_>; 69] {
             (Some(internal), external)
         });
     let tail_starts = static_tail_starts(resolution, alias, value_qualifier);
-    let mut boundaries = [0; 70];
+    let mut boundaries = [0; STATIC_BATCHES + 1];
     let mut next = resolution.occurrences.len();
-    boundaries[69] = next;
-    for (boundary, start) in boundaries[2..69].iter_mut().zip(tail_starts).rev() {
+    boundaries[STATIC_BATCHES] = next;
+    boundaries[STATIC_BATCHES - 1] = next;
+    for (boundary, start) in boundaries[2..STATIC_BATCHES - 1]
+        .iter_mut()
+        .zip(tail_starts)
+        .rev()
+    {
         next = start.unwrap_or(next);
         *boundary = next;
     }
     let (internal, external) = supplemental_start.unwrap_or((boundaries[2], alias_external));
     boundaries[1] = internal;
+    let (earlier_external, late_external) = resolution.external.split_at(late_external_start);
     let (ordinary_external, qualifier_external_rows) =
-        resolution.external.split_at(value_qualifier_external);
+        earlier_external.split_at(value_qualifier_external);
     let (incumbent_external, alias_external_rows) = ordinary_external.split_at(alias_external);
     let (primary_external, supplemental_external) = incumbent_external.split_at(external);
     let mut batches = std::array::from_fn(|index| {
@@ -866,6 +878,7 @@ fn static_batches(resolution: &mut StaticResolution) -> [StaticBatch<'_>; 69] {
     batches[1].external = supplemental_external;
     batches[26].external = alias_external_rows;
     batches[43].external = qualifier_external_rows;
+    batches[STATIC_BATCHES - 1].external = late_external;
     // New ECMAScript references use the capacity left by the earlier stages.
     batches[15..36].rotate_left(11);
     // Preserve the established Rust and ECMAScript order ahead of newer Rust sites.
@@ -877,7 +890,7 @@ impl EdgeStore {
     fn add_batches(
         &mut self,
         spans: &DefinitionSpans,
-        batches: &[StaticBatch<'_>; 69],
+        batches: &[StaticBatch<'_>; STATIC_BATCHES],
         edges_max: usize,
     ) -> bool {
         if batches
@@ -2045,6 +2058,7 @@ mod tests {
                         target_revision: None,
                         binding: unit.clone(),
                         target: external.clone(),
+                        source_digest: rift_core::FileDigest::of(b"fixture"),
                         callee_range: rift_syntax::ByteRange { start: 4, end: 5 },
                         role: ReferenceRole::Read,
                         edge_from: None,
@@ -2212,6 +2226,7 @@ mod tests {
                     target_revision: None,
                     binding: binding(path, 31, 37),
                     target: fixture_symbol("external"),
+                    source_digest: rift_core::FileDigest::of(b"fixture"),
                     callee_range: rift_syntax::ByteRange { start: 31, end: 37 },
                     role: ReferenceRole::Call,
                     edge_from: None,

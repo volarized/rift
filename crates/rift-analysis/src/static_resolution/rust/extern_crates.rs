@@ -73,6 +73,7 @@ impl<'source> Index<'source> {
                     coverage
                         .unresolved
                         .retain(|range| !resolved.contains(range));
+                    coverage.recover(EdgeKind::Calls, resolved.len());
                 }
                 if let Some(remaining) = result.omitted.get_mut(&EdgeKind::Calls) {
                     let recovered = u64::try_from(resolved.len()).unwrap_or(u64::MAX);
@@ -126,7 +127,7 @@ impl<'source> Index<'source> {
                 let Some(occurrence) = self
                     .rust_external_path(file, &path, ReferenceRole::Call, work)
                     .and_then(|target| {
-                        Self::external_occurrence(
+                        Self::external_site(
                             file,
                             call.range,
                             call.callee_range,
@@ -163,7 +164,7 @@ impl<'source> Index<'source> {
         let target =
             self.rust_external_path(file, &[name.to_owned()], ReferenceRole::Import, work)?;
         let mut occurrence =
-            Self::external_occurrence(file, crate_name, crate_name, ReferenceRole::Import, target)?;
+            Self::external_site(file, crate_name, crate_name, ReferenceRole::Import, target)?;
         occurrence.edge_from = Some(file.document.placement.module()?.clone());
         Some(occurrence)
     }
