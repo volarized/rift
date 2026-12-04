@@ -127,6 +127,7 @@ def release(tag: str) -> None:
             "http.sslVerify=true",
             "push",
             "--quiet",
+            "--no-follow-tags",
             "origin",
             f"refs/tags/{tag}",
         ).run()

@@ -48,6 +48,16 @@ class ReleaseTagTests(unittest.TestCase):
                 if allowed:
                     release_tag.release("v1.2.3")
                     self.assertEqual(git.return_value.run.call_count, 2)
+                    git.assert_called_with(
+                        release_tag.REPOSITORY,
+                        "-c",
+                        "http.sslVerify=true",
+                        "push",
+                        "--quiet",
+                        "--no-follow-tags",
+                        "origin",
+                        "refs/tags/v1.2.3",
+                    )
                 else:
                     with self.assertRaises(SystemExit) as stopped:
                         release_tag.release("v1.2.3")
