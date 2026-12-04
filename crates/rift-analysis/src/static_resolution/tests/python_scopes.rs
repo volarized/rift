@@ -10,9 +10,9 @@ fn called(body: &str) -> Vec<String> {
     let result = resolution("python", &[("main.py", &source)], &[], WORK_MAX);
     assert!(!result.exhausted);
     let name = |identity: &str| {
-        let identity = rift_protocol::identity::SymbolIdentity::parse(identity)
+        let identity = rift_protocol::identity::SymbolFqdn::parse(identity)
             .expect("canonical Python declaration");
-        assert_eq!(identity.path().namespace(), ["main"]);
+        assert_eq!(identity.path().module(), ["main"]);
         identity.path().declarations().join("/")
     };
     calls(&result, "main.py")

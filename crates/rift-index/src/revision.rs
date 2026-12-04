@@ -228,7 +228,7 @@ impl WorkspaceIndex {
         read: &mut CommittedBytes<'_>,
     ) -> Result<Self, RiftError> {
         Self::at_revision_with_owner(
-            (repository, rift_protocol::identity::SymbolOwner::Local),
+            (repository, rift_protocol::identity::SymbolNamespace::Local),
             revision,
             limits,
             visibility,
@@ -243,7 +243,7 @@ impl WorkspaceIndex {
     /// # Errors
     /// Returns [`RiftError`] for invalid owner, paths, configuration, bounds, or history reads.
     pub fn at_revision_with_owner(
-        (repository, owner): (&Repository, rift_protocol::identity::SymbolOwner),
+        (repository, owner): (&Repository, rift_protocol::identity::SymbolNamespace),
         revision: &ResolvedRevision,
         limits: WorkspaceIndexLimits,
         visibility: &SourceVisibility,
@@ -275,7 +275,7 @@ impl WorkspaceIndex {
         reason = "One revision selection and its admission policy"
     )]
     pub fn at_revision_with_owner_and_cache(
-        (repository, owner): (&Repository, rift_protocol::identity::SymbolOwner),
+        (repository, owner): (&Repository, rift_protocol::identity::SymbolNamespace),
         revision: &ResolvedRevision,
         limits: WorkspaceIndexLimits,
         visibility: &SourceVisibility,
@@ -353,7 +353,7 @@ impl WorkspaceIndex {
                     },
                 )?;
             }
-            let requested = contents.namespace_paths(
+            let requested = contents.module_source_paths(
                 &owner,
                 limits,
                 &|path| inventory.contains_key(path),
@@ -680,7 +680,7 @@ path = "src/lib.rs"
         let identity = index.assembled_symbol(matches[0]).expect("captured object");
         assert_eq!(
             identity.identity().expect("established identity").as_str(),
-            "rift://symbol/local/rust/fixture/from#beacon",
+            "rift://symbol/local/~/rust/fixture/from#beacon",
         );
         assert_eq!(matches[0].file.source(), "pub fn beacon() {}\n");
         assert!(!has_symbol(&index, "other"));

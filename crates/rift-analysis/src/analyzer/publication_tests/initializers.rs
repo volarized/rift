@@ -42,10 +42,13 @@ fn package_python_dataclass_keywords_reference_generated_fields() {
     assert_eq!(
         keyword_reads,
         [
-            ("label", "rift://symbol/pypi/click/python/click#Base/label"),
+            (
+                "label",
+                "rift://symbol/pypi/click/~/python/click#Base/label"
+            ),
             (
                 "value",
-                "rift://symbol/pypi/click/python/click#Options/value"
+                "rift://symbol/pypi/click/~/python/click#Options/value"
             ),
         ],
     );

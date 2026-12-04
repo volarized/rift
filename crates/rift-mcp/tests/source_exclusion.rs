@@ -83,7 +83,7 @@ async fn source_exclude_drops_an_already_indexed_file_from_symbol_search_and_the
     let declaration = &declarations[0];
     assert_eq!(declaration["path"], "phantom_symbol.rs");
     assert_eq!(declaration["hit"]["symbol"]["name"], "phantom_generated");
-    assert!(declaration["hit"]["symbol"]["id"].is_null());
+    assert!(declaration["hit"]["symbol"]["fqdn"].is_null());
     assert_eq!(declaration["source"], "pub fn phantom_generated() {}");
     assert_eq!(declaration["range"]["start"], 0);
     assert_eq!(declaration["range"]["end"], 29);

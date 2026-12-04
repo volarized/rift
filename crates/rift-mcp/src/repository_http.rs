@@ -970,7 +970,7 @@ mod tests {
                 .filter_map(|row| row["id"]["value"].as_str())
                 .collect::<Vec<_>>();
             if let [id] = ids.as_slice() {
-                break rift_protocol::read::SymbolId::parse(id)?;
+                break rift_protocol::read::SymbolFqdn::parse(id)?;
             }
             if ids.len() > 1 || tokio::time::Instant::now() >= deadline {
                 return Err(format!(
@@ -983,7 +983,7 @@ mod tests {
         let response = service
             .call_tool(
                 CallToolRequestParams::new("symbols").with_arguments(
-                    serde_json::json!({"id": selected})
+                    serde_json::json!({"fqdn": selected})
                         .as_object()
                         .cloned()
                         .ok_or("tool arguments must be an object")?,
@@ -1196,7 +1196,7 @@ mod tests {
             identity: server.identity.clone(),
             server: None,
             root: None,
-            owner: None,
+            namespace: None,
         };
         crate::http::request_stop(&lock)
             .await

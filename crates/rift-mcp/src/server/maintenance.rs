@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rift_error::RiftError;
 use rift_index::WorkspaceIndexLimits;
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 
 use super::{AssembleOptions, RiftMcp, absolute_root};
 use crate::index_management::{IndexCounts, IndexProgress, SyncMode, unavailable};
@@ -85,7 +85,7 @@ pub(crate) async fn sync_workspace(
         unwatched,
         LexicalLane::spawn,
         AssembleOptions {
-            owner: SymbolOwner::Local,
+            owner: SymbolNamespace::Local,
             storage: Some(storage),
             checkout,
             history_gate: None,

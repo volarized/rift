@@ -2,14 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::{
-    PortableSymbolFacts, ReferenceRole, SourceUnitId as CoreSourceUnitId, SymbolId as CoreSymbolId,
-};
+use rift_core::{PortableSymbolFacts, ReferenceRole, SourceUnitId as CoreSourceUnitId};
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::{PackageAnalysisWarning, PackageSymbol, StoredEdge};
 use rift_protocol::read::{
-    Digest, EdgeKind, EdgeProvider, ExactKind, SourceKind, SymbolId, SymbolKind, TextRange,
+    Digest, EdgeKind, EdgeProvider, ExactKind, SourceKind, SymbolKind, TextRange,
 };
 use rift_provider::{AssembledSymbol, NormalizedTarget};
 use rift_syntax::{
@@ -36,7 +34,7 @@ struct Callback {
 
 struct CallbackFile<'file> {
     file: &'file AnalyzedFile,
-    module: &'file CoreSymbolId,
+    module: &'file SymbolFqdn,
     unit: rift_protocol::read::SourceUnitId,
     lines: Vec<usize>,
     scopes: EnclosingDefinitions<Option<Callback>>,
@@ -56,7 +54,7 @@ impl Records {
     /// Uses already resolved targets, and corrects admitted sites before adding any more edges.
     pub(super) fn retain_ecmascript_callback_edges(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
         limits: ExactPackageLimits,
@@ -67,7 +65,7 @@ impl Records {
 
     pub(super) fn retain_ecmascript_callback_edges_in(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
         limits: ExactPackageLimits,
@@ -87,7 +85,7 @@ impl Records {
         let objects = self
             .objects
             .iter()
-            .filter_map(|object| object.id.clone())
+            .filter_map(|object| object.fqdn.clone())
             .collect::<BTreeSet<_>>();
         let mut edges = checked_callback_edges(&files, semantics, &objects, kind);
         if kind == EdgeKind::Reads {
@@ -104,7 +102,7 @@ impl Records {
                 candidate.existing = Some(index);
             }
         }
-        let mut callers = BTreeMap::<_, Option<SymbolId>>::new();
+        let mut callers = BTreeMap::<_, Option<SymbolFqdn>>::new();
         let declaration_limit = limits
             .declarations_max()
             .min(bound(self.publication.symbols));
@@ -162,7 +160,7 @@ impl Records {
             .objects
             .iter()
             .filter(|object| object.kind.0 == "variable")
-            .filter_map(|object| Some((object.id.as_ref()?.as_str(), object.name.as_str())))
+            .filter_map(|object| Some((object.fqdn.as_ref()?.as_str(), object.name.as_str())))
             .collect::<BTreeMap<_, _>>();
         let mut locals = BTreeMap::new();
         for row in self.declarations.iter().filter(|row| {
@@ -198,7 +196,7 @@ impl Records {
             .objects
             .iter()
             .filter(|object| object.kinds.contains(&SymbolKind::Module))
-            .filter_map(|object| object.id.as_ref())
+            .filter_map(|object| object.fqdn.as_ref())
             .collect::<BTreeSet<_>>();
         let mut complete = BTreeMap::new();
         for row in &self.declarations {
@@ -246,24 +244,24 @@ impl Records {
 
     fn publish_ecmascript_callback(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         file: &CallbackFile<'_>,
         caller: Callback,
-        objects: &BTreeSet<SymbolId>,
+        objects: &BTreeSet<SymbolFqdn>,
         declaration_limit: usize,
         reuse_existing: bool,
-    ) -> Result<Option<SymbolId>, RiftError> {
+    ) -> Result<Option<SymbolFqdn>, RiftError> {
         if self.symbols_truncated {
             return Ok(None);
         }
-        let module = SymbolIdentity::parse(file.module.as_str())?;
+        let module = SymbolFqdn::parse(file.module.as_str())?;
         let name = format!("$callback#{}", caller.ordinal);
         let qualified = module.path().clone().child(name.clone());
         let language = file.file.file.syntax().language();
-        let Ok(identity) = SymbolIdentity::new(owner.clone(), language.clone(), qualified) else {
+        let Ok(identity) = SymbolFqdn::new(owner.clone(), language, &qualified) else {
             return Ok(None);
         };
-        let id = SymbolId(identity.wire_identity());
+        let id = identity.clone();
         if objects.contains(&id) {
             return Ok((reuse_existing && self.retained_callback(file, caller, &id)).then_some(id));
         }
@@ -297,8 +295,8 @@ impl Records {
         .kinds(vec![SymbolKind::Value, SymbolKind::Callable]);
         let origin = file.file.placement.origin();
         let mut object = AssembledSymbol::wire_facts(&facts, origin);
-        object.id = Some(id.clone());
-        object.container = Some(SymbolId(file.module.as_str().to_owned()));
+        object.fqdn = Some(id.clone());
+        object.container = Some(SymbolFqdn::parse(file.module.as_str())?);
         object.document_local = true;
         let retained = self.retained(source, &path, 1)?;
         let mut declaration = PackageSymbol {
@@ -325,9 +323,14 @@ impl Records {
         Ok(Some(id))
     }
 
-    fn retained_callback(&self, file: &CallbackFile<'_>, caller: Callback, id: &SymbolId) -> bool {
+    fn retained_callback(
+        &self,
+        file: &CallbackFile<'_>,
+        caller: Callback,
+        id: &SymbolFqdn,
+    ) -> bool {
         let object = self.objects.iter().any(|object| {
-            object.id.as_ref() == Some(id)
+            object.fqdn.as_ref() == Some(id)
                 && object.document_local
                 && object
                     .container
@@ -351,12 +354,12 @@ impl Records {
 fn checked_callback_edges<'call, 'file>(
     files: &'call BTreeMap<&CoreSourceUnitId, CallbackFile<'file>>,
     semantics: &'call WorkspaceSemantics,
-    objects: &BTreeSet<SymbolId>,
+    objects: &BTreeSet<SymbolFqdn>,
     kind: EdgeKind,
 ) -> BTreeMap<CallbackEdgeKey<'call>, CallbackEdge<'call, 'file>> {
     let objects = objects
         .iter()
-        .map(SymbolId::as_str)
+        .map(SymbolFqdn::as_str)
         .collect::<BTreeSet<_>>();
     semantics
         .edges()
@@ -605,8 +608,8 @@ pub(super) fn typescript_callback_module_sources<'file>(
 
 fn checked_static_member_containers<'graph>(
     semantics: &'graph WorkspaceSemantics,
-    targets: &BTreeSet<&CoreSymbolId>,
-) -> BTreeMap<&'graph CoreSymbolId, &'graph CoreSymbolId> {
+    targets: &BTreeSet<&SymbolFqdn>,
+) -> BTreeMap<&'graph SymbolFqdn, &'graph SymbolFqdn> {
     if targets.is_empty() {
         return BTreeMap::new();
     }

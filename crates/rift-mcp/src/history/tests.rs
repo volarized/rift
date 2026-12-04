@@ -78,7 +78,7 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
     let configuration = ConfigurationState::accept(root);
     let history = configuration.history_configuration();
     let opened = OpenedStore::open_with_owner(
-        (root, &rift_protocol::identity::SymbolOwner::Local),
+        (root, &rift_protocol::identity::SymbolNamespace::Local),
         &configuration,
         &history,
         ANALYZER_A,
@@ -143,7 +143,7 @@ fn opened_under_capture(root: &Path) -> TestResult<(Option<OpenedStore>, LogDrai
     let history = configuration.history_configuration();
     let (recorder, drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let opened = OpenedStore::open_with_owner(
-        (root, &rift_protocol::identity::SymbolOwner::Local),
+        (root, &rift_protocol::identity::SymbolNamespace::Local),
         &configuration,
         &history,
         ANALYZER_A,
@@ -379,7 +379,7 @@ fn a_read_only_common_git_directory_keeps_the_store_in_the_worktree_and_warns_on
     fs::set_permissions(root.join(".git"), fs::Permissions::from_mode(0o555))?;
     let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let opened = OpenedStore::open_with_owner(
-        (root, &rift_protocol::identity::SymbolOwner::Local),
+        (root, &rift_protocol::identity::SymbolNamespace::Local),
         &configuration,
         &history,
         ANALYZER_A,
@@ -479,7 +479,7 @@ fn a_workspace_removed_before_its_store_opens_leaves_the_lane_off_and_warns() ->
     let configuration = ConfigurationState::accept(&root);
     let history = configuration.history_configuration();
     let opening = OpenedStore::open_with_owner(
-        (&root, &rift_protocol::identity::SymbolOwner::Local),
+        (&root, &rift_protocol::identity::SymbolNamespace::Local),
         &configuration,
         &history,
         ANALYZER_A,

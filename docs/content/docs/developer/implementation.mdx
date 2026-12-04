@@ -1637,15 +1637,15 @@ by package-relative path and source unit, so no machine's directory layout reach
 Edges keep one order: `from`, `to`, `kind`, occurrence, `provider` (static analysis first, then
 an embedded engine, then a language server), `derivation`, `kinds`, `confidence`, and `producer`.
 
-The stored artifact opens with a `header`: the owner, the release, coverage, documentation, the
+The stored artifact opens with a `header`: the namespace, the release, coverage, documentation, the
 count of each record kind, and the retained source bytes, which a reader checks before it decodes
 any record. `records` follows. Each source unit holds the
 declarations, edges, occurrences, and search documents read from it, and writes once what its rows
-share: its identity when the owner and path spell it, the origin of its declarations, the source a
+share: its identity when the namespace and path spell it, the origin of its declarations, the source a
 complete unit already holds, and `base`, the module whose declaration spans the unit. Objects and
 edges without an occurrence follow the units. A symbol inside a unit is written relative to `base`
-(`.`, `./path`, `.#fragment`), any other symbol of the owner from its language segment
-(`python/demo#leaf`), and a symbol of another owner whole.
+(`.`, `./path`, `.#fragment`), any other symbol of the namespace from its language segment
+(`python/demo#leaf`), and a symbol of another namespace whole.
 
 The `rift-analysis` build computes `analyzer_revision` from the same inputs as the manifest. The
 publication's own schema is exported to
@@ -1699,9 +1699,9 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
     {
       "kind": "call",
       "kinds": ["calls"],
-      "to": "rift://symbol/pypi/demo/python/demo/core#echo",
+      "to": "rift://symbol/pypi/demo/~/python/demo/core#echo",
       "occurrence": {
-        "unit": "rift://source/pypi/pypi.org/demo/demo/core.py",
+        "unit": "rift://source/pypi/demo/~/demo/core.py",
         "range": { "start": 64, "end": 68 }
       },
       "provider": "static",
@@ -1713,8 +1713,8 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
   ],
   "occurrences": [
     {
-      "symbol": "rift://symbol/pypi/demo/python/demo/core#echo",
-      "unit": "rift://source/pypi/pypi.org/demo/demo/core.py",
+      "symbol": "rift://symbol/pypi/demo/~/python/demo/core#echo",
+      "unit": "rift://source/pypi/demo/~/demo/core.py",
       "range": { "start": 4, "end": 8 }
     }
   ]

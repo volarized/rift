@@ -7,7 +7,7 @@ use rift_protocol::read::EdgeKind;
 fn accesses(sources: &[(&str, &str)]) -> (Vec<String>, StaticResolution) {
     let result = resolution("python", sources, &[], WORK_MAX);
     assert!(!result.exhausted);
-    let prefix = "rift://symbol/local/python/";
+    let prefix = "rift://symbol/local/~/python/";
     let short = |identity: &str| identity.trim_start_matches(prefix).to_owned();
     let source = sources[0].1;
     let mut found = result
@@ -693,7 +693,7 @@ fn test_python_first_names_of_imported_modules_are_read_once() {
         ),
         ("from pkg import leaf\nleaf.g()\n", "1  reads pkg/leaf", 0),
         ("import os\nos.getcwd()\n", "os", 0),
-        ("import os\nx = os.environ\n", "os", 0),
+        ("import os\nx = os.environ\n", "os os#environ", 0),
         ("from pkg.leaf import two\nx = two.y\n", "", 1),
     ] {
         let (found, omitted) = imported(body);

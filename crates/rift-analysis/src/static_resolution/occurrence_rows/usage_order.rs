@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use get_size2::GetSizeTracker;
-use rift_core::SymbolId;
+use rift_protocol::identity::SymbolFqdn;
 use rift_provider::NormalizedTarget;
 
 use super::{OccurrenceRows, PRIMARY_ROWS_HEADER, StaticOccurrence};
@@ -26,7 +26,7 @@ impl Position {
     }
 }
 
-fn target(row: &StaticOccurrence) -> Option<&SymbolId> {
+fn target(row: &StaticOccurrence) -> Option<&SymbolFqdn> {
     match &row.target {
         NormalizedTarget::Symbol(symbol) if row.is_usage() => Some(symbol),
         _ => None,
@@ -67,7 +67,7 @@ fn sort<T: Ord + Send>(values: &mut [T]) {
 fn keyed_chunk<'rows>(
     rows: &'rows [StaticOccurrence],
     chunk: usize,
-    selected: &mut Vec<(&'rows SymbolId, Position)>,
+    selected: &mut Vec<(&'rows SymbolFqdn, Position)>,
 ) {
     let chunk = u32::try_from(chunk).expect("checked chunk count");
     selected.extend(rows.iter().enumerate().filter_map(|(local, row)| {
@@ -149,7 +149,7 @@ impl UsageOrder {
     pub(crate) fn for_target<'rows>(
         &'rows self,
         rows: &'rows OccurrenceRows,
-        wanted: &SymbolId,
+        wanted: &SymbolFqdn,
     ) -> impl Iterator<Item = &'rows StaticOccurrence> {
         fn selected<T>(
             sorted: &[T],

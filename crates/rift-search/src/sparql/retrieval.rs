@@ -304,6 +304,7 @@ fn input(key: &str, object: &TermPattern) -> Result<Value, RiftError> {
                 .to_owned(),
         )),
         TermPattern::Variable(_) => Err(invalid("retrieval inputs must be constant")),
+        TermPattern::Triple(_) => Err(invalid("retrieval inputs cannot be triple terms")),
     }
 }
 

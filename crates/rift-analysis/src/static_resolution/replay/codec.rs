@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use rift_core::{
     ContributionReference, DeclarationBinding, FileDigest, ProjectPath, ProviderId,
-    ProviderSymbolId, SourceRange, SourceUnitId, SymbolId,
+    ProviderSymbolId, SourceRange, SourceUnitId,
 };
+use rift_protocol::identity::SymbolFqdn;
 use rift_provider::{NormalizedGraph, NormalizedTarget};
 use rift_syntax::SYNTAX_PROVIDER_ID;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -21,7 +22,7 @@ pub(crate) type StaticReplaySource<'a> = dyn Fn(&ProjectPath) -> Option<Arc<[u8]
 
 // The store keeps the artifact bytes; a damaged payload fails to decode, so the format
 // carries no checksum of its own.
-const FORMAT: &[u8] = b"rift-static-replay\x03";
+const FORMAT: &[u8] = b"rift-static-replay\x04";
 const DIGEST_BYTES: usize = 32;
 
 #[derive(Serialize, Deserialize)]
@@ -270,7 +271,7 @@ impl StoredTarget {
 
     fn restore(self) -> Option<NormalizedTarget> {
         match self {
-            Self::Symbol(symbol) => Some(NormalizedTarget::Symbol(restore_symbol(symbol)?)),
+            Self::Symbol(symbol) => Some(NormalizedTarget::Symbol(restore_symbol(&symbol)?)),
             Self::Contribution(reference) => {
                 Some(NormalizedTarget::Contribution(reference.restore()?))
             }
@@ -278,12 +279,8 @@ impl StoredTarget {
     }
 }
 
-fn restore_symbol(value: String) -> Option<SymbolId> {
-    if value.len() > rift_protocol::identity::SYMBOL_ID_BYTES_MAX {
-        return None;
-    }
-    rift_protocol::identity::SymbolIdentity::parse(&value).ok()?;
-    SymbolId::new(value).ok()
+fn restore_symbol(value: &str) -> Option<SymbolFqdn> {
+    SymbolFqdn::parse(value).ok()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -346,7 +343,7 @@ pub(in crate::static_resolution) mod binding {
     }
 }
 
-pub(super) mod optional_binding {
+pub(in crate::static_resolution) mod optional_binding {
     use super::{
         DeclarationBinding, Deserialize, Deserializer, Serialize, Serializer, StoredBinding,
         invalid,
@@ -391,11 +388,11 @@ pub(super) mod range {
 
 pub(in crate::static_resolution) mod symbol {
     use super::{
-        Deserialize, Deserializer, Serialize, Serializer, SymbolId, invalid, restore_symbol,
+        Deserialize, Deserializer, Serialize, Serializer, SymbolFqdn, invalid, restore_symbol,
     };
 
     pub(in crate::static_resolution) fn serialize<S: Serializer>(
-        value: &SymbolId,
+        value: &SymbolFqdn,
         s: S,
     ) -> Result<S::Ok, S::Error> {
         value.as_str().serialize(s)
@@ -403,29 +400,29 @@ pub(in crate::static_resolution) mod symbol {
 
     pub(in crate::static_resolution) fn deserialize<'de, D: Deserializer<'de>>(
         d: D,
-    ) -> Result<SymbolId, D::Error> {
-        restore_symbol(String::deserialize(d)?).ok_or_else(invalid)
+    ) -> Result<SymbolFqdn, D::Error> {
+        restore_symbol(&String::deserialize(d)?).ok_or_else(invalid)
     }
 }
 
 pub(in crate::static_resolution) mod optional_symbol {
     use super::{
-        Deserialize, Deserializer, Serialize, Serializer, SymbolId, invalid, restore_symbol,
+        Deserialize, Deserializer, Serialize, Serializer, SymbolFqdn, invalid, restore_symbol,
     };
 
     #[expect(clippy::ref_option, reason = "Serde passes a reference to the field")]
     pub(in crate::static_resolution) fn serialize<S: Serializer>(
-        value: &Option<SymbolId>,
+        value: &Option<SymbolFqdn>,
         s: S,
     ) -> Result<S::Ok, S::Error> {
-        value.as_ref().map(SymbolId::as_str).serialize(s)
+        value.as_ref().map(SymbolFqdn::as_str).serialize(s)
     }
 
     pub(in crate::static_resolution) fn deserialize<'de, D: Deserializer<'de>>(
         d: D,
-    ) -> Result<Option<SymbolId>, D::Error> {
+    ) -> Result<Option<SymbolFqdn>, D::Error> {
         Option::<String>::deserialize(d)?
-            .map(|value| restore_symbol(value).ok_or_else(invalid))
+            .map(|value| restore_symbol(&value).ok_or_else(invalid))
             .transpose()
     }
 }
@@ -501,7 +498,7 @@ pub(super) mod graph_read {
     }
 }
 
-pub(super) mod source_digest {
+pub(in crate::static_resolution) mod source_digest {
     use super::{DIGEST_BYTES, Deserialize, Deserializer, FileDigest, Serialize, Serializer};
 
     pub(in crate::static_resolution) fn serialize<S: Serializer>(

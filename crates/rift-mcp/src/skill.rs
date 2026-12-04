@@ -24,7 +24,7 @@ pub const TOOLS_REFERENCE_FILE: &str = "tools.md";
 /// the skill, so it leads with the trigger case.
 pub const SKILL_DESCRIPTION: &str = "Use when preparing a workspace for Rift or reading code \
     through Rift: check the map and configuration, search declarations and source text, read \
-    exact symbol IDs, and inspect facets.";
+    exact symbol FQDNs, and inspect facets.";
 /// The plugin manifest's `description`: the canonical product sentence.
 const PLUGIN_DESCRIPTION: &str =
     "Rift is an agentic development toolkit for reading, discovering, and exploring codebases.";
@@ -98,7 +98,7 @@ const DECISION_TABLE: &[DecisionRow] = &[
         note: Some("with `:pattern` in `SERVICE :search`"),
     },
     DecisionRow {
-        situation: "The exact symbol ID is known.",
+        situation: "The exact symbol FQDN is known.",
         tools: &["symbols"],
         note: None,
     },
@@ -106,7 +106,7 @@ const DECISION_TABLE: &[DecisionRow] = &[
         situation: "A package or runtime declaration is needed.",
         tools: &["search"],
         note: Some(
-            "with `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol ID with `symbols`",
+            "with `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol FQDN with `symbols`",
         ),
     },
     DecisionRow {
@@ -114,7 +114,7 @@ const DECISION_TABLE: &[DecisionRow] = &[
                     needed.",
         tools: &["search"],
         note: Some(
-            "with `:packages` and `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol ID with \
+            "with `:packages` and `:scope \"global\"` or `\"all\"` in `SERVICE :search`; read the returned symbol FQDN with \
                     `symbols`, naming the hit's release as `revision`",
         ),
     },
@@ -122,12 +122,12 @@ const DECISION_TABLE: &[DecisionRow] = &[
         situation: "The symbols that one known symbol calls, references, or is referenced by \
                     are needed.",
         tools: &["edges"],
-        note: Some("with `id`; each edge names its direction, `in` or `out`"),
+        note: Some("with `fqdn`; each edge names its direction, `in` or `out`"),
     },
     DecisionRow {
         situation: "The source and syntax structure of a symbol's declarations are needed.",
         tools: &["facets"],
-        note: Some("with `symbol`; send `page` with the same symbol and revision to continue"),
+        note: Some("with `fqdn`. Send `page` with the same FQDN and revision to continue"),
     },
     DecisionRow {
         situation: "The declarations that reference a symbol, its impact (what changes when \
@@ -232,14 +232,14 @@ fn skill_markdown(form: SkillForm) -> String {
     rendered.push_str(
         "## Search queries\n\n\
          `search` takes required `query` text and optional `language`, default `sparql`. \
-         Replace `<symbol-id>` with a symbol ID returned by Rift.\n\n\
+         Replace `<symbol-fqdn>` with a symbol FQDN returned by Rift.\n\n\
          - Name: `SELECT ?s {?s a :Symbol; :name \"load_config\"}`\n\
-         - Usages: `SELECT ?u {<symbol-id> :usages ?u}`\n\
-         - Locations: `SELECT * {<symbol-id> :usages/:range [:unit ?u; :start ?s; :end ?e]}`\n\
-         - Distinct callers: `SELECT DISTINCT ?s {?s :references <symbol-id>}`\n\
-         - Third-level callees: `SELECT ?s {<symbol-id> :calls/:calls/:calls ?s}`\n\
+         - Usages: `SELECT ?u {<symbol-fqdn> :usages ?u}`\n\
+         - Locations: `SELECT * {<symbol-fqdn> :usages/:range [:unit ?u; :start ?s; :end ?e]}`\n\
+         - Distinct callers: `SELECT DISTINCT ?s {?s :references <symbol-fqdn>}`\n\
+         - Third-level callees: `SELECT ?s {<symbol-fqdn> :calls/:calls/:calls ?s}`\n\
          - Regex: `SELECT ?p {SERVICE :search {?h :pattern \"TODO|FIXME\"; :target \"file\"; :path ?p}}`\n\
-         - Count: `SELECT (COUNT(?u) AS ?n) {<symbol-id> :usages ?u}`\n\n\
+         - Count: `SELECT (COUNT(?u) AS ?n) {<symbol-fqdn> :usages ?u}`\n\n\
          Pass `page` and `max_results` to read another page at the same `revision`. Read exact symbols and facets \
          with the selected `revision`. Missing required facts return a typed unavailable outcome.\n\n",
     );
@@ -498,7 +498,7 @@ mod tests {
     fn decision_table_reads_known_ids_and_discovers_package_names() {
         let known = DECISION_TABLE
             .iter()
-            .find(|row| row.situation == "The exact symbol ID is known.")
+            .find(|row| row.situation == "The exact symbol FQDN is known.")
             .expect("known identities must have a read route");
         assert_eq!(known.tools, &["symbols"]);
         assert!(known.note.is_none());

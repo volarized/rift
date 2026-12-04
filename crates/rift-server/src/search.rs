@@ -28,7 +28,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use rift_core::ProjectPath;
-use rift_core::constants::{FORCE_INCLUDE_FILES_MAX, SEARCH_RESULTS_DEFAULT, SYMBOL_URI_PREFIX};
+use rift_core::constants::{
+    DECLARATION_ADDRESS_PREFIX, FORCE_INCLUDE_FILES_MAX, SEARCH_RESULTS_DEFAULT,
+};
 use rift_core::line;
 use rift_index::{
     IndexedFile, LexicalChange, PathChanges, PathMatcher, PatternCandidates, SymbolMatch,
@@ -38,7 +40,7 @@ use rift_protocol::read::{
     CHANGE_BASE_FIELD, CHANGE_HEAD_FIELD, MatchedField, PathPattern, PathSelector,
     ProjectPath as WireProjectPath, ReadWarning, ResultOrder, RevisionId, SOURCE_WARNINGS_MAX,
     SearchChange, SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult,
-    SearchScope, SearchTraversal, Symbol, SymbolId,
+    SearchScope, SearchTraversal, Symbol, SymbolFqdn,
 };
 use rift_ranking::{
     DocumentIdentity, DocumentKind, DocumentLocation, FileRowFrequencies, FusedCandidate,
@@ -1242,10 +1244,10 @@ fn resolve_ranked_hits(
     results: &mut Vec<SearchHit>,
 ) -> Result<(), RiftError> {
     let mut answered: Vec<ProjectPath> = Vec::new();
-    let mut symbols: BTreeMap<SymbolId, usize> = results
+    let mut symbols: BTreeMap<SymbolFqdn, usize> = results
         .iter()
         .enumerate()
-        .filter_map(|(position, hit)| Some((hit_symbol_id(hit)?.clone(), position)))
+        .filter_map(|(position, hit)| Some((hit_symbol_fqdn(hit)?.clone(), position)))
         .collect();
     for candidate in ranked.candidates() {
         if let Some(hit) = documentation.and_then(|documentation| documentation.hit(candidate)) {
@@ -1277,10 +1279,10 @@ fn resolve_ranked_hits(
 /// Keeps the best-ranked facet and combines fields that matched the same symbol.
 fn append_ranked_hit(
     results: &mut Vec<SearchHit>,
-    symbols: &mut BTreeMap<SymbolId, usize>,
+    symbols: &mut BTreeMap<SymbolFqdn, usize>,
     hit: SearchHit,
 ) {
-    if let Some(identity) = hit_symbol_id(&hit) {
+    if let Some(identity) = hit_symbol_fqdn(&hit) {
         if let Some(position) = symbols.get(identity) {
             merge_matched_fields(&mut results[*position], hit.matched_by);
             return;
@@ -1350,7 +1352,7 @@ impl ResolvedCandidate<'_> {
     }
 
     /// The path this candidate answers whole when it names a file.
-    /// A declaration's canonical symbol identity controls symbol merging.
+    /// A declaration's canonical symbol FQDN controls symbol merging.
     const fn answered_path(&self) -> Option<&ProjectPath> {
         match self {
             Self::SourceFile(file) => Some(file.path()),
@@ -1427,7 +1429,7 @@ fn resolve_candidate<'a>(
     identity: &DocumentIdentity,
 ) -> Result<Option<ResolvedCandidate<'a>>, RiftError> {
     let value = identity.as_str();
-    if value.starts_with(SYMBOL_URI_PREFIX) {
+    if value.starts_with(DECLARATION_ADDRESS_PREFIX) {
         return resolve_declaration(index, resolution.force_include, value);
     }
     Ok(resolve_file(index, value))
@@ -1718,18 +1720,18 @@ pub(crate) fn find_symbol_hit_mut<'a>(
     results: &'a mut [SearchHit],
     matched: SymbolMatch<'_>,
 ) -> Result<Option<&'a mut SearchHit>, RiftError> {
-    let Some(identity) = crate::read::symbol_id(index, matched)? else {
+    let Some(identity) = crate::read::symbol_fqdn(index, matched)? else {
         return Ok(None);
     };
     Ok(results
         .iter_mut()
-        .find(|hit| hit_symbol_id(hit) == Some(&identity)))
+        .find(|hit| hit_symbol_fqdn(hit) == Some(&identity)))
 }
 
 /// One hit's declaration identity: absent for a file, documentation, or commit hit, and for a symbol hit whose identity no accepted evidence established.
-pub(crate) fn hit_symbol_id(hit: &SearchHit) -> Option<&SymbolId> {
+pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolFqdn> {
     match &hit.hit {
-        SearchHitTarget::Symbol { symbol } => symbol.id.as_ref(),
+        SearchHitTarget::Symbol { symbol } => symbol.fqdn.as_ref(),
         SearchHitTarget::File { .. }
         | SearchHitTarget::Documentation { .. }
         | SearchHitTarget::Commit { .. } => None,
@@ -1774,8 +1776,8 @@ fn retained_hit_qualified_name(
     if let Some(qualified) = qualified {
         return Ok(qualified);
     }
-    if let Some(id) = &symbol.id {
-        let id = rift_core::SymbolId::new(id.as_str())?;
+    if let Some(id) = &symbol.fqdn {
+        let id = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
         for index in indices.iter().flatten() {
             if let Some(readable) = index.object_by_identity(&id)? {
                 return Ok(readable.facts().qualified_name().to_owned());
@@ -1884,9 +1886,9 @@ fn hit_ordering(left: &SearchHit, right: &SearchHit, order: ResultOrder) -> Orde
 fn hit_identity(hit: &SearchHit) -> &str {
     match &hit.hit {
         SearchHitTarget::Symbol { symbol } => symbol
-            .id
+            .fqdn
             .as_ref()
-            .map_or(symbol.name.as_str(), |identity| identity.0.as_str()),
+            .map_or(symbol.name.as_str(), |identity| identity.as_str()),
         // Every file hit is built with its project path set; the empty fallback
         // only orders a hit no constructor in this crate produces.
         SearchHitTarget::File { .. } => hit.path.as_ref().map_or("", |path| path.0.as_str()),
@@ -2074,12 +2076,13 @@ mod tests {
         )
     }
 
-    /// One project declaration's ranking identity, the address `symbols` answers with.
+    /// One project declaration's ranking identity.
     fn declaration_identity(path: &str, qualified_name: &str) -> TestResult<DocumentIdentity> {
-        Ok(DocumentIdentity::new(rift_core::symbol_identity(
+        Ok(DocumentIdentity::new(rift_core::declaration_address(
             "rust",
             path,
             qualified_name,
+            0,
         ))?)
     }
 
@@ -2292,7 +2295,7 @@ impl Tower {
 
         super::order_hits(&mut hits, ResultOrder::Identity);
 
-        assert!(hits.iter().all(|hit| super::hit_symbol_id(hit).is_none()));
+        assert!(hits.iter().all(|hit| super::hit_symbol_fqdn(hit).is_none()));
         let revisions: Vec<&str> = hits.iter().map(super::hit_identity).collect();
         assert_eq!(revisions, [older, newer]);
         Ok(())
@@ -2422,7 +2425,7 @@ impl Tower {
         assert_eq!(symbol["language"], json!("typescript"));
         assert_eq!(symbol["kind"], json!("interface"));
         assert_eq!(
-            symbol["id"],
+            symbol["fqdn"],
             json!(local_identity("typescript", &["beacon", "Route"]))
         );
         Ok(())
@@ -2457,7 +2460,7 @@ impl Tower {
         assert_eq!(symbol["language"], json!("markdown"));
         assert_eq!(symbol["kind"], json!("heading"));
         assert_eq!(
-            symbol["id"],
+            symbol["fqdn"],
             json!(local_identity("markdown", &["notes.md", "Beacon Notes"]))
         );
         assert_eq!(results[0]["path"], json!("notes.md"));
@@ -2502,7 +2505,7 @@ impl Tower {
             assert_eq!(symbol["language"], json!(language));
             assert_eq!(symbol["kind"], json!(kind));
             assert_eq!(
-                symbol["id"],
+                symbol["fqdn"],
                 json!(local_identity(language, &[path, query]))
             );
             assert_eq!(results[0]["path"], json!(path));
@@ -2832,7 +2835,7 @@ impl Tower {
     }
 
     /// A symbol hit's `path` used to render `null`, with the project-relative location
-    /// reachable only by parsing the symbol's own id.
+    /// reachable only by parsing the symbol's FQDN.
     #[test]
     fn search_hits_carry_project_relative_path_for_nested_files() -> TestResult {
         let (_directory, service) = multi_file_fixture()?;
@@ -3736,7 +3739,7 @@ impl Tower {
         for hit in results {
             assert!(hit["range"]["start"].is_u64());
             assert!(
-                hit["hit"]["symbol"].get("id").is_none(),
+                hit["hit"]["symbol"].get("fqdn").is_none(),
                 "a force-included file without captured namespace metadata remains unresolved"
             );
             let path = hit["path"]
@@ -4356,9 +4359,9 @@ impl Tower {
         );
         for refused in [
             "not a symbol address",
-            "rift://symbol/json/names%20space.json/missing",
-            "rift://symbol/json/names%20space.json/js%2fbun",
-            "rift://symbol/json/names%20space.json/caf%C3%A9%2ftest",
+            "rift://declaration/json/names%20space.json/missing",
+            "rift://declaration/json/names%20space.json/js%2fbun",
+            "rift://declaration/json/names%20space.json/caf%C3%A9%2ftest",
         ] {
             assert!(
                 super::resolve_symbol(service.index(), &path, refused).is_none(),
@@ -4418,13 +4421,13 @@ impl Tower {
         Ok(())
     }
 
-    /// A project declaration resolves through its `rift://symbol/` address. A package
+    /// A project declaration resolves through its provider key. A package
     /// declaration's source unit names nothing the snapshot holds: package facts come
     /// from the global index, so the identity is skipped.
     #[test]
     fn resolve_ranked_hits_resolves_a_project_declaration_and_skips_a_package_unit() -> TestResult {
         let (_directory, service) = project_fixture("pub fn beacon() {}\n")?;
-        let package_unit = "rift://source/cargo/helper@0.1.0/src/lib.rs#helper_beacon";
+        let package_unit = "rift://source/cargo/helper/~/src/lib.rs";
         let input = lexical_input(vec![
             (
                 declaration_identity("src/lib.rs", "beacon")?,
@@ -4667,14 +4670,14 @@ impl Tower {
                     .into_iter()
                     .next();
                 let canonical = declaration
-                    .map(|matched| crate::read::symbol_id(service.index(), matched))
+                    .map(|matched| crate::read::symbol_fqdn(service.index(), matched))
                     .transpose()?
                     .flatten();
                 let logical_hit = canonical.as_ref().is_some_and(|identity| {
                     answer
                         .results
                         .iter()
-                        .any(|hit| super::hit_symbol_id(hit) == Some(identity))
+                        .any(|hit| super::hit_symbol_fqdn(hit) == Some(identity))
                 });
                 let physical_hit = declaration.is_some_and(|matched| {
                     answer.results.iter().any(|hit| {
@@ -4923,14 +4926,14 @@ impl Tower {
             commit_hit_stub(
                 "9c1d4e70",
                 None,
-                Some("rift://source/cargo/zeta@1.0.0/src/lib.rs"),
+                Some("rift://source/cargo/zeta/~/src/lib.rs"),
                 0.5,
             ),
             file_hit_stub("z.rs", 0.5),
             commit_hit_stub(
                 "9c1d4e71",
                 None,
-                Some("rift://source/cargo/alpha@1.0.0/src/lib.rs"),
+                Some("rift://source/cargo/alpha/~/src/lib.rs"),
                 0.5,
             ),
         ];
@@ -4948,8 +4951,8 @@ impl Tower {
             located,
             [
                 (Some("z.rs"), None),
-                (None, Some("rift://source/cargo/alpha@1.0.0/src/lib.rs")),
-                (None, Some("rift://source/cargo/zeta@1.0.0/src/lib.rs")),
+                (None, Some("rift://source/cargo/alpha/~/src/lib.rs")),
+                (None, Some("rift://source/cargo/zeta/~/src/lib.rs")),
             ]
         );
     }

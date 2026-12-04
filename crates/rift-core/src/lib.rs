@@ -25,14 +25,15 @@ pub use digest::FileDigest;
 pub use file_identity::UnixStatus;
 pub use file_identity::{FileIdentity, FileStat, GitBlobId};
 pub use identity::{
-    CompositionId, CompositionRevision, IndexRevision, ModelId, ModelRevision,
-    ParsedSymbolIdentity, ProviderId, ProviderRevision, ProviderSymbolId, SourceResolverId,
-    SourceRevision, SourceUnitId, SymbolId, SymbolIdentityError, TreeRevision, WorkspaceId,
-    declaration_address, encode_path, parse_symbol_identity, symbol_identity,
+    CompositionId, CompositionRevision, IndexRevision, ModelId, ModelRevision, ProviderId,
+    ProviderRevision, ProviderSymbolId, SourceResolverId, SourceRevision, SourceUnitId,
+    TreeRevision, WorkspaceId, declaration_address, encode_path,
 };
 pub use limits::{BudgetExhausted, LoopBudget};
 pub use name::is_canonical_ascii_name;
 pub use path::{PathKind, PathViolation, ProjectPath, SourcePath};
+pub use rift_protocol::identity::{Registry, ReleaseOrigin};
+pub use rift_protocol::revision::Revision;
 pub use semantic::{
     CONTRIBUTION_EVIDENCE_MAX, CONTRIBUTION_FACTS_MAX, CONTRIBUTION_NAMESPACE_BYTES_MAX,
     CONTRIBUTION_NAMESPACES_MAX, Contribution, ContributionBuilder, ContributionEdge,

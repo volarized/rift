@@ -49,26 +49,27 @@ impl RiftMcp {
 
 /// The symbol the examples of a server reading the global scope by default name: a trait of a
 /// crates.io release the global index holds.
-const GLOBAL_EXAMPLE_SYMBOL: &str = "rift://symbol/cargo/serde_core/rust/serde_core/ser#Serialize";
+const GLOBAL_EXAMPLE_SYMBOL: &str =
+    "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serialize";
 
 /// The caller the flow example of a server reading the global scope by default starts at, in
 /// the package of [`GLOBAL_EXAMPLE_SYMBOL`].
 const GLOBAL_EXAMPLE_CALLER: &str =
-    "rift://symbol/cargo/serde_core/rust/serde_core/ser#Serialize/serialize";
+    "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serialize/serialize";
 
 /// The callee the flow example of a server reading the global scope by default ends at.
 const GLOBAL_EXAMPLE_CALLEE: &str =
-    "rift://symbol/cargo/serde_core/rust/serde_core/ser#Serializer/serialize_str";
+    "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serializer/serialize_str";
 
 /// The release of [`GLOBAL_EXAMPLE_SYMBOL`]'s package the pinned examples read.
-const GLOBAL_EXAMPLE_REVISION: &str = "rift://revision/cargo/crates.io/serde_core@1.0.229";
+const GLOBAL_EXAMPLE_REVISION: &str = "rift://revision/cargo/serde_core@1.0.229";
 
 /// The search example of a server reading the global scope by default. Its `SERVICE :search`
 /// names no `:scope`, so the workspace's default scope selects the package it names.
 const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
     "SELECT ?id ?registry ?name { SERVICE :search { ?hit :query \"Serialize\"; :target \"symbol\"; ",
     ":packages '[{\"manager\":\"cargo\",\"registry\":\"crates.io\",\"name\":\"serde_core\"}]'^^rdf:JSON; ",
-    ":symbol ?symbol; :index ?index . ?symbol :id ?id; :registry ?registry; :name ?name } } ORDER BY ?index LIMIT 5"
+    ":symbol ?symbol; :index ?index . ?symbol :fqdn ?id; :registry ?registry; :name ?name } } ORDER BY ?index LIMIT 5"
 );
 
 /// Replaces the examples of `search`, `symbols`, `edges`, `flows`, and `facets` with ones that read a package
@@ -89,20 +90,16 @@ pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
         let examples = match tool.name.as_ref() {
             "search" => json!([{ "query": GLOBAL_EXAMPLE_SEARCH }]),
             "symbols" => json!([
-                { "id": GLOBAL_EXAMPLE_SYMBOL },
-                { "id": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
-                { "id": GLOBAL_EXAMPLE_SYMBOL, "include": ["history"] },
+                { "fqdn": GLOBAL_EXAMPLE_SYMBOL },
+                { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
+                { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "include": ["history"] },
             ]),
-            "edges" => json!([
-                { "id": GLOBAL_EXAMPLE_SYMBOL },
-                { "id": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
+            "edges" | "facets" => json!([
+                { "fqdn": GLOBAL_EXAMPLE_SYMBOL },
+                { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
             ]),
             "flows" => json!([
                 { "from": GLOBAL_EXAMPLE_CALLER, "to": GLOBAL_EXAMPLE_CALLEE },
-            ]),
-            "facets" => json!([
-                { "symbol": GLOBAL_EXAMPLE_SYMBOL },
-                { "symbol": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
             ]),
             _ => continue,
         };
@@ -136,7 +133,7 @@ fn drop_local_examples_in(value: &mut serde_json::Value) {
 /// owner is neither a package nor a runtime, a `@file` module, a revision other than a release,
 /// or a project source unit.
 fn names_a_project(example: &serde_json::Value) -> bool {
-    use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
     use rift_protocol::revision::{Revision, RevisionPoint};
 
     if has_path_field(example) {
@@ -147,10 +144,10 @@ fn names_a_project(example: &serde_json::Value) -> bool {
     addresses.iter().any(|address| {
         if address.starts_with("rift://symbol/") {
             address.contains("/@file/")
-                || !SymbolIdentity::parse(address).is_ok_and(|identity| {
+                || !SymbolFqdn::parse(address).is_ok_and(|identity| {
                     matches!(
-                        identity.owner(),
-                        SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+                        identity.namespace(),
+                        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
                     )
                 })
         } else if address.starts_with("rift://revision/") {

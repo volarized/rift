@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rift_analysis::{PackageImportRoot, PackageImportRootOrigin};
 use rift_error::RiftError;
-use rift_protocol::read::{SourceUnitId, Symbol, SymbolId, SyntaxElement};
+use rift_protocol::read::{SourceUnitId, SourceUnitSpan, Symbol, SymbolFqdn, SyntaxElement};
 use rift_protocol::revision::Revision;
 use rift_search::sparql::{GraphDatasetBuilder, GraphFact, RevisionIri, SymbolAddress};
 use rift_server::{CalleePackage, CalleeRoots, PackageCallee};
@@ -22,6 +22,8 @@ pub(super) struct InstalledTarget {
     pub(super) symbol: Symbol,
     pub(super) revision: Revision,
     pub(super) unit: SourceUnitId,
+    pub(super) target_facet: SourceUnitSpan,
+    pub(super) multiple_facets: bool,
     pub(super) source: Arc<String>,
     sources: Arc<Sources>,
     declarations: Vec<InstalledDeclaration>,
@@ -154,9 +156,13 @@ impl InstalledTarget {
         let symbol = publication
             .objects
             .iter()
-            .find(|symbol| symbol.id.as_ref() == Some(&selected.symbol))
+            .find(|symbol| symbol.fqdn.as_ref() == Some(&selected.symbol))
             .ok_or_else(coverage_failure)?
             .clone();
+        let multiple_facets = publication.declarations.iter().any(|facet| {
+            facet.symbol == selected.symbol
+                && (facet.unit != selected.unit || facet.range != selected.range)
+        });
         let declarations = publication
             .declarations
             .iter()
@@ -171,18 +177,27 @@ impl InstalledTarget {
             symbol,
             revision: publication.revision.clone(),
             unit: selected.unit.clone(),
+            target_facet: SourceUnitSpan {
+                unit: selected.unit.clone(),
+                range: selected.range.clone(),
+            },
+            multiple_facets,
             source,
             sources: Arc::clone(&captured.sources),
             declarations,
         })
     }
 
-    pub(super) fn id(&self) -> Result<&SymbolId, RiftError> {
-        self.symbol.id.as_ref().ok_or_else(coverage_failure)
+    pub(super) fn id(&self) -> Result<&SymbolFqdn, RiftError> {
+        self.symbol.fqdn.as_ref().ok_or_else(coverage_failure)
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
         self.sources.retained_bytes()
+    }
+
+    pub(super) fn same_origin(&self, other: &Self) -> bool {
+        self.sources.same_origin(&other.sources)
     }
 
     pub(super) fn same_capture(&self, other: &Self) -> bool {
@@ -210,7 +225,7 @@ impl InstalledTarget {
             revision: &revision,
         })?;
         if let Some(include_source) = include_syntax_element {
-            for (index, declaration) in self.declarations.iter().enumerate() {
+            for declaration in &self.declarations {
                 let range = &declaration.range;
                 let start = usize::try_from(range.start).map_err(|_| coverage_failure())?;
                 let end = usize::try_from(range.end).map_err(|_| coverage_failure())?;
@@ -225,8 +240,12 @@ impl InstalledTarget {
                 };
                 dataset.insert_declared_syntax_element(
                     id,
+                    &revision,
                     &SyntaxElement {
-                        declaration: Some(u64::try_from(index).map_err(|_| coverage_failure())?),
+                        facet: Some(SourceUnitSpan {
+                            unit: self.unit.clone(),
+                            range: range.clone(),
+                        }),
                         index: 0,
                         unit: self.unit.clone(),
                         language: self.symbol.language.clone(),

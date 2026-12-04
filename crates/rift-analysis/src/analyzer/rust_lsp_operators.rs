@@ -5,12 +5,12 @@ use std::sync::OnceLock;
 
 use rift_core::{FileDigest, ProjectPath, SourceRange};
 use rift_error::RiftError;
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol, StoredEdge};
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{
     EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceKind, SourceUnitId,
-    SourceUnitSpan, Symbol, SymbolId, SymbolKind, TextRange,
+    SourceUnitSpan, Symbol, SymbolKind, TextRange,
 };
 use rift_syntax::RustQuery;
 
@@ -182,6 +182,11 @@ impl PackageAnalyzer {
                 continue;
             }
             report.edges.push(StoredEdge {
+                target_facet: Some(SourceUnitSpan {
+                    unit: to.declaration.unit.clone(),
+                    range: to.declaration.range.clone(),
+                }),
+                target_revision: Some(publication.revision.clone()),
                 from: from.declaration.symbol.clone(),
                 kind: ExactKind("call".to_owned()),
                 kinds: vec![EdgeKind::Calls],
@@ -204,7 +209,7 @@ impl PackageAnalyzer {
     }
 }
 
-type EdgeKey<'a> = (&'a SymbolId, &'a SymbolId, &'a SourceUnitId, u64, u64);
+type EdgeKey<'a> = (&'a SymbolFqdn, &'a SymbolFqdn, &'a SourceUnitId, u64, u64);
 
 fn edge_key(edge: &StoredEdge) -> Option<EdgeKey<'_>> {
     let span = edge.occurrence.as_ref()?;
@@ -309,11 +314,11 @@ pub(super) fn checked_units<'a>(
         .objects
         .iter()
         .filter_map(|object| {
-            let id = object.id.as_ref()?;
-            let identity = SymbolIdentity::parse(id.as_str()).ok()?;
+            let id = object.fqdn.as_ref()?;
+            let identity = SymbolFqdn::parse(id.as_str()).ok()?;
             (object.language.name == "rust"
                 && object.kinds.contains(&SymbolKind::Callable)
-                && identity.matches_owner(&publication.owner))
+                && identity.matches_namespace(&publication.namespace))
             .then_some((id, object))
         })
         .collect::<BTreeMap<_, _>>();
@@ -442,6 +447,15 @@ pub fn combine(left: Counter, right: Counter) -> Counter {
         assert!(edge.from.as_str().ends_with("#combine"));
         assert!(edge.to.as_str().ends_with("#Counter/add"));
         assert_eq!(edge.provider, EdgeProvider::Lsp);
+        let target = publication
+            .declarations
+            .iter()
+            .find(|facet| facet.symbol == edge.to)
+            .expect("exact implementation");
+        let facet = edge.target_facet.as_ref().expect("target facet");
+        assert_eq!(facet.unit, target.unit);
+        assert_eq!(facet.range, target.range);
+        assert_eq!(edge.target_revision.as_ref(), Some(&publication.revision));
         assert_eq!(edge.kinds, [EdgeKind::Calls]);
         assert_eq!(
             edge.occurrence.as_ref().expect("authored occurrence").range,

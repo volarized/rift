@@ -5,10 +5,9 @@ use std::fs;
 use std::path::Path;
 
 use crate::workspace_client::query;
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::mcp_symbol::SymbolResult;
 use rift_protocol::query::{QueryLanguage, QueryParams};
-use rift_protocol::read::SymbolId;
 use serde_json::{Value, json};
 
 use crate::harness::{
@@ -129,7 +128,7 @@ fn search() -> TestResult<Value> {
 
 #[derive(Debug)]
 struct ProfileSymbol {
-    id: SymbolId,
+    id: SymbolFqdn,
     source: String,
 }
 
@@ -148,7 +147,7 @@ async fn symbol_read(
 ) -> TestResult<Value> {
     let id = &hit.id;
     let arguments = json!({
-        "id":id,
+        "fqdn":id,
     });
     let answer = proxied_call(client, "symbols", &arguments).await?;
     let result: SymbolResult = serde_json::from_value(answer.clone())
@@ -158,12 +157,12 @@ async fn symbol_read(
     };
     let symbol = &found.symbol;
     let declarations = &found.declarations;
-    assert_eq!(symbol.id.as_ref(), Some(id), "{answer}");
+    assert_eq!(symbol.fqdn.as_ref(), Some(id), "{answer}");
     assert_eq!(declarations.len(), 1, "{answer}");
     let syntax_elements = proxied_call(
         client,
         "facets",
-        &json!({"symbol":id, "revision":answer["revision"]}),
+        &json!({"fqdn":id, "revision":answer["revision"]}),
     )
     .await?;
     assert_eq!(
@@ -188,14 +187,12 @@ async fn named_missing_read(
     hit: &ProfileSymbol,
 ) -> TestResult {
     let found = &hit.id;
-    let identity = SymbolIdentity::parse(found.as_str())?;
+    let identity = SymbolFqdn::parse(found.as_str())?;
     let mut declarations = identity.path().declarations().to_vec();
     "beacpn".clone_into(declarations.last_mut().ok_or("symbol declaration absent")?);
-    let missing = rift_protocol::read::SymbolId::from_identity(
-        &identity.with_path(identity.path().with_declarations(declarations))?,
-    );
+    let missing = identity.with_path(&identity.path().with_declarations(declarations))?;
     for _ in 0..2 {
-        let arguments = json!({"id":missing});
+        let arguments = json!({"fqdn":missing});
         let response = within(
             "named missing symbol",
             client.call_tool(
@@ -215,7 +212,7 @@ async fn named_missing_read(
             .structured_content
             .ok_or("typed missing answer absent")?;
         let value = value["symbols"][0].clone();
-        assert_eq!(value["symbol_not_found"]["id"], missing.as_str());
+        assert_eq!(value["symbol_not_found"]["fqdn"], missing.as_str());
         let message = format!("Symbol {} not found.", missing.as_str());
         assert_eq!(value["symbol_not_found"]["message"], message);
         assert!(
@@ -223,7 +220,7 @@ async fn named_missing_read(
                 .as_array()
                 .is_some_and(|matches| matches
                     .iter()
-                    .any(|candidate| candidate["id"] == found.as_str())),
+                    .any(|candidate| candidate["fqdn"] == found.as_str())),
             "{value:#}"
         );
         let result: SymbolResult = serde_json::from_value(value)?;
@@ -253,15 +250,15 @@ async fn caller_read(
     let rows = query::rows(&answer)?;
     assert_eq!(rows.len(), 1, "{answer}");
     let caller = query::iri(&rows[0], "symbol")?;
-    let syntax_elements = proxied_call(client, "facets", &json!({"symbol":caller})).await?;
+    let syntax_elements = proxied_call(client, "facets", &json!({"fqdn":caller})).await?;
     assert_eq!(
         syntax_elements["declarations"][0]["source"]["text"],
         "pub fn caller() -> u32 {\n    beacon()\n}",
         "{syntax_elements}"
     );
     assert_eq!(
-        SymbolIdentity::parse(query::iri(&rows[0], "symbol")?)?.owner(),
-        SymbolIdentity::parse(hit.id.as_str())?.owner(),
+        SymbolFqdn::parse(query::iri(&rows[0], "symbol")?)?.namespace(),
+        SymbolFqdn::parse(hit.id.as_str())?.namespace(),
         "{answer}"
     );
     Ok(())
@@ -314,7 +311,7 @@ async fn require_profile_scope(
         hit(&scoped)?
             .id
             .as_str()
-            .starts_with("rift://symbol/local:docs/"),
+            .starts_with("rift://symbol/local:docs/~/"),
         "profile identities retain their owner: {scoped}"
     );
     require_profile_pattern(client).await?;
@@ -349,8 +346,8 @@ async fn require_profile_pattern(
     let patterned = proxied_call(client, "search", &serde_json::to_value(arguments)?).await?;
     let symbol = hit(&patterned)?;
     assert_eq!(
-        SymbolIdentity::parse(symbol.id.as_str())?.owner(),
-        &SymbolOwner::ProfileLocal {
+        SymbolFqdn::parse(symbol.id.as_str())?.namespace(),
+        SymbolNamespace::ProfileLocal {
             name: "docs".to_owned()
         }
     );
@@ -365,13 +362,13 @@ async fn require_original_profile_hit(
     owners: &mut BTreeSet<&'static str>,
 ) -> TestResult {
     let id = &hit.id;
-    let identity = SymbolIdentity::parse(id.as_str())?;
-    let expected = match identity.owner() {
-        SymbolOwner::Local => {
+    let identity = SymbolFqdn::parse(id.as_str())?;
+    let expected = match identity.namespace() {
+        SymbolNamespace::Local => {
             owners.insert("main");
             MAIN_SOURCE.trim()
         }
-        SymbolOwner::ProfileLocal { name } if name == "docs" => {
+        SymbolNamespace::ProfileLocal { name } if name == "docs" => {
             owners.insert("docs");
             DOCS_SOURCE.trim()
         }
@@ -379,7 +376,7 @@ async fn require_original_profile_hit(
     };
     assert_eq!(hit.source.as_str(), expected, "{hit:?}");
     symbol_read(client, hit).await?;
-    if matches!(identity.owner(), SymbolOwner::ProfileLocal { .. }) {
+    if matches!(identity.namespace(), SymbolNamespace::ProfileLocal { .. }) {
         named_missing_read(client, hit).await?;
     }
     Ok(())

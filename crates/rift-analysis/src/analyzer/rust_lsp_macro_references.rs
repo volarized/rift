@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, SourceRange};
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol, StoredEdge};
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{
     EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, ExtensionKey, Extensions, SourceKind,
-    SourceUnitId, SourceUnitSpan, Symbol, SymbolId, TextRange,
+    SourceUnitId, SourceUnitSpan, Symbol, TextRange,
 };
 use rift_syntax::{
     ByteRange, RustSyntaxProvider, StaticBinding, StaticBindingKind, StaticFacts, SyntaxLimits,
@@ -150,7 +150,7 @@ impl PackageAnalyzer {
                 source.unit,
                 span,
                 kind,
-                producer,
+                (producer, &publication.revision),
             ));
         }
         report
@@ -191,9 +191,9 @@ fn macro_targets<'a>(
         .objects
         .iter()
         .filter_map(|object| {
-            let identity = object.id.as_ref()?;
-            let owner = SymbolIdentity::parse(identity.as_str()).ok()?;
-            (owner.matches_owner(&publication.owner)
+            let identity = object.fqdn.as_ref()?;
+            let owner = SymbolFqdn::parse(identity.as_str()).ok()?;
+            (owner.matches_namespace(&publication.namespace)
                 && object.language.name == "rust"
                 && matches!(
                     object.kind.0.as_str(),
@@ -456,8 +456,8 @@ fn matches_written(unit: &PackageSourceUnit, range: SourceRange, name: &str) -> 
 }
 
 type EdgeKey<'a> = (
-    &'a SymbolId,
-    &'a SymbolId,
+    &'a SymbolFqdn,
+    &'a SymbolFqdn,
     &'a SourceUnitId,
     u64,
     u64,
@@ -491,7 +491,7 @@ fn edge(
     unit: &PackageSourceUnit,
     range: SourceRange,
     kind: EdgeKind,
-    producer: &FactProducer,
+    (producer, revision): (&FactProducer, &rift_protocol::revision::Revision),
 ) -> StoredEdge {
     let word = match kind {
         EdgeKind::Writes => "write",
@@ -500,6 +500,11 @@ fn edge(
         _ => "reference",
     };
     StoredEdge {
+        target_facet: Some(SourceUnitSpan {
+            unit: target.unit.clone(),
+            range: target.range.clone(),
+        }),
+        target_revision: Some(revision.clone()),
         from: source.symbol.clone(),
         to: target.symbol.clone(),
         kind: ExactKind(word.to_owned()),

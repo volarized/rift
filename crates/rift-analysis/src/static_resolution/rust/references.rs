@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::{ReferenceRole, SymbolId};
+use rift_core::ReferenceRole;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_syntax::{
     ByteRange, StaticBindingKind, StaticCall, StaticCallee, StaticRustUse, SyntaxSymbol,
@@ -13,8 +14,8 @@ use super::{
     Namespace, Namespaces, RECEIVER_DEPTH_MAX, inherent_member, is_type_binding, is_value_binding,
     path_segments,
 };
-use crate::NamespaceInput;
-use crate::analyzer::namespace::RustConfigurations;
+use crate::ModulePlacementInput;
+use crate::analyzer::module::RustConfigurations;
 use crate::static_resolution::{
     Binding, File, Index, StaticOccurrence, StaticResolution, StaticSource, Target, Work,
     admitted_facts,
@@ -28,7 +29,7 @@ pub(super) enum ReceiverOwner<'source> {
 #[derive(Default)]
 struct ImportQualifierSites {
     seen: BTreeSet<ByteRange>,
-    sources: BTreeMap<ByteRange, Option<SymbolId>>,
+    sources: BTreeMap<ByteRange, Option<SymbolFqdn>>,
 }
 
 impl<'source> Index<'source> {
@@ -36,7 +37,7 @@ impl<'source> Index<'source> {
     pub(in crate::static_resolution) fn resolve_rust_shared_sources(
         &self,
         shared: &'source [StaticSource<'source>],
-        namespace: &NamespaceInput<'_>,
+        namespace: &ModulePlacementInput<'_>,
         work: &mut Work,
         resolution: &mut StaticResolution,
     ) {
@@ -743,7 +744,7 @@ impl<'source> Index<'source> {
                 && let Some(external) =
                     self.external_type(file, reference.target, work)
                         .and_then(|target| {
-                            Self::external_occurrence(
+                            Self::external_site(
                                 file,
                                 reference.target,
                                 reference.target,
@@ -755,7 +756,7 @@ impl<'source> Index<'source> {
                 result.external.push(external);
                 continue;
             }
-            result.record(occurrence);
+            Self::record_reference(file, reference, (occurrence, false), result);
         }
         for symbol in file.document.facts.symbols() {
             if symbol.is_rust_local_binding() || symbol.is_rust_library_root() {
@@ -797,7 +798,11 @@ impl<'source> Index<'source> {
             };
             let occurrence = target
                 .and_then(|target| self.rust_import_occurrence(file, imported.range, target, work));
-            result.record(occurrence);
+            if imported.glob {
+                self.record_glob_import(file, imported, occurrence, work, result);
+            } else {
+                result.record(occurrence);
+            }
         }
     }
 
@@ -820,13 +825,13 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-    ) -> Option<rift_core::SymbolId> {
+    ) -> Option<rift_protocol::identity::SymbolFqdn> {
         let imported = file
             .facts
             .rust_uses()
             .iter()
             .find(|imported| work.charge() && imported.range == range)?;
-        let scope = crate::analyzer::namespace::rust_file_scope(file.document.source)?;
+        let scope = crate::analyzer::module::rust_file_scope(file.document.source)?;
         if imported.scope == scope {
             return file.document.placement.module().cloned();
         }

@@ -85,6 +85,10 @@ name = "docs_examples"
 path = "tests/docs_examples.rs"
 
 [[test]]
+name = "external_edges"
+path = "tests/external_edges.rs"
+
+[[test]]
 name = "live_vector_search"
 path = "tests/live_vector_search.rs"
 

@@ -12,12 +12,12 @@ fn readers(body: &str) -> Vec<String> {
     calls(&result, "main.py")
         .filter(|edge| {
             source_of(edge, &source).ends_with(".read()")
-                && target(edge) == "rift://symbol/local/python/main#Item/read"
+                && target(edge) == "rift://symbol/local/~/python/main#Item/read"
         })
         .filter_map(|edge| edge.edge_from.as_ref())
         .map(|from| {
             from.as_str()
-                .strip_prefix("rift://symbol/local/python/main#")
+                .strip_prefix("rift://symbol/local/~/python/main#")
                 .expect("declaration in the main module")
                 .to_owned()
         })
@@ -51,7 +51,7 @@ fn test_python_member_writes_to_unrelated_classes_keep_an_inherited_slot() {
             .map(|edge| target(edge).to_owned())
             .collect::<Vec<_>>()
     };
-    let base = "rift://symbol/local/python/main#Base/read";
+    let base = "rift://symbol/local/~/python/main#Base/read";
     assert_eq!(
         result(
             "def patch() -> None:\n    Other.read = len\n    other = Other()\n    other.read = len\n"
@@ -101,5 +101,5 @@ fn test_python_a_class_object_annotation_holds_the_class_itself() {
         .filter(|edge| source_of(edge, &source) == "maker.read(Item())")
         .map(|edge| target(edge).to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(targets, ["rift://symbol/local/python/main#Item/read"]);
+    assert_eq!(targets, ["rift://symbol/local/~/python/main#Item/read"]);
 }

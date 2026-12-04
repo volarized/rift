@@ -1,48 +1,53 @@
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolFqdn, SymbolNamespace};
 use rift_protocol::mcp_symbol::SymbolResult;
-use rift_protocol::read::{ReadWarning, SearchHit, SearchHitTarget, Symbol, SymbolId, TypeBinding};
+use rift_protocol::read::{ReadWarning, SearchHit, SearchHitTarget, Symbol, TypeBinding};
 
-pub(super) fn public_owner(owner: &SymbolOwner, backend: &str) -> Result<SymbolOwner, RiftError> {
+pub(super) fn public_owner(
+    owner: &SymbolNamespace,
+    backend: &str,
+) -> Result<SymbolNamespace, RiftError> {
     let owner = match owner {
-        SymbolOwner::Local => backend_owner(backend).unwrap_or(SymbolOwner::Local),
+        SymbolNamespace::Local => backend_owner(backend).unwrap_or(SymbolNamespace::Local),
         _ => owner.clone(),
     };
     owner.validate()?;
     Ok(owner)
 }
 
-/// The owner a backend key names: `cloud`, `:docs`, or `cloud:docs`.
-fn backend_owner(backend: &str) -> Option<SymbolOwner> {
+/// The owner a backend key names: `sdk`, `:docs`, or `sdk:docs`.
+fn backend_owner(backend: &str) -> Option<SymbolNamespace> {
     if ["local", "global"].contains(&backend) {
         return None;
     }
     Some(match backend.split_once(PROFILE_SEPARATOR) {
-        Some(("", name)) => SymbolOwner::ProfileLocal {
+        Some(("", name)) => SymbolNamespace::ProfileLocal {
             name: name.to_owned(),
         },
-        Some((project, name)) => SymbolOwner::NamedProfileLocal {
+        Some((project, name)) => SymbolNamespace::NamedProfileLocal {
             project: project.to_owned(),
             name: name.to_owned(),
         },
-        None => SymbolOwner::NamedLocal {
+        None => SymbolNamespace::NamedLocal {
             name: backend.to_owned(),
         },
     })
 }
 
-pub(super) fn backend_key<RegistryField>(owner: &SymbolOwner<RegistryField>) -> Option<String> {
+pub(super) fn backend_key<RegistryField>(owner: &SymbolNamespace<RegistryField>) -> Option<String> {
     match owner {
-        SymbolOwner::NamedLocal { name } => Some(name.clone()),
-        SymbolOwner::ProfileLocal { name } => Some(profile_key(name)),
-        SymbolOwner::NamedProfileLocal { project, name } => Some(extra_profile_key(project, name)),
+        SymbolNamespace::NamedLocal { name } => Some(name.clone()),
+        SymbolNamespace::ProfileLocal { name } => Some(profile_key(name)),
+        SymbolNamespace::NamedProfileLocal { project, name } => {
+            Some(extra_profile_key(project, name))
+        }
         _ => None,
     }
 }
 
 /// The backend key a project scope selects, absent for `local`, `global`, and `all`.
 pub(super) fn scope_key(scope: &rift_protocol::read::SearchScope) -> Option<String> {
-    scope.project_owner().as_ref().and_then(backend_key)
+    scope.project_namespace().as_ref().and_then(backend_key)
 }
 
 /// The backend key of a registered profile defined by the extra project `project`.
@@ -55,35 +60,34 @@ pub(super) fn profile_key(name: &str) -> String {
     format!("{PROFILE_SEPARATOR}{name}")
 }
 
-fn with_owner(identity: &SymbolIdentity, owner: SymbolOwner) -> Result<SymbolId, RiftError> {
-    let translated =
-        SymbolIdentity::new(owner, identity.language().clone(), identity.path().clone())?;
-    Ok(SymbolId::from_identity(&translated))
+fn with_owner(identity: &SymbolFqdn, owner: SymbolNamespace) -> Result<SymbolFqdn, RiftError> {
+    let translated = SymbolFqdn::new(owner, &identity.language(), &identity.path())?;
+    Ok(translated.clone())
 }
 
-pub(super) fn dispatch_id(id: &SymbolId, backend: &str) -> Result<SymbolId, RiftError> {
-    let identity = SymbolIdentity::parse(id.as_str())?;
-    if !identity.owner().is_local() || matches!(identity.owner(), SymbolOwner::Local) {
+pub(super) fn dispatch_id(id: &SymbolFqdn, backend: &str) -> Result<SymbolFqdn, RiftError> {
+    let identity = SymbolFqdn::parse(id.as_str())?;
+    if !identity.namespace().is_local() || matches!(identity.namespace(), SymbolNamespace::Local) {
         Ok(id.clone())
-    } else if backend_owner(backend).is_some_and(|owner| identity.matches_owner(&owner)) {
-        with_owner(&identity, SymbolOwner::Local)
+    } else if backend_owner(backend).is_some_and(|owner| identity.matches_namespace(&owner)) {
+        with_owner(&identity, SymbolNamespace::Local)
     } else {
         errors::server::read_invalid()
-            .field("id")
-            .violation("symbol owner does not match the accepted project")
+            .field("fqdn")
+            .violation("symbol namespace does not match the accepted project")
             .fail()
     }
 }
 
-pub(super) fn qualify_id(id: &mut SymbolId, backend: &str) -> Result<(), RiftError> {
-    let identity = SymbolIdentity::parse(id.as_str())?;
-    if matches!(identity.owner(), SymbolOwner::Local) {
-        *id = with_owner(&identity, public_owner(&SymbolOwner::Local, backend)?)?;
+pub(super) fn qualify_id(id: &mut SymbolFqdn, backend: &str) -> Result<(), RiftError> {
+    let identity = SymbolFqdn::parse(id.as_str())?;
+    if matches!(identity.namespace(), SymbolNamespace::Local) {
+        *id = with_owner(&identity, public_owner(&SymbolNamespace::Local, backend)?)?;
     }
     Ok(())
 }
 
-fn qualify_optional(id: &mut Option<SymbolId>, backend: &str) -> Result<(), RiftError> {
+fn qualify_optional(id: &mut Option<SymbolFqdn>, backend: &str) -> Result<(), RiftError> {
     if let Some(id) = id {
         qualify_id(id, backend)?;
     }
@@ -98,7 +102,7 @@ fn qualify_types(types: &mut [TypeBinding], backend: &str) -> Result<(), RiftErr
 }
 
 fn qualify_symbol(symbol: &mut Symbol, backend: &str) -> Result<(), RiftError> {
-    qualify_optional(&mut symbol.id, backend)?;
+    qualify_optional(&mut symbol.fqdn, backend)?;
     qualify_optional(&mut symbol.container, backend)?;
     qualify_types(&mut symbol.types, backend)?;
     for signature in &mut symbol.signatures {
@@ -161,7 +165,7 @@ pub(super) fn qualify_facets(
     result: &mut rift_protocol::mcp_facets::SymbolFacets,
     backend: &str,
 ) -> Result<(), RiftError> {
-    qualify_id(&mut result.symbol, backend)?;
+    qualify_id(&mut result.fqdn, backend)?;
     for declaration in &mut result.declarations {
         for edge in &mut declaration.edges {
             qualify_id(&mut edge.symbol, backend)?;
@@ -194,7 +198,7 @@ pub(super) fn qualify_symbol_edges(
     entry: &mut rift_protocol::mcp_edges::SymbolEdges,
     backend: &str,
 ) -> Result<(), RiftError> {
-    qualify_id(entry.id_mut(), backend)?;
+    qualify_id(entry.fqdn_mut(), backend)?;
     if let rift_protocol::mcp_edges::SymbolEdges::Found { edges, .. } = entry {
         for edge in edges.iter_mut() {
             qualify_id(&mut edge.symbol, backend)?;
@@ -243,14 +247,16 @@ pub(super) fn qualify_symbol_result(
             warnings,
             ..
         } => {
-            qualify_id(&mut symbol_not_found.id, backend)?;
+            qualify_id(&mut symbol_not_found.fqdn, backend)?;
             symbol_not_found.refresh_message();
             for alternative in &mut symbol_not_found.alternatives {
-                qualify_id(&mut alternative.id, backend)?;
+                qualify_id(&mut alternative.fqdn, backend)?;
             }
             qualify_warnings(warnings, backend)?;
         }
-        SymbolResult::Unavailable { id, warnings, .. } => {
+        SymbolResult::Unavailable {
+            fqdn: id, warnings, ..
+        } => {
             qualify_id(id, backend)?;
             qualify_warnings(warnings, backend)?;
         }
@@ -261,23 +267,23 @@ pub(super) fn qualify_symbol_result(
 #[cfg(test)]
 mod tests {
     use super::{
-        SymbolOwner, backend_key, backend_owner, dispatch_id, qualify_hit, qualify_id,
+        SymbolNamespace, backend_key, backend_owner, dispatch_id, qualify_hit, qualify_id,
         qualify_symbol_result, scope_key,
     };
     use rift_protocol::mcp_symbol::SymbolResult;
-    use rift_protocol::read::{SearchHit, SymbolId};
+    use rift_protocol::read::{SearchHit, SymbolFqdn};
 
     #[test]
     fn named_identity_roundtrip_preserves_escaping() -> Result<(), Box<dyn std::error::Error>> {
         let original =
-            SymbolId::parse("rift://symbol/local/typescript/@file/src/main.ts#name%2Fpart%7E2")?;
+            SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/src/main.ts#name%2Fpart~2")?;
         let mut qualified = original.clone();
-        qualify_id(&mut qualified, "cloud")?;
+        qualify_id(&mut qualified, "sdk")?;
         assert_eq!(
             qualified.as_str(),
-            "rift://symbol/local@cloud/typescript/@file/src/main.ts#name%2Fpart%7E2"
+            "rift://symbol/local@sdk/~/typescript/@file/src/main.ts#name%2Fpart~2"
         );
-        assert_eq!(dispatch_id(&qualified, "cloud")?, original);
+        assert_eq!(dispatch_id(&qualified, "sdk")?, original);
         assert!(dispatch_id(&qualified, "other").is_err());
         Ok(())
     }
@@ -285,13 +291,13 @@ mod tests {
     #[test]
     fn profile_identity_roundtrip_keeps_extra_with_same_name_distinct()
     -> Result<(), Box<dyn std::error::Error>> {
-        let original = SymbolId::parse("rift://symbol/local/rust/app#name%2Fpart%7E2")?;
+        let original = SymbolFqdn::parse("rift://symbol/local/~/rust/app#name%2Fpart~2")?;
         let mut profile = original.clone();
         let mut extra = original.clone();
         qualify_id(&mut profile, ":docs")?;
         qualify_id(&mut extra, "docs")?;
-        assert!(profile.as_str().starts_with("rift://symbol/local:docs/"));
-        assert!(extra.as_str().starts_with("rift://symbol/local@docs/"));
+        assert!(profile.as_str().starts_with("rift://symbol/local:docs/~/"));
+        assert!(extra.as_str().starts_with("rift://symbol/local@docs/~/"));
         assert_ne!(profile, extra);
         assert_eq!(dispatch_id(&profile, ":docs")?, original);
         assert_eq!(dispatch_id(&extra, "docs")?, original);
@@ -304,31 +310,31 @@ mod tests {
     #[test]
     fn extra_profile_identity_roundtrip_keeps_extra_and_root_profile_distinct()
     -> Result<(), Box<dyn std::error::Error>> {
-        let original = SymbolId::parse("rift://symbol/local/rust/app#beacon")?;
+        let original = SymbolFqdn::parse("rift://symbol/local/~/rust/app#beacon")?;
         let mut extra_profile = original.clone();
-        qualify_id(&mut extra_profile, "cloud:docs")?;
+        qualify_id(&mut extra_profile, "sdk:docs")?;
         assert_eq!(
             extra_profile.as_str(),
-            "rift://symbol/local@cloud:docs/rust/app#beacon"
+            "rift://symbol/local@sdk:docs/~/rust/app#beacon"
         );
-        assert_eq!(dispatch_id(&extra_profile, "cloud:docs")?, original);
-        for backend in ["cloud", ":docs", "cloud:api", "other:docs"] {
+        assert_eq!(dispatch_id(&extra_profile, "sdk:docs")?, original);
+        for backend in ["sdk", ":docs", "sdk:api", "other:docs"] {
             assert!(dispatch_id(&extra_profile, backend).is_err(), "{backend}");
         }
-        let owner = SymbolOwner::NamedProfileLocal {
-            project: "cloud".to_owned(),
+        let owner = SymbolNamespace::NamedProfileLocal {
+            project: "sdk".to_owned(),
             name: "docs".to_owned(),
         };
-        assert_eq!(backend_key(&owner).as_deref(), Some("cloud:docs"));
-        assert_eq!(backend_owner("cloud:docs"), Some(owner));
+        assert_eq!(backend_key(&owner).as_deref(), Some("sdk:docs"));
+        assert_eq!(backend_owner("sdk:docs"), Some(owner));
         assert_eq!(backend_owner("global"), None);
         assert_eq!(
             scope_key(&rift_protocol::read::SearchScope::NamedProfileLocal {
-                project: "cloud".to_owned(),
+                project: "sdk".to_owned(),
                 name: "docs".to_owned(),
             })
             .as_deref(),
-            Some("cloud:docs")
+            Some("sdk:docs")
         );
         assert_eq!(scope_key(&rift_protocol::read::SearchScope::All), None);
         Ok(())
@@ -338,21 +344,21 @@ mod tests {
     fn named_identity_keeps_package_runtime_and_raw_facts_unchanged()
     -> Result<(), Box<dyn std::error::Error>> {
         for value in [
-            "rift://symbol/cargo/serde/rust/serde#Serialize",
-            "rift://symbol/stdlib/rust/rust/core#Option",
+            "rift://symbol/cargo/serde/~/rust/serde#Serialize",
+            "rift://symbol/stdlib/rust/~/rust/core#Option",
         ] {
-            let mut id = SymbolId::parse(value)?;
+            let mut id = SymbolFqdn::parse(value)?;
             let original = id.clone();
-            qualify_id(&mut id, "cloud")?;
+            qualify_id(&mut id, "sdk")?;
             assert_eq!(id, original);
-            assert_eq!(dispatch_id(&id, "cloud")?, original);
+            assert_eq!(dispatch_id(&id, "sdk")?, original);
         }
         let mut hit: SearchHit = serde_json::from_value(serde_json::json!({
             "hit":{"target":"symbol","symbol":{"language":"rust","name":"raw","kind":"function"}},
             "path":"lib.rs","range":{"start":0,"end":12},"line":1,"source":"fn raw() {}"
         }))?;
         let original = hit.clone();
-        qualify_hit(&mut hit, "cloud")?;
+        qualify_hit(&mut hit, "sdk")?;
         assert_eq!(hit, original);
         Ok(())
     }
@@ -361,12 +367,12 @@ mod tests {
     fn named_projects_keep_same_local_object_distinct_without_changing_physical_source()
     -> Result<(), Box<dyn std::error::Error>> {
         let original: SearchHit = serde_json::from_value(serde_json::json!({
-            "hit":{"target":"symbol","symbol":{"id":"rift://symbol/local/rust/app#load", "language":"rust","name":"load","kind":"function"}},
+            "hit":{"target":"symbol","symbol":{"fqdn":"rift://symbol/local/~/rust/app#load", "language":"rust","name":"load","kind":"function"}},
             "path":"lib.rs","range":{"start":0,"end":12},"line":1,"source":"fn load() {}"
         }))?;
         let mut first = original.clone();
         let mut second = original.clone();
-        qualify_hit(&mut first, "cloud")?;
+        qualify_hit(&mut first, "sdk")?;
         qualify_hit(&mut second, "other")?;
         let (
             rift_protocol::read::SearchHitTarget::Symbol {
@@ -379,10 +385,10 @@ mod tests {
         else {
             return Err("symbol hits required".into());
         };
-        assert_ne!(first_symbol.id, second_symbol.id);
+        assert_ne!(first_symbol.fqdn, second_symbol.fqdn);
         assert_eq!(
-            dispatch_id(first_symbol.id.as_ref().ok_or("first ID")?, "cloud")?,
-            SymbolId::parse("rift://symbol/local/rust/app#load")?
+            dispatch_id(first_symbol.fqdn.as_ref().ok_or("first ID")?, "sdk")?,
+            SymbolFqdn::parse("rift://symbol/local/~/rust/app#load")?
         );
         assert_eq!(first.path, original.path);
         assert_eq!(second.path, original.path);
@@ -396,7 +402,7 @@ mod tests {
     #[test]
     fn named_symbol_links_change_only_typed_identities() -> Result<(), Box<dyn std::error::Error>> {
         let mut result: SymbolResult = serde_json::from_value(serde_json::json!({
-            "symbol":{"id":"rift://symbol/local/rust/app#load", "language":"rust", "name":"load", "kind":"function", "container":"rift://symbol/local/rust/app", "documentation":[{"format":"markdown","text":"rift://symbol/local/rust/app#load"}], "signatures":[{"display":"load()", "language":"rust", "links":[{"range":{"start":0,"end":4},"symbol":"rift://symbol/local/rust/app#load"}]}]},
+            "symbol":{"fqdn":"rift://symbol/local/~/rust/app#load", "language":"rust", "name":"load", "kind":"function", "container":"rift://symbol/local/~/rust/app", "documentation":[{"format":"markdown","text":"rift://symbol/local/~/rust/app#load"}], "signatures":[{"display":"load()", "language":"rust", "links":[{"range":{"start":0,"end":4},"symbol":"rift://symbol/local/~/rust/app#load"}]}]},
             "revision":"rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123","pagination":{"page":1,"pages":1,"max_results":10,"total":1}, "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
         }))?;
         let original = result.clone();
@@ -409,12 +415,12 @@ mod tests {
         let declarations = &found.declarations;
         let old_declarations = &original.declarations;
         assert_eq!(
-            symbol.id.as_ref().map(SymbolId::as_str),
-            Some("rift://symbol/local@example/rust/app#load")
+            symbol.fqdn.as_ref().map(SymbolFqdn::as_str),
+            Some("rift://symbol/local@example/~/rust/app#load")
         );
         assert_eq!(
             symbol.signatures[0].links[0].symbol.as_str(),
-            "rift://symbol/local@example/rust/app#load"
+            "rift://symbol/local@example/~/rust/app#load"
         );
         assert_eq!(symbol.documentation, old_symbol.documentation);
         assert_eq!(

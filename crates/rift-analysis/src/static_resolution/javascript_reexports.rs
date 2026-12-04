@@ -5,24 +5,24 @@ pub(super) mod directory;
 use directory::{Directory, Row};
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::{ProjectPath, ReferenceRole, SymbolId};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_core::{ProjectPath, ReferenceRole};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_syntax::{DocumentPlacement, StaticBindingKind, SyntaxExportBinding, SyntaxExportKind};
 
 use super::javascript::{ModuleMode, PackageModes, builtin_commonjs_name, js_binding};
 use super::javascript_exports::{Exports, NameIndex, ResolvedExport, literal_contents};
 use super::{File, StaticSource, Target, Work, admitted_facts};
-use crate::NamespaceInput;
-use crate::analyzer::namespace::typescript::commonjs;
-use crate::analyzer::namespace::{ExportBinding, PreparedNamespace, SelectedFile};
+use crate::ModulePlacementInput;
+use crate::analyzer::module::typescript::commonjs;
+use crate::analyzer::module::{ExportBinding, PreparedModule, SelectedFile};
 
 const WORK_PER_DECLARATION: usize = 16;
 /// The name an ECMAScript module gives its default export and a `CommonJS` module value.
 const DEFAULT_NAME: &str = "default";
 
 pub(super) fn prepare(
-    input: &NamespaceInput<'_>,
-    prepared: &mut PreparedNamespace,
+    input: &ModulePlacementInput<'_>,
+    prepared: &mut PreparedModule,
     selected: &[SelectedFile<'_>],
     placements: &[&DocumentPlacement],
     aliases_max: usize,
@@ -58,8 +58,8 @@ pub(super) fn prepare(
 }
 
 fn prepare_directory(
-    input: &NamespaceInput<'_>,
-    prepared: &mut PreparedNamespace,
+    input: &ModulePlacementInput<'_>,
+    prepared: &mut PreparedModule,
     documents: &[StaticSource<'_>],
     aliases_max: usize,
     captured: Option<super::ReexportCapture<'_>>,
@@ -133,7 +133,7 @@ fn prepare_directory(
     collect_commonjs_modules(input, &resolver, prepared, aliases_max, &mut work);
     prepared.unresolved_exports |= work.exhausted;
     let refused =
-        crate::analyzer::namespace::typescript::conflicting_export_identities(&prepared.exports);
+        crate::analyzer::module::typescript::conflicting_export_identities(&prepared.exports);
     prepared.unresolved_exports |= !refused.is_empty();
     prepared
         .exports
@@ -141,7 +141,7 @@ fn prepare_directory(
     true
 }
 
-fn append_unclaimed(prepared: &mut PreparedNamespace, mut additions: Vec<ExportBinding>) {
+fn append_unclaimed(prepared: &mut PreparedModule, mut additions: Vec<ExportBinding>) {
     // A declaration of any file, as in an ambient module, keeps its identity.
     if !additions.is_empty() {
         let candidates = additions
@@ -194,18 +194,18 @@ fn sources<'source>(
 struct CommonJsModules<'input> {
     package_name: &'input str,
     physical_paths: BTreeSet<&'input ProjectPath>,
-    module_owners: BTreeMap<SymbolId, Option<String>>,
-    alias_ids: BTreeSet<SymbolId>,
+    module_owners: BTreeMap<SymbolFqdn, Option<String>>,
+    alias_ids: BTreeSet<SymbolFqdn>,
 }
 
 impl CommonJsModules<'_> {
     fn collect_forward<'source>(
         &mut self,
-        input: &NamespaceInput<'_>,
+        input: &ModulePlacementInput<'_>,
         resolver: &Exports<'_, 'source>,
         file: &File<'source>,
         binding: &SyntaxExportBinding,
-        prepared: &mut PreparedNamespace,
+        prepared: &mut PreparedModule,
         work: &mut Work,
     ) {
         let Some((exported, module)) = commonjs_forward(resolver, file, binding, work) else {
@@ -234,9 +234,9 @@ impl CommonJsModules<'_> {
         };
         let label = format!("{}/{path}", self.package_name);
         let Some(module_identity) = identity_for(
-            input.owner(),
+            input.namespace(),
             imported.document.facts.language(),
-            rift_protocol::identity::SymbolPath::module_specifier(&label, Vec::new()),
+            &rift_protocol::identity::SymbolPath::module_specifier(&label, Vec::new()),
         ) else {
             return;
         };
@@ -285,13 +285,13 @@ impl CommonJsModules<'_> {
 }
 
 fn collect_commonjs_modules(
-    input: &NamespaceInput<'_>,
+    input: &ModulePlacementInput<'_>,
     resolver: &Exports<'_, '_>,
-    prepared: &mut PreparedNamespace,
+    prepared: &mut PreparedModule,
     aliases_max: usize,
     work: &mut Work,
 ) {
-    let SymbolOwner::Package { name, manager, .. } = input.owner() else {
+    let SymbolNamespace::Package { name, manager, .. } = input.namespace() else {
         return;
     };
     if manager != "npm" || prepared.commonjs_modules.is_empty() {
@@ -305,7 +305,7 @@ fn collect_commonjs_modules(
         physical_paths.insert(source.path());
     }
     let root_files = std::mem::take(&mut prepared.commonjs_modules);
-    let mut module_owners = BTreeMap::<SymbolId, Option<String>>::new();
+    let mut module_owners = BTreeMap::<SymbolFqdn, Option<String>>::new();
     for (path, anchors) in &prepared.anchors {
         if !work.charge() {
             return;
@@ -516,7 +516,7 @@ fn files<'source>(
 fn collect<'source>(
     resolver: &Exports<'_, 'source>,
     file: &File<'source>,
-    prepared: &mut PreparedNamespace,
+    prepared: &mut PreparedModule,
     additions: &mut Vec<ExportBinding>,
     aliases_max: usize,
     work: &mut Work,
@@ -707,7 +707,7 @@ fn own_export<'source>(
         .or_else(|| resolver.resolve_file(file, name, ModuleMode::Esm, ReferenceRole::Read, work))
 }
 
-fn module_id(file: &StaticSource<'_>, prepared: &PreparedNamespace) -> Option<SymbolId> {
+fn module_id(file: &StaticSource<'_>, prepared: &PreparedModule) -> Option<SymbolFqdn> {
     prepared.anchors.get(file.path.as_str())?.get(".").cloned()
 }
 
@@ -716,22 +716,20 @@ fn placed(
     binding: &SyntaxExportBinding,
     name: &str,
     resolved: ResolvedExport<'_>,
-    prepared: &PreparedNamespace,
+    prepared: &PreparedModule,
 ) -> Option<ExportBinding> {
     let identity = export_identity(file, name, prepared)?;
     placed_target(file, binding, name, identity, resolved, prepared)
 }
 
-fn export_identity(file: &File<'_>, name: &str, prepared: &PreparedNamespace) -> Option<SymbolId> {
+fn export_identity(file: &File<'_>, name: &str, prepared: &PreparedModule) -> Option<SymbolFqdn> {
     if !rift_core::is_portable_name(name) {
         return None;
     }
     let source = module_id(file.document, prepared)?;
-    let source = SymbolIdentity::parse(source.as_str()).ok()?;
     let identity = source
-        .with_path(source.path().clone().child(name.to_owned()))
+        .with_path(&source.path().child(name.to_owned()))
         .ok()?;
-    let identity = SymbolId::new(identity.wire_identity()).ok()?;
     if prepared
         .anchors
         .get(file.document.path.as_str())?
@@ -744,23 +742,22 @@ fn export_identity(file: &File<'_>, name: &str, prepared: &PreparedNamespace) ->
 }
 
 fn identity_for(
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
     language: &rift_protocol::read::Language,
-    path: rift_protocol::identity::SymbolPath,
-) -> Option<SymbolId> {
-    let identity = SymbolIdentity::new(owner.clone(), language.clone(), path).ok()?;
-    SymbolId::new(identity.wire_identity()).ok()
+    path: &rift_protocol::identity::SymbolPath,
+) -> Option<SymbolFqdn> {
+    SymbolFqdn::new(owner.clone(), language, path).ok()
 }
 
 fn placed_target(
     file: &File<'_>,
     binding: &SyntaxExportBinding,
     name: &str,
-    identity: SymbolId,
+    identity: SymbolFqdn,
     resolved: ResolvedExport<'_>,
-    prepared: &PreparedNamespace,
+    prepared: &PreparedModule,
 ) -> Option<ExportBinding> {
-    let (target_file, target, target_qualified_name) = match resolved {
+    let (target_file, target, target_qualified_name, target_range) = match resolved {
         ResolvedExport::Declaration {
             target,
             member: None,
@@ -772,8 +769,11 @@ fn placed_target(
                 .get(&target.symbol.qualified_name)?
                 .clone(),
             target.symbol.qualified_name.clone(),
+            Some(target.symbol.item_range),
         ),
-        ResolvedExport::Module(target) => (target, module_id(target, prepared)?, ".".to_owned()),
+        ResolvedExport::Module(target) => {
+            (target, module_id(target, prepared)?, ".".to_owned(), None)
+        }
         ResolvedExport::Declaration { .. } => return None,
     };
     Some(ExportBinding {
@@ -783,6 +783,7 @@ fn placed_target(
         target,
         target_path: target_file.path.as_str().to_owned(),
         target_qualified_name,
+        target_range,
         name: name.to_owned(),
         qualified_name: name.to_owned(),
     })
@@ -801,8 +802,8 @@ mod preparation_tests {
             .export_bindings()
             .expect("export bindings");
         assert!(!bindings.is_empty() && local_bindings(local));
-        let namespace = NamespaceInput::project(
-            &SymbolOwner::Local,
+        let namespace = ModulePlacementInput::project(
+            &SymbolNamespace::Local,
             local.document.facts.language(),
             &[],
             &[],
@@ -823,7 +824,7 @@ mod preparation_tests {
             commonjs_source(&resolver, local.document, local.facts, &mut actual);
             charge_local_bindings(local.document, &mut actual);
             let mut expected = Work::new(limit);
-            let mut prepared = PreparedNamespace::default();
+            let mut prepared = PreparedModule::default();
             let mut additions = Vec::new();
             collect(
                 &resolver,

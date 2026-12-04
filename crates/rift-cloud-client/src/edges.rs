@@ -7,7 +7,7 @@ use rift_protocol::edge_read::{
     EdgeBounds, EdgeFeature, EdgeGroup, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult,
     EdgeSelection,
 };
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::ReadWarning;
 
 use crate::{GlobalClient, contract, failure, response};
@@ -148,7 +148,7 @@ impl GlobalClient {
         let capabilities = self.capabilities().await?;
         let bounds =
             self.edge_bounds(&capabilities, request.edges.direction, &request.edges.kinds)?;
-        if !count_within(request.edges.id.as_slice().len(), bounds.max_ids)
+        if !count_within(request.edges.fqdn.as_slice().len(), bounds.max_ids)
             || !count_within(request.edges.kinds.len(), bounds.max_kinds)
         {
             return Err(failure::request_invalid(
@@ -334,7 +334,7 @@ fn admit_page_bytes(page: &EdgeSearchPage, bytes: &mut u64, maximum: u64) -> Res
 
 fn validate_request(request: &EdgeSearchRequest, config: &crate::Config) -> Result<(), RiftError> {
     let selection = &request.edges;
-    if selection.id.as_slice().len() > config.max_ids
+    if selection.fqdn.as_slice().len() > config.max_ids
         || selection.kinds.len() > config.max_kinds
         || (request.packages.is_empty() && request.runtimes.is_empty() && request.view.is_none())
         || request
@@ -362,23 +362,15 @@ fn validate_request(request: &EdgeSearchRequest, config: &crate::Config) -> Resu
             "kinds must be distinct",
         ));
     }
-    for seed in &selection.id {
-        let identity = SymbolIdentity::parse(seed.as_str()).map_err(|source| {
-            failure::request_invalid_source(
-                "edge_page",
-                "edges.id",
-                "subject must be a canonical symbol identity",
-                source,
-            )
-        })?;
+    for seed in &selection.fqdn {
         if !matches!(
-            identity.owner(),
-            rift_protocol::identity::SymbolOwner::Package { .. }
-                | rift_protocol::identity::SymbolOwner::Runtime { .. }
+            seed.namespace(),
+            rift_protocol::identity::SymbolNamespace::Package { .. }
+                | rift_protocol::identity::SymbolNamespace::Runtime { .. }
         ) {
             return Err(failure::request_invalid(
                 "edge_page",
-                "edges.id",
+                "edges.fqdn",
                 "subject must have package or runtime ownership",
             ));
         }
@@ -389,7 +381,7 @@ fn validate_request(request: &EdgeSearchRequest, config: &crate::Config) -> Resu
 fn validate_runtimes(request: &EdgeSearchRequest) -> Result<(), RiftError> {
     let mut runtimes = HashSet::new();
     for runtime in &request.runtimes {
-        runtime.owner()?;
+        runtime.namespace()?;
         if !runtimes.insert(&runtime.runtime) {
             return Err(failure::request_invalid(
                 "edge_page",
@@ -404,7 +396,7 @@ fn validate_runtimes(request: &EdgeSearchRequest) -> Result<(), RiftError> {
 fn validate_packages(request: &EdgeSearchRequest) -> Result<(), RiftError> {
     let mut packages = HashSet::new();
     for package in &request.packages {
-        let owner = package.owner()?;
+        let owner = package.namespace()?;
         for (value, maximum) in [
             (&package.manager, crate::PACKAGE_MANAGER_CHARS_MAX),
             (&package.registry, crate::PACKAGE_REGISTRY_CHARS_MAX),
@@ -436,7 +428,7 @@ fn validate_page(
     limit: i64,
     bounds: &EdgeBounds,
 ) -> Result<(), RiftError> {
-    if page.groups.len() != request.edges.id.as_slice().len()
+    if page.groups.len() != request.edges.fqdn.as_slice().len()
         || page.analyzer_revision.is_empty()
         || page.analyzer_revision.len() > crate::LABEL_CHARS_MAX
         || page.corpus_revision.is_empty()
@@ -458,7 +450,7 @@ fn validate_page(
         return Err(invalid("edge page reports incomplete coverage"));
     }
     let count = page_record_ids(page)?.len();
-    for (seed, group) in request.edges.id.iter().zip(&page.groups) {
+    for (seed, group) in request.edges.fqdn.iter().zip(&page.groups) {
         if seed != &group.seed {
             return Err(invalid(
                 "edge page omitted or reordered a requested subject",
@@ -507,9 +499,9 @@ fn validate_group(
     let seed = &group.seed;
     for record in &group.occurrences {
         let occurrence = &record.occurrence;
-        SymbolIdentity::parse(occurrence.target.as_str())?;
+        SymbolFqdn::parse(occurrence.target.as_str())?;
         if let Some(enclosing) = &occurrence.enclosing {
-            SymbolIdentity::parse(enclosing.as_str())?;
+            SymbolFqdn::parse(enclosing.as_str())?;
         }
         rift_core::SourceUnitId::parse(occurrence.source.unit.as_str())?;
         let matches = match selection.direction {
@@ -519,6 +511,7 @@ fn validate_group(
             }
         };
         if !matches
+            || !occurrence.has_valid_target_evidence()
             || occurrence.source.range.start > occurrence.source.range.end
             || occurrence.source.range.end > 9_007_199_254_740_991
             || (!selection.kinds.is_empty() && !selection.kinds.contains(&occurrence.kind))
@@ -539,15 +532,16 @@ fn validate_group(
                 "edge providers differ from the requested projection",
             ));
         }
-        SymbolIdentity::parse(edge.from.as_str())
+        SymbolFqdn::parse(edge.from.as_str())
             .map_err(|_| invalid("edge endpoint is not canonical"))?;
-        SymbolIdentity::parse(edge.to.as_str())
+        SymbolFqdn::parse(edge.to.as_str())
             .map_err(|_| invalid("edge endpoint is not canonical"))?;
         let matches = match selection.direction {
             rift_protocol::read::TraversalDirection::In => &edge.to == seed,
             rift_protocol::read::TraversalDirection::Out => &edge.from == seed,
         };
         if !matches
+            || !edge.has_valid_target_evidence()
             || edge.kinds.is_empty()
             || (!selection.kinds.is_empty()
                 && !edge.kinds.iter().any(|kind| selection.kinds.contains(kind)))

@@ -361,7 +361,7 @@ fn an_extensionless_nested_main_can_use_its_observed_outer_index() {
         name: "beacon".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("npm owner");
+    let owner = package.namespace().expect("npm owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,
@@ -455,7 +455,7 @@ fn an_explicit_nested_main_does_not_fall_through_an_unavailable_runtime_file() {
         name: "beacon".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("npm owner");
+    let owner = package.namespace().expect("npm owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,

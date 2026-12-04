@@ -51,6 +51,9 @@ pub(super) fn cargo_context(
         answer.inputs.push(manifest.clone());
         match read_manifest(request.root, manifest, inputs) {
             Ok(Some(document)) => {
+                if let Some(ManifestPackage::Named { name }) = &document.package {
+                    answer.declare_package_namespace(CARGO_MANAGER, name);
+                }
                 parsed.push((manifest_directory_path(request.root, manifest), document));
             }
             Ok(None) => {}
@@ -208,7 +211,7 @@ fn registry_package(
                 name: package.name.clone(),
                 version: package.version.clone(),
             };
-            identity.owner().ok()?;
+            identity.namespace().ok()?;
             Some((identity, format!("{}-{}", package.name, package.version)))
         })
         .flatten()
@@ -323,6 +326,7 @@ fn source_availability(
 /// does not evaluate.
 #[derive(Deserialize)]
 struct Manifest {
+    package: Option<ManifestPackage>,
     #[serde(default)]
     dependencies: BTreeMap<String, Dependency>,
     #[serde(default, rename = "dev-dependencies")]
@@ -330,6 +334,14 @@ struct Manifest {
     #[serde(default, rename = "build-dependencies")]
     build_dependencies: BTreeMap<String, Dependency>,
     workspace: Option<ManifestWorkspace>,
+}
+
+/// The package name declared by this Cargo manifest.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ManifestPackage {
+    Named { name: String },
+    Unnamed(serde::de::IgnoredAny),
 }
 
 /// The `[workspace]` table, the one key this pass reads.

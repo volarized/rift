@@ -4,7 +4,7 @@ use oxrdf::vocab::rdf;
 use spargebra::algebra::PropertyPathExpression;
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 
-use super::{GraphQuery, VOCABULARY_NAMESPACE};
+use super::{GraphQuery, VOCABULARY_NAMESPACE, VocabularyProperty};
 
 /// Physical occurrences and their additional evidence required by a query.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -55,6 +55,76 @@ pub struct SemanticEdges {
     pub relations: bool,
     /// The query can inspect original edge records and their analysis.
     pub metadata: bool,
+    /// Metadata predicates selected for reified ambiguous edges.
+    pub reification: EdgeReification,
+}
+
+/// Metadata predicates a query can inspect on an RDF reifier.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EdgeReification(u16);
+
+impl EdgeReification {
+    /// Whether the query asks for no reified metadata.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(super) const fn includes(self, property: VocabularyProperty) -> bool {
+        self.0 & Self::bit(property) != 0
+    }
+
+    pub(super) fn include(&mut self, name: &str) -> bool {
+        use VocabularyProperty as Property;
+        let property = match name {
+            "targetFacet" => Property::TargetFacet,
+            "targetRevision" => Property::TargetRevision,
+            "validFrom" => Property::ValidFrom,
+            "validTo" => Property::ValidTo,
+            "occurrence" => Property::Occurrence,
+            "derivation" => Property::Derivation,
+            "provider" => Property::Provider,
+            "confidence" => Property::Confidence,
+            _ => return false,
+        };
+        self.0 |= Self::bit(property);
+        true
+    }
+
+    pub(super) const fn with_reified_context(self, has_reifier: bool) -> Self {
+        use VocabularyProperty as Property;
+        let unambiguous = Self::bit(Property::TargetFacet)
+            | Self::bit(Property::TargetRevision)
+            | Self::bit(Property::ValidFrom)
+            | Self::bit(Property::ValidTo);
+        if has_reifier {
+            self
+        } else {
+            Self(self.0 & unambiguous)
+        }
+    }
+
+    pub(super) fn establishes_reified_context(name: &str) -> bool {
+        matches!(
+            name,
+            "targetFacet" | "targetRevision" | "validFrom" | "validTo"
+        )
+    }
+
+    const fn bit(property: VocabularyProperty) -> u16 {
+        use VocabularyProperty as Property;
+        match property {
+            Property::TargetFacet => 1 << 0,
+            Property::TargetRevision => 1 << 1,
+            Property::ValidFrom => 1 << 2,
+            Property::ValidTo => 1 << 3,
+            Property::Occurrence => 1 << 4,
+            Property::Derivation => 1 << 5,
+            Property::Provider => 1 << 6,
+            Property::Confidence => 1 << 7,
+            _ => 0,
+        }
+    }
 }
 
 /// The semantic and physical facts needed from a complete selected domain.
@@ -81,10 +151,12 @@ impl GraphQuery {
             .semantics
             .map(|mut requirements| {
                 requirements.complete_adjacency = self.admission().embedded_patterns > 0;
+                requirements.edges.reification = self.edge_reification();
                 requirements
             })
             .filter(|requirements| {
                 requirements.edges.relations
+                    || !requirements.edges.reification.is_empty()
                     || requirements.adjacency.calls
                     || requirements.adjacency.references
                     || requirements.occurrences.is_some()
@@ -93,39 +165,44 @@ impl GraphQuery {
 }
 
 impl SemanticInventory {
-    pub(super) fn include_patterns(&mut self, patterns: &[TriplePattern]) -> Option<()> {
+    pub(super) fn include_patterns(
+        &mut self,
+        patterns: &[TriplePattern],
+        needs_reifier: &mut bool,
+    ) -> Option<()> {
         for pattern in patterns {
             let NamedNodePattern::NamedNode(predicate) = &pattern.predicate else {
                 return None;
             };
             let subject = &pattern.subject;
             let name = predicate.as_str().strip_prefix(VOCABULARY_NAMESPACE);
-            match name {
-                Some("name" | "revision") => self.symbols = true,
-                Some("provider" | "from" | "to" | "kinds" | "derivation")
-                    if edge(patterns, subject) =>
+            if *predicate == rdf::REIFIES {
+                self.edges.relations = true;
+                if let TermPattern::Triple(reified) = &pattern.object
+                    && let Some(relation) = property(reified)
                 {
+                    self.include_relation(relation);
+                }
+                continue;
+            }
+            if name.is_some_and(|name| self.include_relation(name)) {
+                continue;
+            }
+            match name {
+                Some("packageNamespace") => {}
+                None if class(pattern) == Some("Namespace") => {}
+                Some("name" | "revision") => self.symbols = true,
+                Some(
+                    "provider" | "from" | "to" | "kinds" | "derivation" | "confidence"
+                    | "occurrence",
+                ) if edge(patterns, subject) => {
                     self.edges.metadata = true;
                 }
                 None if class(pattern) == Some("Edge") => self.edges.metadata = true,
-                Some("calls") => self.adjacency.calls = true,
-                Some("references") => self.adjacency.references = true,
-                Some("hasType") => {
+                Some(name) if self.edges.reification.include(name) => {
+                    *needs_reifier |= !EdgeReification::establishes_reified_context(name);
                     self.edges.relations = true;
-                    self.adjacency.type_uses = true;
                 }
-                Some("extends") => {
-                    self.edges.relations = true;
-                    self.adjacency.heritage.extends = true;
-                }
-                Some("implements") => {
-                    self.edges.relations = true;
-                    self.adjacency.heritage.implements = true;
-                }
-                Some(
-                    "imports" | "aliases" | "declares" | "contains" | "overrides" | "reads"
-                    | "writes",
-                ) => self.edges.relations = true,
                 Some("usages") => {
                     self.occurrences.get_or_insert_default();
                 }
@@ -150,6 +227,7 @@ impl SemanticInventory {
                 {
                     self.occurrences.get_or_insert_default();
                 }
+                Some("start" | "end" | "unit") => *needs_reifier = true,
                 None if class(pattern) == Some("Symbol") => self.symbols = true,
                 None if class(pattern) == Some("Occurrence") => {
                     self.occurrences.get_or_insert_default();
@@ -160,30 +238,38 @@ impl SemanticInventory {
         Some(())
     }
 
+    fn include_relation(&mut self, name: &str) -> bool {
+        match name {
+            "calls" => self.adjacency.calls = true,
+            "references" => self.adjacency.references = true,
+            "hasType" => {
+                self.edges.relations = true;
+                self.adjacency.type_uses = true;
+            }
+            "extends" => {
+                self.edges.relations = true;
+                self.adjacency.heritage.extends = true;
+            }
+            "implements" => {
+                self.edges.relations = true;
+                self.adjacency.heritage.implements = true;
+            }
+            "imports" | "aliases" | "declares" | "contains" | "overrides" | "reads" | "writes" => {
+                self.edges.relations = true;
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub(super) fn include_path(&mut self, path: &PropertyPathExpression) -> Option<()> {
         let mut pending = vec![path];
         while let Some(path) = pending.pop() {
             match path {
                 PropertyPathExpression::Link(predicate) => {
                     match predicate.as_str().strip_prefix(VOCABULARY_NAMESPACE) {
-                        Some("calls") => self.adjacency.calls = true,
-                        Some("references") => self.adjacency.references = true,
-                        Some("hasType") => {
-                            self.edges.relations = true;
-                            self.adjacency.type_uses = true;
-                        }
-                        Some("extends") => {
-                            self.edges.relations = true;
-                            self.adjacency.heritage.extends = true;
-                        }
-                        Some("implements") => {
-                            self.edges.relations = true;
-                            self.adjacency.heritage.implements = true;
-                        }
-                        Some(
-                            "imports" | "aliases" | "declares" | "contains" | "overrides" | "reads"
-                            | "writes",
-                        ) => self.edges.relations = true,
+                        Some("packageNamespace") => {}
+                        Some(name) if self.include_relation(name) => {}
                         Some("usages") => {
                             self.occurrences.get_or_insert_default();
                         }

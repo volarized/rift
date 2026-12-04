@@ -3,14 +3,14 @@ use serde_json::{Value, json};
 
 use super::{decode_package_publication, encode_package_publication, record_digest};
 
-const UNIT: &str = "rift://source/pypi/pypi.org/demo/demo/__init__.py";
-const OTHER_UNIT: &str = "rift://source/pypi/pypi.org/demo/demo/other.py";
-const MODULE: &str = "rift://symbol/pypi/demo/python/demo";
-const LEAF: &str = "rift://symbol/pypi/demo/python/demo#leaf";
-const INNER: &str = "rift://symbol/pypi/demo/python/demo/inner";
-const INNER_ITEM: &str = "rift://symbol/pypi/demo/python/demo/inner#item";
-const OTHER: &str = "rift://symbol/pypi/demo/python/other#helper";
-const EXTERNAL: &str = "rift://symbol/stdlib/cpython/python/builtins#len";
+const UNIT: &str = "rift://source/pypi/demo/~/demo/__init__.py";
+const OTHER_UNIT: &str = "rift://source/pypi/demo/~/demo/other.py";
+const MODULE: &str = "rift://symbol/pypi/demo/~/python/demo";
+const LEAF: &str = "rift://symbol/pypi/demo/~/python/demo#leaf";
+const INNER: &str = "rift://symbol/pypi/demo/~/python/demo/inner";
+const INNER_ITEM: &str = "rift://symbol/pypi/demo/~/python/demo/inner#item";
+const OTHER: &str = "rift://symbol/pypi/demo/~/python/other#helper";
+const EXTERNAL: &str = "rift://symbol/stdlib/cpython/~/python/builtins#len";
 const SOURCE: &str = "def leaf():\n    return len(())\n";
 const OTHER_SOURCE: &str = "def helper():\n    return 0\n";
 
@@ -37,18 +37,18 @@ fn publication() -> PackagePublication {
     let call = SOURCE.find("len").expect("call occurrence");
     let mut publication = serde_json::from_value(json!({
         "format_revision": PACKAGE_PUBLICATION_FORMAT_REVISION,
-        "identity_format": rift_protocol::identity::SYMBOL_IDENTITY_FORMAT_REVISION,
-        "analyzer_revision": "00000000", "owner": owner, "source_digest": "00000000",
-        "revision": "rift://revision/pypi/pypi.org/demo@1.0.0",
+        "identity_format": rift_protocol::identity::SYMBOL_FQDN_FORMAT_REVISION,
+        "analyzer_revision": "00000000", "namespace": owner, "source_digest": "00000000",
+        "revision": "rift://revision/pypi/demo@1.0.0",
         "units": [{
             "unit": UNIT, "path": "demo/__init__.py", "language": "python",
             "content_digest": "00000000", "source": SOURCE, "source_complete": true,
             "digest": "00000000"
         }],
         "objects": [
-            {"id": MODULE, "name": "demo", "language": "python", "kind": "module",
+            {"fqdn": MODULE, "name": "demo", "language": "python", "kind": "module",
              "kinds": ["module"], "origin": authored},
-            {"id": LEAF, "name": "leaf", "language": "python", "kind": "function",
+            {"fqdn": LEAF, "name": "leaf", "language": "python", "kind": "function",
              "kinds": ["callable"], "container": MODULE}
         ],
         "declarations": [
@@ -67,7 +67,7 @@ fn publication() -> PackagePublication {
         }],
         "documents": [{
             "identity": UNIT, "kind": "file", "unit": UNIT, "language": "python",
-            "owner": owner, "content_digest": "00000000", "name": "__init__.py",
+            "namespace": owner, "content_digest": "00000000", "name": "__init__.py",
             "file_content": SOURCE, "digest": "00000000"
         }],
         "documentation": {
@@ -267,7 +267,7 @@ fn package_records_preserve_explicit_cuts_and_unit_origin() {
 #[test]
 fn package_records_preserve_a_foreign_or_custom_unit_identity() {
     for id in [
-        "rift://source/pypi/pypi.org/companion/demo/__init__.py",
+        "rift://source/pypi/companion/~/demo/__init__.py",
         "rift://source/external/demo/__init__.py",
     ] {
         let mut expected = publication();
@@ -379,7 +379,7 @@ fn package_records_refuse_rows_their_unit_cannot_restore() {
     let refused: [fn(&mut Value); 6] = [
         |unit| unit["declarations"][1]["symbol"] = json!(".x"),
         |unit| unit["base"] = json!(MODULE),
-        |unit| unit["base"] = json!("rift://symbol/pypi/other/python/other"),
+        |unit| unit["base"] = json!("rift://symbol/pypi/other/~/python/other"),
         |unit| unit["documents"][0]["file_content_from_unit"] = json!(false),
         |unit| unit["declarations"][0]["unit"] = json!(UNIT),
         |unit| unit["unit"] = json!(UNIT),
@@ -406,9 +406,34 @@ fn package_records_refuse_rows_their_unit_cannot_restore() {
 
 #[test]
 fn package_records_keep_unit_bytes_across_release_only_changes() {
-    let original = publication();
+    let mut original = publication();
+    let target_facet = rift_protocol::read::SourceUnitSpan {
+        unit: original.units[0].unit.clone(),
+        range: original.declarations[1].range.clone(),
+    };
+    let mut own_edge = edge(LEAF, Some((UNIT, 0)));
+    own_edge.target_facet = Some(target_facet.clone());
+    own_edge.target_revision = Some(original.revision.clone());
+    original.edges.push(own_edge);
+    let foreign = rift_protocol::revision::Revision::parse("rift://revision/stdlib/cpython@3.12.0")
+        .expect("foreign runtime release");
+    original.edges[0].target_revision = Some(foreign.clone());
+    original
+        .edges
+        .sort_by(rift_protocol::index::StoredEdge::stored_order);
+    original
+        .occurrences
+        .push(rift_protocol::index::PackageOccurrence {
+            symbol: original.declarations[1].symbol.clone(),
+            unit: original.units[0].unit.clone(),
+            range: rift_protocol::read::TextRange { start: 0, end: 3 },
+            target_facet: Some(target_facet),
+            target_revision: Some(original.revision.clone()),
+            producer: None,
+        });
+
     let mut next = original.clone();
-    next.revision = rift_protocol::revision::Revision::release(&next.owner, "2.0.0")
+    next.revision = rift_protocol::revision::Revision::release(&next.namespace, "2.0.0")
         .expect("next package release");
     for origin in next
         .declarations
@@ -420,15 +445,34 @@ fn package_records_keep_unit_bytes_across_release_only_changes() {
             package.version = "2.0.0".into();
         }
     }
+    for edge in &mut next.edges {
+        if edge.target_revision.as_ref() == Some(&original.revision) {
+            edge.target_revision = Some(next.revision.clone());
+        }
+    }
+    next.occurrences[0].target_revision = Some(next.revision.clone());
     refresh_digests(&mut next);
     assert_ne!(original.declarations[0].digest, next.declarations[0].digest);
     let encode = |publication: &PackagePublication| {
-        compact(&encode_package_publication(publication).expect("encode fixture release"))
+        let bytes = encode_package_publication(publication).expect("encode fixture release");
+        let decoded =
+            decode_package_publication(bytes.as_bytes()).expect("restore target precision");
+        assert_eq!(&decoded, publication);
+        compact(&bytes)
     };
     let left = encode(&original);
     let right = encode(&next);
     assert_ne!(left["header"]["revision"], right["header"]["revision"]);
     assert_eq!(left["records"]["units"], right["records"]["units"]);
+    let unit = &right["records"]["units"][0];
+    assert_eq!(unit["occurrences"][0]["target_revision"], "publication");
+    assert!(
+        unit["edges"]
+            .as_array()
+            .expect("edges")
+            .iter()
+            .any(|edge| { edge["target_revision"] == foreign.to_string() })
+    );
 }
 
 #[test]
@@ -447,7 +491,7 @@ fn package_records_conform_to_the_publication_schema() {
         ("/records/units/0/declarations/0/symbol", json!(".x")),
         (
             "/records/units/0/base",
-            json!("rift://symbol/pypi/demo/python/demo"),
+            json!("rift://symbol/pypi/demo/~/python/demo"),
         ),
         (
             "/records/units/0/documents/0/file_content_from_unit",
@@ -457,6 +501,21 @@ fn package_records_conform_to_the_publication_schema() {
         let mut bad = frame.clone();
         *bad.pointer_mut(path).expect(path) = value;
         assert!(!validator.is_valid(&bad), "{path}");
+    }
+    for path in ["/header", "/records/units/0/documents/0"] {
+        let mut bad = frame.clone();
+        let record = bad
+            .pointer_mut(path)
+            .and_then(Value::as_object_mut)
+            .expect(path);
+        let namespace = record.remove("namespace").expect("current namespace field");
+        record.insert("owner".to_owned(), namespace);
+        assert!(!validator.is_valid(&bad), "{path}");
+        let bytes = rift_protocol::canonical::canonical_json(&bad).expect("encode obsolete field");
+        assert!(
+            decode_package_publication(bytes.as_bytes()).is_err(),
+            "{path}"
+        );
     }
 }
 

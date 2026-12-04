@@ -18,6 +18,8 @@ pub enum VocabularyClass {
     Edge,
     /// A logical, timeless unit of code.
     Symbol,
+    /// A source namespace, including a project or a package.
+    Namespace,
     /// A physical part of a symbol, addressed by its content.
     SyntaxElement,
     /// One physical usage of a symbol.
@@ -40,25 +42,39 @@ pub enum VocabularyProperty {
     From,
     /// The symbol an edge points at.
     To,
+    /// The physical occurrence that supplies an edge.
+    Occurrence,
+    /// The physical facet an edge targets.
+    TargetFacet,
+    /// The revision an edge targets.
+    TargetRevision,
+    /// The first revision at which the edge holds.
+    ValidFrom,
+    /// The revision at which the edge stops holding.
+    ValidTo,
+    /// How an analysis established the edge.
+    Derivation,
+    /// The likelihood of a heuristic edge.
+    Confidence,
     /// The name of a symbol, as written in source.
     Name,
-    /// The selected revision of a symbol.
+    /// The selected revision of a symbol or facet.
     Revision,
     /// The declaration, syntax, occurrence, or edge kind.
     Kind,
     /// The language identity segment.
     Language,
-    /// The symbol whose declaration holds a syntax element.
+    /// The symbol that holds a syntax element or occurrence.
     Of,
-    /// The position of a syntax element's declaration among its symbol's declarations.
-    Declaration,
-    /// The preorder position of a syntax element in its declaration or source unit.
+    /// The facet holding a syntax element.
+    Facet,
+    /// The preorder position of a syntax element in its facet or source unit.
     Index,
     /// The syntax element enclosing a syntax element.
     Parent,
     /// The place a syntax element is written.
     Range,
-    /// The source unit a range lies in, or that holds a syntax element outside every declaration.
+    /// The source unit that holds a range, facet, or syntax element outside a facet.
     Unit,
     /// The first byte of a range.
     Start,
@@ -102,10 +118,12 @@ pub enum VocabularyProperty {
     RenamedFrom,
     /// A symbol changed in the same commits as a symbol.
     CoChanges,
-    /// The commits a reified `coChanges` statement counts.
+    /// The commits counted by a reified `coChanges` triple.
     CommitCount,
     /// A revision depends on a revision.
     Uses,
+    /// The package namespace declared by a workspace manifest.
+    PackageNamespace,
 }
 
 /// A resource a vocabulary property connects.
@@ -115,8 +133,8 @@ pub enum VocabularyResource {
     Class(VocabularyClass),
     /// The blank node a syntax element's `range` names.
     Range,
-    /// An `rdf:Statement` blank node reifying one `coChanges` triple.
-    Statement,
+    /// A blank node linked to a triple term by `rdf:reifies`.
+    Reifier,
 }
 
 /// The value a vocabulary property points at.
@@ -130,6 +148,8 @@ pub enum VocabularyValue {
     String,
     /// An `xsd:integer` literal.
     Integer,
+    /// An `xsd:double` literal.
+    Double,
 }
 
 /// One row of the property table.
@@ -145,6 +165,7 @@ pub struct PropertyDefinition {
 
 const EDGE: VocabularyResource = VocabularyResource::Class(VocabularyClass::Edge);
 const SYMBOL: VocabularyResource = VocabularyResource::Class(VocabularyClass::Symbol);
+const NAMESPACE: VocabularyResource = VocabularyResource::Class(VocabularyClass::Namespace);
 const SYNTAX_ELEMENT: VocabularyResource =
     VocabularyResource::Class(VocabularyClass::SyntaxElement);
 const OCCURRENCE: VocabularyResource = VocabularyResource::Class(VocabularyClass::Occurrence);
@@ -165,16 +186,19 @@ impl VocabularyClass {
         match self {
             Self::Edge => "One directed edge between symbols, with its provider and derivation.",
             Self::Symbol => {
-                "A logical, timeless unit of code: `rift://symbol/<owner>/<language>/<qualified path>`. Several declarations of one path are several facets of one symbol."
+                "A logical, timeless unit of code: `rift://symbol/<namespace>/~/<language>/<module>[#<fragment>]`. Several declarations of one path are several facets of one symbol."
+            }
+            Self::Namespace => {
+                "A source namespace, such as `rift://namespace/local` or `rift://namespace/npm/@types/node`."
             }
             Self::SyntaxElement => {
-                "A syntax element, written as a blank node: inside a declaration it carries `of`, `declaration` and `index`, outside every declaration `unit` and `index`. It has one `range` at the read's revision."
+                "A syntax element inside a facet carries `of`, `facet` and `index`. Outside every facet it carries `unit` and `index`. Its `range` locates it at the read's revision."
             }
             Self::Occurrence => {
-                "One physical usage of a symbol. An occurrence names its source range and, when known, its enclosing symbol."
+                "One physical definition or use of a symbol. A definition occurrence identifies a facet by its unit, byte range and revision."
             }
             Self::Revision => {
-                "A point on the history axis: `rift://revision/git/<commit sha>`, a package or runtime release such as `rift://revision/cargo/crates.io/demo@1.0.0`, or a served working tree `rift://revision/tree/<origin>.<serial>`."
+                "A point on the history axis: `rift://revision/git/<commit sha>`, a package or runtime release such as `rift://revision/cargo/demo@1.0.0`, or a served working tree `rift://revision/tree/<origin>.<serial>`."
             }
             Self::SourceUnit => {
                 "A physical file with a revision-free identity, such as `rift://source/project/src/lib.rs`."
@@ -201,25 +225,60 @@ impl VocabularyProperty {
         reason = "One table defines the domain and range of every predicate."
     )]
     pub const fn definition(self) -> PropertyDefinition {
-        use VocabularyResource::{Range, Statement};
-        use VocabularyValue::{Integer, OneOf, Resource, String};
+        use VocabularyResource::{Range, Reifier};
+        use VocabularyValue::{Double, Integer, OneOf, Resource, String};
         let (subjects, object, description): (&'static [VocabularyResource], _, _) = match self {
             Self::Provider => (
-                &[EDGE],
+                &[EDGE, Reifier],
                 String,
                 "The analysis that produced the edge: `static`, `engine`, or `lsp`.",
             ),
             Self::From => (&[EDGE], Resource(SYMBOL), "The symbol the edge starts at."),
             Self::To => (&[EDGE], Resource(SYMBOL), "The symbol the edge points at."),
+            Self::Occurrence => (
+                &[Reifier],
+                Resource(Range),
+                "The physical source range that supplies the edge.",
+            ),
+            Self::TargetFacet => (
+                &[Reifier],
+                Resource(Range),
+                "The physical facet selected at the target.",
+            ),
+            Self::TargetRevision => (
+                &[Reifier],
+                Resource(REVISION),
+                "The revision selected at the target.",
+            ),
+            Self::ValidFrom => (
+                &[Reifier],
+                Resource(REVISION),
+                "The first revision at which the edge holds.",
+            ),
+            Self::ValidTo => (
+                &[Reifier],
+                Resource(REVISION),
+                "The revision at which the edge stops holding.",
+            ),
+            Self::Derivation => (
+                &[EDGE, Reifier],
+                String,
+                "How the provider established the edge: `resolution`, `syntax`, or `heuristic`.",
+            ),
+            Self::Confidence => (
+                &[EDGE, Reifier],
+                Double,
+                "The likelihood of a heuristic edge, from zero to one.",
+            ),
             Self::Name => (
                 &[SYMBOL],
                 String,
                 "The name of the symbol, as written in source.",
             ),
             Self::Revision => (
-                &[SYMBOL],
+                &[SYMBOL, OCCURRENCE],
                 Resource(REVISION),
-                "The revision at which the server read the symbol's facts.",
+                "The revision at which the server read the symbol or facet.",
             ),
             Self::Kind => (
                 &[SYMBOL, SYNTAX_ELEMENT, OCCURRENCE, EDGE],
@@ -234,17 +293,17 @@ impl VocabularyProperty {
             Self::Of => (
                 &[SYNTAX_ELEMENT, OCCURRENCE],
                 Resource(SYMBOL),
-                "The symbol whose declaration holds the syntax element.",
+                "The symbol that holds the syntax element or occurrence.",
             ),
-            Self::Declaration => (
+            Self::Facet => (
                 &[SYNTAX_ELEMENT],
-                Integer,
-                "The position of the syntax element's declaration among its symbol's declarations.",
+                Resource(OCCURRENCE),
+                "The definition occurrence that holds the syntax element.",
             ),
             Self::Index => (
                 &[SYNTAX_ELEMENT],
                 Integer,
-                "The preorder position of the syntax element in its declaration, the declaration's own syntax element at 0, or among its unit's syntax elements outside every declaration.",
+                "The preorder position of the syntax element in its facet or outside all facets in the unit. The facet's root syntax element is at 0.",
             ),
             Self::Parent => (
                 &[SYNTAX_ELEMENT],
@@ -257,12 +316,20 @@ impl VocabularyProperty {
                 "The place the syntax element is written at the read's revision.",
             ),
             Self::Unit => (
-                &[Range, SYNTAX_ELEMENT],
+                &[Range, SYNTAX_ELEMENT, OCCURRENCE],
                 Resource(SOURCE_UNIT),
-                "The source unit the range lies in, or that holds a syntax element outside every declaration.",
+                "The source unit that holds the range, facet, or syntax element outside a facet.",
             ),
-            Self::Start => (&[Range], Integer, "The first UTF-8 byte of the range."),
-            Self::End => (&[Range], Integer, "One past the last byte of the range."),
+            Self::Start => (
+                &[Range, OCCURRENCE],
+                Integer,
+                "The first UTF-8 byte of the range.",
+            ),
+            Self::End => (
+                &[Range, OCCURRENCE],
+                Integer,
+                "One past the last byte of the range.",
+            ),
             Self::Source => (
                 &[SYNTAX_ELEMENT, OCCURRENCE],
                 String,
@@ -348,10 +415,10 @@ impl VocabularyProperty {
             Self::CoChanges => (
                 &[SYMBOL],
                 Resource(SYMBOL),
-                "The two symbols changed in the same commits. An `rdf:Statement` reifying the triple carries `commitCount`.",
+                "The two symbols changed in the same commits. The reifier linked by `rdf:reifies` carries `commitCount`.",
             ),
             Self::CommitCount => (
-                &[Statement],
+                &[Reifier],
                 Integer,
                 "The number of commits that changed both symbols of the reified `coChanges` triple.",
             ),
@@ -359,6 +426,11 @@ impl VocabularyProperty {
                 &[REVISION],
                 Resource(REVISION),
                 "The workspace revision depends on the package or runtime revision.",
+            ),
+            Self::PackageNamespace => (
+                &[NAMESPACE],
+                Resource(NAMESPACE),
+                "A workspace manifest declares this package namespace.",
             ),
         };
         PropertyDefinition {

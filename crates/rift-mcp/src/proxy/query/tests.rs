@@ -56,7 +56,7 @@ impl rmcp::ServerHandler for RecordingUpstream {
             .push((request.name.to_string(), arguments));
         let mut retrieval = json!({
             "results": [{"hit":{"target":"symbol", "symbol":{
-                "id":"rift://symbol/local/rust/app/beacon", "language":"rust", "name":"beacon", "kind":"function"
+                "fqdn":"rift://symbol/local/~/rust/app/beacon", "language":"rust", "name":"beacon", "kind":"function"
             }}, "path":"lib.rs", "source":"fn beacon() {}", "range":{"start":0,"end":14}, "line":1}],
             "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
         });

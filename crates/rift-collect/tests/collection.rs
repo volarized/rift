@@ -27,7 +27,8 @@ fn inventory(dependency: Option<&str>, filename: &str) -> Inventory {
     let mut add = |path: &str, filename: &str, text: &str| {
         inventory
             .insert(
-                CollectionSource::new(unit(path), filename.into(), text.into()).expect("source"),
+                CollectionSource::new(unit(path), None, None, filename.into(), text.into())
+                    .expect("source"),
             )
             .expect("distinct source");
     };
@@ -542,17 +543,18 @@ async fn recollecting_an_old_dependency_promotes_it_into_the_reuse_window() {
 fn inventory_rejects_duplicate_and_oversized_sources() {
     let id = unit("entry.py");
     let mut sources = Inventory::default();
-    let source = CollectionSource::new(id.clone(), "entry.py".into(), "f()".into()).expect("admit");
+    let source = CollectionSource::new(id.clone(), None, None, "entry.py".into(), "f()".into())
+        .expect("admit");
     assert_eq!(source.digest(), FileDigest::of(b"f()"));
     sources.insert(source).expect("insert");
     assert_eq!(sources.units().collect::<Vec<_>>(), [&id]);
 
-    let duplicate =
-        CollectionSource::new(id.clone(), "other.py".into(), "g()".into()).expect("admit");
+    let duplicate = CollectionSource::new(id.clone(), None, None, "other.py".into(), "g()".into())
+        .expect("admit");
     assert!(sources.insert(duplicate).is_err());
-    assert!(CollectionSource::new(id.clone(), String::new(), "f()".into()).is_err());
+    assert!(CollectionSource::new(id.clone(), None, None, String::new(), "f()".into()).is_err());
     let too_long = " ".repeat(rift_collect::SOURCE_BYTES_MAX + 1);
-    assert!(CollectionSource::new(id, "entry.py".into(), too_long.into()).is_err());
+    assert!(CollectionSource::new(id, None, None, "entry.py".into(), too_long.into()).is_err());
     assert!(CollectionInput::new(&sources, &unit("other.py")).is_err());
 }
 
@@ -678,4 +680,100 @@ async fn a_host_deadline_leaves_the_batch_owed() {
     .await
     .expect("resume");
     assert_eq!(stats.collected, 1);
+}
+
+#[tokio::test]
+async fn released_checkpoints_keep_one_unit_under_distinct_origins() {
+    use rift_core::{Registry, ReleaseOrigin, Revision};
+
+    let directory = tempdir().expect("fixture directory");
+    let path = directory.path().join("facts.sqlite");
+    let selected = SourceUnitId::parse("rift://source/pypi/demo/~/entry.py").expect("source unit");
+
+    let release = Revision::parse("rift://revision/pypi/demo@1.2.3").expect("release");
+    let later = Revision::parse("rift://revision/pypi/demo@1.2.4").expect("later release");
+    let registry = |endpoint| Registry::parse(endpoint).expect("registry origin").into();
+    let inventory = |release: &Revision, origin: ReleaseOrigin, text: &'static str| {
+        let mut inventory = Inventory::default();
+        inventory
+            .insert(
+                CollectionSource::new(
+                    selected.clone(),
+                    Some(release.clone()),
+                    Some(origin),
+                    "entry.py".into(),
+                    text.into(),
+                )
+                .expect("released source"),
+            )
+            .expect("inventory");
+        inventory
+    };
+    let public_bytes = "é; f(); f()";
+    let mirror_bytes = "é; g(); g()";
+    let inventories = [
+        inventory(&release, registry("pypi.org"), public_bytes),
+        inventory(&release, registry("mirror.example"), mirror_bytes),
+        inventory(&release, registry("another.example"), public_bytes),
+        inventory(
+            &release,
+            ReleaseOrigin::Git {
+                url: "https://git.example/demo".into(),
+                commit: "a1b2c3d4".repeat(5),
+            },
+            mirror_bytes,
+        ),
+        inventory(
+            &release,
+            ReleaseOrigin::Path {
+                path: "/development/demo".into(),
+            },
+            public_bytes,
+        ),
+        inventory(&later, registry("pypi.org"), public_bytes),
+    ];
+    let other = Revision::parse("rift://revision/pypi/other@1.2.3").expect("other release");
+    assert!(
+        CollectionSource::new(
+            selected.clone(),
+            Some(other),
+            Some(registry("pypi.org")),
+            "entry.py".into(),
+            public_bytes.into()
+        )
+        .is_err()
+    );
+    let id = producer(b"one", b"context");
+    let mut worker = Fixture::default();
+    let cache = CollectionCache::open(&path).await.expect("cache");
+    for inventory in &inventories {
+        let (stats, _) = collect(
+            &cache,
+            &id,
+            &mut worker,
+            inventory,
+            std::slice::from_ref(&selected),
+            Category::Calls,
+        )
+        .await
+        .expect("checkpoint");
+        assert_eq!(stats.collected, 1);
+        assert_eq!(stats.reused, 0);
+    }
+    drop(cache);
+    let cache = CollectionCache::open(&path).await.expect("reopened cache");
+    for inventory in &inventories {
+        let (stats, _) = collect(
+            &cache,
+            &id,
+            &mut worker,
+            inventory,
+            std::slice::from_ref(&selected),
+            Category::Calls,
+        )
+        .await
+        .expect("held checkpoint");
+        assert_eq!(stats.collected, 0);
+        assert_eq!(stats.reused, 1);
+    }
 }

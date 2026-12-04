@@ -11,7 +11,7 @@ fn sealed(rows: &mut OccurrenceRows, values: Vec<StaticOccurrence>) -> Arc<Vec<S
     Arc::clone(rows.seal().expect("nonempty chunk"))
 }
 
-fn index(rows: &OccurrenceRows, sorted: &UsageOrder, target: &SymbolId) -> Vec<u64> {
+fn index(rows: &OccurrenceRows, sorted: &UsageOrder, target: &SymbolFqdn) -> Vec<u64> {
     sorted
         .for_target(rows, target)
         .map(|row| row.binding.range().start())
@@ -23,7 +23,7 @@ fn index(rows: &OccurrenceRows, sorted: &UsageOrder, target: &SymbolId) -> Vec<u
 fn changed_middle_and_fresh_tail_merge_in_cold_order() {
     let wanted = target(&occurrence(0)).expect("usage").clone();
     let different =
-        SymbolId::new("rift://symbol/local/typescript/@file/file.ts#other").expect("target");
+        SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/file.ts#other").expect("target");
     let mut before = OccurrenceRows::default();
     let left = sealed(&mut before, vec![occurrence(12), occurrence(10)]);
     let _ = sealed(&mut before, vec![occurrence(8)]);

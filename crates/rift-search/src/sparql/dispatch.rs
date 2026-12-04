@@ -2,7 +2,7 @@
 
 use oxrdf::NamedNode;
 use rift_error::{RiftError, errors};
-use rift_protocol::read::SymbolId;
+use rift_protocol::read::SymbolFqdn;
 use spargebra::Query;
 use spargebra::algebra::{AggregateExpression, Expression, OrderExpression, QueryExpression};
 use spargebra::term::TermPattern;
@@ -15,7 +15,7 @@ impl GraphQuery {
     /// # Errors
     ///
     /// Returns a query feature error when the expression has no provable adjacency seed.
-    pub fn dispatched_adjacency(&self, local: &SymbolId) -> Result<String, RiftError> {
+    pub fn dispatched_adjacency(&self, local: &SymbolFqdn) -> Result<String, RiftError> {
         let selected = self.adjacency_selection().ok_or_else(dispatch_failure)?;
         let replacement = NamedNode::new(local.as_str().to_owned()).map_err(|error| {
             errors::search::query_syntax_invalid()
@@ -82,7 +82,7 @@ impl GraphQuery {
     }
 }
 
-fn replace(term: &mut TermPattern, selected: &SymbolId, local: &NamedNode) {
+fn replace(term: &mut TermPattern, selected: &SymbolFqdn, local: &NamedNode) {
     if let TermPattern::NamedNode(syntax_element) = term
         && syntax_element.as_str() == selected.as_str()
     {
@@ -103,8 +103,8 @@ mod tests {
 
     #[test]
     fn dispatch_refuses_expressions_that_can_observe_backend_identity() {
-        let public = "rift://symbol/local:docs/rust/beacon";
-        let local = SymbolId::parse("rift://symbol/local/rust/beacon").expect("local identity");
+        let public = "rift://symbol/local:docs/~/rust/beacon";
+        let local = SymbolFqdn::parse("rift://symbol/local/~/rust/beacon").expect("local identity");
         let statement = format!(
             "SELECT ?caller {{ ?caller :references <{public}> }} ORDER BY CONTAINS(STR(?caller), 'local:docs')"
         );
@@ -115,8 +115,8 @@ mod tests {
 
     #[test]
     fn dispatch_changes_only_the_anchor_iri() {
-        let public = "rift://symbol/local:docs/rust/beacon";
-        let local = SymbolId::parse("rift://symbol/local/rust/beacon").expect("local identity");
+        let public = "rift://symbol/local:docs/~/rust/beacon";
+        let local = SymbolFqdn::parse("rift://symbol/local/~/rust/beacon").expect("local identity");
         let statement = format!("SELECT ?caller {{ ?caller :references <{public}> }}");
         let original = GraphQuery::parse(&statement, &GraphLimits::default()).expect("valid query");
         let dispatched = original

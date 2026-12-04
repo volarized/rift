@@ -1,5 +1,5 @@
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::{SearchParams, SearchScope};
 use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
 use rift_protocol::symbol_read::{CapturedView, CapturedViewId, SymbolUnavailableReason};
@@ -291,7 +291,7 @@ fn saved_backends(bytes: &[u8]) -> Result<Vec<SavedCandidateBackend>, RiftError>
             .pools
             .into_iter()
             .map(|pool| SavedCandidateBackend {
-                owner: pool.owner,
+                namespace: pool.namespace,
                 backend: pool.backend,
                 root: pool.root,
                 view: pool.view,
@@ -496,7 +496,7 @@ impl RiftProxy {
             if selected.backend != pool.backend
                 || selected.root != pool.root
                 || selected.view != pool.view
-                || selected.owner != pool.owner
+                || selected.namespace != pool.namespace
             {
                 return Ok(false);
             }
@@ -600,7 +600,7 @@ impl RiftProxy {
             }
             pools.push(SearchCandidatePool {
                 backend: name.to_owned(),
-                owner: Some(response.owner),
+                namespace: Some(response.namespace),
                 root: root.to_owned(),
                 view: response.view,
                 revision: response.revision,
@@ -780,31 +780,31 @@ fn validate_project_response(
             "captured project root does not match accepted project",
         ));
     }
-    match &response.owner {
-        SymbolOwner::Local => {}
+    match &response.namespace {
+        SymbolNamespace::Local => {}
         _ => {
             return Err(invalid(
-                "owner",
-                "captured owner does not match accepted project",
+                "namespace",
+                "captured namespace does not match accepted project",
             ));
         }
     }
-    validate_inputs(&response.inputs, &response.owner)
+    validate_inputs(&response.inputs, &response.namespace)
 }
 
 fn validate_inputs(
     inputs: &rift_server::SearchCandidateInputs,
-    owner: &SymbolOwner,
+    namespace: &SymbolNamespace,
 ) -> Result<(), RiftError> {
     for input in inputs.precise.iter().chain(&inputs.broad) {
         for item in &input.order {
             if let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &item.hit.hit {
-                if let Some(id) = &symbol.id {
-                    let identity = SymbolIdentity::parse(&id.0)?;
-                    if !identity.matches_owner(owner) {
+                if let Some(id) = &symbol.fqdn {
+                    let identity = SymbolFqdn::parse(id.as_str())?;
+                    if !identity.matches_namespace(namespace) {
                         return Err(invalid(
-                            "symbol.id",
-                            "candidate owner does not match accepted project",
+                            "symbol.fqdn",
+                            "candidate namespace does not match accepted project",
                         ));
                     }
                 } else if item.hit.range.is_none()
@@ -819,20 +819,23 @@ fn validate_inputs(
 }
 
 fn validate_global_pool(pool: &SearchCandidatePool) -> Result<(), RiftError> {
-    if pool.backend != "global" || pool.owner.is_some() {
+    if pool.backend != "global" || pool.namespace.is_some() {
         return Err(invalid("scope", "global candidate backend does not match"));
     }
     for input in pool.inputs.precise.iter().chain(&pool.inputs.broad) {
         for item in &input.order {
             if let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &item.hit.hit {
-                let id = symbol.id.as_ref().ok_or_else(|| {
-                    invalid("symbol.id", "global candidate has no canonical identity")
+                let id = symbol.fqdn.as_ref().ok_or_else(|| {
+                    invalid("symbol.fqdn", "global candidate has no canonical identity")
                 })?;
                 if !matches!(
-                    SymbolIdentity::parse(&id.0)?.owner(),
-                    SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+                    SymbolFqdn::parse(id.as_str())?.namespace(),
+                    SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
                 ) {
-                    return Err(invalid("symbol.id", "global candidate has a project owner"));
+                    return Err(invalid(
+                        "symbol.fqdn",
+                        "global candidate has a project namespace",
+                    ));
                 }
             }
         }
@@ -922,8 +925,8 @@ mod tests {
         let mut wrong_reason = valid.clone();
         wrong_reason["reason"] = json!("read_failed");
         let wrong_reason =
-            serde_json::from_value(wrong_reason).expect("existing read-failed outcome");
-        assert!(validate_preparing_response(&wrong_reason, false).is_err());
+            &serde_json::from_value(wrong_reason).expect("existing read-failed outcome");
+        assert!(validate_preparing_response(wrong_reason, false).is_err());
         let mut no_warning = valid.clone();
         no_warning["warnings"] = json!([]);
         let no_warning = serde_json::from_value(no_warning).expect("existing empty warnings");
@@ -932,8 +935,8 @@ mod tests {
         let mut complete_warning = valid.clone();
         complete_warning["warnings"][0]["total"] = json!(0);
         let complete_warning =
-            serde_json::from_value(complete_warning).expect("existing complete progress fields");
-        assert!(validate_preparing_response(&complete_warning, false).is_err());
+            &serde_json::from_value(complete_warning).expect("existing complete progress fields");
+        assert!(validate_preparing_response(complete_warning, false).is_err());
         let mut other_warning = valid.clone();
         other_warning["warnings"][0]["code"] = json!("lexical_ranking_unavailable");
         other_warning["warnings"][0]
@@ -941,9 +944,9 @@ mod tests {
             .expect("existing warning object")
             .remove("prepared");
         let other_warning =
-            serde_json::from_value(other_warning).expect("existing lexical warning");
-        assert!(validate_preparing_response(&other_warning, false).is_err());
-        validate_preparing_response(&other_warning, true).expect("strict ranked producer");
+            &serde_json::from_value(other_warning).expect("existing lexical warning");
+        assert!(validate_preparing_response(other_warning, false).is_err());
+        validate_preparing_response(other_warning, true).expect("strict ranked producer");
         let mut with_view = valid;
         with_view["view"] =
             serde_json::to_value(captured().pools[0].view.clone()).expect("existing captured view");
@@ -954,7 +957,7 @@ mod tests {
     fn pool(backend: &str, root: &str, key: &str, expiry: &str) -> SearchCandidatePool {
         SearchCandidatePool {
             backend: backend.to_owned(),
-            owner: Some(SymbolOwner::Local),
+            namespace: Some(SymbolNamespace::Local),
             root: root.to_owned(),
             view: CapturedView {
                 id: CapturedViewId::parse(key).expect("captured key"),
@@ -1012,19 +1015,20 @@ mod tests {
     fn captured_search_project_owner_comes_from_same_root_and_view() {
         let captured = captured();
         let pool = &captured.pools[1];
-        let id = SymbolIdentity::new(
-            SymbolOwner::Local,
-            serde_json::from_value(json!("rust")).expect("language"),
-            rift_protocol::identity::SymbolPath::declaration(
+        let id = SymbolFqdn::new(
+            SymbolNamespace::Local,
+            &serde_json::from_value(json!("rust")).expect("language"),
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".into()],
                 vec!["beacon".into()],
             ),
         )
         .expect("modeled logical identity")
-        .wire_identity();
+        .as_str()
+        .to_owned();
         let hit = serde_json::from_value(json!({
             "hit": {"target": "symbol", "symbol": {
-                "id": id, "language": "rust", "name": "beacon", "kind": "function"
+                "fqdn": id, "language": "rust", "name": "beacon", "kind": "function"
             }}, "path": "lib.rs", "line": 1, "range": {"start": 0, "end": 10}
         }))
         .expect("actual modeled physical binding");
@@ -1041,7 +1045,7 @@ mod tests {
         });
         let mut response = SearchCandidateResponse {
             root: pool.root.clone(),
-            owner: SymbolOwner::Local,
+            namespace: SymbolNamespace::Local,
             view: pool.view.clone(),
             revision: None,
             inputs,
@@ -1050,24 +1054,24 @@ mod tests {
             global: None,
         };
         validate_project_response("/fixture/extra", &response)
-            .expect("actual local owner in named backend");
-        response.owner = SymbolOwner::NamedLocal {
+            .expect("actual local namespace in named backend");
+        response.namespace = SymbolNamespace::NamedLocal {
             name: "extra".to_owned(),
         };
         assert!(
             validate_project_response("/fixture/extra", &response).is_err(),
-            "named owner must refuse a candidate established under Local"
+            "named namespace must refuse a candidate established under Local"
         );
         response.inputs = rift_server::SearchCandidateInputs::default();
         assert!(
             validate_project_response("/fixture/extra", &response).is_err(),
-            "an empty backend still retains its actual Local owner"
+            "an empty backend still retains its actual Local namespace"
         );
-        response.owner = SymbolOwner::NamedLocal {
+        response.namespace = SymbolNamespace::NamedLocal {
             name: "foreign".to_owned(),
         };
         assert!(validate_project_response("/fixture/extra", &response).is_err());
-        response.owner = SymbolOwner::Local;
+        response.namespace = SymbolNamespace::Local;
         response.root = "/fixture/replaced".to_owned();
         assert!(validate_project_response("/fixture/extra", &response).is_err());
     }
@@ -1078,7 +1082,7 @@ mod tests {
         let now = SystemTime::UNIX_EPOCH;
         let mut first = captured();
         first.pools[1].backend = "global".to_owned();
-        first.pools[1].owner = None;
+        first.pools[1].namespace = None;
         first.pools[1].root = first.pools[0].root.clone();
         store
             .save(&params(), &first, limits(), now)
@@ -1094,7 +1098,7 @@ mod tests {
             .expect("accepted")
             .expect("backend");
         assert_eq!(selected.backend, first.pools[1].backend);
-        assert_eq!(selected.owner, first.pools[1].owner);
+        assert_eq!(selected.namespace, first.pools[1].namespace);
         assert_eq!(selected.root, first.pools[1].root);
         assert_eq!(selected.view, first.pools[1].view);
     }
@@ -1109,7 +1113,7 @@ mod tests {
             .expect("first capture");
         let mut second = first.clone();
         second.pools[0].view.id = CapturedViewId::parse("claims.second").expect("second view");
-        second.pools[1].owner = Some(SymbolOwner::NamedLocal {
+        second.pools[1].namespace = Some(SymbolNamespace::NamedLocal {
             name: "extra".to_owned(),
         });
         store

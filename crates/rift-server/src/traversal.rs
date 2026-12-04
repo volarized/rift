@@ -5,16 +5,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rift_core::SymbolId as CoreSymbolId;
 use rift_error::errors;
 use rift_index::TraversalWalk;
 use rift_index::{
     Edge as IndexedEdge, EdgeStore, IndexedFile, PathMatcher, SymbolMatch, WorkspaceIndex,
 };
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{
     Edge, EdgeKind, GraphHop, HopDirection, MatchedField, ReadWarning, SEARCH_TRAVERSAL_DEPTH_MAX,
     SEARCH_TRAVERSAL_DEPTH_MIN, SEARCH_TRAVERSAL_KINDS_MAX, SearchHit, SearchHitTarget,
-    SearchTraversal, SymbolId, TraversalDirection,
+    SearchTraversal, TraversalDirection,
 };
 use rift_ranking::IdentifierMatchClass;
 use rift_syntax::SyntaxSymbol;
@@ -85,7 +85,7 @@ pub(crate) fn collect_traversal_hits(
     reads: &ReadService,
     matcher: Option<&PathMatcher>,
     root: &Path,
-    (traversal, seed): (&SearchTraversal, &SymbolId),
+    (traversal, seed): (&SearchTraversal, &SymbolFqdn),
     references: &EngineReferences,
     payloads: HitPayloads,
     results: &mut Vec<SearchHit>,
@@ -135,7 +135,7 @@ pub(crate) fn collect_traversal_hits(
 pub(crate) struct WalkMerge<'merge> {
     pub(crate) matcher: Option<&'merge PathMatcher>,
     pub(crate) root: &'merge Path,
-    pub(crate) to: Option<&'merge SymbolId>,
+    pub(crate) to: Option<&'merge SymbolFqdn>,
     pub(crate) payloads: HitPayloads,
     pub(crate) references: &'merge EngineReferences,
 }
@@ -153,12 +153,12 @@ pub(crate) struct WalkMerge<'merge> {
 /// Returns [`RiftError`] when a reached declaration cannot be assembled into a hit.
 pub(crate) fn merge_walk_hits(
     reads: &ReadService,
-    discovered: Vec<(CoreSymbolId, Vec<GraphHop>)>,
+    discovered: Vec<(SymbolFqdn, Vec<GraphHop>)>,
     merge: WalkMerge<'_>,
     results: &mut Vec<SearchHit>,
 ) -> Result<(), RiftError> {
     for (identity, path) in discovered {
-        if merge.to.is_some_and(|to| to.0 != identity.as_str()) {
+        if merge.to.is_some_and(|to| to.as_str() != identity.as_str()) {
             continue;
         }
         let Some((file, symbol)) = resolve_graph_symbol(reads.index(), &identity)? else {
@@ -183,7 +183,7 @@ pub(crate) fn merge_walk_hits(
 /// Whether this snapshot can start a walk at `identity`: an edge-store syntax element, or a
 /// lexical declaration the store simply holds no edge for. A real, isolated declaration is
 /// walkable; its walk finds nothing.
-pub(crate) fn walkable(reads: &ReadService, identity: &CoreSymbolId) -> Result<bool, RiftError> {
+pub(crate) fn walkable(reads: &ReadService, identity: &SymbolFqdn) -> Result<bool, RiftError> {
     let store = reads.edges();
     Ok(!store.outgoing(identity).is_empty()
         || !store.incoming(identity).is_empty()
@@ -261,16 +261,13 @@ fn kind_gap_clause(kinds: &[EdgeKind]) -> Option<String> {
 
 /// Resolves a traversal's `seed`, refusing `not_found` naming it when the identity exists
 /// neither as an edge-store syntax element nor as a lexical declaration.
-fn resolve_traversal_seed(reads: &ReadService, seed: &SymbolId) -> Result<CoreSymbolId, RiftError> {
-    let identity = CoreSymbolId::new(seed.0.clone()).map_err(|_error| {
-        errors::server::read_not_found()
-            .path(seed.0.clone())
-            .error()
-    })?;
-    if walkable(reads, &identity)? {
-        Ok(identity)
+fn resolve_traversal_seed(reads: &ReadService, seed: &SymbolFqdn) -> Result<SymbolFqdn, RiftError> {
+    if walkable(reads, seed)? {
+        Ok(seed.clone())
     } else {
-        errors::server::read_not_found().path(seed.0.clone()).fail()
+        errors::server::read_not_found()
+            .path(seed.as_str().to_owned())
+            .fail()
     }
 }
 
@@ -280,7 +277,7 @@ fn resolve_traversal_seed(reads: &ReadService, seed: &SymbolId) -> Result<CoreSy
 /// Returns [`RiftError`] when captured declarations cannot be assembled.
 pub(crate) fn resolve_graph_symbol<'a>(
     index: &'a WorkspaceIndex,
-    identity: &CoreSymbolId,
+    identity: &SymbolFqdn,
 ) -> Result<Option<(&'a IndexedFile, &'a SyntaxSymbol)>, RiftError> {
     Ok(index
         .symbols_by_identity(identity, 1)?
@@ -305,7 +302,7 @@ pub(crate) fn traversal_truncation_warning() -> ReadWarning {
 #[cfg(test)]
 fn walk_traversal_capped(
     store: &EdgeStore,
-    seed: &CoreSymbolId,
+    seed: &SymbolFqdn,
     traversal: &SearchTraversal,
     symbols_max: usize,
 ) -> TraversalWalk {
@@ -326,7 +323,7 @@ fn walk_traversal_capped(
 /// never a hit. One `symbols_max` budget covers the whole walk.
 pub(crate) fn walk_traversal_with_references(
     store: &EdgeStore,
-    seed: &CoreSymbolId,
+    seed: &SymbolFqdn,
     traversal: &SearchTraversal,
     symbols_max: usize,
     references: &EngineReferences,
@@ -356,7 +353,7 @@ impl TraversalEdge<'_> {
         }
     }
 
-    fn next(&self) -> Option<CoreSymbolId> {
+    fn next(&self) -> Option<SymbolFqdn> {
         match self {
             Self::Indexed(edge, HopDirection::Out) => Some(edge.to().clone()),
             Self::Indexed(edge, HopDirection::In) => Some(edge.from().clone()),
@@ -370,7 +367,7 @@ impl TraversalEdge<'_> {
                     HopDirection::Out => &hop.edge.to,
                     HopDirection::In => &hop.edge.from,
                 };
-                CoreSymbolId::new(next.0.clone()).ok()
+                SymbolFqdn::parse(next.as_str()).ok()
             }
         }
     }
@@ -401,7 +398,7 @@ impl TraversalEdge<'_> {
 /// A store edge an engine also named is reported once, as the engine's confirmation of it.
 fn combined_edges<'edge>(
     store: &'edge EdgeStore,
-    current: &CoreSymbolId,
+    current: &SymbolFqdn,
     references: &'edge EngineReferences,
     direction: TraversalDirection,
 ) -> Vec<TraversalEdge<'edge>> {
@@ -418,8 +415,8 @@ fn combined_edges<'edge>(
         ),
     };
     let neighbor = |edge: &'edge Edge| match hop_direction {
-        HopDirection::In => edge.from.0.as_str(),
-        HopDirection::Out => edge.to.0.as_str(),
+        HopDirection::In => edge.from.as_str(),
+        HopDirection::Out => edge.to.as_str(),
     };
     let mut resolved = BTreeMap::<_, Vec<_>>::new();
     for hop in engine_hops {
@@ -560,8 +557,7 @@ pub(crate) mod tests {
     use tempfile::TempDir;
 
     use super::{
-        CoreSymbolId, Edge, EngineReferences, GraphHop, TRAVERSAL_SYMBOLS_MAX,
-        walk_traversal_capped,
+        Edge, EngineReferences, GraphHop, SymbolFqdn, TRAVERSAL_SYMBOLS_MAX, walk_traversal_capped,
     };
     use crate::read::ReadService;
     use crate::search::StoreAnswer;
@@ -638,7 +634,9 @@ pub(crate) mod tests {
             graph_authored_origin(),
         )
         .source(graph_binding("lib.rs", range.0, range.1))
-        .identity_anchor(rift_core::SymbolId::new(identity).expect("fixture identity"))
+        .identity_anchor(
+            rift_protocol::identity::SymbolFqdn::parse(identity).expect("fixture identity"),
+        )
         .build()
         .expect("fixture definition contribution")
     }
@@ -695,20 +693,22 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn graph_identity(name: &str) -> String {
-        rift_protocol::identity::SymbolIdentity::new(
-            rift_protocol::identity::SymbolOwner::Local,
-            rift_protocol::read::Language::from_identity_segment("rust").expect("fixture language"),
-            rift_protocol::identity::SymbolPath::declaration(
+        rift_protocol::identity::SymbolFqdn::new(
+            rift_protocol::identity::SymbolNamespace::Local,
+            &rift_protocol::read::Language::from_identity_segment("rust")
+                .expect("fixture language"),
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec!["beacon".into()],
                 vec![name.to_owned()],
             ),
         )
         .expect("fixture identity")
-        .wire_identity()
+        .as_str()
+        .to_owned()
     }
 
-    fn graph_symbol_id(text: &str) -> CoreSymbolId {
-        CoreSymbolId::new(text).expect("fixture symbol identity")
+    fn graph_symbol_fqdn(text: &str) -> SymbolFqdn {
+        SymbolFqdn::parse(text).expect("fixture symbol FQDN")
     }
 
     /// `root` calls `branch_a` and `branch_b`, each of which calls `leaf`; `root` also
@@ -776,9 +776,12 @@ pub(crate) mod tests {
         EdgeStore::build(&graph_normalized(contributions))
     }
 
-    fn traversal_request(seed: &CoreSymbolId, depth: u64, kinds: Vec<EdgeKind>) -> SearchTraversal {
+    fn traversal_request(seed: &SymbolFqdn, depth: u64, kinds: Vec<EdgeKind>) -> SearchTraversal {
         SearchTraversal {
-            seed: Some(rift_protocol::read::SymbolId(seed.as_str().to_owned())),
+            seed: Some(
+                rift_protocol::identity::SymbolFqdn::parse(seed.as_str())
+                    .expect("canonical symbol FQDN"),
+            ),
             direction: TraversalDirection::In,
             kinds,
             depth,
@@ -789,7 +792,7 @@ pub(crate) mod tests {
     #[test]
     fn walk_traversal_incoming_walks_edges_backward_and_keeps_their_natural_orientation() {
         let store = call_graph_store();
-        let leaf = graph_symbol_id(graph_identity("leaf").as_str());
+        let leaf = graph_symbol_fqdn(graph_identity("leaf").as_str());
         let request = traversal_request(&leaf, 1, vec![]);
         let discovered =
             walk_traversal_capped(&store, &leaf, &request, TRAVERSAL_SYMBOLS_MAX).discovered;
@@ -806,15 +809,15 @@ pub(crate) mod tests {
             assert_eq!(path[0].direction, super::HopDirection::In);
             // The edge's own `from`/`to` stay in their stored orientation: walking backward
             // never swaps them.
-            assert_eq!(path[0].edge.from.0, reached_id.as_str());
-            assert_eq!(path[0].edge.to.0, leaf.as_str());
+            assert_eq!(path[0].edge.from.as_str().to_owned(), reached_id.as_str());
+            assert_eq!(path[0].edge.to.as_str().to_owned(), leaf.as_str());
         }
     }
 
     #[test]
     fn walk_traversal_kind_filter_keeps_only_the_named_kinds() {
         let store = call_graph_store();
-        let helper = graph_symbol_id(graph_identity("helper").as_str());
+        let helper = graph_symbol_fqdn(graph_identity("helper").as_str());
         let reached = |kinds: Vec<EdgeKind>| {
             let request = traversal_request(&helper, 1, kinds);
             walk_traversal_capped(&store, &helper, &request, TRAVERSAL_SYMBOLS_MAX)
@@ -839,7 +842,7 @@ pub(crate) mod tests {
     #[test]
     fn walk_traversal_depth_bound_and_shortest_path_win_together() {
         let store = call_graph_store();
-        let leaf = graph_symbol_id(graph_identity("leaf").as_str());
+        let leaf = graph_symbol_fqdn(graph_identity("leaf").as_str());
         let request = traversal_request(&leaf, 2, vec![]);
         let discovered =
             walk_traversal_capped(&store, &leaf, &request, TRAVERSAL_SYMBOLS_MAX).discovered;
@@ -867,7 +870,7 @@ pub(crate) mod tests {
     #[test]
     fn walk_traversal_capped_stops_discovering_new_symbols_past_its_bound() {
         let store = call_graph_store();
-        let leaf = graph_symbol_id(graph_identity("leaf").as_str());
+        let leaf = graph_symbol_fqdn(graph_identity("leaf").as_str());
         let request = traversal_request(&leaf, 2, vec![]);
         let walk = walk_traversal_capped(&store, &leaf, &request, 2);
         assert!(
@@ -896,7 +899,7 @@ pub(crate) mod tests {
     #[test]
     fn walk_traversal_named_seed_is_never_reported_however_the_walk_reaches_it() {
         let store = recursive_store();
-        let loop_fn = graph_symbol_id(graph_identity("loop_fn").as_str());
+        let loop_fn = graph_symbol_fqdn(graph_identity("loop_fn").as_str());
         let request = traversal_request(&loop_fn, 2, vec![]);
         let discovered =
             walk_traversal_capped(&store, &loop_fn, &request, TRAVERSAL_SYMBOLS_MAX).discovered;
@@ -1036,7 +1039,7 @@ pub(crate) mod tests {
     #[test]
     fn walk_traversal_from_an_edgeless_seed_finds_nothing() {
         let store = call_graph_store();
-        let root = graph_symbol_id(graph_identity("root").as_str());
+        let root = graph_symbol_fqdn(graph_identity("root").as_str());
         // `root` has outgoing edges, and nothing arrives at it.
         let request = traversal_request(&root, 2, vec![]);
         let discovered =
@@ -1054,11 +1057,13 @@ pub(crate) mod tests {
     fn engine_hop(from: &str, to: &str) -> GraphHop {
         GraphHop {
             edge: Edge {
+                target_facet: None,
+                target_revision: None,
                 producer: None,
-                from: rift_protocol::read::SymbolId(from.to_owned()),
+                from: rift_protocol::read::SymbolFqdn::parse(from).expect("canonical symbol FQDN"),
                 kind: ExactKind(EdgeKind::References.as_ref().to_owned()),
                 kinds: vec![EdgeKind::References],
-                to: rift_protocol::read::SymbolId(to.to_owned()),
+                to: rift_protocol::read::SymbolFqdn::parse(to).expect("canonical symbol FQDN"),
                 occurrence: None,
                 providers: std::collections::BTreeSet::from([
                     rift_protocol::read::EdgeProvider::Static,
@@ -1114,7 +1119,7 @@ pub(crate) mod tests {
         let symbol = graph_identity;
         let entry = |name: &str, callers: &[&str]| {
             Ok::<_, Box<dyn Error>>((
-                CoreSymbolId::new(symbol(name))?,
+                SymbolFqdn::parse(&symbol(name))?,
                 callers
                     .iter()
                     .map(|caller| engine_hop(&symbol(caller), &symbol(name)))
@@ -1491,8 +1496,8 @@ pub(crate) mod tests {
     }
     #[test]
     fn confirmed_reference_preserves_indexed_occurrence_and_one_hit() {
-        let caller = graph_symbol_id(graph_identity("caller").as_str());
-        let target = graph_symbol_id(graph_identity("target").as_str());
+        let caller = graph_symbol_fqdn(graph_identity("caller").as_str());
+        let target = graph_symbol_fqdn(graph_identity("target").as_str());
         let store = EdgeStore::build(&graph_normalized(vec![
             graph_definition("caller", caller.as_str(), (0, 40)),
             graph_definition("target", target.as_str(), (40, 80)),
@@ -1531,8 +1536,8 @@ pub(crate) mod tests {
     /// confirmation of the indexed edge.
     #[test]
     fn confirmed_call_preserves_indexed_occurrence_and_one_hit() {
-        let caller = graph_symbol_id(graph_identity("caller").as_str());
-        let target = graph_symbol_id(graph_identity("target").as_str());
+        let caller = graph_symbol_fqdn(graph_identity("caller").as_str());
+        let target = graph_symbol_fqdn(graph_identity("target").as_str());
         let store = EdgeStore::build(&graph_normalized(vec![
             graph_definition("caller", caller.as_str(), (0, 40)),
             graph_definition("target", target.as_str(), (40, 80)),

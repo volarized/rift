@@ -628,7 +628,7 @@ pub const GLOBAL_SOURCE_BYTES_MAX: u64 = 64 << 20;
 pub const GLOBAL_SYMBOLS_DEFAULT: u16 = 10_000;
 /// Default original source units in one global edge page.
 pub const GLOBAL_SOURCES_DEFAULT: u16 = 10_000;
-/// Default symbol IDs one global edge request's `id` names.
+/// Default symbol FQDNs one global edge request's `fqdn` names.
 pub const GLOBAL_IDS_DEFAULT: u16 = 64;
 /// Default selected kinds in one global edge request.
 pub const GLOBAL_KINDS_DEFAULT: u16 = 16;
@@ -709,7 +709,7 @@ pub struct GlobalConfiguration {
     /// Most original source units in one global edge page.
     #[schemars(range(min = 1))]
     pub max_sources: u64,
-    /// Most symbol IDs one global edge request's `id` names.
+    /// Most symbol FQDNs one global edge request's `fqdn` names.
     #[schemars(range(min = 1))]
     pub max_ids: u64,
     /// Most selected kinds in one global edge request.

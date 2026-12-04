@@ -4,7 +4,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
 use super::{CONFIGURATION_FILE_BYTES_MAX, ConfigurationViolation};
-use crate::identity::{SYMBOL_ID_BYTES_MAX, SymbolOwner, parse_local_scope};
+use crate::identity::{SYMBOL_FQDN_BYTES_MAX, SymbolNamespace, parse_local_scope};
 
 /// The `[mcp]` table: explicit local projects registered for one connection.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -43,7 +43,7 @@ impl McpConfiguration {
         }
         self.extra.iter().find_map(|(name, path)| {
             let registration = parse_local_scope(&format!("local@{name}"));
-            let detail = if !matches!(registration, Ok(SymbolOwner::NamedLocal { .. })) {
+            let detail = if !matches!(registration, Ok(SymbolNamespace::NamedLocal { .. })) {
                 "registration name is not canonical"
             } else if path.is_empty()
                 || path.chars().any(char::is_control)
@@ -109,7 +109,7 @@ impl JsonSchema for McpConfiguration {
                     "description": "Explicit named local projects. Aggregate UTF-8 name and path bytes must fit the configuration document byte budget before roots are resolved.",
                     "propertyNames": {
                         "pattern": "^[a-z][a-z0-9_-]*$",
-                        "maxLength": SYMBOL_ID_BYTES_MAX - "local@".len(),
+                        "maxLength": SYMBOL_FQDN_BYTES_MAX - "local@".len(),
                         "not": {"enum": ["local", "global", "all"]}
                     },
                     "additionalProperties": {

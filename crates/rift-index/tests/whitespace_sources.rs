@@ -51,17 +51,17 @@ fn python_modules_without_tokens_are_declared_and_contained() {
             index.warnings()
         );
         for identity in [
-            "rift://symbol/local/python/pkg",
-            "rift://symbol/local/python/pkg#x",
-            "rift://symbol/local/python/pkg/a",
+            "rift://symbol/local/~/python/pkg",
+            "rift://symbol/local/~/python/pkg#x",
+            "rift://symbol/local/~/python/pkg/a",
         ] {
             assert!(declares(&index, identity), "{text:?}: {identity}");
         }
         assert!(
             index.edges().edges().any(|edge| {
                 edge.kind() == EdgeKind::Contains
-                    && edge.from().as_str() == "rift://symbol/local/python/pkg"
-                    && edge.to().as_str() == "rift://symbol/local/python/pkg#x"
+                    && edge.from().as_str() == "rift://symbol/local/~/python/pkg"
+                    && edge.to().as_str() == "rift://symbol/local/~/python/pkg#x"
             }),
             "{text:?}"
         );

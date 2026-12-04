@@ -85,7 +85,7 @@ fn named_arrow_initializer_keeps_wrapped_parameters_in_its_written_scope() {
             let owner = publication
                 .objects
                 .iter()
-                .find(|object| object.id.as_ref() == Some(&declaration.symbol))
+                .find(|object| object.fqdn.as_ref() == Some(&declaration.symbol))
                 .filter(|object| object.kinds.contains(&SymbolKind::Parameter))
                 .and_then(|object| object.container.as_ref())
                 .expect("checked parameter owner");
@@ -130,7 +130,7 @@ fn wrapped_arrow_parameters_follow_established_declaration_slots() {
     let mut identity = fixture::identity();
     identity.manager = "npm".to_owned();
     identity.registry = "registry.npmjs.org".to_owned();
-    let owner = identity.owner().expect("package owner");
+    let owner = identity.namespace().expect("package owner");
     let origin = fixture::origin(&identity);
     let language = ShippedLanguage::JavaScript.language();
     let path = ProjectPath::new("index.mjs").expect("entry path");

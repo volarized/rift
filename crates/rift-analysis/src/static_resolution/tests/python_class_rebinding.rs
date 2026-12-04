@@ -11,13 +11,13 @@ fn facts(sources: &[(&str, &str)]) -> Vec<(String, String, String)> {
 fn fact(label: &str, from: &str, to: &str) -> (String, String, String) {
     (
         label.to_owned(),
-        format!("rift://symbol/local/python/{from}"),
-        format!("rift://symbol/local/python/{to}"),
+        format!("rift://symbol/local/~/python/{from}"),
+        format!("rift://symbol/local/~/python/{to}"),
     )
 }
 
 fn sources_from(facts: &[(String, String, String)], from: &str) -> Vec<(String, String, String)> {
-    let from = format!("rift://symbol/local/python/{from}");
+    let from = format!("rift://symbol/local/~/python/{from}");
     facts
         .iter()
         .filter(|(_, source, _)| source.starts_with(&from))

@@ -25,7 +25,7 @@ fn parsed_file_preserves_source_path_digest_and_declarations() {
     let text = "/// Opens a file.\npub fn café() {}\n";
     let file = super::parsed_file(
         PackageSource::new(&path, text),
-        &identity().owner().expect("fixture owner"),
+        &identity().namespace().expect("fixture owner"),
         &language(ShippedLanguage::Rust),
         SyntaxLimits::default(),
     )
@@ -41,32 +41,32 @@ fn parsed_file_preserves_source_path_digest_and_declarations() {
 
 #[test]
 fn unavailable_syntax_keeps_local_profile_and_extra_error_labels_distinct() {
-    use rift_protocol::identity::SymbolOwner;
+    use rift_protocol::identity::SymbolNamespace;
     let path = ProjectPath::new("source.unknown").expect("source path");
     let language = Language::from_identity_segment("unknown").expect("language identity");
     for (owner, expected) in [
-        (SymbolOwner::Local, "local"),
+        (SymbolNamespace::Local, "local"),
         (
-            SymbolOwner::NamedLocal {
+            SymbolNamespace::NamedLocal {
                 name: "docs".to_owned(),
             },
             "local@docs",
         ),
         (
-            SymbolOwner::ProfileLocal {
+            SymbolNamespace::ProfileLocal {
                 name: "docs".to_owned(),
             },
             "local:docs",
         ),
         (
-            SymbolOwner::NamedProfileLocal {
+            SymbolNamespace::NamedProfileLocal {
                 project: "docs".to_owned(),
                 name: "docs".to_owned(),
             },
             "local@docs:docs",
         ),
         (
-            SymbolOwner::Runtime {
+            SymbolNamespace::Runtime {
                 runtime: "rust".to_owned(),
             },
             "stdlib/rust",
@@ -154,7 +154,7 @@ pub(super) fn package_result_with_syntax(
         }
         _ => {}
     }
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = language(shipped);
     let origin = origin(&package);
     let files: Vec<(ProjectPath, &str)> = files

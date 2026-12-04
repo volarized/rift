@@ -37,6 +37,8 @@ struct Manifest {
 #[serde(deny_unknown_fields)]
 struct Source {
     unit: String,
+    revision: Option<rift_core::Revision>,
+    origin: Option<rift_core::ReleaseOrigin>,
     path: PathBuf,
     filename: String,
     #[serde(default = "selected_by_default")]
@@ -194,7 +196,13 @@ impl CollectionRun {
             if source.selected {
                 selection.push(unit.clone());
             }
-            inventory.insert(CollectionSource::new(unit, source.filename, text.into())?)?;
+            inventory.insert(CollectionSource::new(
+                unit,
+                source.revision,
+                source.origin,
+                source.filename,
+                text.into(),
+            )?)?;
         }
         Ok(Self {
             manifest,

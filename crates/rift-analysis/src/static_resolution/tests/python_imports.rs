@@ -38,13 +38,13 @@ fn test_python_module_qualifiers_keep_their_tokens_and_terminal_targets() {
         &[],
         WORK_MAX,
     );
-    let module = "rift://symbol/local/python/pkg/child";
-    let class = "rift://symbol/local/python/pkg/child#Thing";
+    let module = "rift://symbol/local/~/python/pkg/child";
+    let class = "rift://symbol/local/~/python/pkg/child#Thing";
     assert_eq!(
         imports(&result, path, package),
         [
             ("Thing", class),
-            ("helper", "rift://symbol/local/python/pkg/child#helper"),
+            ("helper", "rift://symbol/local/~/python/pkg/child#helper"),
             ("child", module),
             ("alias", module),
             (".child", module),
@@ -81,7 +81,7 @@ fn test_python_module_qualifiers_keep_their_tokens_and_terminal_targets() {
             ("Thing()", class),
             (
                 "child.run()",
-                "rift://symbol/local/python/pkg/child#Thing/run"
+                "rift://symbol/local/~/python/pkg/child#Thing/run"
             ),
         ],
     );
@@ -110,20 +110,20 @@ fn test_python_package_self_imports_bind_their_submodules() {
     assert_eq!(
         imports(&result, "pkg/__init__.py", package),
         [
-            ("leaf", "rift://symbol/local/python/pkg/leaf"),
-            ("other", "rift://symbol/local/python/pkg/other"),
+            ("leaf", "rift://symbol/local/~/python/pkg/leaf"),
+            ("other", "rift://symbol/local/~/python/pkg/other"),
         ],
         "{result:?}"
     );
     assert_eq!(
         imports(&result, "pkg/sibling.py", sibling),
-        [("leaf", "rift://symbol/local/python/pkg/leaf")],
+        [("leaf", "rift://symbol/local/~/python/pkg/leaf")],
         "{result:?}"
     );
     for path in ["pkg/sibling.py", "main.py"] {
         assert_eq!(
             calls(&result, path).map(target).collect::<Vec<_>>(),
-            ["rift://symbol/local/python/pkg/leaf#target"],
+            ["rift://symbol/local/~/python/pkg/leaf#target"],
             "{path}: {result:?}"
         );
     }
@@ -149,7 +149,7 @@ fn test_python_package_self_imports_refuse_missing_and_rebound_submodules() {
         assert!(
             imports(&result, "pkg/sibling.py", &sibling)
                 .iter()
-                .all(|(_, target)| *target != "rift://symbol/local/python/pkg/absent"),
+                .all(|(_, target)| *target != "rift://symbol/local/~/python/pkg/absent"),
             "{package}\n{result:?}"
         );
         assert_eq!(

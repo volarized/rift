@@ -3,7 +3,7 @@
 use rift_protocol::documentation::{
     DocumentationContext, DocumentationHit, DocumentationReferenceHit,
 };
-use rift_protocol::mcp_symbol::{FoundSymbol, SymbolDeclaration, SymbolResult};
+use rift_protocol::mcp_symbol::{FoundSymbol, SymbolFacet, SymbolResult};
 use rift_protocol::read::{
     CoChangeTruncation, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory, SymbolLookupHit,
 };
@@ -37,7 +37,7 @@ pub(super) fn hit(lines: &mut Lines<'_>, hit: &SymbolLookupHit) -> Result<(), Te
     lines.head(&described.declaration)?;
     lines.line(0, &location(path.as_ref(), unit.as_ref(), Some(*line)))?;
     match described.id {
-        Some(id) => lines.line(0, &id.0)?,
+        Some(id) => lines.line(0, id.as_str())?,
         None => lines.line(0, &format!("{}..{}", range.start, range.end))?,
     }
     lines.line(0, described.facts.as_str())?;
@@ -261,13 +261,13 @@ pub(super) fn canonical(
             if !symbol_not_found.alternatives.is_empty() {
                 out.raw_line(0, "Here are some closest matches:")?;
                 for candidate in &symbol_not_found.alternatives {
-                    out.raw_line(0, &format!("- {}", candidate.id.as_str()))?;
+                    out.raw_line(0, &format!("- {}", candidate.fqdn.as_str()))?;
                 }
             }
             Ok(())
         }
         SymbolResult::Unavailable {
-            id,
+            fqdn: id,
             revision,
             reason,
             ..
@@ -286,7 +286,7 @@ fn found_symbol(
 ) -> Result<(), TextError> {
     let id = found
         .symbol
-        .id
+        .fqdn
         .as_ref()
         .ok_or(TextError::Unsupported("exact symbol without an identity"))?;
     out.raw_line(0, id.as_str())?;
@@ -294,10 +294,8 @@ fn found_symbol(
         out.raw_line(0, &page)?;
     }
     let total = found.pagination.total;
-    let offset = found.pagination.offset();
-    for (index, declaration) in found.declarations.iter().enumerate() {
-        let ordinal = offset.saturating_add(index).saturating_add(1);
-        out.raw_line(0, &format!("facets {ordinal}/{total}:"))?;
+    for declaration in &found.declarations {
+        out.raw_line(0, "facet:")?;
         declaration_section(&mut Lines::new(out, 0, 1), found, declaration)?;
     }
 
@@ -326,7 +324,7 @@ fn found_symbol(
 fn declaration_section(
     lines: &mut Lines<'_>,
     found: &FoundSymbol,
-    declaration: &SymbolDeclaration,
+    declaration: &SymbolFacet,
 ) -> Result<(), TextError> {
     let binding = &declaration.binding;
     let mut facts = Facts::default();
@@ -369,11 +367,13 @@ pub(super) fn edges(
     use rift_protocol::mcp_edges::SymbolEdges;
 
     match symbol {
-        SymbolEdges::Found { .. } => out.raw_line(0, symbol.id().as_str())?,
-        SymbolEdges::Missing { id, .. } => {
+        SymbolEdges::Found { .. } => out.raw_line(0, symbol.fqdn().as_str())?,
+        SymbolEdges::Missing { fqdn: id, .. } => {
             out.raw_line(0, &format!("symbol not found: {}", id.as_str()))?;
         }
-        SymbolEdges::Unavailable { id, reason, .. } => {
+        SymbolEdges::Unavailable {
+            fqdn: id, reason, ..
+        } => {
             out.raw_line(0, &super::unavailable::line(*reason))?;
             out.raw_line(0, id.as_str())?;
         }

@@ -151,7 +151,7 @@ pub(super) fn violation(configuration: &WorkspaceConfiguration) -> Option<Config
     let mut roots = Vec::<&str>::new();
     for (name, profile) in &configuration.profiles {
         let detail = if !valid_registration_name(name)
-            || name.len() > crate::identity::SYMBOL_ID_BYTES_MAX - "local:".len()
+            || name.len() > crate::identity::SYMBOL_FQDN_BYTES_MAX - "local:".len()
         {
             Some("profile name is not canonical")
         } else if !valid_root(&profile.root) {

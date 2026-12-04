@@ -10,12 +10,12 @@ fn readers(body: &str) -> Vec<String> {
     calls(&result, "main.py")
         .filter(|edge| {
             source_of(edge, &source).ends_with(".read()")
-                && target(edge) == "rift://symbol/local/python/main#Item/read"
+                && target(edge) == "rift://symbol/local/~/python/main#Item/read"
         })
         .filter_map(|edge| edge.edge_from.as_ref())
         .map(|from| {
             from.as_str()
-                .strip_prefix("rift://symbol/local/python/main#")
+                .strip_prefix("rift://symbol/local/~/python/main#")
                 .expect("declaration in the main module")
                 .to_owned()
         })

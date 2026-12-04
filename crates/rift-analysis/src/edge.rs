@@ -26,8 +26,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use rift_core::{DeclarationBinding, LoopBudget, ReferenceRole, SourceUnitId, SymbolId};
-use rift_protocol::identity::{SymbolIdentity, SymbolPath};
+use rift_core::{DeclarationBinding, LoopBudget, ReferenceRole, SourceUnitId};
+use rift_protocol::identity::{SymbolFqdn, SymbolPath};
 use rift_protocol::read::EdgeKind;
 use rift_provider::{NormalizedGraph, NormalizedReference, NormalizedTarget};
 
@@ -45,7 +45,7 @@ use crate::static_resolution::{ExternalOccurrence, OccurrenceRange, StaticResolu
 pub const EDGES_MAX: usize = 10_000_000;
 
 mod incremental;
-type Adjacency = Arc<BTreeMap<SymbolId, Arc<Vec<Edge>>>>;
+type Adjacency = Arc<BTreeMap<SymbolFqdn, Arc<Vec<Edge>>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileModuleReference {
@@ -60,14 +60,35 @@ enum FileModuleReference {
     InlineImportModule,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TargetEvidence {
+    facet: Option<DeclarationBinding>,
+    revision: Option<Arc<rift_protocol::revision::Revision>>,
+}
+
+impl TargetEvidence {
+    fn new(
+        facet: Option<&DeclarationBinding>,
+        revision: Option<&rift_protocol::revision::Revision>,
+    ) -> Option<Arc<Self>> {
+        (facet.is_some() || revision.is_some()).then(|| {
+            Arc::new(Self {
+                facet: facet.cloned(),
+                revision: revision.cloned().map(Arc::new),
+            })
+        })
+    }
+}
+
 /// One resolved reference edge: the enclosing definition a reference occurred in, the
 /// established symbol it resolved to, and the reference's portable category.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edge {
-    from: SymbolId,
-    to: SymbolId,
+    from: SymbolFqdn,
+    to: SymbolFqdn,
     kind: EdgeKind,
     occurrence: DeclarationBinding,
+    target: Option<Arc<TargetEvidence>>,
     static_callee: Option<rift_syntax::ByteRange>,
     derivation: rift_protocol::read::EdgeDerivation,
     from_graph: bool,
@@ -142,17 +163,13 @@ impl Edge {
     pub fn to_protocol(&self) -> rift_protocol::index::StoredEdge {
         rift_protocol::index::StoredEdge {
             producer: None,
-            from: rift_protocol::read::SymbolId(self.from.as_str().to_owned()),
-            to: rift_protocol::read::SymbolId(self.to.as_str().to_owned()),
+            from: self.from.clone(),
+            to: self.to.clone(),
             kind: rift_protocol::read::ExactKind(self.kind.as_ref().to_owned()),
             kinds: vec![self.kind],
-            occurrence: Some(rift_protocol::read::SourceUnitSpan {
-                unit: rift_protocol::read::SourceUnitId(self.occurrence.unit().to_string()),
-                range: rift_protocol::read::TextRange {
-                    start: self.occurrence.range().start(),
-                    end: self.occurrence.range().end(),
-                },
-            }),
+            occurrence: Some((&self.occurrence).into()),
+            target_facet: self.target_facet().map(Into::into),
+            target_revision: self.target_revision().cloned(),
             provider: rift_protocol::read::EdgeProvider::Static,
             derivation: self.derivation,
             confidence: None,
@@ -161,13 +178,13 @@ impl Edge {
     }
     /// The enclosing definition the edge starts at.
     #[must_use]
-    pub const fn from(&self) -> &SymbolId {
+    pub const fn from(&self) -> &SymbolFqdn {
         &self.from
     }
 
     /// The established symbol the edge points at.
     #[must_use]
-    pub const fn to(&self) -> &SymbolId {
+    pub const fn to(&self) -> &SymbolFqdn {
         &self.to
     }
 
@@ -181,6 +198,22 @@ impl Edge {
     #[must_use]
     pub const fn occurrence(&self) -> &DeclarationBinding {
         &self.occurrence
+    }
+
+    /// The physical facet established by resolution.
+    #[must_use]
+    pub fn target_facet(&self) -> Option<&DeclarationBinding> {
+        self.target
+            .as_ref()
+            .and_then(|target| target.facet.as_ref())
+    }
+
+    /// The package or runtime release selected for the target.
+    #[must_use]
+    pub fn target_revision(&self) -> Option<&rift_protocol::revision::Revision> {
+        self.target
+            .as_ref()
+            .and_then(|target| target.revision.as_deref())
     }
 
     /// The authored static callee range used to compare independently resolved call sites.
@@ -202,12 +235,12 @@ impl Edge {
 pub(crate) struct UnitDefinitions {
     publication: std::sync::Weak<rift_provider::PublicationSet>,
     spans: DefinitionSpans,
-    edge_modules: BTreeMap<SourceUnitId, SymbolId>,
+    edge_modules: BTreeMap<SourceUnitId, SymbolFqdn>,
     adjacency: Option<Arc<incremental::Snapshot>>,
 }
 
 #[derive(Debug)]
-struct DefinitionSpans(BTreeMap<SourceUnitId, Arc<EnclosingDefinitions<SymbolId>>>);
+struct DefinitionSpans(BTreeMap<SourceUnitId, Arc<EnclosingDefinitions<SymbolFqdn>>>);
 
 /// Admitted syntax rows for each physical unit and the previous checked definition spans.
 #[derive(Debug, Default)]
@@ -233,9 +266,9 @@ impl UnitDefinitions {
         positions: impl IntoIterator<Item = usize>,
         units: Option<&BTreeSet<SourceUnitId>>,
     ) -> Self {
-        let mut by_unit: BTreeMap<SourceUnitId, Vec<(u64, u64, SymbolId)>> = BTreeMap::new();
-        let mut namespaces = BTreeMap::<SourceUnitId, (SymbolIdentity, usize)>::new();
-        let mut declared_edge_modules = BTreeMap::<SourceUnitId, SymbolId>::new();
+        let mut by_unit: BTreeMap<SourceUnitId, Vec<(u64, u64, SymbolFqdn)>> = BTreeMap::new();
+        let mut namespaces = BTreeMap::<SourceUnitId, (SymbolFqdn, usize)>::new();
+        let mut declared_edge_modules = BTreeMap::<SourceUnitId, SymbolFqdn>::new();
         for position in positions {
             let Some((_, Some(identity))) = graph.record_state(position) else {
                 continue;
@@ -249,15 +282,13 @@ impl UnitDefinitions {
                 .filter(|binding| units.is_none_or(|units| units.contains(binding.unit())))
             {
                 let range = binding.range();
-                let (is_module, address) = declared.get_or_insert_with(|| {
-                    let is_module =
-                        contributions
-                            .clone()
-                            .filter_map(|(_, facts)| facts)
-                            .any(|facts| {
-                                facts.language().name == "python" && facts.kind().0 == "module"
-                            });
-                    (is_module, SymbolIdentity::parse(identity.as_str()).ok())
+                let is_module = declared.get_or_insert_with(|| {
+                    contributions
+                        .clone()
+                        .filter_map(|(_, facts)| facts)
+                        .any(|facts| {
+                            facts.language().name == "python" && facts.kind().0 == "module"
+                        })
                 });
                 if *is_module {
                     // The module owns occurrences outside its declarations. An exact
@@ -265,14 +296,12 @@ impl UnitDefinitions {
                     declared_edge_modules.insert(binding.unit().clone(), identity.clone());
                     continue;
                 }
-                if let Some(address) = address {
-                    namespaces
-                        .entry(binding.unit().clone())
-                        .and_modify(|(first, shared)| {
-                            *shared = shared_namespace_len(first, address, *shared);
-                        })
-                        .or_insert_with(|| (address.clone(), address.path().namespace().len()));
-                }
+                namespaces
+                    .entry(binding.unit().clone())
+                    .and_modify(|(first, shared)| {
+                        *shared = shared_namespace_len(first, identity, *shared);
+                    })
+                    .or_insert_with(|| (identity.clone(), identity.path().module().len()));
                 by_unit.entry(binding.unit().clone()).or_default().push((
                     range.start(),
                     range.end(),
@@ -291,13 +320,13 @@ impl UnitDefinitions {
                     return None;
                 }
                 let path = address.path();
-                let namespace = if shared == path.namespace().len() {
+                let namespace = if shared == path.module().len() {
                     path.with_declarations(Vec::new())
                 } else {
-                    SymbolPath::module(path.namespace()[..shared].to_vec())
+                    SymbolPath::from_module(path.module()[..shared].to_vec())
                 };
-                let module = address.with_path(namespace).ok()?;
-                Some((unit, SymbolId::new(module.wire_identity()).ok()?))
+                let module = address.with_path(&namespace).ok()?;
+                Some((unit, module))
             })
             .collect::<BTreeMap<_, _>>();
         edge_modules.extend(declared_edge_modules);
@@ -410,9 +439,9 @@ impl DefinitionSpans {
     /// The innermost definition enclosing the occurrence, then its unit's module.
     fn resolve<'definitions>(
         &'definitions self,
-        edge_modules: &'definitions BTreeMap<SourceUnitId, SymbolId>,
+        edge_modules: &'definitions BTreeMap<SourceUnitId, SymbolFqdn>,
         occurrence: &DeclarationBinding,
-    ) -> Option<&'definitions SymbolId> {
+    ) -> Option<&'definitions SymbolFqdn> {
         let range = occurrence.range();
         self.0
             .get(occurrence.unit())
@@ -424,17 +453,17 @@ impl DefinitionSpans {
 #[derive(Default)]
 struct DefinitionCursor<'a> {
     unit: Option<&'a SourceUnitId>,
-    definitions: Option<&'a EnclosingDefinitions<SymbolId>>,
-    module: Option<&'a SymbolId>,
+    definitions: Option<&'a EnclosingDefinitions<SymbolFqdn>>,
+    module: Option<&'a SymbolFqdn>,
 }
 
 impl<'a> DefinitionCursor<'a> {
     fn resolve(
         &mut self,
         spans: &'a DefinitionSpans,
-        modules: &'a BTreeMap<SourceUnitId, SymbolId>,
+        modules: &'a BTreeMap<SourceUnitId, SymbolFqdn>,
         occurrence: &'a DeclarationBinding,
-    ) -> Option<&'a SymbolId> {
+    ) -> Option<&'a SymbolFqdn> {
         let unit = occurrence.unit();
         if self.unit != Some(unit) {
             self.unit = Some(unit);
@@ -449,23 +478,23 @@ impl<'a> DefinitionCursor<'a> {
 }
 
 /// Number of leading namespace components the unit's declarations share.
-fn shared_namespace_len(first: &SymbolIdentity, next: &SymbolIdentity, limit: usize) -> usize {
-    if first.owner() != next.owner() || first.language() != next.language() {
+fn shared_namespace_len(first: &SymbolFqdn, next: &SymbolFqdn, limit: usize) -> usize {
+    if first.namespace() != next.namespace() || first.language() != next.language() {
         return 0;
     }
     let first = first.path();
     let next = next.path();
     if first.is_file() || next.is_file() {
         // A shared directory cannot identify a source file.
-        return if first.is_file() == next.is_file() && first.namespace() == next.namespace() {
+        return if first.is_file() == next.is_file() && first.module() == next.module() {
             limit
         } else {
             0
         };
     }
-    first.namespace()[..limit]
+    first.module()[..limit]
         .iter()
-        .zip(next.namespace())
+        .zip(next.module())
         .take_while(|(left, right)| left == right)
         .count()
 }
@@ -474,7 +503,7 @@ fn shared_namespace_len(first: &SymbolIdentity, next: &SymbolIdentity, limit: us
 /// store's edges carry. `Unknown` - a provider exposing no sharper role - and every role this
 /// mapping has no sharper kind for falls back to `References`, the kind's general-mention
 /// sense.
-const fn role_kind(role: ReferenceRole) -> EdgeKind {
+pub(crate) const fn role_kind(role: ReferenceRole) -> EdgeKind {
     match role {
         ReferenceRole::Definition => EdgeKind::Declares,
         ReferenceRole::Read => EdgeKind::Reads,
@@ -491,7 +520,7 @@ const fn role_kind(role: ReferenceRole) -> EdgeKind {
 /// symbol - contributes no edge.
 fn reference_edges<'graph>(
     reference: &'graph NormalizedReference,
-    from: &'graph SymbolId,
+    from: &'graph SymbolFqdn,
     kind: EdgeKind,
 ) -> impl Iterator<Item = Edge> + 'graph {
     reference.targets().iter().filter_map(move |target| {
@@ -503,6 +532,7 @@ fn reference_edges<'graph>(
             to: to.clone(),
             kind,
             occurrence: reference.binding().clone(),
+            target: None,
             static_callee: None,
             derivation: rift_protocol::read::EdgeDerivation::Resolution,
             from_graph: false,
@@ -523,6 +553,7 @@ fn edge_order(left: &Edge, right: &Edge) -> Ordering {
         left.occurrence.unit(),
         left.occurrence.range().start(),
         left.occurrence.range().end(),
+        left.target_revision(),
     )
         .cmp(&(
             &right.from,
@@ -531,6 +562,7 @@ fn edge_order(left: &Edge, right: &Edge) -> Ordering {
             right.occurrence.unit(),
             right.occurrence.range().start(),
             right.occurrence.range().end(),
+            right.target_revision(),
         ))
 }
 
@@ -545,7 +577,7 @@ pub struct EdgeStore {
     dropped_edges: u64,
     /// Whether static resolution ended on a work budget before it read every site.
     resolution_ended: bool,
-    edge_modules: BTreeMap<SourceUnitId, SymbolId>,
+    edge_modules: BTreeMap<SourceUnitId, SymbolFqdn>,
 }
 
 impl get_size2::GetSize for Edge {
@@ -573,6 +605,25 @@ impl get_size2::GetSize for Edge {
             get_size2::GetSize::get_heap_size_with_tracker(&self.occurrence, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
+        if let Some(target) = &self.target {
+            let (field, next) =
+                rift_protocol::retained_arc_material(target, tracker, |target, tracker| {
+                    let (facet, tracker) =
+                        get_size2::GetSize::get_heap_size_with_tracker(&target.facet, tracker);
+                    let (revision, tracker) = if let Some(revision) = &target.revision {
+                        rift_protocol::retained_arc_material(
+                            revision,
+                            tracker,
+                            get_size2::GetSize::get_heap_size_with_tracker,
+                        )
+                    } else {
+                        (0, tracker)
+                    };
+                    (facet.saturating_add(revision), tracker)
+                });
+            bytes = bytes.saturating_add(field);
+            tracker = next;
+        }
         (bytes, tracker)
     }
 }
@@ -603,8 +654,8 @@ impl get_size2::GetSize for EdgeStore {
 fn admit_external<'a>(
     external: &'a [ExternalOccurrence],
     spans: &'a DefinitionSpans,
-    edge_modules: &'a BTreeMap<SourceUnitId, SymbolId>,
-    admitted: &mut BTreeMap<&'a SymbolId, Vec<Edge>>,
+    edge_modules: &'a BTreeMap<SourceUnitId, SymbolFqdn>,
+    admitted: &mut BTreeMap<&'a SymbolFqdn, Vec<Edge>>,
 ) {
     let mut definitions = DefinitionCursor::default();
     for occurrence in external {
@@ -619,8 +670,8 @@ fn admit_external<'a>(
 fn admit_occurrences<'a>(
     occurrences: OccurrenceRange<'a>,
     spans: &'a DefinitionSpans,
-    edge_modules: &'a BTreeMap<SourceUnitId, SymbolId>,
-    admitted: &mut BTreeMap<&'a SymbolId, Vec<Edge>>,
+    edge_modules: &'a BTreeMap<SourceUnitId, SymbolFqdn>,
+    admitted: &mut BTreeMap<&'a SymbolFqdn, Vec<Edge>>,
     file_module_reference: FileModuleReference,
 ) {
     let mut definitions = DefinitionCursor::default();
@@ -640,9 +691,9 @@ fn admit_occurrences<'a>(
 fn collect_occurrence_edges<'a>(
     occurrences: OccurrenceRange<'a>,
     spans: &'a DefinitionSpans,
-    edge_modules: &'a BTreeMap<SourceUnitId, SymbolId>,
+    edge_modules: &'a BTreeMap<SourceUnitId, SymbolFqdn>,
     file_module_reference: FileModuleReference,
-) -> BTreeMap<&'a SymbolId, Vec<Edge>> {
+) -> BTreeMap<&'a SymbolFqdn, Vec<Edge>> {
     let collect = |rows: OccurrenceRange<'a>| {
         let mut edges = BTreeMap::new();
         admit_occurrences(rows, spans, edge_modules, &mut edges, file_module_reference);
@@ -763,12 +814,18 @@ struct StaticBatch<'a> {
     mode: FileModuleReference,
 }
 
-fn static_batches(resolution: &mut StaticResolution) -> [StaticBatch<'_>; 69] {
+const STATIC_BATCHES: usize = 70;
+
+fn static_batches(resolution: &mut StaticResolution) -> [StaticBatch<'_>; STATIC_BATCHES] {
+    let late_external_start = resolution
+        .late_external_start
+        .take()
+        .unwrap_or(resolution.external.len());
     let supplemental_start = resolution.supplemental_start.take();
     let (value_qualifier, value_qualifier_external) = resolution
         .python_value_qualifier_start
         .take()
-        .map_or((None, resolution.external.len()), |(internal, external)| {
+        .map_or((None, late_external_start), |(internal, external)| {
             (Some(internal), external)
         });
     let (alias, alias_external) = resolution
@@ -778,17 +835,23 @@ fn static_batches(resolution: &mut StaticResolution) -> [StaticBatch<'_>; 69] {
             (Some(internal), external)
         });
     let tail_starts = static_tail_starts(resolution, alias, value_qualifier);
-    let mut boundaries = [0; 70];
+    let mut boundaries = [0; STATIC_BATCHES + 1];
     let mut next = resolution.occurrences.len();
-    boundaries[69] = next;
-    for (boundary, start) in boundaries[2..69].iter_mut().zip(tail_starts).rev() {
+    boundaries[STATIC_BATCHES] = next;
+    boundaries[STATIC_BATCHES - 1] = next;
+    for (boundary, start) in boundaries[2..STATIC_BATCHES - 1]
+        .iter_mut()
+        .zip(tail_starts)
+        .rev()
+    {
         next = start.unwrap_or(next);
         *boundary = next;
     }
     let (internal, external) = supplemental_start.unwrap_or((boundaries[2], alias_external));
     boundaries[1] = internal;
+    let (earlier_external, late_external) = resolution.external.split_at(late_external_start);
     let (ordinary_external, qualifier_external_rows) =
-        resolution.external.split_at(value_qualifier_external);
+        earlier_external.split_at(value_qualifier_external);
     let (incumbent_external, alias_external_rows) = ordinary_external.split_at(alias_external);
     let (primary_external, supplemental_external) = incumbent_external.split_at(external);
     let mut batches = std::array::from_fn(|index| {
@@ -815,6 +878,7 @@ fn static_batches(resolution: &mut StaticResolution) -> [StaticBatch<'_>; 69] {
     batches[1].external = supplemental_external;
     batches[26].external = alias_external_rows;
     batches[43].external = qualifier_external_rows;
+    batches[STATIC_BATCHES - 1].external = late_external;
     // New ECMAScript references use the capacity left by the earlier stages.
     batches[15..36].rotate_left(11);
     // Preserve the established Rust and ECMAScript order ahead of newer Rust sites.
@@ -826,7 +890,7 @@ impl EdgeStore {
     fn add_batches(
         &mut self,
         spans: &DefinitionSpans,
-        batches: &[StaticBatch<'_>; 69],
+        batches: &[StaticBatch<'_>; STATIC_BATCHES],
         edges_max: usize,
     ) -> bool {
         if batches
@@ -854,18 +918,12 @@ impl EdgeStore {
                 .saturating_add(u64::try_from(edges.len() - fits).unwrap_or(u64::MAX));
             remaining -= fits;
             changed |= fits > 0;
-            if fits > 0
-                && fits < edges.len()
-                && let Ok(source) = SymbolIdentity::parse(from.as_str())
-            {
+            if fits > 0 && fits < edges.len() {
                 // Give edges within the source namespace priority in a partial batch.
-                let namespace_len = source.path().namespace().len();
+                let namespace_len = from.path().module().len();
                 edges.sort_by_cached_key(|edge| {
-                    !SymbolIdentity::parse(edge.to.as_str()).is_ok_and(|target| {
-                        target.path().namespace().len() == namespace_len
-                            && shared_namespace_len(&source, &target, namespace_len)
-                                == namespace_len
-                    })
+                    edge.to.path().module().len() != namespace_len
+                        || shared_namespace_len(from, &edge.to, namespace_len) != namespace_len
                 });
             }
             edges.truncate(fits);
@@ -881,7 +939,7 @@ impl EdgeStore {
         changed
     }
 
-    fn deduplicate_static_batches(&self, batches: &mut [BTreeMap<&SymbolId, Vec<Edge>>]) {
+    fn deduplicate_static_batches(&self, batches: &mut [BTreeMap<&SymbolFqdn, Vec<Edge>>]) {
         for position in 0..batches.len() {
             let (prior, next) = batches.split_at_mut(position);
             let mut earlier = Vec::with_capacity(prior.len().saturating_add(1));
@@ -928,7 +986,7 @@ impl EdgeStore {
     /// established one, else the shared namespace of the unit's declarations.
     pub(crate) fn build_placed(
         graph: &NormalizedGraph,
-        modules: BTreeMap<SourceUnitId, SymbolId>,
+        modules: BTreeMap<SourceUnitId, SymbolFqdn>,
         edges_max: usize,
     ) -> Self {
         let (mut store, _) = Self::build_with_spans(graph, modules, edges_max, None);
@@ -940,7 +998,7 @@ impl EdgeStore {
     #[cfg(test)]
     pub(crate) fn build_resolving(
         graph: &NormalizedGraph,
-        modules: BTreeMap<SourceUnitId, SymbolId>,
+        modules: BTreeMap<SourceUnitId, SymbolFqdn>,
         edges_max: usize,
         resolve: impl FnOnce() -> StaticResolution + Send,
     ) -> (Self, StaticResolution) {
@@ -951,7 +1009,7 @@ impl EdgeStore {
 
     pub(crate) fn build_resolving_definitions(
         graph: &NormalizedGraph,
-        modules: BTreeMap<SourceUnitId, SymbolId>,
+        modules: BTreeMap<SourceUnitId, SymbolFqdn>,
         edges_max: usize,
         reuse: Option<&DefinitionReuse>,
         resolve: impl FnOnce() -> StaticResolution + Send,
@@ -1011,7 +1069,7 @@ impl EdgeStore {
 
     fn build_with_spans(
         graph: &NormalizedGraph,
-        modules: BTreeMap<SourceUnitId, SymbolId>,
+        modules: BTreeMap<SourceUnitId, SymbolFqdn>,
         edges_max: usize,
         reuse: Option<&DefinitionReuse>,
     ) -> (Self, UnitDefinitions) {
@@ -1028,8 +1086,8 @@ impl EdgeStore {
         // A declaration can belong to a type of another module, so the module placement
         // established decides before the common parent of the declarations.
         edge_modules.extend(modules);
-        let mut outgoing: BTreeMap<SymbolId, Vec<Edge>> = BTreeMap::new();
-        let mut incoming: BTreeMap<SymbolId, Vec<Edge>> = BTreeMap::new();
+        let mut outgoing: BTreeMap<SymbolFqdn, Vec<Edge>> = BTreeMap::new();
+        let mut incoming: BTreeMap<SymbolFqdn, Vec<Edge>> = BTreeMap::new();
         let mut budget = LoopBudget::new(edges_max);
         let mut dropped_edges: u64 = 0;
         for reference in graph.references() {
@@ -1076,6 +1134,7 @@ impl EdgeStore {
                         to: to.clone(),
                         kind: crate::analyzer::edge_kind(edge.kind()),
                         occurrence: occurrence.clone(),
+                        target: TargetEvidence::new(edge.target_facet(), None),
                         static_callee: None,
                         derivation,
                         from_graph: true,
@@ -1111,8 +1170,32 @@ impl EdgeStore {
 
     /// Canonical source module used by references outside every declaration.
     #[must_use]
-    pub fn edge_module(&self, unit: &SourceUnitId) -> Option<&SymbolId> {
+    pub fn edge_module(&self, unit: &SourceUnitId) -> Option<&SymbolFqdn> {
         self.edge_modules.get(unit)
+    }
+
+    /// Binds the selected package release on both directions of the same captured rows.
+    pub(crate) fn bind_package_release(
+        &mut self,
+        revision: &rift_protocol::revision::Revision,
+        targets: &BTreeSet<&SymbolFqdn>,
+    ) {
+        let revision = Arc::new(revision.clone());
+        let needs_release =
+            |edge: &Edge| edge.target_revision().is_none() && targets.contains(&edge.to);
+        for adjacency in [&mut self.outgoing, &mut self.incoming] {
+            for rows in Arc::make_mut(adjacency).values_mut() {
+                if !rows.iter().any(&needs_release) {
+                    continue;
+                }
+                let rows = Arc::make_mut(rows);
+                for edge in rows.iter_mut().filter(|edge| needs_release(edge)) {
+                    let target = edge.target.get_or_insert_default();
+                    Arc::make_mut(target).revision = Some(Arc::clone(&revision));
+                }
+                rows.sort_by(edge_order);
+            }
+        }
     }
 
     /// Every captured edge, ordered by source and target.
@@ -1122,13 +1205,13 @@ impl EdgeStore {
 
     /// Edges starting at `from`, in deterministic order. Empty when `from` has none.
     #[must_use]
-    pub fn outgoing(&self, from: &SymbolId) -> &[Edge] {
+    pub fn outgoing(&self, from: &SymbolFqdn) -> &[Edge] {
         self.outgoing.get(from).map_or(&[], |rows| rows.as_slice())
     }
 
     /// Edges pointing at `to`, in deterministic order. Empty when `to` has none.
     #[must_use]
-    pub fn incoming(&self, to: &SymbolId) -> &[Edge] {
+    pub fn incoming(&self, to: &SymbolFqdn) -> &[Edge] {
         self.incoming.get(to).map_or(&[], |rows| rows.as_slice())
     }
 
@@ -1172,9 +1255,9 @@ mod tests {
         Contribution, ContributionKey, ContributionOrigin, ContributionReference,
         DeclarationBinding, ExactKind, IndexRevision, Language, PortableSymbolFacts, ProviderId,
         ProviderRevision, ProviderSymbolId, SourceApplicability, SourceKind, SourceLocation,
-        SourcePath, SourceRange, SourceResolverId, SourceRevision, SourceUnitId, SymbolId,
-        TreeRevision,
+        SourcePath, SourceRange, SourceResolverId, SourceRevision, SourceUnitId, TreeRevision,
     };
+    use rift_protocol::identity::SymbolFqdn;
     use rift_provider::{
         NormalizedGraph, Normalizer, ProviderPublication, PublicationLimits, PublicationSet,
     };
@@ -1215,34 +1298,44 @@ mod tests {
         .expect("fixture origin")
     }
 
-    fn fixture_symbol(name: &str) -> SymbolId {
-        let identity = rift_protocol::identity::SymbolIdentity::new(
-            rift_protocol::identity::SymbolOwner::Local,
-            Language {
+    fn fixture_symbol(name: &str) -> SymbolFqdn {
+        let identity = rift_protocol::identity::SymbolFqdn::new(
+            rift_protocol::identity::SymbolNamespace::Local,
+            &Language {
                 name: "rust".to_owned(),
                 dialect: None,
             },
-            rift_protocol::identity::SymbolPath::declaration(
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".to_owned()],
                 vec![name.to_owned()],
             ),
         )
         .expect("canonical fixture identity");
-        SymbolId::new(identity.wire_identity()).expect("fixture symbol")
+        SymbolFqdn::parse(identity.as_str()).expect("fixture symbol")
     }
 
     /// One definition contribution: an established identity, anchored at `range` in `path`.
     fn definition(symbol: &str, identity: &str, path: &str, range: (u64, u64)) -> Contribution {
+        definition_with_anchor(symbol, Some(identity), path, range)
+    }
+
+    fn definition_with_anchor(
+        symbol: &str,
+        anchor: Option<&str>,
+        path: &str,
+        range: (u64, u64),
+    ) -> Contribution {
+        let name = anchor.unwrap_or(symbol);
         let facts = PortableSymbolFacts::new(
             Language {
                 name: "rust".to_owned(),
                 dialect: None,
             },
-            identity,
-            identity,
+            name,
+            name,
             ExactKind("function".to_owned()),
         );
-        Contribution::builder(
+        let mut builder = Contribution::builder(
             ContributionKey::new(
                 provider("syntax"),
                 ProviderRevision::new(1).expect("fixture provider revision"),
@@ -1252,10 +1345,11 @@ mod tests {
             facts,
             authored_origin(),
         )
-        .source(binding(path, range.0, range.1))
-        .identity_anchor(SymbolId::new(identity).expect("fixture identity"))
-        .build()
-        .expect("fixture definition contribution")
+        .source(binding(path, range.0, range.1));
+        if let Some(anchor) = anchor {
+            builder = builder.identity_anchor(SymbolFqdn::parse(anchor).expect("fixture FQDN"));
+        }
+        builder.build().expect("fixture definition contribution")
     }
 
     /// One reference-only contribution, carrying no facts and no source binding of its own -
@@ -1411,8 +1505,8 @@ mod tests {
         );
     }
 
-    fn symbol(text: &str) -> SymbolId {
-        SymbolId::new(text).expect("fixture symbol identity")
+    fn symbol(text: &str) -> SymbolFqdn {
+        SymbolFqdn::parse(text).expect("fixture symbol FQDN")
     }
 
     #[test]
@@ -1517,9 +1611,10 @@ mod tests {
     #[test]
     fn reference_without_an_established_namespace_yields_no_edge() {
         let occurrence = binding("src/lib.rs", 100, 105);
-        let alpha = symbol("rift://symbol/local/rust/invalid%2fanchor#alpha");
+        let alpha = fixture_symbol("alpha");
         let contributions = vec![
-            definition("alpha", alpha.as_str(), "src/lib.rs", (0, 40)),
+            definition("alpha", alpha.as_str(), "src/other.rs", (0, 40)),
+            definition_with_anchor("unresolved", None, "src/lib.rs", (0, 40)),
             reference(
                 "module_ref_alpha",
                 occurrence,
@@ -1539,63 +1634,58 @@ mod tests {
         let unit = source_unit(path);
         let cases = [
             (
-                "rift://symbol/local/rust/crate/a%2Fb#one",
-                "rift://symbol/local/rust/crate/a%2Fb#two/child",
-                Some("rift://symbol/local/rust/crate/a%2Fb"),
+                "rift://symbol/local/~/rust/crate/a%2Fb#one",
+                "rift://symbol/local/~/rust/crate/a%2Fb#two/child",
+                Some("rift://symbol/local/~/rust/crate/a%2Fb"),
             ),
             (
-                "rift://symbol/local/rust/crate/mod#one",
-                "rift://symbol/local/rust/crate/modx#two",
-                Some("rift://symbol/local/rust/crate"),
+                "rift://symbol/local/~/rust/crate/mod#one",
+                "rift://symbol/local/~/rust/crate/modx#two",
+                Some("rift://symbol/local/~/rust/crate"),
             ),
             (
-                "rift://symbol/local/rust/crate#one",
-                "rift://symbol/local/rust/crate/child#two",
-                Some("rift://symbol/local/rust/crate"),
+                "rift://symbol/local/~/rust/crate#one",
+                "rift://symbol/local/~/rust/crate/child#two",
+                Some("rift://symbol/local/~/rust/crate"),
             ),
             (
-                "rift://symbol/local/rust/one#item",
-                "rift://symbol/local/rust/two#item",
+                "rift://symbol/local/~/rust/one#item",
+                "rift://symbol/local/~/rust/two#item",
                 None,
             ),
             (
-                "rift://symbol/local/rust/crate#one",
-                "rift://symbol/local@other/rust/crate#two",
+                "rift://symbol/local/~/rust/crate#one",
+                "rift://symbol/local@other/~/rust/crate#two",
                 None,
             ),
             (
-                "rift://symbol/local/rust/crate#one",
-                "rift://symbol/local/python/crate#two",
+                "rift://symbol/local/~/rust/crate#one",
+                "rift://symbol/local/~/python/crate#two",
                 None,
             ),
             (
-                "rift://symbol/npm/@types/node/typescript/node#one",
-                "rift://symbol/npm/@types/node/typescript/node#two",
-                Some("rift://symbol/npm/@types/node/typescript/node"),
+                "rift://symbol/npm/@types/node/~/typescript/node#one",
+                "rift://symbol/npm/@types/node/~/typescript/node#two",
+                Some("rift://symbol/npm/@types/node/~/typescript/node"),
             ),
             (
-                "rift://symbol/stdlib/cpython/python/builtins#one",
-                "rift://symbol/stdlib/cpython/python/builtins#two",
-                Some("rift://symbol/stdlib/cpython/python/builtins"),
+                "rift://symbol/stdlib/cpython/~/python/builtins#one",
+                "rift://symbol/stdlib/cpython/~/python/builtins#two",
+                Some("rift://symbol/stdlib/cpython/~/python/builtins"),
             ),
             (
-                "rift://symbol/local/rust/crate#one",
-                "rift://symbol/local/rust/invalid%2fanchor#two",
-                Some("rift://symbol/local/rust/crate"),
+                "rift://symbol/local/~/typescript/@file/src/lib.ts#one",
+                "rift://symbol/local/~/typescript/@file/src/lib.ts#two/child",
+                Some("rift://symbol/local/~/typescript/@file/src/lib.ts"),
             ),
             (
-                "rift://symbol/local/typescript/@file/src/lib.ts#one",
-                "rift://symbol/local/typescript/@file/src/lib.ts#two/child",
-                Some("rift://symbol/local/typescript/@file/src/lib.ts"),
-            ),
-            (
-                "rift://symbol/local/typescript/@file/src/lib.ts#one",
-                "rift://symbol/local/typescript/@file/src/main.ts#two",
+                "rift://symbol/local/~/typescript/@file/src/lib.ts#one",
+                "rift://symbol/local/~/typescript/@file/src/main.ts#two",
                 None,
             ),
             (
-                "rift://symbol/local/typescript/@file/src/lib.ts#one",
-                "rift://symbol/local/typescript/src/lib.ts#two",
+                "rift://symbol/local/~/typescript/@file/src/lib.ts#one",
+                "rift://symbol/local/~/typescript/src/lib.ts#two",
                 None,
             ),
         ];
@@ -1607,16 +1697,26 @@ mod tests {
             assert_eq!(
                 EdgeStore::build(&graph)
                     .edge_module(&unit)
-                    .map(SymbolId::as_str),
+                    .map(SymbolFqdn::as_str),
                 expected
             );
         }
+        let graph = graph(vec![
+            definition("left", "rift://symbol/local/~/rust/crate#one", path, (0, 4)),
+            definition_with_anchor("right", None, path, (5, 9)),
+        ]);
+        assert_eq!(
+            EdgeStore::build(&graph)
+                .edge_module(&unit)
+                .map(SymbolFqdn::as_str),
+            Some("rift://symbol/local/~/rust/crate")
+        );
     }
 
     #[test]
     fn test_edge_module_scope_keeps_import_and_type_occurrences() {
         let alpha = fixture_symbol("alpha");
-        let module = symbol("rift://symbol/local/rust/fixture");
+        let module = symbol("rift://symbol/local/~/rust/fixture");
         let store = EdgeStore::build(&graph(vec![
             definition("alpha", alpha.as_str(), "src/lib.rs", (0, 40)),
             reference(
@@ -1725,7 +1825,7 @@ mod tests {
             definition("zeta", zeta.as_str(), path, (20, 40)),
             definition("callee", callee.as_str(), path, (40, 60)),
         ]);
-        let occurrence = |from: &SymbolId, start, role| StaticOccurrence {
+        let occurrence = |from: &SymbolFqdn, start, role| StaticOccurrence {
             binding: binding(path, start, start + 1),
             target: NormalizedTarget::Symbol(callee.clone()),
             target_binding: None,
@@ -1828,20 +1928,21 @@ mod tests {
         let replacement = fixture_symbol("new");
         let stable = fixture_symbol("stable");
         let graph = graph(vec![definition("from", from.as_str(), "entry.ts", (1, 60))]);
-        let occurrence =
-            |file: &str, endpoint: &rift_core::SymbolId, offset: u64| StaticOccurrence {
-                binding: binding(file, offset, offset + 1),
-                target: NormalizedTarget::Symbol(endpoint.clone()),
-                target_binding: None,
-                source_digest: rift_core::FileDigest::of(b"row"),
-                callee_range: rift_syntax::ByteRange {
-                    start: offset,
-                    end: offset + 1,
-                },
-                role: ReferenceRole::Call,
-                edge_from: Some(from.clone()),
-                edge_kind: None,
-            };
+        let occurrence = |file: &str,
+                          endpoint: &rift_protocol::identity::SymbolFqdn,
+                          offset: u64| StaticOccurrence {
+            binding: binding(file, offset, offset + 1),
+            target: NormalizedTarget::Symbol(endpoint.clone()),
+            target_binding: None,
+            source_digest: rift_core::FileDigest::of(b"row"),
+            callee_range: rift_syntax::ByteRange {
+                start: offset,
+                end: offset + 1,
+            },
+            role: ReferenceRole::Call,
+            edge_from: Some(from.clone()),
+            edge_kind: None,
+        };
         let build = |previous: Option<Arc<UnitDefinitions>>, cap, contents: &[(u8, u64)]| {
             let resolve = || {
                 let mut occurrences = contents
@@ -1899,7 +2000,7 @@ mod tests {
 
     fn shared_call_rows(
         unit: &DeclarationBinding,
-        target: &SymbolId,
+        target: &SymbolFqdn,
     ) -> Arc<Vec<super::StaticOccurrence>> {
         use super::StaticOccurrence;
         use rift_provider::NormalizedTarget;
@@ -1932,8 +2033,8 @@ mod tests {
         let raw = shared_call_rows(&unit, &target);
         let _witness = Arc::downgrade(&raw);
         let build = |prior: Option<Arc<UnitDefinitions>>,
-                     owner: &SymbolId,
-                     external: &SymbolId,
+                     owner: &SymbolFqdn,
+                     external: &SymbolFqdn,
                      cap,
                      split: bool,
                      defined: bool| {
@@ -1953,8 +2054,11 @@ mod tests {
                     occurrences,
                     supplemental_start: Some((if split { 1 } else { 2 }, 0)),
                     external: vec![ExternalOccurrence {
+                        target_binding: None,
+                        target_revision: None,
                         binding: unit.clone(),
                         target: external.clone(),
+                        source_digest: rift_core::FileDigest::of(b"fixture"),
                         callee_range: rift_syntax::ByteRange { start: 4, end: 5 },
                         role: ReferenceRole::Read,
                         edge_from: None,
@@ -2118,8 +2222,11 @@ mod tests {
             StaticResolution {
                 occurrences: vec![occurrence(20, 25), occurrence(27, 32), occurrence(2, 6)].into(),
                 external: vec![ExternalOccurrence {
+                    target_binding: None,
+                    target_revision: None,
                     binding: binding(path, 31, 37),
                     target: fixture_symbol("external"),
+                    source_digest: rift_core::FileDigest::of(b"fixture"),
                     callee_range: rift_syntax::ByteRange { start: 31, end: 37 },
                     role: ReferenceRole::Call,
                     edge_from: None,
@@ -2129,7 +2236,7 @@ mod tests {
                 ..StaticResolution::default()
             }
         };
-        let module = symbol("rift://symbol/local/rust/fixture");
+        let module = symbol("rift://symbol/local/~/rust/fixture");
         for cap in 0..=6 {
             let before = DEFINITION_BUILDS.get();
             let (shared, _) =

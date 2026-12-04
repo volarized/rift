@@ -20,7 +20,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from rift_dev.check_artifact import incoming_references, symbol_hit, symbol_id
+from rift_dev.check_artifact import incoming_references, symbol_fqdn, symbol_hit
 from rift_dev.commands import DockerCommand, owned_environment
 from rift_dev.local_index_read import settled_local
 from rift_dev.log_records import parse_line
@@ -209,7 +209,7 @@ async def check_missing_executable(client: Client, name: str) -> None:
     )
     hit = await symbol_hit(client, "beacon_cold")
     try:
-        await incoming_references(client, symbol_id(hit))
+        await incoming_references(client, symbol_fqdn(hit))
     except ToolFailure as launch_error:
         require(
             launch_error.code == "capability_unavailable",

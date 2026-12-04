@@ -13,7 +13,9 @@ fn test_python_callable_aliases_resolve_functions_and_classes() {
     let observed = calls(&result, "main.py")
         .map(|edge| {
             (
-                edge.edge_from.as_ref().map(rift_core::SymbolId::as_str),
+                edge.edge_from
+                    .as_ref()
+                    .map(rift_protocol::identity::SymbolFqdn::as_str),
                 source_of(edge, source),
                 target(edge),
             )
@@ -23,26 +25,26 @@ fn test_python_callable_aliases_resolve_functions_and_classes() {
         observed,
         [
             (
-                Some("rift://symbol/local/python/main#aliased"),
+                Some("rift://symbol/local/~/python/main#aliased"),
                 "alias()",
-                "rift://symbol/local/python/main#target"
+                "rift://symbol/local/~/python/main#target"
             ),
             (
-                Some("rift://symbol/local/python/main#chained"),
+                Some("rift://symbol/local/~/python/main#chained"),
                 "second()",
-                "rift://symbol/local/python/main#target"
+                "rift://symbol/local/~/python/main#target"
             ),
             (
-                Some("rift://symbol/local/python/main#built"),
+                Some("rift://symbol/local/~/python/main#built"),
                 "Kind()",
-                "rift://symbol/local/python/main#Item"
+                "rift://symbol/local/~/python/main#Item"
             ),
         ],
         "{result:?}"
     );
     assert_eq!(
         calls(&result, "use.py").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/local/python/main#target"],
+        ["rift://symbol/local/~/python/main#target"],
         "{result:?}"
     );
     assert!(!result.exhausted);
@@ -59,7 +61,7 @@ fn test_python_callable_aliases_refuse_rebinding_branches_scopes_and_values() {
         "def target(): pass\nalias = target\ndef use(alias): return alias()\n",
     ] {
         let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
-        let unit = "rift://symbol/local/python/main#use";
+        let unit = "rift://symbol/local/~/python/main#use";
         assert!(
             calls(&result, "main.py").all(|edge| edge
                 .edge_from
@@ -80,7 +82,9 @@ fn test_python_class_bases_follow_aliases_and_refuse_other_values() {
         .filter(|edge| edge.edge_kind == Some(rift_protocol::read::EdgeKind::Extends))
         .map(|edge| {
             (
-                edge.edge_from.as_ref().map(rift_core::SymbolId::as_str),
+                edge.edge_from
+                    .as_ref()
+                    .map(rift_protocol::identity::SymbolFqdn::as_str),
                 source_of(edge, source),
                 target(edge),
             )
@@ -90,14 +94,14 @@ fn test_python_class_bases_follow_aliases_and_refuse_other_values() {
         extends,
         [
             (
-                Some("rift://symbol/local/python/main#Child"),
+                Some("rift://symbol/local/~/python/main#Child"),
                 "Alias",
-                "rift://symbol/local/python/main#Base"
+                "rift://symbol/local/~/python/main#Base"
             ),
             (
-                Some("rift://symbol/local/python/main#Direct"),
+                Some("rift://symbol/local/~/python/main#Direct"),
                 "Base",
-                "rift://symbol/local/python/main#Base"
+                "rift://symbol/local/~/python/main#Base"
             ),
         ],
         "{result:?}"
@@ -111,13 +115,15 @@ fn test_python_class_alias_bases_keep_inherited_members() {
     assert_eq!(
         calls(&result, "main.py")
             .map(|edge| (
-                edge.edge_from.as_ref().map(rift_core::SymbolId::as_str),
+                edge.edge_from
+                    .as_ref()
+                    .map(rift_protocol::identity::SymbolFqdn::as_str),
                 target(edge)
             ))
             .collect::<Vec<_>>(),
         [(
-            Some("rift://symbol/local/python/main#Child/use"),
-            "rift://symbol/local/python/main#Base/leaf"
+            Some("rift://symbol/local/~/python/main#Child/use"),
+            "rift://symbol/local/~/python/main#Base/leaf"
         )],
         "{result:?}"
     );

@@ -1,10 +1,10 @@
 //! Installed stub wheels keep their typed module names and physical source paths.
 
-use rift_protocol::read::{EdgeKind, SymbolId, SymbolKind};
+use rift_protocol::read::{EdgeKind, SymbolFqdn, SymbolKind};
 
 use super::publication;
 
-const PACKAGE: &str = "rift://symbol/pypi/click/python";
+const PACKAGE: &str = "rift://symbol/pypi/click/~/python";
 
 #[test]
 fn wheel_stub_directory_uses_the_admitted_logical_module_and_authored_units() {
@@ -42,7 +42,7 @@ fn wheel_stub_directory_uses_the_admitted_logical_module_and_authored_units() {
             && edge.to.as_str() == format!("{PACKAGE}/p/core#run")
     }));
     assert!(result.objects.iter().all(|object| {
-        object.id.as_ref().is_none_or(|id| {
+        object.fqdn.as_ref().is_none_or(|id| {
             !["-stubs", "#untouched", "#flat", "#unlisted"]
                 .iter()
                 .any(|name| id.as_str().contains(name))
@@ -53,7 +53,7 @@ fn wheel_stub_directory_uses_the_admitted_logical_module_and_authored_units() {
         without_wheel_root
             .objects
             .iter()
-            .all(|object| object.id.is_none())
+            .all(|object| object.fqdn.is_none())
     );
 }
 
@@ -68,7 +68,7 @@ fn wheel_stub_namespace_exposes_only_modules_with_physical_stubs() {
         .objects
         .iter()
         .filter(|object| object.kinds.contains(&SymbolKind::Module))
-        .filter_map(|object| object.id.as_ref().map(SymbolId::as_str))
+        .filter_map(|object| object.fqdn.as_ref().map(SymbolFqdn::as_str))
         .collect::<Vec<_>>();
     modules.sort_unstable();
     assert_eq!(modules, [format!("{PACKAGE}/p/deep").as_str()]);
@@ -93,7 +93,7 @@ fn captured_wheel_metadata_establishes_the_original_stub_paths() {
         name: "types-widget".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("checked PyPI owner");
+    let owner = package.namespace().expect("checked PyPI owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,
@@ -170,7 +170,7 @@ fn captured_wheel_metadata_establishes_the_original_stub_paths() {
             .find(|unit| unit.path.0 == stub.as_str())
             .expect("unchanged stored stub path");
         let declared = publication.declarations.iter().any(|declaration| {
-            declaration.symbol.as_str() == "rift://symbol/pypi/types-widget/python/widget#run"
+            declaration.symbol.as_str() == "rift://symbol/pypi/types-widget/~/python/widget#run"
                 && declaration.unit == unit.unit
         });
         assert_eq!(
@@ -183,7 +183,7 @@ fn captured_wheel_metadata_establishes_the_original_stub_paths() {
 #[test]
 fn a_wheel_script_remains_separate_from_inferred_stub_import_roots() {
     use rift_core::SourceUnitId;
-    use rift_protocol::identity::SymbolIdentity;
+    use rift_protocol::identity::SymbolFqdn;
     use rift_protocol::read::{PackageIdentity, SourceLocation};
 
     use super::{
@@ -195,7 +195,7 @@ fn a_wheel_script_remains_separate_from_inferred_stub_import_roots() {
     const RECORD: &str = "widget-stubs/__init__.pyi,,\nwidget,,\n";
     const STUB: &str = "from widget import invoke\n\ndef run() -> int: ...\n";
     const SCRIPT: &str = "def local():\n    return 1\n\ndef invoke():\n    return local()\n";
-    const ROOT: &str = "rift://symbol/pypi/types-widget/python/widget#run";
+    const ROOT: &str = "rift://symbol/pypi/types-widget/~/python/widget#run";
 
     let package = PackageIdentity {
         manager: "pypi".to_owned(),
@@ -203,7 +203,7 @@ fn a_wheel_script_remains_separate_from_inferred_stub_import_roots() {
         name: "types-widget".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("wheel owner");
+    let owner = package.namespace().expect("wheel owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,
@@ -253,10 +253,10 @@ fn a_wheel_script_remains_separate_from_inferred_stub_import_roots() {
             row.unit.as_str() == physical_identity && row.symbol.as_str().ends_with("#invoke")
         })
         .expect("authored standalone script declaration");
-    let script_id = SymbolIdentity::parse(script.symbol.as_str()).expect("script identity");
+    let script_id = SymbolFqdn::parse(script.symbol.as_str()).expect("script identity");
     assert_eq!(
         script_id.path(),
-        &rift_protocol::identity::SymbolPath::file("widget", vec!["invoke".into()])
+        rift_protocol::identity::SymbolPath::file("widget", vec!["invoke".into()])
     );
     assert!(publication.units.iter().any(|unit| {
         unit.unit == script.unit && unit.path.0 == "widget" && unit.source == SCRIPT

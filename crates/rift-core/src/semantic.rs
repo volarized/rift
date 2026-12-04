@@ -14,8 +14,9 @@ pub use rift_protocol::read::{
 
 use crate::{
     IndexRevision, ProviderId, ProviderRevision, ProviderSymbolId, SourceRevision, SourceUnitId,
-    SymbolId, TreeRevision, is_canonical_ascii_name,
+    TreeRevision, is_canonical_ascii_name,
 };
+use rift_protocol::identity::SymbolFqdn;
 
 /// Maximum bytes in one provider-local symbol identity.
 pub const PROVIDER_SYMBOL_ID_BYTES_MAX: usize = 8_192;
@@ -83,7 +84,7 @@ impl ContributionReference {
         &self.provider
     }
 
-    /// Returns provider-local symbol identity.
+    /// Returns the provider-local symbol identity.
     #[must_use]
     pub const fn symbol(&self) -> &ProviderSymbolId {
         &self.symbol
@@ -189,6 +190,18 @@ impl DeclarationBinding {
     #[must_use]
     pub const fn range(&self) -> SourceRange {
         self.range
+    }
+}
+
+impl From<&DeclarationBinding> for rift_protocol::read::SourceUnitSpan {
+    fn from(binding: &DeclarationBinding) -> Self {
+        Self {
+            unit: rift_protocol::read::SourceUnitId(binding.unit().to_string()),
+            range: rift_protocol::read::TextRange {
+                start: binding.range().start(),
+                end: binding.range().end(),
+            },
+        }
     }
 }
 
@@ -553,6 +566,7 @@ pub struct ContributionEdge {
     target: ContributionReference,
     derivation: Option<rift_protocol::read::EdgeDerivation>,
     occurrence: Option<DeclarationBinding>,
+    target_facet: Option<Box<DeclarationBinding>>,
 }
 
 impl ContributionEdge {
@@ -564,6 +578,7 @@ impl ContributionEdge {
             target,
             derivation: None,
             occurrence: None,
+            target_facet: None,
         }
     }
 
@@ -582,6 +597,19 @@ impl ContributionEdge {
     pub fn with_occurrence(mut self, occurrence: DeclarationBinding) -> Self {
         self.occurrence = Some(occurrence);
         self
+    }
+
+    /// Carries the exact target declaration the provider selected, when present.
+    #[must_use]
+    pub fn with_target_facet(mut self, target: Option<DeclarationBinding>) -> Self {
+        self.target_facet = target.map(Box::new);
+        self
+    }
+
+    /// The target binding established by the edge's provider.
+    #[must_use]
+    pub fn target_facet(&self) -> Option<&DeclarationBinding> {
+        self.target_facet.as_deref()
     }
 
     /// The supplied derivation. Absent means the provider did not establish it.
@@ -623,7 +651,7 @@ struct ContributionMaterial {
     facts: Option<PortableSymbolFacts>,
     origin: ContributionOrigin,
     source: Option<DeclarationBinding>,
-    identity_anchor: Option<SymbolId>,
+    identity_anchor: Option<SymbolFqdn>,
     equivalence: Vec<EquivalenceEvidence>,
     references: Vec<SemanticReference>,
     edges: Vec<ContributionEdge>,
@@ -731,7 +759,7 @@ impl Contribution {
 
     /// Returns established identity anchor.
     #[must_use]
-    pub fn identity_anchor(&self) -> Option<&SymbolId> {
+    pub fn identity_anchor(&self) -> Option<&SymbolFqdn> {
         self.material.identity_anchor.as_ref()
     }
 
@@ -801,7 +829,7 @@ impl ContributionBuilder {
 
     /// Sets a semantic identity anchor, with or without a source declaration.
     #[must_use]
-    pub fn identity_anchor(mut self, identity: SymbolId) -> Self {
+    pub fn identity_anchor(mut self, identity: SymbolFqdn) -> Self {
         self.material.identity_anchor = Some(identity);
         self
     }
@@ -866,7 +894,7 @@ pub enum SymbolResolution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolRecord {
     index_revision: IndexRevision,
-    identity: Option<SymbolId>,
+    identity: Option<SymbolFqdn>,
     resolution: SymbolResolution,
     contributions: RecordMembers,
 }
@@ -900,7 +928,7 @@ impl SymbolRecord {
     /// Returns [`RiftError`] when state, identity, and members disagree.
     pub fn new(
         index_revision: IndexRevision,
-        identity: Option<SymbolId>,
+        identity: Option<SymbolFqdn>,
         resolution: SymbolResolution,
         contributions: Vec<ContributionKey>,
     ) -> Result<Self, RiftError> {
@@ -918,7 +946,7 @@ impl SymbolRecord {
     /// Returns the same identity and resolution errors as [`Self::new`].
     pub fn singleton(
         index_revision: IndexRevision,
-        identity: Option<SymbolId>,
+        identity: Option<SymbolFqdn>,
         resolution: SymbolResolution,
         key: ContributionKey,
     ) -> Result<Self, RiftError> {
@@ -932,7 +960,7 @@ impl SymbolRecord {
 
     fn with_members(
         index_revision: IndexRevision,
-        identity: Option<SymbolId>,
+        identity: Option<SymbolFqdn>,
         resolution: SymbolResolution,
         contributions: RecordMembers,
     ) -> Result<Self, RiftError> {
@@ -967,7 +995,7 @@ impl SymbolRecord {
 
     /// Returns stable identity when established.
     #[must_use]
-    pub const fn identity(&self) -> Option<&SymbolId> {
+    pub const fn identity(&self) -> Option<&SymbolFqdn> {
         self.identity.as_ref()
     }
 
@@ -1091,18 +1119,14 @@ fn validate_portable_facts(facts: &PortableSymbolFacts) -> Result<(), RiftError>
 fn validate_source_and_origin(contribution: &ContributionMaterial) -> Result<(), RiftError> {
     if contribution.source.is_none()
         && let Some(anchor) = &contribution.identity_anchor
-    {
-        let identity = rift_protocol::identity::SymbolIdentity::parse(anchor.as_str())
-            .map_err(|_| errors::core::identity_invalid().error())?;
-        if contribution
+        && contribution
             .facts
             .as_ref()
-            .is_some_and(|facts| facts.language() != identity.language())
-        {
-            return errors::core::contribution_invalid_language()
-                .field("identity_anchor")
-                .fail();
-        }
+            .is_some_and(|facts| facts.language() != &anchor.language())
+    {
+        return errors::core::contribution_invalid_language()
+            .field("identity_anchor")
+            .fail();
     }
     let synthetic = contribution.origin.source_kind == SourceKind::Synthetic;
     if contribution.source.is_some() && synthetic {
@@ -1242,8 +1266,9 @@ mod tests {
     };
     use crate::{
         IndexRevision, ProviderId, ProviderRevision, ProviderSymbolId, SourcePath,
-        SourceResolverId, SourceRevision, SourceUnitId, SymbolId, TreeRevision,
+        SourceResolverId, SourceRevision, SourceUnitId, TreeRevision,
     };
+    use rift_protocol::identity::SymbolFqdn;
 
     fn provider(value: &str) -> ProviderId {
         ProviderId::new(value).expect("provider")
@@ -1314,7 +1339,10 @@ mod tests {
             origin(),
         )
         .source(binding)
-        .identity_anchor(SymbolId::new("rust:src/lib.rs:Beacon").expect("symbol"))
+        .identity_anchor(
+            SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Beacon")
+                .expect("symbol"),
+        )
         .build()
         .expect("contribution")
     }
@@ -1479,20 +1507,8 @@ mod tests {
     fn source_binding_and_identity_require_matching_origin() {
         let synthetic =
             ContributionOrigin::new(None, SourceKind::Synthetic).expect("synthetic origin");
-        let error = Contribution::builder(
-            ContributionKey::new(
-                provider("syntax"),
-                publication(1),
-                provider_symbol("Beacon"),
-            ),
-            SourceApplicability::Independent,
-            facts(),
-            synthetic.clone(),
-        )
-        .identity_anchor(SymbolId::new("rust:Beacon").expect("symbol"))
-        .build()
-        .expect_err("noncanonical identity anchor");
-        assert_eq!(error.slug().as_str(), "rift.core.identity_invalid");
+        let error = SymbolFqdn::parse("rust:Beacon").expect_err("noncanonical FQDN");
+        assert_eq!(error.slug().as_str(), "rift.core.symbol_fqdn_invalid");
 
         let source =
             super::DeclarationBinding::new(source_unit(), SourceRange::new(0, 12).expect("range"));
@@ -1518,11 +1534,11 @@ mod tests {
     #[test]
     fn test_source_less_identity_anchors_keep_owner_and_language() {
         for address in [
-            "rift://symbol/local/rust/Beacon",
-            "rift://symbol/stdlib/rust/rust/core#Beacon",
-            "rift://symbol/cargo/tokio/rust/tokio#Beacon",
+            "rift://symbol/local/~/rust/Beacon",
+            "rift://symbol/stdlib/rust/~/rust/core#Beacon",
+            "rift://symbol/cargo/tokio/~/rust/tokio#Beacon",
         ] {
-            let identity = SymbolId::new(address).expect("canonical identity");
+            let identity = SymbolFqdn::parse(address).expect("canonical identity");
             let contribution = Contribution::builder(
                 ContributionKey::new(provider("lsp"), publication(1), provider_symbol("Beacon")),
                 SourceApplicability::Independent,
@@ -1546,7 +1562,9 @@ mod tests {
             facts(),
             ContributionOrigin::new(None, SourceKind::Synthetic).expect("synthetic origin"),
         )
-        .identity_anchor(SymbolId::new("rift://symbol/local/python/Beacon").expect("identity"))
+        .identity_anchor(
+            SymbolFqdn::parse("rift://symbol/local/~/python/Beacon").expect("identity"),
+        )
         .build()
         .expect_err("conflicting language");
         assert_eq!(
@@ -1557,7 +1575,7 @@ mod tests {
 
     #[test]
     fn test_source_less_identity_anchor_without_presentation_remains_validated() {
-        let identity = SymbolId::new("rift://symbol/local/rust/Beacon").expect("identity");
+        let identity = SymbolFqdn::parse("rift://symbol/local/~/rust/Beacon").expect("identity");
         let contribution = Contribution::fact_builder(
             ContributionKey::new(provider("lsp"), publication(1), provider_symbol("Beacon")),
             SourceApplicability::Independent,
@@ -1933,7 +1951,8 @@ mod tests {
     fn symbol_record_state_requires_matching_identity() {
         let key = contribution().key().clone();
         let index_revision = IndexRevision::new(1).expect("index revision");
-        let identity = SymbolId::new("rust:src/lib.rs:Beacon").expect("symbol");
+        let identity = SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Beacon")
+            .expect("symbol");
         let record = SymbolRecord::new(
             index_revision,
             Some(identity.clone()),

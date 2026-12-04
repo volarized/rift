@@ -26,8 +26,8 @@ export function argumentsFor(example: ToolExample, specs: FieldSpec[]): Argument
 type Package = { manager: string; registry: string; name: string; version?: string };
 
 const ITOA: Package = { manager: "cargo", registry: "crates.io", name: "itoa", version: "1.0.18" };
-const ITOA_REVISION = "rift://revision/cargo/crates.io/itoa@1.0.18";
-const ITOA_BUFFER = "rift://symbol/cargo/itoa/rust/itoa#Buffer";
+const ITOA_REVISION = "rift://revision/cargo/itoa@1.0.18";
+const ITOA_BUFFER = "rift://symbol/cargo/itoa/~/rust/itoa#Buffer";
 
 /**
  * A ranked search of one package's symbols. The global index answers a search
@@ -102,7 +102,7 @@ export const GLOBAL_EXAMPLES: Record<string, ToolExample[]> = {
     {
       label: "Rust struct",
       arguments: {
-        id: ITOA_BUFFER,
+        fqdn: ITOA_BUFFER,
         revision: ITOA_REVISION,
         include: ["documentation"],
       },
@@ -110,49 +110,31 @@ export const GLOBAL_EXAMPLES: Record<string, ToolExample[]> = {
     {
       label: "Python class",
       arguments: {
-        id: "rift://symbol/pypi/requests/python/requests/sessions#Session",
+        fqdn: "rift://symbol/pypi/requests/~/python/requests/sessions#Session",
         registry: "pypi.org",
         include: ["documentation"],
       },
     },
     {
       label: "Node runtime",
-      arguments: { id: "rift://symbol/stdlib/node/javascript/fs#readFile" },
+      arguments: { fqdn: "rift://symbol/stdlib/node/~/javascript/fs#readFile" },
     },
   ],
   facets: [
     {
       label: "Rust struct",
-      arguments: { symbol: ITOA_BUFFER, revision: ITOA_REVISION },
+      arguments: { fqdn: ITOA_BUFFER, revision: ITOA_REVISION },
     },
     {
       label: "Rust method",
-      arguments: { symbol: `${ITOA_BUFFER}/new`, revision: ITOA_REVISION },
+      arguments: { fqdn: `${ITOA_BUFFER}/new`, revision: ITOA_REVISION },
     },
     {
       label: "Python method",
       arguments: {
-        symbol: "rift://symbol/pypi/requests/python/requests/sessions#Session/get",
+        fqdn: "rift://symbol/pypi/requests/~/python/requests/sessions#Session/get",
         registry: "pypi.org",
       },
-    },
-  ],
-  // A server from before `facets` lists `nodes` in its place.
-  nodes: [
-    {
-      label: "Declaration source",
-      arguments: { symbol: ITOA_BUFFER, revision: ITOA_REVISION },
-    },
-    {
-      label: "Python method",
-      arguments: {
-        symbol: "rift://symbol/pypi/requests/python/requests/sessions#Session/get",
-        registry: "pypi.org",
-      },
-    },
-    {
-      label: "Syntax tree",
-      arguments: { symbol: `${ITOA_BUFFER}/new`, revision: ITOA_REVISION, syntax: true },
     },
   ],
 };

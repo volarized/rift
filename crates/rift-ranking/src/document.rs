@@ -735,7 +735,7 @@ mod tests {
 
     fn document(fields: DocumentFields) -> Result<IndexDocument, RiftError> {
         IndexDocument::new(
-            identity("rift://symbol/rust/src%2Flib.rs/beacon"),
+            identity("rift://declaration/rust/src%2Flib.rs/beacon"),
             location(),
             DocumentKind::Symbol,
             "0f1e2d3c",
@@ -980,7 +980,7 @@ mod tests {
         assert_eq!(built.package(), Some(&package));
         assert_eq!(
             built.identity().as_str(),
-            "rift://symbol/rust/src%2Flib.rs/beacon"
+            "rift://declaration/rust/src%2Flib.rs/beacon"
         );
     }
 

@@ -236,10 +236,10 @@ fn a_refused_resource_text_is_the_registered_failure_as_a_json_rpc_error() {
 
 #[test]
 fn a_definite_symbol_miss_has_text_and_a_typed_body() {
-    let id = "rift://symbol/local/rust/app/a/A";
+    let id = "rift://symbol/local/~/rust/app/a/A";
     let message = format!("Symbol {id} not found.");
     let structured = serde_json::json!({
-        "symbol_not_found": {"id": id, "message": message, "alternatives": []},
+        "symbol_not_found": {"fqdn": id, "message": message, "alternatives": []},
         "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
     });
     let answer: rift_protocol::mcp_symbol::SymbolResult =

@@ -10,7 +10,7 @@ use rift_analysis::{
 };
 use rift_core::{ContributionOrigin, ProjectPath, SourceLocation};
 use rift_error::RiftError;
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::{Language, SourceKind};
 use rift_server::{CalleePackage, CalleeRoots, PackageCallee};
 use rift_syntax::{SyntaxProvider as _, SyntaxSource};
@@ -21,7 +21,7 @@ use super::{coverage_failure, python_import_root};
 pub(super) struct Sources {
     pub(super) files: BTreeMap<ProjectPath, Arc<String>>,
     context: BTreeMap<ProjectPath, String>,
-    owner: SymbolOwner,
+    owner: SymbolNamespace,
     origin: ContributionOrigin,
     language: Language,
     import_roots: Vec<PackageImportRoot>,
@@ -64,7 +64,7 @@ impl Sources {
         let mut import_roots = Vec::new();
         if provider == "python" {
             import_roots.push(match &owner {
-                SymbolOwner::Runtime { .. } => PackageImportRoot::runtime(owner.clone(), None)?,
+                SymbolNamespace::Runtime { .. } => PackageImportRoot::runtime(owner.clone(), None)?,
                 _ => python_import_root(import_root.as_ref().ok_or_else(coverage_failure)?)?,
             });
         }
@@ -89,7 +89,7 @@ impl Sources {
         }
         if provider == "rust" {
             let manifest = match &captured.owner {
-                SymbolOwner::Runtime { .. } => {
+                SymbolNamespace::Runtime { .. } => {
                     let directory = callee
                         .path()
                         .as_str()
@@ -185,8 +185,8 @@ impl Sources {
             let documents = parsed.values().collect::<Vec<_>>();
             let requested = self
                 .input(&files, &context)?
-                .namespace_input()
-                .namespace_paths(&documents, &|path| root.join(path).is_file(), &selected)?;
+                .module_placement_input()
+                .module_source_paths(&documents, &|path| root.join(path).is_file(), &selected)?;
             let missing = requested
                 .into_iter()
                 .filter(|path| !self.files.contains_key(path))
@@ -226,6 +226,10 @@ impl Sources {
             .map(|text| text.len())
             .chain(self.context.values().map(String::len))
             .fold(0, usize::saturating_add)
+    }
+
+    pub(super) fn same_origin(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.origin == other.origin && self.root == other.root
     }
 
     pub(super) fn same_capture(&self, other: &Self) -> bool {
@@ -306,7 +310,9 @@ fn context_sources(files: &BTreeMap<ProjectPath, String>) -> Vec<PackageSource<'
         .collect()
 }
 
-fn target_owner(callee: &PackageCallee) -> Result<(SymbolOwner, ContributionOrigin), RiftError> {
+fn target_owner(
+    callee: &PackageCallee,
+) -> Result<(SymbolNamespace, ContributionOrigin), RiftError> {
     let origin = match callee.package() {
         CalleePackage::Installed(package) => SourceLocation::Dependency {
             package: package.clone(),
@@ -317,8 +323,8 @@ fn target_owner(callee: &PackageCallee) -> Result<(SymbolOwner, ContributionOrig
         CalleePackage::StandardLibrary(_) => return Err(coverage_failure()),
     };
     let owner = match callee.package() {
-        CalleePackage::Installed(package) => package.owner()?,
-        CalleePackage::Runtime(runtime) => runtime.owner()?,
+        CalleePackage::Installed(package) => package.namespace()?,
+        CalleePackage::Runtime(runtime) => runtime.namespace()?,
         CalleePackage::StandardLibrary(_) => return Err(coverage_failure()),
     };
     Ok((
@@ -327,30 +333,32 @@ fn target_owner(callee: &PackageCallee) -> Result<(SymbolOwner, ContributionOrig
     ))
 }
 
-fn target_language(owner: &SymbolOwner, extension: &str) -> Result<&'static str, RiftError> {
+fn target_language(owner: &SymbolNamespace, extension: &str) -> Result<&'static str, RiftError> {
     match (owner, extension) {
-        (SymbolOwner::Package { manager, .. }, "py" | "pyi") if manager == "pypi" => Ok("python"),
-        (SymbolOwner::Package { manager, .. }, "rs") if manager == "cargo" => Ok("rust"),
-        (SymbolOwner::Runtime { runtime }, "py" | "pyi")
+        (SymbolNamespace::Package { manager, .. }, "py" | "pyi") if manager == "pypi" => {
+            Ok("python")
+        }
+        (SymbolNamespace::Package { manager, .. }, "rs") if manager == "cargo" => Ok("rust"),
+        (SymbolNamespace::Runtime { runtime }, "py" | "pyi")
             if matches!(runtime.as_str(), "cpython" | "python") =>
         {
             Ok("python")
         }
-        (SymbolOwner::Runtime { runtime }, "rs") if runtime == "rust" => Ok("rust"),
-        (SymbolOwner::Package { manager, .. }, "ts" | "mts" | "cts" | "tsx")
+        (SymbolNamespace::Runtime { runtime }, "rs") if runtime == "rust" => Ok("rust"),
+        (SymbolNamespace::Package { manager, .. }, "ts" | "mts" | "cts" | "tsx")
             if manager == "npm" =>
         {
             Ok("typescript")
         }
-        (SymbolOwner::Package { manager, .. }, "js" | "mjs" | "cjs" | "jsx")
+        (SymbolNamespace::Package { manager, .. }, "js" | "mjs" | "cjs" | "jsx")
             if manager == "npm" =>
         {
             Ok("javascript")
         }
-        (SymbolOwner::Runtime { runtime }, "ts" | "mts" | "cts") if runtime == "node" => {
+        (SymbolNamespace::Runtime { runtime }, "ts" | "mts" | "cts") if runtime == "node" => {
             Ok("typescript")
         }
-        (SymbolOwner::Runtime { runtime }, "js" | "mjs" | "cjs") if runtime == "node" => {
+        (SymbolNamespace::Runtime { runtime }, "js" | "mjs" | "cjs") if runtime == "node" => {
             Ok("javascript")
         }
         _ => Err(coverage_failure()),
@@ -359,7 +367,7 @@ fn target_language(owner: &SymbolOwner, extension: &str) -> Result<&'static str,
 
 #[cfg(test)]
 mod tests {
-    use rift_protocol::identity::SymbolIdentity;
+    use rift_protocol::identity::SymbolFqdn;
 
     use super::*;
 
@@ -367,11 +375,11 @@ mod tests {
 
     /// Whether installed sources of a package or runtime store each of the two calls.
     fn calls(
-        owner: SymbolOwner,
+        owner: SymbolNamespace,
         location: SourceLocation,
         target: Option<RustTarget>,
     ) -> [bool; 2] {
-        let manifest = if matches!(owner, SymbolOwner::Runtime { .. }) {
+        let manifest = if matches!(owner, SymbolNamespace::Runtime { .. }) {
             "core/Cargo.toml"
         } else {
             "Cargo.toml"
@@ -404,7 +412,7 @@ mod tests {
         ["native", "other"].map(|callee| {
             analysis.publication().edges.iter().any(|edge| {
                 edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls)
-                    && SymbolIdentity::parse(edge.to.as_str()).is_ok_and(|identity| {
+                    && SymbolFqdn::parse(edge.to.as_str()).is_ok_and(|identity| {
                         identity.path().declarations().last().map(String::as_str) == Some(callee)
                     })
             })
@@ -425,11 +433,11 @@ mod tests {
         };
         let owners = [
             (
-                package.owner().expect("package owner"),
+                package.namespace().expect("package owner"),
                 SourceLocation::Dependency { package },
             ),
             (
-                runtime.owner().expect("runtime owner"),
+                runtime.namespace().expect("runtime owner"),
                 SourceLocation::Stdlib {
                     runtime: Some(runtime),
                 },

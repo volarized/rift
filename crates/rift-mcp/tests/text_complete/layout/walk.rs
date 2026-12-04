@@ -7,14 +7,14 @@
 //! - Roots come in the order their first walk hit appears; the symbols under a symbol come in the
 //!   order their first walk hit appears. Walk hits that share a prefix of hops share its symbols,
 //!   and the last hop of a path never lands on a symbol that already is a hit.
-//! - A hit outside the walk with the symbol identity of a root is that root and is no item.
+//! - A hit outside the walk with the symbol FQDN of a root is that root and is no item.
 //! - A root sits at one level. A symbol at depth `d` writes its head line `↳ <edge>` alone
 //!   at `1 + d` levels and its further lines at `2 + d` levels. A root indents every line by one
 //!   level. A root that is a hit writes its declaration with no word before it, then `in <facts>`
-//!   and `at <symbol identity>` as a branch does; a root that is no hit writes `at <identity>`.
+//!   and `at <symbol FQDN>` as a branch does; a root that is no hit writes `at <identity>`.
 //! - A blank line precedes every symbol except the first entry of the section.
-//! - A symbol without a hit writes `at <symbol identity>` and no other line. A symbol with a hit
-//!   writes the declaration, `in <facts>`, `at <symbol identity>`, and the further lines of a
+//! - A symbol without a hit writes `at <symbol FQDN>` and no other line. A symbol with a hit
+//!   writes the declaration, `in <facts>`, `at <symbol FQDN>`, and the further lines of a
 //!   symbol hit, without `edge` among the matched fields. The declaration starts with
 //!   `by ` exactly when every kind phrase of the hop ends in ` by`; the head line then leaves
 //!   that ` by` out of each phrase. The facts start with `in ` exactly when they start with a
@@ -35,7 +35,7 @@ const BY: &str = "by ";
 const BY_ENDING: &str = " by";
 /// Word before the facts of a symbol that start with a location.
 const IN: &str = "in ";
-/// Word before the symbol identity of a symbol.
+/// Word before the symbol FQDN of a symbol.
 const AT: &str = "at ";
 /// Word before the first kind of a heuristic edge.
 const HEURISTIC: &str = "probably ";
@@ -308,7 +308,7 @@ impl<'a> Plan<'a> {
             let id = self.symbols[root].id.clone();
             let found = self.outside.iter().position(|(_, hit)| {
                 text_at(hit, "/hit/target") == Some("symbol")
-                    && text_at(hit, "/hit/symbol/id") == Some(id.as_str())
+                    && text_at(hit, "/hit/symbol/fqdn") == Some(id.as_str())
             });
             if let Some(found) = found {
                 self.symbols[root].hit = Some(self.outside.remove(found).0);
@@ -337,7 +337,7 @@ impl<'a> Plan<'a> {
     /// The identity the symbol writes: the one of its hit when it has one, else its own.
     fn identity_of<'n>(&'n self, symbol: &'n WalkSymbol) -> Option<&'n str> {
         match symbol.hit {
-            Some(index) => text_at(&self.results[index], "/hit/symbol/id"),
+            Some(index) => text_at(&self.results[index], "/hit/symbol/fqdn"),
             None => Some(symbol.id.as_str()),
         }
     }
@@ -526,7 +526,7 @@ impl<'a> Plan<'a> {
             }
             (false, None) => {}
         }
-        if let Some(id) = text_at(hit, "/hit/symbol/id") {
+        if let Some(id) = text_at(hit, "/hit/symbol/fqdn") {
             let written = format!("{AT}{}", visible(id));
             require(
                 !item.lines.iter().skip(1).any(|line| *line == id),

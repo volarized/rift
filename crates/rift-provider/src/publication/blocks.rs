@@ -6,9 +6,10 @@ use std::sync::{Arc, OnceLock};
 use get_size2::{GetSize, GetSizeTracker};
 use rift_core::{
     Contribution, ProviderId, ProviderRevision, SourceApplicability, SourceRevision, SourceUnitId,
-    SymbolId, TreeRevision,
+    TreeRevision,
 };
 use rift_error::{RiftError, errors};
+use rift_protocol::identity::SymbolFqdn;
 
 type Scope = (ProviderRevision, SourceRevision, TreeRevision);
 
@@ -20,7 +21,7 @@ struct Source {
     rows: Box<[Contribution]>,
     relations: Box<[usize]>,
     key_bytes: usize,
-    anchors: Option<(SymbolId, SymbolId)>,
+    anchors: Option<(SymbolFqdn, SymbolFqdn)>,
     equivalence_free: bool,
 }
 
@@ -28,13 +29,13 @@ pub(crate) struct SourcePart<'a> {
     pub(crate) start: usize,
     pub(crate) unit: &'a SourceUnitId,
     pub(crate) rows: &'a [Contribution],
-    pub(crate) anchors: Option<&'a (SymbolId, SymbolId)>,
+    pub(crate) anchors: Option<&'a (SymbolFqdn, SymbolFqdn)>,
 }
 
 pub(crate) struct SharedSource<'a> {
     pub(crate) len: usize,
     pub(crate) unit: &'a SourceUnitId,
-    pub(crate) anchors: Option<(&'a SymbolId, &'a SymbolId)>,
+    pub(crate) anchors: Option<(&'a SymbolFqdn, &'a SymbolFqdn)>,
 }
 
 /// Provider-local references and physical bindings of one admitted source block.
@@ -89,8 +90,8 @@ impl SourceBlock {
         rows: Vec<Contribution>,
     ) -> Result<Self, RiftError> {
         let mut relations = Vec::new();
-        let mut minimum: Option<&SymbolId> = None;
-        let mut maximum: Option<&SymbolId> = None;
+        let mut minimum: Option<&SymbolFqdn> = None;
+        let mut maximum: Option<&SymbolFqdn> = None;
         let mut equivalence_free = true;
         let mut key_bytes = 0usize;
         for (ordinal, row) in rows.iter().enumerate() {

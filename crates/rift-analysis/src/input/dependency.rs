@@ -1,12 +1,11 @@
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol};
-use rift_protocol::read::SymbolId;
 use rift_protocol::revision::{Revision, RevisionPoint};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-use super::{NamespaceInput, PackageSource};
+use super::{ModulePlacementInput, PackageSource};
 
 /// An admitted dependency publication and its original selected sources.
 ///
@@ -75,7 +74,7 @@ impl<'input> PackageDependency<'input> {
             return Err(invalid());
         }
         let metadata: CargoDependencies = toml::from_str(manifest.text()).map_err(|_| invalid())?;
-        let RevisionPoint::Release(SymbolOwner::Package { manager, name, .. }, version) =
+        let RevisionPoint::Release(SymbolNamespace::Package { manager, name, .. }, version) =
             release.point()
         else {
             return Err(invalid());
@@ -95,7 +94,7 @@ impl<'input> PackageDependency<'input> {
             .collect())
     }
 
-    pub(super) fn validate(self, input: &NamespaceInput<'_>) -> Result<(), RiftError> {
+    pub(super) fn validate(self, input: &ModulePlacementInput<'_>) -> Result<(), RiftError> {
         let admitted = input
             .files()
             .iter()
@@ -112,14 +111,14 @@ impl<'input> PackageDependency<'input> {
             || self.publication.format_revision
                 != rift_protocol::index::PACKAGE_PUBLICATION_FORMAT_REVISION
             || self.publication.identity_format
-                != rift_protocol::identity::SYMBOL_IDENTITY_FORMAT_REVISION
+                != rift_protocol::identity::SYMBOL_FQDN_FORMAT_REVISION
             || self.publication.analyzer_revision != crate::analyzer_revision()
         {
             return Err(invalid());
         }
         let metadata: CargoDependencies =
             toml::from_str(self.manifest.text()).map_err(|_| invalid())?;
-        let SymbolOwner::Package { manager, name, .. } = input.owner() else {
+        let SymbolNamespace::Package { manager, name, .. } = input.namespace() else {
             return Err(invalid());
         };
         if manager != "cargo"
@@ -132,7 +131,12 @@ impl<'input> PackageDependency<'input> {
         if !self
             .publication
             .revision
-            .answers_for(&self.publication.owner)
+            .answers_for(&self.publication.namespace)
+            || self
+                .publication
+                .namespace
+                .registry()
+                .is_none_or(|registry| registry.as_str() != "crates.io")
             || !selector.matches(self.name, &self.publication.revision)
         {
             return Err(invalid());
@@ -147,7 +151,7 @@ impl<'input> PackageDependency<'input> {
         work: &mut usize,
         work_max: usize,
     ) -> Option<(
-        rift_core::SymbolId,
+        rift_protocol::identity::SymbolFqdn,
         &'input PackageSymbol,
         &'input PackageSourceUnit,
     )> {
@@ -157,14 +161,13 @@ impl<'input> PackageDependency<'input> {
         let mut found = None;
         for object in &self.publication.objects {
             charge(work, 1, work_max)?;
-            let Some(identity) = object.id.as_ref() else {
+            let Some(identity) = object.fqdn.as_ref() else {
                 continue;
             };
             charge(work, identity.as_str().len(), work_max)?;
-            let parsed = SymbolIdentity::parse(identity.as_str()).ok()?;
-            if parsed.matches_owner(&self.publication.owner)
-                && parsed.language() == language
-                && parsed.qualified_path().get(1..) == path.get(1..)
+            if identity.matches_namespace(&self.publication.namespace)
+                && identity.language() == *language
+                && identity.qualified_path().get(1..) == path.get(1..)
                 && found.replace(identity).is_some()
             {
                 return None;
@@ -172,11 +175,7 @@ impl<'input> PackageDependency<'input> {
         }
         let wire = found?;
         let (declaration, unit) = self.declaration(wire, work, work_max)?;
-        Some((
-            rift_core::SymbolId::new(wire.as_str()).ok()?,
-            declaration,
-            unit,
-        ))
+        Some((wire.clone(), declaration, unit))
     }
 
     /// Follows `aliases` edges of the admitted publication from `identity` to the identity
@@ -191,10 +190,10 @@ impl<'input> PackageDependency<'input> {
     /// [`StoredEdge::stored_order`]: rift_protocol::index::StoredEdge::stored_order
     pub(crate) fn defining(
         self,
-        mut identity: rift_core::SymbolId,
+        mut identity: rift_protocol::identity::SymbolFqdn,
         work: &mut usize,
         work_max: usize,
-    ) -> rift_core::SymbolId {
+    ) -> rift_protocol::identity::SymbolFqdn {
         let rank = |edge: &rift_protocol::index::StoredEdge| {
             (
                 edge.producer.is_some(),
@@ -219,7 +218,7 @@ impl<'input> PackageDependency<'input> {
                     next = Some(edge);
                 }
             }
-            match next.and_then(|edge| rift_core::SymbolId::new(edge.to.as_str()).ok()) {
+            match next.map(|edge| edge.to.clone()) {
                 Some(next) => identity = next,
                 None => break,
             }
@@ -233,21 +232,21 @@ impl<'input> PackageDependency<'input> {
     /// Missing, duplicate, private, truncated, or changed witnesses return `None`.
     pub(crate) fn declaration(
         self,
-        identity: &SymbolId,
+        identity: &SymbolFqdn,
         work: &mut usize,
         work_max: usize,
     ) -> Option<(&'input PackageSymbol, &'input PackageSourceUnit)> {
-        let parsed = SymbolIdentity::parse(identity.as_str()).ok()?;
-        if !parsed.matches_owner(&self.publication.owner)
+        let parsed = SymbolFqdn::parse(identity.as_str()).ok()?;
+        if !parsed.matches_namespace(&self.publication.namespace)
             || parsed.language().name != "rust"
             || parsed.language().dialect.is_some()
         {
             return None;
         }
         let object = unique(self.publication.objects.iter(), work, work_max, |object| {
-            object.id.as_ref() == Some(identity)
+            object.fqdn.as_ref() == Some(identity)
         })?;
-        if object.language != *parsed.language()
+        if object.language != parsed.language()
             || parsed.qualified_path().last() != Some(&object.name)
         {
             return None;
@@ -264,14 +263,21 @@ impl<'input> PackageDependency<'input> {
         let unit = unique(self.publication.units.iter(), work, work_max, |unit| {
             unit.unit == declaration.unit
         })?;
-        if !unit.source_complete || unit.language != *parsed.language() {
+        if !unit.source_complete || unit.language != parsed.language() {
             return None;
         }
         let source = unique(self.sources.iter(), work, work_max, |source| {
             source.path().as_str() == unit.path.0.as_str()
         })?;
         let physical = source.source_unit()?;
-        if physical.source_owner() != Some(&self.publication.owner)
+        if physical.source_owner() != Some(&self.publication.namespace.address_namespace())
+            || source
+                .origin()
+                .and_then(super::observed_origin)
+                .is_none_or(|(owner, version)| {
+                    owner != self.publication.namespace
+                        || self.publication.revision.release_version() != Some(version)
+                })
             || physical.to_string() != unit.unit.as_str()
         {
             return None;
@@ -377,18 +383,12 @@ impl CargoDependency {
     }
 
     fn matches(&self, binding: &str, release: &Revision) -> bool {
-        let RevisionPoint::Release(
-            SymbolOwner::Package {
-                manager,
-                registry,
-                name,
-            },
-            version,
-        ) = release.point()
+        let RevisionPoint::Release(SymbolNamespace::Package { manager, name, .. }, version) =
+            release.point()
         else {
             return false;
         };
-        if manager != "cargo" || registry != "crates.io" {
+        if manager != "cargo" {
             return false;
         }
         let expected = format!("={version}");
@@ -415,14 +415,14 @@ mod tests {
 
     const TARGET: &str = "pub trait Serialize {}";
 
-    fn fixture(check: impl FnOnce(PackageDependency<'_>, NamespaceInput<'_>)) {
+    fn fixture(check: impl FnOnce(PackageDependency<'_>, ModulePlacementInput<'_>)) {
         let package = PackageIdentity {
             manager: "cargo".to_owned(),
             registry: "crates.io".to_owned(),
             name: "serde_core".to_owned(),
             version: "1.0.228".to_owned(),
         };
-        let owner = package.owner().expect("target owner");
+        let owner = package.namespace().expect("target owner");
         let origin = ContributionOrigin::new(
             Some(SourceLocation::Dependency {
                 package: package.clone(),
@@ -453,7 +453,7 @@ mod tests {
             name: "serde".to_owned(),
             ..package
         };
-        let source_owner = source_package.owner().expect("source owner");
+        let source_owner = source_package.namespace().expect("source owner");
         let source_origin = ContributionOrigin::new(
             Some(SourceLocation::Dependency {
                 package: source_package,
@@ -483,18 +483,18 @@ mod tests {
                 analysis.publication(),
                 &sources,
             ),
-            source.namespace_input(),
+            source.module_placement_input(),
         );
     }
 
-    fn release(input: &NamespaceInput<'_>) -> Revision {
+    fn release(input: &ModulePlacementInput<'_>) -> Revision {
         let version = input
             .release_version()
             .expect("package input names its release");
-        Revision::release(input.owner(), version).expect("release revision")
+        Revision::release(input.namespace(), version).expect("release revision")
     }
 
-    fn identity(dependency: PackageDependency<'_>) -> &SymbolId {
+    fn identity(dependency: PackageDependency<'_>) -> &SymbolFqdn {
         &dependency
             .publication
             .declarations
@@ -504,7 +504,7 @@ mod tests {
             .symbol
     }
 
-    fn declaration_index(publication: &PackagePublication, target: &SymbolId) -> usize {
+    fn declaration_index(publication: &PackagePublication, target: &SymbolFqdn) -> usize {
         publication
             .declarations
             .iter()
@@ -528,10 +528,10 @@ mod tests {
             assert_eq!(declaration.source, TARGET);
             assert_eq!(unit.source, TARGET);
             assert_eq!(
-                SymbolIdentity::parse(declaration.symbol.as_str())
+                SymbolFqdn::parse(declaration.symbol.as_str())
                     .expect("identity")
-                    .owner(),
-                &dependency.publication.owner.address_owner()
+                    .namespace(),
+                dependency.publication.namespace.address_namespace()
             );
             assert!(work > 0);
         });
@@ -543,7 +543,7 @@ mod tests {
             for version in ["1.0.227", "1.0.229"] {
                 let mut publication = dependency.publication.clone();
                 publication.revision =
-                    Revision::release(&publication.owner, version).expect("other release");
+                    Revision::release(&publication.namespace, version).expect("other release");
                 assert!(
                     PackageDependency {
                         publication: &publication,
@@ -636,7 +636,7 @@ mod tests {
                         let object = publication
                             .objects
                             .iter()
-                            .find(|row| row.id.as_ref() == Some(&target))
+                            .find(|row| row.fqdn.as_ref() == Some(&target))
                             .expect("observed object");
                         publication.objects.push(object.clone());
                     }
@@ -650,7 +650,7 @@ mod tests {
                 assert!(changed.declaration(&target, &mut 0, 1_048_576).is_none());
             }
             let foreign = SourceUnitId::for_owner(
-                SymbolOwner::Package {
+                SymbolNamespace::Package {
                     manager: "cargo".to_owned(),
                     registry: "crates.io".to_owned(),
                     name: "other".to_owned(),

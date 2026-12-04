@@ -299,7 +299,7 @@ collected OSS package versions. A `global` search reaches collected package and 
 context. Explicit `packages` replaces versions of named packages or adds packages the context
 lacks. An omitted list keeps the snapshot context unchanged. An `all` search merges global results with the
 primary project and accepted extra projects. A package declaration is a
-`Symbol` like any other, and its returned `id`
+`Symbol` like any other, and its returned `fqdn`
 selects one exact [`symbols`](/docs/mcp#symbols-scope) read.
 
 The local server analyzes no package source itself.
@@ -474,7 +474,7 @@ with the true `pages`.
 
 Normalization validates equivalence evidence without using provider order, candidate names, or
 provider composition as identity evidence. It retains unresolved and conflicting records instead
-of forcing one `SymbolId`. When Rift assembles a readable Symbol, provider order selects scalar
+of forcing one `SymbolFqdn`. When Rift assembles a readable Symbol, provider order selects scalar
 presentation fields and combines list facts without discarding conflicting Contributions.
 
 ## Index
@@ -649,7 +649,7 @@ hit. Under `target: "all"`, an attached comment keeps its symbol result when tha
 A file match outside the comment remains a file result.
 
 For example, a guide containing the inline code `Compass` can contribute context to
-`symbols` with that symbol's established `id`. Documentation is selected by default.
+`symbols` with that symbol's established `fqdn`. Documentation is selected by default.
 The reference resolves when the selected declaration set establishes one exact target.
 Ambiguous names remain unresolved.
 The read returns at most 32 references per symbol and 16 KiB of documentation excerpts across the
@@ -780,14 +780,14 @@ ranking inputs, and the server logs preparation progress.
 
 ### Retrieve symbol
 
-[`symbols`](/docs/mcp#tool-symbols) reads one logical symbol by its canonical `id`.
+[`symbols`](/docs/mcp#tool-symbols) reads one logical symbol by its canonical `fqdn`.
 The answer separates the symbol from its declaration bindings and includes their source and
 documentation by default, when available. [`facets`](/docs/mcp#tool-facets) reads the syntax
 elements of each declaration. The symbol answer names the `revision` it was read at, and
 `page` selects declarations at that revision.
 
-A Symbol carries `id` when the index established one identity for the declaration. A symbol
-the providers could not settle answers without an `id`. The server logs a retained provider
+A Symbol carries `fqdn` when the index established one identity for the declaration. A symbol
+the providers could not settle answers without an `fqdn`. The server logs a retained provider
 disagreement as `symbol_disagreement`.
 
 Asking for history attaches the symbol's history edges to the same answer: the commits that

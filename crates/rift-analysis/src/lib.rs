@@ -3,7 +3,7 @@
 #[cfg(feature = "collector")]
 mod analyzer;
 #[cfg(feature = "collector")]
-pub use analyzer::namespace::build_paths;
+pub use analyzer::module::build_paths;
 #[cfg(feature = "archive")]
 pub mod archive;
 mod chunk;
@@ -49,7 +49,7 @@ pub use input::{
     PACKAGE_IMPORT_ENTRIES_MAX, PackageImportRoot, PackageImportRootOrigin, PackageSource,
 };
 #[cfg(feature = "collector")]
-pub use input::{NamespaceInput, NamespaceModule, PackageDependency, RustTarget};
+pub use input::{ModuleObservation, ModulePlacementInput, PackageDependency, RustTarget};
 pub use revision::{
     ManifestError, analyzer_digest, analyzer_manifest_path, analyzer_revision,
     render_analyzer_manifest,
@@ -62,7 +62,8 @@ pub use selection::{
 };
 #[cfg(feature = "collector")]
 pub use semantic::{
-    BuiltSemantics, PlacedDocument, PreparedProjectSemantics, PreparedSemantics, WorkspaceSemantics,
+    BuiltSemantics, PlacedDocument, PreparedProjectSemantics, PreparedSemantics, StaticUsage,
+    WorkspaceSemantics,
 };
 #[cfg(feature = "collector")]
 pub use source::{FileDigest, IndexedFile};

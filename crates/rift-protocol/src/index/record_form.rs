@@ -2,7 +2,7 @@
 //!
 //! A [`PackageRecordFile`] holds the same facts as a
 //! [`PackagePublication`](super::PackagePublication). Context that every
-//! row of a unit shares is written once: the unit's identity when its owner and path spell it,
+//! row of a unit shares is written once: the unit's identity when its namespace and path spell it,
 //! the declaration origin, the declaration source a complete unit already holds, and the
 //! module a unit's symbols extend. `rift_core::package_records` writes and reads this form.
 
@@ -11,12 +11,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{PackageAnalysisWarning, PackageArtifact, PackageCoverage, PackageDocumentKind};
 use crate::documentation::DocumentationIndex;
-use crate::identity::{Registry, SymbolOwner};
+use crate::identity::{Registry, SymbolNamespace};
 use crate::producer::FactProducer;
 use crate::read::{
     Digest, Documentation, EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions,
     IDENTITY_PATH_CHARACTER, LANGUAGE_IDENTITY_PATTERN, Language, ProjectPath, Signature,
-    SourceUnitId, SymbolId, SymbolKind, SymbolOrigin, TypeBinding,
+    SourceUnitId, SourceUnitSpan, SymbolFqdn, SymbolKind, SymbolOrigin, TypeBinding,
 };
 use crate::revision::Revision;
 
@@ -45,13 +45,13 @@ pub struct PackageRecordHeader {
         max = super::PACKAGE_PUBLICATION_FORMAT_REVISION
     ))]
     pub format_revision: u32,
-    /// The symbol identity format the records are spelled in.
+    /// The FQDN format the records use.
     pub identity_format: u32,
     /// The digest of the analyzer manifest that produced the publication.
     pub analyzer_revision: Digest,
     /// The package or runtime the publication belongs to.
-    pub owner: SymbolOwner,
-    /// The one release the publication analyzed, a release revision of `owner`.
+    pub namespace: SymbolNamespace,
+    /// The one release the publication analyzed, a release revision of `namespace`.
     pub revision: Revision,
     /// The digest of the package source, over every unit's path and content in unit order.
     pub source_digest: Digest,
@@ -115,7 +115,7 @@ pub struct PackageRecordLists {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageUnitRecord {
-    /// The unit's identity. Absent when the publication owner and `path` spell it.
+    /// The unit's identity. Absent when the publication namespace and `path` spell it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<SourceUnitId>,
     /// The file's path relative to the package root.
@@ -131,7 +131,7 @@ pub struct PackageUnitRecord {
     pub source_complete: bool,
     /// The module whose declaration spans the whole unit. A unit-relative symbol extends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base: Option<OwnerSymbolPath>,
+    pub base: Option<NamespaceSymbolPath>,
     /// The origin every declaration of the unit shares. Absent when it is the publication's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<SymbolOrigin>,
@@ -255,6 +255,12 @@ pub struct PackageEdgeRecord<S> {
     /// top level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<RecordRange>,
+    /// The exact target facet established by the resolver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_facet: Option<SourceUnitSpan>,
+    /// The package or runtime release selected for the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision: Option<RecordTargetRevision>,
     /// Which analysis produced this edge.
     pub provider: EdgeProvider,
     /// How this edge was established.
@@ -280,9 +286,64 @@ pub struct PackageOccurrenceRecord {
     pub symbol: UnitRecordSymbol,
     /// The occurrence's byte range inside the unit.
     pub range: RecordRange,
+    /// The exact target facet established by the resolver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_facet: Option<SourceUnitSpan>,
+    /// The package or runtime release selected for the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision: Option<RecordTargetRevision>,
     /// The external producer that found the occurrence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub producer: Option<FactProducer>,
+}
+
+/// A stored target release, relative to the publication when it is the same release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordTargetRevision {
+    /// The release already stated in the publication header.
+    Publication,
+    /// Another selected target release.
+    Exact(Revision),
+}
+
+impl Serialize for RecordTargetRevision {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Publication => serializer.serialize_str("publication"),
+            Self::Exact(revision) => revision.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RecordTargetRevision {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        if value == "publication" {
+            return Ok(Self::Publication);
+        }
+        let revision = Revision::parse(&value).map_err(serde::de::Error::custom)?;
+        if revision.release_version().is_none() {
+            return Err(serde::de::Error::custom(
+                "the target revision must name a release",
+            ));
+        }
+        Ok(Self::Exact(revision))
+    }
+}
+
+impl JsonSchema for RecordTargetRevision {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "RecordTargetRevision".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "anyOf": [
+                {"const": "publication"},
+                generator.subschema_for::<Revision>()
+            ]
+        })
+    }
 }
 
 /// One search document built from the unit. See [`PackageDocument`](super::PackageDocument).
@@ -298,8 +359,8 @@ pub struct PackageDocumentRecord {
     pub kind: PackageDocumentKind,
     /// The language whose provider parsed the content.
     pub language: Language,
-    /// Logical owner of the document, across releases.
-    pub owner: SymbolOwner,
+    /// Logical namespace of the document, across releases.
+    pub namespace: SymbolNamespace,
     /// The digest of the content this document was built from.
     pub content_digest: Digest,
     /// The declaration name, or the file name including its extension.
@@ -368,32 +429,32 @@ impl JsonSchema for UnitSourceContent {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct RecordRange(pub u64, pub u64);
 
-/// A symbol identity outside any unit: relative to the publication owner, or whole.
+/// A symbol FQDN outside any unit, relative to the publication namespace or written in full.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RecordSymbol {
-    /// The identity after the owner's `rift://symbol/<owner>/` prefix, as `python/demo#leaf`.
-    Owner(OwnerSymbolPath),
-    /// A whole identity, for a symbol of another owner.
-    Full(SymbolId),
+    /// The part of the FQDN after the namespace's prefix, as `python/demo#leaf`.
+    Namespace(NamespaceSymbolPath),
+    /// The full FQDN of a symbol of another namespace.
+    Full(SymbolFqdn),
 }
 
-/// A symbol identity inside a unit block: relative to the unit's `base`, relative to the
-/// publication owner, or whole.
+/// A symbol FQDN inside a unit block, relative to the unit's `base` or publication namespace,
+/// or written in full.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UnitRecordSymbol {
-    /// The identity after the unit's `base`: `.` for the base itself, `./path` for a deeper
+    /// The part of the FQDN after the unit's `base`: `.` for the base itself, `./path` for a deeper
     /// path, `.#fragment` for a declaration inside it.
     Unit(UnitSymbolSuffix),
-    /// The identity after the owner's `rift://symbol/<owner>/` prefix.
-    Owner(OwnerSymbolPath),
-    /// A whole identity, for a symbol of another owner.
-    Full(SymbolId),
+    /// The part of the FQDN after the namespace's `rift://symbol/<namespace>/~/` prefix.
+    Namespace(NamespaceSymbolPath),
+    /// The full FQDN of a symbol of another namespace.
+    Full(SymbolFqdn),
 }
 
-/// A symbol identity after the owner's `rift://symbol/<owner>/` prefix. It starts at the
+/// The part of an FQDN after the namespace's `rift://symbol/<namespace>/~/` prefix. It starts at the
 /// language segment, as `python/demo#leaf`, so it never starts with `.` or a scheme.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct OwnerSymbolPath(String);
+pub struct NamespaceSymbolPath(String);
 
 /// What follows a unit's `base` in a unit-relative identity: nothing, `/path`, `#fragment`,
 /// or `/path#fragment`.
@@ -403,7 +464,7 @@ pub struct UnitSymbolSuffix(String);
 const UNIT_SYMBOL_MARK: char = '.';
 const SYMBOL_SCHEME: &str = "rift://";
 
-impl OwnerSymbolPath {
+impl NamespaceSymbolPath {
     /// Accepts a path that starts at a language segment followed by `/`.
     ///
     /// # Errors
@@ -411,9 +472,9 @@ impl OwnerSymbolPath {
     pub fn new(path: String) -> Result<Self, &'static str> {
         let (language, rest) = path
             .split_once('/')
-            .ok_or("an owner-relative symbol names its language, then a path")?;
+            .ok_or("a namespace-relative symbol names its language, then a path")?;
         if rest.is_empty() || Language::from_identity_segment(language).is_err() {
-            return Err("an owner-relative symbol starts at its language segment");
+            return Err("a namespace-relative symbol starts at its language segment");
         }
         Ok(Self(path))
     }
@@ -448,19 +509,19 @@ impl UnitSymbolSuffix {
 impl RecordSymbol {
     fn parse(value: String) -> Result<Self, String> {
         if value.starts_with(SYMBOL_SCHEME) {
-            SymbolId::parse(&value)
+            SymbolFqdn::parse(&value)
                 .map(Self::Full)
                 .map_err(|error| error.to_string())
         } else {
-            OwnerSymbolPath::new(value)
-                .map(Self::Owner)
+            NamespaceSymbolPath::new(value)
+                .map(Self::Namespace)
                 .map_err(str::to_owned)
         }
     }
 
     fn render(&self) -> &str {
         match self {
-            Self::Owner(path) => path.as_str(),
+            Self::Namespace(path) => path.as_str(),
             Self::Full(id) => id.as_str(),
         }
     }
@@ -468,7 +529,7 @@ impl RecordSymbol {
 
 impl UnitRecordSymbol {
     /// Reads one written form: `.`-led relative to the unit's base, a scheme-led whole
-    /// identity, or else a path from the owner's language segment.
+    /// identity, or else a path from the namespace's language segment.
     ///
     /// # Errors
     /// Returns a description of the violation.
@@ -479,20 +540,20 @@ impl UnitRecordSymbol {
                 .map_err(str::to_owned)
         } else {
             RecordSymbol::parse(value).map(|symbol| match symbol {
-                RecordSymbol::Owner(path) => Self::Owner(path),
+                RecordSymbol::Namespace(path) => Self::Namespace(path),
                 RecordSymbol::Full(id) => Self::Full(id),
             })
         }
     }
 }
 
-impl Serialize for OwnerSymbolPath {
+impl Serialize for NamespaceSymbolPath {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0)
     }
 }
 
-impl<'de> Deserialize<'de> for OwnerSymbolPath {
+impl<'de> Deserialize<'de> for NamespaceSymbolPath {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
@@ -514,7 +575,7 @@ impl std::fmt::Display for UnitRecordSymbol {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unit(suffix) => write!(formatter, "{UNIT_SYMBOL_MARK}{}", suffix.as_str()),
-            Self::Owner(path) => formatter.write_str(path.as_str()),
+            Self::Namespace(path) => formatter.write_str(path.as_str()),
             Self::Full(id) => formatter.write_str(id.as_str()),
         }
     }
@@ -543,9 +604,9 @@ fn language_segment() -> &'static str {
         .expect("the language pattern is anchored")
 }
 
-impl JsonSchema for OwnerSymbolPath {
+impl JsonSchema for NamespaceSymbolPath {
     fn schema_name() -> std::borrow::Cow<'static, str> {
-        "OwnerSymbolPath".into()
+        "NamespaceSymbolPath".into()
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
@@ -564,8 +625,8 @@ impl JsonSchema for RecordSymbol {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         json_schema!({"anyOf": [
-            generator.subschema_for::<OwnerSymbolPath>(),
-            generator.subschema_for::<SymbolId>(),
+            generator.subschema_for::<NamespaceSymbolPath>(),
+            generator.subschema_for::<SymbolFqdn>(),
         ]})
     }
 }
@@ -579,15 +640,15 @@ impl JsonSchema for UnitRecordSymbol {
         let path = identity_path();
         json_schema!({"anyOf": [
             {"type": "string", "pattern": format!("^\\.(?:/{path})?(?:#{path})?$")},
-            generator.subschema_for::<OwnerSymbolPath>(),
-            generator.subschema_for::<SymbolId>(),
+            generator.subschema_for::<NamespaceSymbolPath>(),
+            generator.subschema_for::<SymbolFqdn>(),
         ]})
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{OwnerSymbolPath, RecordSymbol, UnitRecordSymbol, UnitSourceContent};
+    use super::{NamespaceSymbolPath, RecordSymbol, UnitRecordSymbol, UnitSourceContent};
 
     fn unit(value: &str) -> Result<UnitRecordSymbol, serde_json::Error> {
         serde_json::from_value(serde_json::json!(value))
@@ -599,7 +660,7 @@ mod tests {
             let symbol = unit(value).expect(value);
             assert_eq!(serde_json::to_value(&symbol).expect(value), value);
         }
-        let full = "rift://symbol/stdlib/cpython/python/builtins#len";
+        let full = "rift://symbol/stdlib/cpython/~/python/builtins#len";
         assert!(matches!(
             unit(full).expect("full"),
             UnitRecordSymbol::Full(_)
@@ -625,8 +686,8 @@ mod tests {
         }
         assert!(serde_json::from_value::<RecordSymbol>(serde_json::json!(".")).is_err());
         assert!(
-            serde_json::from_value::<OwnerSymbolPath>(serde_json::json!(
-                "rift://symbol/pypi/demo/python/demo"
+            serde_json::from_value::<NamespaceSymbolPath>(serde_json::json!(
+                "rift://symbol/pypi/demo/~/python/demo"
             ))
             .is_err()
         );

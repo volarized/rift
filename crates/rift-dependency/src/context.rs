@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use rift_protocol::dependencies::{
     ConfiguredPackage, PackageAvailability, PackageContextEntry, RequestedPackage,
 };
+use rift_protocol::identity::{SymbolAddressNamespace, SymbolNamespace};
 use rift_protocol::read::ProjectPath;
 
 use crate::manifest::claimed_manifests_with_limit;
@@ -111,6 +112,8 @@ pub enum InstallLocation {
 pub struct ContextAnswer {
     /// The packages the resolver's manifests and lockfiles state.
     pub entries: Vec<PackageContextEntry>,
+    /// Package namespaces these manifests declare for project source.
+    pub package_namespaces: BTreeSet<SymbolAddressNamespace>,
     /// Where the pinned packages are installed on this machine, for those the answer
     /// could locate.
     pub install_folders: Vec<InstallFolder>,
@@ -122,6 +125,19 @@ pub struct ContextAnswer {
     /// The project environments the resolver listed for installed packages, one per
     /// lockfile, as they stood when it read them.
     pub environments: Vec<EnvironmentObservation>,
+}
+
+impl ContextAnswer {
+    pub(crate) fn declare_package_namespace(&mut self, manager: &str, name: &str) {
+        let namespace = SymbolNamespace::Package {
+            manager: manager.to_owned(),
+            registry: (),
+            name: name.to_owned(),
+        };
+        if namespace.namespace_iri().is_ok() {
+            self.package_namespaces.insert(namespace);
+        }
+    }
 }
 
 /// One project environment as a resolver listed it: the folder holding the lockfile, and
@@ -167,6 +183,7 @@ impl EnvironmentObservation {
 pub struct DependencyContext {
     entries_max: Option<usize>,
     entries: Vec<PackageContextEntry>,
+    package_namespaces: BTreeSet<SymbolAddressNamespace>,
     install_folders: Vec<InstallFolder>,
     inputs: BTreeSet<ProjectPath>,
     degradations: Vec<Degradation>,
@@ -179,6 +196,12 @@ impl DependencyContext {
     #[must_use]
     pub fn entries(&self) -> &[PackageContextEntry] {
         &self.entries
+    }
+
+    /// The project package namespaces declared by the accepted manifests.
+    #[must_use]
+    pub const fn package_namespaces(&self) -> &BTreeSet<SymbolAddressNamespace> {
+        &self.package_namespaces
     }
 
     /// The entries no public registry serves, in manager, name, then selector order.
@@ -318,6 +341,7 @@ impl DependencyContext {
         Self {
             entries,
             entries_max: self.entries_max,
+            package_namespaces: self.package_namespaces.clone(),
             install_folders: self.install_folders.clone(),
             inputs: self.inputs.clone(),
             degradations,
@@ -497,6 +521,7 @@ type EntryKey = (
 struct ContextMerge {
     entries_max: Option<usize>,
     entries: BTreeMap<EntryKey, PackageContextEntry>,
+    package_namespaces: BTreeSet<SymbolAddressNamespace>,
     install_folders: Vec<InstallFolder>,
     inputs: BTreeSet<ProjectPath>,
     degradations: Vec<Degradation>,
@@ -540,6 +565,7 @@ impl ContextMerge {
                 dropped_count += 1;
             }
         }
+        self.package_namespaces.extend(answer.package_namespaces);
         self.install_folders.extend(answer.install_folders);
         self.inputs.extend(answer.inputs);
         self.environments.extend(answer.environments);
@@ -610,6 +636,7 @@ impl ContextMerge {
         let mut context = DependencyContext {
             entries,
             entries_max: self.entries_max,
+            package_namespaces: self.package_namespaces,
             install_folders: Vec::new(),
             inputs: self.inputs,
             degradations: self.degradations,
@@ -760,6 +787,7 @@ mod tests {
         ) -> ContextAnswer {
             ContextAnswer {
                 entries: self.entries.clone(),
+                package_namespaces: BTreeSet::new(),
                 install_folders: self
                     .entries
                     .iter()

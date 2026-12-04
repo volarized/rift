@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::{ReferenceRole, SourceLocation, SourceRange, SymbolId};
-use rift_protocol::identity::SymbolIdentity;
+use rift_core::{ReferenceRole, SourceLocation, SourceRange};
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_provider::NormalizedTarget;
 use rift_syntax::{
@@ -393,7 +393,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-    ) -> Option<SymbolId> {
+    ) -> Option<SymbolFqdn> {
         let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
         let callable = scopes.callable(file, range.start, range.end);
         let value = scopes.function_values.resolve(range.start, range.end);
@@ -458,7 +458,9 @@ impl<'source> Index<'source> {
                 return;
             }
             if let StaticBindingKind::JavaScriptEdgeNamespace { module } = binding.kind {
-                result.record(self.javascript_namespace_import(file, binding.name, module, work));
+                let imported = self.javascript_namespace_import(file, binding.name, module, work);
+                let site = (binding.name, module);
+                self.record_module_import(file, site, imported, work, result);
             }
             if let StaticBindingKind::JavaScriptImport { module, .. } = binding.kind
                 && let Some(written) = self.javascript_written_import(file, binding, module, work)
@@ -473,7 +475,9 @@ impl<'source> Index<'source> {
             } = binding.kind
                 && self.builtin_require(file, require.start, work)
             {
-                result.record(self.javascript_namespace_import(file, binding.name, module, work));
+                let imported = self.javascript_namespace_import(file, binding.name, module, work);
+                let site = (binding.name, module);
+                self.record_module_import(file, site, imported, work, result);
             }
         }
         for export in file.document.facts.export_bindings().unwrap_or_default() {
@@ -489,7 +493,8 @@ impl<'source> Index<'source> {
                     start: module.start + 1,
                     end: module.end - 1,
                 };
-                result.record(self.javascript_reexport_module(file, export, module, work));
+                let imported = self.javascript_reexport_module(file, export, module, work);
+                self.record_reexport(file, (export, module), imported, work, result);
             }
         }
         for alias in file.facts.member_aliases() {
@@ -554,9 +559,8 @@ impl<'source> Index<'source> {
                     .or_else(|| self.javascript_module_from(file, reference.target, work));
             } else if local.is_none()
                 && reference.role == ReferenceRole::Type
-                && file.document.facts.language().name == "typescript"
                 && self
-                    .record_external_typescript_type_use(file, reference.target, work, result)
+                    .record_external_javascript_type_use(file, reference.target, work, result)
                     .is_some()
             {
                 continue;
@@ -594,7 +598,7 @@ impl<'source> Index<'source> {
                     .or_default()
                     .push(reference.target);
             }
-            result.record(occurrence);
+            Self::record_reference(file, reference, (occurrence, local.is_some()), result);
         }
     }
 
@@ -739,13 +743,13 @@ impl<'source> Index<'source> {
         (self.javascript_identity(alias)? == self.javascript_identity(namespace)?).then_some(alias)
     }
 
-    fn javascript_assignment_reference_from(
+    pub(super) fn javascript_assignment_reference_from(
         &self,
         file: &File<'source>,
         range: ByteRange,
         role: ReferenceRole,
         work: &mut Work,
-    ) -> Option<SymbolId> {
+    ) -> Option<SymbolFqdn> {
         if !matches!(role, ReferenceRole::Read | ReferenceRole::Write) {
             return None;
         }
@@ -801,7 +805,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-    ) -> Option<SymbolId> {
+    ) -> Option<SymbolFqdn> {
         let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
         if scopes.definition(file, range.start, range.end).is_some() {
             return None;
@@ -868,7 +872,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         child: Target<'source>,
         work: &mut Work,
-    ) -> Option<SymbolId> {
+    ) -> Option<SymbolFqdn> {
         if child.symbol.syntax_element_kind != Some("property_signature") {
             return None;
         }
@@ -976,7 +980,7 @@ impl<'source> Index<'source> {
     fn javascript_alias_edges(
         &self,
         file: &File<'source>,
-        module: Option<&SymbolId>,
+        module: Option<&SymbolFqdn>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
@@ -1008,14 +1012,11 @@ impl<'source> Index<'source> {
                     edge_kind: Some(EdgeKind::Contains),
                 }));
             }
-            let Ok(target) = rift_core::parse_symbol_identity(&alias.target_identity) else {
+            let Some(target_path) = alias.module_target.as_deref() else {
                 continue;
             };
-            if target.qualified_name() != "." {
-                continue;
-            }
             let imported = self.files.values().find(|candidate| {
-                work.charge() && candidate.document.placement.identity_path() == target.path()
+                work.charge() && candidate.document.placement.identity_path() == target_path
             });
             let Some(imported) = imported else {
                 continue;
@@ -1039,7 +1040,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         target: Target<'source>,
-        from: SymbolId,
+        from: SymbolFqdn,
         kind: EdgeKind,
     ) -> Option<StaticOccurrence> {
         let range = target.symbol.name_range.unwrap_or(target.symbol.item_range);
@@ -1159,7 +1160,7 @@ impl<'source> Index<'source> {
         })
     }
 
-    pub(super) fn javascript_identity(&self, target: Target<'source>) -> Option<SymbolId> {
+    pub(super) fn javascript_identity(&self, target: Target<'source>) -> Option<SymbolFqdn> {
         let file = self.files.get(target.file.path.as_str())?;
         let range = target.symbol.name_range.unwrap_or(target.symbol.item_range);
         match self
@@ -1171,11 +1172,11 @@ impl<'source> Index<'source> {
         }
     }
 
-    fn javascript_module_identity(
+    pub(super) fn javascript_module_identity(
         &self,
         file: &File<'source>,
         work: &mut Work,
-    ) -> Option<SymbolId> {
+    ) -> Option<SymbolFqdn> {
         if let Some(identity) = file.document.placement.logical_identity(".") {
             return Some(identity.clone());
         }
@@ -1196,27 +1197,23 @@ impl<'source> Index<'source> {
             let Some(identity) = self.javascript_identity(target) else {
                 continue;
             };
-            let parsed = SymbolIdentity::parse(identity.as_str()).ok()?;
-            if parsed.path().declarations().is_empty() {
+            let path = identity.path();
+            if path.declarations().is_empty() {
                 // An ambient module declaration is named outside the file's module.
                 continue;
             }
-            let module = parsed
-                .with_path(parsed.path().with_declarations(Vec::new()))
-                .ok()?;
-            return SymbolId::new(module.wire_identity()).ok();
+            return identity.with_path(&path.with_declarations(Vec::new())).ok();
         }
         if !self.javascript.owner.is_local() {
             // A package names a module by its entry or package path, never by `./`.
             return None;
         }
-        let module = SymbolIdentity::new(
+        SymbolFqdn::new(
             self.javascript.owner.clone(),
-            file.document.facts.language().clone(),
-            rift_protocol::identity::SymbolPath::file(file.document.path.as_str(), Vec::new()),
+            file.document.facts.language(),
+            &rift_protocol::identity::SymbolPath::file(file.document.path.as_str(), Vec::new()),
         )
-        .ok()?;
-        SymbolId::new(module.wire_identity()).ok()
+        .ok()
     }
 
     fn javascript_overrides(
@@ -1286,7 +1283,7 @@ impl<'source> Index<'source> {
     pub(super) fn javascript_has_file_module(&self, file: &File<'source>) -> bool {
         matches!(
             &self.javascript.owner,
-            rift_protocol::identity::SymbolOwner::Package { manager, .. } if manager == "npm"
+            rift_protocol::identity::SymbolNamespace::Package { manager, .. } if manager == "npm"
         ) && file.document.placement.logical_identity(".").is_some()
             && !file.document.facts.has_errors()
     }

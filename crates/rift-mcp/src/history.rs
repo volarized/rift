@@ -110,7 +110,7 @@ pub(crate) fn store_revision(
 
 pub(crate) fn owner_store_revision(
     root: &Path,
-    owner: &rift_protocol::identity::SymbolOwner,
+    owner: &rift_protocol::identity::SymbolNamespace,
     analyzer_revision: &str,
     configuration: &ConfigurationState,
 ) -> Result<String, RiftError> {
@@ -126,7 +126,7 @@ pub(crate) fn owner_store_revision(
                 .strip_prefix(repository.worktree_root())
                 .expect("root is inside its worktree");
             if prefix.as_os_str().is_empty()
-                && matches!(owner, rift_protocol::identity::SymbolOwner::Local)
+                && matches!(owner, rift_protocol::identity::SymbolNamespace::Local)
             {
                 return Ok(revision);
             }
@@ -141,7 +141,7 @@ pub(crate) fn owner_store_revision(
             hasher.update(owner.as_bytes());
         }
         Err(error) if error.slug() == errors::history::unversioned::SLUG => {
-            if matches!(owner, rift_protocol::identity::SymbolOwner::Local) {
+            if matches!(owner, rift_protocol::identity::SymbolNamespace::Local) {
                 return Ok(revision);
             }
             hasher.update(identity.as_bytes());
@@ -179,7 +179,7 @@ impl HistoryLane {
         (activity, cancellation, gate): (Arc<IdleTracker>, CancellationToken, Option<AnalysisGate>),
     ) -> Option<Self> {
         Self::start_with_owner(
-            (root, &rift_protocol::identity::SymbolOwner::Local),
+            (root, &rift_protocol::identity::SymbolNamespace::Local),
             configuration,
             analyzer_revision,
             (activity, cancellation, gate),
@@ -189,7 +189,7 @@ impl HistoryLane {
 
     /// Opens one history lane bound to a fixed root and local owner.
     pub(crate) async fn start_with_owner(
-        (root, owner): (&Path, &rift_protocol::identity::SymbolOwner),
+        (root, owner): (&Path, &rift_protocol::identity::SymbolNamespace),
         configuration: &ConfigurationState,
         analyzer_revision: &str,
         (activity, cancellation, gate): (Arc<IdleTracker>, CancellationToken, Option<AnalysisGate>),
@@ -240,7 +240,7 @@ impl OpenedStore {
     /// the store files no live server holds, and a first plan against what the
     /// store holds, so the first read already knows how far the fill has got.
     fn open_with_owner(
-        (root, owner): (&Path, &rift_protocol::identity::SymbolOwner),
+        (root, owner): (&Path, &rift_protocol::identity::SymbolNamespace),
         configuration: &ConfigurationState,
         history: &HistoryConfiguration,
         analyzer_revision: &str,
@@ -789,7 +789,7 @@ mod collection_tests {
     fn git_history_scopes_follow_the_project_prefix_across_worktrees()
     -> Result<(), Box<dyn std::error::Error>> {
         use rift_history::fixture::{commit_all, git, init};
-        use rift_protocol::identity::SymbolOwner;
+        use rift_protocol::identity::SymbolNamespace;
         let tmp = tempfile::tempdir()?;
         let main = tmp.path().join("main");
         let linked = tmp.path().join("linked");
@@ -811,8 +811,8 @@ mod collection_tests {
         );
         let configured = ConfigurationState::accept(&main);
         for owner in [
-            SymbolOwner::Local,
-            SymbolOwner::NamedLocal {
+            SymbolNamespace::Local,
+            SymbolNamespace::NamedLocal {
                 name: "project".to_owned(),
             },
         ] {
@@ -829,19 +829,19 @@ mod collection_tests {
     #[test]
     fn named_history_revision_keeps_root_and_owner_separate()
     -> Result<(), Box<dyn std::error::Error>> {
-        use rift_protocol::identity::SymbolOwner;
+        use rift_protocol::identity::SymbolNamespace;
         let first = tempfile::tempdir()?;
         let second = tempfile::tempdir()?;
         let configuration = ConfigurationState::accept(first.path());
-        let cloud = SymbolOwner::NamedLocal {
+        let cloud = SymbolNamespace::NamedLocal {
             name: "cloud".to_owned(),
         };
-        let other = SymbolOwner::NamedLocal {
+        let other = SymbolNamespace::NamedLocal {
             name: "other".to_owned(),
         };
         let local = super::owner_store_revision(
             first.path(),
-            &SymbolOwner::Local,
+            &SymbolNamespace::Local,
             "analyzer",
             &configuration,
         )?;

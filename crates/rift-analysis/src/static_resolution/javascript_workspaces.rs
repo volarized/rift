@@ -6,8 +6,8 @@ use std::path::Path;
 use rift_core::ProjectPath;
 
 use super::Work;
-use crate::NamespaceInput;
-use crate::analyzer::namespace::typescript::{direct_root_export, folder_path};
+use crate::ModulePlacementInput;
+use crate::analyzer::module::typescript::{direct_root_export, folder_path};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct WorkspacePackages {
@@ -42,8 +42,8 @@ impl WorkspacePackages {
         (entries.saturating_add(dependencies), tracker)
     }
 
-    pub(super) fn matcher(input: &NamespaceInput<'_>) -> Option<ignore::overrides::Override> {
-        if !input.owner().is_local() {
+    pub(super) fn matcher(input: &ModulePlacementInput<'_>) -> Option<ignore::overrides::Override> {
+        if !input.namespace().is_local() {
             return None;
         }
         let manifest = input

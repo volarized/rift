@@ -78,7 +78,7 @@ impl QueryAnswerProjection for QueryAnswer {
 }
 
 fn terms_mut(answer: &mut QueryAnswer) -> Box<dyn Iterator<Item = &mut RdfTerm> + '_> {
-    match answer {
+    let mut roots: Box<dyn Iterator<Item = &mut RdfTerm> + '_> = match answer {
         QueryAnswer::Bindings { bindings, .. } => Box::new(
             bindings
                 .iter_mut()
@@ -90,7 +90,18 @@ fn terms_mut(answer: &mut QueryAnswer) -> Box<dyn Iterator<Item = &mut RdfTerm> 
                 .flat_map(|triple| [&mut triple.subject, &mut triple.object]),
         ),
         QueryAnswer::Boolean { .. } => Box::new(std::iter::empty()),
-    }
+    };
+    let mut pending = Vec::new();
+    Box::new(std::iter::from_fn(move || {
+        loop {
+            match pending.pop().or_else(|| roots.next())? {
+                RdfTerm::Triple { value } => {
+                    pending.extend([&mut value.object, &mut value.subject]);
+                }
+                term => return Some(term),
+            }
+        }
+    }))
 }
 
 fn is_provider(predicate: &RdfTerm) -> bool {
@@ -116,7 +127,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut builder = GraphDataset::builder(GraphLimits::default());
         let fixture = json!({
-            "from": "rift://symbol/local/rust/app/caller", "to": "rift://symbol/local/rust/app/callee",
+            "from": "rift://symbol/local/~/rust/app/caller", "to": "rift://symbol/local/~/rust/app/callee",
             "kind": "calls", "kinds": ["calls"], "provider": "static", "derivation": "resolution",
             "occurrence": {"unit": "rift://source/project/src/lib.rs", "range": {"start": 10, "end": 16}}
         });

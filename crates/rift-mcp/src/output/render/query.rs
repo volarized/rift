@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::query::{QueryAnswer, QueryReadResult, QueryResult, RdfTerm};
+use rift_protocol::query::{QueryAnswer, QueryReadResult, QueryResult, RdfDirection, RdfTerm};
 use rift_protocol::revision::{REVISION_FIELD, is_commit_id};
 use rift_protocol::search_read::SearchUnavailable;
 use rift_search::sparql::VOCABULARY_NAMESPACE;
@@ -45,25 +45,33 @@ impl QueryDisplay {
 /// Adjacent labels in lexical order have the longest common prefix of any pair. The result
 /// retains just the width; rendering rounds it up to a character boundary per label.
 fn blank_prefix(answer: &QueryAnswer) -> usize {
-    fn blank(term: &RdfTerm) -> Option<&str> {
+    fn blanks<'a>(term: &'a RdfTerm, labels: &mut BTreeSet<&'a str>) {
         match term {
-            RdfTerm::BlankNode { value, .. } => Some(value),
-            _ => None,
+            RdfTerm::BlankNode { value, .. } => {
+                labels.insert(value);
+            }
+            RdfTerm::Triple { value } => {
+                blanks(&value.subject, labels);
+                blanks(&value.object, labels);
+            }
+            _ => {}
         }
     }
-    let labels: BTreeSet<_> = match answer {
-        QueryAnswer::Bindings { bindings, .. } => bindings
-            .iter()
-            .flat_map(Row::values)
-            .filter_map(blank)
-            .collect(),
-        QueryAnswer::Graph { triples } => triples
-            .iter()
-            .flat_map(|triple| [&triple.subject, &triple.predicate, &triple.object])
-            .filter_map(blank)
-            .collect(),
+    let mut labels = BTreeSet::new();
+    match answer {
+        QueryAnswer::Bindings { bindings, .. } => {
+            for term in bindings.iter().flat_map(Row::values) {
+                blanks(term, &mut labels);
+            }
+        }
+        QueryAnswer::Graph { triples } => {
+            for triple in triples {
+                blanks(&triple.subject, &mut labels);
+                blanks(&triple.object, &mut labels);
+            }
+        }
         QueryAnswer::Boolean { .. } => return 0,
-    };
+    }
     labels
         .iter()
         .zip(labels.iter().skip(1))
@@ -350,9 +358,24 @@ impl Terms {
             RdfTerm::Literal { value, datatype } => {
                 Ok(format!("{}^^{}", quoted(value)?, iri(datatype)))
             }
-            RdfTerm::LanguageLiteral { value, language } => {
-                Ok(format!("{}@{language}", quoted(value)?))
+            RdfTerm::LanguageLiteral {
+                value,
+                language,
+                direction,
+            } => {
+                let direction = match direction {
+                    Some(RdfDirection::Ltr) => "--ltr",
+                    Some(RdfDirection::Rtl) => "--rtl",
+                    None => "",
+                };
+                Ok(format!("{}@{language}{direction}", quoted(value)?))
             }
+            RdfTerm::Triple { value } => Ok(format!(
+                "<<( {} {} {} )>>",
+                self.term(&value.subject, None)?,
+                self.term(&value.predicate, None)?,
+                self.term(&value.object, None)?,
+            )),
         }
     }
 }
@@ -479,7 +502,7 @@ mod tests {
                         "value": "1.0E0",
                         "datatype": "http://www.w3.org/2001/XMLSchema#double"
                     },
-                    "symbol": { "type": "iri", "value": "rift://symbol/local/rust/app/retry" }
+                    "symbol": { "type": "iri", "value": "rift://symbol/local/~/rust/app/retry" }
                 }]
             }
         }))?;
@@ -487,9 +510,9 @@ mod tests {
             text,
             concat!(
                 "row 1 | page 1/1\n\n",
-                "| ?source             | ?rank               | ?symbol                              |\n",
-                "| ------------------- | ------------------- | ------------------------------------ |\n",
-                "| \"a | b\\\\c\\n<t>*x*_\" | \"1.0E0\"^^xsd:double | <rift://symbol/local/rust/app/retry> |\n",
+                "| ?source             | ?rank               | ?symbol                                |\n",
+                "| ------------------- | ------------------- | -------------------------------------- |\n",
+                "| \"a | b\\\\c\\n<t>*x*_\" | \"1.0E0\"^^xsd:double | <rift://symbol/local/~/rust/app/retry> |\n",
             )
         );
         Ok(())
@@ -501,7 +524,7 @@ mod tests {
         let sha1 = format!("12345678{}", "a".repeat(32));
         let sha256 = format!("abcdef01{}", "b".repeat(56));
         let literal = |value: &str| serde_json::json!({ "type": "literal", "value": value, "datatype": XSD_STRING });
-        let release = "rift://revision/cargo/crates.io/demo@1.0.0";
+        let release = "rift://revision/cargo/demo@1.0.0";
         let structured = serde_json::json!({
             "answer": {
                 "result": "bindings",

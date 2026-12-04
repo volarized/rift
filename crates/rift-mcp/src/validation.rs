@@ -2382,7 +2382,7 @@ pub(crate) fn empty_workspace_preparation(
     content_cache: &rift_index::WorkspaceContentCache,
 ) -> Result<(Arc<PublishedWorkspace>, WorkspaceIndexPreparation), RiftError> {
     empty_workspace_preparation_with_owner(
-        (root, &rift_protocol::identity::SymbolOwner::Local),
+        (root, &rift_protocol::identity::SymbolNamespace::Local),
         limits,
         configuration,
         epoch,
@@ -2392,7 +2392,7 @@ pub(crate) fn empty_workspace_preparation(
 
 /// Creates an empty publication under one fixed local owner.
 pub(crate) fn empty_workspace_preparation_with_owner(
-    (root, owner): (&Path, &rift_protocol::identity::SymbolOwner),
+    (root, owner): (&Path, &rift_protocol::identity::SymbolNamespace),
     limits: WorkspaceIndexLimits,
     configuration: ConfigurationState,
     epoch: u64,
@@ -2443,7 +2443,7 @@ pub(crate) fn empty_workspace_preparation_with_owner(
 
 fn scoped_repository_replay(
     cache: &rift_index::WorkspaceContentCache,
-    owner: &rift_protocol::identity::SymbolOwner,
+    owner: &rift_protocol::identity::SymbolNamespace,
     configuration: &ConfigurationState,
 ) -> rift_index::WorkspaceContentCache {
     let policy = derivation_revision(&rift_analysis::analyzer_digest(), configuration);
@@ -2851,7 +2851,7 @@ fn whole_workspace_candidate(
     }
     let content_cache = scoped_repository_replay(
         content_cache,
-        &rift_protocol::identity::SymbolOwner::Local,
+        &rift_protocol::identity::SymbolNamespace::Local,
         &configuration,
     );
     let reads = match sharing {
@@ -6374,7 +6374,6 @@ pub(crate) mod tests {
 
     use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind};
     use notify::{Event, EventKind};
-    use rift_core::SymbolId;
     use rift_index::{LexicalChange, LexicalIndexLimits, WorkspaceIndexLimits};
     use rift_protocol::configuration::{GlobalConfiguration, ServerConfiguration};
     use rift_protocol::map::WorkspaceMap;
@@ -11321,7 +11320,7 @@ pub(crate) mod tests {
             blob.iter()
                 .map(DocumentIdentity::as_str)
                 .collect::<Vec<_>>(),
-            ["rift://symbol/rust/blob.rs/BLOB"],
+            ["rift://declaration/rust/blob.rs/BLOB"],
             "the oversized file row is absent and its declaration's row stays"
         );
         let recorded = drain.queued_records();
@@ -11503,7 +11502,11 @@ pub(crate) mod tests {
     fn change_naming_lib() -> TestResult<LexicalWrite> {
         Ok(LexicalWrite::Change(LexicalChange::new(
             vec![rift_core::ProjectPath::new("lib.rs")?],
-            vec![unit_of("lib.rs", "rift://symbol/rust/lib.rs/beacon", 8)?],
+            vec![unit_of(
+                "lib.rs",
+                "rift://declaration/rust/lib.rs/beacon",
+                8,
+            )?],
         )))
     }
 
@@ -13520,7 +13523,6 @@ pub(crate) mod tests {
             .iter()
             .filter(|document| document.kind() == DocumentKind::Symbol)
         {
-            ids.insert(SymbolId::new(document.identity().as_str())?);
             if let Some(name) = document.fields().get(SearchableField::Name) {
                 names.insert(name.to_owned());
             }
@@ -13539,6 +13541,7 @@ pub(crate) mod tests {
                     "page": page,
                 }))?;
                 let result = reads.lookup_symbol(&params)?;
+                ids.extend(result.hits.iter().filter_map(|hit| hit.symbol.fqdn.clone()));
                 if !result.warnings.is_empty() {
                     return Err(format!(
                         "symbol read is incomplete for {name}: {:?}",
@@ -13575,24 +13578,20 @@ pub(crate) mod tests {
             .into());
         }
         let mut edges = BTreeSet::new();
-        for id in &ids {
-            for edge in store.outgoing(id).iter().chain(store.incoming(id)) {
-                let occurrence = edge.occurrence();
-                let range = occurrence.range();
-                edges.insert((
-                    edge.from().as_str().to_owned(),
-                    edge.to().as_str().to_owned(),
-                    serde_json::to_string(&edge.kind())?,
-                    occurrence.unit().to_string(),
-                    range.start(),
-                    range.end(),
-                ));
+        for edge in store.edges() {
+            if !ids.contains(edge.from()) || !ids.contains(edge.to()) {
+                return Err("edge names a symbol absent from the declaration reads".into());
             }
-        }
-        if edges.iter().any(|(from, to, ..)| {
-            !ids.iter().any(|id| id.as_str() == from) || !ids.iter().any(|id| id.as_str() == to)
-        }) {
-            return Err("edge edge names a symbol absent from index documents".into());
+            let occurrence = edge.occurrence();
+            let range = occurrence.range();
+            edges.insert((
+                edge.from().as_str().to_owned(),
+                edge.to().as_str().to_owned(),
+                serde_json::to_string(&edge.kind())?,
+                occurrence.unit().to_string(),
+                range.start(),
+                range.end(),
+            ));
         }
 
         let mut map = reads.workspace_map();

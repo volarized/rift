@@ -24,7 +24,7 @@ impl Table {
 const TUPLE: &str = "impl Table { pub fn tuple(&mut self) { let _owner = guard((0, self), |(index, entry)| { *index += 1; entry.reset() }); } }\n";
 const INHERENT: &str = "impl<T, F: FnMut(&mut T)> Guard<T, F> { fn fill(&mut self) {} }\n";
 const DEREF_MUT: &str = "impl<T, F: FnMut(&mut T)> DerefMut for Guard<T, F> { fn deref_mut(&mut self) -> &mut T { &mut self.value } }\n";
-const PREFIX: &str = "rift://symbol/cargo/beacon/rust/beacon";
+const PREFIX: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
 
 fn analyze(source: &str) -> PackageAnalysis {
     fixture::package_result_with_metadata(
@@ -89,6 +89,14 @@ fn member_pair(source: &str, caller: &str, site: &str, target: Option<&str>) {
                 (EdgeProvider::Static, EdgeDerivation::Resolution)
             );
             assert_eq!(published, [edge]);
+            assert_eq!(edge.target_revision.as_ref(), Some(&publication.revision));
+            assert!(
+                semantics
+                    .edges()
+                    .incoming(&edge.to)
+                    .iter()
+                    .any(|incoming| incoming.to_protocol() == *edge)
+            );
         } else {
             assert!(
                 stored.is_empty() && published.is_empty(),

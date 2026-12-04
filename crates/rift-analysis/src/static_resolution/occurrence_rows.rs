@@ -379,8 +379,8 @@ mod tests {
 
     use rift_core::{
         DeclarationBinding, FileDigest, ProjectPath, ReferenceRole, SourceRange, SourceUnitId,
-        SymbolId,
     };
+    use rift_protocol::identity::SymbolFqdn;
     use rift_protocol::read::EdgeKind;
     use rift_provider::NormalizedTarget;
     use rift_syntax::ByteRange;
@@ -397,7 +397,8 @@ mod tests {
                 SourceRange::new(start, end).expect("test span"),
             ),
             target: NormalizedTarget::Symbol(
-                SymbolId::new("rift://symbol/local/typescript/@file/file.ts#run").expect("target"),
+                SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/file.ts#run")
+                    .expect("target"),
             ),
             target_binding: None,
             source_digest: FileDigest::of(b"contents"),

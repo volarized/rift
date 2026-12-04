@@ -175,7 +175,7 @@ impl Imports {
                     .iter()
                     .find(|(_, path)| path.as_slice() == module.as_slice())
                     .and_then(|(symbol, _)| symbol.body_range)
-                    .unwrap_or(crate::analyzer::namespace::rust_file_scope(
+                    .unwrap_or(crate::analyzer::module::rust_file_scope(
                         file.document.source,
                     )?);
                 if imported.scope != scope {
@@ -266,10 +266,11 @@ impl Imports {
                 {
                     continue;
                 }
-                let identity = rift_core::symbol_identity(
+                let identity = rift_core::declaration_address(
                     "rust",
                     file.document.placement.identity_path(),
                     &symbol.qualified_name,
+                    0,
                 );
                 declarations
                     .entry(identity)
@@ -290,10 +291,10 @@ impl Imports {
                 else {
                     continue;
                 };
-                let path = rift_protocol::identity::SymbolIdentity::parse(alias.identity.as_str())
+                let path = rift_protocol::identity::SymbolFqdn::parse(alias.identity.as_str())
                     .ok()?
                     .qualified_path()
-                    .to_vec();
+                    .clone();
                 aliases.push(Alias {
                     path,
                     file: target.file.path.clone(),

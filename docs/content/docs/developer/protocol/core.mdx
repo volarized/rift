@@ -31,21 +31,33 @@ the environment.
 
 `SourceUnitId` names one unit in that catalog,
 and a package file the global index answers from takes the same form:
-`rift://source/cargo/crates.io/demo/src/lib.rs`. This package address names its manager,
-registry and package, then the physical path in the package. It names no version: a read selects
-the release whose bytes it answers through its `revision`. A project source address uses
-`rift://source/project/` followed by its project-relative path. Logical symbol identities remain
-separate from these physical addresses.
+`rift://source/cargo/demo/~/src/lib.rs`. The `/~/` separates the package namespace from
+its root-relative path. A released read carries the `revision` and selects the origin of its
+bytes separately. A package can have different bytes at the same revision in two registries.
+Exact source positions carry a package `origin` with `unit` and `revision`. The origin
+can name a registry endpoint, a Git repository and exact commit, or a local directory.
+A project source address uses `rift://source/project/` followed by its project-relative path.
+
+A symbol's **FQDN** is its fully qualified name, such as `rift://symbol/local/~/rust/app#parse`.
+The server reads the first `/~/` as the end of the namespace. The language and module follow
+that boundary, with `#` before the fragment when a symbol names a declaration in that module.
+For example, `rift://symbol/npm/@types/node/~/typescript/node:buffer#Buffer` names `Buffer` in
+`node:buffer` under the `npm/@types/node` namespace. The package name keeps its canonical
+spelling, with one extra `~` in each slash-separated element that consists only of tildes.
+
+A package namespace starts with the authority that names the package. Yarn, pnpm, and Bun
+use `npm` names. uv and Poetry use `pypi` names. The authority stays the same when the
+resolver changes.
 
 The key is never a digest. A `Digest` reaches the
 wire only as a short witness where byte identity matters: the first eight hex characters of a
 SHA-256. The server computes and compares the full digest internally, so it never travels whole.
 
-A syntax element has no identity of its own. A `SyntaxElement` is
-addressed by its place: element `index` of declaration `declaration` of `symbol`, counted in
-pre-order from the declaration's item at 0, or element `index` of its `unit` when no declaration
-holds it, counted from the unit's file element at 0. A nested declaration's subtree counts toward the nested symbol alone, so an edit inside
-one declaration leaves the indexes of every other declaration's syntax elements unchanged.
+A symbol facet names a source unit and byte range through its `SourceUnitSpan`, at the read's
+`revision`. A `SyntaxElement` inside a facet carries that span as `facet`. Its `index` counts
+in preorder from the facet's item at 0. Outside every facet, `index` counts from the source
+unit's file element at 0. A nested declaration's syntax belongs to its own facet, so edits to
+that subtree preserve the parent facet's syntax indexes.
 
 `SourceLocationKind` names where a
 declaration's source belongs: project, dependency, standard library, or external source.
@@ -93,16 +105,20 @@ source kind. A synthetic symbol carries neither a location nor a package. Depend
 standard-library symbols can carry facts even when their provider cannot return source bytes.
 The declaration's own source-catalog unit, where its location differs from the project, rides on
 a [`symbols`](/docs/mcp#tool-symbols) declaration binding, addressed by `unit` instead
-of the `path` a project declaration carries. The logical symbol identity remains separate from
+of the `path` a project declaration carries. The logical symbol FQDN remains separate from
 that physical source address.
 
 ## Edge provider
 
 Stored edges retain one row per analysis: `static` for static analysis captured into the
 index, `engine` for a language engine embedded in Rift, or `lsp` for a language server reached
-through LSP. Read answers merge rows with the same `from`, `kind`, `to`, and `occurrence`.
-Their `derivation` records resolution, syntax, or heuristic analysis. Optional `producer` names
-an external producer.
+through LSP. Read answers merge rows with the same `from`, `kind`, `to`, `occurrence`, and
+`target_revision`. Their `derivation` records resolution, syntax, or heuristic analysis. Optional
+`producer` names an external producer.
+
+When the resolver knows the exact target facet, `target_facet` carries its source unit and
+byte range. When it selects a package or runtime release, `target_revision` carries that
+release. Both fields are optional and belong to the physical use.
 
 Read edges omit analyses by default. `include: ["providers"]` attaches the sorted
 `providers` set, for example `["engine", "lsp", "static"]`.
@@ -122,11 +138,11 @@ both.
 
 A package or runtime symbol has no commits in the workspace, so its history comes from the global
 API as release edges: `introduced_in_release`, `changed_in_release`, or `removed_in_release`, each
-naming a release of the symbol's owner as a `rift://revision/cargo/crates.io/demo@1.0.0`
+naming a release of the symbol's namespace as a `rift://revision/cargo/demo@1.0.0`
 revision. A release history carries no commit or `co_changes` edge.
 
 The history store keys each declaration change by the path and qualified name the commit held. A
-`SymbolId` depends on the module layout of the tree
+`SymbolFqdn` depends on the module layout of the tree
 that holds the declaration, so the server binds those keys to symbols through the served tree: a
 `renamed_from` edge names the path the declaration came from, and a co-changed declaration the
 served tree no longer holds answers no `co_changes` edge.

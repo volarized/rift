@@ -1,11 +1,12 @@
-//! The bound on string values a query computes.
+//! The bound on string values and triple terms a query computes.
 //!
 //! The answer byte bound counts output, so a value built and then dropped, such as a chain of
 //! `BIND(CONCAT(?x, ?x) AS ?y)` doubling one string per step, would allocate past it first.
 //! The string functions whose result can outgrow their arguments are replaced, under their own
 //! IRIs, by functions that compute the most bytes the call can produce before calling the
 //! built-in, and `GROUP_CONCAT` by an accumulator that counts as it appends. Every other
-//! function's result is no longer than its arguments.
+//! string function's result is no longer than its arguments. A triple constructor keeps all
+//! three terms, so its result spends their combined bytes against the same bounds.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -30,15 +31,18 @@ enum Growth {
     Replace,
     /// Three bytes per byte of the first argument, the widest escape or case mapping.
     Triple,
+    /// The subject, predicate, and object of an RDF triple term.
+    TripleTerm,
 }
 
 /// The growing string functions, each with its growth.
-const GROWING_FUNCTIONS: [(NamedNode, Growth); 5] = [
+const GROWING_FUNCTIONS: [(NamedNode, Growth); 6] = [
     (sparql::CONCAT, Growth::Sum),
     (sparql::REPLACE, Growth::Replace),
     (sparql::ENCODE_FOR_URI, Growth::Triple),
     (sparql::UCASE, Growth::Triple),
     (sparql::LCASE, Growth::Triple),
+    (sparql::TRIPLE, Growth::TripleTerm),
 ];
 
 /// The string byte bounds of one evaluation: each computed value, and every computed value
@@ -173,6 +177,10 @@ impl Growth {
                     .saturating_add(length(0))
             }
             Self::Triple => length(0).saturating_mul(3),
+            Self::TripleTerm => arguments
+                .iter()
+                .map(|term| super::evaluation::term_bytes(term.as_ref()))
+                .fold(0, usize::saturating_add),
         }
     }
 }
@@ -192,7 +200,7 @@ impl AggregateFunctionAccumulator for GroupConcat {
         };
         let value = match &element {
             Term::Literal(literal) if is_string(literal) => literal.value(),
-            Term::Literal(_) | Term::NamedNode(_) | Term::BlankNode(_) => {
+            Term::Literal(_) | Term::NamedNode(_) | Term::BlankNode(_) | Term::Triple(_) => {
                 self.concat = None;
                 return;
             }
@@ -230,5 +238,6 @@ fn term_bytes(term: &Term) -> usize {
         Term::NamedNode(iri) => iri.as_str().len(),
         Term::BlankNode(syntax_element) => syntax_element.as_str().len(),
         Term::Literal(literal) => literal.value().len(),
+        Term::Triple(_) => 0,
     }
 }

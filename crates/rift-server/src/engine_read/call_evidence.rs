@@ -2,10 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::SymbolId as CoreSymbolId;
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{
-    EdgeKind, ReadWarning, SourceUnitId, SourceUnitSpan, SymbolId, TextRange, TraversalDirection,
+    EdgeKind, ReadWarning, SourceUnitId, SourceUnitSpan, TextRange, TraversalDirection,
 };
 
 use crate::ReadService;
@@ -21,7 +20,7 @@ use super::{CallCorroboration, CallDestination, CallProvider, GraphCalls};
 /// not in their product. A failed read is not kept, so the next caller asks again.
 #[derive(Default)]
 pub(super) struct TargetReferences {
-    reports: BTreeMap<SymbolId, TargetReport>,
+    reports: BTreeMap<SymbolFqdn, TargetReport>,
 }
 
 /// The parts of one callee's engine references that a confirmation reads.
@@ -36,7 +35,7 @@ impl TargetReferences {
         &mut self,
         reads: &ReadService,
         engines: &crate::EnginePool,
-        target: &SymbolId,
+        target: &SymbolFqdn,
         deadline: tokio::time::Instant,
     ) -> Option<&TargetReport> {
         if !self.reports.contains_key(target) {
@@ -69,12 +68,12 @@ impl TargetReferences {
 pub(super) async fn confirm_reference_sites(
     reads: &ReadService,
     engines: &crate::EnginePool,
-    seed: &SymbolId,
+    seed: &SymbolFqdn,
     mut calls: GraphCalls,
     targets: &mut TargetReferences,
     deadline: tokio::time::Instant,
 ) -> GraphCalls {
-    let mut pending = BTreeMap::<SymbolId, Vec<usize>>::new();
+    let mut pending = BTreeMap::<SymbolFqdn, Vec<usize>>::new();
     for (position, record) in calls.corroboration.iter().enumerate() {
         if !record.agrees && record.provider == CallProvider::Engine {
             pending
@@ -90,10 +89,10 @@ pub(super) async fn confirm_reference_sites(
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        let Ok(identity) = SymbolIdentity::parse(target.as_str()) else {
+        let Ok(identity) = SymbolFqdn::parse(target.as_str()) else {
             continue;
         };
-        let Some(slot) = engines.engine_for(identity.language()) else {
+        let Some(slot) = engines.engine_for(&identity.language()) else {
             continue;
         };
         let provider = slot.edge_provider();
@@ -166,7 +165,7 @@ pub(super) struct CapturedCalls<'read> {
 impl<'read> CapturedCalls<'read> {
     pub(super) fn read(
         reads: &'read ReadService,
-        seed: &CoreSymbolId,
+        seed: &SymbolFqdn,
         direction: TraversalDirection,
     ) -> Self {
         let store = reads.edges();
@@ -222,8 +221,8 @@ impl<'read> CapturedCalls<'read> {
                 TraversalDirection::In => edge.from(),
                 TraversalDirection::Out => edge.to(),
             };
-            rift_protocol::identity::SymbolIdentity::parse(neighbor.as_str())
-                .is_ok_and(|identity| !identity.owner().is_local())
+            rift_protocol::identity::SymbolFqdn::parse(neighbor.as_str())
+                .is_ok_and(|identity| !identity.namespace().is_local())
         });
         self.combine(engine)
     }
@@ -234,7 +233,7 @@ impl<'read> CapturedCalls<'read> {
         }
         let comparison = CallEvidence::new(&engine);
         let mut removed = BTreeSet::new();
-        let mut local = BTreeMap::<SymbolId, Vec<SourceUnitSpan>>::new();
+        let mut local = BTreeMap::<SymbolFqdn, Vec<SourceUnitSpan>>::new();
         for (neighbor, ranges) in std::mem::take(&mut engine.local) {
             local.entry(neighbor).or_default().extend(ranges);
         }
@@ -244,7 +243,7 @@ impl<'read> CapturedCalls<'read> {
                 TraversalDirection::In => edge.from(),
                 TraversalDirection::Out => edge.to(),
             };
-            let neighbor = SymbolId(neighbor.as_str().to_owned());
+            let neighbor = SymbolFqdn::parse(neighbor.as_str()).expect("canonical symbol FQDN");
             let binding = edge.occurrence();
             let unit = SourceUnitId(binding.unit().to_string());
             let span = SourceUnitSpan {
@@ -261,8 +260,8 @@ impl<'read> CapturedCalls<'read> {
             // public path. An engine that names a dependency declaration at the same call
             // supplies the defining identity. A Rust trait call can name the interface
             // at the site while the engine names the method in a local implementation.
-            let external = rift_protocol::identity::SymbolIdentity::parse(neighbor.as_str())
-                .is_ok_and(|identity| !identity.owner().is_local());
+            let external = rift_protocol::identity::SymbolFqdn::parse(neighbor.as_str())
+                .is_ok_and(|identity| !identity.namespace().is_local());
             if external
                 && (comparison.at(&span, callee).any(|(_, destinations)| {
                     destinations.iter().any(|(_, destination)| {
@@ -319,24 +318,31 @@ impl<'read> CapturedCalls<'read> {
 }
 
 /// Whether a local Rust method implements the trait member named at a call site.
-fn rust_trait_method(reads: &ReadService, target: &SymbolId, method: &SymbolId) -> Option<bool> {
-    let identity = SymbolIdentity::parse(method.as_str()).ok()?;
-    if !identity.owner().is_local() || identity.language().name != "rust" {
+fn rust_trait_method(
+    reads: &ReadService,
+    target: &SymbolFqdn,
+    method: &SymbolFqdn,
+) -> Option<bool> {
+    let identity = SymbolFqdn::parse(method.as_str()).ok()?;
+    if !identity.namespace().is_local() || identity.language().name != "rust" {
         return None;
     }
-    let target = SymbolIdentity::parse(target.as_str()).ok()?;
-    let (trait_method, trait_membership) = target.path().declarations().split_last()?;
-    let (method_name, method_membership) = identity.path().declarations().split_last()?;
+    let target = SymbolFqdn::parse(target.as_str()).ok()?;
+    let target_path = target.path();
+    let (trait_method, trait_membership) = target_path.declarations().split_last()?;
+    let identity_path = identity.path();
+    let (method_name, method_membership) = identity_path.declarations().split_last()?;
     if trait_membership.is_empty() || method_membership.is_empty() || trait_method != method_name {
         return None;
     }
     let trait_id = target
-        .with_path(target.path().parent()?)
+        .with_path(&target.path().parent()?)
         .ok()?
-        .wire_identity();
-    let owner = identity.with_path(identity.path().parent()?).ok()?;
-    let owner = CoreSymbolId::new(owner.wire_identity()).ok()?;
-    let method = CoreSymbolId::new(method.as_str()).ok()?;
+        .as_str()
+        .to_owned();
+    let owner = identity.with_path(&identity.path().parent()?).ok()?;
+    let owner = SymbolFqdn::parse(owner.as_str()).ok()?;
+    let method = SymbolFqdn::parse(method.as_str()).ok()?;
     let (declarations, total) = reads.index().symbols_by_identity_page(&method, 0, 1).ok()?;
     let [declaration] = declarations.as_slice() else {
         return None;
@@ -375,12 +381,12 @@ fn rust_trait_method(reads: &ReadService, target: &SymbolId, method: &SymbolId) 
 
 fn caller_contains(
     reads: &ReadService,
-    engine: &SymbolId,
-    authored: &SymbolId,
+    engine: &SymbolFqdn,
+    authored: &SymbolFqdn,
     occurrence: &SourceUnitSpan,
 ) -> bool {
-    let declaration = |id: &SymbolId| {
-        let id = CoreSymbolId::new(id.as_str().to_owned()).ok()?;
+    let declaration = |id: &SymbolFqdn| {
+        let id = SymbolFqdn::parse(id.as_str()).ok()?;
         let (declarations, count) = reads.index().symbols_by_identity_page(&id, 0, 1).ok()?;
         let [declaration] = declarations.as_slice() else {
             return None;
@@ -407,7 +413,7 @@ fn call_key(span: &SourceUnitSpan) -> CallKey {
 
 struct CallEvidence {
     locations: BTreeMap<CallKey, Vec<(CallProvider, CallDestination)>>,
-    unlocated: BTreeSet<SymbolId>,
+    unlocated: BTreeSet<SymbolFqdn>,
 }
 
 impl CallEvidence {
@@ -459,7 +465,11 @@ impl CallEvidence {
         name.chain(full)
     }
 
-    fn local_at(&self, span: &SourceUnitSpan, callee: rift_syntax::ByteRange) -> Option<&SymbolId> {
+    fn local_at(
+        &self,
+        span: &SourceUnitSpan,
+        callee: rift_syntax::ByteRange,
+    ) -> Option<&SymbolFqdn> {
         let mut observed = self.at(span, callee).flat_map(|(_, destinations)| {
             destinations
                 .iter()
@@ -476,7 +486,7 @@ impl CallEvidence {
         &self,
         span: &SourceUnitSpan,
         callee: rift_syntax::ByteRange,
-        target: &SymbolId,
+        target: &SymbolFqdn,
         (removed, records): (&mut BTreeSet<CallKey>, &mut Vec<CallCorroboration>),
         agrees_with: impl Fn(&CallDestination) -> bool,
     ) -> bool {
@@ -513,7 +523,7 @@ impl CallEvidence {
     }
 }
 
-fn merge_call_neighbors(neighbors: &mut Vec<(SymbolId, Vec<SourceUnitSpan>)>) {
+fn merge_call_neighbors(neighbors: &mut Vec<(SymbolFqdn, Vec<SourceUnitSpan>)>) {
     let mut unique = BTreeMap::<_, Vec<_>>::new();
     for (neighbor, ranges) in std::mem::take(neighbors) {
         unique.entry(neighbor).or_default().extend(ranges);
@@ -527,7 +537,7 @@ fn merge_call_neighbors(neighbors: &mut Vec<(SymbolId, Vec<SourceUnitSpan>)>) {
 
 #[cfg(test)]
 mod tests {
-    use rift_protocol::read::SymbolId;
+    use rift_protocol::read::SymbolFqdn;
 
     #[test]
     fn reference_witness_excludes_arguments_and_other_source_units() {
@@ -537,7 +547,8 @@ mod tests {
             unit,
             range: super::TextRange { start, end },
         };
-        let target = SymbolId("rift://symbol/local/rust/app#leaf".to_owned());
+        let target = SymbolFqdn::parse("rift://symbol/local/~/rust/app#leaf")
+            .expect("canonical symbol FQDN");
         let record = super::CallCorroboration {
             authored: span(unit.clone(), 0, text.len() as u64),
             callee: super::TextRange { start: 0, end: 4 },
@@ -590,8 +601,8 @@ mod tests {
             ("leaf", super::TraversalDirection::In, 1),
             ("leaf", super::TraversalDirection::Out, 0),
         ] {
-            let seed = super::CoreSymbolId::new(format!(
-                "rift://symbol/local/javascript/@file/entry.mjs#{name}"
+            let seed = super::SymbolFqdn::parse(&format!(
+                "rift://symbol/local/~/javascript/@file/entry.mjs#{name}"
             ))
             .expect("identity");
             let answer = super::CapturedCalls::read(&reads, &seed, direction)
@@ -615,8 +626,8 @@ mod tests {
         )
         .expect("captured workspace");
         let identity = |name| {
-            super::CoreSymbolId::new(format!(
-                "rift://symbol/local/javascript/@file/entry.mjs#{name}"
+            super::SymbolFqdn::parse(&format!(
+                "rift://symbol/local/~/javascript/@file/entry.mjs#{name}"
             ))
             .expect("identity")
         };
@@ -662,8 +673,9 @@ mod tests {
             rift_protocol::configuration::HistoryConfiguration::default(),
         )
         .expect("captured workspace");
-        let leaf = super::CoreSymbolId::new("rift://symbol/local/javascript/@file/entry.mjs#leaf")
-            .expect("identity");
+        let leaf =
+            super::SymbolFqdn::parse("rift://symbol/local/~/javascript/@file/entry.mjs#leaf")
+                .expect("identity");
         let answer = super::CapturedCalls::read(&reads, &leaf, super::TraversalDirection::In)
             .answer()
             .expect("captured edge");
@@ -704,20 +716,20 @@ mod tests {
         )
         .expect("captured workspace");
         let identity = |name| {
-            super::CoreSymbolId::new(format!(
-                "rift://symbol/local/javascript/@file/entry.mjs#{name}"
+            super::SymbolFqdn::parse(&format!(
+                "rift://symbol/local/~/javascript/@file/entry.mjs#{name}"
             ))
             .expect("canonical identity")
         };
         let callee = identity("callee");
-        let outer = SymbolId(identity("outer").as_str().to_owned());
-        let other = SymbolId(identity("other").as_str().to_owned());
+        let outer = SymbolFqdn::parse(identity("outer").as_str()).expect("canonical symbol FQDN");
+        let other = SymbolFqdn::parse(identity("other").as_str()).expect("canonical symbol FQDN");
         let start = u64::try_from(source.find("callee();").expect("call")).expect("byte position");
         let captured = super::CapturedCalls::read(&reads, &callee, TraversalDirection::In);
         let [edge] = captured.edges.as_slice() else {
             panic!("expected one static call");
         };
-        let initializer = SymbolId(edge.from().as_str().to_owned());
+        let initializer = SymbolFqdn::parse(edge.from().as_str()).expect("canonical symbol FQDN");
         assert_eq!(initializer == outer, static_owner == "#outer");
         assert!(
             initializer.as_str().ends_with(static_owner),
@@ -774,10 +786,15 @@ mod tests {
         let engine = super::GraphCalls {
             local: vec![
                 (
-                    SymbolId("target".to_owned()),
+                    SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#target")
+                        .expect("canonical symbol FQDN"),
                     vec![call.clone(), identifier.clone()],
                 ),
-                (SymbolId("nested".to_owned()), vec![nested, other]),
+                (
+                    SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#nested")
+                        .expect("canonical symbol FQDN"),
+                    vec![nested, other],
+                ),
             ],
             complete: true,
             ..super::GraphCalls::default()
@@ -819,8 +836,9 @@ mod tests {
             rift_protocol::configuration::HistoryConfiguration::default(),
         )
         .expect("captured workspace");
-        let caller = SymbolId("rift://symbol/local/rust/fixture#make".to_owned());
-        let caller_id = super::CoreSymbolId::new(caller.as_str()).expect("caller identity");
+        let caller = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#make")
+            .expect("canonical symbol FQDN");
+        let caller_id = super::SymbolFqdn::parse(caller.as_str()).expect("caller identity");
         let capture = || super::CapturedCalls::read(&reads, &caller_id, TraversalDirection::Out);
         let captured = capture();
         let [authored] = captured.edges.as_slice() else {
@@ -828,8 +846,10 @@ mod tests {
         };
         let authored = authored.to_protocol();
         let occurrence = authored.occurrence.clone().expect("call site");
-        let shape = SymbolId("rift://symbol/local/rust/fixture#Shape/default".to_owned());
-        let other = SymbolId("rift://symbol/local/rust/fixture#Other/default".to_owned());
+        let shape = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#Shape/default")
+            .expect("canonical symbol FQDN");
+        let other = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#Other/default")
+            .expect("canonical symbol FQDN");
         for (targets, complete) in [
             (vec![shape.clone()], true),
             (vec![other.clone()], false),
@@ -873,8 +893,10 @@ mod tests {
             unit: SourceUnitId("rift://source/project/src/lib.rs".to_owned()),
             range: TextRange { start, end },
         };
-        let static_target = SymbolId("target".to_owned());
-        let other_target = SymbolId("other".to_owned());
+        let static_target = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#target")
+            .expect("canonical symbol FQDN");
+        let other_target = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#other")
+            .expect("canonical symbol FQDN");
         let authored = span(20, 31);
         let name = span(20, 24);
         let unrelated = span(41, 45);

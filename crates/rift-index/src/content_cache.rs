@@ -161,7 +161,7 @@ impl WorkspaceContentCache {
     /// Returns an error if a Git registration or its on-disk index cannot be read.
     pub fn repository_view(
         &self,
-        owner: &rift_protocol::identity::SymbolOwner,
+        owner: &rift_protocol::identity::SymbolNamespace,
         policy: &str,
     ) -> Result<Option<crate::repository_generation::RepositoryView>, RiftError> {
         self.repository
@@ -184,7 +184,7 @@ impl WorkspaceContentCache {
     /// Returns a storage error if the checkout registration cannot be opened.
     pub fn with_repository_replay(
         mut self,
-        owner: &rift_protocol::identity::SymbolOwner,
+        owner: &rift_protocol::identity::SymbolNamespace,
         policy: &str,
     ) -> Result<Self, RiftError> {
         self.replay = self.repository_view(owner, policy)?;

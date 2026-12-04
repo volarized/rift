@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::RiftError;
 use rift_protocol::edge_read::{EdgeSearchPage, EdgeSearchRequest, QuerySource};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner, parse_source_unit_identity};
-use rift_protocol::read::{PAGE_LIMIT_MAX, SourceKind, SourceUnitId, SymbolId};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, parse_source_unit_identity};
+use rift_protocol::read::{PAGE_LIMIT_MAX, SourceKind, SourceUnitId};
 
 use super::invalid;
 
@@ -21,40 +21,40 @@ pub(super) fn validate_page(
     }
     let mut versions = BTreeMap::new();
     for package in &request.packages {
-        versions.insert(package.owner()?, package.version.as_str());
+        versions.insert(package.namespace()?, package.version.as_str());
     }
     for runtime in &request.runtimes {
-        versions.insert(runtime.owner()?, runtime.version.as_str());
+        versions.insert(runtime.namespace()?, runtime.version.as_str());
     }
     for symbol in &page.symbols {
         let id = symbol
             .symbol
-            .id
+            .fqdn
             .clone()
-            .ok_or_else(|| invalid("edge symbol identity is absent"))?;
-        let identity = SymbolIdentity::parse(id.as_str())?;
+            .ok_or_else(|| invalid("edge symbol FQDN is absent"))?;
+        let identity = SymbolFqdn::parse(id.as_str())?;
         let origin = &symbol.symbol.origin;
         let package = origin.package.as_ref();
         let runtime = origin.runtime.as_ref();
         let origin_owner = package
-            .map(rift_protocol::read::PackageIdentity::owner)
-            .or_else(|| runtime.map(rift_protocol::read::RuntimeIdentity::owner))
+            .map(rift_protocol::read::PackageIdentity::namespace)
+            .or_else(|| runtime.map(rift_protocol::read::RuntimeIdentity::namespace))
             .transpose()?;
         let explicit_owner = origin_owner.or_else(|| {
             identity
-                .owner()
+                .namespace()
                 .with_registry(symbol.symbol.registry.as_ref())
                 .ok()
         });
         let mut candidates = versions
             .keys()
-            .filter(|owner| identity.matches_owner(owner));
+            .filter(|owner| identity.matches_namespace(owner));
         let owner = explicit_owner
             .or_else(|| {
                 let first = candidates.next()?;
                 candidates.next().is_none().then(|| first.clone())
             })
-            .filter(|owner| identity.matches_owner(owner))
+            .filter(|owner| identity.matches_namespace(owner))
             .ok_or_else(|| invalid("edge symbol has no unique defining owner"))?;
         let version = versions
             .get(&owner)
@@ -66,15 +66,16 @@ pub(super) fn validate_page(
             && origin.location.is_none()
             && package.is_none()
             && runtime.is_none();
-        if identity.language() != &symbol.symbol.language
+        if identity.language() != symbol.symbol.language
             || !(synthetic || crate::symbol::valid_origin(origin, &owner, version))
             || u64::try_from(symbol.declarations.len()).map_or(true, |len| len > PAGE_LIMIT_MAX)
             || !symbol.declarations.iter().all(|declaration| {
                 declaration.is_valid_for(&symbol.symbol)
                     && crate::symbol::valid_origin(&declaration.origin, &owner, version)
                     && declaration.unit.as_ref().is_some_and(|unit| {
-                        parse_source_unit_identity(unit.as_str())
-                            .is_ok_and(|(physical, _)| physical.as_ref() == Some(&owner))
+                        parse_source_unit_identity(unit.as_str()).is_ok_and(|(physical, _)| {
+                            physical.as_ref() == Some(&owner.address_namespace())
+                        })
                     })
             })
         {
@@ -97,7 +98,7 @@ pub(super) fn validate_page(
         if !owner.is_some_and(|owner| {
             matches!(
                 owner,
-                SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+                SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
             )
         }) || source
             .text
@@ -119,14 +120,14 @@ pub(super) fn validate_complete(
     let symbols = page
         .symbols
         .iter()
-        .filter_map(|symbol| symbol.symbol.id.as_ref())
+        .filter_map(|symbol| symbol.symbol.fqdn.as_ref())
         .collect::<BTreeSet<_>>();
     let sources = page
         .sources
         .iter()
         .map(|source| (&source.unit, source))
         .collect::<BTreeMap<_, _>>();
-    for seed in &request.edges.id {
+    for seed in &request.edges.fqdn {
         require_symbol(seed, &symbols)?;
     }
     for group in &page.groups {
@@ -161,10 +162,10 @@ pub(super) fn validate_complete(
     Ok(())
 }
 
-fn require_symbol(id: &SymbolId, symbols: &BTreeSet<&SymbolId>) -> Result<(), RiftError> {
+fn require_symbol(id: &SymbolFqdn, symbols: &BTreeSet<&SymbolFqdn>) -> Result<(), RiftError> {
     if matches!(
-        SymbolIdentity::parse(id.as_str())?.owner(),
-        SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+        SymbolFqdn::parse(id.as_str())?.namespace(),
+        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
     ) && !symbols.contains(id)
     {
         return Err(invalid(

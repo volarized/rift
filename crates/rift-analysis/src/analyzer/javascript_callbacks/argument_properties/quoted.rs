@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::RiftError;
 use rift_protocol::{
-    identity::{SymbolIdentity, SymbolOwner},
-    read::{EdgeKind, SymbolId, SymbolKind},
+    identity::{SymbolFqdn, SymbolNamespace},
+    read::{EdgeKind, SymbolKind},
 };
 use rift_syntax::{ByteRange, SyntaxSymbol};
 
@@ -18,12 +18,12 @@ use crate::analyzer::{AnalyzedFile, ExactPackageLimits, Records};
 impl Records {
     pub(in crate::analyzer) fn retain_quoted_callback_argument_properties(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
         if self.symbols_truncated
-            || !matches!(owner, SymbolOwner::Package { manager, .. } if manager == "npm")
+            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
         {
             return Ok(());
         }
@@ -40,7 +40,7 @@ impl Records {
                 row.syntax_element_kind.as_deref(),
                 Some("arrow_function" | "function_expression")
             ) && row.source_complete
-                && SymbolIdentity::parse(row.symbol.as_str()).is_ok_and(|identity| {
+                && SymbolFqdn::parse(row.symbol.as_str()).is_ok_and(|identity| {
                     identity
                         .path()
                         .declarations()
@@ -60,7 +60,7 @@ impl Records {
         let mut occupied = self
             .objects
             .iter()
-            .filter_map(|row| row.id.clone())
+            .filter_map(|row| row.fqdn.clone())
             .collect();
         for file in files
             .values()
@@ -87,7 +87,7 @@ impl Records {
                 let Some(identity) = argument_property_identity(owner, property, id)? else {
                     continue;
                 };
-                let key = SymbolId(identity.wire_identity());
+                let key = identity.clone();
                 let earlier = self.declarations.len();
                 self.publish_callback_argument_properties(
                     owner,
@@ -124,12 +124,12 @@ impl Records {
 
     fn publish_quoted_argument_children(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         limits: ExactPackageLimits,
         file: &CallbackFile<'_>,
-        roots: &[(&SyntaxSymbol, SymbolId)],
+        roots: &[(&SyntaxSymbol, SymbolFqdn)],
         placed: &BTreeSet<ByteRange>,
-        occupied: &mut BTreeSet<SymbolId>,
+        occupied: &mut BTreeSet<SymbolFqdn>,
     ) -> Result<(), RiftError> {
         if roots.is_empty() || self.symbols_truncated {
             return Ok(());

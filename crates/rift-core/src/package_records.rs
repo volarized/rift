@@ -12,19 +12,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::{RiftError, errors};
 use rift_protocol::canonical::canonical_json;
-use rift_protocol::identity::{SymbolOwner, parse_source_unit_identity, released_source_identity};
+use rift_protocol::identity::{
+    SymbolNamespace, parse_source_unit_identity, released_source_identity,
+};
 use rift_protocol::index::{
-    OwnerSymbolPath, PACKAGE_DOCUMENTS_CEILING, PACKAGE_PUBLICATION_FORMAT_REVISION,
+    NamespaceSymbolPath, PACKAGE_DOCUMENTS_CEILING, PACKAGE_PUBLICATION_FORMAT_REVISION,
     PACKAGE_SOURCE_BYTES_CEILING, PACKAGE_SYMBOLS_CEILING, PACKAGE_UNITS_CEILING,
     PackageDeclarationRecord, PackageDocument, PackageDocumentKind, PackageDocumentRecord,
     PackageEdgeRecord, PackageObjectRecord, PackageOccurrence, PackageOccurrenceRecord,
     PackagePublication, PackageRecordCounts, PackageRecordFile, PackageRecordHeader,
     PackageRecordLists, PackageSourceUnit, PackageSymbol, PackageUnitRecord, RecordRange,
-    RecordSymbol, StoredEdge, UnitRecordSymbol, UnitSourceContent, UnitSymbolSuffix,
+    RecordSymbol, RecordTargetRevision, StoredEdge, UnitRecordSymbol, UnitSourceContent,
+    UnitSymbolSuffix,
 };
 use rift_protocol::read::{
     Digest, PackageIdentity, RuntimeIdentity, SourceKind, SourceLocationKind, SourceUnitId,
-    SourceUnitSpan, Symbol, SymbolId, SymbolKind, SymbolOrigin, TextRange,
+    SourceUnitSpan, Symbol, SymbolFqdn, SymbolKind, SymbolOrigin, TextRange,
 };
 use rift_protocol::revision::Revision;
 use serde::{Deserialize, Serialize};
@@ -68,7 +71,7 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
     {
         return Err(invalid("publication edges are out of their stored order"));
     }
-    let context = Context::new(&publication.owner, &publication.revision)?;
+    let context = Context::new(&publication.namespace, &publication.revision)?;
     let mut blocks = UnitBlocks::new(publication, &context)?;
     for declaration in &publication.declarations {
         blocks.declaration(declaration, &context)?;
@@ -78,12 +81,12 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
         match &edge.occurrence {
             Some(occurrence) => {
                 let index = blocks.slot(&occurrence.unit)?;
-                let record = edge_record(edge, |id| {
+                let record = edge_record(edge, &context, |id| {
                     context.unit_symbol(id, blocks.bases[index].as_ref())
                 })?;
                 blocks.records[index].edges.push(record);
             }
-            None => edges.push(edge_record(edge, |id| context.record_symbol(id))?),
+            None => edges.push(edge_record(edge, &context, |id| context.record_symbol(id))?),
         }
     }
     for occurrence in &publication.occurrences {
@@ -106,7 +109,7 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
             format_revision: PACKAGE_PUBLICATION_FORMAT_REVISION,
             identity_format: publication.identity_format,
             analyzer_revision: publication.analyzer_revision.clone(),
-            owner: publication.owner.clone(),
+            namespace: publication.namespace.clone(),
             revision: publication.revision.clone(),
             source_digest: publication.source_digest.clone(),
             artifact: publication.artifact.clone(),
@@ -151,7 +154,7 @@ pub fn decode_package_publication(bytes: &[u8]) -> Result<PackagePublication, Ri
         return Err(invalid("publication record format revision differs"));
     }
     validate_counts(&header.counts)?;
-    let context = Context::new(&header.owner, &header.revision)?;
+    let context = Context::new(&header.namespace, &header.revision)?;
     let lists: ListsInput<'_> =
         serde_json::from_str(records.get()).map_err(|error| json_error(&error))?;
     if count(lists.units.len()) != header.counts.units
@@ -169,13 +172,13 @@ pub fn decode_package_publication(bytes: &[u8]) -> Result<PackagePublication, Ri
         if record.occurrence.is_some() {
             return Err(invalid("top-level edge has a source occurrence"));
         }
-        restored
-            .edges
-            .push(edge(record, None, |symbol| context.symbol(symbol))?);
+        restored.edges.push(edge(record, None, &context, |symbol| {
+            context.symbol(symbol)
+        })?);
     }
     let mut units = BTreeSet::new();
     for raw in lists.units {
-        restored.unit(decode(raw)?, &header.owner, &context, &mut units)?;
+        restored.unit(decode(raw)?, &header.namespace, &context, &mut units)?;
     }
     if restored.counts() != header.counts || restored.source_bytes != header.source_bytes {
         return Err(invalid("publication record counts differ"));
@@ -256,15 +259,16 @@ fn verify<T: Serialize>(record: &T, carried: &Digest) -> Result<(), RiftError> {
     }
 }
 
-/// The owner's symbol prefix and the origin a row inherits when it states none.
+/// The publication facts a compact record inherits from its header.
 struct Context {
     prefix: String,
     origin: SymbolOrigin,
+    revision: Revision,
 }
 
 impl Context {
-    fn new(owner: &SymbolOwner, revision: &Revision) -> Result<Self, RiftError> {
-        if !revision.answers_for(owner) {
+    fn new(owner: &SymbolNamespace, revision: &Revision) -> Result<Self, RiftError> {
+        if owner.validate().is_err() || !revision.answers_for(owner) {
             return Err(invalid("publication revision belongs to another owner"));
         }
         let version = revision
@@ -272,7 +276,7 @@ impl Context {
             .ok_or_else(|| invalid("publication does not name a release"))?
             .to_owned();
         let (location, package, runtime) = match owner {
-            SymbolOwner::Package {
+            SymbolNamespace::Package {
                 manager,
                 registry,
                 name,
@@ -286,7 +290,7 @@ impl Context {
                 }),
                 None,
             ),
-            SymbolOwner::Runtime { runtime } => (
+            SymbolNamespace::Runtime { runtime } => (
                 SourceLocationKind::Stdlib,
                 None,
                 Some(RuntimeIdentity {
@@ -298,6 +302,7 @@ impl Context {
         };
         Ok(Self {
             prefix: owner.symbol_prefix(),
+            revision: revision.clone(),
             origin: SymbolOrigin {
                 location: Some(location),
                 package,
@@ -307,17 +312,32 @@ impl Context {
         })
     }
 
-    fn owner_path(&self, id: &SymbolId) -> Option<OwnerSymbolPath> {
+    fn record_revision(&self, revision: &Revision) -> RecordTargetRevision {
+        if revision == &self.revision {
+            RecordTargetRevision::Publication
+        } else {
+            RecordTargetRevision::Exact(revision.clone())
+        }
+    }
+
+    fn target_revision(&self, revision: RecordTargetRevision) -> Revision {
+        match revision {
+            RecordTargetRevision::Publication => self.revision.clone(),
+            RecordTargetRevision::Exact(revision) => revision,
+        }
+    }
+
+    fn namespace_path(&self, id: &SymbolFqdn) -> Option<NamespaceSymbolPath> {
         let path = id.as_str().strip_prefix(&self.prefix)?;
-        OwnerSymbolPath::new(path.to_owned()).ok()
+        NamespaceSymbolPath::new(path.to_owned()).ok()
     }
 
-    fn record_symbol(&self, id: &SymbolId) -> RecordSymbol {
-        self.owner_path(id)
-            .map_or_else(|| RecordSymbol::Full(id.clone()), RecordSymbol::Owner)
+    fn record_symbol(&self, id: &SymbolFqdn) -> RecordSymbol {
+        self.namespace_path(id)
+            .map_or_else(|| RecordSymbol::Full(id.clone()), RecordSymbol::Namespace)
     }
 
-    fn unit_symbol(&self, id: &SymbolId, base: Option<&SymbolId>) -> UnitRecordSymbol {
+    fn unit_symbol(&self, id: &SymbolFqdn, base: Option<&SymbolFqdn>) -> UnitRecordSymbol {
         if let Some(suffix) = base
             .and_then(|base| id.as_str().strip_prefix(base.as_str()))
             .and_then(|suffix| UnitSymbolSuffix::new(suffix.to_owned()).ok())
@@ -325,18 +345,18 @@ impl Context {
             return UnitRecordSymbol::Unit(suffix);
         }
         match self.record_symbol(id) {
-            RecordSymbol::Owner(path) => UnitRecordSymbol::Owner(path),
+            RecordSymbol::Namespace(path) => UnitRecordSymbol::Namespace(path),
             RecordSymbol::Full(id) => UnitRecordSymbol::Full(id),
         }
     }
 
-    fn owned(&self, path: &OwnerSymbolPath) -> Result<SymbolId, RiftError> {
-        SymbolId::parse(&format!("{}{}", self.prefix, path.as_str()))
+    fn owned(&self, path: &NamespaceSymbolPath) -> Result<SymbolFqdn, RiftError> {
+        SymbolFqdn::parse(&format!("{}{}", self.prefix, path.as_str()))
     }
 
-    fn symbol(&self, symbol: &RecordSymbol) -> Result<SymbolId, RiftError> {
+    fn symbol(&self, symbol: &RecordSymbol) -> Result<SymbolFqdn, RiftError> {
         match symbol {
-            RecordSymbol::Owner(path) => self.owned(path),
+            RecordSymbol::Namespace(path) => self.owned(path),
             RecordSymbol::Full(id) => Ok(id.clone()),
         }
     }
@@ -344,14 +364,14 @@ impl Context {
     fn unit_symbol_id(
         &self,
         symbol: &UnitRecordSymbol,
-        base: Option<&SymbolId>,
-    ) -> Result<SymbolId, RiftError> {
+        base: Option<&SymbolFqdn>,
+    ) -> Result<SymbolFqdn, RiftError> {
         match symbol {
             UnitRecordSymbol::Unit(suffix) => {
                 let base = base.ok_or_else(|| invalid("unit-relative symbol has no base"))?;
-                SymbolId::parse(&format!("{}{}", base.as_str(), suffix.as_str()))
+                SymbolFqdn::parse(&format!("{}{}", base.as_str(), suffix.as_str()))
             }
-            UnitRecordSymbol::Owner(path) => self.owned(path),
+            UnitRecordSymbol::Namespace(path) => self.owned(path),
             UnitRecordSymbol::Full(id) => Ok(id.clone()),
         }
     }
@@ -401,7 +421,7 @@ fn validate_unit_path(id: &str, path: &str) -> Result<(), RiftError> {
 struct UnitBlocks {
     records: Vec<PackageUnitRecord>,
     by_unit: BTreeMap<String, usize>,
-    bases: Vec<Option<SymbolId>>,
+    bases: Vec<Option<SymbolFqdn>>,
     origins: Vec<SymbolOrigin>,
     source_bytes: u64,
 }
@@ -427,7 +447,7 @@ impl UnitBlocks {
                 source_complete,
                 digest: _,
             } = unit;
-            let derived = released_source_identity(&publication.owner, &path.0)
+            let derived = released_source_identity(&publication.namespace, &path.0)
                 .is_ok_and(|derived| derived == id.0);
             if !derived {
                 validate_unit_path(&id.0, &path.0)?;
@@ -449,7 +469,7 @@ impl UnitBlocks {
                 content_digest: content_digest.clone(),
                 source: source.clone(),
                 source_complete: *source_complete,
-                base: base.as_ref().and_then(|base| context.owner_path(base)),
+                base: base.as_ref().and_then(|base| context.namespace_path(base)),
                 origin: origin.clone(),
                 declarations: Vec::new(),
                 edges: Vec::new(),
@@ -531,12 +551,18 @@ impl UnitBlocks {
             symbol,
             unit,
             range,
+            target_facet,
+            target_revision,
             producer,
         } = occurrence;
         let index = self.slot(unit)?;
         let record = PackageOccurrenceRecord {
             symbol: context.unit_symbol(symbol, self.bases[index].as_ref()),
             range: record_range(range)?,
+            target_facet: target_facet.clone(),
+            target_revision: target_revision
+                .as_ref()
+                .map(|revision| context.record_revision(revision)),
             producer: producer.clone(),
         };
         self.records[index].occurrences.push(record);
@@ -549,7 +575,7 @@ impl UnitBlocks {
             kind,
             unit,
             language,
-            owner,
+            namespace: owner,
             content_digest,
             name,
             qualified_name,
@@ -563,7 +589,7 @@ impl UnitBlocks {
         let index = self.slot(unit)?;
         let (identity, from_unit) = match kind {
             PackageDocumentKind::Symbol => {
-                let symbol = SymbolId::parse(identity)
+                let symbol = SymbolFqdn::parse(identity)
                     .map_err(|_| invalid("symbol document identity is not a symbol"))?;
                 let base = self.bases[index].as_ref();
                 (Some(context.unit_symbol(&symbol, base).to_string()), false)
@@ -577,7 +603,7 @@ impl UnitBlocks {
             identity,
             kind: *kind,
             language: language.clone(),
-            owner: owner.clone(),
+            namespace: owner.clone(),
             content_digest: content_digest.clone(),
             name: name.clone(),
             qualified_name: qualified_name.clone(),
@@ -601,7 +627,7 @@ impl UnitBlocks {
 fn unit_bases<'publication>(
     publication: &'publication PackagePublication,
     context: &Context,
-) -> BTreeMap<&'publication str, SymbolId> {
+) -> BTreeMap<&'publication str, SymbolFqdn> {
     let complete: BTreeMap<_, _> = publication
         .units
         .iter()
@@ -612,15 +638,15 @@ fn unit_bases<'publication>(
         .objects
         .iter()
         .filter(|object| object.kinds.contains(&SymbolKind::Module))
-        .filter_map(|object| object.id.as_ref())
+        .filter_map(|object| object.fqdn.as_ref())
         .collect();
-    let mut bases = BTreeMap::<&str, Option<&SymbolId>>::new();
+    let mut bases = BTreeMap::<&str, Option<&SymbolFqdn>>::new();
     for declaration in &publication.declarations {
         let unit = declaration.unit.0.as_str();
         if declaration.range.start != 0
             || usize::try_from(declaration.range.end).ok().as_ref() != complete.get(unit)
             || !modules.contains(&declaration.symbol)
-            || context.owner_path(&declaration.symbol).is_none()
+            || context.namespace_path(&declaration.symbol).is_none()
         {
             continue;
         }
@@ -657,7 +683,7 @@ fn unit_origins(publication: &PackagePublication) -> BTreeMap<&str, Option<Symbo
 
 fn object_record(object: &Symbol, context: &Context) -> PackageObjectRecord {
     let Symbol {
-        id,
+        fqdn,
         registry,
         language,
         name,
@@ -674,7 +700,7 @@ fn object_record(object: &Symbol, context: &Context) -> PackageObjectRecord {
         document_local,
     } = object;
     PackageObjectRecord {
-        id: id.as_ref().map(|id| context.record_symbol(id)),
+        id: fqdn.as_ref().map(|fqdn| context.record_symbol(fqdn)),
         registry: registry.clone(),
         language: language.clone(),
         name: name.clone(),
@@ -711,7 +737,7 @@ fn object(record: PackageObjectRecord, context: &Context) -> Result<Symbol, Rift
         document_local,
     } = record;
     Ok(Symbol {
-        id: id.map(|id| context.symbol(&id)).transpose()?,
+        fqdn: id.map(|id| context.symbol(&id)).transpose()?,
         registry,
         language,
         name,
@@ -731,7 +757,8 @@ fn object(record: PackageObjectRecord, context: &Context) -> Result<Symbol, Rift
 
 fn edge_record<S>(
     edge: &StoredEdge,
-    symbol: impl Fn(&SymbolId) -> S,
+    context: &Context,
+    symbol: impl Fn(&SymbolFqdn) -> S,
 ) -> Result<PackageEdgeRecord<S>, RiftError> {
     let StoredEdge {
         from,
@@ -739,6 +766,8 @@ fn edge_record<S>(
         kinds,
         to,
         occurrence,
+        target_facet,
+        target_revision,
         provider,
         derivation,
         confidence,
@@ -754,6 +783,10 @@ fn edge_record<S>(
             .as_ref()
             .map(|span| record_range(&span.range))
             .transpose()?,
+        target_facet: target_facet.clone(),
+        target_revision: target_revision
+            .as_ref()
+            .map(|revision| context.record_revision(revision)),
         provider: *provider,
         derivation: *derivation,
         confidence: *confidence,
@@ -765,7 +798,8 @@ fn edge_record<S>(
 fn edge<S>(
     record: PackageEdgeRecord<S>,
     unit: Option<&SourceUnitId>,
-    symbol: impl Fn(&S) -> Result<SymbolId, RiftError>,
+    context: &Context,
+    symbol: impl Fn(&S) -> Result<SymbolFqdn, RiftError>,
 ) -> Result<StoredEdge, RiftError> {
     let PackageEdgeRecord {
         from,
@@ -773,6 +807,8 @@ fn edge<S>(
         kinds,
         to,
         occurrence,
+        target_facet,
+        target_revision,
         provider,
         derivation,
         confidence,
@@ -794,6 +830,8 @@ fn edge<S>(
         kinds,
         to: symbol(&to)?,
         occurrence,
+        target_facet,
+        target_revision: target_revision.map(|revision| context.target_revision(revision)),
         provider,
         derivation,
         confidence,
@@ -817,7 +855,7 @@ struct Restored {
 /// One decoded unit block's shared context.
 struct Block<'block> {
     unit: &'block PackageSourceUnit,
-    base: Option<&'block SymbolId>,
+    base: Option<&'block SymbolFqdn>,
     origin: &'block SymbolOrigin,
 }
 
@@ -825,7 +863,7 @@ impl Restored {
     fn unit(
         &mut self,
         record: PackageUnitRecord,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         context: &Context,
         units: &mut BTreeSet<String>,
     ) -> Result<(), RiftError> {
@@ -884,20 +922,25 @@ impl Restored {
                 .push(declaration(record, &block, context)?);
         }
         for record in edges {
-            self.edges.push(edge(record, Some(&unit.unit), |symbol| {
-                context.unit_symbol_id(symbol, block.base)
-            })?);
+            self.edges
+                .push(edge(record, Some(&unit.unit), context, |symbol| {
+                    context.unit_symbol_id(symbol, block.base)
+                })?);
         }
         for record in occurrences {
             let PackageOccurrenceRecord {
                 symbol,
                 range,
+                target_facet,
+                target_revision,
                 producer,
             } = record;
             self.occurrences.push(PackageOccurrence {
                 symbol: context.unit_symbol_id(&symbol, block.base)?,
                 unit: unit.unit.clone(),
                 range: text_range(range)?,
+                target_facet,
+                target_revision: target_revision.map(|revision| context.target_revision(revision)),
                 producer,
             });
         }
@@ -924,7 +967,7 @@ impl Restored {
             format_revision,
             identity_format,
             analyzer_revision,
-            owner,
+            namespace: owner,
             revision,
             source_digest,
             artifact,
@@ -943,29 +986,14 @@ impl Restored {
                 right.range.end,
             ))
         });
-        self.occurrences.sort_by(|left, right| {
-            (
-                &left.unit,
-                left.range.start,
-                left.range.end,
-                &left.symbol,
-                &left.producer,
-            )
-                .cmp(&(
-                    &right.unit,
-                    right.range.start,
-                    right.range.end,
-                    &right.symbol,
-                    &right.producer,
-                ))
-        });
+        self.occurrences.sort_by(PackageOccurrence::stored_order);
         self.documents
             .sort_by(|left, right| (left.kind, &left.identity).cmp(&(right.kind, &right.identity)));
         PackagePublication {
             format_revision,
             identity_format,
             analyzer_revision,
-            owner,
+            namespace: owner,
             revision,
             source_digest,
             units: self.units,
@@ -1038,7 +1066,7 @@ fn document(
         identity,
         kind,
         language,
-        owner,
+        namespace: owner,
         content_digest,
         name,
         qualified_name,
@@ -1059,7 +1087,7 @@ fn document(
             let symbol = UnitRecordSymbol::parse(written)
                 .map_err(|_| invalid("symbol document identity is not a record symbol"))?;
             let symbol = context.unit_symbol_id(&symbol, block.base)?;
-            (symbol.0, file_content)
+            (symbol.into_string(), file_content)
         }
         (PackageDocumentKind::File, from_unit) => {
             let identity = match identity {
@@ -1084,7 +1112,7 @@ fn document(
         kind,
         unit: unit.clone(),
         language,
-        owner,
+        namespace: owner,
         content_digest,
         name,
         qualified_name,

@@ -384,14 +384,14 @@ def churn_source(edit: int) -> str:
     return f"pub fn corpus_probe() {{ let value = {edit}; }}\n"
 
 
-CHURN_PROBE_ID = "rift://symbol/local/rust/rift_corpus_probe#corpus_probe"
+CHURN_PROBE_ID = "rift://symbol/local/~/rust/rift_corpus_probe#corpus_probe"
 CHURN_REQUESTS: dict[str, JsonObject] = {
     "search": {
         "query": f"SELECT (<{CHURN_PROBE_ID}> AS ?symbol) ?unit ?source ?start ?end "
         f"{{ ?element :of <{CHURN_PROBE_ID}>; :index 0; :source ?source; "
         ":range [ :unit ?unit; :start ?start; :end ?end ] }"
     },
-    "facets": {"symbol": CHURN_PROBE_ID},
+    "facets": {"fqdn": CHURN_PROBE_ID},
 }
 CHURN_TOOLS: dict[str, str] = {}
 # The convergence loop resends every churn tool until the newest source lands, so it
@@ -779,8 +779,8 @@ class Corpus:
             )
         anchor = (
             {
-                "bun": "rift://symbol/local/rust/bun_bundler/defines#const_default_define_value/TEST",
-                "fastapi": "rift://symbol/local/python/fastapi/routing#APIRouter",
+                "bun": "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST",
+                "fastapi": "rift://symbol/local/~/python/fastapi/routing#APIRouter",
             }.get(self.pin.name)
             if minimum == SYMBOL_COUNT
             else None
@@ -788,11 +788,12 @@ class Corpus:
         if anchor is not None:
             detail = only_symbol(
                 await client.call(
-                    "symbols", {"id": anchor, "exclude": ["documentation", "source"]}
+                    "symbols", {"fqdn": anchor, "exclude": ["documentation", "source"]}
                 )
             )
             require(
-                object_value(detail.get("symbol"), "anchor symbol").get("id") == anchor,
+                object_value(detail.get("symbol"), "anchor symbol").get("fqdn")
+                == anchor,
                 "canonical sample anchor was not found",
             )
             paths = {
@@ -1125,13 +1126,13 @@ class Corpus:
         require(bool(canonical), "symbol pool has no established canonical identities")
         anchor = min(canonical)
         if self.pin.name == "bun":
-            anchor = "rift://symbol/local/rust/bun_bundler/defines#const_default_define_value/TEST"
+            anchor = "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST"
             require(
                 anchor in canonical,
                 "Bun lost its established Rust TEST identity",
             )
         elif self.pin.name == "fastapi":
-            anchor = "rift://symbol/local/python/fastapi/routing#APIRouter"
+            anchor = "rift://symbol/local/~/python/fastapi/routing#APIRouter"
             require(
                 anchor in canonical, "FastAPI lost its established APIRouter identity"
             )
@@ -1169,7 +1170,7 @@ class Corpus:
         async def verify(hit: JsonObject) -> int:
             identity = optional_iri(hit, "symbol")
             if identity is not None:
-                identity = string_value(identity, "symbol identity")
+                identity = string_value(identity, "symbol FQDN")
                 require(
                     identity not in identities,
                     f"duplicate sampled identity: {identity}",
@@ -1249,11 +1250,11 @@ class Corpus:
         path: Path,
     ) -> None:
         """Require the symbol read of `identity` to list the sampled declaration's item."""
-        arguments: JsonObject = {"symbol": identity}
+        arguments: JsonObject = {"fqdn": identity}
         for _ in range(FACET_PAGES_MAX):
             answer = only_symbol(await client.call("facets", arguments))
             require(
-                answer.get("symbol") == identity,
+                answer.get("fqdn") == identity,
                 f"a symbol read named another symbol: {identity}",
             )
             elements = facet_syntax(answer)
@@ -1594,11 +1595,11 @@ class Corpus:
     async def require_linked_reads(self, client: Client) -> None:
         anchors = {
             "bun": (
-                "rift://symbol/local/rust/bun_bundler/defines#const_default_define_value/TEST",
+                "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST",
                 "src/bundler/defines.rs",
             ),
             "nextjs": (
-                "rift://symbol/local/rust/next_code_frame/tests#test_with_message",
+                "rift://symbol/local/~/rust/next_code_frame/tests#test_with_message",
                 "crates/next-code-frame/src/tests.rs",
             ),
         }
@@ -1606,11 +1607,12 @@ class Corpus:
             anchor, path = anchors[self.pin.name]
             exact = only_symbol(
                 await client.call(
-                    "symbols", {"id": anchor, "exclude": ["documentation", "source"]}
+                    "symbols", {"fqdn": anchor, "exclude": ["documentation", "source"]}
                 )
             )
             require(
-                object_value(exact.get("symbol"), "linked symbol").get("id") == anchor,
+                object_value(exact.get("symbol"), "linked symbol").get("fqdn")
+                == anchor,
                 "symlink root lost the canonical declaration",
             )
             declared = [
@@ -1666,7 +1668,7 @@ class Corpus:
                     ):
                         identity = iri(hit, "symbol")
                         require(
-                            identity.startswith("rift://symbol/local/python/"),
+                            identity.startswith("rift://symbol/local/~/python/"),
                             "shallow class lost its canonical Python identity",
                         )
                         require(
@@ -1685,20 +1687,20 @@ class Corpus:
                         client,
                         "symbols",
                         {
-                            "id": identity,
+                            "fqdn": identity,
                             "include": ["history"],
                             "exclude": ["documentation", "source"],
                         },
                     )
                 )
                 require(
-                    object_value(answer.get("symbol"), "shallow symbol").get("id")
+                    object_value(answer.get("symbol"), "shallow symbol").get("fqdn")
                     == identity,
                     "shallow class changed its identity",
                 )
                 evidence = {
                     "name": literal(hit, "name"),
-                    "id": identity,
+                    "fqdn": identity,
                     "path": literal(hit, "path"),
                     "history": answer.get("history"),
                     "revision": answer.get("revision"),
@@ -1811,7 +1813,7 @@ class Corpus:
                     and answer.get("reason") == "insufficient_coverage",
                     "incomplete lexical ranking reported a complete answer",
                 )
-                anchor = "rift://symbol/local/rust/bun_bundler/defines#const_default_define_value/TEST"
+                anchor = "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST"
                 captured = await client.call(
                     "search",
                     {"query": f"SELECT ?name {{ <{anchor}> a :Symbol; :name ?name }}"},
@@ -1823,11 +1825,11 @@ class Corpus:
                 exact = only_symbol(
                     await client.call(
                         "symbols",
-                        {"id": anchor, "exclude": ["documentation", "source"]},
+                        {"fqdn": anchor, "exclude": ["documentation", "source"]},
                     )
                 )
                 require(
-                    object_value(exact.get("symbol"), "symbol").get("id") == anchor
+                    object_value(exact.get("symbol"), "symbol").get("fqdn") == anchor
                     and bool(objects(exact, "declarations")),
                     "lexical overflow removed symbol reads",
                 )

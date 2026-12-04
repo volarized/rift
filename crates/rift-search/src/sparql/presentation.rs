@@ -245,7 +245,7 @@ mod tests {
         );
         for query in [
             "SELECT ?flow ?index ?symbol { VALUES (?flow ?index ?symbol) {
-             (:Flow 2 <rift://symbol/local/rust/app/ReadService>) } }",
+             (:Flow 2 <rift://symbol/local/~/rust/app/ReadService>) } }",
             "SELECT ?flow ?index ?symbol { SERVICE :flows { ?flow :query 'ReadService';
              :steps ?step . ?step :index ?index; :evidence ?symbol } }",
             "SELECT ?index ?symbol { SERVICE :flows { ?flow :query 'ReadService';

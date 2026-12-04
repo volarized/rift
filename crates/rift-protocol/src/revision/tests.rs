@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::{REVISION_BYTES_MAX, Revision, RevisionPoint, RevisionViolation};
-use crate::identity::SymbolOwner;
+use crate::identity::SymbolNamespace;
 
 const COMMIT: &str = "1f2080e49da12fee4431e6872630509355cd62d1";
 const TREE: &str = "4e1b6c1ab5d6ddbd.1764460800000123";
@@ -20,11 +20,11 @@ fn every_form_round_trips_through_its_iri() {
         "rift://revision/git/origin/release-1.2".to_owned(),
         "rift://revision/git/HEAD~2".to_owned(),
         format!("rift://revision/tree/{TREE}"),
-        "rift://revision/cargo/crates.io/serde@1.0.228".to_owned(),
-        "rift://revision/npm/npmjs.org/@types/node@26.6.4".to_owned(),
+        "rift://revision/cargo/serde@1.0.228".to_owned(),
+        "rift://revision/npm/@types/node@26.6.4".to_owned(),
         "rift://revision/stdlib/cpython@3.12.9".to_owned(),
-        "rift://revision/pypi/pypi.org/demo@1!2.0.post1+local".to_owned(),
-        "rift://revision/custom/registry.example/demo@2026.10".to_owned(),
+        "rift://revision/pypi/demo@1!2.0.post1+local".to_owned(),
+        "rift://revision/go/example.com/~~/demo@2026.10".to_owned(),
     ];
     for value in accepted {
         let revision = Revision::parse(&value).expect("accepted revision");
@@ -51,13 +51,16 @@ fn a_git_revision_names_a_commit_only_with_a_complete_lowercase_id() {
 
 #[test]
 fn release_and_tree_forms_carry_their_coordinates_and_no_git_spelling() {
-    let release = Revision::parse("rift://revision/cargo/crates.io/serde@1.0.228").expect("ok");
-    let owner = SymbolOwner::Package {
+    let release = Revision::parse("rift://revision/cargo/serde@1.0.228").expect("ok");
+    let owner = SymbolNamespace::Package {
         manager: "cargo".to_owned(),
         registry: "crates.io".to_owned(),
         name: "serde".to_owned(),
     };
-    assert_eq!(release.point(), RevisionPoint::Release(&owner, "1.0.228"));
+    assert_eq!(
+        release.point(),
+        RevisionPoint::Release(&owner.address_namespace(), "1.0.228")
+    );
     assert_eq!(
         release,
         Revision::release(&owner, "1.0.228").expect("release")
@@ -71,7 +74,7 @@ fn release_and_tree_forms_carry_their_coordinates_and_no_git_spelling() {
     assert_eq!(tree.point(), RevisionPoint::Tree(TREE));
     assert_eq!(tree.git_revision(), None);
     assert_eq!(tree.release_version(), None);
-    assert!(Revision::release(&SymbolOwner::Local, "1.0.0").is_err());
+    assert!(Revision::release(&SymbolNamespace::Local, "1.0.0").is_err());
     assert!(Revision::tree(COMMIT).is_err());
     for serial in ["0", "18446744073709551615"] {
         assert!(Revision::tree(&format!("4e1b6c1ab5d6ddbd.{serial}")).is_ok());
@@ -107,10 +110,7 @@ fn each_broken_spelling_names_its_violation() {
             "rift://revision/tree/4e1b6c1ab5d6ddbd.18446744073709551616",
             RevisionViolation::Tree,
         ),
-        (
-            "rift://revision/cargo/crates.io/serde",
-            RevisionViolation::Release,
-        ),
+        ("rift://revision/cargo/serde", RevisionViolation::Release),
         (
             "rift://revision/local/app@1.0.0",
             RevisionViolation::Release,
@@ -124,20 +124,21 @@ fn each_broken_spelling_names_its_violation() {
             RevisionViolation::Release,
         ),
         (
-            "rift://revision/npm/npmjs.org/@types@26.6.4",
+            "rift://revision/npm/@types@26.6.4",
             RevisionViolation::Release,
         ),
         ("rift://revision/stdlib/@3.12.9", RevisionViolation::Release),
         (
-            "rift://revision/cargo/crates.io/serde@^1.0.0",
+            "rift://revision/cargo/crates.io/serde@1.0.228",
             RevisionViolation::Release,
         ),
         (
-            "rift://revision/pypi/pypi.org/demo@>=1",
+            "rift://revision/cargo/serde@^1.0.0",
             RevisionViolation::Release,
         ),
+        ("rift://revision/pypi/demo@>=1", RevisionViolation::Release),
         (
-            "rift://revision/cargo/crates.io/serde@1.0.228/src",
+            "rift://revision/cargo/serde@1.0.228/src",
             RevisionViolation::Release,
         ),
     ];
@@ -147,6 +148,24 @@ fn each_broken_spelling_names_its_violation() {
             message.contains("field revision") && message.contains(expected.as_str()),
             "refusal must name the revision field and its violation: value={value}, message={message}"
         );
+    }
+}
+
+#[test]
+fn release_constructor_enforces_wire_length_and_reserved_forms() {
+    let owner = |manager: &str, name: String| SymbolNamespace::Package {
+        manager: manager.into(),
+        registry: "registry.example".into(),
+        name,
+    };
+    let oversized_name = format!("{}demo", "~/".repeat(2000));
+    let version = "1".repeat(4096);
+    assert!(matches!(
+        Revision::release(&owner("custom", oversized_name), &version),
+        Err(error) if error.message().contains(RevisionViolation::Length.as_str())
+    ));
+    for reserved in ["git", "tree"] {
+        assert!(Revision::release(&owner(reserved, "demo".into()), "1.0.0").is_err());
     }
 }
 

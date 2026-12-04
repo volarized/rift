@@ -104,17 +104,17 @@ pub(super) type Fragments<'a> =
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg(feature = "collector")]
 pub(super) enum DeclarationLinkMatch {
-    Symbol(rift_protocol::read::SymbolId),
+    Symbol(rift_protocol::read::SymbolFqdn),
     Ambiguous,
     Missing,
 }
 
 #[cfg(feature = "collector")]
 pub(super) struct DeclarationLinkNames<'declaration> {
-    symbols: BTreeMap<&'declaration str, &'declaration rift_protocol::read::SymbolId>,
+    symbols: BTreeMap<&'declaration str, &'declaration rift_protocol::read::SymbolFqdn>,
     qualified: BTreeMap<
         (&'declaration DocumentationContentIdentity, String),
-        Option<&'declaration rift_protocol::read::SymbolId>,
+        Option<&'declaration rift_protocol::read::SymbolFqdn>,
     >,
 }
 
@@ -127,8 +127,8 @@ impl<'declaration> DeclarationLinkNames<'declaration> {
     ) -> Self {
         let symbols = declarations
             .iter()
-            .filter(|declaration| direct_names.contains(declaration.symbol().0.as_str()))
-            .map(|declaration| (declaration.symbol().0.as_str(), declaration.symbol()))
+            .filter(|declaration| direct_names.contains(declaration.symbol().as_str()))
+            .map(|declaration| (declaration.symbol().as_str(), declaration.symbol()))
             .collect();
         let mut qualified = BTreeMap::new();
         for declaration in declarations {
@@ -153,7 +153,7 @@ impl<'declaration> DeclarationLinkNames<'declaration> {
     pub(super) fn direct(
         &self,
         authored: &str,
-    ) -> Option<&'declaration rift_protocol::read::SymbolId> {
+    ) -> Option<&'declaration rift_protocol::read::SymbolFqdn> {
         self.symbols.get(authored).copied()
     }
 

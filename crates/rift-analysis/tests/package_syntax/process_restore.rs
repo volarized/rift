@@ -331,12 +331,12 @@ fn restored_facts_in_child() {
     assert_eq!(restored.syntax_work().reused_files, 1);
     assert!(!restored.publication().declarations.is_empty());
     for declaration in &restored.publication().declarations {
-        let identity = rift_protocol::identity::SymbolIdentity::parse(&declaration.symbol.0)
+        let identity = rift_protocol::identity::SymbolFqdn::parse(declaration.symbol.as_str())
             .expect("current canonical identity");
-        assert!(identity.matches_owner(&restored.publication().owner));
+        assert!(identity.matches_namespace(&restored.publication().namespace));
         assert_eq!(
             restored.publication().revision.to_string(),
-            "rift://revision/cargo/crates.io/beacon@2.0.0"
+            "rift://revision/cargo/beacon@2.0.0"
         );
         assert!(declaration.unit.0.ends_with("/src/moved.rs"));
     }

@@ -13,8 +13,7 @@ fn capabilities() -> ContextBounds {
 }
 
 fn hit() -> Value {
-    let owner =
-        json!({"source":{"kind":"package","unit":"rift://source/cargo/crates.io/demo/README.md"}});
+    let owner = json!({"source":{"kind":"package","unit":"rift://source/cargo/demo/~/README.md"}});
     json!({
         "documentation_revision":"0123abcd",
         "block":{"identity":"1".repeat(64),"source":owner,"content_digest":"2".repeat(64),
@@ -29,7 +28,7 @@ fn context() -> Value {
     json!({
         "documentation_revision":"0123abcd","truncated":false,
         "references":[{"reference":{"identity":"5".repeat(64),"block":"1".repeat(64),
-            "target":symbol_request().id,"evidence":"unique_name",
+            "target":symbol_request().fqdn,"evidence":"unique_name",
             "authored":"demo","range":{"start":1,"end":5}},"documentation":hit(),"excerpt":"guide"}]
     })
 }
@@ -51,7 +50,7 @@ fn stored_pages() -> (Value, Value) {
     current["documentation"]["block"]["identity"] = json!("6".repeat(64));
     current["documentation"]["source"]["origin"]["package"] = package_json("other");
     current["documentation"]["source"]["identity"]["source"]["unit"] =
-        json!("rift://source/cargo/crates.io/other/README.md");
+        json!("rift://source/cargo/other/~/README.md");
     current["documentation"]["block"]["source"] =
         current["documentation"]["source"]["identity"].clone();
     search["items"]
@@ -202,7 +201,7 @@ async fn native_http_stored_context_refuses_wrong_targets_revisions_and_duplicat
         ),
         (
             "/documentation/references/0/reference/target",
-            json!("rift://symbol/cargo/other/rust/other#item"),
+            json!("rift://symbol/cargo/other/~/rust/other#item"),
         ),
         (
             "/documentation/references/0/documentation/source/origin/package/name",
@@ -380,7 +379,7 @@ async fn symbol_context_matches_requested_symbol_and_revision() {
         ("/documentation/documentation_revision", json!("abcdef01")),
         (
             "/documentation/references/0/reference/target",
-            json!("rift://symbol/cargo/other/rust/other#item"),
+            json!("rift://symbol/cargo/other/~/rust/other#item"),
         ),
         (
             "/documentation/references/0/documentation/source/origin/package/name",

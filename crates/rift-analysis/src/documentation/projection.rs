@@ -13,7 +13,7 @@ use rift_protocol::documentation::{
     DocumentationDigest, DocumentationSource, DocumentationSourceFormat,
     DocumentationSourceIdentity,
 };
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::TextRange;
 use rift_ranking::{DocumentIdentity, RankedIdentity, RankingInput};
 
@@ -885,12 +885,15 @@ fn owner_identities(block: &DocumentationBlock) -> Result<Vec<DocumentIdentity>,
     let Some(symbol) = &block.symbol else {
         return Ok(Vec::new());
     };
-    let mut identities = vec![DocumentIdentity::new(symbol.0.clone()).map_err(|error| {
-        errors::analysis::documentation_identity_invalid()
-            .field("block.symbol")
-            .source(error)
-            .error()
-    })?];
+    let mut identities =
+        vec![
+            DocumentIdentity::new(symbol.as_str().to_owned()).map_err(|error| {
+                errors::analysis::documentation_identity_invalid()
+                    .field("block.symbol")
+                    .source(error)
+                    .error()
+            })?,
+        ];
     if let DocumentationSourceIdentity::Package { unit } = &block.source.source {
         let unit = rift_core::SourceUnitId::parse(&unit.0).map_err(|error| {
             errors::analysis::documentation_identity_invalid()
@@ -898,7 +901,7 @@ fn owner_identities(block: &DocumentationBlock) -> Result<Vec<DocumentIdentity>,
                 .source(error)
                 .error()
         })?;
-        let symbol = SymbolIdentity::parse(symbol.as_str()).map_err(|error| {
+        let symbol = SymbolFqdn::parse(symbol.as_str()).map_err(|error| {
             errors::analysis::documentation_identity_invalid()
                 .field("block.symbol")
                 .source(error)
@@ -923,15 +926,15 @@ fn heading_identity(
     name: &str,
 ) -> Result<DocumentIdentity, RiftError> {
     match &source.source {
-        DocumentationSourceIdentity::Project { path } => DocumentIdentity::new(
-            rift_core::symbol_identity("markdown", &path.0, name),
-        )
-        .map_err(|error| {
-            errors::analysis::documentation_identity_invalid()
-                .field("heading.identity")
-                .source(error)
-                .error()
-        }),
+        DocumentationSourceIdentity::Project { path } => {
+            DocumentIdentity::new(rift_core::declaration_address("markdown", &path.0, name, 0))
+                .map_err(|error| {
+                    errors::analysis::documentation_identity_invalid()
+                        .field("heading.identity")
+                        .source(error)
+                        .error()
+                })
+        }
         DocumentationSourceIdentity::Package { unit } => {
             let unit = rift_core::SourceUnitId::parse(&unit.0).map_err(|error| {
                 errors::analysis::documentation_identity_invalid()
@@ -1060,7 +1063,7 @@ mod tests {
         DocumentationSourceFormat, DocumentationSourceIdentity,
     };
     use rift_protocol::read::{
-        ProjectPath, SourceKind, SourceLocationKind, SymbolId, SymbolOrigin, TextRange,
+        ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin, TextRange,
     };
     use rift_ranking::{
         DocumentIdentity, FieldSet, RankedIdentity, RankingInput, RankingInputKind,
@@ -1110,7 +1113,7 @@ mod tests {
         range: TextRange,
         chunks: Vec<(&str, TextRange)>,
         headings: &[&str],
-        symbol: Option<SymbolId>,
+        symbol: Option<SymbolFqdn>,
     ) -> rift_protocol::documentation::DocumentationBlock {
         rift_protocol::documentation::DocumentationBlock {
             identity: content_digest(identity.as_bytes()),
@@ -1615,19 +1618,21 @@ mod tests {
             RankingInputKind::Identifier,
             vec![
                 RankedIdentity::new(
-                    DocumentIdentity::new(rift_core::symbol_identity(
+                    DocumentIdentity::new(rift_core::declaration_address(
                         "markdown",
                         "docs/one.md",
                         "Guide",
+                        0,
                     ))
                     .expect("heading identity"),
                     FieldSet::EMPTY,
                 ),
                 RankedIdentity::new(
-                    DocumentIdentity::new(rift_core::symbol_identity(
+                    DocumentIdentity::new(rift_core::declaration_address(
                         "markdown",
                         "docs/two.md",
                         "Guide",
+                        0,
                     ))
                     .expect("heading identity"),
                     FieldSet::EMPTY,
@@ -1651,10 +1656,11 @@ mod tests {
         assert!(
             projection
                 .document_source(
-                    &DocumentIdentity::new(rift_core::symbol_identity(
+                    &DocumentIdentity::new(rift_core::declaration_address(
                         "markdown",
                         "docs/one.md",
                         "Guide",
+                        0,
                     ))
                     .expect("heading")
                 )
@@ -1699,7 +1705,8 @@ mod tests {
 
     #[test]
     fn all_keeps_symbol_owner_and_suppresses_answered_attached_comment() {
-        let symbol = SymbolId(rift_core::symbol_identity("rust", "src/lib.rs", "Beacon"));
+        let symbol = SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Beacon")
+            .expect("canonical symbol FQDN");
         let source = source(
             "src/lib.rs",
             "attached docs",
@@ -1723,7 +1730,7 @@ mod tests {
                     FieldSet::EMPTY,
                 ),
                 RankedIdentity::new(
-                    DocumentIdentity::new(symbol.0.clone()).expect("symbol identity"),
+                    DocumentIdentity::new(symbol.as_str().to_owned()).expect("symbol FQDN"),
                     FieldSet::EMPTY,
                 ),
             ],
@@ -1732,13 +1739,16 @@ mod tests {
             .project(&inputs, DocumentationProjectionTarget::All, |_, _| None)
             .expect("all projection");
         assert_eq!(result[0].order().len(), 1);
-        assert_eq!(result[0].order()[0].identity().as_str(), symbol.0);
+        assert_eq!(
+            result[0].order()[0].identity().as_str(),
+            symbol.as_str().to_owned()
+        );
     }
 
     #[test]
     fn attached_package_block_uses_the_symbol_address_and_source_unit() {
-        let unit = "rift://source/cargo/crates.io/beacon/src/lib.rs";
-        let symbol = "rift://symbol/cargo/beacon/rust/beacon#Beacon/new";
+        let unit = "rift://source/cargo/beacon/~/src/lib.rs";
+        let symbol = "rift://symbol/cargo/beacon/~/rust/beacon#Beacon/new";
         let mut source = source(
             "src/lib.rs",
             "attached",
@@ -1753,7 +1763,7 @@ mod tests {
             TextRange { start: 0, end: 8 },
             Vec::new(),
             &[],
-            Some(SymbolId::parse(symbol).expect("canonical package symbol")),
+            Some(SymbolFqdn::parse(symbol).expect("canonical package symbol")),
         );
         let identities = owner_identities(&block).expect("package documentation owners");
         assert_eq!(identities[0].as_str(), symbol);
@@ -1762,7 +1772,8 @@ mod tests {
 
     #[test]
     fn package_owner_association_targets_attached_comment_block() {
-        let symbol = SymbolId(rift_core::symbol_identity("rust", "src/lib.rs", "Beacon"));
+        let symbol = SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Beacon")
+            .expect("canonical symbol FQDN");
         let source = source(
             "src/lib.rs",
             "attached docs",
@@ -1819,7 +1830,7 @@ mod tests {
             .collect();
         let collection = collection(vec![source], blocks);
         let projection = DocumentationProjection::new(&collection).expect("projection");
-        let heading = rift_core::symbol_identity("markdown", "docs/guide.md", "Guide");
+        let heading = rift_core::declaration_address("markdown", "docs/guide.md", "Guide", 0);
         let mut calls = 0;
         let projected = projection
             .project(
@@ -1905,11 +1916,12 @@ mod tests {
                 },
                 Vec::new(),
                 &[],
-                Some(SymbolId(rift_core::symbol_identity(
-                    "rust",
-                    "src/lib.rs",
-                    name,
-                ))),
+                Some(
+                    SymbolFqdn::parse(&format!(
+                        "rift://symbol/local/~/rust/@file/src/lib.rs#{name}"
+                    ))
+                    .expect("canonical symbol FQDN"),
+                ),
             )
         };
         let mut blocks = vec![owned("guide", 0), owned("other", 6), owned("third", 12)];
@@ -1943,7 +1955,7 @@ mod tests {
             )
         };
         let package = |name: &str| DocumentIdentity::new(name).expect("package identity");
-        let guide = rift_core::symbol_identity("rust", "src/lib.rs", "guide");
+        let guide = "rift://symbol/local/~/rust/@file/src/lib.rs#guide".to_string();
         // Repeated pairs, identities out of order, one identity over several blocks, and
         // an identity the layer already maps to its own block.
         let accepted = vec![
@@ -2002,7 +2014,8 @@ mod tests {
             "guide",
             DocumentationSourceFormat::AttachedComment,
         );
-        let symbol = SymbolId(rift_core::symbol_identity("rust", "src/lib.rs", "Guide"));
+        let symbol = SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Guide")
+            .expect("canonical symbol FQDN");
         let block = block(
             &source,
             "guide",
@@ -2048,7 +2061,7 @@ mod tests {
         assert_eq!(layer.mapping_count(), 2);
         layer
             .associate_document(
-                DocumentIdentity::new(symbol.0).expect("symbol identity"),
+                DocumentIdentity::new(symbol.as_str().to_owned()).expect("symbol FQDN"),
                 &identity,
             )
             .expect("original owner remains associated");
@@ -2095,7 +2108,7 @@ mod tests {
             crate::documentation::failure::context_value(source, "limit").as_deref(),
             Some("8192")
         );
-        let required = rift_core::symbol_identity("markdown", "guide.md", &heading).len();
+        let required = rift_core::declaration_address("markdown", "guide.md", &heading, 0).len();
         assert_eq!(
             crate::documentation::failure::context_value(source, "required"),
             Some(required.to_string())

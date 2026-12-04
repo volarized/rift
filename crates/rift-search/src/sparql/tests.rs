@@ -2,8 +2,10 @@ use std::time::Duration;
 
 use rift_error::{ErrorSlug, RiftError, errors};
 use rift_protocol::read::{
-    EdgeKind, Language, SourceUnitId, SymbolId, TextRange, TraversalDirection,
+    Edge, EdgeKind, Language, SourceUnitId, SourceUnitSpan, SymbolFqdn, TextRange,
+    TraversalDirection,
 };
+use rift_protocol::revision::Revision;
 
 use super::{
     GraphAnswer, GraphDataset, GraphDatasetBuilder, GraphFact, GraphLimits, GraphQuery, GraphTerm,
@@ -11,16 +13,16 @@ use super::{
     SyntaxFact, SyntaxLocation,
 };
 
-const MAIN: &str = "rift://symbol/local/rust/app/main";
-const PARSE: &str = "rift://symbol/local/rust/app/parser/parse";
-const LOAD: &str = "rift://symbol/local/rust/app/config/load";
+const MAIN: &str = "rift://symbol/local/~/rust/app/main";
+const PARSE: &str = "rift://symbol/local/~/rust/app/parser/parse";
+const LOAD: &str = "rift://symbol/local/~/rust/app/config/load";
 const UNIT: &str = "rift://source/project/src/main.rs";
 const COMMIT: &str = "rift://revision/git/0123456789abcdef0123456789abcdef01234567";
-const RELEASE: &str = "rift://revision/cargo/crates.io/demo@1.0.0";
+const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
 const TREE: &str = "rift://revision/tree/9f86d081884c7d65.1";
 
-fn symbol(id: &str) -> SymbolId {
-    SymbolId(id.to_owned())
+fn symbol(id: &str) -> SymbolFqdn {
+    SymbolFqdn::parse(id).expect("canonical symbol FQDN")
 }
 
 fn rust() -> Language {
@@ -87,7 +89,7 @@ fn model(limits: GraphLimits) -> Result<GraphDataset, RiftError> {
         },
     ];
     let mut graph = GraphDataset::builder(limits);
-    insert_syntax_elements(&mut graph, &main, &unit, &language)?;
+    insert_syntax_elements(&mut graph, &main, &unit, &tree, &language)?;
     for fact in facts {
         graph.insert(fact)?;
     }
@@ -97,26 +99,28 @@ fn model(limits: GraphLimits) -> Result<GraphDataset, RiftError> {
 /// A file syntax element holding `main`'s declaration syntax element, which holds a call that uses `parse`.
 fn insert_syntax_elements(
     graph: &mut GraphDatasetBuilder,
-    main: &SymbolId,
+    main: &SymbolFqdn,
     unit: &SourceUnitId,
+    revision: &RevisionIri,
     language: &Language,
 ) -> Result<(), RiftError> {
-    let file = SyntaxAddress::Unit { unit, index: 0 };
-    let declaration = SyntaxAddress::Declaration {
-        symbol: main,
-        declaration: 0,
-        index: 0,
-    };
-    let call = SyntaxAddress::Declaration {
-        symbol: main,
-        declaration: 0,
-        index: 3,
-    };
     let (file_range, declaration_range, call_range) = (
         TextRange { start: 0, end: 30 },
         TextRange { start: 4, end: 30 },
         TextRange { start: 16, end: 23 },
     );
+    let file = SyntaxAddress::Unit { unit, index: 0 };
+    let facet_address = |index| SyntaxAddress::Facet {
+        symbol: main,
+        span: SyntaxLocation {
+            unit,
+            range: &declaration_range,
+        },
+        revision,
+        index,
+    };
+    let declaration = facet_address(0);
+    let call = facet_address(3);
     let syntax_element = |address, kind, parent, range, source| SyntaxFact {
         address,
         kind,
@@ -171,6 +175,7 @@ fn rows(dataset: &GraphDataset, text: &str) -> Vec<Vec<String>> {
     let render = |term: Option<GraphTerm>| match term {
         Some(GraphTerm::Iri(text) | GraphTerm::BlankNode(text)) => text,
         Some(GraphTerm::Literal { value, .. }) => value,
+        Some(GraphTerm::Triple(triple)) => triple.to_string(),
         None => "unbound".to_owned(),
     };
     let mut rendered: Vec<Vec<String>> = table
@@ -186,6 +191,196 @@ fn refusal(result: Result<impl std::fmt::Debug, RiftError>) -> ErrorSlug {
     result.expect_err("the call is refused").slug()
 }
 
+fn edge_use(from: &str, provider: &str, occurrence_start: u64) -> Edge {
+    serde_json::from_value(serde_json::json!({
+        "from": from,
+        "to": "rift://symbol/cargo/demo/~/rust/demo#parse",
+        "kind": "calls",
+        "kinds": ["calls"],
+        "occurrence": {"unit": UNIT, "range": {
+            "start": occurrence_start,
+            "end": occurrence_start + 6
+        }},
+        "derivation": "resolution",
+        "providers": [provider]
+    }))
+    .expect("valid edge use")
+}
+
+#[test]
+fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
+    let text = "SELECT ?start ?end ?revision ?provider {\
+        ?caller :calls ?target {| :targetFacet [ :start ?start ; :end ?end ] ;\
+            :targetRevision ?revision ; :provider ?provider |} .\
+    }";
+    let limits = GraphLimits::default();
+    let query = GraphQuery::parse(text, &limits).expect("annotation query parses");
+    let selection = query.edge_reification();
+    assert!(query.semantic_inventory().is_some());
+    for property in [
+        super::VocabularyProperty::TargetFacet,
+        super::VocabularyProperty::TargetRevision,
+        super::VocabularyProperty::Provider,
+    ] {
+        assert!(selection.includes(property));
+    }
+    assert!(!selection.includes(super::VocabularyProperty::Occurrence));
+
+    let revision = Revision::parse(RELEASE).expect("valid release");
+    let mut graph = GraphDataset::builder(limits);
+    for (provider, start) in [("static", 10), ("lsp", 64), ("static", 10)] {
+        let edge = edge_use(MAIN, provider, 0);
+        let facet = SourceUnitSpan {
+            unit: SourceUnitId("rift://source/cargo/demo/~/src/lib.rs".to_owned()),
+            range: TextRange {
+                start,
+                end: start + 42,
+            },
+        };
+        graph
+            .insert_reified_edge(
+                &edge,
+                SymbolRelation::Calls,
+                selection,
+                (Some(&facet), Some(&revision)),
+            )
+            .expect("the fact fits");
+    }
+    graph
+        .insert_reified_edge(
+            &edge_use(LOAD, "static", 50),
+            SymbolRelation::Calls,
+            selection,
+            (None, None),
+        )
+        .expect("edge with no ambiguous target still writes the relation");
+    let dataset = graph.build();
+    assert_eq!(
+        rows(&dataset, text),
+        vec![
+            vec!["10", "52", RELEASE, "static"],
+            vec!["64", "106", RELEASE, "lsp"]
+        ]
+    );
+    assert_eq!(
+        rows(&dataset, "SELECT ?caller { ?caller :calls ?callee }"),
+        vec![vec![LOAD], vec![MAIN]]
+    );
+    assert!(
+        rows(
+            &dataset,
+            "SELECT ?occurrence { ?reifier rdf:reifies ?triple ; :occurrence ?occurrence }"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn one_anchored_reifier_selects_the_same_adjacency_as_its_call() {
+    let source = format!(
+        "SELECT ?target ?start {{ <{MAIN}> :calls ?target {{| :targetFacet [ :start ?start ] |}} . }}"
+    );
+    let query = GraphQuery::parse(&source, &GraphLimits::default()).expect("annotation query");
+    let selection = query.adjacency_selection().expect("anchored call");
+    assert_eq!(selection.seed.as_str(), MAIN);
+    assert_eq!(selection.step(0).kind, EdgeKind::Calls);
+    assert_eq!(selection.step(0).direction, TraversalDirection::Out);
+    assert_eq!(selection.depth, Some(1));
+}
+
+#[test]
+fn reifier_metadata_in_an_optional_pattern_selects_the_captured_edges() {
+    let query = GraphQuery::parse(
+        "SELECT ?unit ?derivation { ?use rdf:reifies <<( ?from :calls ?to )>> .\
+         OPTIONAL { ?use :occurrence/:unit ?unit ; :derivation ?derivation } }",
+        &GraphLimits::default(),
+    )
+    .expect("optional reifier query parses");
+    let required = query
+        .semantic_inventory()
+        .expect("query selects captured edges");
+    assert!(required.adjacency.calls);
+    assert!(
+        required
+            .edges
+            .reification
+            .includes(super::VocabularyProperty::Occurrence)
+    );
+    assert!(
+        required
+            .edges
+            .reification
+            .includes(super::VocabularyProperty::Derivation)
+    );
+}
+
+#[test]
+fn reified_edge_preserves_the_plain_triple_bound() {
+    let limits = GraphLimits::builder()
+        .triples_max(3)
+        .build()
+        .expect("valid triple bound");
+    let plain = "SELECT ?caller { ?caller :calls ?target }";
+    let plain = GraphQuery::parse(plain, &limits).expect("plain call query parses");
+    assert!(plain.edge_reification().is_empty());
+    let metadata = GraphQuery::parse(
+        "SELECT ?revision { ?caller :calls ?target {| :targetRevision ?revision |} }",
+        &limits,
+    )
+    .expect("annotation query parses");
+    let revision = Revision::parse(RELEASE).expect("valid release");
+    let edge = edge_use(MAIN, "static", 0);
+    let mut graph = GraphDataset::builder(limits);
+    assert_eq!(
+        refusal(graph.insert_reified_edge(
+            &edge,
+            SymbolRelation::Calls,
+            metadata.edge_reification(),
+            (None, Some(&revision))
+        )),
+        errors::search::graph_dataset_limit::SLUG,
+    );
+    assert!(graph.build().triples().is_empty());
+    let mut graph = GraphDataset::builder(limits);
+    graph
+        .insert_reified_edge(
+            &edge,
+            SymbolRelation::Calls,
+            plain.edge_reification(),
+            (None, Some(&revision)),
+        )
+        .expect("a bare call fits");
+    assert_eq!(graph.build().triples().len(), 3);
+}
+
+#[test]
+fn a_facet_at_the_same_bytes_in_two_revisions_has_two_graph_addresses() {
+    let mut graph = GraphDataset::builder(GraphLimits::default());
+    let symbol = symbol(MAIN);
+    let unit = SourceUnitId(UNIT.to_owned());
+    let span = SyntaxLocation {
+        unit: &unit,
+        range: &TextRange { start: 4, end: 30 },
+    };
+    for selected in [revision(TREE), revision(COMMIT)] {
+        graph
+            .insert_facet_excerpt(&symbol, &selected, span, None)
+            .expect("facet fits the dataset");
+    }
+    let dataset = graph.build();
+    assert_eq!(
+        rows(
+            &dataset,
+            "SELECT ?revision WHERE {
+                ?item :index 0 ; :facet ?facet .
+                ?facet :of <rift://symbol/local/~/rust/app/main> ; :revision ?revision
+            }"
+        ),
+        vec![vec![COMMIT.to_owned()], vec![TREE.to_owned()]]
+    );
+    assert!(rows(&dataset, "SELECT ?ordinal { ?item :declaration ?ordinal }").is_empty());
+}
+
 #[test]
 fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
     let dataset = model(GraphLimits::default()).expect("model builds");
@@ -199,17 +394,25 @@ fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
     assert_eq!(
         rows(
             &dataset,
-            "SELECT ?target { <rift://symbol/local/rust/app/main> (:calls/:references) ?target }"
+            "SELECT ?target { <rift://symbol/local/~/rust/app/main> (:calls/:references) ?target }"
         ),
         vec![vec![LOAD.to_owned()]]
     );
-    let declared = "SELECT ?symbol ?declaration ?index ?kind ?parent ?source { ?n a :SyntaxElement ; :of ?symbol ; :declaration ?declaration ; :index ?index ; :kind ?kind ; :source ?source ; :parent/:kind ?parent }";
+    let declared = "SELECT ?symbol ?unit ?start ?end ?revision ?index ?kind ?parent ?source {
+        ?n a :SyntaxElement ; :of ?symbol ; :facet ?facet ; :index ?index ; :kind ?kind ;
+           :source ?source ; :parent/:kind ?parent .
+        ?facet a :Occurrence ; :of ?symbol ; :kind \"definition\" ;
+               :unit ?unit ; :start ?start ; :end ?end ; :revision ?revision
+    }";
     assert_eq!(
         rows(&dataset, declared),
         vec![
             vec![
                 MAIN,
-                "0",
+                UNIT,
+                "4",
+                "30",
+                TREE,
                 "0",
                 "function_item",
                 "source_file",
@@ -217,7 +420,10 @@ fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
             ],
             vec![
                 MAIN,
-                "0",
+                UNIT,
+                "4",
+                "30",
+                TREE,
                 "3",
                 "call_expression",
                 "function_item",
@@ -239,12 +445,12 @@ fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
             vec!["source_file", "0", "30"],
         ]
     );
-    let usages = "SELECT ?user ?start { <rift://symbol/local/rust/app/parser/parse> :usages ?n . ?n :of ?user ; :range/:start ?start }";
+    let usages = "SELECT ?user ?start { <rift://symbol/local/~/rust/app/parser/parse> :usages ?n . ?n :of ?user ; :range/:start ?start }";
     assert_eq!(rows(&dataset, usages), vec![vec![MAIN, "16"]]);
     assert_eq!(
         rows(
             &dataset,
-            "SELECT ?from { <rift://symbol/local/rust/app/config/load> :renamedFrom ?from }"
+            "SELECT ?from { <rift://symbol/local/~/rust/app/config/load> :renamedFrom ?from }"
         ),
         vec![vec![PARSE.to_owned()]]
     );
@@ -267,12 +473,18 @@ fn test_graph_dataset_answers_history_and_revision_vocabulary() {
             vec!["urn:rift:vocabulary:removedIn".to_owned(), LOAD.to_owned()],
         ]
     );
+    for query in [
+        "SELECT ?other ?count { ?a :coChanges ?other . ?reifier rdf:reifies <<( ?a :coChanges ?other )>> ; :commitCount ?count }",
+        "SELECT ?other ?count { ?a :coChanges ?other {| :commitCount ?count |} }",
+    ] {
+        assert_eq!(
+            rows(&dataset, query),
+            vec![vec![PARSE.to_owned(), "3".to_owned()]]
+        );
+    }
     assert_eq!(
-        rows(
-            &dataset,
-            "SELECT ?other ?count { ?a :coChanges ?other . ?st rdf:subject ?a ; rdf:predicate :coChanges ; rdf:object ?other ; :commitCount ?count }"
-        ),
-        vec![vec![PARSE.to_owned(), "3".to_owned()]]
+        refusal(answer(&dataset, "ASK { ?node a rdf:Statement }")),
+        errors::search::query_feature_refused::SLUG,
     );
     assert_eq!(
         rows(
@@ -288,6 +500,83 @@ fn test_graph_dataset_answers_history_and_revision_vocabulary() {
     assert_eq!(
         answer(&dataset, "ASK { ?s :calls ?s }").ok(),
         Some(GraphAnswer::Boolean(false))
+    );
+}
+
+#[test]
+fn test_rdf12_triple_terms_preserve_nested_terms_and_literal_direction() {
+    let dataset = GraphDataset::builder(GraphLimits::default()).build();
+    let answer = answer(
+        &dataset,
+        r#"SELECT ?term {
+            BIND(TRIPLE(<urn:inner>, <urn:p>, "value"@en--ltr) AS ?inner)
+            BIND(TRIPLE(<urn:outer>, <urn:p>, ?inner) AS ?term)
+        }"#,
+    )
+    .expect("SPARQL 1.2 constructs nested triple terms");
+    let wire = rift_protocol::query::QueryAnswer::from(answer);
+    let wire = serde_json::to_value(wire).expect("query answer serializes");
+    assert_eq!(
+        wire["bindings"][0]["term"],
+        serde_json::json!({
+            "type": "triple",
+            "value": {
+                "subject": {"type": "iri", "value": "urn:outer"},
+                "predicate": {"type": "iri", "value": "urn:p"},
+                "object": {
+                    "type": "triple",
+                    "value": {
+                        "subject": {"type": "iri", "value": "urn:inner"},
+                        "predicate": {"type": "iri", "value": "urn:p"},
+                        "object": {"type": "language_literal", "value": "value", "language": "en", "direction": "ltr"}
+                    }
+                }
+            }
+        })
+    );
+}
+
+#[test]
+fn test_co_change_reifier_spends_one_triple_and_deduplicates() {
+    let limits = GraphLimits::builder()
+        .triples_max(5)
+        .build()
+        .expect("valid bound");
+    let mut dataset = GraphDataset::builder(limits);
+    let (main, parse) = (symbol(MAIN), symbol(PARSE));
+    let fact = GraphFact::CoChange {
+        symbol: &main,
+        other: &parse,
+        commit_count: 3,
+    };
+    dataset
+        .insert(fact)
+        .expect("two node types, edge, reifier and count fit");
+    dataset
+        .insert(fact)
+        .expect("a repeated fact adds no triples");
+    assert_eq!(dataset.build().triple_count(), 5);
+}
+
+#[test]
+fn test_rdf12_triple_terms_spend_the_existing_answer_and_expression_bounds() {
+    let query =
+        "SELECT ?term { BIND(TRIPLE(<urn:subject>, <urn:predicate>, <urn:object>) AS ?term) }";
+    let answer_bound = GraphLimits::builder()
+        .answer_bytes_max(25)
+        .build()
+        .expect("valid bound");
+    let dataset = GraphDataset::builder(answer_bound).build();
+    assert!(rows(&dataset, query).is_empty());
+
+    let expression_bound = GraphLimits::builder()
+        .expression_bytes_max(25)
+        .build()
+        .expect("valid bound");
+    let dataset = GraphDataset::builder(expression_bound).build();
+    assert_eq!(
+        refusal(answer(&dataset, query)),
+        errors::search::query_answer_limit::SLUG
     );
 }
 
@@ -432,6 +721,32 @@ fn test_graph_dataset_repeated_fact_costs_no_triples() {
 }
 
 #[test]
+fn package_namespace_link_has_one_edge_and_two_types_within_the_graph_bound() {
+    use rift_protocol::identity::SymbolNamespace;
+
+    let package = SymbolNamespace::Package {
+        manager: "npm".into(),
+        registry: (),
+        name: "@types/node".into(),
+    };
+    let fact = GraphFact::PackageNamespace(&package);
+    let bounds = |triples| {
+        GraphLimits::builder()
+            .triples_max(triples)
+            .build()
+            .expect("bounds")
+    };
+    let mut limited = GraphDataset::builder(bounds(2));
+    assert!(limited.insert(fact).is_err());
+    assert_eq!(limited.build().triple_count(), 0);
+
+    let mut accepted = GraphDataset::builder(bounds(3));
+    accepted.insert(fact).expect("package namespace link");
+    accepted.insert(fact).expect("duplicate costs no triples");
+    assert_eq!(accepted.build().triple_count(), 3);
+}
+
+#[test]
 fn test_graph_dataset_refuses_fact_past_triple_bound_without_partial_insert() {
     let limits = GraphLimits::builder()
         .triples_max(4)
@@ -487,24 +802,17 @@ fn test_graph_dataset_refuses_fact_past_literal_byte_bound() {
 
 #[test]
 fn test_graph_dataset_refuses_identity_outside_its_form() {
-    let language = rust();
-    let mut graph = GraphDataset::builder(GraphLimits::default());
-    let cases = [
-        SymbolId("rift://syntax_element/rust/x".to_owned()),
-        SymbolId("rift://symbol/".to_owned()),
-        SymbolId("not an iri".to_owned()),
-    ];
-    for case in &cases {
-        let fact = GraphFact::Symbol {
-            symbol: case,
-            kind: "function",
-            language: &language,
-        };
+    for case in [
+        "rift://syntax_element/rust/x",
+        "rift://symbol/",
+        "not an iri",
+    ] {
         assert_eq!(
-            refusal(graph.insert(fact)),
-            errors::search::graph_identity_invalid::SLUG,
+            refusal(SymbolFqdn::parse(case)),
+            errors::core::symbol_fqdn_invalid::SLUG,
             "{case:?}"
         );
+        assert!(serde_json::from_value::<SymbolFqdn>(serde_json::json!(case)).is_err());
     }
     assert_eq!(
         refusal(RevisionIri::parse(UNIT)),
@@ -689,7 +997,7 @@ fn structure_refusal(text: &str, limits: &GraphLimits) -> String {
 #[test]
 fn anchored_usage_acquisition_selects_a_single_local_call_kind() {
     let limits = GraphLimits::default();
-    let package = "rift://symbol/cargo/crates.io/demo/rust/demo/parse";
+    let package = "rift://symbol/cargo/demo/~/rust/demo#parse";
     for (anchor, constraint, expected) in [
         (PARSE, r#"?usage :kind "calls" ."#, EdgeKind::Calls),
         (
@@ -735,7 +1043,7 @@ fn anchored_usage_acquisition_selects_a_single_local_call_kind() {
 #[test]
 fn anchored_acquisition_keeps_row_expressions_and_refuses_graph_subqueries() {
     let limits = GraphLimits::default();
-    let anchor = "<rift://symbol/local/python/fixture/beacon>";
+    let anchor = "<rift://symbol/local/~/python/fixture/beacon>";
     let rows_only = GraphQuery::parse(
         &format!(
             "SELECT (COUNT(?usage) AS ?n) {{ {anchor} :usages ?usage FILTER (ISBLANK(?usage)) }}"
@@ -949,7 +1257,7 @@ fn semantic_inventory_requests_engine_types_and_heritage() {
 #[test]
 fn history_queries_select_their_symbols_and_revision_facts() {
     let limits = GraphLimits::default();
-    let id = "rift://symbol/local/rust/app/beacon";
+    let id = "rift://symbol/local/~/rust/app/beacon";
     for predicate in ["introducedIn", "changedIn", "removedIn"] {
         let text =
             format!("SELECT ?revision {{ <{id}> :{predicate} ?revision . ?revision a :Revision }}");
@@ -1020,7 +1328,7 @@ fn history_projection_preserves_commit_and_release_events() {
         co_changes_truncated: None,
     };
     let released = SymbolHistory {
-        symbol: symbol("rift://symbol/cargo/crates.io/demo/rust/demo/main"),
+        symbol: symbol("rift://symbol/cargo/demo/~/rust/demo#main"),
         edges: vec![
             HistoryEdge::IntroducedInRelease {
                 revision: release.clone(),

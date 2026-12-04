@@ -19,7 +19,7 @@ const PREDECLARED_PREFIXES: [(&str, &str); 5] = [
     ("xsd", "http://www.w3.org/2001/XMLSchema#"),
 ];
 
-/// One admitted SPARQL 1.1 query over the fixed graph.
+/// One admitted SPARQL 1.2 query over the fixed graph.
 ///
 /// The parser predeclares `:` and `r:` for the vocabulary, and `rdf:`, `rdfs:` and `xsd:`
 /// for standard namespaces. A query may redeclare these prefixes.
@@ -38,8 +38,8 @@ impl GraphQuery {
 
     /// Parses `text` and refuses what the graph does not serve.
     ///
-    /// Parsing runs on the query thread, after a count of every opening bracket and operator
-    /// character bounds how deep the parser can recurse.
+    /// Parsing runs on the query thread, after a count of opening brackets, triple terms and
+    /// operator characters bounds how deep the parser can recurse.
     ///
     /// # Errors
     ///
@@ -71,6 +71,12 @@ impl GraphQuery {
 
     pub(super) const fn admission(&self) -> &Admission {
         &self.admission
+    }
+
+    /// Metadata this query requests on reified ambiguous edges.
+    #[must_use]
+    pub const fn edge_reification(&self) -> super::EdgeReification {
+        self.admission.reification
     }
 
     /// The separator of each bounded `GROUP_CONCAT`, by its index.
@@ -139,7 +145,20 @@ impl GraphQuery {
     /// Whether evaluation requires code facts outside its retrieval services.
     #[must_use]
     pub const fn reads_base(&self) -> bool {
-        self.admission.reads_base
+        self.admission.base.any
+    }
+
+    /// Whether the algebra may inspect package namespace facts from workspace manifests.
+    #[must_use]
+    pub const fn reads_package_namespaces(&self) -> bool {
+        self.admission.base.package_namespaces
+    }
+
+    /// Whether the admitted base-graph patterns read only workspace package namespaces.
+    #[must_use]
+    pub fn reads_only_package_namespaces(&self) -> bool {
+        self.reads_package_namespaces()
+            && self.admission.semantics == Some(super::SemanticInventory::default())
     }
 
     /// Whether the algebra can be answered by the complete local symbol inventory.
@@ -200,8 +219,8 @@ const BRACKETS: &[u8] = b"({[";
 /// Bytes that can chain operators, each a level the parser may recurse into.
 const OPERATORS: &[u8] = b"+-*/&|^!";
 
-/// The ASCII character a codepoint escape starting after its backslash names, if any.
-fn escaped(rest: &[u8]) -> Option<u8> {
+/// The ASCII character a codepoint escape names and the bytes it uses after the backslash.
+fn escaped(rest: &[u8]) -> Option<(u8, usize)> {
     let digits = match rest {
         [b'u', digits @ ..] => digits.get(..4)?,
         [b'U', digits @ ..] => digits.get(..8)?,
@@ -209,7 +228,8 @@ fn escaped(rest: &[u8]) -> Option<u8> {
     };
     let digits = std::str::from_utf8(digits).ok()?;
     let codepoint = u32::from_str_radix(digits, 16).ok()?;
-    u8::try_from(codepoint).ok().filter(u8::is_ascii)
+    let character = u8::try_from(codepoint).ok().filter(u8::is_ascii)?;
+    Some((character, digits.len() + 1))
 }
 
 /// What the scan counted: opening brackets and operator characters, wherever they stand.
@@ -226,18 +246,22 @@ struct Structure {
 impl Structure {
     /// Counts each byte, and each `\uXXXX` or `\UXXXXXXXX` codepoint escape by the character
     /// it names, so a bracket written as an escape counts as one.
-    fn of(text: &[u8]) -> Self {
+    fn of(mut text: &[u8]) -> Self {
         let mut structure = Self::default();
-        for (index, byte) in text.iter().enumerate() {
-            let character = match byte {
-                b'\\' => escaped(&text[index + 1..]),
-                _ => Some(*byte),
+        let mut after_lt = false;
+        while let [byte, rest @ ..] = text {
+            let (character, consumed) = match byte {
+                b'\\' => escaped(rest).map_or((None, 0), |(ch, length)| (Some(ch), length)),
+                _ => (Some(*byte), 0),
             };
             match character {
                 Some(character) if BRACKETS.contains(&character) => structure.brackets += 1,
+                Some(b'<') if after_lt => structure.brackets += 1,
                 Some(character) if OPERATORS.contains(&character) => structure.operators += 1,
                 Some(_) | None => {}
             }
+            after_lt = character == Some(b'<');
+            text = &rest[consumed..];
         }
         structure
     }
@@ -273,6 +297,21 @@ mod tests {
         GraphQuery::parse(text, &GraphLimits::default())
             .expect_err("the query is refused")
             .slug()
+    }
+
+    #[test]
+    fn test_triple_openings_spend_bracket_budget_before_parsing() {
+        let limits = GraphLimits::builder()
+            .brackets_max(2)
+            .build()
+            .expect("valid bound");
+        for text in [
+            "ASK { ?node rdf:reifies <<( <urn:s> <urn:p> <urn:o> )>> }",
+            r"ASK { ?node rdf:reifies \u003C\u003C( <urn:s> <urn:p> <urn:o> )>> }",
+        ] {
+            let error = GraphQuery::parse(text, &limits).expect_err("three openings exceed two");
+            assert_eq!(error.slug(), errors::search::query_structure_limit::SLUG);
+        }
     }
 
     #[test]

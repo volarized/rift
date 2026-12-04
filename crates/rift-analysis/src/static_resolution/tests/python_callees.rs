@@ -36,7 +36,7 @@ fn test_python_established_member_callees_are_calls_alone() {
         .iter()
         .filter(|access| access.role == ReferenceRole::Read && access.edge_kind.is_none())
         .collect::<Vec<_>>();
-    let module = "rift://symbol/local/python/mod";
+    let module = "rift://symbol/local/~/python/mod";
     let mut qualifier_sites = reads
         .iter()
         .filter(|access| target(access) == module)
@@ -62,7 +62,7 @@ fn test_python_established_member_callees_are_calls_alone() {
         .map(|access| (source_of(access, SOURCE), target(access)))
         .collect::<Vec<_>>();
     read.sort_unstable();
-    let member = |name| format!("rift://symbol/local/python/{name}");
+    let member = |name| format!("rift://symbol/local/~/python/{name}");
     let expected = [
         ("Item", member("main#Item")),
         ("Item", member("main#Item")),
@@ -91,7 +91,7 @@ fn test_python_callees_of_a_dependency_are_calls_alone() {
         .expect("written module qualifier");
     assert_eq!(
         read.target.as_str(),
-        "rift://symbol/stdlib/cpython/python/os"
+        "rift://symbol/stdlib/cpython/~/python/os"
     );
     assert_eq!(
         (read.binding.range().start(), read.binding.range().end()),
@@ -99,7 +99,7 @@ fn test_python_callees_of_a_dependency_are_calls_alone() {
     );
     assert!(result.external.iter().any(|call| {
         call.role == ReferenceRole::Call
-            && call.target.as_str() == "rift://symbol/stdlib/cpython/python/os#getcwd"
+            && call.target.as_str() == "rift://symbol/stdlib/cpython/~/python/os#getcwd"
     }));
 }
 
@@ -108,7 +108,7 @@ fn test_python_callees_read_through_another_name_keep_their_read() {
     let source = "class Item:\n    def m(self): pass\nclass Owner:\n    kind = Item\n    def make(self): return self.kind()\n    def take(self, items: list[Item]):\n        for item in items: print(item.m)\n";
     let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
     let called = calls(&result, "main.py").map(target).collect::<Vec<_>>();
-    assert_eq!(called, ["rift://symbol/local/python/main#Item"]);
+    assert_eq!(called, ["rift://symbol/local/~/python/main#Item"]);
     let read = result
         .occurrences
         .iter()
@@ -116,10 +116,10 @@ fn test_python_callees_read_through_another_name_keep_their_read() {
         .map(|access| (source_of(access, source), target(access)))
         .collect::<Vec<_>>();
     for (text, declaration) in [
-        ("self.kind", "rift://symbol/local/python/main#Owner/kind"),
-        ("item.m", "rift://symbol/local/python/main#Item/m"),
+        ("self.kind", "rift://symbol/local/~/python/main#Owner/kind"),
+        ("item.m", "rift://symbol/local/~/python/main#Item/m"),
     ] {
         assert!(read.contains(&(text, declaration)), "{read:?}");
     }
-    assert!(!read.contains(&("self.kind", "rift://symbol/local/python/main#Item")));
+    assert!(!read.contains(&("self.kind", "rift://symbol/local/~/python/main#Item")));
 }

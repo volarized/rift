@@ -62,11 +62,30 @@ pub struct WorkspaceSemantics {
     syntax_provider: ProviderId,
     static_resolution: StaticResolution,
     static_occurrence_order: Arc<crate::static_resolution::UsageOrder>,
-    outside_namespaces: std::collections::BTreeSet<rift_core::SourceUnitId>,
+    /// External occurrences by target, then position.
+    external_occurrence_order: Vec<usize>,
+    outside_modules: std::collections::BTreeSet<rift_core::SourceUnitId>,
     captured_sources: captured::AdmittedSources,
-    rust_namespace: Option<Arc<crate::analyzer::namespace::RustNamespaceCache>>,
-    typescript_namespace: Option<Arc<crate::analyzer::namespace::TypeScriptNamespaceCache>>,
+    rust_module_cache: Option<Arc<crate::analyzer::module::RustModuleCache>>,
+    typescript_module_cache: Option<Arc<crate::analyzer::module::TypeScriptModuleCache>>,
     definitions: Option<Arc<crate::edge::UnitDefinitions>>,
+}
+
+/// One established usage and the physical declaration its resolver selected.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticUsage<'a> {
+    /// Parent occurrence and source unit.
+    pub binding: &'a rift_core::DeclarationBinding,
+    /// Byte range of the target token in the source.
+    pub range: rift_syntax::ByteRange,
+    /// Exact captured source digest.
+    pub digest: rift_core::FileDigest,
+    /// Role the resolver established at the source token.
+    pub role: rift_core::ReferenceRole,
+    /// Target declaration address when it was established by the resolver.
+    pub target_facet: Option<&'a rift_core::DeclarationBinding>,
+    /// Selected release when an admitted publication named the target.
+    pub target_revision: Option<&'a rift_protocol::revision::Revision>,
 }
 
 /// One build's captured semantics and documents not included in publication.
@@ -85,7 +104,8 @@ pub struct BuiltSemantics {
 #[must_use]
 pub struct PreparedSemantics {
     publications: Arc<PublicationSet>,
-    modules: std::collections::BTreeMap<rift_core::SourceUnitId, rift_core::SymbolId>,
+    modules:
+        std::collections::BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolFqdn>,
     revision: u64,
     previous_static: Option<Arc<StaticReplay>>,
     previous_usages: Option<Arc<crate::static_resolution::UsageOrder>>,
@@ -194,10 +214,11 @@ impl PreparedSemantics {
             syntax_provider,
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
-            outside_namespaces: std::collections::BTreeSet::new(),
+            external_occurrence_order: Vec::new(),
+            outside_modules: std::collections::BTreeSet::new(),
             captured_sources: captured::AdmittedSources::default(),
-            rust_namespace: None,
-            typescript_namespace: None,
+            rust_module_cache: None,
+            typescript_module_cache: None,
             definitions,
         };
         semantics.hold_static_resolution(static_resolution, self.previous_usages.as_ref());
@@ -209,28 +230,39 @@ impl PreparedSemantics {
     }
 }
 
-type ExternalTarget<'input> =
-    dyn Fn(&rift_core::ContributionReference) -> Option<rift_core::SymbolId> + 'input;
+type ExternalTarget<'input> = dyn Fn(&rift_core::ContributionReference) -> Option<rift_protocol::identity::SymbolFqdn>
+    + 'input;
 type StaticInputs<'call, 'source> = (
     &'call [StaticSource<'source>],
     &'call [StaticSource<'source>],
-    &'call crate::NamespaceInput<'source>,
+    &'call crate::ModulePlacementInput<'source>,
 );
 
 impl StaticResolution {
     fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let external = self
-            .external
-            .capacity()
-            .saturating_mul(std::mem::size_of::<
-                crate::static_resolution::ExternalOccurrence,
-            >())
-            .saturating_add(
-                self.external
-                    .iter()
-                    .map(|occurrence| occurrence.target.as_str().len())
-                    .fold(0, usize::saturating_add),
-            );
+        let external_inline = self.external.capacity().saturating_mul(std::mem::size_of::<
+            crate::static_resolution::ExternalOccurrence,
+        >());
+        let (external, tracker) = self.external.iter().fold(
+            (external_inline, tracker),
+            |(bytes, tracker), occurrence| {
+                let (facet, tracker) = get_size2::GetSize::get_heap_size_with_tracker(
+                    &occurrence.target_binding,
+                    tracker,
+                );
+                let (revision, tracker) = get_size2::GetSize::get_heap_size_with_tracker(
+                    &occurrence.target_revision,
+                    tracker,
+                );
+                (
+                    bytes
+                        .saturating_add(occurrence.target.as_str().len())
+                        .saturating_add(facet)
+                        .saturating_add(revision),
+                    tracker,
+                )
+            },
+        );
         let (rows, tracker) = self
             .occurrences
             .retained_size(tracker, StaticOccurrence::retained_heap);
@@ -239,12 +271,17 @@ impl StaticResolution {
                 let (language, tracker) =
                     get_size2::GetSize::get_heap_size_with_tracker(&coverage.language, tracker);
                 (
-                    language.saturating_add(
-                        coverage
-                            .unresolved
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<rift_syntax::ByteRange>()),
-                    ),
+                    language
+                        .saturating_add(
+                            coverage
+                                .unresolved
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<rift_syntax::ByteRange>()),
+                        )
+                        .saturating_add(rift_protocol::btree_material_bytes::<
+                            rift_protocol::read::EdgeKind,
+                            u64,
+                        >(coverage.omitted.len())),
                     tracker,
                 )
             });
@@ -616,8 +653,16 @@ impl WorkspaceSemantics {
     /// A Rust binary, example, integration test, benchmark, or build script, and the
     /// modules it declares, sits outside every library namespace.
     #[must_use]
-    pub fn outside_namespaces(&self, unit: &rift_core::SourceUnitId) -> bool {
-        self.outside_namespaces.contains(unit)
+    pub fn outside_modules(&self, unit: &rift_core::SourceUnitId) -> bool {
+        self.outside_modules.contains(unit)
+    }
+
+    pub(crate) fn bind_package_release(
+        &mut self,
+        revision: &rift_protocol::revision::Revision,
+        targets: &std::collections::BTreeSet<&rift_protocol::identity::SymbolFqdn>,
+    ) {
+        self.edges.bind_package_release(revision, targets);
     }
 
     /// Returns the symbol reference adjacency built from this revision's graph.
@@ -646,6 +691,9 @@ impl WorkspaceSemantics {
             operation = "analysis.static_usage_index",
             { crate::static_resolution::UsageOrder::build(&resolution.occurrences, previous) }
         );
+        self.external_occurrence_order = (0..resolution.external.len()).collect();
+        self.external_occurrence_order
+            .sort_unstable_by_key(|&index| (&resolution.external[index].target, index));
         self.static_resolution = resolution;
     }
 
@@ -654,6 +702,7 @@ impl WorkspaceSemantics {
     pub(crate) fn defer_static_resolution(&mut self, sources: &[StaticSource<'_>]) {
         self.static_resolution = crate::static_resolution::deferred(sources);
         self.static_occurrence_order = Arc::default();
+        self.external_occurrence_order = Vec::new();
     }
 
     pub(crate) fn static_occurrences(&self) -> impl Iterator<Item = &StaticOccurrence> {
@@ -666,7 +715,7 @@ impl WorkspaceSemantics {
     /// Resolved occurrences for one canonical target in this captured publication.
     pub fn static_usages(
         &self,
-        target: &rift_core::SymbolId,
+        target: &rift_protocol::identity::SymbolFqdn,
     ) -> impl Iterator<
         Item = (
             &rift_core::DeclarationBinding,
@@ -675,16 +724,47 @@ impl WorkspaceSemantics {
             rift_core::ReferenceRole,
         ),
     > {
-        self.static_occurrence_order
+        self.static_usage_evidence(target)
+            .map(|usage| (usage.binding, usage.range, usage.digest, usage.role))
+    }
+
+    /// Resolved physical usages, including each exact target coordinate the resolver selected.
+    pub fn static_usage_evidence(
+        &self,
+        target: &rift_protocol::identity::SymbolFqdn,
+    ) -> impl Iterator<Item = StaticUsage<'_>> {
+        let declared = self
+            .static_occurrence_order
             .for_target(&self.static_resolution.occurrences, target)
-            .map(|occurrence| {
-                (
-                    &occurrence.binding,
-                    occurrence.callee_range,
-                    occurrence.source_digest,
-                    occurrence.role,
-                )
-            })
+            .map(|occurrence| StaticUsage {
+                binding: &occurrence.binding,
+                range: occurrence.callee_range,
+                digest: occurrence.source_digest,
+                role: occurrence.role,
+                target_facet: occurrence.target_binding.as_ref(),
+                target_revision: None,
+            });
+        let external = &self.static_resolution.external;
+        let start = self
+            .external_occurrence_order
+            .partition_point(|index| external[*index].target < *target);
+        let end = self
+            .external_occurrence_order
+            .partition_point(|index| external[*index].target <= *target);
+        let external = self.external_occurrence_order[start..end]
+            .iter()
+            .map(|index| {
+                let occurrence = &external[*index];
+                StaticUsage {
+                    binding: &occurrence.binding,
+                    range: occurrence.callee_range,
+                    digest: occurrence.source_digest,
+                    role: occurrence.role,
+                    target_facet: occurrence.target_binding.as_ref(),
+                    target_revision: occurrence.target_revision.as_ref(),
+                }
+            });
+        declared.chain(external)
     }
 
     /// Sites the static pass left without a target, counted per edge kind. A site counts
@@ -695,6 +775,20 @@ impl WorkspaceSemantics {
         &self,
     ) -> &std::collections::BTreeMap<rift_protocol::read::EdgeKind, u64> {
         &self.static_resolution.omitted
+    }
+
+    /// Sites of one source unit the static pass left without a target, counted per edge
+    /// kind. Absent for a unit whose call coverage is unavailable.
+    #[must_use]
+    pub fn static_targets_omitted_in(
+        &self,
+        unit: &rift_core::SourceUnitId,
+    ) -> Option<&std::collections::BTreeMap<rift_protocol::read::EdgeKind, u64>> {
+        self.static_resolution
+            .edge_calls
+            .get(unit)
+            .filter(|coverage| !coverage.unavailable)
+            .map(|coverage| &coverage.omitted)
     }
 
     /// Number of captured sources that could not supply static evidence.
@@ -716,10 +810,11 @@ impl WorkspaceSemantics {
             syntax_provider,
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
-            outside_namespaces: std::collections::BTreeSet::new(),
+            external_occurrence_order: Vec::new(),
+            outside_modules: std::collections::BTreeSet::new(),
             captured_sources: captured::AdmittedSources::default(),
-            rust_namespace: None,
-            typescript_namespace: None,
+            rust_module_cache: None,
+            typescript_module_cache: None,
             definitions: None,
         }
     }
@@ -772,7 +867,10 @@ impl WorkspaceSemantics {
     /// Answers what [`Self::assembled`] followed by its portable facts and identity answers,
     /// without assembling the record's references, edges, and presentation.
     #[must_use]
-    pub fn readable_identity_at(&self, position: usize) -> Option<&rift_core::SymbolId> {
+    pub fn readable_identity_at(
+        &self,
+        position: usize,
+    ) -> Option<&rift_protocol::identity::SymbolFqdn> {
         let identity = self.graph.record_state(position)?.1?;
         self.graph
             .record_assembles_facts(position)
@@ -853,25 +951,25 @@ impl get_size2::GetSize for WorkspaceSemantics {
         bytes = bytes.saturating_add(field);
         tracker = next;
         let (field, next) =
-            get_size2::GetSize::get_heap_size_with_tracker(&self.outside_namespaces, tracker);
+            get_size2::GetSize::get_heap_size_with_tracker(&self.outside_modules, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
         let (captured, tracker) = self.captured_sources.retained_size(tracker);
         bytes = bytes.saturating_add(captured);
-        let (namespace, tracker) = match &self.rust_namespace {
+        let (namespace, tracker) = match &self.rust_module_cache {
             Some(namespace) => rift_protocol::retained_arc_material(
                 namespace,
                 tracker,
-                crate::analyzer::namespace::RustNamespaceCache::retained_size,
+                crate::analyzer::module::RustModuleCache::retained_size,
             ),
             None => (0, tracker),
         };
         bytes = bytes.saturating_add(namespace);
-        let (typescript, tracker) = match &self.typescript_namespace {
+        let (typescript, tracker) = match &self.typescript_module_cache {
             Some(namespace) => rift_protocol::retained_arc_material(
                 namespace,
                 tracker,
-                crate::analyzer::namespace::TypeScriptNamespaceCache::retained_size,
+                crate::analyzer::module::TypeScriptModuleCache::retained_size,
             ),
             None => (0, tracker),
         };
@@ -891,10 +989,15 @@ impl get_size2::GetSize for WorkspaceSemantics {
             tracker,
             crate::static_resolution::UsageOrder::retained_size,
         );
+        let external_ordering = self
+            .external_occurrence_order
+            .capacity()
+            .saturating_mul(std::mem::size_of::<usize>());
         (
             bytes
                 .saturating_add(static_resolution)
-                .saturating_add(ordering),
+                .saturating_add(ordering)
+                .saturating_add(external_ordering),
             tracker,
         )
     }
@@ -943,18 +1046,19 @@ mod tests {
     }
 
     #[test]
-    fn syntax_graph_assembles_existing_symbol_identity() {
+    fn syntax_graph_assembles_existing_symbol_fqdn() {
         let document = document();
-        let identity = rift_protocol::identity::SymbolIdentity::new(
-            rift_protocol::identity::SymbolOwner::Local,
-            document.language().clone(),
-            rift_protocol::identity::SymbolPath::declaration(
+        let identity = rift_protocol::identity::SymbolFqdn::new(
+            rift_protocol::identity::SymbolNamespace::Local,
+            document.language(),
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".to_owned()],
                 vec!["beacon".to_owned()],
             ),
         )
         .expect("canonical fixture identity");
-        let identity = rift_core::SymbolId::new(identity.wire_identity()).expect("fixture symbol");
+        let identity =
+            rift_protocol::identity::SymbolFqdn::parse(identity.as_str()).expect("fixture symbol");
         let placement = DocumentPlacement::project(&document)
             .expect("physical project placement")
             .with_identity_anchors(std::collections::BTreeMap::from([(
@@ -973,10 +1077,12 @@ mod tests {
         .expect("semantics")
         .semantics;
         let assembled = semantics
-            .assembled("rift://symbol/rust/src/lib.rs/beacon")
+            .assembled("rift://declaration/rust/src/lib.rs/beacon")
             .expect("assembled symbol");
         assert_eq!(
-            assembled.identity().map(rift_core::SymbolId::as_str),
+            assembled
+                .identity()
+                .map(rift_protocol::identity::SymbolFqdn::as_str),
             Some(identity.as_str())
         );
         assert_eq!(assembled.index_revision().get(), 7);

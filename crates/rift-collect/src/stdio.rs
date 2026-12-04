@@ -322,7 +322,7 @@ mod tests {
 
     fn fixture_source(filename: &str, text: &str) -> CollectionSource {
         let unit = SourceUnitId::parse(&format!("rift://source/project/{filename}")).expect("unit");
-        CollectionSource::new(unit, filename.into(), text.into()).expect("source")
+        CollectionSource::new(unit, None, None, filename.into(), text.into()).expect("source")
     }
 
     #[tokio::test]

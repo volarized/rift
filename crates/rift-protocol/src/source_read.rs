@@ -3,7 +3,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::read::{ExactKind, ReadWarning, SourceUnitId, SymbolId};
+use crate::identity::{ReleaseOrigin, SymbolNamespace};
+use crate::read::{ExactKind, ReadWarning, SourceUnitId, SourceUnitSpan, SymbolFqdn};
 use crate::revision::Revision;
 use crate::symbol_read::SymbolUnavailableReason;
 
@@ -27,13 +28,16 @@ pub enum PositionEncoding {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePosition {
-    /// Canonical physical source unit, independent of the logical symbol owner.
+    /// Canonical physical source unit, independent of the symbol namespace.
     pub unit: SourceUnitId,
     /// The release of the unit's package or runtime owner whose bytes hold the position, as
-    /// `rift://revision/cargo/crates.io/demo@1.0.0`. Present exactly when the unit has such an
+    /// `rift://revision/cargo/demo@1.0.0`. Present exactly when the unit has such an
     /// owner: a custom resolver's unit names no release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
+    /// Origin whose bytes contain this position. Required for a package release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ReleaseOrigin>,
     /// Zero-based source line.
     #[schemars(range(min = 0_u64, max = SOURCE_POSITION_MAX))]
     pub line: u64,
@@ -63,14 +67,18 @@ pub enum DeclarationPositionResult {
         /// Submitted position, unchanged.
         position: SourcePosition,
         /// Canonical logical object, including proved runtime or stub mappings.
-        #[serde(deserialize_with = "crate::symbol_read::deserialize_symbol_id")]
-        #[schemars(with = "crate::identity::SymbolIdentity")]
-        id: SymbolId,
+        fqdn: SymbolFqdn,
         /// Declaration kind in the provider's vocabulary.
         kind: ExactKind,
-        /// The release of the declaration's owner that `id` answers in. It differs from
+        /// The release of the declaration's owner that `fqdn` answers in. It differs from
         /// the position's release when a proved stub mapping names a runtime declaration.
         revision: Revision,
+        /// The exact source span of the declaration established at this position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_facet: Option<Box<SourceUnitSpan>>,
+        /// The origin selected for the logical declaration's package release.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ReleaseOrigin>,
     },
     /// The complete facts of the position's release hold no declaration at this position.
     Missing {
@@ -104,10 +112,15 @@ impl SourcePosition {
     #[must_use]
     pub fn is_valid(&self) -> bool {
         let released = crate::identity::parse_source_unit_identity(self.unit.as_str()).is_ok_and(
-            |(owner, _)| match (owner, &self.revision) {
-                (Some(owner), Some(revision)) => revision.answers_for(&owner),
-                (None, None) => true,
-                (Some(_), None) | (None, Some(_)) => false,
+            |(owner, _)| match (owner, &self.revision, &self.origin) {
+                (Some(owner @ SymbolNamespace::Package { .. }), Some(revision), Some(origin)) => {
+                    revision.answers_for(&owner) && origin.is_valid()
+                }
+                (Some(owner @ SymbolNamespace::Runtime { .. }), Some(revision), None) => {
+                    revision.answers_for(&owner)
+                }
+                (None, None, None) => true,
+                _ => false,
             },
         );
         released && self.line <= SOURCE_POSITION_MAX && self.character <= SOURCE_POSITION_MAX
@@ -123,7 +136,13 @@ impl FindDeclarationsParams {
             && self.positions.len() <= SOURCE_POSITIONS_MAX
             && self.positions.iter().all(|position| {
                 position.is_valid()
-                    && seen.insert((position.unit.as_str(), position.line, position.character))
+                    && seen.insert((
+                        position.unit.as_str(),
+                        position.revision.as_ref(),
+                        position.origin.as_ref(),
+                        position.line,
+                        position.character,
+                    ))
             })
     }
 }
@@ -155,10 +174,27 @@ impl FindDeclarationsResult {
                 result.position() == position
                     && match result {
                         DeclarationPositionResult::Found {
-                            id, kind, revision, ..
+                            fqdn: id,
+                            kind,
+                            revision,
+                            origin,
+                            target_facet,
+                            ..
                         } => {
-                            crate::identity::SymbolIdentity::parse(id.as_str())
-                                .is_ok_and(|identity| revision.answers_for_symbol(&identity, None))
+                            let package_origin = if id.namespace().is_package() {
+                                origin.as_ref().is_some_and(ReleaseOrigin::is_valid)
+                                    && (position.revision.as_ref() != Some(revision)
+                                        || position.origin == *origin)
+                            } else {
+                                origin.is_none()
+                            };
+                            revision.answers_for_symbol(id)
+                                && crate::edge_projection::valid_target_evidence(
+                                    id,
+                                    target_facet.as_deref(),
+                                    None,
+                                )
+                                && package_origin
                                 && ExactKind::try_from(kind.0.clone()).is_ok()
                         }
                         _ => true,

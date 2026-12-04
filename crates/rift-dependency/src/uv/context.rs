@@ -81,7 +81,12 @@ pub(super) fn uv_context(
         let directory = manifest_directory_path(request.root, manifest);
         let observed = read_static_file(&directory, UV_MANIFEST_FILE_NAME, inputs);
         match observed.and_then(|bytes| parse_manifest(&bytes)) {
-            Ok(document) => parsed.push((directory, document)),
+            Ok(document) => {
+                if let Some(name) = document.name() {
+                    answer.declare_package_namespace(PYPI_MANAGER, &normalized_name(name));
+                }
+                parsed.push((directory, document));
+            }
             Err(failure) => report(&mut answer, manifest, &failure),
         }
     }

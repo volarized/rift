@@ -3,7 +3,7 @@ use std::fmt;
 use rift_error::RiftError;
 use serde::{Deserialize, Serialize};
 
-use super::{SymbolIdentityViolation, valid_registry};
+use super::{SymbolFqdnViolation, valid_registry};
 
 pub(super) const REGISTRY_BYTES_MAX: usize = 4_096;
 
@@ -42,10 +42,10 @@ impl Registry {
 
     pub(super) fn validate(value: &str) -> Result<(), RiftError> {
         if value.is_empty() || value.len() > REGISTRY_BYTES_MAX {
-            return Err(SymbolIdentityViolation::Length.into());
+            return Err(SymbolFqdnViolation::Length.into());
         }
         if !valid_registry(value) {
-            return Err(SymbolIdentityViolation::Owner.into());
+            return Err(SymbolFqdnViolation::Namespace.into());
         }
         Ok(())
     }

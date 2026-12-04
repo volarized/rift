@@ -82,10 +82,10 @@ error_namespace! {
     }
 
     read_symbol_not_found {
-        message = "requested symbol has no declaration in the index: {id}",
-        action = "search first, then retry with an identity that answer returned",
+        message = "requested symbol has no declaration in the index: {fqdn}",
+        action = "search first, then retry with an FQDN that answer returned",
         fields = {
-            id: required(string),
+            fqdn: required(string),
         },
     }
 

@@ -29,8 +29,8 @@ fn test_python_property_written_in_the_initializer_keeps_its_overrides() {
     );
     assert!(
         observed.contains(&(
-            "rift://symbol/local/python/main#Child/retries".to_owned(),
-            "rift://symbol/local/python/main#Base/retries".to_owned()
+            "rift://symbol/local/~/python/main#Child/retries".to_owned(),
+            "rift://symbol/local/~/python/main#Base/retries".to_owned()
         )),
         "{observed:?}"
     );
@@ -45,7 +45,7 @@ fn test_python_instance_attributes_without_a_property_do_not_override() {
 }
 
 fn overridden(source: &str) -> Vec<(String, String)> {
-    let prefix = "rift://symbol/local/python/main#";
+    let prefix = "rift://symbol/local/~/python/main#";
     overrides(source)
         .into_iter()
         .map(|(from, to)| {
@@ -96,8 +96,8 @@ fn test_python_properties_with_setters_supply_receivers() {
     assert_eq!(
         callers,
         [
-            "rift://symbol/local/python/main#Owner/use",
-            "rift://symbol/local/python/main#use"
+            "rift://symbol/local/~/python/main#Owner/use",
+            "rift://symbol/local/~/python/main#use"
         ]
     );
 }
@@ -166,7 +166,7 @@ fn test_python_attributes_assigned_two_classes_supply_no_receiver() {
             .collect::<Vec<_>>();
         assert_eq!(
             targets,
-            vec!["rift://symbol/local/python/main#Item/read"; expected],
+            vec!["rift://symbol/local/~/python/main#Item/read"; expected],
             "{body}"
         );
     }
@@ -180,11 +180,11 @@ fn test_python_super_reads_no_instance_attribute() {
         .filter(|edge| {
             edge.edge_from
                 .as_ref()
-                .is_some_and(|from| from.as_str() == "rift://symbol/local/python/main#Child/use")
+                .is_some_and(|from| from.as_str() == "rift://symbol/local/~/python/main#Child/use")
         })
         .map(target)
         .collect::<Vec<_>>();
-    assert_eq!(targets, ["rift://symbol/local/python/main#Base/close"]);
+    assert_eq!(targets, ["rift://symbol/local/~/python/main#Base/close"]);
 }
 
 #[test]

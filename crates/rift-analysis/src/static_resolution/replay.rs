@@ -24,7 +24,7 @@ use rift_protocol::read::EdgeKind;
 use rift_provider::{NormalizedGraph, NormalizedTarget, PublicationSet};
 use rift_syntax::{ByteRange, DocumentPlacement, StaticCall, SyntaxFacts, SyntaxLimits};
 
-use crate::{NamespaceInput, RustTarget};
+use crate::{ModulePlacementInput, RustTarget};
 
 use super::javascript::{AssignedMemberSite, ModuleContext};
 use super::javascript_parameters::ParameterReads;
@@ -325,8 +325,8 @@ struct RustContext {
 }
 
 impl RustContext {
-    fn captured(namespace: &NamespaceInput<'_>) -> Option<Self> {
-        let owner = namespace.owner().local_scope().ok()?;
+    fn captured(namespace: &ModulePlacementInput<'_>) -> Option<Self> {
+        let owner = namespace.namespace().local_scope().ok()?;
         let manifests = namespace
             .files()
             .iter()
@@ -978,7 +978,7 @@ impl<'index, 'source> Replay<'index, 'source> {
     #[rift_tracing::timed("analysis.static_replay_setup", component = "analysis")]
     pub(super) fn new(
         index: &'index Index<'source>,
-        namespace: &NamespaceInput<'_>,
+        namespace: &ModulePlacementInput<'_>,
         no_shared_sources: bool,
         previous: Option<&'index StaticReplay>,
         artifacts: Option<&'index StaticReplaySource<'index>>,
@@ -1741,7 +1741,7 @@ impl StaticReplay {
     pub(super) fn rust_tables_for(
         &self,
         files: &BTreeMap<&str, File<'_>>,
-        namespace: &NamespaceInput<'_>,
+        namespace: &ModulePlacementInput<'_>,
     ) -> Option<PreparedRust<'_>> {
         let imports = self.rust_tables.imports.as_ref();
         let member_types = self.rust_tables.member_types.as_ref();
@@ -1792,7 +1792,7 @@ impl StaticReplay {
         &self,
         graph: &NormalizedGraph,
         files: &BTreeMap<&str, File<'_>>,
-        namespace: &NamespaceInput<'_>,
+        namespace: &ModulePlacementInput<'_>,
     ) -> Option<usize> {
         let used = self.rust_namespace_used?;
         self.rust_late.as_ref()?;
@@ -2189,6 +2189,7 @@ struct Primary {
     source_digest: FileDigest,
     occurrences: Occurrences,
     external: Vec<ExternalOccurrence>,
+    external_references: Option<Vec<rift_syntax::StaticReference>>,
     lexical_alias_candidates: Option<Vec<StaticCall>>,
     assigned_members: Option<Vec<AssignedMemberSite>>,
     namespace_type_sites: Option<Vec<ByteRange>>,
@@ -2272,6 +2273,8 @@ impl Primary {
             source_digest,
             occurrences,
             external: resolution.external.clone(),
+            external_references: one_unit(&resolution.external_references, file.document.path)
+                .ok()?,
             lexical_alias_candidates: one_unit(
                 &resolution.javascript_lexical_alias_candidates,
                 unit,
@@ -2306,9 +2309,15 @@ impl Primary {
             && self.external.iter().all(|external| {
                 let span = external.binding.range();
                 external.binding.unit() == unit
+                    && external.source_digest == self.source_digest
                     && codec::valid_range(source, span.start(), span.end())
                     && range(&external.callee_range)
             })
+            && self
+                .external_references
+                .iter()
+                .flatten()
+                .all(|reference| range(&reference.target))
             && self.lexical_alias_candidates.iter().flatten().all(call)
             && self.extern_candidates.iter().flatten().all(call)
             && self
@@ -2366,6 +2375,11 @@ impl Primary {
         }
         resolution.external.extend_from_slice(&self.external);
         append_unit(
+            &mut resolution.external_references,
+            file.document.path,
+            self.external_references.as_ref(),
+        );
+        append_unit(
             &mut resolution.javascript_lexical_alias_candidates,
             unit,
             self.lexical_alias_candidates.as_ref(),
@@ -2396,12 +2410,13 @@ impl Primary {
             self.unresolved_sites,
             over_share,
         );
-        if let Some((coverage, held)) = resolution
-            .edge_calls
-            .get_mut(unit)
-            .zip(self.edge_calls.as_ref())
-        {
-            coverage.unresolved.extend_from_slice(&held.unresolved);
+        if let Some(coverage) = resolution.edge_calls.get_mut(unit) {
+            if let Some(held) = &self.edge_calls {
+                coverage.unresolved.extend_from_slice(&held.unresolved);
+            }
+            for (&kind, &count) in &self.omitted {
+                coverage.add_omission(kind, count);
+            }
             coverage.unavailable |= over_share;
         }
         self.deferred.clone().map(Deferred::replay)
@@ -2410,10 +2425,7 @@ impl Primary {
 
 /// A primary projection names only the current unit. A pass creating another unit is
 /// resolved normally, preserving that unit's participation in the ordered joins.
-fn one_unit<V: Clone>(
-    values: &BTreeMap<SourceUnitId, V>,
-    unit: &SourceUnitId,
-) -> Result<Option<V>, ()> {
+fn one_unit<K: Ord, V: Clone>(values: &BTreeMap<K, V>, unit: &K) -> Result<Option<V>, ()> {
     match values.len() {
         0 => Ok(None),
         1 => values.get(unit).cloned().map(Some).ok_or(()),
@@ -2421,11 +2433,7 @@ fn one_unit<V: Clone>(
     }
 }
 
-fn append_unit<V: Clone>(
-    map: &mut BTreeMap<SourceUnitId, V>,
-    unit: &SourceUnitId,
-    value: Option<&V>,
-) {
+fn append_unit<K: Clone + Ord, V: Clone>(map: &mut BTreeMap<K, V>, unit: &K, value: Option<&V>) {
     if let Some(value) = value {
         map.insert(unit.clone(), value.clone());
     }

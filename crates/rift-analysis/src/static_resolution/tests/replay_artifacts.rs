@@ -98,23 +98,23 @@ fn dependency_and_assigned_member_rows_restore_after_restart() {
             .external
             .iter()
             .any(|occurrence| occurrence.target.as_str()
-                == "rift://symbol/npm/zod/typescript/zod#z/string"),
+                == "rift://symbol/npm/zod/~/typescript/zod#z/string"),
         "{:?}",
         initial.external
     );
     assert_eq!(restored_rows(&artifacts), SOURCES.len());
 
-    // A stored dependency target that is no symbol identity refuses only its own row.
+    // A stored dependency target that is no symbol FQDN refuses only its own row.
     let main = ProjectPath::new("main.ts").expect("fixture path");
     let text = String::from_utf8(artifacts[&main].to_vec()).expect("textual row");
-    assert!(text.contains("rift://symbol/npm/zod/typescript/zod#z/string"));
+    assert!(text.contains("rift://symbol/npm/zod/~/typescript/zod#z/string"));
     let mut damaged = artifacts.clone();
     damaged.insert(
         main,
         Arc::from(
             text.replace(
-                "rift://symbol/npm/zod/typescript/zod#z/string",
-                "rift://symbol/npm/zod/typescript/zod#",
+                "rift://symbol/npm/zod/~/typescript/zod#z/string",
+                "rift://symbol/npm/zod/~/typescript/zod#",
             )
             .into_bytes(),
         ),

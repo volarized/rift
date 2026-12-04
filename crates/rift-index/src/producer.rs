@@ -16,7 +16,7 @@ use rift_protocol::producer::{
     FactCoverage, FactKind, FactProducer, PRODUCER_FACTS_FORMAT_REVISION, ProducerEdge,
     ProducerFacts, ProducerOccurrence,
 };
-use rift_protocol::read::{SourceUnitId, SourceUnitSpan, SymbolId};
+use rift_protocol::read::{SourceUnitId, SourceUnitSpan, SymbolFqdn};
 use rift_syntax::{ByteRange, SyntaxDocument, SyntaxLimits, SyntaxMatch, SyntaxSource};
 
 use crate::located_syntax_element::{LocatedSyntax, SyntaxAddress};
@@ -33,18 +33,17 @@ pub const PRODUCER_FACTS_MAX: u32 = PACKAGE_SYMBOLS_CEILING;
 struct ParsedUnit<'publication> {
     source: &'publication str,
     document: Option<SyntaxDocument>,
-    declarations: Vec<Option<(rift_core::SymbolId, usize)>>,
+    declarations: Vec<Option<SymbolFqdn>>,
 }
 
 /// Resolves byte ranges inside a publication's source units to syntax element addresses.
 ///
-/// A declaration's address is its symbol and its ordinal among that symbol's declarations in
-/// publication order, the order a symbol read lists them. Each unit is parsed once, under
-/// `limits`, the first time a range names it.
+/// A facet is identified by its unit and byte range within this publication's revision.
+/// Each unit is parsed once, under `limits`, the first time a range names it.
 pub struct PublicationSyntax<'publication> {
     publication: &'publication PackagePublication,
     limits: SyntaxLimits,
-    addresses: BTreeMap<(&'publication str, u64, u64), (&'publication SymbolId, usize)>,
+    addresses: BTreeMap<(&'publication str, u64, u64), &'publication SymbolFqdn>,
     parsed: BTreeMap<SourceUnitId, ParsedUnit<'publication>>,
 }
 
@@ -61,19 +60,16 @@ impl<'publication> PublicationSyntax<'publication> {
     /// Prepares resolution over `publication`'s units, parsed under `limits`.
     #[must_use]
     pub fn new(publication: &'publication PackagePublication, limits: SyntaxLimits) -> Self {
-        let mut ordinals = BTreeMap::<&SymbolId, usize>::new();
         let mut addresses = BTreeMap::new();
         for declaration in &publication.declarations {
-            let ordinal = ordinals.entry(&declaration.symbol).or_default();
             addresses.insert(
                 (
                     declaration.unit.0.as_str(),
                     declaration.range.start,
                     declaration.range.end,
                 ),
-                (&declaration.symbol, *ordinal),
+                &declaration.symbol,
             );
-            *ordinal += 1;
         }
         Self {
             publication,
@@ -143,7 +139,6 @@ impl<'publication> PublicationSyntax<'publication> {
         let declarations = document
             .as_ref()
             .map(|document| self.declarations_of(unit, document))
-            .transpose()?
             .unwrap_or_default();
         Ok(ParsedUnit {
             source: &record.source,
@@ -158,7 +153,7 @@ impl<'publication> PublicationSyntax<'publication> {
         &self,
         unit: &SourceUnitId,
         document: &SyntaxDocument,
-    ) -> Result<Vec<Option<(rift_core::SymbolId, usize)>>, RiftError> {
+    ) -> Vec<Option<SymbolFqdn>> {
         document
             .symbols()
             .iter()
@@ -168,12 +163,7 @@ impl<'publication> PublicationSyntax<'publication> {
                     symbol.item_range.start,
                     symbol.item_range.end,
                 );
-                self.addresses
-                    .get(&key)
-                    .map(|(identity, ordinal)| {
-                        rift_core::SymbolId::new(identity.as_str()).map(|id| (id, *ordinal))
-                    })
-                    .transpose()
+                self.addresses.get(&key).map(|identity| (*identity).clone())
             })
             .collect()
     }
@@ -233,22 +223,9 @@ pub fn accept_producer_facts(
     edges.sort_by(StoredEdge::stored_order);
     publication.edges = merge_edges(std::mem::take(&mut publication.edges), edges);
     publication.occurrences.extend(occurrences);
-    publication.occurrences.sort_by(|left, right| {
-        (
-            &left.unit,
-            left.range.start,
-            left.range.end,
-            &left.symbol,
-            &left.producer,
-        )
-            .cmp(&(
-                &right.unit,
-                right.range.start,
-                right.range.end,
-                &right.symbol,
-                &right.producer,
-            ))
-    });
+    publication
+        .occurrences
+        .sort_by(PackageOccurrence::stored_order);
     publication.coverage[coverage]
         .facts
         .extend(kinds.into_iter().map(|kind| FactCoverage {
@@ -327,14 +304,16 @@ fn resolve_edge(
         (
             None,
             Some(LocatedSyntax {
-                address: SyntaxAddress::Declaration { symbol, .. },
+                address: SyntaxAddress::Facet { symbol, .. },
                 ..
             }),
-        ) => SymbolId(symbol.as_str().to_owned()),
+        ) => SymbolFqdn::parse(symbol.as_str()).expect("canonical symbol FQDN"),
         (None, Some(_)) => return Err(invalid("edges.occurrence", "outside_declaration")),
         (None, None) => return Err(invalid("edges.from", "missing")),
     };
     Ok(StoredEdge {
+        target_facet: None,
+        target_revision: None,
         from,
         kind,
         kinds,
@@ -361,6 +340,8 @@ fn resolve_occurrence(
     let span = SourceUnitSpan { unit, range };
     syntax_elements.syntax_element_at(&span.unit, byte_range(&span), SyntaxMatch::Enclosing)?;
     Ok(PackageOccurrence {
+        target_facet: None,
+        target_revision: None,
         symbol,
         unit: span.unit,
         range: span.range,

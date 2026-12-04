@@ -5,7 +5,9 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::Arc;
 
-use rift_core::{DeclarationBinding, FileDigest, ProviderId, SourceRange, SourceUnitId};
+use rift_core::{
+    DeclarationBinding, FileDigest, ProviderId, ReleaseOrigin, Revision, SourceRange, SourceUnitId,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -189,6 +191,8 @@ pub struct Batch {
 #[derive(Debug)]
 pub struct CollectionSource {
     unit: SourceUnitId,
+    release: Option<Revision>,
+    origin: Option<ReleaseOrigin>,
     filename: String,
     text: Arc<str>,
     digest: FileDigest,
@@ -197,16 +201,31 @@ pub struct CollectionSource {
 }
 
 impl CollectionSource {
-    /// Admits source bytes and a parser filename independent of the source identity.
+    /// Admits source bytes with their parser filename and selected release.
     ///
     /// # Errors
-    ///
-    /// Returns an input error for an empty or oversized filename or oversized source.
+    /// Returns an input error for an invalid release coordinate, origin, filename or source length.
     pub fn new(
         unit: SourceUnitId,
+        release: Option<Revision>,
+        origin: Option<ReleaseOrigin>,
         filename: String,
         text: Arc<str>,
     ) -> Result<Self, CollectionError> {
+        let selected = match (unit.source_owner(), &release, &origin) {
+            (Some(namespace), Some(release), origin) => {
+                release.answers_for(namespace)
+                    && namespace.is_package() == origin.is_some()
+                    && origin.as_ref().is_none_or(ReleaseOrigin::is_valid)
+            }
+            (None, None, None) => true,
+            _ => false,
+        };
+        if !selected {
+            return Err(CollectionError::Input(
+                "source has an invalid release selection".into(),
+            ));
+        }
         if text.len() > SOURCE_BYTES_MAX || filename.is_empty() || filename.len() > 1_000 {
             return Err(CollectionError::Input(
                 "source exceeds its byte or filename bound".into(),
@@ -214,7 +233,8 @@ impl CollectionSource {
         }
         let digest = FileDigest::of(text.as_bytes());
         let mut key = digest.as_bytes().to_vec();
-        key.extend_from_slice(filename.as_bytes());
+        serde_json::to_writer(&mut key, &(&filename, &release, &origin))
+            .map_err(|error| CollectionError::Input(error.to_string()))?;
         let revision = FileDigest::of(&key);
         let mut sha256 = String::with_capacity(64);
         for byte in digest.as_bytes() {
@@ -222,6 +242,8 @@ impl CollectionSource {
         }
         Ok(Self {
             unit,
+            release,
+            origin,
             filename,
             text,
             digest,
@@ -234,6 +256,18 @@ impl CollectionSource {
     #[must_use]
     pub const fn unit(&self) -> &SourceUnitId {
         &self.unit
+    }
+
+    /// Release selected to collect this package or runtime source.
+    #[must_use]
+    pub const fn release(&self) -> Option<&Revision> {
+        self.release.as_ref()
+    }
+
+    /// Origin selected to collect this released package source.
+    #[must_use]
+    pub const fn origin(&self) -> Option<&ReleaseOrigin> {
+        self.origin.as_ref()
     }
 
     /// Admitted filename used by the producer's parser.
@@ -272,7 +306,7 @@ impl CollectionSource {
         ))
     }
 
-    /// Digest of the bytes and parser filename that govern collection reuse.
+    /// Digest of the bytes, parser filename, release and origin that govern collection reuse.
     #[must_use]
     pub const fn revision(&self) -> FileDigest {
         self.revision

@@ -49,6 +49,8 @@ impl Fixture {
         std::fs::write(self.root.path().join(name), text)?;
         self.inventory.insert(CollectionSource::new(
             unit.clone(),
+            None,
+            None,
             name.to_owned(),
             text.into(),
         )?)?;

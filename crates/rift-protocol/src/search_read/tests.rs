@@ -23,7 +23,7 @@ fn search_selection_failures_preserve_existing_typed_causes() {
         };
         let value = serde_json::to_value(&result).expect("failure JSON");
         assert_eq!(value["outcome"], "unavailable");
-        assert!(value.get("id").is_none());
+        assert!(value.get("fqdn").is_none());
         assert!(value.get("warnings").is_none());
         assert_eq!(
             serde_json::from_value::<SearchUnavailable>(value).expect("failure decode"),
@@ -38,7 +38,7 @@ fn search_unavailability_does_not_accept_service_errors_or_exact_selectors() {
         json!({"type":"about:blank","title":"Unavailable","status":503,"detail":"read failed"}),
         json!({"outcome":"missing","reason":"view_expired"}),
         json!({"outcome":"unavailable","reason":"unknown"}),
-        json!({"outcome":"unavailable","reason":"view_context","id":"rift://symbol/local/rust/app/run"}),
+        json!({"outcome":"unavailable","reason":"view_context","fqdn":"rift://symbol/local/~/rust/app/run"}),
     ] {
         assert!(serde_json::from_value::<SearchUnavailable>(value).is_err());
     }

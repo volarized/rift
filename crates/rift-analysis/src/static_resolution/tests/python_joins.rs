@@ -28,12 +28,12 @@ fn test_python_rebound_locals_keep_an_agreed_receiver_class() {
         observed,
         [
             (
-                "rift://symbol/local/python/main#loop".to_owned(),
-                "rift://symbol/local/python/main#Item/leaf".to_owned()
+                "rift://symbol/local/~/python/main#loop".to_owned(),
+                "rift://symbol/local/~/python/main#Item/leaf".to_owned()
             ),
             (
-                "rift://symbol/local/python/main#branch".to_owned(),
-                "rift://symbol/local/python/main#Item/leaf".to_owned()
+                "rift://symbol/local/~/python/main#branch".to_owned(),
+                "rift://symbol/local/~/python/main#Item/leaf".to_owned()
             ),
         ]
     );
@@ -60,12 +60,12 @@ fn test_python_class_object_values_construct_their_class() {
         observed,
         [
             (
-                "rift://symbol/local/python/main#build".to_owned(),
-                "rift://symbol/local/python/main#Item/leaf".to_owned()
+                "rift://symbol/local/~/python/main#build".to_owned(),
+                "rift://symbol/local/~/python/main#Item/leaf".to_owned()
             ),
             (
-                "rift://symbol/local/python/main#direct".to_owned(),
-                "rift://symbol/local/python/main#Item/leaf".to_owned()
+                "rift://symbol/local/~/python/main#direct".to_owned(),
+                "rift://symbol/local/~/python/main#Item/leaf".to_owned()
             ),
         ]
     );
@@ -90,8 +90,8 @@ fn test_python_reads_before_a_later_rebinding_keep_their_receiver() {
     assert_eq!(
         observed,
         [(
-            "rift://symbol/local/python/main#use".to_owned(),
-            "rift://symbol/local/python/main#Item/leaf".to_owned()
+            "rift://symbol/local/~/python/main#use".to_owned(),
+            "rift://symbol/local/~/python/main#Item/leaf".to_owned()
         )]
     );
 }
@@ -119,16 +119,16 @@ fn test_python_non_none_guards_keep_a_single_conditional_receiver_class() {
         observed,
         [
             (
-                "rift://symbol/local/python/main#module_read".to_owned(),
-                "rift://symbol/local/python/main#Item/leaf".to_owned(),
+                "rift://symbol/local/~/python/main#module_read".to_owned(),
+                "rift://symbol/local/~/python/main#Item/leaf".to_owned(),
             ),
             (
-                "rift://symbol/local/python/main#local_read".to_owned(),
-                "rift://symbol/local/python/main#Item/leaf".to_owned(),
+                "rift://symbol/local/~/python/main#local_read".to_owned(),
+                "rift://symbol/local/~/python/main#Item/leaf".to_owned(),
             ),
             (
-                "rift://symbol/local/python/main#chained".to_owned(),
-                "rift://symbol/local/python/main#Item/leaf".to_owned(),
+                "rift://symbol/local/~/python/main#chained".to_owned(),
+                "rift://symbol/local/~/python/main#Item/leaf".to_owned(),
             ),
         ]
     );
@@ -178,8 +178,8 @@ fn test_python_receivers_resolve_before_a_later_none_reset() {
         "def read(flag):\n    first: Item | None = None\n    second: Item | None = None\n    if flag:\n        first = Item()\n        second = Item()\n        try:\n            first.leaf()\n            second.leaf()\n        except OSError:\n            first = second = None\n",
     );
     let expected = (
-        "rift://symbol/local/python/main#read".to_owned(),
-        "rift://symbol/local/python/main#Item/leaf".to_owned(),
+        "rift://symbol/local/~/python/main#read".to_owned(),
+        "rift://symbol/local/~/python/main#Item/leaf".to_owned(),
     );
     assert_eq!(observed, [expected.clone(), expected]);
 }

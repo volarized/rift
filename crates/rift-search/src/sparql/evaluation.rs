@@ -1,10 +1,12 @@
 //! Evaluation of one admitted query over one dataset, within its answer and time bounds.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use oxrdf::{Term, TermRef, Triple};
+use oxrdf::{BaseDirection, Term, TermRef, Triple};
 use rift_error::{RiftError, errors};
+use rift_protocol::query::{RdfDirection, RdfTerm, RdfTriple};
 use spareval::{
     CancellationToken, QueryEvaluationError, QueryEvaluator, QueryResults, QuerySolutionIter,
     QueryTripleIter,
@@ -53,7 +55,7 @@ impl std::fmt::Debug for QueryCancellation {
 /// One RDF term of an answer.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum GraphTerm {
-    /// An IRI, such as a symbol identity.
+    /// An IRI, such as a symbol FQDN.
     Iri(String),
     /// A blank node label, stable within one answer.
     BlankNode(String),
@@ -65,7 +67,11 @@ pub enum GraphTerm {
         datatype: String,
         /// The language tag, when present.
         language: Option<String>,
+        /// The base direction, when present.
+        direction: Option<RdfDirection>,
     },
+    /// An RDF 1.2 triple term.
+    Triple(Box<Triple>),
 }
 
 /// The rows of a `SELECT` answer, in evaluation order.
@@ -111,22 +117,13 @@ impl From<GraphAnswer> for rift_protocol::query::QueryAnswer {
             }
             GraphAnswer::Boolean(value) => Self::Boolean { value },
             GraphAnswer::Graph(graph) => Self::Graph {
-                triples: graph
-                    .into_iter()
-                    .map(|triple| rift_protocol::query::RdfTriple {
-                        subject: GraphTerm::from(&Term::from(triple.subject)).into(),
-                        predicate: rift_protocol::query::RdfTerm::Iri {
-                            value: triple.predicate.as_str().to_owned(),
-                        },
-                        object: GraphTerm::from(&triple.object).into(),
-                    })
-                    .collect(),
+                triples: graph.iter().map(wire_triple).collect(),
             },
         }
     }
 }
 
-impl From<GraphTerm> for rift_protocol::query::RdfTerm {
+impl From<GraphTerm> for RdfTerm {
     fn from(term: GraphTerm) -> Self {
         match term {
             GraphTerm::Iri(value) => Self::Iri { value },
@@ -138,11 +135,58 @@ impl From<GraphTerm> for rift_protocol::query::RdfTerm {
                 value,
                 datatype,
                 language,
+                direction,
             } => match language {
-                Some(language) => Self::LanguageLiteral { value, language },
+                Some(language) => Self::LanguageLiteral {
+                    value,
+                    language,
+                    direction,
+                },
                 None => Self::Literal { value, datatype },
             },
+            GraphTerm::Triple(triple) => Self::Triple {
+                value: Box::new(wire_triple(&triple)),
+            },
         }
+    }
+}
+
+fn wire_triple(triple: &Triple) -> RdfTriple {
+    RdfTriple {
+        subject: wire_term(triple.subject.as_ref().into()),
+        predicate: RdfTerm::Iri {
+            value: triple.predicate.as_str().to_owned(),
+        },
+        object: wire_term(triple.object.as_ref()),
+    }
+}
+
+fn wire_term(term: TermRef<'_>) -> RdfTerm {
+    match term {
+        TermRef::Triple(triple) => RdfTerm::Triple {
+            value: Box::new(wire_triple(triple)),
+        },
+        TermRef::NamedNode(iri) => RdfTerm::Iri {
+            value: iri.as_str().to_owned(),
+        },
+        TermRef::BlankNode(node) => RdfTerm::BlankNode {
+            value: node.as_str().to_owned(),
+            providers: BTreeSet::new(),
+        },
+        TermRef::Literal(literal) => GraphTerm::Literal {
+            value: literal.value().to_owned(),
+            datatype: literal.datatype().as_str().to_owned(),
+            language: literal.language().map(str::to_owned),
+            direction: literal.direction().map(rdf_direction),
+        }
+        .into(),
+    }
+}
+
+const fn rdf_direction(direction: BaseDirection) -> RdfDirection {
+    match direction {
+        BaseDirection::Ltr => RdfDirection::Ltr,
+        BaseDirection::Rtl => RdfDirection::Rtl,
     }
 }
 
@@ -418,20 +462,34 @@ impl From<&Term> for GraphTerm {
                 value: literal.value().to_owned(),
                 datatype: literal.datatype().as_str().to_owned(),
                 language: literal.language().map(str::to_owned),
+                direction: literal.direction().map(rdf_direction),
             },
+            Term::Triple(triple) => Self::Triple(triple.clone()),
         }
     }
 }
 
 /// Counts the text an RDF term carries, including a literal's datatype and language.
-fn term_bytes(term: TermRef<'_>) -> usize {
-    match term {
-        TermRef::NamedNode(iri) => iri.as_str().len(),
-        TermRef::BlankNode(syntax_element) => syntax_element.as_str().len(),
-        TermRef::Literal(literal) => literal
-            .value()
-            .len()
-            .saturating_add(literal.datatype().as_str().len())
-            .saturating_add(literal.language().map_or(0, str::len)),
+pub(super) fn term_bytes(mut term: TermRef<'_>) -> usize {
+    let mut bytes = 0_usize;
+    loop {
+        let terminal = match term {
+            TermRef::NamedNode(iri) => iri.as_str().len(),
+            TermRef::BlankNode(node) => node.as_str().len(),
+            TermRef::Literal(literal) => literal
+                .value()
+                .len()
+                .saturating_add(literal.datatype().as_str().len())
+                .saturating_add(literal.language().map_or(0, str::len))
+                .saturating_add(usize::from(literal.direction().is_some()) * 3),
+            TermRef::Triple(triple) => {
+                bytes = bytes
+                    .saturating_add(term_bytes(triple.subject.as_ref().into()))
+                    .saturating_add(triple.predicate.as_str().len());
+                term = triple.object.as_ref();
+                continue;
+            }
+        };
+        return bytes.saturating_add(terminal);
     }
 }

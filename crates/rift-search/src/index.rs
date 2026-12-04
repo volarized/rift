@@ -1829,13 +1829,13 @@ mod store_error_tests {
         let index = LexicalSearchIndex::attached(database, one_unit_limits());
         let documents = [
             symbol(
-                "rift://symbol/rust/a.rs/first",
+                "rift://declaration/rust/a.rs/first",
                 "a.rs",
                 "first",
                 "fn first() {}",
             )?,
             symbol(
-                "rift://symbol/rust/a.rs/second",
+                "rift://declaration/rust/a.rs/second",
                 "a.rs",
                 "second",
                 "fn second() {}",

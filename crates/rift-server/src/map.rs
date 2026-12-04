@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 
 use rift_core::ProjectPath as CoreProjectPath;
 use rift_core::SourceUnitId as CoreSourceUnitId;
-use rift_core::SymbolId as CoreSymbolId;
 use rift_core::{Contribution, ProviderId, SymbolRecord};
 use rift_dependency::DependencyContext;
 use rift_index::WorkspaceIndex;
@@ -17,7 +16,7 @@ use rift_protocol::map::{
     MAP_MODULE_EDGES_MAX, MAP_MODULES_MAX, MAP_PACKAGES_MAX, MapHub, MapLanguage, MapModule,
     MapModuleEdge, WorkspaceMap,
 };
-use rift_protocol::read::{Language, ProjectPath, SymbolId, SymbolKind, TreeRevision};
+use rift_protocol::read::{Language, ProjectPath, SymbolFqdn, SymbolKind, TreeRevision};
 use rift_provider::{NormalizedGraph, NormalizedTarget, SymbolAssembler};
 use rift_syntax::ShippedLanguage;
 
@@ -196,7 +195,7 @@ fn record_home_path<'a>(
 
 /// Every graph record that established an identity, keyed by it. Both rankings need this
 /// index, so it is built once and lent to each.
-fn records_by_identity(graph: &NormalizedGraph) -> BTreeMap<&CoreSymbolId, &SymbolRecord> {
+fn records_by_identity(graph: &NormalizedGraph) -> BTreeMap<&SymbolFqdn, &SymbolRecord> {
     graph
         .records()
         .iter()
@@ -226,7 +225,7 @@ fn owning_module(path: &CoreProjectPath) -> Option<ProjectPath> {
 fn module_edges(
     graph: &NormalizedGraph,
     unit_paths: &BTreeMap<CoreSourceUnitId, CoreProjectPath>,
-    records_by_identity: &BTreeMap<&CoreSymbolId, &SymbolRecord>,
+    records_by_identity: &BTreeMap<&SymbolFqdn, &SymbolRecord>,
 ) -> Vec<MapModuleEdge> {
     let mut counts: BTreeMap<(ProjectPath, ProjectPath), u64> = BTreeMap::new();
     for reference in graph.references() {
@@ -339,8 +338,8 @@ fn module_syntax_element(
 /// Symbols carrying the [`SymbolKind::Entrypoint`] facet, in identity order, capped at
 /// [`MAP_ENTRY_POINTS_MAX`]. The identity string files a symbol under its language then its
 /// declaring path, so sorting it orders entries by path within each language.
-fn entry_points(graph: &NormalizedGraph) -> Vec<SymbolId> {
-    let mut ids: Vec<SymbolId> = graph
+fn entry_points(graph: &NormalizedGraph) -> Vec<SymbolFqdn> {
+    let mut ids: Vec<SymbolFqdn> = graph
         .records()
         .iter()
         .filter_map(|record| {
@@ -351,7 +350,8 @@ fn entry_points(graph: &NormalizedGraph) -> Vec<SymbolId> {
                 .filter_map(|key| graph.contribution(key))
                 .filter_map(Contribution::facts)
                 .any(|facts| facts.symbol_kinds().contains(&SymbolKind::Entrypoint));
-            is_entrypoint.then(|| SymbolId(identity.as_str().to_owned()))
+            is_entrypoint
+                .then(|| SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN"))
         })
         .collect();
     ids.sort();
@@ -368,9 +368,9 @@ fn entry_points(graph: &NormalizedGraph) -> Vec<SymbolId> {
 /// candidate, bounded by the established records and reference graph the tally walks once.
 fn hubs(
     graph: &NormalizedGraph,
-    records_by_identity: &BTreeMap<&CoreSymbolId, &SymbolRecord>,
+    records_by_identity: &BTreeMap<&SymbolFqdn, &SymbolRecord>,
 ) -> Vec<MapHub> {
-    let mut reference_counts: BTreeMap<CoreSymbolId, u64> = records_by_identity
+    let mut reference_counts: BTreeMap<SymbolFqdn, u64> = records_by_identity
         .keys()
         .map(|identity| ((*identity).clone(), 0))
         .collect();
@@ -381,7 +381,7 @@ fn hubs(
             }
         }
     }
-    let mut ranked: Vec<(CoreSymbolId, u64)> = reference_counts.into_iter().collect();
+    let mut ranked: Vec<(SymbolFqdn, u64)> = reference_counts.into_iter().collect();
     ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
 
     let precedence = [syntax_provider_id()];
@@ -399,7 +399,7 @@ fn hubs(
             continue;
         };
         hubs.push(MapHub {
-            symbol: SymbolId(identity.as_str().to_owned()),
+            symbol: SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN"),
             kind,
             references,
         });
@@ -442,10 +442,11 @@ mod tests {
         ProjectPath as CoreProjectPath, ProviderId, ProviderRevision, ProviderSymbolId,
         ReferenceRole, SemanticReference, SourceApplicability, SourceKind, SourceLocation,
         SourcePath, SourceRange, SourceResolverId, SourceRevision, SourceUnitId, SourceVisibility,
-        SymbolId, TreeRevision,
+        TreeRevision,
     };
     use rift_index::WorkspaceIndexLimits;
     use rift_protocol::configuration::HistoryConfiguration;
+    use rift_protocol::identity::SymbolFqdn;
     use rift_protocol::map::{MAP_HUBS_MAX, MapModuleEdge, WorkspaceMap};
     use rift_protocol::read::ProjectPath;
     use rift_provider::{
@@ -472,7 +473,7 @@ mod tests {
 
     /// The identity a fact-less declaration anchors, so a reference resolves to a record the
     /// hub ranking cannot assemble.
-    const GHOST_IDENTITY: &str = "rift://symbol/rust/src/lib.rs/ghost";
+    const GHOST_IDENTITY: &str = "rift://declaration/rust/src/lib.rs/ghost";
 
     /// The two units a crossing reference joins: `src/lib.rs` declares `beacon`, and
     /// `src/inner/mod.rs` declares the `helper` it names, so the two fold to different modules.
@@ -613,7 +614,7 @@ mod tests {
                 Ok(
                     Contribution::builder(key, applicability()?, facts, origin()?)
                         .source(binding(path, *range)?)
-                        .identity_anchor(SymbolId::new(graph_identity(symbol))?)
+                        .identity_anchor(SymbolFqdn::parse(&graph_identity(symbol))?)
                         .build()?,
                 )
             })
@@ -629,7 +630,7 @@ mod tests {
                 let key = contribution_key(symbol)?;
                 Ok(Contribution::fact_builder(key, applicability()?, origin()?)
                     .source(binding(path, *range)?)
-                    .identity_anchor(SymbolId::new(graph_identity(symbol))?)
+                    .identity_anchor(SymbolFqdn::parse(&graph_identity(symbol))?)
                     .build()?)
             })
             .collect()
@@ -699,13 +700,13 @@ mod tests {
             &[
                 (
                     "beacon",
-                    "rift://symbol/rust/src/lib.rs/beacon",
+                    "rift://declaration/rust/src/lib.rs/beacon",
                     "src/lib.rs",
                     (0, 30),
                 ),
                 (
                     "helper",
-                    "rift://symbol/rust/src/inner/mod.rs/helper",
+                    "rift://declaration/rust/src/inner/mod.rs/helper",
                     "src/inner/mod.rs",
                     (0, 20),
                 ),
@@ -720,7 +721,7 @@ mod tests {
         published_graph(
             &[(
                 "holder",
-                "rift://symbol/rust/src/lib.rs/holder",
+                "rift://declaration/rust/src/lib.rs/holder",
                 "src/lib.rs",
                 (0, 40),
             )],
@@ -740,7 +741,7 @@ mod tests {
 
     /// Every identity a graph's references resolve to. A test expecting no edge checks
     /// this first: an empty answer over a graph that resolves nothing proves nothing.
-    fn resolved_targets(graph: &NormalizedGraph) -> Vec<SymbolId> {
+    fn resolved_targets(graph: &NormalizedGraph) -> Vec<SymbolFqdn> {
         graph
             .references()
             .iter()
@@ -846,24 +847,24 @@ mod tests {
     }
 
     #[test]
-    fn hubs_rank_by_reference_count_then_break_ties_by_symbol_identity() -> TestResult {
+    fn hubs_rank_by_reference_count_then_break_ties_by_symbol_fqdn() -> TestResult {
         let graph = resolved_graph(
             &[
                 (
                     "alpha",
-                    "rift://symbol/rust/src/lib.rs/alpha",
+                    "rift://declaration/rust/src/lib.rs/alpha",
                     "src/lib.rs",
                     (0, 10),
                 ),
                 (
                     "beta",
-                    "rift://symbol/rust/src/lib.rs/beta",
+                    "rift://declaration/rust/src/lib.rs/beta",
                     "src/lib.rs",
                     (10, 20),
                 ),
                 (
                     "use_alpha",
-                    "rift://symbol/rust/src/lib.rs/use_alpha",
+                    "rift://declaration/rust/src/lib.rs/use_alpha",
                     "src/lib.rs",
                     (20, 40),
                 ),
@@ -889,7 +890,7 @@ mod tests {
 
         let ranked: Vec<(&str, u64)> = hubs
             .iter()
-            .map(|hub| (hub.symbol.0.as_str(), hub.references))
+            .map(|hub| (hub.symbol.as_str(), hub.references))
             .collect();
         assert_eq!(
             ranked,
@@ -912,7 +913,7 @@ mod tests {
             .map(|index| {
                 (
                     format!("callee_{index:02}"),
-                    format!("rift://symbol/rust/src/lib.rs/callee_{index:02}"),
+                    format!("rift://declaration/rust/src/lib.rs/callee_{index:02}"),
                     format!("call_callee_{index:02}"),
                     (index * 10, index * 10 + 10),
                 )
@@ -948,11 +949,12 @@ mod tests {
             "{callee_count} referenced callees and a twice-referenced ghost exceed the bound"
         );
         assert!(
-            hubs.iter().all(|hub| !hub.symbol.0.ends_with("/ghost")),
+            hubs.iter()
+                .all(|hub| !hub.symbol.as_str().to_owned().ends_with("/ghost")),
             "a record with no portable facts never ranks as a hub: hubs={hubs:?}"
         );
         assert_eq!(
-            hubs[0].symbol.0,
+            hubs[0].symbol.as_str().to_owned(),
             graph_identity("callee_00"),
             "the twice-referenced ghost would rank first were it assemblable; the ranked \
              callees follow in identity order"
@@ -967,7 +969,7 @@ mod tests {
         assert_eq!(
             map.entry_points
                 .iter()
-                .map(|id| id.0.as_str())
+                .map(rift_protocol::identity::SymbolFqdn::as_str)
                 .collect::<Vec<_>>(),
             [graph_identity("main").as_str()]
         );
@@ -1047,16 +1049,16 @@ mod tests {
         assert!(
             map.hubs
                 .windows(2)
-                .all(|pair| pair[0].symbol.0 < pair[1].symbol.0)
+                .all(|pair| pair[0].symbol.as_str() < pair[1].symbol.as_str())
         );
         let names = map
             .hubs
             .iter()
             .map(|hub| {
-                let identity = rift_protocol::identity::SymbolIdentity::parse(&hub.symbol.0)?;
+                let identity = rift_protocol::identity::SymbolFqdn::parse(hub.symbol.as_str())?;
                 assert_eq!(
-                    identity.owner(),
-                    &rift_protocol::identity::SymbolOwner::Local
+                    identity.namespace(),
+                    rift_protocol::identity::SymbolNamespace::Local
                 );
                 Ok(identity.qualified_path().last().cloned())
             })
@@ -1119,14 +1121,15 @@ mod tests {
     #[test]
     fn hubs_skip_a_resolved_target_whose_record_carries_no_portable_facts() -> TestResult {
         let graph = fact_less_target_graph()?;
-        let ghost = SymbolId::new(graph_identity("ghost"))?;
+        let ghost = SymbolFqdn::parse(&graph_identity("ghost"))?;
         assert!(
             resolved_targets(&graph).contains(&ghost),
             "the ghost target must resolve to an established identity so the skip arm runs"
         );
         let hubs = super::hubs(&graph, &super::records_by_identity(&graph));
         assert!(
-            hubs.iter().all(|hub| !hub.symbol.0.ends_with("/ghost")),
+            hubs.iter()
+                .all(|hub| !hub.symbol.as_str().to_owned().ends_with("/ghost")),
             "a record with no portable facts never ranks as a hub: hubs={hubs:?}"
         );
         Ok(())
@@ -1199,13 +1202,13 @@ mod tests {
             &[
                 (
                     "helper",
-                    "rift://symbol/rust/src/lib.rs/helper",
+                    "rift://declaration/rust/src/lib.rs/helper",
                     "src/lib.rs",
                     (0, 20),
                 ),
                 (
                     "beacon",
-                    "rift://symbol/rust/src/lib.rs/beacon",
+                    "rift://declaration/rust/src/lib.rs/beacon",
                     "src/lib.rs",
                     (20, 50),
                 ),
@@ -1231,13 +1234,13 @@ mod tests {
             &[
                 (
                     "beacon",
-                    "rift://symbol/rust/lib.rs/beacon",
+                    "rift://declaration/rust/lib.rs/beacon",
                     "lib.rs",
                     (0, 30),
                 ),
                 (
                     "helper",
-                    "rift://symbol/rust/inner/mod.rs/helper",
+                    "rift://declaration/rust/inner/mod.rs/helper",
                     "inner/mod.rs",
                     (0, 20),
                 ),

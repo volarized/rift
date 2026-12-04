@@ -173,7 +173,7 @@ impl Render for rift_protocol::mcp_facets::FacetsResult {
     }
 
     /// Writes the facets of each requested symbol in request order, a blank line between two
-    /// symbols. An unavailable symbol states its reason, then its ID.
+    /// symbols. An unavailable symbol states its reason, then its FQDN.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         use rift_protocol::mcp_facets::FacetsEntry;
 
@@ -185,7 +185,7 @@ impl Render for rift_protocol::mcp_facets::FacetsResult {
                 FacetsEntry::Read(symbol) => symbol.render(out)?,
                 FacetsEntry::Unavailable(unavailable) => {
                     out.raw_line(0, &unavailable::line(unavailable.reason))?;
-                    out.raw_line(0, unavailable.symbol.as_str())?;
+                    out.raw_line(0, unavailable.fqdn.as_str())?;
                 }
             }
         }

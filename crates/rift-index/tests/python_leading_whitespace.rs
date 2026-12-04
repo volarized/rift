@@ -64,14 +64,14 @@ fn started(first: &str, package: &str) -> (Vec<String>, u64) {
 fn python_names_do_not_depend_on_the_first_bytes_of_their_file() {
     let expected = started("", "");
     for row in [
-        "calls rift://symbol/local/python/pkg/b#use rift://symbol/local/python/pkg/a#leaf",
-        "calls rift://symbol/local/python/pkg/b#use rift://symbol/local/python/pkg/a#Item/read",
-        "extends rift://symbol/local/python/pkg/b#Sub rift://symbol/local/python/pkg/a#Item",
-        "imports rift://symbol/local/python/pkg/b rift://symbol/local/python/pkg/a",
-        "imports rift://symbol/local/python/pkg/b rift://symbol/local/python/pkg/a#leaf",
-        "imports rift://symbol/local/python/pkg/b rift://symbol/local/python/pkg/a#Item",
-        "reads rift://symbol/local/python/pkg/b#use rift://symbol/local/python/pkg/a#LIMIT",
-        "aliases rift://symbol/local/python/pkg#leaf rift://symbol/local/python/pkg/a#leaf",
+        "calls rift://symbol/local/~/python/pkg/b#use rift://symbol/local/~/python/pkg/a#leaf",
+        "calls rift://symbol/local/~/python/pkg/b#use rift://symbol/local/~/python/pkg/a#Item/read",
+        "extends rift://symbol/local/~/python/pkg/b#Sub rift://symbol/local/~/python/pkg/a#Item",
+        "imports rift://symbol/local/~/python/pkg/b rift://symbol/local/~/python/pkg/a",
+        "imports rift://symbol/local/~/python/pkg/b rift://symbol/local/~/python/pkg/a#leaf",
+        "imports rift://symbol/local/~/python/pkg/b rift://symbol/local/~/python/pkg/a#Item",
+        "reads rift://symbol/local/~/python/pkg/b#use rift://symbol/local/~/python/pkg/a#LIMIT",
+        "aliases rift://symbol/local/~/python/pkg#leaf rift://symbol/local/~/python/pkg/a#leaf",
     ] {
         assert!(expected.0.iter().any(|stored| stored == row), "{row}");
     }
@@ -99,18 +99,18 @@ fn python_scopes_of_one_definition_files_stay_apart_from_the_module() {
             "class Item:\n    def read(self): return Item()",
             "from .a import Item, read, self\ndef use(x: Item):\n    x.read()\n    read()\n",
             vec![
-                "calls rift://symbol/local/python/pkg/a#Item/read rift://symbol/local/python/pkg/a#Item",
-                "calls rift://symbol/local/python/pkg/b#use rift://symbol/local/python/pkg/a#Item/read",
-                "imports rift://symbol/local/python/pkg/b rift://symbol/local/python/pkg/a#Item",
+                "calls rift://symbol/local/~/python/pkg/a#Item/read rift://symbol/local/~/python/pkg/a#Item",
+                "calls rift://symbol/local/~/python/pkg/b#use rift://symbol/local/~/python/pkg/a#Item/read",
+                "imports rift://symbol/local/~/python/pkg/b rift://symbol/local/~/python/pkg/a#Item",
             ],
         ),
         (
             "def f(x):\n    y = 1\n    return f(x)",
             "from .a import f, x, y\ndef use():\n    f()\n    x()\n    y()\n",
             vec![
-                "calls rift://symbol/local/python/pkg/a#f rift://symbol/local/python/pkg/a#f",
-                "calls rift://symbol/local/python/pkg/b#use rift://symbol/local/python/pkg/a#f",
-                "imports rift://symbol/local/python/pkg/b rift://symbol/local/python/pkg/a#f",
+                "calls rift://symbol/local/~/python/pkg/a#f rift://symbol/local/~/python/pkg/a#f",
+                "calls rift://symbol/local/~/python/pkg/b#use rift://symbol/local/~/python/pkg/a#f",
+                "imports rift://symbol/local/~/python/pkg/b rift://symbol/local/~/python/pkg/a#f",
             ],
         ),
         (
@@ -149,8 +149,8 @@ fn python_scopes_of_one_definition_files_stay_apart_from_the_module() {
 fn python_member_reads_keep_their_class_when_its_span_matches_the_module() {
     let class = "class x:\n    from pkg.model import Other\n    y = Other()\n    y.leaf";
     let module = "from pkg.model import Other\ny = Other()\ny.leaf";
-    let target = "rift://symbol/local/python/pkg/model#Other/leaf";
-    let from = |owner| format!("reads rift://symbol/local/python/{owner} {target}");
+    let target = "rift://symbol/local/~/python/pkg/model#Other/leaf";
+    let from = |owner| format!("reads rift://symbol/local/~/python/{owner} {target}");
     let owners = |source: &str| {
         let (rows, _) = rows(&[
             ("pkg/__init__.py", ""),

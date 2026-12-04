@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::{ReferenceRole, SymbolId};
+use rift_core::ReferenceRole;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_provider::NormalizedTarget;
 use rift_syntax::{ByteRange, StaticReference};
@@ -47,20 +48,23 @@ impl<'source> Index<'source> {
             } else {
                 self.edge_python_name(file, reference.target, work)
             };
-            let occurrence = target
-                .or_else(|| {
-                    (reference.role == ReferenceRole::Write)
-                        .then(|| self.python_written_module_name(file, reference.target, work))
-                        .flatten()
-                })
-                .and_then(|target| {
-                    self.python_access(file, reference.target, reference.role, target)
-                });
+            let target = target.or_else(|| {
+                (reference.role == ReferenceRole::Write)
+                    .then(|| self.python_written_module_name(file, reference.target, work))
+                    .flatten()
+            });
+            let occurrence = target.and_then(|target| {
+                self.python_access(file, reference.target, reference.role, target)
+            });
             if occurrence.is_some() {
                 path_starts.entry(reference.target.start).or_insert(false);
             }
             if !names_callee(&callees, reference, occurrence.as_ref()) {
-                result.record(occurrence);
+                if reference.role == ReferenceRole::Type {
+                    result.record(occurrence);
+                } else {
+                    Self::record_reference(file, reference, (occurrence, target.is_some()), result);
+                }
             }
         }
         for symbol in file.document.facts.symbols() {
@@ -339,7 +343,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         range: ByteRange,
         target: Target<'source>,
-    ) -> Option<SymbolId> {
+    ) -> Option<SymbolFqdn> {
         let occurrence = self.occurrence(file, range, range, ReferenceRole::Read, target)?;
         match occurrence.target {
             NormalizedTarget::Symbol(symbol) => Some(symbol),
@@ -388,7 +392,7 @@ impl AnnotationModule {
 
 /// The callees whose calls in one file have a target, with the declaration each call names
 /// in the selection.
-fn established_callees(result: &StaticResolution) -> BTreeMap<ByteRange, Option<SymbolId>> {
+fn established_callees(result: &StaticResolution) -> BTreeMap<ByteRange, Option<SymbolFqdn>> {
     let external = result.external.iter();
     let mut callees = external
         .filter(|call| call.role == ReferenceRole::Call)
@@ -408,7 +412,7 @@ fn established_callees(result: &StaticResolution) -> BTreeMap<ByteRange, Option<
 /// callee that is read through another name, such as an attribute that holds the called
 /// class, is a fact of its own.
 fn names_callee(
-    callees: &BTreeMap<ByteRange, Option<SymbolId>>,
+    callees: &BTreeMap<ByteRange, Option<SymbolFqdn>>,
     reference: &StaticReference,
     occurrence: Option<&StaticOccurrence>,
 ) -> bool {

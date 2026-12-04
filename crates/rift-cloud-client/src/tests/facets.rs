@@ -1,24 +1,23 @@
 use super::*;
-use rift_protocol::read::{FACETS_SOURCE_BYTES_MAX, FacetsParams, SymbolFacets, SymbolId};
-use rift_protocol::symbol_read::SymbolIds;
+use rift_protocol::read::{FACETS_SOURCE_BYTES_MAX, FacetsParams, SymbolFacets, SymbolFqdn};
+use rift_protocol::symbol_read::SymbolFqdns;
 use serde_json::{Value, json};
 
-const SYMBOL: &str = "rift://symbol/cargo/demo/rust/demo#beacon";
-const UNIT: &str = "rift://source/cargo/crates.io/demo/src/lib.rs";
-const RELEASE: &str = "rift://revision/cargo/crates.io/demo@1.0.0";
+const SYMBOL: &str = "rift://symbol/cargo/demo/~/rust/demo#beacon";
+const UNIT: &str = "rift://source/cargo/demo/~/src/lib.rs";
+const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
 
 fn revision(value: &str) -> rift_protocol::revision::Revision {
     rift_protocol::revision::Revision::parse(value).expect("revision fixture")
 }
 
 pub(super) fn facets_request() -> FacetsParams {
-    FacetsParams::of(SymbolId(SYMBOL.to_owned()))
+    FacetsParams::of(SymbolFqdn::parse(SYMBOL).expect("canonical symbol FQDN"))
 }
 
 fn syntax_element_json(index: u64, kind: &str, start: u64, source: &str) -> Value {
     let end = start + u64::try_from(source.len()).expect("fixture source length fits u64");
     json!({
-        "declaration": 0,
         "index": index,
         "unit": UNIT,
         "language": "rust",
@@ -47,22 +46,44 @@ pub(super) fn single_syntax_element_response_json(source_bytes: usize) -> Value 
 }
 
 fn facet_response(syntax: &[Value]) -> Value {
-    let declarations = syntax.first().map(|root| json!({
-        "declaration": root["declaration"], "kind": root["kind"], "range": root["range"],
-        "source": {"span": {"unit": root["unit"], "range": root["range"]}, "text": root["source"]},
-        "syntax": syntax,
-    })).into_iter().collect::<Vec<_>>();
-    json!({"symbol": SYMBOL, "revision": RELEASE, "pagination": {"page":1,"pages":u64::from(!declarations.is_empty()),"max_results":10,"total":declarations.len()}, "declarations": declarations})
+    let declarations = syntax
+        .first()
+        .map(|root| {
+            let span = json!({"unit": root["unit"], "range": root["range"]});
+            let syntax = syntax
+                .iter()
+                .cloned()
+                .map(|mut element| {
+                    element["facet"] = span.clone();
+                    element
+                })
+                .collect::<Vec<_>>();
+            json!({
+                "span": span, "kind": root["kind"],
+                "source": {"span": span, "text": root["source"]},
+                "syntax": syntax,
+            })
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    json!({"fqdn": SYMBOL, "revision": RELEASE, "origin": {"kind":"registry","endpoint":"crates.io"}, "pagination": {"page":1,"pages":u64::from(!declarations.is_empty()),"max_results":10,"total":declarations.len()}, "declarations": declarations})
 }
 
-/// Sets the declaration's ordinal and every syntax element's owner together.
-fn set_ordinal(declaration: &mut Value, ordinal: u64) {
-    declaration["declaration"] = json!(ordinal);
+/// Moves a facet and its syntax to a distinct place in the same source unit.
+fn move_facet(declaration: &mut Value, offset: u64) {
+    let shift = |range: &mut Value| {
+        for bound in ["start", "end"] {
+            range[bound] = json!(range[bound].as_u64().expect("fixture byte offset") + offset);
+        }
+    };
+    shift(&mut declaration["span"]["range"]);
+    shift(&mut declaration["source"]["span"]["range"]);
     for element in declaration["syntax"]
         .as_array_mut()
         .expect("fixture syntax")
     {
-        element["declaration"] = json!(ordinal);
+        shift(&mut element["facet"]["range"]);
+        shift(&mut element["range"]);
     }
 }
 
@@ -107,7 +128,7 @@ async fn test_fixture_facets_list_a_package_symbol_from_its_symbol_alone() {
         .map(|request| request.body.clone())
         .expect("facets request");
     let sent = serde_json::from_slice::<Value>(&body).expect("request JSON");
-    assert_eq!(sent, json!({"symbol": SYMBOL,"page":1,"max_results":10}));
+    assert_eq!(sent, json!({"fqdn": SYMBOL,"page":1,"max_results":10}));
 }
 
 /// The global API serves the facets of one package or runtime symbol: a request in any other
@@ -116,8 +137,11 @@ async fn test_fixture_facets_list_a_package_symbol_from_its_symbol_alone() {
 async fn facets_requests_outside_the_served_form_refuse_before_any_request() {
     let cases = [
         (
-            "symbol",
-            FacetsParams::of(SymbolId("rift://symbol/local/rust/demo#beacon".to_owned())),
+            "fqdn",
+            FacetsParams::of(
+                SymbolFqdn::parse("rift://symbol/local/~/rust/demo#beacon")
+                    .expect("canonical symbol FQDN"),
+            ),
         ),
         (
             "revision",
@@ -129,7 +153,7 @@ async fn facets_requests_outside_the_served_form_refuse_before_any_request() {
         (
             "revision",
             FacetsParams {
-                revision: Some(revision("rift://revision/cargo/crates.io/other@1.0.0")),
+                revision: Some(revision("rift://revision/cargo/other@1.0.0")),
                 ..facets_request()
             },
         ),
@@ -168,9 +192,10 @@ async fn a_single_facet_read_refuses_a_symbol_list_before_any_request() {
     ))
     .await;
     let request = FacetsParams {
-        symbol: SymbolIds::new(vec![
-            SymbolId(SYMBOL.to_owned()),
-            SymbolId("rift://symbol/cargo/demo/rust/demo#helper_beacon".to_owned()),
+        fqdn: SymbolFqdns::new(vec![
+            SymbolFqdn::parse(SYMBOL).expect("canonical symbol FQDN"),
+            SymbolFqdn::parse("rift://symbol/cargo/demo/~/rust/demo#helper_beacon")
+                .expect("canonical symbol FQDN"),
         ])
         .expect("two distinct symbols"),
         ..facets_request()
@@ -179,7 +204,7 @@ async fn a_single_facet_read_refuses_a_symbol_list_before_any_request() {
         .symbol_facets(&request)
         .await
         .expect_err("a single facet read names one symbol");
-    assert_registered_field(&error, "rift.client.request_invalid", "symbol");
+    assert_registered_field(&error, "rift.client.request_invalid", "fqdn");
     assert_eq!(server.state.requests.load(Ordering::SeqCst), 0);
 }
 
@@ -195,17 +220,17 @@ async fn a_symbol_the_release_does_not_declare_refuses_symbol_not_found() {
         error.slug(),
         rift_error::errors::server::read_symbol_not_found::SLUG
     );
-    assert_eq!(error_text_field(&error, "id"), SYMBOL);
+    assert_eq!(error_text_field(&error, "fqdn"), SYMBOL);
 }
 
 #[tokio::test]
 async fn unavailable_facets_name_the_requested_symbol_and_refuse_a_single_read() {
-    let another = "rift://symbol/cargo/demo/rust/demo#helper_beacon";
+    let another = "rift://symbol/cargo/demo/~/rust/demo#helper_beacon";
     for (symbol, expected) in [
         (SYMBOL, rift_error::errors::server::read_unavailable::SLUG),
         (another, rift_error::errors::client::response_invalid::SLUG),
     ] {
-        let value = json!({"symbol": symbol, "reason": "insufficient_coverage"});
+        let value = json!({"fqdn": symbol, "reason": "insufficient_coverage"});
         let (_server, client) =
             operation_client(OperationFixture::Facets(value, StatusCode::OK)).await;
         let error = client
@@ -262,17 +287,26 @@ async fn a_global_api_without_the_facets_feature_refuses_before_the_read() {
 /// the contract, refuses as an invalid response.
 #[tokio::test]
 async fn facets_breaking_the_contract_refuse_as_invalid_responses() {
-    let mutations: [AnswerMutation; 8] = [
+    let mutations: [AnswerMutation; 11] = [
+        ("old facet ordinal", |answer| {
+            answer["declarations"][0]["declaration"] = json!(0);
+        }),
+        ("old syntax ordinal", |answer| {
+            answer["declarations"][0]["syntax"][1]["declaration"] = json!(0);
+        }),
+        ("syntax points to a different facet", |answer| {
+            answer["declarations"][0]["syntax"][1]["facet"]["range"]["start"] = json!(1);
+        }),
         ("project file unit", |answer| {
             answer["declarations"][0]["syntax"][1]["unit"] =
                 json!("rift://source/project/src/lib.rs");
         }),
         ("unit of another package", |answer| {
             answer["declarations"][0]["syntax"][1]["unit"] =
-                json!("rift://source/cargo/crates.io/other/src/lib.rs");
+                json!("rift://source/cargo/other/~/src/lib.rs");
         }),
         ("another symbol", |answer| {
-            answer["symbol"] = json!("rift://symbol/cargo/demo/rust/demo#helper_beacon");
+            answer["fqdn"] = json!("rift://symbol/cargo/demo/~/rust/demo#helper_beacon");
         }),
         ("source shorter than its range", |answer| {
             answer["declarations"][0]["syntax"][1]["source"] = json!("beaco");
@@ -281,7 +315,7 @@ async fn facets_breaking_the_contract_refuse_as_invalid_responses() {
             answer["declarations"][0]["syntax"][1]["source"] = json!("BEACON");
         }),
         ("result count beside no facets", |answer| {
-            *answer = json!({"symbol": SYMBOL, "revision": RELEASE, "declarations": [], "max_results": "1.ab"});
+            *answer = json!({"fqdn": SYMBOL, "revision": RELEASE, "declarations": [], "max_results": "1.ab"});
         }),
         ("empty result count", |answer| {
             answer["max_results"] = json!("");
@@ -290,7 +324,7 @@ async fn facets_breaking_the_contract_refuse_as_invalid_responses() {
             let half = usize::try_from(FACETS_SOURCE_BYTES_MAX / 2 + 1).expect("bound fits usize");
             let one = single_syntax_element_response_json(half);
             let mut second = one["declarations"][0].clone();
-            set_ordinal(&mut second, 1);
+            move_facet(&mut second, half as u64);
             answer["declarations"] = json!([one["declarations"][0].clone(), second]);
         }),
     ];
@@ -328,14 +362,14 @@ async fn a_page_over_the_advertised_declaration_bound_refuses() {
         .page_limit_max;
     let count = usize::try_from(advertised).expect("advertised bound fits usize") + 1;
     let declarations = (0..count)
-        .map(|ordinal| {
+        .map(|position| {
             let mut declaration = facets_response_json()["declarations"][0].clone();
-            set_ordinal(&mut declaration, ordinal as u64);
+            move_facet(&mut declaration, position as u64 * 64);
             declaration
         })
         .collect::<Vec<_>>();
     let error =
-        facets_answer(json!({"symbol": SYMBOL, "revision": RELEASE, "pagination": {"page":1,"pages":u64::from(!declarations.is_empty()),"max_results":10,"total":declarations.len()}, "declarations": declarations}))
+        facets_answer(json!({"fqdn": SYMBOL, "revision": RELEASE, "origin": {"kind":"registry","endpoint":"crates.io"}, "pagination": {"page":1,"pages":u64::from(!declarations.is_empty()),"max_results":10,"total":declarations.len()}, "declarations": declarations}))
             .await
             .expect_err("page over the declaration bound");
     assert_registered_field(&error, "rift.client.response_invalid", "body");
@@ -345,7 +379,7 @@ async fn a_page_over_the_advertised_declaration_bound_refuses() {
 #[tokio::test]
 async fn an_answer_at_another_release_than_the_requested_one_refuses() {
     let request = FacetsParams {
-        revision: Some(revision("rift://revision/cargo/crates.io/demo@2.0.0")),
+        revision: Some(revision("rift://revision/cargo/demo@2.0.0")),
         ..facets_request()
     };
     let (_server, client) = operation_client(OperationFixture::Facets(
@@ -355,4 +389,54 @@ async fn an_answer_at_another_release_than_the_requested_one_refuses() {
     .await;
     let error = client.facets(&request).await.expect_err("another release");
     assert_registered_field(&error, "rift.client.response_invalid", "body");
+}
+
+#[tokio::test]
+async fn facets_select_the_bytes_of_one_registry_at_a_shared_release_coordinate() {
+    let mut request = facets_request();
+    request.revision = Some(revision(RELEASE));
+    let public_bytes = "pub fn beacon() { first(); }";
+    let mirror_bytes = "pub fn beacon() { second(); }";
+    let response = |endpoint, bytes: &str| {
+        let root = syntax_element_json(0, "function_item", 0, bytes);
+        let mut answer = facet_response(&[root]);
+        answer["origin"]["endpoint"] = json!(endpoint);
+        answer
+    };
+    let public = response("crates.io", public_bytes);
+    let mirror = response("mirror.example", mirror_bytes);
+    for (endpoint, payload, expected) in [
+        ("crates.io", public.clone(), public_bytes),
+        ("mirror.example", mirror, mirror_bytes),
+    ] {
+        request.registry =
+            Some(rift_protocol::identity::Registry::parse(endpoint).expect("origin"));
+        let (_server, client) =
+            operation_client(OperationFixture::Facets(payload, StatusCode::OK)).await;
+        let answer = client
+            .symbol_facets(&request)
+            .await
+            .expect("selected origin");
+        assert_eq!(answer.revision.to_string(), RELEASE);
+        assert_eq!(
+            answer
+                .origin
+                .as_ref()
+                .and_then(rift_protocol::identity::ReleaseOrigin::registry),
+            request.registry.as_ref()
+        );
+        let excerpt = &answer.declarations[0].source;
+        assert_eq!(excerpt.span.unit.as_str(), UNIT);
+        assert_eq!(excerpt.text, expected);
+    }
+    let (_server, client) =
+        operation_client(OperationFixture::Facets(public, StatusCode::OK)).await;
+    assert_registered_field(
+        &client
+            .symbol_facets(&request)
+            .await
+            .expect_err("other origin"),
+        "rift.client.response_invalid",
+        "body",
+    );
 }

@@ -8,7 +8,7 @@ use serde_json::json;
 use super::publication;
 use crate::analyzer::PackagePublication;
 
-const ECHO: &str = "rift://symbol/pypi/click/python/click/core#echo";
+const ECHO: &str = "rift://symbol/pypi/click/~/python/click/core#echo";
 
 fn click() -> PackagePublication {
     publication(
@@ -27,6 +27,8 @@ fn producer() -> FactProducer {
 
 fn occurrence(publication: &PackagePublication, start: u64, end: u64) -> PackageOccurrence {
     PackageOccurrence {
+        target_facet: None,
+        target_revision: None,
         symbol: serde_json::from_value(json!(ECHO)).expect("symbol"),
         unit: publication.units[0].unit.clone(),
         range: rift_protocol::read::TextRange { start, end },
@@ -153,11 +155,9 @@ fn uncovered_producer_facts_are_refused() {
     let mut edges = click();
     edges.edges.push(edge(ECHO, Some(producer())));
     assert!(refusal(&edges).contains("field edges, violation uncovered"));
-    let mut malformed = click();
-    let mut unparsed = edge(ECHO, None);
-    unparsed.from = rift_protocol::read::SymbolId("rift://symbol/".to_owned());
-    malformed.edges.push(unparsed);
-    assert!(refusal(&malformed).contains("field edges.from, violation symbol"));
+    let mut malformed = serde_json::to_value(edge(ECHO, None)).expect("stored edge wire");
+    malformed["from"] = serde_json::json!("rift://symbol/");
+    assert!(serde_json::from_value::<rift_protocol::index::StoredEdge>(malformed).is_err());
 }
 
 #[test]

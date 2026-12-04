@@ -4,29 +4,29 @@
 //!
 //! ```text
 //! 3 results
-//!   at rift://symbol/rust/src/config.rs/load_config
+//!   at rift://symbol/local/~/rust/@file/src/config.rs#load_config
 //!
 //!     ↳ referenced
 //!       by fn run(args: &Arguments) -> Result<(), ConfigError>
 //!       in src/app.rs:20
-//!       at rift://symbol/rust/src/app.rs/run
+//!       at rift://symbol/local/~/rust/@file/src/app.rs#run
 //!
 //!       ↳ referenced
 //!         by async fn main() -> Result<(), ConfigError>
 //!         in src/main.rs:9
-//!         at rift://symbol/rust/src/main.rs/main
+//!         at rift://symbol/local/~/rust/@file/src/main.rs#main
 //!
 //!     ↳ referenced
 //!       by fn reload_config() -> Result<(), ConfigError>
 //!       in src/watch.rs:41
-//!       at rift://symbol/rust/src/watch.rs/reload_config
+//!       at rift://symbol/local/~/rust/@file/src/watch.rs#reload_config
 //! ```
 //!
 //! The root is the symbol the walk starts from. Each hop of a `traversal_path` is one level: the
 //! symbol starts with `↳` and the edge read from the symbol above it, then names the symbol
 //! the hop reached. A symbol that is a hit of the answer writes the lines of that hit: the
-//! declaration, the line that starts with its location behind `in`, and the symbol identity
-//! behind `at`. Any other symbol writes its symbol identity behind `at`. The root starts with its
+//! declaration, the line that starts with its location behind `in`, and the symbol FQDN
+//! behind `at`. Any other symbol writes its symbol FQDN behind `at`. The root starts with its
 //! declaration, or with its identity when it is no hit. A blank line precedes every symbol except
 //! the first entry of the section.
 //!
@@ -38,7 +38,7 @@
 //! demo-indexer 0.6.1`). When every kind ends in `by`, the head line leaves that word out and the
 //! declaration line starts with it.
 
-use rift_protocol::read::{Edge, EdgeDerivation, EdgeKind, SymbolId};
+use rift_protocol::read::{Edge, EdgeDerivation, EdgeKind, SymbolFqdn};
 use rift_protocol::search::{GraphHop, HopDirection, SearchHit};
 
 use super::facts::spaced_name;
@@ -54,7 +54,7 @@ const BY: &str = "by";
 const BY_ENDING: &str = " by";
 /// Word written before the location of a symbol.
 const PLACE: &str = "in";
-/// Word written before the symbol identity of a symbol.
+/// Word written before the symbol FQDN of a symbol.
 const IDENTITY: &str = "at";
 /// Word written before the edge of a heuristic hop.
 const HEURISTIC: &str = "probably ";
@@ -90,7 +90,7 @@ impl Labels {
         (!matches!(self, Self::Item)).then_some(PLACE)
     }
 
-    /// The word before the symbol identity, when it has one.
+    /// The word before the symbol FQDN, when it has one.
     pub(super) fn identity(self) -> Option<&'static str> {
         (!matches!(self, Self::Item)).then_some(IDENTITY)
     }
@@ -107,7 +107,7 @@ struct Lead {
 /// One symbol of a walk.
 struct WalkSymbol<'a> {
     /// Identity of the symbol.
-    id: &'a SymbolId,
+    id: &'a SymbolFqdn,
     /// Levels under the root.
     depth: usize,
     /// Head line of a symbol under the root. The root has none.
@@ -177,7 +177,7 @@ impl<'a> Walk<'a> {
     }
 
     /// The place of the root that is `start`, added when no tree starts from it yet.
-    fn root(&mut self, start: &'a SymbolId) -> usize {
+    fn root(&mut self, start: &'a SymbolFqdn) -> usize {
         let known = self.roots.iter().copied().find(|root| {
             self.symbols
                 .get(*root)
@@ -238,7 +238,7 @@ impl<'a> Walk<'a> {
             let found = self
                 .outside
                 .iter()
-                .position(|hit| search::symbol_id(hit) == Some(symbol.id));
+                .position(|hit| search::symbol_fqdn(hit) == Some(symbol.id));
             if let Some(found) = found {
                 symbol.hit = Some(self.outside.remove(found));
             }
@@ -263,14 +263,17 @@ impl<'a> Walk<'a> {
                 Lines::walk_symbol(out, symbol.depth, lead.map(|lead| lead.text.clone()));
             match (lead, symbol.hit) {
                 (None, Some(hit)) => search::walk_symbol(&mut lines, hit, Labels::Root)?,
-                (None, None) => lines.head(&format!("{IDENTITY} {}", symbol.id.0))?,
+                (None, None) => {
+                    lines.head(&format!("{IDENTITY} {}", symbol.id.as_str().to_owned()))?;
+                }
                 (Some(lead), hit) => {
                     lines.head("")?;
                     match hit {
                         Some(hit) => {
                             search::walk_symbol(&mut lines, hit, Labels::Branch { by: lead.by })?;
                         }
-                        None => lines.line(0, &format!("{IDENTITY} {}", symbol.id.0))?,
+                        None => lines
+                            .line(0, &format!("{IDENTITY} {}", symbol.id.as_str().to_owned()))?,
                     }
                 }
             }
@@ -284,7 +287,7 @@ impl<'a> Walk<'a> {
 ///
 /// An outgoing hop followed the edge from its `from` to its `to`; an incoming hop went
 /// against it.
-fn ends_of(hop: &GraphHop) -> (&SymbolId, &SymbolId) {
+fn ends_of(hop: &GraphHop) -> (&SymbolFqdn, &SymbolFqdn) {
     let GraphHop { edge, direction } = hop;
     match direction {
         HopDirection::Out => (&edge.from, &edge.to),
@@ -297,16 +300,11 @@ fn ends_of(hop: &GraphHop) -> (&SymbolId, &SymbolId) {
 fn lead_of(hop: &GraphHop) -> Result<Lead, TextError> {
     let GraphHop { edge, direction } = hop;
     let Edge {
-        from: _,
-        kind: _,
         kinds,
-        to: _,
-        occurrence: _,
         providers,
         derivation,
-        confidence: _,
         producer,
-        extensions: _,
+        ..
     } = edge;
     let mut phrases = Vec::with_capacity(kinds.len());
     for kind in kinds {

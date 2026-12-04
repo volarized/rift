@@ -3,14 +3,18 @@
 use std::collections::HashSet;
 
 use oxrdf::NamedNode;
+use oxrdf::vocab::rdf;
 use rift_error::{RiftError, errors};
+use rift_protocol::identity::NAMESPACE_URI_PREFIX;
 use spargebra::Query;
-use spargebra::algebra::{AggregateExpression, Expression, OrderExpression, QueryExpression};
+use spargebra::algebra::{
+    AggregateExpression, Expression, OrderExpression, PropertyPathExpression, QueryExpression,
+};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::vocab::sparql;
 
 use super::expression::GROUP_CONCAT_PREFIX;
-use super::inventory::SemanticInventory;
+use super::inventory::{EdgeReification, SemanticInventory};
 use super::limits::GraphLimits;
 use super::query::refused;
 use super::retrieval::{self, RetrievalSelection};
@@ -28,12 +32,26 @@ enum Visit<'a> {
 pub(super) struct Admission {
     pub(super) separators: Vec<String>,
     pub(super) retrieval: Vec<RetrievalSelection>,
-    pub(super) reads_base: bool,
+    pub(super) base: BaseReads,
     pub(super) symbol_only: bool,
     pub(super) history: super::requirements::HistoryRequirements,
     pub(super) named_local: bool,
     pub(super) embedded_patterns: usize,
     pub(super) semantics: Option<SemanticInventory>,
+    pub(super) reification: EdgeReification,
+    reifier: ReifierReads,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct BaseReads {
+    pub(super) any: bool,
+    pub(super) package_namespaces: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ReifierReads {
+    present: bool,
+    required: bool,
 }
 
 /// Refuses what the graph does not serve, renames each `GROUP_CONCAT` to its bounded form,
@@ -58,6 +76,11 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         return refused("a FROM or FROM NAMED clause outside the selected local dataset");
     }
     let describes = matches!(query, Query::Describe(_));
+    let describes_namespace = matches!(query, Query::Describe(describe) if matches!(
+        &describe.pattern,
+        QueryExpression::Extend { expression: Expression::NamedNode(iri), .. }
+            if iri.as_str().starts_with(NAMESPACE_URI_PREFIX)
+    ));
     let mut joined = Joined::default();
     let root = match query {
         Query::Select(select) => &mut select.expression,
@@ -69,7 +92,10 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         Query::Describe(describe) => &mut describe.pattern,
     };
     let mut admission = Admission {
-        reads_base: describes,
+        base: BaseReads {
+            any: describes,
+            package_namespaces: describes_namespace,
+        },
         symbol_only: !describes,
         history: super::requirements::HistoryRequirements {
             supported: !describes,
@@ -94,6 +120,12 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         }
     }
     joined.admit(limits)?;
+    admission.reification = admission
+        .reification
+        .with_reified_context(admission.reifier.present);
+    if admission.reifier.required && !admission.reifier.present {
+        admission.semantics = None;
+    }
     if named_local && !admission.retrieval.is_empty() {
         return refused("explicit FROM with a retrieval service");
     }
@@ -211,6 +243,9 @@ fn admit_pattern<'a>(
     pending: &mut Pending<'a>,
 ) -> Result<(), RiftError> {
     match pattern {
+        QueryExpression::Bgp { patterns } if patterns.iter().any(legacy_reification) => {
+            return refused("RDF 1.0 statement reification");
+        }
         QueryExpression::Service { name, .. } if pending.in_retrieval => {
             return refused(&format!("SERVICE {name}"));
         }
@@ -223,7 +258,7 @@ fn admit_pattern<'a>(
             return refused("GRAPH inside a retrieval service");
         }
         QueryExpression::Graph { name, .. } if !pending.in_retrieval => {
-            admission.reads_base = true;
+            admission.base.any = true;
             if matches!(name, NamedNodePattern::NamedNode(name) if name.as_str() == super::LOCAL_GRAPH)
             {
                 admission.named_local = true;
@@ -234,7 +269,8 @@ fn admit_pattern<'a>(
             }
         }
         QueryExpression::Path { path, .. } if !pending.in_retrieval => {
-            admission.reads_base = true;
+            admission.base.any = true;
+            admission.base.package_namespaces |= reads_namespace_path(path);
             admission.symbol_only = false;
             admission.history.supported = false;
             admission.semantics = admission.semantics.and_then(|mut requirements| {
@@ -243,17 +279,31 @@ fn admit_pattern<'a>(
             });
         }
         QueryExpression::Bgp { patterns } if !pending.in_retrieval && !patterns.is_empty() => {
-            admission.reads_base = true;
+            admission.base.any = true;
+            admission.base.package_namespaces |= patterns.iter().any(reads_namespace_pattern);
+            for predicate in patterns
+                .iter()
+                .filter_map(|pattern| match &pattern.predicate {
+                    NamedNodePattern::NamedNode(predicate) => Some(predicate),
+                    NamedNodePattern::Variable(_) => None,
+                })
+            {
+                admission.reifier.present |= *predicate == rdf::REIFIES;
+                if let Some(name) = predicate.as_str().strip_prefix(super::VOCABULARY_NAMESPACE) {
+                    admission.reifier.present |= EdgeReification::establishes_reified_context(name);
+                    admission.reification.include(name);
+                }
+            }
             admission.history.include_patterns(patterns);
             admission.semantics = admission.semantics.and_then(|mut requirements| {
-                requirements.include_patterns(patterns)?;
+                requirements.include_patterns(patterns, &mut admission.reifier.required)?;
                 Some(requirements)
             });
             admission.symbol_only &=
                 super::requirements::symbol_patterns(patterns).is_some_and(|selection| {
                     if let super::SymbolSelection::Identified(id) = selection {
-                        rift_protocol::identity::SymbolIdentity::parse(id)
-                            .is_ok_and(|id| id.owner().is_local())
+                        rift_protocol::identity::SymbolFqdn::parse(id)
+                            .is_ok_and(|id| id.namespace().is_local())
                     } else {
                         true
                     }
@@ -279,6 +329,73 @@ fn admit_pattern<'a>(
     }
     push_pattern_children(pattern, pending);
     Ok(())
+}
+
+fn reads_namespace_pattern(pattern: &TriplePattern) -> bool {
+    let namespace = |value: &TermPattern| match value {
+        TermPattern::NamedNode(iri) => iri.as_str().starts_with(NAMESPACE_URI_PREFIX),
+        TermPattern::Literal(_) | TermPattern::Triple(_) => false,
+        TermPattern::Variable(_) => true,
+    };
+    let class = match &pattern.object {
+        TermPattern::NamedNode(iri) => {
+            iri.as_str().strip_prefix(super::VOCABULARY_NAMESPACE) == Some("Namespace")
+        }
+        TermPattern::Literal(_) | TermPattern::Triple(_) => false,
+        TermPattern::Variable(_) => true,
+    };
+    namespace(&pattern.subject)
+        && match &pattern.predicate {
+            NamedNodePattern::NamedNode(predicate) if predicate.as_ref() == rdf::TYPE => class,
+            NamedNodePattern::NamedNode(predicate) => {
+                package_namespace_predicate(predicate) && namespace(&pattern.object)
+            }
+            NamedNodePattern::Variable(_) => class || namespace(&pattern.object),
+        }
+}
+
+fn package_namespace_predicate(predicate: &NamedNode) -> bool {
+    predicate.as_str().strip_prefix(super::VOCABULARY_NAMESPACE) == Some("packageNamespace")
+}
+
+fn reads_namespace_path(path: &PropertyPathExpression) -> bool {
+    use PropertyPathExpression::{
+        Alt, Inv, Link, Nps, OneOrMorePath, Seq, ZeroOrMorePath, ZeroOrOnePath,
+    };
+
+    let mut pending = vec![path];
+    while let Some(path) = pending.pop() {
+        match path {
+            Link(predicate) => {
+                if predicate.as_ref() == rdf::TYPE || package_namespace_predicate(predicate) {
+                    return true;
+                }
+            }
+            Inv(path) | OneOrMorePath(path) | ZeroOrMorePath(path) | ZeroOrOnePath(path) => {
+                pending.push(path);
+            }
+            Alt(left, right) | Seq(left, right) => pending.extend([left.as_ref(), right.as_ref()]),
+            Nps(predicates) => {
+                if !predicates
+                    .iter()
+                    .any(|predicate| predicate.as_ref() == rdf::TYPE)
+                    || !predicates.iter().any(package_namespace_predicate)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn legacy_reification(pattern: &TriplePattern) -> bool {
+    let NamedNodePattern::NamedNode(predicate) = &pattern.predicate else {
+        return false;
+    };
+    [rdf::SUBJECT, rdf::PREDICATE, rdf::OBJECT].contains(predicate)
+        || (*predicate == rdf::TYPE
+            && matches!(&pattern.object, TermPattern::NamedNode(class) if *class == rdf::STATEMENT))
 }
 
 /// Renames a `GROUP_CONCAT` to the bounded aggregate taking its separator.
@@ -341,7 +458,7 @@ fn at_most_one_row(mut pattern: &QueryExpression) -> bool {
 /// share no variable; the parser already turned blank nodes into variables. The scan
 /// compares every pair once per reached pattern.
 fn is_disconnected(patterns: &[TriplePattern]) -> bool {
-    let terms: Vec<Vec<String>> = patterns.iter().map(pattern_terms).collect();
+    let terms: Vec<Vec<&str>> = patterns.iter().map(pattern_terms).collect();
     let bound: Vec<usize> = (0..terms.len())
         .filter(|index| !terms[*index].is_empty())
         .collect();
@@ -359,7 +476,7 @@ fn is_disconnected(patterns: &[TriplePattern]) -> bool {
 
 /// Marks every bound pattern sharing a term with pattern `index` reached.
 fn reach_neighbors(
-    terms: &[Vec<String>],
+    terms: &[Vec<&str>],
     bound: &[usize],
     index: usize,
     reached: &mut [bool],
@@ -379,19 +496,22 @@ fn reach_neighbors(
 }
 
 /// The variables one triple pattern binds.
-fn pattern_terms(pattern: &TriplePattern) -> Vec<String> {
-    let term = |term: &TermPattern| match term {
-        TermPattern::Variable(variable) => Some(variable.as_str().to_owned()),
-        TermPattern::NamedNode(_) | TermPattern::Literal(_) => None,
-    };
-    let predicate = match &pattern.predicate {
-        NamedNodePattern::Variable(variable) => Some(variable.as_str().to_owned()),
-        NamedNodePattern::NamedNode(_) => None,
-    };
-    [term(&pattern.subject), predicate, term(&pattern.object)]
-        .into_iter()
-        .flatten()
-        .collect()
+fn pattern_terms(pattern: &TriplePattern) -> Vec<&str> {
+    let mut variables = Vec::new();
+    let mut pending = vec![pattern];
+    while let Some(pattern) = pending.pop() {
+        if let NamedNodePattern::Variable(variable) = &pattern.predicate {
+            variables.push(variable.as_str());
+        }
+        for term in [&pattern.subject, &pattern.object] {
+            match term {
+                TermPattern::Variable(variable) => variables.push(variable.as_str()),
+                TermPattern::Triple(triple) => pending.push(triple),
+                TermPattern::NamedNode(_) | TermPattern::Literal(_) => {}
+            }
+        }
+    }
+    variables
 }
 
 /// Pushes the patterns and expressions one pattern holds.

@@ -1,4 +1,6 @@
-use super::{DocumentationCollection, DocumentationContentIdentity, DocumentationDigest, SymbolId};
+use super::{
+    DocumentationCollection, DocumentationContentIdentity, DocumentationDigest, SymbolFqdn,
+};
 use get_size2::{GetSize, GetSizeTracker};
 
 impl GetSize for DocumentationCollection {
@@ -20,9 +22,9 @@ impl GetSize for DocumentationCollection {
             .saturating_add(references)
             .saturating_add(blocks)
             .saturating_add(sources);
-        bytes = bytes.saturating_add(rift_protocol::btree_material_bytes::<SymbolId, Vec<usize>>(
-            self.references.len(),
-        ));
+        bytes = bytes.saturating_add(
+            rift_protocol::btree_material_bytes::<SymbolFqdn, Vec<usize>>(self.references.len()),
+        );
         bytes = bytes.saturating_add(rift_protocol::btree_material_bytes::<
             DocumentationDigest,
             usize,

@@ -3,48 +3,43 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-use rift_core::symbol_identity;
 use rift_protocol::documentation::{
     DOCUMENTATION_REFERENCES_CEILING, DOCUMENTATION_TEXT_BYTES_CEILING,
     DocumentationContentIdentity, DocumentationReference, DocumentationReferenceCandidate,
     DocumentationReferenceEvidence, DocumentationSourceIdentity, DocumentationUnresolvedReason,
 };
 use rift_protocol::index::PACKAGE_SYMBOLS_CEILING;
-use rift_protocol::read::{Language, SymbolId, TextRange};
+use rift_protocol::read::{Language, SymbolFqdn, TextRange};
 
 use super::identity::canonical_digest;
-use super::input::{source_path, validate_identity};
+use super::input::validate_identity;
 use rift_error::{RiftError, errors};
 
 /// One declaration spelling and the owner and language established by the canonical codec.
 #[derive(Debug)]
 pub struct DocumentationSymbol {
-    wire: SymbolId,
-    scope: Option<(rift_protocol::identity::SymbolAddressOwner, Language)>,
+    wire: SymbolFqdn,
+    scope: (rift_protocol::identity::SymbolAddressNamespace, Language),
 }
 
 impl DocumentationSymbol {
     /// Reads the canonical scope once.
     #[must_use]
-    pub fn new(wire: SymbolId) -> Self {
-        let scope = rift_protocol::identity::SymbolIdentity::parse(&wire.0)
-            .ok()
-            .map(|id| (id.owner().clone(), id.language().clone()));
+    pub fn new(wire: SymbolFqdn) -> Self {
+        let scope = (wire.namespace(), wire.language());
         Self { wire, scope }
     }
 
     /// Returns the unmodified wire identity.
     #[must_use]
-    pub const fn wire(&self) -> &SymbolId {
+    pub const fn wire(&self) -> &SymbolFqdn {
         &self.wire
     }
 
-    /// Returns the canonical owner and language when established.
+    /// Returns the canonical namespace and language.
     #[must_use]
-    pub fn scope(&self) -> Option<(&rift_protocol::identity::SymbolAddressOwner, &Language)> {
-        self.scope
-            .as_ref()
-            .map(|(owner, language)| (owner, language))
+    pub const fn scope(&self) -> (&rift_protocol::identity::SymbolAddressNamespace, &Language) {
+        (&self.scope.0, &self.scope.1)
     }
 
     /// Validates declaration facts using this spelling's established canonical scope.
@@ -101,9 +96,8 @@ impl DocumentationSymbol {
             language,
             name,
             qualified_name,
-            source,
             &range,
-            self.scope().map(|(_, language)| language),
+            Some(self.scope().1),
         )?;
         Ok(DocumentationDeclaration {
             symbol: &self.wire,
@@ -119,7 +113,7 @@ impl DocumentationSymbol {
 /// A borrowed declaration's identity and name-resolution facts.
 #[derive(Clone, Debug)]
 pub struct DocumentationDeclaration<'declaration> {
-    symbol: &'declaration SymbolId,
+    symbol: &'declaration SymbolFqdn,
     language: &'declaration Language,
     name: &'declaration str,
     qualified_name: &'declaration str,
@@ -132,9 +126,9 @@ impl<'declaration> DocumentationDeclaration<'declaration> {
     ///
     /// # Errors
     ///
-    /// Returns a typed refusal for invalid names, ranges, or a mismatched symbol identity.
+    /// Returns a typed refusal for invalid names, ranges, or a mismatched symbol FQDN.
     pub fn new(
-        symbol: &'declaration SymbolId,
+        symbol: &'declaration SymbolFqdn,
         language: &'declaration Language,
         name: &'declaration str,
         qualified_name: &'declaration str,
@@ -142,7 +136,7 @@ impl<'declaration> DocumentationDeclaration<'declaration> {
         range: TextRange,
     ) -> Result<Self, RiftError> {
         validate_identity(source)?;
-        validate_declaration(symbol, language, name, qualified_name, source, &range, None)?;
+        validate_declaration(symbol, language, name, qualified_name, &range, None)?;
         Ok(Self {
             symbol,
             language,
@@ -155,7 +149,7 @@ impl<'declaration> DocumentationDeclaration<'declaration> {
 
     /// Returns the exact declaration identity.
     #[must_use]
-    pub const fn symbol(&self) -> &SymbolId {
+    pub const fn symbol(&self) -> &SymbolFqdn {
         self.symbol
     }
 
@@ -186,11 +180,10 @@ impl<'declaration> DocumentationDeclaration<'declaration> {
 }
 
 fn validate_declaration(
-    symbol: &SymbolId,
+    symbol: &SymbolFqdn,
     language: &Language,
     name: &str,
     qualified_name: &str,
-    source: &DocumentationContentIdentity,
     range: &TextRange,
     canonical_language: Option<&Language>,
 ) -> Result<(), RiftError> {
@@ -204,14 +197,8 @@ fn validate_declaration(
             .field("declaration.name")
             .fail();
     }
-    let accepted_symbol = if let Some(known) = canonical_language {
-        known == language
-    } else if let Ok(identity) = rift_protocol::identity::SymbolIdentity::parse(&symbol.0) {
-        identity.language() == language
-    } else {
-        let path = declaration_path(source)?;
-        symbol.0 == symbol_identity(&language.identity_segment(), &path, qualified_name)
-    };
+    let accepted_symbol = canonical_language
+        .map_or_else(|| symbol.language() == *language, |known| known == language);
     if !accepted_symbol {
         return errors::analysis::documentation_identity_invalid()
             .field("declaration.symbol")
@@ -223,29 +210,6 @@ fn validate_declaration(
             .fail();
     }
     Ok(())
-}
-
-pub(super) fn declaration_path(source: &DocumentationContentIdentity) -> Result<String, RiftError> {
-    let path = source_path(source)?;
-    match &source.source {
-        DocumentationSourceIdentity::Project { .. } => Ok(path),
-        DocumentationSourceIdentity::Package { unit } => {
-            let parsed = rift_core::SourceUnitId::parse(&unit.0).map_err(|_| {
-                errors::analysis::documentation_identity_invalid()
-                    .field("source.unit")
-                    .error()
-            })?;
-            parsed
-                .to_string()
-                .strip_prefix("rift://source/")
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    errors::analysis::documentation_identity_invalid()
-                        .field("source.unit")
-                        .error()
-                })
-        }
-    }
 }
 
 /// Exact references and unresolved candidates from one bounded resolution pass.
@@ -384,7 +348,7 @@ pub(super) fn validate_candidate(
 
 #[derive(Clone, Copy)]
 enum NameMatch<'declaration> {
-    Unique(&'declaration SymbolId),
+    Unique(&'declaration SymbolFqdn),
     Ambiguous,
 }
 
@@ -440,7 +404,7 @@ impl<'declaration> DeclarationNames<'declaration> {
         &self,
         candidate: &DocumentationReferenceCandidate,
     ) -> Result<
-        (&'declaration SymbolId, DocumentationReferenceEvidence),
+        (&'declaration SymbolFqdn, DocumentationReferenceEvidence),
         DocumentationUnresolvedReason,
     > {
         self.resolve_name(&candidate.authored, candidate.language.as_ref())
@@ -451,7 +415,7 @@ impl<'declaration> DeclarationNames<'declaration> {
         authored: &str,
         language: Option<&Language>,
     ) -> Result<
-        (&'declaration SymbolId, DocumentationReferenceEvidence),
+        (&'declaration SymbolFqdn, DocumentationReferenceEvidence),
         DocumentationUnresolvedReason,
     > {
         let key = (authored, language.map(language_key));
@@ -472,7 +436,7 @@ fn language_key(language: &Language) -> LanguageKey<'_> {
 fn add_name<'declaration>(
     index: &mut BTreeMap<NameKey<'declaration>, NameMatch<'declaration>>,
     key: NameKey<'declaration>,
-    symbol: &'declaration SymbolId,
+    symbol: &'declaration SymbolFqdn,
 ) {
     index
         .entry(key)
@@ -486,7 +450,7 @@ fn add_name<'declaration>(
 fn exact_match(
     found: NameMatch<'_>,
     evidence: DocumentationReferenceEvidence,
-) -> Result<(&SymbolId, DocumentationReferenceEvidence), DocumentationUnresolvedReason> {
+) -> Result<(&SymbolFqdn, DocumentationReferenceEvidence), DocumentationUnresolvedReason> {
     match found {
         NameMatch::Unique(symbol) => Ok((symbol, evidence)),
         NameMatch::Ambiguous => Err(DocumentationUnresolvedReason::Ambiguous),
@@ -501,7 +465,7 @@ mod tests {
         DocumentationContentIdentity, DocumentationReferenceCandidate,
         DocumentationReferenceEvidence, DocumentationSourceIdentity, DocumentationUnresolvedReason,
     };
-    use rift_protocol::read::{Language, ProjectPath, SymbolId, TextRange};
+    use rift_protocol::read::{Language, ProjectPath, SymbolFqdn, TextRange};
 
     fn source(path: &str) -> DocumentationContentIdentity {
         DocumentationContentIdentity {
@@ -519,21 +483,21 @@ mod tests {
         }
     }
 
-    fn identity(language: &str, namespace: &str, qualified_name: &str) -> SymbolId {
+    fn identity(language: &str, namespace: &str, qualified_name: &str) -> SymbolFqdn {
         let path = rift_protocol::identity::SymbolPath::declaration(
             vec![namespace.to_owned()],
             qualified_name.split("::").map(str::to_owned).collect(),
         );
-        let identity = rift_protocol::identity::SymbolIdentity::new(
-            rift_protocol::identity::SymbolOwner::Local,
-            Language {
+        let identity = rift_protocol::identity::SymbolFqdn::new(
+            rift_protocol::identity::SymbolNamespace::Local,
+            &Language {
                 name: language.to_owned(),
                 dialect: None,
             },
-            path,
+            &path,
         )
         .expect("canonical fixture identity");
-        SymbolId::parse(&identity.wire_identity()).expect("canonical symbol")
+        SymbolFqdn::parse(identity.as_str()).expect("canonical symbol")
     }
 
     fn candidate(spelling: &str, start: u64) -> DocumentationReferenceCandidate {
@@ -551,6 +515,7 @@ mod tests {
 
     #[test]
     fn canonical_documentation_symbol_matches_raw_identity_name_and_range_refusals() {
+        assert!(SymbolFqdn::parse("rift://symbol/local/~/rust/app/%GG").is_err());
         let rust = language();
         let python = Language::from_identity_segment("python").expect("Python");
         let unit = source("src/lib.rs");
@@ -560,14 +525,6 @@ mod tests {
             (canonical.clone(), &python, "Café", 0, 5, false),
             (canonical.clone(), &rust, "", 0, 5, false),
             (canonical, &rust, "Café", 7, 5, false),
-            (
-                SymbolId("rift://symbol/local/rust/app/%GG".into()),
-                &rust,
-                "Café",
-                0,
-                5,
-                false,
-            ),
         ] {
             let symbol = super::DocumentationSymbol::new(wire.clone());
             let raw = DocumentationDeclaration::new(
@@ -594,25 +551,25 @@ mod tests {
     }
 
     #[test]
-    fn test_released_declaration_path_keeps_registry_and_runtime_owners() {
-        use rift_protocol::identity::SymbolOwner;
+    fn test_released_declaration_addresses_share_package_coordinates_across_registries() {
+        use rift_protocol::identity::SymbolNamespace;
 
         let owners = [
-            SymbolOwner::Package {
+            SymbolNamespace::Package {
                 manager: "cargo".to_owned(),
                 registry: "crates.io".to_owned(),
                 name: "beacon".to_owned(),
             },
-            SymbolOwner::Package {
+            SymbolNamespace::Package {
                 manager: "cargo".to_owned(),
                 registry: "registry.example:8443/cargo".to_owned(),
                 name: "beacon".to_owned(),
             },
-            SymbolOwner::Runtime {
+            SymbolNamespace::Runtime {
                 runtime: "rustc".to_owned(),
             },
         ];
-        let mut addresses = std::collections::BTreeSet::new();
+        let mut addresses = Vec::new();
         for owner in owners {
             let unit = rift_core::SourceUnitId::for_owner(owner.clone(), "src/lib.rs")
                 .expect("released source unit");
@@ -624,21 +581,21 @@ mod tests {
                 },
                 cell: None,
             };
-            let identity = rift_protocol::identity::SymbolIdentity::new(
+            let identity = rift_protocol::identity::SymbolFqdn::new(
                 owner.clone(),
-                language(),
-                rift_protocol::identity::SymbolPath::declaration(
+                &language(),
+                &rift_protocol::identity::SymbolPath::declaration(
                     vec!["fixture".to_owned()],
                     vec!["open".to_owned()],
                 ),
             )
-            .expect("released symbol owner");
-            let identity = SymbolId::parse(&identity.wire_identity()).expect("canonical symbol");
+            .expect("released symbol FQDN");
+            let identity = SymbolFqdn::parse(identity.as_str()).expect("canonical symbol");
             assert_eq!(
-                rift_protocol::identity::SymbolIdentity::parse(&identity.0)
-                    .expect("canonical owner")
-                    .owner(),
-                &owner.address_owner(),
+                rift_protocol::identity::SymbolFqdn::parse(identity.as_str())
+                    .expect("canonical FQDN")
+                    .namespace(),
+                owner.address_namespace(),
             );
             DocumentationDeclaration::new(
                 &identity,
@@ -649,17 +606,13 @@ mod tests {
                 TextRange { start: 0, end: 20 },
             )
             .expect("declaration retains complete source owner");
-            assert!(addresses.insert((identity, address)));
+            addresses.push((identity, address));
         }
-        assert_eq!(addresses.len(), 3);
-        assert_eq!(
-            addresses
-                .iter()
-                .map(|(id, _)| id)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            2
-        );
+        let [public, mirror, runtime] = addresses.as_slice() else {
+            panic!("three source selections");
+        };
+        assert_eq!(public, mirror);
+        assert_ne!(public, runtime);
     }
 
     #[test]
@@ -810,10 +763,11 @@ mod tests {
     }
 
     #[test]
-    fn test_mismatched_symbol_identity_is_refused() {
+    fn test_mismatched_symbol_fqdn_language_is_refused() {
         let source = source("src/lib.rs");
         let language = language();
-        let identity = SymbolId(rift_core::symbol_identity("rust", "src/lib.rs", "close"));
+        let identity = SymbolFqdn::parse("rift://symbol/local/~/python/@file/src/lib.rs#close")
+            .expect("canonical symbol FQDN");
         let range = TextRange { start: 0, end: 20 };
         let error =
             DocumentationDeclaration::new(&identity, &language, "open", "open", &source, range)

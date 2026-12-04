@@ -11,7 +11,7 @@ use std::sync::{Arc, PoisonError};
 
 use rift_core::{FileDigest, ProjectPath};
 use rift_error::RiftError;
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use sha2::{Digest as _, Sha256};
 
@@ -155,7 +155,7 @@ impl RepositoryView {
     pub(crate) fn open(
         store: Arc<RepositoryContent>,
         location: &Location,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         policy: &str,
     ) -> Result<Self, RiftError> {
         if !owner.is_local() || policy.is_empty() {

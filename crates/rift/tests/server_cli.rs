@@ -2535,7 +2535,7 @@ fn stale_document_is_replaced_by_a_fresh_election() -> TestResult {
         identity: stale_identity(),
         server: None,
         root: None,
-        owner: None,
+        namespace: None,
     };
     fs::write(document_path(root), serde_json::to_vec(&stale)?)?;
     assert!(
@@ -2828,7 +2828,7 @@ fn status_reports_absent_stale_and_serving_states() -> TestResult {
         identity: stale_identity(),
         server: None,
         root: None,
-        owner: None,
+        namespace: None,
     };
     fs::write(document_path(root), serde_json::to_vec(&stale)?)?;
     let stale_status = rift(root, &["server", "status"])?;

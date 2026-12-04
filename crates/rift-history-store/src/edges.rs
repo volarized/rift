@@ -13,10 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::RiftError;
 use rift_protocol::dependencies::PackageContextEntry;
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::{
     CO_CHANGE_COMMIT_DECLARATIONS_MAX, CO_CHANGE_SYMBOLS_MAX, CoChangeTruncation, HistoryChange,
-    HistoryCommit, HistoryEdge, ProjectPath, SymbolId, SymbolVersionKind,
+    HistoryCommit, HistoryEdge, ProjectPath, SymbolFqdn, SymbolVersionKind,
 };
 use rift_protocol::revision::Revision;
 
@@ -75,15 +75,15 @@ pub struct DeclarationKey {
 /// the [`CoChangeTruncation`] the tally answers.
 #[derive(Debug)]
 pub struct CoChangeTally {
-    symbol: SymbolId,
-    counts: BTreeMap<SymbolId, u64>,
+    symbol: SymbolFqdn,
+    counts: BTreeMap<SymbolFqdn, u64>,
     commits_past_bound: u64,
 }
 
 impl CoChangeTally {
     /// An empty tally for `symbol`.
     #[must_use]
-    pub const fn new(symbol: SymbolId) -> Self {
+    pub const fn new(symbol: SymbolFqdn) -> Self {
         Self {
             symbol,
             counts: BTreeMap::new(),
@@ -103,7 +103,7 @@ impl CoChangeTally {
     pub fn count_commit(
         &mut self,
         changed: &[DeclarationKey],
-        bound: &mut dyn FnMut(&DeclarationKey) -> Result<Option<SymbolId>, RiftError>,
+        bound: &mut dyn FnMut(&DeclarationKey) -> Result<Option<SymbolFqdn>, RiftError>,
     ) -> Result<(), RiftError> {
         if changed.len() > CO_CHANGE_COMMIT_DECLARATIONS_MAX {
             self.commits_past_bound = self.commits_past_bound.saturating_add(1);
@@ -128,7 +128,7 @@ impl CoChangeTally {
     /// bounds left out; the truncation is `None` when they left out nothing.
     #[must_use]
     pub fn into_edges(self) -> (Vec<HistoryEdge>, Option<CoChangeTruncation>) {
-        let mut ranked: Vec<(SymbolId, u64)> = self.counts.into_iter().collect();
+        let mut ranked: Vec<(SymbolFqdn, u64)> = self.counts.into_iter().collect();
         ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
         let symbols_past_bound = ranked.len().saturating_sub(CO_CHANGE_SYMBOLS_MAX);
         ranked.truncate(CO_CHANGE_SYMBOLS_MAX);
@@ -150,7 +150,7 @@ impl CoChangeTally {
 pub struct RevisionUse {
     /// The served workspace revision.
     pub workspace: Revision,
-    /// The package release it uses, as `rift://revision/<manager>/<registry>/<name>@<version>`.
+    /// The package release it uses, as `rift://revision/<authority>/<name>@<version>`.
     pub release: Revision,
 }
 
@@ -176,7 +176,7 @@ pub fn revision_uses(workspace: &Revision, packages: &[PackageContextEntry]) -> 
 
 /// The release one dependency context entry pins, when it pins one exactly.
 fn pinned_release(entry: &PackageContextEntry) -> Option<Revision> {
-    let owner = SymbolOwner::Package {
+    let owner = SymbolNamespace::Package {
         manager: entry.manager.clone(),
         registry: entry.registry.clone()?,
         name: entry.name.clone(),

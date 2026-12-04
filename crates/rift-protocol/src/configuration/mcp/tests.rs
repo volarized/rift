@@ -114,7 +114,7 @@ fn registration_model_refuses_unknown_fields_and_nonstring_paths() {
 fn accepted_registration_names_fit_the_canonical_local_scope() {
     let schema = serde_json::to_value(schemars::schema_for!(McpConfiguration)).expect("schema");
     let validator = jsonschema::validator_for(&schema).expect("registration schema");
-    let boundary = crate::identity::SYMBOL_ID_BYTES_MAX - "local@".len();
+    let boundary = crate::identity::SYMBOL_FQDN_BYTES_MAX - "local@".len();
     for (length, accepted) in [(boundary, true), (boundary + 1, false)] {
         let name = "a".repeat(length);
         let scope = format!("local@{name}");

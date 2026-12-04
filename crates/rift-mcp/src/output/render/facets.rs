@@ -3,20 +3,20 @@
 use super::layout;
 use crate::output::text::{TextError, TextWriter, quoted, visible};
 use rift_protocol::mcp_facets::{Facet, SymbolFacets};
-use rift_protocol::read::SymbolId;
+use rift_protocol::read::SymbolFqdn;
 
 pub(super) fn answer(out: &mut TextWriter, result: &SymbolFacets) -> Result<(), TextError> {
     let page = layout::page_fact(&result.pagination);
     for (index, declaration) in result.declarations.iter().enumerate() {
         declaration_text(
             out,
-            &result.symbol,
+            &result.fqdn,
             declaration,
             (index == 0).then_some(page.as_deref()).flatten(),
         )?;
     }
     if result.declarations.is_empty() {
-        out.raw_line(0, &visible(result.symbol.as_str()))?;
+        out.raw_line(0, &visible(result.fqdn.as_str()))?;
         if let Some(page) = page {
             out.raw_line(0, &page)?;
         }
@@ -27,20 +27,16 @@ pub(super) fn answer(out: &mut TextWriter, result: &SymbolFacets) -> Result<(), 
 
 fn declaration_text(
     out: &mut TextWriter,
-    symbol: &SymbolId,
+    symbol: &SymbolFqdn,
     declaration: &Facet,
     page: Option<&str>,
 ) -> Result<(), TextError> {
     let facet = &declaration.facet;
-    let ordinal = facet.declaration.saturating_add(1);
-    out.raw_line(
-        0,
-        &format!("facet {ordinal} of {}", visible(symbol.as_str())),
-    )?;
+    out.raw_line(0, &format!("facet of {}", visible(symbol.as_str())))?;
     if let Some(page) = page {
         out.raw_line(0, page)?;
     }
-    let unit = &facet.source.span.unit;
+    let unit = &facet.span.unit;
     let path = unit.project_path();
     let path = visible(path.as_deref().unwrap_or(unit.as_str()));
     out.raw_line(
@@ -48,8 +44,8 @@ fn declaration_text(
         &format!(
             "declared in {} | bytes {}..{}",
             quoted(&path, &[" | "]),
-            facet.range.start,
-            facet.range.end
+            facet.span.range.start,
+            facet.span.range.end
         ),
     )?;
     out.raw_line(0, "code:")?;

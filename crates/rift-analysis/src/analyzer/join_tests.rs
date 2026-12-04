@@ -30,7 +30,7 @@ fn named_commonjs_analysis(
         name: "beacon".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("fixture package owner");
+    let owner = package.namespace().expect("fixture package owner");
     let origin = super::fixture::origin(&package);
     let language = ShippedLanguage::JavaScript.language();
     let paths = ["index.js", "lib/entry.js", "lib/request.js", "lib/other.js"]
@@ -52,14 +52,14 @@ fn named_commonjs_analysis(
         r#"{"name":"beacon","version":"1.0.0","main":"index.js"}"#
     };
     let metadata = [crate::PackageSource::new(&metadata_path, metadata_source)];
-    let mut modules = vec![crate::NamespaceModule::new(
+    let mut modules = vec![crate::ModuleObservation::new(
         "beacon",
         sources[0],
         &[],
         &["node", "require"],
     )];
     if conflicting_subpath {
-        modules.push(crate::NamespaceModule::new(
+        modules.push(crate::ModuleObservation::new(
             "beacon/lib/request.js",
             sources[3],
             &[],
@@ -108,7 +108,7 @@ fn named_commonjs_forwarding_places_the_declaration_and_exact_export_edge() {
     assert_eq!(cold.publication(), cached.publication());
     let root = symbol_at(&cold, "lib/request.js", "requestRoot")
         .expect("named forwarding admits the exact local declaration");
-    let root_id = rift_protocol::identity::SymbolIdentity::parse(root.symbol.as_str())
+    let root_id = rift_protocol::identity::SymbolFqdn::parse(root.symbol.as_str())
         .expect("defining package identity");
     assert_eq!(
         root_id.qualified_path(),
@@ -120,7 +120,7 @@ fn named_commonjs_forwarding_places_the_declaration_and_exact_export_edge() {
         .iter()
         .find(|row| row.symbol.as_str().ends_with("#request"))
         .expect("named forward published");
-    let alias_id = rift_protocol::identity::SymbolIdentity::parse(alias.symbol.as_str())
+    let alias_id = rift_protocol::identity::SymbolFqdn::parse(alias.symbol.as_str())
         .expect("forwarded package identity");
     assert_eq!(
         alias_id.qualified_path(),
@@ -195,10 +195,10 @@ fn named_commonjs_forwarding_refuses_unproved_or_colliding_owners() {
         // Without a forward the file is named by its path, unless another file's entry has
         // that name.
         let root = symbol_at(&result, "lib/request.js", "requestRoot").map(|row| {
-            rift_protocol::identity::SymbolIdentity::parse(row.symbol.as_str())
+            rift_protocol::identity::SymbolFqdn::parse(row.symbol.as_str())
                 .expect("package identity")
                 .qualified_path()
-                .to_vec()
+                .clone()
         });
         assert_eq!(
             root,
@@ -223,7 +223,7 @@ fn conditional_analysis(files: Vec<(&str, &str)>) -> super::PackageAnalysis {
         name: "beacon".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("fixture package owner");
+    let owner = package.namespace().expect("fixture package owner");
     let origin = super::fixture::origin(&package);
     let language = ShippedLanguage::TypeScript.language();
     let files = files
@@ -245,8 +245,8 @@ fn conditional_analysis(files: Vec<(&str, &str)>) -> super::PackageAnalysis {
     let esm = [sources[0]];
     let cjs = [sources[2]];
     let modules = [
-        crate::NamespaceModule::new("beacon", sources[1], &esm, &["import"]),
-        crate::NamespaceModule::new("beacon", sources[3], &cjs, &["require"]),
+        crate::ModuleObservation::new("beacon", sources[1], &esm, &["import"]),
+        crate::ModuleObservation::new("beacon", sources[3], &cjs, &["require"]),
     ];
     let bytes = sources
         .iter()
@@ -276,7 +276,7 @@ fn syntax_element_analysis(files: Vec<(&str, &str)>) -> super::PackageAnalysis {
         runtime: "node".to_owned(),
         version: "26.11.1".to_owned(),
     };
-    let owner = runtime.owner().expect("fixture runtime owner");
+    let owner = runtime.namespace().expect("fixture runtime owner");
     let origin = rift_core::ContributionOrigin::new(
         Some(rift_core::SourceLocation::Stdlib {
             runtime: Some(runtime),
@@ -290,7 +290,7 @@ fn syntax_element_analysis(files: Vec<(&str, &str)>) -> super::PackageAnalysis {
         name: "@types/node".to_owned(),
         version: "26.6.4".to_owned(),
     };
-    let physical_owner = companion.owner().expect("companion package owner");
+    let physical_owner = companion.namespace().expect("companion package owner");
     let physical_origin = super::fixture::origin(&companion);
     let physical_unit = rift_core::SourceUnitId::for_owner(physical_owner, "fs.d.ts")
         .expect("archive-root-relative companion path");
@@ -309,7 +309,7 @@ fn syntax_element_analysis(files: Vec<(&str, &str)>) -> super::PackageAnalysis {
         crate::PackageSource::new(&files[1].0, files[1].1),
     ];
     let declarations = [sources[0]];
-    let modules = [crate::NamespaceModule::new(
+    let modules = [crate::ModuleObservation::new(
         "fs",
         sources[1],
         &declarations,
@@ -375,7 +375,7 @@ fn object_for<'publication>(
         .publication()
         .objects
         .iter()
-        .filter(|object| object.id.as_ref() == Some(&declaration.symbol));
+        .filter(|object| object.fqdn.as_ref() == Some(&declaration.symbol));
     let object = objects
         .next()
         .expect("a declaration refers to one logical object");
@@ -424,21 +424,26 @@ fn assert_unique_identities(analysis: &super::PackageAnalysis) {
     let identities: BTreeSet<&str> = publication
         .objects
         .iter()
-        .filter_map(|symbol| symbol.id.as_ref().map(|id| id.0.as_str()))
+        .filter_map(|symbol| {
+            symbol
+                .fqdn
+                .as_ref()
+                .map(rift_protocol::identity::SymbolFqdn::as_str)
+        })
         .collect();
     assert_eq!(
         identities.len(),
         publication
             .objects
             .iter()
-            .filter(|object| object.id.is_some())
+            .filter(|object| object.fqdn.is_some())
             .count(),
         "no two records share one identity"
     );
     for object in publication
         .objects
         .iter()
-        .filter(|object| object.id.is_none())
+        .filter(|object| object.fqdn.is_none())
     {
         let coverage = publication
             .coverage
@@ -508,7 +513,7 @@ fn test_a_python_stub_joins_its_module_into_one_symbol_per_name() {
         .publication()
         .documents
         .iter()
-        .find(|document| document.identity == joined.symbol.0)
+        .find(|document| document.identity == joined.symbol.as_str())
         .expect("the joined symbol ranks under one document");
     assert_eq!(document.signature.as_deref(), Some("def f(x: int) -> int:"));
     for form in [("f", 0), ("f", 1)] {
@@ -1124,9 +1129,8 @@ fn test_syntax_element_declare_module_members_join_the_runtime_module() {
     let unit = rift_core::SourceUnitId::parse(&companion.unit.0).expect("physical companion unit");
     assert_eq!(unit.key().as_str(), "fs.d.ts");
     assert!(unit.source_owner().is_some_and(|owner| matches!(owner,
-        rift_protocol::identity::SymbolOwner::Package { manager, registry, name }
-            if manager == "npm" && registry == "registry.npmjs.org"
-                && name == "@types/node")));
+        rift_protocol::identity::SymbolNamespace::Package { manager, name, .. }
+            if manager == "npm" && name == "@types/node")));
     assert!(
         publication
             .files()
@@ -1181,12 +1185,12 @@ fn test_a_joined_declaration_records_its_stub_forms_and_ranges() {
         .iter()
         .find(|held| held.file().path().as_str() == "mod.pyi")
         .expect("the stub is analyzed");
-    assert_eq!(
-        stub_file.placement.identity_path(),
-        "pypi/pypi.org/beacon/mod.pyi"
-    );
+    assert_eq!(stub_file.placement.identity_path(), "pypi/beacon/~/mod.pyi");
 
-    let identities: Vec<String> = forms.iter().map(|form| form.identity().0.clone()).collect();
+    let identities: Vec<String> = forms
+        .iter()
+        .map(|form| form.identity().as_str().to_owned())
+        .collect();
     assert_eq!(
         identities,
         [
@@ -1360,7 +1364,7 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
         name: "beacon".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: package.clone(),
@@ -1396,8 +1400,8 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
 
     let start = symbol_at(&analysis, "beacon/__init__.py", "start").expect("start joins");
     assert_eq!(
-        start.symbol.0,
-        "rift://symbol/pypi/beacon/python/beacon#start"
+        start.symbol.as_str().to_owned(),
+        "rift://symbol/pypi/beacon/~/python/beacon#start"
     );
     assert_eq!(
         binding_signature_displays(

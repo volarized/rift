@@ -6,7 +6,7 @@ use rift_core::{ContributionOrigin, ProjectPath, SourceKind, SourceLocation, Sou
 use rift_error::{RiftError, errors};
 #[cfg(feature = "collector")]
 use rift_protocol::configuration::WorkspaceConfiguration;
-use rift_protocol::identity::{SourceDigest, SymbolOwner};
+use rift_protocol::identity::{SourceDigest, SymbolNamespace};
 use rift_protocol::index::PACKAGE_SOURCE_BYTES_CEILING;
 use rift_protocol::index::PackageArtifact;
 use rift_protocol::read::Language;
@@ -33,10 +33,10 @@ mod import_root;
 #[cfg(feature = "collector")]
 pub(crate) use import_root::{validate_roots, validate_runtime_roots};
 #[cfg(feature = "collector")]
-mod namespace;
+mod module;
 
 #[cfg(feature = "collector")]
-pub use namespace::{NamespaceInput, NamespaceModule};
+pub use module::{ModuleObservation, ModulePlacementInput};
 #[cfg(feature = "collector")]
 mod rust_target;
 #[cfg(feature = "collector")]
@@ -324,17 +324,16 @@ impl<'source> PackageSource<'source> {
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when the unit has no released owner or its origin differs.
+    /// Returns [`RiftError`] when the unit has no released namespace or its origin differs.
     pub fn with_source_unit(
         mut self,
         unit: &'source SourceUnitId,
         origin: &'source ContributionOrigin,
     ) -> Result<Self, RiftError> {
-        let owner = unit
+        let namespace = unit
             .source_owner()
             .ok_or_else(|| errors::analysis::package_input_origin_invalid().error())?;
-        validate_owner(owner)?;
-        validate_physical_origin(owner, origin)?;
+        validate_unit_origin(namespace, origin)?;
         self.physical = Some((unit, origin));
         Ok(self)
     }
@@ -402,10 +401,10 @@ impl<'source> PackageSource<'source> {
     }
 }
 
-/// One exact package or runtime owner and its selected source bytes.
+/// One exact package or runtime namespace and its selected source bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct ExactPackageInput<'input> {
-    owner: &'input SymbolOwner,
+    namespace: &'input SymbolNamespace,
     release_version: &'input str,
     #[cfg(feature = "collector")]
     rust_configuration: Option<(&'input ProjectPath, &'input [&'input str])>,
@@ -419,7 +418,7 @@ pub struct ExactPackageInput<'input> {
     import_roots: &'input [PackageImportRoot],
     artifact: Option<&'input PackageArtifact>,
     #[cfg(feature = "collector")]
-    modules: &'input [NamespaceModule<'input>],
+    modules: &'input [ModuleObservation<'input>],
     #[cfg(feature = "collector")]
     dependencies: &'input [PackageDependency<'input>],
     #[cfg(feature = "collector")]
@@ -435,27 +434,27 @@ pub struct ExactPackageInput<'input> {
 }
 
 impl<'input> ExactPackageInput<'input> {
-    /// Validates one exact package or runtime owner, origin, and bounded source set.
+    /// Validates one exact package or runtime namespace, origin, and bounded source set.
     ///
     /// Paths must be unique. The source count and aggregate bytes must fit input limits,
-    /// and every path must form a source unit under that owner.
+    /// and every path must form a source unit under that namespace.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when identity, origin, paths, source count, or source
     /// bytes violate these rules.
     pub fn new(
-        owner: &'input SymbolOwner,
+        namespace: &'input SymbolNamespace,
         language: &'input Language,
         origin: &'input ContributionOrigin,
         files: &'input [PackageSource<'input>],
         limits: ExactPackageLimits,
     ) -> Result<Self, RiftError> {
-        validate_owner(owner)?;
-        let release_version = validate_origin(owner, origin)?;
-        validate_sources(files, limits, |file| released_source_unit(owner, file))?;
+        validate_owner(namespace)?;
+        let release_version = validate_origin(namespace, origin)?;
+        validate_sources(files, limits, |file| released_source_unit(namespace, file))?;
         Ok(Self {
-            owner,
+            namespace,
             release_version,
             #[cfg(feature = "collector")]
             rust_configuration: None,
@@ -480,13 +479,13 @@ impl<'input> ExactPackageInput<'input> {
         })
     }
 
-    /// Defining package, runtime, or compiler owner, across its releases.
+    /// Defining package, runtime, or compiler namespace, across its releases.
     #[must_use]
-    pub const fn owner(self) -> &'input SymbolOwner {
-        self.owner
+    pub const fn namespace(self) -> &'input SymbolNamespace {
+        self.namespace
     }
 
-    /// The release revision this input analyzes: its owner at the version its origin
+    /// The release revision this input analyzes: its namespace at the version its origin
     /// names.
     ///
     /// # Errors
@@ -494,14 +493,14 @@ impl<'input> ExactPackageInput<'input> {
     /// names for a version its ecosystem does not spell; origin validation already refused
     /// one.
     pub fn release(self) -> Result<rift_protocol::revision::Revision, RiftError> {
-        rift_protocol::revision::Revision::release(self.owner, self.release_version)
+        rift_protocol::revision::Revision::release(self.namespace, self.release_version)
     }
 
     /// Borrows the admitted source and metadata context for namespace placement.
     #[cfg(feature = "collector")]
     #[must_use]
-    pub fn namespace_input(self) -> NamespaceInput<'input> {
-        NamespaceInput::from_package(&self)
+    pub fn module_placement_input(self) -> ModulePlacementInput<'input> {
+        ModulePlacementInput::from_package(&self)
     }
 
     /// Supplies the complete configuration flags captured with this package's selected build.
@@ -519,7 +518,7 @@ impl<'input> ExactPackageInput<'input> {
         flags: &'input [&'input str],
     ) -> Result<Self, RiftError> {
         let input = self
-            .namespace_input()
+            .module_placement_input()
             .with_rust_configuration(manifest, flags)?;
         self.rust_configuration = input.rust_configuration();
         Ok(self)
@@ -545,7 +544,8 @@ impl<'input> ExactPackageInput<'input> {
         mut self,
         dependencies: &'input [PackageDependency<'input>],
     ) -> Result<Self, RiftError> {
-        self.namespace_input().with_dependencies(dependencies)?;
+        self.module_placement_input()
+            .with_dependencies(dependencies)?;
         self.dependencies = dependencies;
         Ok(self)
     }
@@ -557,9 +557,9 @@ impl<'input> ExactPackageInput<'input> {
     #[cfg(feature = "collector")]
     pub fn with_modules(
         mut self,
-        modules: &'input [NamespaceModule<'input>],
+        modules: &'input [ModuleObservation<'input>],
     ) -> Result<Self, RiftError> {
-        self.namespace_input().with_modules(modules)?;
+        self.module_placement_input().with_modules(modules)?;
         self.modules = modules;
         Ok(self)
     }
@@ -579,7 +579,7 @@ impl<'input> ExactPackageInput<'input> {
             Option<ArchiveMemberKind>,
         >,
     ) -> Result<Self, RiftError> {
-        self.namespace_input().with_build_paths(paths)?;
+        self.module_placement_input().with_build_paths(paths)?;
         self.build_paths = Some(paths);
         Ok(self)
     }
@@ -594,7 +594,7 @@ impl<'input> ExactPackageInput<'input> {
         roots: &'input [PackageImportRoot],
     ) -> Result<Self, RiftError> {
         import_root::validate_roots(roots)?;
-        import_root::validate_runtime_roots(self.owner, self.language, self.files, roots)?;
+        import_root::validate_runtime_roots(self.namespace, self.language, self.files, roots)?;
         self.import_roots = roots;
         Ok(self)
     }
@@ -614,21 +614,22 @@ impl<'input> ExactPackageInput<'input> {
 
     /// Captures the explicitly selected non-test Cargo library acquisition.
     ///
-    /// The manifest and library root must be original admitted sources for this owner.
+    /// The manifest and library root must be original admitted sources for this namespace.
     /// The parsed manifest must select this root for the same package name and version.
     /// This context does not establish feature, platform, or custom cfg applicability.
     ///
     /// # Errors
-    /// Returns the existing input refusal for a missing or mismatched owner, source,
+    /// Returns the existing input refusal for a missing or mismatched namespace, source,
     /// manifest, or library target.
     #[cfg(feature = "collector")]
     pub fn with_library(
         mut self,
-        owner: &SymbolOwner,
+        namespace: &SymbolNamespace,
         manifest: PackageSource<'input>,
         root: PackageSource<'input>,
     ) -> Result<Self, RiftError> {
-        self.namespace_input().with_library(owner, manifest, root)?;
+        self.module_placement_input()
+            .with_library(namespace, manifest, root)?;
         self.library = Some((manifest, root));
         Ok(self)
     }
@@ -690,7 +691,7 @@ impl<'input> ExactPackageInput<'input> {
             .copied()
             .collect::<Vec<_>>();
         ExactPackageInput::new(
-            self.owner,
+            self.namespace,
             self.language,
             self.origin,
             &combined,
@@ -699,16 +700,16 @@ impl<'input> ExactPackageInput<'input> {
         self.context_sources = sources;
         self.frameworks = frameworks;
         #[cfg(feature = "collector")]
-        self.namespace_input()
+        self.module_placement_input()
             .with_dependencies(self.dependencies)?;
         #[cfg(feature = "collector")]
         if let Some((manifest, root)) = self.library {
-            self.namespace_input()
-                .with_library(self.owner, manifest, root)?;
+            self.module_placement_input()
+                .with_library(self.namespace, manifest, root)?;
         }
         #[cfg(feature = "collector")]
         if let Some(paths) = self.build_paths {
-            self.namespace_input().with_build_paths(paths)?;
+            self.module_placement_input().with_build_paths(paths)?;
         }
         Ok(self)
     }
@@ -734,42 +735,54 @@ impl<'input> ExactPackageInput<'input> {
     }
 }
 
-/// Validates an authored release origin of `owner` and answers the version it names.
+/// Validates an authored release origin of `namespace` and answers the version it names.
 fn validate_origin<'origin>(
-    owner: &SymbolOwner,
+    namespace: &SymbolNamespace,
     origin: &'origin ContributionOrigin,
 ) -> Result<&'origin str, RiftError> {
     if origin.source_kind() != SourceKind::Authored {
         return errors::analysis::package_input_origin_invalid().fail();
     }
-    validate_physical_origin(owner, origin)
+    validate_physical_origin(namespace, origin)
 }
 
-/// Validates that `origin` names a release of `owner` and answers the version it names.
+/// Validates that `origin` names a release of `namespace` and answers the version it names.
 fn validate_physical_origin<'origin>(
-    owner: &SymbolOwner,
+    namespace: &SymbolNamespace,
     origin: &'origin ContributionOrigin,
 ) -> Result<&'origin str, RiftError> {
-    let observed = match origin.location() {
+    match observed_origin(origin) {
+        Some((observed, version)) if &observed == namespace => Ok(version),
+        _ => errors::analysis::package_input_origin_invalid().fail(),
+    }
+}
+
+fn validate_unit_origin(
+    namespace: &rift_protocol::identity::SymbolAddressNamespace,
+    origin: &ContributionOrigin,
+) -> Result<(), RiftError> {
+    match observed_origin(origin) {
+        Some((observed, _)) if &observed.address_namespace() == namespace => Ok(()),
+        _ => errors::analysis::package_input_origin_invalid().fail(),
+    }
+}
+
+pub(crate) fn observed_origin(origin: &ContributionOrigin) -> Option<(SymbolNamespace, &str)> {
+    if origin.source_kind() == SourceKind::Synthetic {
+        return None;
+    }
+    match origin.location() {
         Some(SourceLocation::Dependency { package }) => package
-            .owner()
+            .namespace()
             .ok()
             .map(|observed| (observed, package.version.as_str())),
         Some(SourceLocation::Stdlib {
             runtime: Some(runtime),
         }) => runtime
-            .owner()
+            .namespace()
             .ok()
             .map(|observed| (observed, runtime.version.as_str())),
         _ => None,
-    };
-    match observed {
-        Some((observed, version))
-            if &observed == owner && origin.source_kind() != SourceKind::Synthetic =>
-        {
-            Ok(version)
-        }
-        _ => errors::analysis::package_input_origin_invalid().fail(),
     }
 }
 
@@ -840,25 +853,27 @@ fn validate_source_bytes_and_units(
 }
 
 fn released_source_unit(
-    owner: &SymbolOwner,
+    namespace: &SymbolNamespace,
     file: &PackageSource<'_>,
 ) -> Result<SourceUnitId, RiftError> {
     Ok(match file.physical {
         Some((unit, physical_origin)) => {
             match unit.source_owner() {
                 Some(physical_owner) => {
-                    validate_physical_origin(physical_owner, physical_origin)?;
+                    validate_unit_origin(physical_owner, physical_origin)?;
                 }
                 None => validate_captured_origin(unit, physical_origin)?,
             }
             unit.clone()
         }
-        None => SourceUnitId::for_owner(owner.clone(), file.path.as_str()).map_err(|error| {
-            errors::analysis::package_input_identity_invalid()
-                .path(file.path.as_str())
-                .cause(error)
-                .error()
-        })?,
+        None => {
+            SourceUnitId::for_owner(namespace.clone(), file.path.as_str()).map_err(|error| {
+                errors::analysis::package_input_identity_invalid()
+                    .path(file.path.as_str())
+                    .cause(error)
+                    .error()
+            })?
+        }
     })
 }
 
@@ -876,8 +891,8 @@ fn validate_captured_origin(
     errors::analysis::package_input_origin_invalid().fail()
 }
 
-fn validate_owner(owner: &SymbolOwner) -> Result<(), RiftError> {
-    SourceUnitId::for_owner(owner.clone(), "package")
+fn validate_owner(namespace: &SymbolNamespace) -> Result<(), RiftError> {
+    SourceUnitId::for_owner(namespace.clone(), "package")
         .map(|_| ())
         .map_err(|source| {
             errors::analysis::package_input_identity_invalid()
@@ -892,7 +907,7 @@ mod tests {
     use rift_protocol::read::{Language, PackageIdentity};
 
     use super::{ExactPackageInput, ExactPackageLimits, PackageSource};
-    use rift_protocol::identity::{SourceDigest, SymbolOwner};
+    use rift_protocol::identity::{SourceDigest, SymbolNamespace};
     use rift_protocol::read::RuntimeIdentity;
     use sha2::{Digest as _, Sha256};
 
@@ -904,7 +919,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         let package = identity();
-        let owner = package.owner().expect("package owner");
+        let namespace = package.namespace().expect("package namespace");
         let language = language();
         let origin = origin(&package);
         let path = ProjectPath::new("src/lib.rs").expect("source path");
@@ -929,17 +944,17 @@ mod tests {
             (ObservationPath("setup.py".to_owned()), None),
         ]);
         let input = ExactPackageInput::new(
-            &owner,
+            &namespace,
             &language,
             &origin,
             &files,
             ExactPackageLimits::new(6, 64),
         )
         .expect("released input");
-        assert!(input.namespace_input().build_paths().is_none());
+        assert!(input.module_placement_input().build_paths().is_none());
         let captured = input.with_build_paths(&paths).expect("captured paths");
-        let view = captured.namespace_input();
-        assert_eq!(view.owner(), &owner);
+        let view = captured.module_placement_input();
+        assert_eq!(view.namespace(), &namespace);
         assert_eq!(view.files()[0].path(), &path);
         assert_eq!(view.build_paths(), Some(&paths));
         assert_eq!(
@@ -956,7 +971,7 @@ mod tests {
         );
         let invalid = BTreeMap::from([(ObservationPath("../outside".to_owned()), None)]);
         assert!(input.with_build_paths(&invalid).is_err());
-        assert!(input.namespace_input().build_paths().is_none());
+        assert!(input.module_placement_input().build_paths().is_none());
     }
 
     #[cfg(feature = "collector")]
@@ -966,7 +981,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         let package = identity();
-        let owner = package.owner().expect("package owner");
+        let namespace = package.namespace().expect("package namespace");
         let language = language();
         let origin = origin(&package);
         let path = ProjectPath::new("src/lib.rs").expect("source path");
@@ -975,7 +990,7 @@ mod tests {
         let metadata = [PackageSource::new(&metadata_path, "context")];
         let paths = BTreeMap::from([(ObservationPath("src".to_owned()), None)]);
         let input = ExactPackageInput::new(
-            &owner,
+            &namespace,
             &language,
             &origin,
             &files,
@@ -993,14 +1008,14 @@ mod tests {
             .with_build_paths(&paths)
             .expect("same aggregate bounds");
         assert_eq!(
-            first.namespace_input().build_paths(),
-            second.namespace_input().build_paths()
+            first.module_placement_input().build_paths(),
+            second.module_placement_input().build_paths()
         );
         for limits in [
             ExactPackageLimits::new(2, 16),
             ExactPackageLimits::new(3, 15),
         ] {
-            let bounded = ExactPackageInput::new(&owner, &language, &origin, &files, limits)
+            let bounded = ExactPackageInput::new(&namespace, &language, &origin, &files, limits)
                 .expect("sources fit before additions");
             let paths_first = bounded.with_build_paths(&paths).expect("initial paths fit");
             assert!(paths_first.with_framework_context(&metadata, &[]).is_err());
@@ -1008,8 +1023,16 @@ mod tests {
                 .with_framework_context(&metadata, &[])
                 .expect("initial context fits");
             assert!(context_first.with_build_paths(&paths).is_err());
-            assert_eq!(paths_first.namespace_input().build_paths(), Some(&paths));
-            assert!(context_first.namespace_input().build_paths().is_none());
+            assert_eq!(
+                paths_first.module_placement_input().build_paths(),
+                Some(&paths)
+            );
+            assert!(
+                context_first
+                    .module_placement_input()
+                    .build_paths()
+                    .is_none()
+            );
         }
     }
 
@@ -1068,25 +1091,25 @@ mod tests {
                 .with_captured_source_unit(&unit, &package_origin, &original, &digest)
                 .is_err()
         );
-        let owner = package.owner().expect("logical package owner");
+        let namespace = package.namespace().expect("logical package namespace");
         let language = language();
         let syntax = crate::package_syntax::PackageSyntaxSource::new(
             source,
-            &owner,
+            &namespace,
             &language,
             rift_syntax::SyntaxLimits::default(),
         );
         assert_eq!(syntax.identity().source_digest, checked);
         let files = [source];
         let input = ExactPackageInput::new(
-            &owner,
+            &namespace,
             &language,
             &package_origin,
             &files,
             ExactPackageLimits::new(1, 64),
         )
-        .expect("independent logical owner");
-        assert_eq!(input.owner(), &owner);
+        .expect("independent logical namespace");
+        assert_eq!(input.namespace(), &namespace);
         let second_path = ProjectPath::new("runtime/second.pyi").expect("second analysis path");
         let second = PackageSource::new(&second_path, text)
             .with_captured_source_unit(&unit, &external, &original, &digest)
@@ -1094,7 +1117,7 @@ mod tests {
         let files = [source, second];
         assert!(
             ExactPackageInput::new(
-                &owner,
+                &namespace,
                 &language,
                 &package_origin,
                 &files,
@@ -1107,7 +1130,7 @@ mod tests {
     #[test]
     fn physical_source_override_keeps_origin_separate_and_refuses_duplicate_units() {
         let package = identity();
-        let physical_owner = package.owner().expect("physical package owner");
+        let physical_owner = package.namespace().expect("physical package namespace");
         let physical_origin = origin(&package);
         let unit = rift_core::SourceUnitId::for_owner(physical_owner, "src/lib.rs")
             .expect("physical source unit");
@@ -1122,7 +1145,7 @@ mod tests {
             runtime: "rust".to_owned(),
             version: "1.98.0".to_owned(),
         };
-        let owner = runtime.owner().expect("logical runtime owner");
+        let namespace = runtime.namespace().expect("logical runtime namespace");
         let logical_origin = ContributionOrigin::new(
             Some(SourceLocation::Stdlib {
                 runtime: Some(runtime),
@@ -1133,14 +1156,14 @@ mod tests {
         let files = [source];
         let language = language();
         let input = ExactPackageInput::new(
-            &owner,
+            &namespace,
             &language,
             &logical_origin,
             &files,
             ExactPackageLimits::new(1, 64),
         )
-        .expect("distinct logical owner");
-        assert_eq!(input.owner(), &owner);
+        .expect("distinct logical namespace");
+        assert_eq!(input.namespace(), &namespace);
         assert!(
             PackageSource::new(&alias, "source")
                 .with_source_unit(&unit, &logical_origin)
@@ -1162,7 +1185,7 @@ mod tests {
             .expect("same physical unit");
         let files = [source, second];
         let error = ExactPackageInput::new(
-            &owner,
+            &namespace,
             &language,
             &logical_origin,
             &files,
@@ -1181,7 +1204,7 @@ mod tests {
             runtime: "cpython".to_owned(),
             version: "3.14.3".to_owned(),
         };
-        let owner = runtime.owner().expect("runtime owner");
+        let namespace = runtime.namespace().expect("runtime namespace");
         let origin = ContributionOrigin::new(
             Some(SourceLocation::Stdlib {
                 runtime: Some(runtime.clone()),
@@ -1193,20 +1216,20 @@ mod tests {
         let path = ProjectPath::new("sys/__init__.pyi").expect("source path");
         let files = [PackageSource::new(&path, "def exit() -> None: ...")];
         let input = ExactPackageInput::new(
-            &owner,
+            &namespace,
             &language,
             &origin,
             &files,
             ExactPackageLimits::new(1, 64),
         )
         .expect("exact runtime input");
-        assert_eq!(input.owner(), &owner);
+        assert_eq!(input.namespace(), &namespace);
         assert_eq!(input.files()[0].path(), &path);
         assert_eq!(
             input.release().expect("release").to_string(),
             "rift://revision/stdlib/cpython@3.14.3"
         );
-        let wrong_owner = SymbolOwner::Runtime {
+        let wrong_owner = SymbolNamespace::Runtime {
             runtime: "pypy".to_owned(),
         };
         let error = ExactPackageInput::new(
@@ -1232,7 +1255,7 @@ mod tests {
         let files = [PackageSource::new(&path, "pub fn open() {}")];
         let mut foreign = package.clone();
         foreign.registry = "registry.example/index".to_owned();
-        let foreign = foreign.owner().expect("foreign registry owner");
+        let foreign = foreign.namespace().expect("foreign registry namespace");
         let error = ExactPackageInput::new(
             &foreign,
             &language,
@@ -1246,8 +1269,8 @@ mod tests {
             "rift.analysis.package_input_origin_invalid"
         );
         for local in [
-            SymbolOwner::Local,
-            SymbolOwner::NamedLocal {
+            SymbolNamespace::Local,
+            SymbolNamespace::NamedLocal {
                 name: "cloud".to_owned(),
             },
         ] {
@@ -1258,7 +1281,7 @@ mod tests {
                 &files,
                 ExactPackageLimits::new(1, 64),
             )
-            .expect_err("released input refuses local owner");
+            .expect_err("released input refuses local namespace");
             assert_eq!(
                 error.slug().as_str(),
                 "rift.analysis.package_input_identity_invalid"
@@ -1268,8 +1291,8 @@ mod tests {
             runtime: "rustc".to_owned(),
             version: "1.98.0".to_owned(),
         }
-        .owner()
-        .expect("runtime owner");
+        .namespace()
+        .expect("runtime namespace");
         let unknown = ContributionOrigin::new(
             Some(SourceLocation::Stdlib { runtime: None }),
             SourceKind::Authored,
@@ -1313,14 +1336,14 @@ mod tests {
     #[test]
     fn source_count_bound_is_validated_before_analysis() {
         let package = identity();
-        let owner = package.owner().expect("package owner");
+        let namespace = package.namespace().expect("package namespace");
         let language = language();
         let origin = origin(&package);
         let path = ProjectPath::new("src/lib.rs").expect("path");
         let sources = [PackageSource::new(&path, "fn open() {}")];
 
         let error = ExactPackageInput::new(
-            &owner,
+            &namespace,
             &language,
             &origin,
             &sources,
@@ -1340,14 +1363,14 @@ mod tests {
     #[test]
     fn aggregate_source_bytes_bound_is_validated_before_analysis() {
         let package = identity();
-        let owner = package.owner().expect("package owner");
+        let namespace = package.namespace().expect("package namespace");
         let language = language();
         let origin = origin(&package);
         let path = ProjectPath::new("src/lib.rs").expect("path");
         let sources = [PackageSource::new(&path, "fn open() {}")];
 
         let error = ExactPackageInput::new(
-            &owner,
+            &namespace,
             &language,
             &origin,
             &sources,
@@ -1367,7 +1390,7 @@ mod tests {
     #[test]
     fn duplicate_package_paths_are_rejected() {
         let package = identity();
-        let owner = package.owner().expect("package owner");
+        let namespace = package.namespace().expect("package namespace");
         let language = language();
         let origin = origin(&package);
         let path = ProjectPath::new("src/lib.rs").expect("path");
@@ -1377,7 +1400,7 @@ mod tests {
         ];
 
         let error = ExactPackageInput::new(
-            &owner,
+            &namespace,
             &language,
             &origin,
             &sources,
@@ -1399,7 +1422,7 @@ mod tests {
     #[test]
     fn non_authored_package_origin_is_rejected() {
         let package = identity();
-        let owner = package.owner().expect("package owner");
+        let namespace = package.namespace().expect("package namespace");
         let language = language();
         let origin = ContributionOrigin::new(
             Some(SourceLocation::Dependency {
@@ -1412,7 +1435,7 @@ mod tests {
         let sources = [PackageSource::new(&path, "fn open() {}")];
 
         let error = ExactPackageInput::new(
-            &owner,
+            &namespace,
             &language,
             &origin,
             &sources,
@@ -1429,7 +1452,7 @@ mod tests {
     #[test]
     fn package_input_refuses_location_mismatch_and_source_unit_overflow() {
         let package = identity();
-        let owner = package.owner().expect("package owner");
+        let namespace = package.namespace().expect("package namespace");
         let language = language();
         let path = ProjectPath::new("src/lib.rs").expect("path");
         let files = [PackageSource::new(&path, "source")];
@@ -1440,7 +1463,7 @@ mod tests {
         )
         .expect("project origin");
         let error = ExactPackageInput::new(
-            &owner,
+            &namespace,
             &language,
             &invalid_origin,
             &files,
@@ -1461,18 +1484,22 @@ mod tests {
         let long_path = ProjectPath::new("x".repeat(1_000)).expect("bounded project path");
         let long_files = [PackageSource::new(&long_path, "source")];
         let long_origin = origin(&long_package);
-        let long_owner = long_package.owner().expect("bounded package owner");
-        let error = ExactPackageInput::new(
+        let long_owner = long_package.namespace().expect("bounded package namespace");
+        ExactPackageInput::new(
             &long_owner,
             &language,
             &long_origin,
             &long_files,
             ExactPackageLimits::new(1, 64),
         )
-        .expect_err("combined package and path exceed source path bound");
-        assert_eq!(
-            error.slug().as_str(),
-            "rift.analysis.package_input_identity_invalid"
-        );
+        .expect("registry selection is independent of the source address length");
+
+        let encoded_path = "é".repeat(1_000);
+        let error = rift_protocol::identity::released_source_identity(
+            &long_owner.address_namespace(),
+            &encoded_path,
+        )
+        .expect_err("the package name and percent-encoded path exceed the source address bound");
+        assert_eq!(error.slug().as_str(), "rift.core.source_unit_id_too_long");
     }
 }

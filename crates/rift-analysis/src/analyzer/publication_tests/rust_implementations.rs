@@ -2,7 +2,7 @@
 
 use super::*;
 
-const ROOT: &str = "rift://symbol/cargo/beacon/rust/beacon";
+const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
 const LIB: &str = "use std::fmt;\npub struct Version { pub major: u64 }\npub trait Parse { fn parse(text: &str) -> Self; }\npub fn leaf() {}\nmod display;\nmod parse;\nmod jobs;\n";
 const DISPLAY: &str = "use crate::Version;\nuse core::fmt;\nimpl fmt::Display for Version { fn fmt(&self, _f: &mut fmt::Formatter) -> fmt::Result { self.helper(); Ok(()) } }\n";
 const PARSE: &str = "use crate::{Parse, Version as Parsed};\nimpl Parse for Parsed { fn parse(_text: &str) -> Self { Parsed { major: 1 } } }\n";
@@ -26,8 +26,8 @@ fn implementations_are_facets_of_the_imported_type() {
     for identity in publication
         .objects
         .iter()
-        .filter_map(|object| object.id.as_ref())
-        .map(rift_protocol::read::SymbolId::as_str)
+        .filter_map(|object| object.fqdn.as_ref())
+        .map(rift_protocol::read::SymbolFqdn::as_str)
         .chain(
             publication
                 .edges
@@ -325,14 +325,14 @@ fn assert_defined(modules: &[(&str, &str)], defined: &Defined<'_>) {
     let object = publication
         .objects
         .iter()
-        .find(|object| object.id.as_ref().is_some_and(|held| held.as_str() == id))
+        .find(|object| object.fqdn.as_ref().is_some_and(|held| held.as_str() == id))
         .unwrap_or_else(|| panic!("{modules:?}: {id}"));
     assert_eq!(
         (
             object.kind.0.as_str(),
             object.name.as_str(),
             object.visibility.as_deref(),
-            object.container.as_ref().map(SymbolId::as_str),
+            object.container.as_ref().map(SymbolFqdn::as_str),
         ),
         (
             defined.kind,
@@ -439,7 +439,11 @@ fn a_foreign_type_defines_its_cross_module_implementation_identity() {
         let object = publication
             .objects
             .iter()
-            .find(|item| item.id.as_ref().is_some_and(|symbol| symbol.as_str() == id))
+            .find(|item| {
+                item.fqdn
+                    .as_ref()
+                    .is_some_and(|symbol| symbol.as_str() == id)
+            })
             .unwrap_or_else(|| panic!("missing published object {name}"));
         assert_eq!(object.kind.0, expected_kind, "{name}");
     }

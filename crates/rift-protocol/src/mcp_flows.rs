@@ -3,10 +3,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{Registry, SymbolIdentity};
-use crate::read::{ReadWarning, SymbolId};
+use crate::identity::{Registry, SymbolFqdn};
+use crate::read::ReadWarning;
 use crate::revision::Revision;
-use crate::symbol_read::deserialize_symbol_id;
 
 /// Most flows one answer lists.
 pub const FLOWS_MAX_RESULTS: u64 = 32;
@@ -20,17 +19,13 @@ pub const FLOW_STEPS_MAX: u64 = 9;
 #[serde(deny_unknown_fields)]
 #[schemars(extend("rift:since" = "v0.0.109"))]
 #[schemars(extend("examples" = [
-    {"from": "rift://symbol/local/rust/app#main", "to": "rift://symbol/local/rust/app/parser#parse"}
+    {"from": "rift://symbol/local/~/rust/app#main", "to": "rift://symbol/local/~/rust/app/parser#parse"}
 ]))]
 pub struct FlowsParams {
     /// The symbol each flow starts at: the first caller.
-    #[serde(deserialize_with = "deserialize_symbol_id")]
-    #[schemars(with = "SymbolIdentity")]
-    pub from: SymbolId,
+    pub from: SymbolFqdn,
     /// The symbol each flow ends at: the last callee. It belongs to the owner of `from`.
-    #[serde(deserialize_with = "deserialize_symbol_id")]
-    #[schemars(with = "SymbolIdentity")]
-    pub to: SymbolId,
+    pub to: SymbolFqdn,
     /// Selects the defining registry of a package pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<Registry>,
@@ -54,8 +49,7 @@ fn default_max_results() -> u64 {
 pub struct Flow {
     /// The symbols of the path in call order: `from` first, `to` last, each calling the next.
     #[schemars(length(min = 2, max = FLOW_STEPS_MAX))]
-    #[schemars(with = "Vec<SymbolIdentity>")]
-    pub steps: Vec<SymbolId>,
+    pub steps: Vec<SymbolFqdn>,
 }
 
 /// The flows between a pair of symbols, shortest first.
@@ -63,25 +57,21 @@ pub struct Flow {
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
     {
-        "from": "rift://symbol/local/rust/app#main",
-        "to": "rift://symbol/local/rust/app/parser#parse",
+        "from": "rift://symbol/local/~/rust/app#main",
+        "to": "rift://symbol/local/~/rust/app/parser#parse",
         "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
         "flows": [{"steps": [
-            "rift://symbol/local/rust/app#main",
-            "rift://symbol/local/rust/app/config#load",
-            "rift://symbol/local/rust/app/parser#parse"
+            "rift://symbol/local/~/rust/app#main",
+            "rift://symbol/local/~/rust/app/config#load",
+            "rift://symbol/local/~/rust/app/parser#parse"
         ]}]
     }
 ]))]
 pub struct FlowsResult {
     /// The requested first caller.
-    #[serde(deserialize_with = "deserialize_symbol_id")]
-    #[schemars(with = "SymbolIdentity")]
-    pub from: SymbolId,
+    pub from: SymbolFqdn,
     /// The requested last callee.
-    #[serde(deserialize_with = "deserialize_symbol_id")]
-    #[schemars(with = "SymbolIdentity")]
-    pub to: SymbolId,
+    pub to: SymbolFqdn,
     /// The revision the flows were read at.
     pub revision: Revision,
     /// Distinct flows, shortest first, then in step order.
@@ -116,15 +106,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const FROM: &str = "rift://symbol/local/rust/app#main";
-    const TO: &str = "rift://symbol/local/rust/app/parser#parse";
+    const FROM: &str = "rift://symbol/local/~/rust/app#main";
+    const TO: &str = "rift://symbol/local/~/rust/app/parser#parse";
     const TREE: &str = "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123";
 
     #[test]
     fn flows_join_the_requested_pair_shortest_first() -> Result<(), Box<dyn std::error::Error>> {
         let request: FlowsParams = serde_json::from_value(json!({"from": FROM, "to": TO}))?;
         assert_eq!(request.max_results, FLOWS_MAX_RESULTS_DEFAULT);
-        let middle = "rift://symbol/local/rust/app/config#load";
+        let middle = "rift://symbol/local/~/rust/app/config#load";
         let answer: FlowsResult = serde_json::from_value(json!({
             "from": FROM, "to": TO, "revision": TREE,
             "flows": [{"steps": [FROM, TO]}, {"steps": [FROM, middle, TO]}]

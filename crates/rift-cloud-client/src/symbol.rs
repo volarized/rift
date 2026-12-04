@@ -2,8 +2,8 @@ use rift_core::SourceUnitId;
 use rift_error::RiftError;
 
 use rift_protocol::{
-    identity::{Registry, SymbolIdentity, SymbolOwner},
-    read::{Language, SourceKind, SourceLocationKind, SymbolId, SymbolOrigin},
+    identity::{Registry, SymbolFqdn, SymbolNamespace},
+    read::{Language, SourceKind, SourceLocationKind, SymbolOrigin},
     revision::{Revision, RevisionPoint},
     symbol_read::{ExactSymbolParams, ExactSymbolResult, ExactSymbolsParams, ExactSymbolsResult},
 };
@@ -109,8 +109,8 @@ impl GlobalClient {
                 self.inner.config.max_source,
             );
             let entries_valid =
-                value.symbols.len() == request.id.as_slice().len()
-                    && value.symbols.iter().zip(&request.id).all(|(entry, id)| {
+                value.symbols.len() == request.fqdn.as_slice().len()
+                    && value.symbols.iter().zip(&request.fqdn).all(|(entry, id)| {
                         valid_result(&request.exact(id), entry, source_bytes_max)
                     });
             if !entries_valid {
@@ -130,10 +130,10 @@ impl GlobalClient {
 }
 
 fn validate_request(request: &ExactSymbolsParams) -> Result<(), RiftError> {
-    for id in &request.id {
+    for id in &request.fqdn {
         validate_release_selector(
             id,
-            "id",
+            "fqdn",
             request.registry.as_ref(),
             request.revision.as_ref(),
         )?;
@@ -157,21 +157,21 @@ fn validate_request(request: &ExactSymbolsParams) -> Result<(), RiftError> {
 
 /// Admits a package or runtime address with its optional registry and release selectors.
 pub(crate) fn validate_release_selector(
-    id: &SymbolId,
+    id: &SymbolFqdn,
     id_field: &'static str,
     registry: Option<&Registry>,
     revision: Option<&Revision>,
-) -> Result<SymbolIdentity, RiftError> {
+) -> Result<SymbolFqdn, RiftError> {
     let invalid =
         |field| failure::request_invalid("validate_request", field, "field failed validation");
-    let identity = SymbolIdentity::parse(id.as_str())?;
-    match identity.owner() {
-        SymbolOwner::Package { .. } => {}
-        SymbolOwner::Runtime { .. } if registry.is_none() => {}
-        SymbolOwner::Runtime { .. } => return Err(invalid("registry")),
+    let identity = SymbolFqdn::parse(id.as_str())?;
+    match identity.namespace() {
+        SymbolNamespace::Package { .. } => {}
+        SymbolNamespace::Runtime { .. } if registry.is_none() => {}
+        SymbolNamespace::Runtime { .. } => return Err(invalid("registry")),
         _ => return Err(invalid(id_field)),
     }
-    if revision.is_some_and(|revision| !revision.answers_for_symbol(&identity, registry)) {
+    if revision.is_some_and(|revision| !revision.answers_for_symbol(&identity)) {
         return Err(invalid("revision"));
     }
     Ok(identity)
@@ -185,7 +185,7 @@ fn valid_result(
     if !result.is_valid_for_request(request) {
         return false;
     }
-    let Ok(identity) = SymbolIdentity::parse(request.id.as_str()) else {
+    let Ok(identity) = SymbolFqdn::parse(request.fqdn.as_str()) else {
         return false;
     };
     let answered = result.revision();
@@ -208,10 +208,10 @@ fn valid_result(
             let RevisionPoint::Release(owner, version) = revision.point() else {
                 return false;
             };
-            let registry = symbol.registry.as_ref();
-            if registry.is_some() != matches!(owner, SymbolOwner::Package { .. })
-                || !revision.answers_for_symbol(&identity, registry)
-            {
+            let Ok(selected_owner) = owner.with_registry(symbol.registry.as_ref()) else {
+                return false;
+            };
+            if !revision.answers_for_symbol(&identity) {
                 return false;
             }
             let version = Some(version);
@@ -224,7 +224,10 @@ fn valid_result(
             .is_ok()
                 && u64::try_from(declarations.len())
                     .is_ok_and(|length| length <= request.max_results)
-                && (valid_origin(&symbol.origin, owner, version)
+                && declarations
+                    .windows(2)
+                    .all(|pair| (&pair[0].unit, &pair[0].range) < (&pair[1].unit, &pair[1].range))
+                && (valid_origin(&symbol.origin, &selected_owner, version)
                     || (declarations.is_empty()
                         && symbol.origin.source_kind == SourceKind::Synthetic
                         && symbol.origin.location.is_none()
@@ -234,8 +237,8 @@ fn valid_result(
                     declaration.unit.as_ref().is_some_and(|unit| {
                         SourceUnitId::parse(unit.as_str()).is_ok_and(|unit| {
                             (unit.source_owner() == Some(owner)
-                                && valid_origin(&declaration.origin, owner, version))
-                                || (typeshed_stdlib_unit(&unit, owner, identity.language())
+                                && valid_origin(&declaration.origin, &selected_owner, version))
+                                || (typeshed_stdlib_unit(&unit, owner, &identity.language())
                                     && declaration.origin.location
                                         == Some(SourceLocationKind::External)
                                     && declaration.origin.source_kind == SourceKind::Authored
@@ -249,8 +252,8 @@ fn valid_result(
                     request.include.documentation
                         && valid_documentation(
                             context,
-                            &request.id,
-                            (owner, &symbol.origin),
+                            &request.fqdn,
+                            (&selected_owner, &symbol.origin),
                             source_bytes_max,
                         )
                 })
@@ -262,10 +265,10 @@ fn valid_result(
 /// A pinned Typeshed standard-library stub that can declare a Python runtime symbol.
 pub(crate) fn typeshed_stdlib_unit(
     unit: &SourceUnitId,
-    owner: &SymbolOwner,
+    owner: &rift_protocol::identity::SymbolAddressNamespace,
     language: &Language,
 ) -> bool {
-    if !matches!(owner, SymbolOwner::Runtime { runtime } if runtime == "cpython")
+    if !matches!(owner, SymbolNamespace::Runtime { runtime } if runtime == "cpython")
         || language.name != "python"
         || language.dialect.is_some()
         || unit.resolver().as_str() != "external"
@@ -291,26 +294,26 @@ pub(crate) fn typeshed_stdlib_unit(
 /// Whether `origin` names `owner` at the answered release `version`.
 pub(crate) fn valid_origin(
     origin: &SymbolOrigin,
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
     version: Option<&str>,
 ) -> bool {
     if origin.source_kind == SourceKind::Synthetic {
         return false;
     }
     match owner {
-        SymbolOwner::Package { .. } => {
+        SymbolNamespace::Package { .. } => {
             origin.location == Some(SourceLocationKind::Dependency)
                 && origin.runtime.is_none()
                 && origin.package.as_ref().is_some_and(|package| {
-                    package.owner().is_ok_and(|actual| &actual == owner)
+                    package.namespace().is_ok_and(|actual| &actual == owner)
                         && version == Some(package.version.as_str())
                 })
         }
-        SymbolOwner::Runtime { .. } => {
+        SymbolNamespace::Runtime { .. } => {
             origin.location == Some(SourceLocationKind::Stdlib)
                 && origin.package.is_none()
                 && origin.runtime.as_ref().is_some_and(|runtime| {
-                    runtime.owner().is_ok_and(|actual| &actual == owner)
+                    runtime.namespace().is_ok_and(|actual| &actual == owner)
                         && version == Some(runtime.version.as_str())
                 })
         }
@@ -322,8 +325,8 @@ pub(crate) fn valid_origin(
 /// the answered symbol's `origin`.
 fn valid_documentation(
     context: &rift_protocol::documentation::DocumentationContext,
-    target: &rift_protocol::read::SymbolId,
-    (owner, origin): (&SymbolOwner, &SymbolOrigin),
+    target: &rift_protocol::read::SymbolFqdn,
+    (owner, origin): (&SymbolNamespace, &SymbolOrigin),
     source_bytes_max: usize,
 ) -> bool {
     if context
@@ -339,17 +342,18 @@ fn valid_documentation(
         return false;
     }
     match owner {
-        SymbolOwner::Package { .. } => {
+        SymbolNamespace::Package { .. } => {
             let Some(package) = origin
                 .package
                 .as_ref()
-                .filter(|package| package.owner().ok().as_ref() == Some(owner))
+                .filter(|package| package.namespace().ok().as_ref() == Some(owner))
             else {
                 return false;
             };
             crate::domain::validate_documentation_context(context, target, package).is_ok()
         }
-        SymbolOwner::Runtime { .. } => {
+        SymbolNamespace::Runtime { .. } => {
+            let namespace = owner.address_namespace();
             if rift_analysis::documentation::validate_documentation_context(context, target)
                 .is_err()
             {
@@ -363,7 +367,7 @@ fn valid_documentation(
                         return false;
                     };
                     rift_core::SourceUnitId::parse(&unit.0)
-                        .is_ok_and(|unit| unit.source_owner() == Some(owner))
+                        .is_ok_and(|unit| unit.source_owner() == Some(&namespace))
                 };
             context.references.iter().all(|reference| {
                 let source = &reference.documentation.source;

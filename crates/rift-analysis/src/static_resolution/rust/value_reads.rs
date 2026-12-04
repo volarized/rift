@@ -89,7 +89,7 @@ impl<'source> Index<'source> {
                 .text(read.range)
                 .and_then(|text| Some((text, path_segments(text, work)?)))
             else {
-                result.record_kind(None, EdgeKind::Reads);
+                result.record_unit_kind(file.document.placement.unit(), None, EdgeKind::Reads);
                 continue;
             };
             let bare = match parts.as_slice() {
@@ -157,7 +157,7 @@ impl<'source> Index<'source> {
                 };
                 self.occurrence(file, range, range, ReferenceRole::Read, target)
             });
-            result.record_kind(occurrence, EdgeKind::Reads);
+            result.record_unit_kind(file.document.placement.unit(), occurrence, EdgeKind::Reads);
         }
     }
 }

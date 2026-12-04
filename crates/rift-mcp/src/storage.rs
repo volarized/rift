@@ -21,7 +21,7 @@ pub use owner::workspace_state_directory;
 /// One serving process's storage handles for a workspace.
 #[derive(Clone, Debug)]
 pub struct WorkspaceStorage {
-    owner: rift_protocol::identity::SymbolOwner,
+    owner: rift_protocol::identity::SymbolNamespace,
     database: Option<Arc<WorkspaceDatabase>>,
     vectors: Option<Arc<LazyDatabase>>,
     logs: Option<Arc<LogStore>>,
@@ -69,7 +69,7 @@ impl WorkspaceStorage {
     /// root, owner, or held election does not match.
     pub async fn open_elected_for_owner(
         root: &Path,
-        owner: &rift_protocol::identity::SymbolOwner,
+        owner: &rift_protocol::identity::SymbolNamespace,
         guard: Arc<crate::ElectionGuard>,
     ) -> Result<Self, rift_error::RiftError> {
         guard.validate_workspace_owner(root, owner)?;
@@ -89,7 +89,7 @@ impl WorkspaceStorage {
             root,
             state_directory(root).await,
             election,
-            rift_protocol::identity::SymbolOwner::Local,
+            rift_protocol::identity::SymbolNamespace::Local,
         )
         .await
     }
@@ -98,7 +98,7 @@ impl WorkspaceStorage {
         root: &Path,
         directory: Option<std::path::PathBuf>,
         election: Option<Arc<crate::ElectionGuard>>,
-        owner_identity: rift_protocol::identity::SymbolOwner,
+        owner_identity: rift_protocol::identity::SymbolNamespace,
     ) -> Self {
         let owner = election.as_ref().map(|guard| {
             let owner: Arc<dyn Send + Sync> = Arc::<crate::ElectionGuard>::clone(guard);
@@ -129,7 +129,7 @@ impl WorkspaceStorage {
     pub(crate) fn validate_owner(
         &self,
         root: &Path,
-        owner: &rift_protocol::identity::SymbolOwner,
+        owner: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<(), rift_error::RiftError> {
         if &self.owner != owner {
             return rift_error::errors::mcp::election_storage_failed()
@@ -316,12 +316,12 @@ mod tests {
 
     #[tokio::test]
     async fn named_storage_refuses_another_owner_before_database_open() {
-        use rift_protocol::identity::SymbolOwner;
+        use rift_protocol::identity::SymbolNamespace;
         let root = tempfile::tempdir().expect("workspace");
-        let cloud = SymbolOwner::NamedLocal {
+        let cloud = SymbolNamespace::NamedLocal {
             name: "cloud".to_owned(),
         };
-        let other = SymbolOwner::NamedLocal {
+        let other = SymbolNamespace::NamedLocal {
             name: "other".to_owned(),
         };
         let guard = Arc::new(
@@ -354,9 +354,9 @@ mod tests {
 
     #[tokio::test]
     async fn named_and_primary_storage_hold_independent_databases() {
-        use rift_protocol::identity::SymbolOwner;
+        use rift_protocol::identity::SymbolNamespace;
         let root = tempfile::tempdir().expect("workspace");
-        let cloud = SymbolOwner::NamedLocal {
+        let cloud = SymbolNamespace::NamedLocal {
             name: "cloud".to_owned(),
         };
         let primary_guard =
@@ -384,7 +384,7 @@ mod tests {
         ));
         assert!(
             named
-                .validate_owner(root.path(), &SymbolOwner::Local)
+                .validate_owner(root.path(), &SymbolNamespace::Local)
                 .is_err()
         );
         assert!(primary.validate_owner(root.path(), &cloud).is_err());

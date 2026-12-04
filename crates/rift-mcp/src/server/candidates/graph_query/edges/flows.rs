@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rift_error::RiftError;
-use rift_protocol::identity::SymbolIdentity;
 use rift_protocol::read::EdgeKind as StoredEdgeKind;
 use rift_protocol::read::{HopDirection, ReadWarning, SearchHitTarget, SearchResult};
 use rift_search::flow::{
@@ -17,7 +16,7 @@ use super::{
     RiftMcp, TraversalDirection, coverage_failure,
 };
 
-type Subject = Arc<rift_protocol::read::SymbolId>;
+type Subject = Arc<rift_protocol::read::SymbolFqdn>;
 type Neighbor = FlowNeighbor<Subject, FlowCallSite>;
 
 struct FlowNeighbors {
@@ -69,7 +68,7 @@ impl<'request> FlowAcquisition<'request> {
             .iter()
             .filter_map(|hit| {
                 if let SearchHitTarget::Symbol { symbol } = &hit.hit
-                    && let (Some(subject), Some(score)) = (&symbol.id, hit.score)
+                    && let (Some(subject), Some(score)) = (&symbol.fqdn, hit.score)
                     && score.is_finite()
                     && score >= 0.0
                 {
@@ -91,8 +90,8 @@ impl<'request> FlowAcquisition<'request> {
     /// the discovered paths include those that lead from one to the other.
     pub(in super::super) async fn acquire_pair(
         &mut self,
-        from: &rift_protocol::read::SymbolId,
-        to: &rift_protocol::read::SymbolId,
+        from: &rift_protocol::read::SymbolFqdn,
+        to: &rift_protocol::read::SymbolFqdn,
     ) -> Result<AcquiredFlows, RiftError> {
         let seeds = [from, to].map(|subject| FlowSeed {
             subject: Arc::new(subject.clone()),
@@ -189,8 +188,7 @@ impl<'request> FlowAcquisition<'request> {
         }
         let mut neighbors = Vec::new();
         for symbol in reached {
-            let identity = SymbolIdentity::parse(symbol.as_str())?;
-            let continuation = if identity.owner().is_local() {
+            let continuation = if symbol.namespace().is_local() {
                 FlowContinuation::Traverse
             } else {
                 FlowContinuation::Terminal
@@ -232,10 +230,10 @@ impl<'request> FlowAcquisition<'request> {
 /// the steps between the pair, at most `limit`.
 fn flows_between(
     flows: &QueryFlows,
-    from: &rift_protocol::read::SymbolId,
-    to: &rift_protocol::read::SymbolId,
+    from: &rift_protocol::read::SymbolFqdn,
+    to: &rift_protocol::read::SymbolFqdn,
     limit: usize,
-) -> Vec<Vec<rift_protocol::read::SymbolId>> {
+) -> Vec<Vec<rift_protocol::read::SymbolFqdn>> {
     let mut between = BTreeSet::new();
     for path in &flows.paths {
         let steps = path.steps.iter().map(AsRef::as_ref).collect::<Vec<_>>();
@@ -266,11 +264,11 @@ fn flows_between(
 /// which a committed revision does not hold.
 pub(in super::super) fn stored_flows(
     reads: &rift_server::ReadService,
-    from: &rift_protocol::read::SymbolId,
-    to: &rift_protocol::read::SymbolId,
+    from: &rift_protocol::read::SymbolFqdn,
+    to: &rift_protocol::read::SymbolFqdn,
     limit: usize,
     warnings: &mut Vec<ReadWarning>,
-) -> Result<Vec<Vec<rift_protocol::read::SymbolId>>, RiftError> {
+) -> Vec<Vec<rift_protocol::read::SymbolFqdn>> {
     let store = reads.edges();
     let seeds = [from, to].map(|subject| FlowSeed {
         subject: Arc::new(subject.clone()),
@@ -278,10 +276,9 @@ pub(in super::super) fn stored_flows(
     });
     let mut discovery = FlowDiscovery::<Subject, FlowCallSite>::new(seeds, FlowLimits::default());
     while let Some(request) = discovery.next_adjacency() {
-        let key = rift_core::SymbolId::new(request.subject.as_str())?;
         let records = match request.direction {
-            HopDirection::In => store.incoming(&key),
-            HopDirection::Out => store.outgoing(&key),
+            HopDirection::In => store.incoming(&request.subject),
+            HopDirection::Out => store.outgoing(&request.subject),
         };
         let mut reached = BTreeSet::new();
         for record in records
@@ -292,11 +289,11 @@ pub(in super::super) fn stored_flows(
                 HopDirection::In => record.from(),
                 HopDirection::Out => record.to(),
             };
-            reached.insert(rift_protocol::read::SymbolId(end.as_str().to_owned()));
+            reached.insert(end.clone());
         }
         let mut neighbors = Vec::with_capacity(reached.len());
         for symbol in reached {
-            let continuation = if SymbolIdentity::parse(symbol.as_str())?.owner().is_local() {
+            let continuation = if symbol.namespace().is_local() {
                 FlowContinuation::Traverse
             } else {
                 FlowContinuation::Terminal
@@ -318,7 +315,7 @@ pub(in super::super) fn stored_flows(
         request_limit: false,
     };
     let (flows, _) = acquired.finish(usize::MAX, warnings);
-    Ok(flows_between(&flows, from, to, limit))
+    flows_between(&flows, from, to, limit)
 }
 
 impl AcquiredFlows {
@@ -326,11 +323,11 @@ impl AcquiredFlows {
     /// between the pair, at most `limit`.
     pub(in super::super) fn between(
         self,
-        from: &rift_protocol::read::SymbolId,
-        to: &rift_protocol::read::SymbolId,
+        from: &rift_protocol::read::SymbolFqdn,
+        to: &rift_protocol::read::SymbolFqdn,
         limit: usize,
         warnings: &mut Vec<ReadWarning>,
-    ) -> Vec<Vec<rift_protocol::read::SymbolId>> {
+    ) -> Vec<Vec<rift_protocol::read::SymbolFqdn>> {
         let (flows, _) = self.finish(usize::MAX, warnings);
         flows_between(&flows, from, to, limit)
     }

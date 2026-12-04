@@ -258,7 +258,7 @@ mod tests {
                 },
                 server: None,
                 root: None,
-                owner: None,
+                namespace: None,
             };
             assert_eq!(lock.validate(), Ok(()), "{checkout:?}");
         }

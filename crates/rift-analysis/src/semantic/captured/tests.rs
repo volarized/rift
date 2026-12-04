@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use rift_core::{FileDigest, ProjectPath};
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::Language;
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
-use crate::{ExactPackageLimits, IndexedFile, NamespaceInput, PackageSource, WorkspaceSemantics};
+use crate::{
+    ExactPackageLimits, IndexedFile, ModulePlacementInput, PackageSource, WorkspaceSemantics,
+};
 
 fn source() -> IndexedFile {
     source_file("src/lib.rs", "pub fn start() {}")
@@ -56,8 +58,8 @@ fn project_with_edges(
         .iter()
         .map(|file| PackageSource::new(file.path(), file.source()))
         .collect::<Vec<_>>();
-    let input = NamespaceInput::project(
-        &SymbolOwner::Local,
+    let input = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
         &language,
         &sources,
         metadata,
@@ -86,7 +88,7 @@ fn new_forwarder_reaches_an_unchanged_file_with_no_export_bindings() {
     );
     let first = static_project(&[&target, &before], 1, None);
     let namespace = first
-        .typescript_namespace
+        .typescript_module_cache
         .as_ref()
         .expect("local namespace");
     assert!(
@@ -137,10 +139,10 @@ fn rust_namespace_reuses_checked_inputs_across_ecmascript_edits() {
     let cold = project_with_metadata(&[&lib, &helper, &after], &original, 2, None);
     assert!(Arc::ptr_eq(
         first
-            .rust_namespace
+            .rust_module_cache
             .as_ref()
             .expect("captured Rust namespace"),
-        warm.rust_namespace
+        warm.rust_module_cache
             .as_ref()
             .expect("captured Rust namespace")
     ));
@@ -154,12 +156,12 @@ fn rust_namespace_reuses_checked_inputs_across_ecmascript_edits() {
     let reopened =
         project_with_metadata(&[&reopened_lib, &helper, &after], &original, 3, Some(&warm));
     assert!(
-        warm.rust_namespace
+        warm.rust_module_cache
             .as_ref()
             .expect("captured Rust namespace")
             .shares_preparation(
                 reopened
-                    .rust_namespace
+                    .rust_module_cache
                     .as_ref()
                     .expect("captured Rust namespace")
             )
@@ -172,22 +174,22 @@ fn rust_namespace_reuses_checked_inputs_across_ecmascript_edits() {
     );
     assert!(Arc::ptr_eq(
         reopened
-            .rust_namespace
+            .rust_module_cache
             .as_ref()
             .expect("captured Rust namespace"),
         reused
-            .rust_namespace
+            .rust_module_cache
             .as_ref()
             .expect("captured Rust namespace"),
     ));
     let renamed = project_with_metadata(&[&lib, &helper, &after], &changed, 3, Some(&warm));
     let cold_renamed = project_with_metadata(&[&lib, &helper, &after], &changed, 3, None);
     assert!(!Arc::ptr_eq(
-        warm.rust_namespace
+        warm.rust_module_cache
             .as_ref()
             .expect("captured Rust namespace"),
         renamed
-            .rust_namespace
+            .rust_module_cache
             .as_ref()
             .expect("captured Rust namespace")
     ));
@@ -223,8 +225,8 @@ fn removed_units_drop_their_definitions_and_only_the_original_publication_can_ca
 
     let language = Language::from_identity_segment("javascript").expect("language");
     let sources = [PackageSource::new(stable.path(), stable.source())];
-    let input = NamespaceInput::project(
-        &SymbolOwner::Local,
+    let input = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
         &language,
         &sources,
         &[],
@@ -271,7 +273,7 @@ fn unchanged_document_anchors_are_shared_only_under_the_captured_owner() {
         source: document.source(),
         syntax: document.syntax(),
     };
-    let other = SymbolOwner::NamedLocal {
+    let other = SymbolNamespace::NamedLocal {
         name: "other".into(),
     };
     assert!(
@@ -340,8 +342,8 @@ fn unchanged_admitted_files_share_placements_and_facts_across_held_revisions() {
     let bounded_files = [&stable, &old];
     let sources = bounded_files.map(|f| PackageSource::new(f.path(), f.source()));
     let language = Language::from_identity_segment("javascript").expect("language");
-    let namespace = NamespaceInput::project(
-        &SymbolOwner::Local,
+    let namespace = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
         &language,
         &sources,
         &[],
@@ -386,8 +388,8 @@ fn unsupported_rust_use_keeps_independent_static_calls() {
         "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n",
     )];
     let language = Language::from_identity_segment("typescript").expect("TypeScript language");
-    let input = NamespaceInput::project(
-        &SymbolOwner::Local,
+    let input = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
         &language,
         &sources,
         &metadata,
@@ -423,6 +425,61 @@ fn unsupported_rust_use_keeps_independent_static_calls() {
         view.static_targets_omitted()
             .get(&rift_protocol::read::EdgeKind::Imports),
         Some(&1)
+    );
+}
+
+#[test]
+fn external_targets_keep_their_physical_usages_and_omissions_by_unit() {
+    let text = "import { readFileSync } from 'node:fs'; import { lost } from 'undeclared'; export function load() { readFileSync('a'); }";
+    let load = source_file("load.mjs", text);
+    let other = source_file("other.mjs", "export function other() {}");
+    let view = static_project(&[&load, &other], 7, None);
+    let target = rift_protocol::identity::SymbolFqdn::parse(
+        "rift://symbol/stdlib/node/~/javascript/fs#readFileSync",
+    )
+    .expect("runtime identity");
+    let usages = view
+        .static_usages(&target)
+        .map(|(binding, range, digest, role)| {
+            let start = usize::try_from(range.start).expect("start");
+            let end = usize::try_from(range.end).expect("end");
+            assert_eq!(binding.unit().key().as_str(), "load.mjs");
+            assert_eq!(digest, load.digest());
+            (&text[start..end], role)
+        })
+        .collect::<Vec<_>>();
+    for role in [
+        rift_core::ReferenceRole::Import,
+        rift_core::ReferenceRole::Call,
+        rift_core::ReferenceRole::Read,
+    ] {
+        assert!(usages.contains(&("readFileSync", role)), "{usages:?}");
+    }
+    assert_eq!(usages.len(), 3, "{usages:?}");
+    let absent =
+        rift_protocol::identity::SymbolFqdn::parse("rift://symbol/stdlib/node/~/javascript/fs")
+            .expect("runtime identity");
+    assert_eq!(view.static_usages(&absent).count(), 0);
+
+    let omitted = |path: &str| {
+        let unit = rift_core::SourceUnitId::new(
+            rift_core::SourceResolverId::new("project").expect("project resolver"),
+            rift_core::SourcePath::new(path).expect("source path"),
+        )
+        .expect("project unit");
+        view.static_targets_omitted_in(&unit).cloned()
+    };
+    assert_eq!(
+        omitted("load.mjs"),
+        Some(
+            [(rift_protocol::read::EdgeKind::Imports, 1)]
+                .into_iter()
+                .collect()
+        )
+    );
+    assert_eq!(
+        omitted("other.mjs"),
+        Some(std::collections::BTreeMap::new())
     );
 }
 
@@ -510,8 +567,8 @@ fn normal_captured_edit_shares_unchanged_primary_rows_and_keeps_usages_current()
     let files = [&caller, &target, &edited];
     let sources = files.map(|file| PackageSource::new(file.path(), file.source()));
     let language = Language::from_identity_segment("javascript").expect("language");
-    let namespace = NamespaceInput::project(
-        &SymbolOwner::Local,
+    let namespace = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
         &language,
         &sources,
         &[],
@@ -593,13 +650,13 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
     let sources = [PackageSource::new(file.path(), file.source())];
     let metadata_path = ProjectPath::new("Cargo.toml").expect("metadata path");
     let language = Language::from_identity_segment("rust").expect("Rust language");
-    let owner = SymbolOwner::Local;
+    let owner = SymbolNamespace::Local;
     let mut captured = None;
     let mut old_identity = None;
     for (revision, name) in [(7, "beacon"), (8, "compass")] {
         let metadata = format!("[package]\nname='{name}'\nversion='1.0.0'\n");
         let context = [PackageSource::new(&metadata_path, &metadata)];
-        let input = NamespaceInput::project(
+        let input = ModulePlacementInput::project(
             &owner,
             &language,
             &sources,
@@ -622,18 +679,19 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
             .expect("captured semantics");
         let assembled = built
             .semantics
-            .assembled("rift://symbol/rust/src/lib.rs/start")
+            .assembled("rift://declaration/rust/src/lib.rs/start")
             .expect("retained declaration");
-        let expected = SymbolIdentity::new(
+        let expected = SymbolFqdn::new(
             owner.clone(),
-            language.clone(),
-            rift_protocol::identity::SymbolPath::declaration(
+            &language,
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec![name.to_owned()],
                 vec!["start".to_owned()],
             ),
         )
         .expect("logical namespace")
-        .wire_identity();
+        .as_str()
+        .to_owned();
         assert_eq!(
             assembled.identity().expect("current proof").as_str(),
             expected
@@ -641,7 +699,7 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
         assert_eq!(assembled.facts().expect("retained facts").name(), "start");
         if let Some(previous) = &captured {
             let held = previous
-                .assembled("rift://symbol/rust/src/lib.rs/start")
+                .assembled("rift://declaration/rust/src/lib.rs/start")
                 .expect("historical declaration");
             assert_eq!(
                 held.identity().expect("historical proof").as_str(),
@@ -665,12 +723,12 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
     )];
     let language = Language::from_identity_segment("rust").expect("Rust language");
     for owner in [
-        SymbolOwner::Local,
-        SymbolOwner::NamedLocal {
+        SymbolNamespace::Local,
+        SymbolNamespace::NamedLocal {
             name: "cloud".to_owned(),
         },
     ] {
-        let input = NamespaceInput::project(
+        let input = ModulePlacementInput::project(
             &owner,
             &language,
             &sources,
@@ -684,12 +742,11 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
                 .expect("current namespace");
         let assembled = built
             .semantics
-            .assembled("rift://symbol/rust/src/lib.rs/start")
+            .assembled("rift://declaration/rust/src/lib.rs/start")
             .expect("declaration");
-        let logical =
-            SymbolIdentity::parse(assembled.identity().expect("canonical identity").as_str())
-                .expect("shared codec");
-        assert!(logical.matches_owner(&owner));
+        let logical = SymbolFqdn::parse(assembled.identity().expect("canonical identity").as_str())
+            .expect("shared codec");
+        assert!(logical.matches_namespace(&owner));
         for key in assembled.contributions() {
             let contribution = built
                 .semantics
@@ -705,7 +762,7 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
                 "rift://source/project/src/lib.rs"
             );
         }
-        let input = NamespaceInput::project(
+        let input = ModulePlacementInput::project(
             &owner,
             &language,
             &sources,
@@ -725,14 +782,14 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
         .expect("unresolved current declaration");
         let unknown = unknown
             .semantics
-            .assembled("rift://symbol/rust/src/lib.rs/start")
+            .assembled("rift://declaration/rust/src/lib.rs/start")
             .expect("retained facts");
         assert!(unknown.identity().is_none());
         assert_eq!(unknown.facts().expect("physical facts").name(), "start");
         assert!(
             built
                 .semantics
-                .assembled("rift://symbol/rust/src/lib.rs/start")
+                .assembled("rift://declaration/rust/src/lib.rs/start")
                 .expect("immutable previous declaration")
                 .identity()
                 .is_some()
@@ -743,10 +800,10 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
 #[test]
 fn captured_source_membership_mismatch_and_duplicate_documents_refuse() {
     let file = source();
-    let owner = SymbolOwner::Local;
+    let owner = SymbolNamespace::Local;
     let language = Language::from_identity_segment("rust").expect("Rust language");
     let changed = [PackageSource::new(file.path(), "pub fn changed() {}")];
-    let input = NamespaceInput::project(
+    let input = ModulePlacementInput::project(
         &owner,
         &language,
         &changed,
@@ -759,7 +816,7 @@ fn captured_source_membership_mismatch_and_duplicate_documents_refuse() {
         WorkspaceSemantics::build_captured_project_facts(input, &[&file], 16, 16, 7, None).is_err()
     );
     let sources = [PackageSource::new(file.path(), file.source())];
-    let input = NamespaceInput::project(
+    let input = ModulePlacementInput::project(
         &owner,
         &language,
         &sources,
@@ -1261,8 +1318,8 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
         .map(|file| PackageSource::new(file.path(), file.source()))
         .collect::<Vec<_>>();
     let project = |flags: &[&str], revision, previous: Option<&WorkspaceSemantics>| {
-        let input = NamespaceInput::project(
-            &SymbolOwner::Local,
+        let input = ModulePlacementInput::project(
+            &SymbolNamespace::Local,
             &language,
             &sources,
             &metadata,

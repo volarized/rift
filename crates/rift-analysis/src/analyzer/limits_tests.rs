@@ -148,7 +148,7 @@ fn test_package_publication_limits_validate_supported_capacity_and_ordering() {
 #[test]
 fn test_edge_configuration_preserves_declaration_only_package_analysis() {
     let package = identity();
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = language(ShippedLanguage::Rust);
     let origin = origin(&package);
     let path = ProjectPath::new("src/lib.rs").expect("source path");
@@ -185,7 +185,7 @@ fn supplemental_python_read_keeps_primary_package_calls_at_the_edge_cap() {
             "def callee(): pass\n\ndef alpha():\n    callee()\n    return {returned}\n\ndef zeta():\n{calls}"
         )
     };
-    let baseline = variants("None  ");
+    let baseline = variants("(None)");
     let expanded = variants("callee");
     let limits = || ExactPackageLimits::new(2, 1 << 20);
     let full = analyze(limits(), &baseline, "").expect("baseline package");
@@ -280,7 +280,7 @@ fn analyze(
     second: &str,
 ) -> Result<PackageAnalysis, RiftError> {
     let package = identity();
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = language(ShippedLanguage::Python);
     let origin = origin(&package);
     let first_path = ProjectPath::new("pkg/a.py").expect("path");
@@ -471,7 +471,7 @@ fn test_retained_total_counts_only_published_document_copies() {
 fn test_notebook_document_bound_keeps_cells_and_counts_only_published_source() {
     let notebook = r#"{"cells":[{"cell_type":"markdown","id":"first","source":"First."},{"cell_type":"markdown","id":"second","source":"Second."}],"metadata":{}}"#;
     let package = identity();
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = language(ShippedLanguage::Python);
     let origin = origin(&package);
     let path = ProjectPath::new("notebooks/guide.ipynb").expect("notebook path");
@@ -571,7 +571,7 @@ fn supplemental_rust_macro_import_keeps_prior_edges_at_the_cap() {
         "callee(); ".repeat(128),
     );
     let package = identity();
-    let owner = package.owner().expect("package owner");
+    let owner = package.namespace().expect("package owner");
     let language = language(ShippedLanguage::Rust);
     let origin = origin(&package);
     let root = ProjectPath::new("src/lib.rs").expect("library path");
@@ -598,9 +598,9 @@ fn supplemental_rust_macro_import_keeps_prior_edges_at_the_cap() {
         if edge.kind() == EdgeKind::Imports && edge.to().as_str().ends_with("#chosen") {
             supplemental += 1;
         } else if (edge.kind() == EdgeKind::Contains
-            && edge.from().as_str() == "rift://symbol/cargo/beacon/rust/beacon")
+            && edge.from().as_str() == "rift://symbol/cargo/beacon/~/rust/beacon")
             || (edge.kind() == EdgeKind::Reads
-                && edge.to().as_str() == "rift://symbol/cargo/beacon/rust/beacon")
+                && edge.to().as_str() == "rift://symbol/cargo/beacon/~/rust/beacon")
         {
             root_additions += 1;
         } else {
@@ -634,7 +634,7 @@ fn supplemental_rust_macro_import_keeps_prior_edges_at_the_cap() {
 fn supplemental_rust_extern_crate_aliases_keep_prior_edges_at_the_cap() {
     use rift_protocol::read::EdgeKind;
 
-    const ROOT: &str = "rift://symbol/cargo/beacon/rust/beacon";
+    const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
     let body = format!(
         "use std::fmt::Debug;\npub fn leaf() {{}}\n\
          pub fn alpha() {{ facade::leaf(); platform::thread::yield_now(); }}\n\
@@ -690,14 +690,14 @@ fn supplemental_rust_extern_crate_aliases_keep_prior_edges_at_the_cap() {
         (
             EdgeKind::Imports,
             ROOT,
-            "rift://symbol/stdlib/rust/rust/std",
+            "rift://symbol/stdlib/rust/~/rust/std",
             "std",
         ),
         (EdgeKind::Calls, &alpha, &leaf, "facade::leaf()"),
         (
             EdgeKind::Calls,
             &alpha,
-            "rift://symbol/stdlib/rust/rust/std/thread#yield_now",
+            "rift://symbol/stdlib/rust/~/rust/std/thread#yield_now",
             "platform::thread::yield_now()",
         ),
     ] {
@@ -759,7 +759,7 @@ fn rust_extern_capacity_sources(body: &str) -> (String, String) {
 
 fn collect_rust_extern_capacity(source: &str, capacity: Option<usize>) -> PackageAnalysis {
     let package = identity();
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = language(ShippedLanguage::Rust);
     let origin = origin(&package);
     let root = ProjectPath::new("src/lib.rs").expect("library path");

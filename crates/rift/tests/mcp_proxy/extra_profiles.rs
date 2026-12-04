@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::mcp_symbol::SymbolResult;
 use serde_json::json;
 
@@ -33,8 +33,8 @@ async fn beacons(
     let mut hits = BTreeMap::new();
     for hit in query::rows(&answer)? {
         let id = query::iri(hit, "symbol")?;
-        let owner = SymbolIdentity::parse(id)?
-            .owner()
+        let owner = SymbolFqdn::parse(id)?
+            .namespace()
             .with_registry(None)?
             .local_scope()?;
         let source = query::literal(hit, "source").ok().map(str::to_owned);
@@ -118,7 +118,7 @@ async fn extra_project_profiles_serve_distinct_scopes_through_one_connection() -
     assert_eq!(profile_hits.len(), 1);
     assert_eq!(profile_source.as_deref(), Some(PROFILE_SOURCE));
     assert!(
-        profile_id.starts_with("rift://symbol/local@other:docs/"),
+        profile_id.starts_with("rift://symbol/local@other:docs/~/"),
         "{profile_id}"
     );
     let primary_hits = beacons(&client, "local").await?;
@@ -150,11 +150,11 @@ async fn assert_list_reads_across_projects(
     primary_id: &str,
     profile_id: &str,
 ) -> TestResult {
-    for (tool, field) in [("symbols", "id"), ("edges", "id"), ("facets", "symbol")] {
+    for tool in ["symbols", "edges", "facets"] {
         let result = crate::harness::proxied_result(
             client,
             tool,
-            &json!({ field: [profile_id, primary_id] }),
+            &json!({ "fqdn": [profile_id, primary_id] }),
         )
         .await?;
         let answer = result
@@ -166,10 +166,9 @@ async fn assert_list_reads_across_projects(
         let ids = entries
             .iter()
             .map(|entry| {
-                entry["symbol"]["id"]
+                entry["symbol"]["fqdn"]
                     .as_str()
-                    .or_else(|| entry["id"].as_str())
-                    .or_else(|| entry["symbol"].as_str())
+                    .or_else(|| entry["fqdn"].as_str())
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>();
@@ -182,7 +181,7 @@ async fn assert_exact_profile_reads(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
     profile_id: &str,
 ) -> TestResult {
-    let found = proxied_call(client, "symbols", &json!({"id":profile_id})).await?;
+    let found = proxied_call(client, "symbols", &json!({"fqdn":profile_id})).await?;
     let found: SymbolResult = serde_json::from_value(found)?;
     let SymbolResult::Found(found) = found else {
         return Err("extra profile symbol unavailable".into());
@@ -191,24 +190,24 @@ async fn assert_exact_profile_reads(
     let declarations = &found.declarations;
     assert_eq!(
         symbol
-            .id
+            .fqdn
             .as_ref()
-            .map(rift_protocol::read::SymbolId::as_str),
+            .map(rift_protocol::read::SymbolFqdn::as_str),
         Some(profile_id)
     );
     assert_eq!(
-        SymbolIdentity::parse(profile_id)?.owner(),
-        &SymbolOwner::NamedProfileLocal {
+        SymbolFqdn::parse(profile_id)?.namespace(),
+        SymbolNamespace::NamedProfileLocal {
             project: "other".to_owned(),
             name: "docs".to_owned(),
         }
     );
     assert_eq!(declarations.len(), 1);
 
-    let syntax_elements = proxied_call(client, "facets", &json!({"symbol":profile_id})).await?;
+    let syntax_elements = proxied_call(client, "facets", &json!({"fqdn":profile_id})).await?;
     let item = &syntax_elements["declarations"][0]["syntax"][0];
     assert_eq!(
-        syntax_elements["symbol"].as_str(),
+        syntax_elements["fqdn"].as_str(),
         Some(profile_id),
         "{syntax_elements}"
     );

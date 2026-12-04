@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
-use rift_protocol::{identity::SymbolOwner, index::python_identifier_is_valid, read::Language};
+use rift_protocol::{identity::SymbolNamespace, index::python_identifier_is_valid, read::Language};
 
 use super::PackageSource;
 
@@ -40,7 +40,7 @@ pub struct PackageImportRoot {
     prefix: Option<ProjectPath>,
     modules: Vec<String>,
     origin: PackageImportRootOrigin,
-    runtime: Option<SymbolOwner>,
+    runtime: Option<SymbolNamespace>,
 }
 
 impl PackageImportRoot {
@@ -94,13 +94,13 @@ impl PackageImportRoot {
     /// # Errors
     /// Returns the existing identity refusal for a different runtime, invalid version, or empty
     /// explicit prefix, and a limit error that names an exceeded byte bound.
-    pub fn runtime(owner: SymbolOwner, prefix: Option<ProjectPath>) -> Result<Self, RiftError> {
+    pub fn runtime(owner: SymbolNamespace, prefix: Option<ProjectPath>) -> Result<Self, RiftError> {
         owner.validate().map_err(|source| {
             errors::analysis::package_input_identity_invalid()
                 .cause(source)
                 .error()
         })?;
-        if !matches!(&owner, SymbolOwner::Runtime { runtime, .. } if PYTHON_RUNTIME_NAMES.contains(&runtime.as_str()))
+        if !matches!(&owner, SymbolNamespace::Runtime { runtime, .. } if PYTHON_RUNTIME_NAMES.contains(&runtime.as_str()))
             || prefix.as_ref().is_some_and(|path| path.as_str().is_empty())
         {
             return invalid();
@@ -137,7 +137,7 @@ impl PackageImportRoot {
         self.prefix.as_ref().map_or(0, |path| path.as_str().len())
             + self.modules.iter().map(String::len).sum::<usize>()
             + self.runtime.as_ref().map_or(0, |owner| match owner {
-                SymbolOwner::Runtime { runtime } => runtime.len(),
+                SymbolNamespace::Runtime { runtime } => runtime.len(),
                 _ => 0,
             })
     }
@@ -202,7 +202,7 @@ mod tests;
 
 /// Checks runtime layout authority against the exact selected input.
 pub(crate) fn validate_runtime_roots(
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
     language: &Language,
     files: &[PackageSource<'_>],
     roots: &[PackageImportRoot],

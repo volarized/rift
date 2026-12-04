@@ -11,7 +11,7 @@ use rift_protocol::read::Language;
 use rift_syntax::{SyntaxDocument, SyntaxFacts, SyntaxLimits, SyntaxProvider, SyntaxSource};
 
 use crate::{PackageSource, analyzer_digest};
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 
 /// The inputs that decide one shipped provider's syntax facts.
 ///
@@ -71,7 +71,7 @@ impl PackageSyntax {
 #[derive(Debug)]
 pub struct PackageSyntaxSource<'source> {
     file: PackageSource<'source>,
-    owner: &'source SymbolOwner,
+    owner: &'source SymbolNamespace,
     identity: PackageSyntaxIdentity,
     provider: Option<&'static dyn SyntaxProvider>,
     documentation: bool,
@@ -81,7 +81,7 @@ pub struct PackageSyntaxSource<'source> {
 impl<'source> PackageSyntaxSource<'source> {
     pub(crate) fn new(
         file: PackageSource<'source>,
-        owner: &'source SymbolOwner,
+        owner: &'source SymbolNamespace,
         package_language: &'source Language,
         limits: SyntaxLimits,
     ) -> Self {

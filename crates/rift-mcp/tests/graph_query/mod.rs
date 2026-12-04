@@ -292,7 +292,7 @@ async fn rust_analyzer_supplies_a_call_on_an_inferred_receiver() -> TestResult {
             &rift_core::TextFileInclusion::default(),
             rift_protocol::configuration::HistoryConfiguration::default(),
         )?;
-        let seed = rift_core::SymbolId::new(root.as_str())?;
+        let seed = rift_protocol::identity::SymbolFqdn::parse(root.as_str())?;
         let outgoing = captured.edges().outgoing(&seed);
         assert!(
             outgoing
@@ -334,6 +334,50 @@ async fn rust_analyzer_supplies_a_call_on_an_inferred_receiver() -> TestResult {
         }
         client.cancel().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn overloaded_call_annotations_keep_each_occurrence_and_the_bound_facet() -> TestResult {
+    const OVERLOADS: &str = "from typing import overload\n\n\
+        @overload\ndef choose(value: int) -> int: ...\n\n\
+        @overload\ndef choose(value: str) -> str: ...\n\n\
+        def choose(value):\n    return value\n\n\
+        def run() -> int:\n    return choose(1) + choose(2)\n";
+    let (_directory, client, _server_task) = served_workspace(
+        &[("pyproject.toml", METADATA), ("graph.py", OVERLOADS)],
+        Some("[search.query]\n".to_owned()),
+    )
+    .await?;
+    let caller = identity(&client, "run").await?;
+    let target = identity(&client, "choose").await?;
+    let annotation = format!(
+        "<{caller}> :calls <{target}> {{|\
+         :occurrence [ :start ?use ]; :targetFacet [ :unit ?unit; :start ?facet ] |}} ."
+    );
+    let answer = statement(
+        &client,
+        format!("SELECT DISTINCT ?use ?unit ?facet {{ {annotation} }} ORDER BY ?use"),
+    )
+    .await?;
+    let rows = query::rows(&answer)?;
+    let calls = ["choose(1)", "choose(2)"];
+    let implementation = OVERLOADS
+        .find("def choose(value):")
+        .ok_or("implementation")?;
+    assert_eq!(rows.len(), calls.len(), "{answer}");
+    for (row, call) in rows.iter().zip(calls) {
+        assert_eq!(
+            query::literal(row, "use")?.parse::<usize>()?,
+            OVERLOADS.find(call).ok_or("call")?,
+        );
+        assert_eq!(query::iri(row, "unit")?, "rift://source/project/graph.py");
+        assert_eq!(
+            query::literal(row, "facet")?.parse::<usize>()?,
+            implementation
+        );
+    }
+    client.cancel().await?;
     Ok(())
 }
 
@@ -461,7 +505,7 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
 
     let uncovered = statement(
         &client,
-        "ASK { <rift://symbol/pypi/otherpkg/python/otherpkg#entry> \
+        "ASK { <rift://symbol/pypi/otherpkg/~/python/otherpkg#entry> \
          :usages ?u . ?u :kind 'calls' }",
     )
     .await?;
@@ -582,7 +626,7 @@ async fn embedded_edge_provider_filters_inferred_python_calls() -> TestResult {
         &rift_core::TextFileInclusion::default(),
         rift_protocol::configuration::HistoryConfiguration::default(),
     )?;
-    let root = rift_core::SymbolId::new(identity(&client, "root").await?)?;
+    let root = rift_protocol::identity::SymbolFqdn::parse(&identity(&client, "root").await?)?;
     let outgoing = captured.edges().outgoing(&root);
     assert!(
         outgoing
@@ -853,7 +897,7 @@ async fn disabled_local_symbol_inventory_keeps_an_exact_local_symbol() -> TestRe
     .await?;
     let answer = statement(
         &client,
-        "SELECT ?name { <rift://symbol/local/python/graph#beacon> :name ?name }",
+        "SELECT ?name { <rift://symbol/local/~/python/graph#beacon> :name ?name }",
     )
     .await?;
     let [row] = query::rows(&answer)? else {

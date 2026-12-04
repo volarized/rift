@@ -73,6 +73,7 @@ impl<'source> Index<'source> {
                     coverage
                         .unresolved
                         .retain(|range| !resolved.contains(range));
+                    coverage.recover(EdgeKind::Calls, resolved.len());
                 }
                 if let Some(remaining) = result.omitted.get_mut(&EdgeKind::Calls) {
                     let recovered = u64::try_from(resolved.len()).unwrap_or(u64::MAX);
@@ -126,7 +127,7 @@ impl<'source> Index<'source> {
                 let Some(occurrence) = self
                     .rust_external_path(file, &path, ReferenceRole::Call, work)
                     .and_then(|target| {
-                        Self::external_occurrence(
+                        Self::external_site(
                             file,
                             call.range,
                             call.callee_range,
@@ -156,15 +157,14 @@ impl<'source> Index<'source> {
         let name = file.text(crate_name)?;
         if !RUST_RUNTIME_CRATES.contains(&name)
             || file.conditional(crate_name, work)
-            || crate::analyzer::namespace::rust_file_scope(file.document.source)
-                != Some(binding.scope)
+            || crate::analyzer::module::rust_file_scope(file.document.source) != Some(binding.scope)
         {
             return None;
         }
         let target =
             self.rust_external_path(file, &[name.to_owned()], ReferenceRole::Import, work)?;
         let mut occurrence =
-            Self::external_occurrence(file, crate_name, crate_name, ReferenceRole::Import, target)?;
+            Self::external_site(file, crate_name, crate_name, ReferenceRole::Import, target)?;
         occurrence.edge_from = Some(file.document.placement.module()?.clone());
         Some(occurrence)
     }
@@ -345,8 +345,8 @@ impl<'source> Namespaces<'source> {
             else {
                 continue;
             };
-            let physical = inline
-                .or_else(|| crate::analyzer::namespace::rust_file_scope(file.document.source));
+            let physical =
+                inline.or_else(|| crate::analyzer::module::rust_file_scope(file.document.source));
             // A crate-root alias can enter the extern prelude. A nested alias belongs to its module.
             if physical != Some(candidate.scope) || (origin != module && origin.len() != 1) {
                 continue;

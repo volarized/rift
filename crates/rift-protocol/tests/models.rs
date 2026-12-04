@@ -85,7 +85,7 @@ fn paginated_read_results_deserialize_with_warnings_absent() -> TestResult {
     assert!(symbols.warnings.is_empty());
 
     let facets: SymbolFacets = serde_json::from_value(json!({
-        "symbol": "rift://symbol/local/rust/app/config/load_config",
+        "fqdn": "rift://symbol/local/~/rust/app/config/load_config",
         "declarations": [], "pagination":{"page":1,"pages":0,"max_results":10,"total":0},
         "revision": "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1",
     }))?;

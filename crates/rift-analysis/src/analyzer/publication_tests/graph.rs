@@ -15,7 +15,7 @@ const SOURCE: &str = "// é\npub fn start() { finish(); finish(); }\npub fn fini
 fn package_stores_python_direct_function_local_reads() {
     let source = "def choose(parameter: int) -> int:\n    local = parameter\n    def nested() -> int:\n        local = 7\n        return local\n    return local + nested()\n";
     let result = publication(&[("click.py", source)], None, &["click"]);
-    let module = "rift://symbol/pypi/click/python/click";
+    let module = "rift://symbol/pypi/click/~/python/click";
     let rows = result
         .edges
         .iter()
@@ -79,7 +79,7 @@ const PYTHON_REASSIGNED_LOCAL_SOURCE: &str = concat!(
 fn package_stores_python_reassigned_local_reads_in_their_own_scope() {
     let source = PYTHON_REASSIGNED_LOCAL_SOURCE;
     let result = publication(&[("click.py", source)], None, &["click"]);
-    let module = "rift://symbol/pypi/click/python/click";
+    let module = "rift://symbol/pypi/click/~/python/click";
     let id = |scope| format!("{module}#{scope}");
     let declarations: Vec<_> = result
         .declarations
@@ -216,7 +216,7 @@ const PYTHON_PARAMETER_SOURCE: &str = concat!(
 fn package_stores_python_function_parameter_names_and_reads() {
     let source = PYTHON_PARAMETER_SOURCE;
     let result = publication(&[("click.py", source)], None, &["click"]);
-    let module = "rift://symbol/pypi/click/python/click";
+    let module = "rift://symbol/pypi/click/~/python/click";
     let id = |relative: &str| format!("{module}#{relative}");
     let offset = |prefix: &str, spelling: &str| {
         u64::try_from(
@@ -258,7 +258,7 @@ fn package_stores_python_function_parameter_names_and_reads() {
         assert!(
             result.objects.iter().any(|object| {
                 object
-                    .id
+                    .fqdn
                     .as_ref()
                     .is_some_and(|symbol| symbol.as_str() == id(&target))
                     && object.kinds.contains(&SymbolKind::Parameter)
@@ -299,7 +299,7 @@ fn package_stores_python_function_parameter_names_and_reads() {
     assert_eq!(declarations[0].source, "parameter = 3");
     assert!(!result.objects.iter().any(|object| {
         object.kinds.contains(&SymbolKind::Parameter)
-            && object.id.as_ref().is_some_and(|id| id.as_str() == rebind)
+            && object.fqdn.as_ref().is_some_and(|id| id.as_str() == rebind)
     }));
 }
 
@@ -330,7 +330,7 @@ fn package_retains_python_method_receiver_declarations() {
     let source = PYTHON_RECEIVER_SOURCE;
     let files = [("click.py", source)];
     let complete = publication(&files, None, &["click"]);
-    let parameter = |owner, name| format!("rift://symbol/pypi/click/python/click#{owner}/{name}");
+    let parameter = |owner, name| format!("rift://symbol/pypi/click/~/python/click#{owner}/{name}");
     for (owner, written, name) in [
         ("Counter/current", "def current(self)", "self"),
         ("Counter/call_current", "def call_current(self)", "self"),
@@ -353,7 +353,7 @@ fn package_retains_python_method_receiver_declarations() {
         );
         assert!(
             complete.objects.iter().any(|object| {
-                object.id.as_ref().is_some_and(|id| id.as_str() == symbol)
+                object.fqdn.as_ref().is_some_and(|id| id.as_str() == symbol)
                     && object.kinds.contains(&SymbolKind::Parameter)
             }),
             "{symbol}"
@@ -489,7 +489,7 @@ fn package_python_lambda_parameters_keep_their_own_body_reads() {
     let default = offset("target=target:", 7);
     assert!(result.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Reads]
-            && edge.to.as_str() == "rift://symbol/pypi/click/python/click#target"
+            && edge.to.as_str() == "rift://symbol/pypi/click/~/python/click#target"
             && edge
                 .occurrence
                 .as_ref()
@@ -537,7 +537,7 @@ fn package_python_assignment_expressions_keep_the_target_and_reads() {
         "        return target, ordinary\n",
         "    return target\n",
     );
-    const SYMBOL: &str = "rift://symbol/pypi/click/python/click#observed/target";
+    const SYMBOL: &str = "rift://symbol/pypi/click/~/python/click#observed/target";
     let files = [("click.py", SOURCE)];
     let complete = publication(&files, None, &["click"]);
     let offset =
@@ -665,7 +665,7 @@ fn package_python_loop_targets_keep_authored_declarations() {
         ("pairs", "key", "for key, amount in"),
         ("pairs", "amount", "for key, amount in"),
     ] {
-        let symbol = format!("rift://symbol/pypi/click/python/click#{owner}/{name}");
+        let symbol = format!("rift://symbol/pypi/click/~/python/click#{owner}/{name}");
         let start =
             SOURCE.find(written).expect("written loop") + written.find(name).expect("target name");
         assert!(
@@ -828,12 +828,12 @@ fn package_python_comprehensions_keep_exact_bindings_and_scope_reads() {
     read(
         "return label, one",
         "label",
-        "rift://symbol/pypi/click/python/click#gather/label",
+        "rift://symbol/pypi/click/~/python/click#gather/label",
     );
     assert!(result.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Calls]
             && edge.from.as_str().ends_with("#gather")
-            && edge.to.as_str() == "rift://symbol/pypi/click/python/click#choices"
+            && edge.to.as_str() == "rift://symbol/pypi/click/~/python/click#choices"
     }));
 
     let targets = [first, amount, inner, outer, choices, item, entry];
@@ -866,7 +866,7 @@ fn package_python_variadic_parameters_keep_names_and_reads() {
     let files = [("click.py", SOURCE)];
     let complete = publication(&files, None, &["click"]);
     for (name, signature) in [("values", "*values"), ("options", "**options")] {
-        let symbol = format!("rift://symbol/pypi/click/python/click#collect/{name}");
+        let symbol = format!("rift://symbol/pypi/click/~/python/click#collect/{name}");
         let declaration_start = SOURCE.find(signature).expect("written parameter")
             + signature.find(name).expect("parameter name");
         let read_start = SOURCE.rfind(name).expect("written read");
@@ -1155,7 +1155,7 @@ fn package_collects_python_generic_aliases_in_their_own_scope() {
                   type Bounded[\n    T: Bound,  # bound of the alias\n] = list[T]\n\
                   def accept(value: Values[int]) -> Values[int]: return value\n";
     let result = publication(&[("click.py", source)], None, &["click"]);
-    let module = "rift://symbol/pypi/click/python/click";
+    let module = "rift://symbol/pypi/click/~/python/click";
     let identity = |name| format!("{module}#{name}");
     for alias in ["Plain", "Values", "WithDefault", "Bounded"] {
         let name = identity(alias);
@@ -1163,7 +1163,7 @@ fn package_collects_python_generic_aliases_in_their_own_scope() {
             result
                 .objects
                 .iter()
-                .any(|object| { object.id.as_ref().is_some_and(|id| id.as_str() == name) }),
+                .any(|object| { object.fqdn.as_ref().is_some_and(|id| id.as_str() == name) }),
             "{alias}"
         );
         assert!(
@@ -1201,7 +1201,7 @@ fn package_collects_python_generic_aliases_in_their_own_scope() {
 #[test]
 fn package_preserves_python_edges_beside_type_parameter_defaults() {
     let prefix = "import math\ndef leaf(): pass\ndef f(): leaf()\n";
-    let module = "rift://symbol/pypi/click/python/click";
+    let module = "rift://symbol/pypi/click/~/python/click";
     let report = |suffix| {
         let source = format!("{prefix}{suffix}");
         publication(&[("click.py", &source)], None, &["click"])
@@ -1360,13 +1360,13 @@ fn package_stores_typescript_ordinary_parameters_and_their_body_reads() {
             .iter()
             .find(|object| {
                 object
-                    .id
+                    .fqdn
                     .as_ref()
                     .is_some_and(|id| id.as_str().ends_with(&path))
             })
             .expect("physical parameter");
         assert!(parameter.kinds.contains(&SymbolKind::Parameter));
-        let id = parameter.id.as_ref().expect("established identity");
+        let id = parameter.fqdn.as_ref().expect("established identity");
         assert!(publication.declarations.iter().any(|declaration| {
             declaration.symbol == *id
                 && declaration.range.start == offset
@@ -1422,7 +1422,7 @@ fn package_typescript_parameter_keeps_defaults_blocks_and_constructor_properties
         .iter()
         .find(|object| {
             object
-                .id
+                .fqdn
                 .as_ref()
                 .is_some_and(|id| id.as_str().ends_with("/beacon#defaults/parameter"))
         })
@@ -1433,7 +1433,7 @@ fn package_typescript_parameter_keeps_defaults_blocks_and_constructor_properties
         .iter()
         .find(|object| {
             object
-                .id
+                .fqdn
                 .as_ref()
                 .is_some_and(|id| id.as_str().ends_with("/beacon#Holder/name"))
         })
@@ -1467,7 +1467,7 @@ fn package_stores_typescript_imported_type_uses_at_each_written_site() {
     .expect("admitted TypeScript package");
     let (publication, files, semantics, _) = analysis.into_parts();
     let unit = files[0].placement.unit().to_string();
-    let target = "rift://symbol/npm/zod/typescript/zod#ZodType";
+    let target = "rift://symbol/npm/zod/~/typescript/zod#ZodType";
     let rows = |edges: &[rift_protocol::index::StoredEdge]| {
         let mut rows = edges
             .iter()
@@ -1480,7 +1480,7 @@ fn package_stores_typescript_imported_type_uses_at_each_written_site() {
                 assert_eq!(&source[start..end], "Imported");
                 assert_eq!(edge.provider, EdgeProvider::Static);
                 assert_eq!(edge.derivation, EdgeDerivation::Syntax);
-                (edge.from.0.clone(), start)
+                (edge.from.as_str().to_owned(), start)
             })
             .collect::<Vec<_>>();
         rows.sort();
@@ -1496,15 +1496,15 @@ fn package_stores_typescript_imported_type_uses_at_each_written_site() {
     };
     let expected = [
         (
-            "rift://symbol/npm/beacon/typescript/beacon#Schema".to_owned(),
+            "rift://symbol/npm/beacon/~/typescript/beacon#Schema".to_owned(),
             *alias,
         ),
         (
-            "rift://symbol/npm/beacon/typescript/beacon#accept".to_owned(),
+            "rift://symbol/npm/beacon/~/typescript/beacon#accept".to_owned(),
             *parameter,
         ),
         (
-            "rift://symbol/npm/beacon/typescript/beacon#accept".to_owned(),
+            "rift://symbol/npm/beacon/~/typescript/beacon#accept".to_owned(),
             *returns,
         ),
     ];
@@ -1583,7 +1583,7 @@ fn package_rust_module_source_facet_keeps_written_declaration_and_existing_caps(
     let child_path = ProjectPath::new("src/child.rs").expect("authored module file");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
     let package = fixture::identity();
-    let owner = package.owner().expect("cargo owner");
+    let owner = package.namespace().expect("cargo owner");
     let language = fixture::language(ShippedLanguage::Rust);
     let origin = fixture::origin(&package);
     let sources = [
@@ -1788,7 +1788,7 @@ fn package_with_rust_alias_routes(
     flags: &[&str],
 ) -> rift_protocol::index::PackagePublication {
     let package = fixture::identity();
-    let owner = package.owner().expect("Cargo owner");
+    let owner = package.namespace().expect("Cargo owner");
     let language = fixture::language(ShippedLanguage::Rust);
     let origin = fixture::origin(&package);
     let root = ProjectPath::new("src/lib.rs").expect("library root");
@@ -2690,7 +2690,7 @@ export function reassigned(next) { Former.make = next; return Unchanged.make(); 
 
 struct GraphFixture {
     analysis: PackageAnalysis,
-    owner: SymbolOwner,
+    namespace: SymbolNamespace,
     origin: ContributionOrigin,
     language: Language,
     anchor_language: Option<Language>,
@@ -2706,27 +2706,28 @@ impl GraphFixture {
                 None,
             )
             .expect("captured physical source"),
-            owner: package.owner().expect("canonical package owner"),
+            namespace: package.namespace().expect("canonical package owner"),
             origin: fixture::origin(&package),
             language: Language::from_identity_segment("rust").expect("language"),
             anchor_language: None,
         }
     }
 
-    fn identity(&self, name: &str) -> rift_core::SymbolId {
-        let identity = rift_protocol::identity::SymbolIdentity::new(
-            self.owner.clone(),
-            self.anchor_language
+    fn identity(&self, name: &str) -> rift_protocol::identity::SymbolFqdn {
+        let identity = rift_protocol::identity::SymbolFqdn::new(
+            self.namespace.clone(),
+            &self
+                .anchor_language
                 .as_ref()
                 .unwrap_or(&self.language)
                 .clone(),
-            rift_protocol::identity::SymbolPath::declaration(
+            &rift_protocol::identity::SymbolPath::declaration(
                 vec!["beacon".to_owned()],
                 vec![name.to_owned()],
             ),
         )
         .expect("current logical identity");
-        rift_core::SymbolId::new(identity.wire_identity()).expect("symbol address")
+        rift_protocol::identity::SymbolFqdn::parse(identity.as_str()).expect("symbol address")
     }
 
     fn reference(&self, name: &str) -> ContributionReference {
@@ -2864,7 +2865,7 @@ impl GraphFixture {
 
     fn publication(
         &self,
-        semantics: &WorkspaceSemantics,
+        semantics: &mut WorkspaceSemantics,
         limits: ExactPackageLimits,
     ) -> Result<PackagePublication, RiftError> {
         let sources = self
@@ -2876,8 +2877,13 @@ impl GraphFixture {
                     .with_source_unit(held.placement.unit(), held.placement.origin())
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let input =
-            ExactPackageInput::new(&self.owner, &self.language, &self.origin, &sources, limits)?;
+        let input = ExactPackageInput::new(
+            &self.namespace,
+            &self.language,
+            &self.origin,
+            &sources,
+            limits,
+        )?;
         publish(&input, self.analysis.files(), semantics, false, None)
             .map(|(publication, _)| publication)
     }
@@ -2893,14 +2899,14 @@ fn artifact_name_bytes_and_public_name_characters_keep_distinct_bounds() {
         ("n".repeat(8192), false),
     ] {
         assert!(rift_core::is_portable_name(&name));
-        let semantics = GraphFixture::graph_with_contributions(vec![
+        let mut semantics = GraphFixture::graph_with_contributions(vec![
             fixture
                 .named_contribution(&name, Vec::new(), true)
                 .expect("provider name within byte bound"),
             fixture.contribution("finish", Vec::new()),
         ]);
         let publication = fixture
-            .publication(&semantics, ExactPackageLimits::new(1, 1024))
+            .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
             .expect("full artifact name retained");
         let object = publication
             .objects
@@ -2908,7 +2914,7 @@ fn artifact_name_bytes_and_public_name_characters_keep_distinct_bounds() {
             .find(|object| object.name == name)
             .expect("original normalized object");
         assert_eq!(object.name_is_public(), public);
-        assert!(object.id.is_some());
+        assert!(object.fqdn.is_some());
         assert_eq!(object.signatures.len(), 2);
         assert_eq!(
             publication.warnings.iter().any(|warning| matches!(warning,
@@ -2950,21 +2956,21 @@ fn source_less_wide_objects_roundtrip_all_facts_and_edge_occurrences() {
         } else {
             Vec::new()
         };
-        let semantics = GraphFixture::graph_with_contributions(vec![
+        let mut semantics = GraphFixture::graph_with_contributions(vec![
             fixture
                 .named_contribution(&name, edges, established)
                 .expect("full source-less facts"),
             fixture.contribution("finish", Vec::new()),
         ]);
         let publication = fixture
-            .publication(&semantics, ExactPackageLimits::new(1, 1024))
+            .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
             .expect("source-less artifact projection");
         let object = publication
             .objects
             .iter()
             .find(|object| object.name == name)
             .expect("full source-less object");
-        assert_eq!(object.id.is_some(), established);
+        assert_eq!(object.fqdn.is_some(), established);
         assert!(!object.name_is_public());
         assert_eq!(
             object
@@ -3044,7 +3050,10 @@ fn public_name_omission_retains_original_source_binding_and_artifact_object() {
         .iter()
         .find(|object| object.name == name)
         .expect("full artifact object");
-    let id = object.id.as_ref().expect("established canonical identity");
+    let id = object
+        .fqdn
+        .as_ref()
+        .expect("established canonical identity");
     assert!(!object.name_is_public());
     let bindings = publication
         .declarations
@@ -3084,7 +3093,7 @@ fn source_less_objects_keep_logical_runtime_origin() {
         runtime: "rust".to_owned(),
         version: "1.98.1".to_owned(),
     };
-    fixture.owner = runtime.owner().expect("logical runtime owner");
+    fixture.namespace = runtime.namespace().expect("logical runtime owner");
     fixture.origin = ContributionOrigin::new(
         Some(rift_core::SourceLocation::Stdlib {
             runtime: Some(runtime.clone()),
@@ -3092,18 +3101,18 @@ fn source_less_objects_keep_logical_runtime_origin() {
         rift_core::SourceKind::Authored,
     )
     .expect("runtime origin");
-    let semantics = fixture.graph(Vec::new());
+    let mut semantics = fixture.graph(Vec::new());
     let publication = fixture
-        .publication(&semantics, ExactPackageLimits::new(1, 1024))
+        .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
         .expect("source-less object projection");
     assert_eq!(publication.objects.len(), 2);
     assert!(publication.declarations.is_empty());
     for object in &publication.objects {
-        let identity = rift_protocol::identity::SymbolIdentity::parse(
-            object.id.as_ref().expect("established identity").as_str(),
+        let identity = rift_protocol::identity::SymbolFqdn::parse(
+            object.fqdn.as_ref().expect("established identity").as_str(),
         )
         .expect("canonical runtime identity");
-        assert!(identity.matches_owner(&fixture.owner));
+        assert!(identity.matches_namespace(&fixture.namespace));
         assert_eq!(object.origin.runtime.as_ref(), Some(&runtime));
         assert!(object.origin.package.is_none());
     }
@@ -3154,25 +3163,27 @@ fn captured_records_assemble_source_less_facts_without_assigning_unknown_identit
 fn foreign_logical_owner_cannot_receive_publication_origin() {
     let fixture = GraphFixture::new();
     let mut foreign = GraphFixture::new();
-    foreign.owner = SymbolOwner::Local;
-    let local = foreign.graph(Vec::new());
+    foreign.namespace = SymbolNamespace::Local;
+    let mut local = foreign.graph(Vec::new());
     let publication = fixture
-        .publication(&local, ExactPackageLimits::new(1, 1024))
+        .publication(&mut local, ExactPackageLimits::new(1, 1024))
         .expect("unresolved foreign owner retained");
     assert_foreign_facts_retained(&publication);
     assert_eq!(local.graph().records().len(), 2);
     let mut other_package = fixture::identity();
     other_package.registry = "registry.example".to_owned();
-    foreign.owner = other_package.owner().expect("canonical foreign registry");
+    foreign.namespace = other_package
+        .namespace()
+        .expect("canonical foreign registry");
     foreign.origin = fixture::origin(&other_package);
     assert_eq!(foreign.identity("start"), fixture.identity("start"));
-    let private = foreign.graph(Vec::new());
+    let mut private = foreign.graph(Vec::new());
     let publication = fixture
-        .publication(&private, ExactPackageLimits::new(1, 1024))
+        .publication(&mut private, ExactPackageLimits::new(1, 1024))
         .expect("unresolved foreign registry retained");
     assert_foreign_facts_retained(&publication);
     assert_eq!(private.graph().records().len(), 2);
-    foreign.owner = fixture.owner.clone();
+    foreign.namespace = fixture.namespace.clone();
     foreign.origin = fixture.origin.clone();
     foreign.anchor_language = Some(Language::from_identity_segment("python").expect("language"));
     let invalid = Contribution::builder(
@@ -3197,7 +3208,12 @@ fn foreign_logical_owner_cannot_receive_publication_origin() {
 
 fn assert_foreign_facts_retained(publication: &PackagePublication) {
     assert_eq!(publication.objects.len(), 2);
-    assert!(publication.objects.iter().all(|object| object.id.is_none()));
+    assert!(
+        publication
+            .objects
+            .iter()
+            .all(|object| object.fqdn.is_none())
+    );
     assert_eq!(
         publication
             .objects
@@ -3241,13 +3257,13 @@ fn portable_edges_keep_two_original_call_sites_without_syntax_elements() {
     let fixture = GraphFixture::new();
     let first = SOURCE.find("finish();").expect("first call");
     let second = SOURCE.rfind("finish();").expect("second call");
-    let semantics = fixture.graph(vec![
+    let mut semantics = fixture.graph(vec![
         fixture.edge(fixture.occurrence(first, first + "finish()".len())),
         fixture.edge(fixture.occurrence(second, second + "finish()".len())),
     ]);
     let publication = fixture
         .publication(
-            &semantics,
+            &mut semantics,
             ExactPackageLimits::new(1, 1024)
                 .with_retained_source_bytes(8, 1024)
                 .expect("bounded retained excerpts"),
@@ -3259,8 +3275,14 @@ fn portable_edges_keep_two_original_call_sites_without_syntax_elements() {
         .edges
         .iter()
         .map(|edge| {
-            assert_eq!(edge.from.0, fixture.identity("start").as_str());
-            assert_eq!(edge.to.0, fixture.identity("finish").as_str());
+            assert_eq!(
+                edge.from.as_str().to_owned(),
+                fixture.identity("start").as_str()
+            );
+            assert_eq!(
+                edge.to.as_str().to_owned(),
+                fixture.identity("finish").as_str()
+            );
             assert_eq!(edge.derivation, EdgeDerivation::Syntax);
             assert_eq!(edge.kinds, [EdgeKind::References]);
             assert!(edge.confidence.is_none());
@@ -3285,12 +3307,12 @@ fn portable_edges_keep_two_original_call_sites_without_syntax_elements() {
 #[test]
 fn absent_derivation_keeps_graph_fact_without_portable_edge() {
     let fixture = GraphFixture::new();
-    let semantics = fixture.graph(vec![ContributionEdge::new(
+    let mut semantics = fixture.graph(vec![ContributionEdge::new(
         rift_core::EdgeKind::Reference,
         fixture.reference("finish"),
     )]);
     let publication = fixture
-        .publication(&semantics, ExactPackageLimits::new(1, 1024))
+        .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
         .expect("unresolved edge projection");
     assert_eq!(semantics.graph().edges().len(), 1);
     assert!(publication.edges.is_empty());
@@ -3306,21 +3328,21 @@ fn absent_derivation_keeps_graph_fact_without_portable_edge() {
 fn invalid_occurrence_refuses_original_byte_range_and_unknown_unit() {
     let fixture = GraphFixture::new();
     for (start, end) in [(0, SOURCE.len() + 1), (4, 5)] {
-        let semantics = fixture.graph(vec![fixture.edge(fixture.occurrence(start, end))]);
+        let mut semantics = fixture.graph(vec![fixture.edge(fixture.occurrence(start, end))]);
         assert!(
             fixture
-                .publication(&semantics, ExactPackageLimits::new(1, 1024))
+                .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
                 .is_err()
         );
         assert_eq!(semantics.graph().edges().len(), 1);
     }
-    let unit = rift_core::SourceUnitId::for_owner(fixture.owner.clone(), "missing.rs")
+    let unit = rift_core::SourceUnitId::for_owner(fixture.namespace.clone(), "missing.rs")
         .expect("canonical unit outside selected inventory");
     let occurrence =
         DeclarationBinding::new(unit, SourceRange::new(0, 1).expect("nonempty source range"));
-    let semantics = fixture.graph(vec![fixture.edge(occurrence)]);
+    let mut semantics = fixture.graph(vec![fixture.edge(occurrence)]);
     let publication = fixture
-        .publication(&semantics, ExactPackageLimits::new(1, 1024))
+        .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
         .expect("unavailable occurrence projection");
     assert!(publication.edges.is_empty());
     assert!(
@@ -3336,13 +3358,13 @@ fn invalid_occurrence_refuses_original_byte_range_and_unknown_unit() {
 #[test]
 fn edge_bound_keeps_captured_graph_immutable() {
     let fixture = GraphFixture::new();
-    let semantics = fixture.graph(vec![
+    let mut semantics = fixture.graph(vec![
         fixture.edge(fixture.occurrence(0, 1)),
         fixture.edge(fixture.occurrence(1, 2)),
     ]);
     let publication = fixture
         .publication(
-            &semantics,
+            &mut semantics,
             ExactPackageLimits::new(1, 1024)
                 .with_edges(1)
                 .expect("portable edge bound"),
@@ -3374,7 +3396,7 @@ fn four_byte_names_keep_full_artifact_facts_and_neighbor_publication() {
             .iter()
             .find(|object| object.name == name)
             .expect("full omitted object");
-        assert!(object.id.is_none());
+        assert!(object.fqdn.is_none());
         assert_eq!(object.name_is_public(), characters <= 4096);
         assert_eq!(object.signatures.len(), 1);
         assert!(object.signatures[0].display.contains(&name));
@@ -3386,7 +3408,7 @@ fn four_byte_names_keep_full_artifact_facts_and_neighbor_publication() {
             publication
                 .objects
                 .iter()
-                .any(|object| object.name == "finish" && object.id.is_some())
+                .any(|object| object.name == "finish" && object.fqdn.is_some())
         );
         assert!(
             publication
@@ -3443,7 +3465,7 @@ fn package_python_local_reads_keep_earlier_supplemental_reads_at_the_cap() {
         name: "click".to_owned(),
         version: "8.3.3".to_owned(),
     };
-    let owner = package.owner().expect("package owner");
+    let owner = package.namespace().expect("package owner");
     let origin = ContributionOrigin::new(
         Some(rift_core::SourceLocation::Dependency { package }),
         rift_core::SourceKind::Authored,
@@ -3547,7 +3569,7 @@ fn parameter_provider_bound(shipped: rift_syntax::ShippedLanguage, prior: u32) {
         )
     };
     let language = fixture::language(shipped);
-    let owner = package.owner().expect("package identity");
+    let owner = package.namespace().expect("package identity");
     let origin = fixture::origin(&package);
     let path = ProjectPath::new(file).expect("source path");
     let metadata = ProjectPath::new("package.json").expect("metadata path");
@@ -3631,7 +3653,7 @@ unknown('w', function () {
 ";
     const MANIFEST: &str =
         r#"{"name":"beacon","version":"1.0.0","type":"commonjs","main":"index.js"}"#;
-    const PREFIX: &str = "rift://symbol/npm/beacon/javascript/beacon#";
+    const PREFIX: &str = "rift://symbol/npm/beacon/~/javascript/beacon#";
     let result = fixture::package_result_with_metadata(
         ShippedLanguage::JavaScript,
         vec![("index.js", SOURCE)],
@@ -3673,15 +3695,15 @@ unknown('w', function () {
     assert_ne!(first.symbol, other.symbol);
     assert_ne!(second.symbol, other.symbol);
     for (row, scopes) in [(second, "helper#1"), (other, "helper#3")] {
-        let identity = SymbolIdentity::parse(row.symbol.as_str()).expect("scoped identity");
-        assert_eq!(identity.path().namespace(), ["beacon"]);
+        let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("scoped identity");
+        assert_eq!(identity.path().module(), ["beacon"]);
         assert_eq!(identity.path().declarations(), [scopes]);
     }
     for (row, callable) in [(first, true), (second, false), (other, false)] {
         let symbol = publication
             .objects
             .iter()
-            .find(|object| object.id.as_ref() == Some(&row.symbol))
+            .find(|object| object.fqdn.as_ref() == Some(&row.symbol))
             .expect("object for scope");
         assert_eq!(symbol.name, "helper");
         assert_eq!(symbol.kinds.contains(&SymbolKind::Callable), callable);
@@ -3730,11 +3752,11 @@ fn package_stores_javascript_named_function_parameters_and_reads() {
             .find(|object| {
                 object.kinds.contains(&SymbolKind::Parameter)
                     && object
-                        .id
+                        .fqdn
                         .as_ref()
                         .is_some_and(|id| id.as_str().ends_with(&format!("#{function}/value")))
             })
-            .and_then(|object| object.id.as_ref())
+            .and_then(|object| object.fqdn.as_ref())
             .expect("function-owned value parameter");
         assert!(publication.declarations.iter().any(|site| {
             site.symbol == *binding
@@ -3762,7 +3784,7 @@ fn package_javascript_parameters_follow_typescript_parameters_under_provider_bou
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("package identity");
+    let owner = package.namespace().expect("package identity");
     let origin = fixture::origin(&package);
     let language = fixture::language(ShippedLanguage::TypeScript);
     let javascript = ProjectPath::new("a.mjs").expect("JavaScript path");
@@ -3848,7 +3870,7 @@ fn package_retains_typescript_method_parameters_and_body_reads() {
             .objects
             .iter()
             .filter(|object| object.kinds.contains(&SymbolKind::Parameter))
-            .filter_map(|object| object.id.as_ref())
+            .filter_map(|object| object.fqdn.as_ref())
             .find(|id| id.as_str().ends_with(&identity))
             .expect("method-owned value parameter");
         assert!(publication.declarations.iter().any(|site| {
@@ -3878,7 +3900,7 @@ fn package_retains_typescript_method_parameters_and_body_reads() {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("package identity");
+    let owner = package.namespace().expect("package identity");
     let origin = fixture::origin(&package);
     let language = fixture::language(ShippedLanguage::TypeScript);
     let path = ProjectPath::new("index.ts").expect("source path");

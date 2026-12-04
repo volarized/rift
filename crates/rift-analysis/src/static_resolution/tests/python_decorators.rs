@@ -17,10 +17,10 @@ fn test_python_bare_decorators_call_their_resolved_targets() {
             (
                 edge.edge_from
                     .as_ref()
-                    .map(rift_core::SymbolId::as_str)
-                    .and_then(|from| from.strip_prefix("rift://symbol/local/python/")),
+                    .map(rift_protocol::identity::SymbolFqdn::as_str)
+                    .and_then(|from| from.strip_prefix("rift://symbol/local/~/python/")),
                 source_of(edge, source),
-                target(edge).strip_prefix("rift://symbol/local/python/"),
+                target(edge).strip_prefix("rift://symbol/local/~/python/"),
             )
         })
         .collect::<Vec<_>>();

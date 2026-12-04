@@ -66,7 +66,7 @@ INDEX_PUBLISHED = "index snapshot published"
 
 
 def map_paths(answer: JsonObject) -> set[str]:
-    """Read exact paths from the map's named fields and escaped symbol identities."""
+    """Read exact paths from the map's named fields and escaped symbol FQDNs."""
     string_value(answer.get("revision"), "map revision")
     found = {
         string_value(value, "map documentation path")
@@ -94,9 +94,9 @@ def map_paths(answer: JsonObject) -> set[str]:
         for value in array_value(answer.get("hubs", []), "map hubs")
     )
     for value in symbols:
-        identity = string_value(value, "map symbol identity")
+        identity = string_value(value, "map symbol FQDN")
         prefix = "rift://symbol/"
-        require(identity.startswith(prefix), f"invalid map symbol identity: {identity}")
+        require(identity.startswith(prefix), f"invalid map symbol FQDN: {identity}")
         language, separator, tail = identity.removeprefix(prefix).partition("/")
         require(
             bool(language and separator), f"map symbol lost its language: {identity}"
@@ -115,7 +115,7 @@ def map_paths(answer: JsonObject) -> set[str]:
 
 
 def symbol_pool(candidates: list[JsonObject]) -> dict[str, JsonObject]:
-    """Keep established symbol identities for exact reads without minting raw IDs."""
+    """Keep established symbol FQDNs for exact reads without minting raw IDs."""
     require(len(candidates) <= SYMBOL_POOL_MAX, "symbol pool exceeded 4000 hits")
     identities: dict[str, JsonObject] = {}
     for candidate in candidates:
@@ -225,14 +225,25 @@ def unit_path(element: JsonObject) -> str | None:
 
 
 def facet_syntax(answer: JsonObject) -> list[JsonObject]:
-    """Read the syntax structure carried by each declaration in a facets answer."""
-    return [
-        object_value(element, "syntax element")
-        for value in array_value(answer.get("declarations"), "facets declarations")
-        for element in array_value(
-            object_value(value, "declaration").get("syntax"), "syntax"
-        )
-    ]
+    """Read each declaration's syntax and verify its facet address."""
+    elements: list[JsonObject] = []
+    for value in array_value(answer.get("declarations"), "facets declarations"):
+        declaration = object_value(value, "declaration")
+        facet = object_value(declaration.get("span"), "facet span")
+        unit = string_value(facet.get("unit"), "facet unit")
+        span = object_value(facet.get("range"), "facet range")
+        start = number(span.get("start"), "facet start")
+        end = number(span.get("end"), "facet end")
+        require(start <= end, "facet bounds are reversed")
+        expected = {"unit": unit, "range": {"start": start, "end": end}}
+        for value in array_value(declaration.get("syntax"), "syntax"):
+            element = object_value(value, "syntax element")
+            require(
+                element.get("facet") == expected and element.get("unit") == unit,
+                f"syntax element names another facet at {expected}",
+            )
+            elements.append(element)
+    return elements
 
 
 def warnings(answer: JsonObject) -> list[JsonObject]:
@@ -707,13 +718,9 @@ def churn_answer(
     warnings(answer)
     if tool == "facets":
         elements = facet_syntax(answer)
-        matches = [
-            element
-            for element in elements
-            if element.get("index") == 0 and element.get("declaration") is not None
-        ]
+        matches = [element for element in elements if element.get("index") == 0]
         require(
-            answer.get("symbol") is not None and len(matches) == 1,
+            answer.get("fqdn") is not None and len(matches) == 1,
             "elements lost probe declaration",
         )
         hit = matches[0]
@@ -722,7 +729,7 @@ def churn_answer(
             f"{tool} returned another probe path",
         )
         excerpt = hit.get("source")
-        found = string_value(answer.get("symbol"), "probe identity")
+        found = string_value(answer.get("fqdn"), "probe identity")
     else:
         rows = bindings(answer)
         require(len(rows) == 1, f"{tool} lost probe declaration")

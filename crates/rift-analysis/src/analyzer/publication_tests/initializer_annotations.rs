@@ -30,8 +30,8 @@ fn package_python_dataclass_keywords_need_a_builtin_field_annotation() {
     assert_eq!(
         keywords,
         [
-            ("kind", "rift://symbol/pypi/click/python/click#Point/kind"),
-            ("pair", "rift://symbol/pypi/click/python/click#Point/pair"),
+            ("kind", "rift://symbol/pypi/click/~/python/click#Point/kind"),
+            ("pair", "rift://symbol/pypi/click/~/python/click#Point/pair"),
         ],
     );
 }

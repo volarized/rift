@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
-use rift_protocol::read::{FacetsParams, ReadWarning, Symbol, SymbolId, SyntaxElement};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::read::{FacetsParams, ReadWarning, Symbol, SyntaxElement};
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, SymbolUnavailableReason};
@@ -36,7 +36,7 @@ impl ExactFacts {
         let Some(symbol) = &self.symbol else {
             return Ok(());
         };
-        let id = symbol.id.as_ref().ok_or_else(coverage_failure)?;
+        let id = symbol.fqdn.as_ref().ok_or_else(coverage_failure)?;
         dataset.insert(GraphFact::SymbolDetails {
             address: SymbolAddress::Established(id),
             name: &symbol.name,
@@ -51,7 +51,12 @@ impl ExactFacts {
             dataset.insert_history(history)?;
         }
         for syntax_element in &self.kinds {
-            dataset.insert_declared_syntax_element(id, syntax_element, self.source)?;
+            dataset.insert_declared_syntax_element(
+                id,
+                &self.revision,
+                syntax_element,
+                self.source,
+            )?;
         }
         Ok(())
     }
@@ -72,19 +77,21 @@ impl RiftMcp {
         let Some(SymbolSelection::Identified(id)) = selection else {
             return Ok(Ok(None));
         };
-        let identity = SymbolIdentity::parse(id)?;
-        if identity.owner().is_local() {
+        let identity = SymbolFqdn::parse(id)?;
+        if identity.namespace().is_local() {
             return Ok(Ok(None));
         }
         let configuration = resolved.published.configuration.global_configuration();
         let context = resolved.published.reads.dependency_context();
-        let release = match identity.owner() {
-            SymbolOwner::Package { manager, .. } => crate::global::workspace_release(
-                context,
-                identity.owner(),
-                configuration.registries.for_manager(manager).as_ref(),
-            ),
-            owner => selected_release(context, owner),
+        let (release, registry) = match identity.namespace() {
+            ref owner @ SymbolNamespace::Package { ref manager, .. } => {
+                let registry = configuration.registries.for_manager(manager);
+                (
+                    crate::global::workspace_release(context, owner, registry.as_ref()),
+                    registry,
+                )
+            }
+            owner => (selected_release(context, &owner), None),
         };
         let Some(revision) =
             release.filter(|_| configuration.enabled && !query.names_local_graph())
@@ -93,8 +100,8 @@ impl RiftMcp {
                 SymbolUnavailableReason::InsufficientCoverage,
             )));
         };
-        let id = SymbolId(id.to_owned());
-        let mut request = exact_request(&id, &revision);
+        let id = SymbolFqdn::parse(id)?;
+        let mut request = exact_request(&id, &revision, registry.clone());
         request.include.history = query.history_selection().is_some();
         let answer = self.global.exact_symbol(&configuration, &request).await?;
         if answer.revision().is_some_and(|answer| answer != &revision) {
@@ -138,7 +145,14 @@ impl RiftMcp {
         }
         if facets.is_some()
             && let Some(reason) = self
-                .acquire_remote_facets(&configuration, &id, &revision, limits, &mut result)
+                .acquire_remote_facets(
+                    &configuration,
+                    &id,
+                    &revision,
+                    registry,
+                    limits,
+                    &mut result,
+                )
                 .await?
         {
             return Ok(Err(reason));
@@ -148,17 +162,19 @@ impl RiftMcp {
     async fn acquire_remote_facets(
         &self,
         configuration: &rift_protocol::configuration::GlobalConfiguration,
-        id: &SymbolId,
+        id: &SymbolFqdn,
         revision: &Revision,
+        registry: Option<rift_protocol::identity::Registry>,
         limits: GraphLimits,
         result: &mut ExactFacts,
     ) -> Result<Option<SearchUnavailable>, RiftError> {
         let mut request = FacetsParams::of(id.clone());
         request.revision = Some(revision.clone());
+        request.registry = registry;
         let mut remaining_bytes = limits.literal_bytes_max();
         for _ in 0..SYNTAX_ELEMENT_PAGES_MAX {
             let mut page = self.global.symbol_kinds(configuration, &request).await?;
-            if &page.revision != revision || &page.symbol != id {
+            if &page.revision != revision || &page.fqdn != id {
                 return Ok(Some(unavailable(SymbolUnavailableReason::ViewContext)));
             }
             if page.warnings.iter().any(|warning| {
@@ -220,10 +236,14 @@ fn record_facet_cut(bound: &'static str) {
     );
 }
 
-pub(super) fn exact_request(id: &SymbolId, revision: &Revision) -> ExactSymbolParams {
+pub(super) fn exact_request(
+    id: &SymbolFqdn,
+    revision: &Revision,
+    registry: Option<rift_protocol::identity::Registry>,
+) -> ExactSymbolParams {
     ExactSymbolParams {
-        registry: None,
-        id: id.clone(),
+        registry,
+        fqdn: id.clone(),
         include: rift_protocol::read::SymbolInclude::default(),
         revision: Some(revision.clone()),
         max_results: 1,
@@ -233,9 +253,9 @@ pub(super) fn exact_request(id: &SymbolId, revision: &Revision) -> ExactSymbolPa
 
 pub(super) fn selected_release(
     context: &rift_dependency::DependencyContext,
-    owner: &rift_protocol::identity::SymbolAddressOwner,
+    owner: &rift_protocol::identity::SymbolAddressNamespace,
 ) -> Option<Revision> {
-    let SymbolOwner::Runtime { runtime } = owner else {
+    let SymbolNamespace::Runtime { runtime } = owner else {
         return crate::global::workspace_release(context, owner, None);
     };
     let versions: BTreeSet<_> = context
@@ -266,7 +286,7 @@ mod tests {
 
     #[test]
     fn runtime_owner_reads_only_an_exact_standard_library_version() {
-        let runtime = SymbolOwner::Runtime {
+        let runtime = SymbolNamespace::Runtime {
             runtime: "cpython".to_owned(),
         };
         let mut context = DependencyContext::default();
@@ -288,7 +308,7 @@ mod tests {
         });
         let release = selected_release(&context, &runtime).expect("exact CPython pin");
         assert_eq!(release.to_string(), "rift://revision/stdlib/cpython@3.12.9");
-        let rust = SymbolOwner::Runtime {
+        let rust = SymbolNamespace::Runtime {
             runtime: "rust".to_owned(),
         };
         assert_eq!(
@@ -300,7 +320,7 @@ mod tests {
         assert!(
             selected_release(
                 &context,
-                &SymbolOwner::Runtime {
+                &SymbolNamespace::Runtime {
                     runtime: "node".to_owned()
                 }
             )
@@ -309,7 +329,7 @@ mod tests {
         assert!(
             selected_release(
                 &context,
-                &SymbolOwner::Runtime {
+                &SymbolNamespace::Runtime {
                     runtime: "python".to_owned()
                 }
             )

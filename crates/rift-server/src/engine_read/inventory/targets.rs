@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use lsp_types::{Location, Position};
-use rift_core::{ProjectPath, SymbolId as CoreSymbolId};
+use rift_core::ProjectPath;
 use rift_error::RiftError;
 use rift_lsp::{EngineSession, LineIndex, PositionEncoding};
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{
-    EdgeKind, EdgeProvider, ReadWarning, SourceUnitSpan, SymbolId, TextRange, TraversalDirection,
+    EdgeKind, EdgeProvider, ReadWarning, SourceUnitSpan, TextRange, TraversalDirection,
 };
 
 use super::{EngineInventorySelection, InventoryHeritage, InventoryReport, graph_call_coverage};
@@ -28,14 +28,17 @@ pub struct PackageEdge {
     pub source: Option<SourceUnitSpan>,
     /// The dependency or standard-library target the static pass stored at the same source
     /// site under the same owner, when exactly one such target exists there.
-    pub static_target: Option<SymbolId>,
+    pub static_target: Option<SymbolFqdn>,
 }
 
 impl PackageEdge {
     /// Names this target without changing its analysis, direction or source occurrence.
+    ///
+    /// # Panics
+    /// Panics if an established symbol has a noncanonical FQDN.
     #[must_use]
-    pub fn named(&self, identity: SymbolId) -> rift_protocol::index::StoredEdge {
-        let seed = SymbolId(self.target.caller().as_str().to_owned());
+    pub fn named(&self, identity: SymbolFqdn) -> rift_protocol::index::StoredEdge {
+        let seed = SymbolFqdn::parse(self.target.caller().as_str()).expect("canonical symbol FQDN");
         let (from, to) = match self.direction {
             TraversalDirection::Out => (seed, identity),
             TraversalDirection::In => (identity, seed),
@@ -52,7 +55,7 @@ impl PackageEdge {
 
 #[derive(Clone, Debug)]
 pub(super) struct Site {
-    caller: SymbolId,
+    caller: SymbolFqdn,
     source: SourceUnitSpan,
     name: String,
     utf8: Position,
@@ -69,7 +72,7 @@ pub(super) struct Answer {
 pub(super) fn sites(
     reads: &ReadService,
     file: &rift_index::IndexedFile,
-    seeds: &BTreeSet<SymbolId>,
+    seeds: &BTreeSet<SymbolFqdn>,
     selection: EngineInventorySelection,
 ) -> Result<Vec<Site>, RiftError> {
     if !selection.references
@@ -125,7 +128,7 @@ pub(super) fn sites(
     }
     let mut headers = BTreeMap::new();
     for seed in seeds {
-        for edge in reads.edges().outgoing(&CoreSymbolId::new(seed.as_str())?) {
+        for edge in reads.edges().outgoing(&SymbolFqdn::parse(seed.as_str())?) {
             if matches!(edge.kind(), EdgeKind::Extends | EdgeKind::Implements)
                 && edge.occurrence().unit().key().as_str() == file.path().as_str()
             {
@@ -171,10 +174,10 @@ pub(super) fn sites(
 fn reference_sites(
     reads: &ReadService,
     file: &rift_index::IndexedFile,
-    seeds: &BTreeSet<SymbolId>,
+    seeds: &BTreeSet<SymbolFqdn>,
     maximum: usize,
     lines: &LineIndex,
-    sites: &mut BTreeMap<(SymbolId, u64, u64), Site>,
+    sites: &mut BTreeMap<(SymbolFqdn, u64, u64), Site>,
 ) -> Result<(), RiftError> {
     let Some(facts) = file.syntax().static_facts() else {
         return Ok(());
@@ -218,10 +221,10 @@ fn reference_sites(
 }
 
 fn insert(
-    sites: &mut BTreeMap<(SymbolId, u64, u64), Site>,
+    sites: &mut BTreeMap<(SymbolFqdn, u64, u64), Site>,
     file: &rift_index::IndexedFile,
     lines: &LineIndex,
-    caller: SymbolId,
+    caller: SymbolFqdn,
     range: rift_syntax::ByteRange,
     kinds: impl IntoIterator<Item = EdgeKind>,
     maximum: usize,
@@ -311,7 +314,7 @@ pub(super) struct Mapping<'read> {
 
 pub(super) struct Resolved {
     pub(super) packages: Vec<PackageEdge>,
-    pub(super) types: Vec<(SymbolId, Vec<Location>)>,
+    pub(super) types: Vec<(SymbolFqdn, Vec<Location>)>,
     pub(super) heritage: Vec<InventoryHeritage>,
     pub(super) warnings: Vec<ReadWarning>,
 }
@@ -319,7 +322,7 @@ pub(super) struct Resolved {
 impl Mapping<'_> {
     pub(super) fn resolve(
         &self,
-        types: Vec<(SymbolId, Vec<Location>)>,
+        types: Vec<(SymbolFqdn, Vec<Location>)>,
         heritage: Vec<InventoryHeritage>,
         targets: Vec<Answer>,
     ) -> Result<Resolved, RiftError> {
@@ -395,7 +398,7 @@ impl Mapping<'_> {
     /// engine placed it in that owner's sources. A call site matches by its callee range.
     /// Each declaration's stored edges are read once.
     fn static_targets(&self, edges: &mut [PackageEdge]) {
-        let mut sites = BTreeMap::<CoreSymbolId, BTreeMap<(u64, u64), Vec<usize>>>::new();
+        let mut sites = BTreeMap::<SymbolFqdn, BTreeMap<(u64, u64), Vec<usize>>>::new();
         for (index, edge) in edges.iter().enumerate() {
             if let Some(source) = &edge.source {
                 sites
@@ -409,7 +412,7 @@ impl Mapping<'_> {
         for (seed, ranges) in sites {
             let mut named = BTreeMap::<usize, StaticName<'_>>::new();
             for stored in self.reads.edges().outgoing(&seed) {
-                let Ok(identity) = SymbolIdentity::parse(stored.to().as_str()) else {
+                let Ok(identity) = SymbolFqdn::parse(stored.to().as_str()) else {
                     continue;
                 };
                 let occurrence = stored.occurrence();
@@ -430,9 +433,9 @@ impl Mapping<'_> {
                             || edge
                                 .target
                                 .package()
-                                .owner()
+                                .namespace()
                                 .as_ref()
-                                .is_none_or(|owner| !identity.matches_owner(owner))
+                                .is_none_or(|owner| !identity.matches_namespace(owner))
                         {
                             continue;
                         }
@@ -445,7 +448,8 @@ impl Mapping<'_> {
             }
             for (index, name) in named {
                 if let StaticName::One(target) = name {
-                    edges[index].static_target = Some(SymbolId(target.as_str().to_owned()));
+                    edges[index].static_target =
+                        Some(SymbolFqdn::parse(target.as_str()).expect("canonical symbol FQDN"));
                 }
             }
         }
@@ -453,14 +457,14 @@ impl Mapping<'_> {
 
     fn target(
         &self,
-        seed: &SymbolId,
+        seed: &SymbolFqdn,
         location: &Location,
         (kind, direction): (EdgeKind, TraversalDirection),
         (name, source): (&str, Option<&SourceUnitSpan>),
         edges: &mut Vec<PackageEdge>,
         missing: &mut BTreeSet<EdgeKind>,
     ) -> Result<bool, RiftError> {
-        let caller = CoreSymbolId::new(seed.as_str())?;
+        let caller = SymbolFqdn::parse(seed.as_str())?;
         match super::super::callee_file(
             self.roots,
             &[self.workspace, self.reads.index().root()],
@@ -499,13 +503,13 @@ impl Mapping<'_> {
 
 /// The stored static targets at one engine site under the engine target's owner.
 enum StaticName<'store> {
-    One(&'store CoreSymbolId),
+    One(&'store SymbolFqdn),
     /// More than one stored target: the site names none of them.
     Ambiguous,
 }
 
 impl<'store> StaticName<'store> {
-    fn add(&mut self, target: &'store CoreSymbolId) {
+    fn add(&mut self, target: &'store SymbolFqdn) {
         match self {
             Self::One(held) if *held == target => {}
             _ => *self = Self::Ambiguous,

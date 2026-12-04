@@ -141,7 +141,8 @@ fn external_types_and_heritage_never_reenter_the_local_mapper() -> TestResult {
         assert!(found.heritage.is_empty());
         assert!(found.warnings.is_empty());
         assert_eq!(found.packages.len(), 3);
-        let id = SymbolId("rift://symbol/pypi/greeting/python/core#Foreign".to_owned());
+        let id = SymbolFqdn::parse("rift://symbol/pypi/greeting/~/python/core#Foreign")
+            .expect("canonical symbol FQDN");
         for target in found.packages {
             assert_eq!(target.target.path().as_str(), "core.py");
             assert_eq!(target.target.position(), location.range.start);
@@ -377,7 +378,7 @@ fn engine_targets_at_statically_named_sites_take_the_static_name_of_their_owner(
             },
         ],
     )?;
-    let int = "rift://symbol/stdlib/cpython/python/builtins#int";
+    let int = "rift://symbol/stdlib/cpython/~/python/builtins#int";
     let mut named = resolved
         .packages
         .iter()
@@ -386,7 +387,7 @@ fn engine_targets_at_statically_named_sites_take_the_static_name_of_their_owner(
                 edge.source.as_ref().map(|source| source.range.start),
                 edge.target.path().as_str(),
                 edge.kind,
-                edge.static_target.as_ref().map(SymbolId::as_str),
+                edge.static_target.as_ref().map(SymbolFqdn::as_str),
             )
         })
         .collect::<Vec<_>>();

@@ -8,7 +8,7 @@ use rift_protocol::documentation::{
     DocumentationReference, DocumentationReferenceCandidate, DocumentationReferenceEvidence,
     DocumentationSource, DocumentationUnresolvedReason,
 };
-use rift_protocol::read::{Digest, Language, SymbolId};
+use rift_protocol::read::{Digest, Language, SymbolFqdn};
 
 use super::identity::canonical_digest;
 use super::links::DocumentationFragment;
@@ -94,7 +94,7 @@ struct LanguageKey {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DependencyState {
     Target(TargetState),
-    DirectSymbol(Option<SymbolId>),
+    DirectSymbol(Option<SymbolFqdn>),
     Qualified(NameState),
     Reference(ReferenceState),
 }
@@ -121,14 +121,14 @@ enum FragmentState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum NameState {
-    Symbol(SymbolId),
+    Symbol(SymbolFqdn),
     Missing,
     Ambiguous,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ReferenceState {
-    Match(SymbolId, DocumentationReferenceEvidence),
+    Match(SymbolFqdn, DocumentationReferenceEvidence),
     Missing,
     Ambiguous,
 }
@@ -144,7 +144,7 @@ impl DocumentationDeclarationDependencies<'_> {
     /// Whether adding, removing or moving this declaration can change a held answer.
     #[must_use]
     pub fn contains(&self, declaration: &DocumentationDeclaration<'_>) -> bool {
-        self.direct.contains(declaration.symbol().0.as_str())
+        self.direct.contains(declaration.symbol().as_str())
             || self
                 .qualified
                 .contains(&(declaration.source(), declaration.qualified_name()))
@@ -1020,7 +1020,7 @@ mod tests {
         DocumentationSourceFormat, DocumentationSourceIdentity, DocumentationUnresolvedReason,
     };
     use rift_protocol::read::{
-        Language, ProjectPath, SourceKind, SourceLocationKind, SymbolId, SymbolOrigin, TextRange,
+        Language, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin, TextRange,
     };
 
     use super::super::DocumentationInput;
@@ -1089,8 +1089,8 @@ mod tests {
 
     fn ambiguous_declarations<'a>(
         owner: &DocumentationContentIdentity,
-        rust_symbol: &'a SymbolId,
-        python_symbol: &'a SymbolId,
+        rust_symbol: &'a SymbolFqdn,
+        python_symbol: &'a SymbolFqdn,
         rust: &'a Language,
         python: &'a Language,
     ) -> [DocumentationDeclaration<'a>; 2] {
@@ -1361,8 +1361,8 @@ mod tests {
         candidates: [DocumentationReferenceCandidate; 6],
         rust_source: DocumentationContentIdentity,
         python_source: DocumentationContentIdentity,
-        rust_symbol: SymbolId,
-        python_symbol: SymbolId,
+        rust_symbol: SymbolFqdn,
+        python_symbol: SymbolFqdn,
         rust: Language,
         python: Language,
     }

@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::PortableSymbolFacts;
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolIdentity, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::PackageSymbol;
-use rift_protocol::read::{Digest, EdgeKind, ExactKind, SymbolId, SymbolKind, TextRange};
+use rift_protocol::read::{Digest, EdgeKind, ExactKind, SymbolKind, TextRange};
 use rift_provider::AssembledSymbol;
 use rift_syntax::{ByteRange, StaticBindingKind, SyntaxSymbol};
 
@@ -18,20 +18,20 @@ use super::{CallbackFile, source_text};
 struct Local<'source> {
     symbol: &'source SyntaxSymbol,
     source: &'source str,
-    identity: SymbolId,
-    callback: SymbolId,
+    identity: SymbolFqdn,
+    callback: SymbolFqdn,
 }
 
 impl Records {
     /// Splits equally spelled local declarations after their physical callbacks are published.
     pub(in crate::analyzer) fn retain_typescript_callback_bindings(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
         if self.symbols_truncated
-            || !matches!(owner, SymbolOwner::Package { manager, .. } if manager == "npm")
+            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
             || analyzed
                 .iter()
                 .all(|file| file.file.syntax().language().name != "typescript")
@@ -41,7 +41,7 @@ impl Records {
         let mut occupied = self
             .objects
             .iter()
-            .filter_map(|object| object.id.clone())
+            .filter_map(|object| object.fqdn.clone())
             .collect::<BTreeSet<_>>();
         let placed = self
             .declarations
@@ -87,13 +87,13 @@ impl Records {
         &self,
         file: &CallbackFile<'source>,
         placed: &BTreeSet<ByteRange>,
-        occupied: &BTreeSet<SymbolId>,
+        occupied: &BTreeSet<SymbolFqdn>,
     ) -> Vec<Vec<Local<'source>>> {
         let syntax = file.file.file.syntax();
         let Some(facts) = syntax.static_facts() else {
             return Vec::new();
         };
-        let Ok(module) = SymbolIdentity::parse(file.module.as_str()) else {
+        let Ok(module) = SymbolFqdn::parse(file.module.as_str()) else {
             return Vec::new();
         };
         let source = file.file.file.source();
@@ -213,7 +213,7 @@ impl Records {
 
     fn publish_typescript_callback_binding(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         file: &CallbackFile<'_>,
         local: Local<'_>,
     ) -> Result<(), RiftError> {
@@ -231,7 +231,7 @@ impl Records {
         )
         .kinds(symbol.kinds.clone());
         let mut object = AssembledSymbol::wire_facts(&facts, file.file.placement.origin());
-        object.id = Some(identity.clone());
+        object.fqdn = Some(identity.clone());
         object.container = Some(callback);
         object.document_local = true;
         let retained = self.retained(source, &wire_path(file.file.file.path()), 1)?;
@@ -260,7 +260,7 @@ impl Records {
     }
 }
 
-fn local_identity(module: &SymbolIdentity, name: String) -> Option<SymbolId> {
-    let identity = module.with_path(module.path().clone().child(name)).ok()?;
-    Some(SymbolId(identity.wire_identity()))
+fn local_identity(module: &SymbolFqdn, name: String) -> Option<SymbolFqdn> {
+    let identity = module.with_path(&module.path().clone().child(name)).ok()?;
+    Some(identity.clone())
 }

@@ -27,13 +27,13 @@ use rift_syntax::{
 };
 
 use super::{Binding, File, Index, StaticOccurrence, Target, Work};
-use crate::analyzer::namespace::python::{importable_namespace, python_import_target};
+use crate::analyzer::module::python::{importable_namespace, python_import_target};
 
 /// An established import terminal beside its written from-module token.
 pub(super) struct PythonImportQualifier<'source> {
     pub(super) module: ByteRange,
     terminal: Target<'source>,
-    from: rift_core::SymbolId,
+    from: rift_protocol::identity::SymbolFqdn,
 }
 
 impl<'source> PythonImportQualifier<'source> {
@@ -79,7 +79,8 @@ impl EdgePythonModules {
             else {
                 continue;
             };
-            let Some(module) = importable_namespace(identity.path()) else {
+            let logical_path = identity.path();
+            let Some(module) = importable_namespace(&logical_path) else {
                 continue;
             };
             let path = file.document.path.as_str();
@@ -114,9 +115,21 @@ impl EdgePythonModules {
             || self.stubs.get(right).is_some_and(|stub| stub == left)
     }
 
+    /// Whether a selected module is named `root` or lies in a package named `root`.
+    pub(super) fn declares_root(&self, root: &str) -> bool {
+        let package = format!("{root}.");
+        self.paths.contains_key(root)
+            || self
+                .paths
+                .range(package.clone()..)
+                .next()
+                .is_some_and(|(name, _)| name.starts_with(&package))
+    }
+
     fn name(from: &File<'_>, module: &str) -> Option<String> {
         let identity = from.qualified_target(".")?.admitted_identity()?;
-        let anchor = importable_namespace(identity.path()).unwrap_or_default();
+        let logical_path = identity.path();
+        let anchor = importable_namespace(&logical_path).unwrap_or_default();
         let package = from
             .document
             .path
@@ -836,7 +849,7 @@ impl<'source> Index<'source> {
                 return None;
             }
             let identity = file.qualified_target(".")?.admitted_identity()?;
-            let module = importable_namespace(identity.path())?.join(".");
+            let module = importable_namespace(&identity.path())?.join(".");
             let Some(bindings) = file.by_name.get(name) else {
                 return self.module_value(&format!("{module}.{name}"));
             };

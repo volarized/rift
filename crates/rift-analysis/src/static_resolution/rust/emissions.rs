@@ -9,7 +9,7 @@ use rift_core::{LoopBudget, ProjectPath};
 use rift_protocol::read::SymbolKind;
 
 use super::{
-    File, FileNamespace, Method, Namespaces, Target, Work, inherent_member, insert,
+    File, FileModulePaths, Method, Namespaces, Target, Work, inherent_member, insert,
     structural_owner,
 };
 use crate::static_resolution::replay::StaticReplay;
@@ -88,10 +88,10 @@ impl Saved {
             .logical_identity_for_symbol(target.symbol)
             .expect("same syntax, placement, and previously admitted symbol");
         if self.path_start == u16::MAX {
-            return rift_protocol::identity::SymbolIdentity::parse(identity.as_str())
+            return rift_protocol::identity::SymbolFqdn::parse(identity.as_str())
                 .expect("previously checked identity")
                 .qualified_path()
-                .to_vec();
+                .clone();
         }
         identity.as_str()[usize::from(self.path_start)..]
             .split(PATH_DELIMITERS)
@@ -189,7 +189,7 @@ impl<'source> Namespaces<'source> {
         capture: bool,
         saved: &mut Emissions,
     ) -> Option<()> {
-        let mut ns = FileNamespace {
+        let mut ns = FileModulePaths {
             base: file.document.placement.module_path().to_vec(),
             inline: vec![],
         };
@@ -239,11 +239,10 @@ impl<'source> Namespaces<'source> {
                 let Some(id) = file.document.placement.logical_identity_for_symbol(symbol) else {
                     continue;
                 };
-                let Ok(identity) = rift_protocol::identity::SymbolIdentity::parse(id.as_str())
-                else {
+                let Ok(identity) = rift_protocol::identity::SymbolFqdn::parse(id.as_str()) else {
                     continue;
                 };
-                let path = identity.qualified_path().to_vec();
+                let path = identity.qualified_path().clone();
                 let Some(emission) = Self::select(file, target, work) else {
                     continue;
                 };
@@ -338,7 +337,7 @@ impl<'source> Namespaces<'source> {
         target: Target<'source>,
         path: Vec<String>,
         emission: Emission,
-        ns: &mut FileNamespace<'source>,
+        ns: &mut FileModulePaths<'source>,
     ) {
         let symbol = target.symbol;
         if emission.conditional {
@@ -427,29 +426,32 @@ mod tests {
             )
             .path_start
         };
-        let raw = "rift://symbol/local/rust/fixture/Thing/method";
+        let raw = "rift://symbol/local/~/rust/fixture/Thing/method";
         assert_eq!(
             &raw[usize::from(start(raw, &["fixture", "Thing", "method"]))..],
             "fixture/Thing/method"
         );
-        let raw = "rift://symbol/local/rust/fixture#Thing/method";
+        let raw = "rift://symbol/local/~/rust/fixture#Thing/method";
         assert_eq!(
             &raw[usize::from(start(raw, &["fixture", "Thing", "method"]))..],
             "fixture#Thing/method"
         );
         assert_eq!(
             start(
-                "rift://symbol/local/rust/fixture/a%2Fb",
+                "rift://symbol/local/~/rust/fixture/a%2Fb",
                 &["fixture", "a/b"]
             ),
             u16::MAX
         );
         assert_eq!(
-            start("rift://symbol/local/rust/fixture/a/b", &["fixture", "a/b"]),
+            start(
+                "rift://symbol/local/~/rust/fixture/a/b",
+                &["fixture", "a/b"]
+            ),
             u16::MAX
         );
         assert_eq!(
-            start("rift://symbol/local/rust/fixture/%25", &["fixture", "%"]),
+            start("rift://symbol/local/~/rust/fixture/%25", &["fixture", "%"]),
             u16::MAX
         );
     }

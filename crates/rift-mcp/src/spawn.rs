@@ -70,7 +70,7 @@ fn detached_command(root: &Path) -> Result<Command, io::Error> {
 
 fn detached_command_with_owner(
     root: &Path,
-    owner: &rift_protocol::identity::SymbolOwner,
+    owner: &rift_protocol::identity::SymbolNamespace,
 ) -> Result<Command, RiftError> {
     let scope = owner.local_scope()?;
     let mut command = detached_command(root).map_err(|source| {
@@ -135,7 +135,7 @@ pub(crate) fn spawn_detached_index(
 /// Returns the existing spawn failure for an invalid owner, root, or process.
 pub fn spawn_detached_server_with_owner(
     root: &Path,
-    owner: &rift_protocol::identity::SymbolOwner,
+    owner: &rift_protocol::identity::SymbolNamespace,
 ) -> Result<SpawnedServer, RiftError> {
     let command = detached_command_with_owner(root, owner)?;
     let state = crate::storage::workspace_state_directory(root, owner)?;
@@ -273,7 +273,7 @@ pub(crate) fn spawn_detached_server_with_captured_stderr(
 
 pub(crate) fn spawn_detached_server_with_captured_stderr_and_owner(
     root: &Path,
-    owner: &rift_protocol::identity::SymbolOwner,
+    owner: &rift_protocol::identity::SymbolNamespace,
 ) -> Result<StartupCapture, RiftError> {
     capture_command(detached_command_with_owner(root, owner)?).map_err(|source| {
         errors::cli::server_spawn_failed()
@@ -659,7 +659,7 @@ impl StartSpawns<StartupCapture> {
     pub(crate) fn spawn_captured_with_owner(
         &mut self,
         root: &Path,
-        owner: &rift_protocol::identity::SymbolOwner,
+        owner: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<(), RiftError> {
         self.spawn_with(|| spawn_detached_server_with_captured_stderr_and_owner(root, owner))
     }
@@ -686,12 +686,12 @@ mod tests {
 
     #[test]
     fn detached_owner_scope_uses_the_shared_spelling_without_allocating_state() -> TestResult {
-        use rift_protocol::identity::SymbolOwner;
+        use rift_protocol::identity::SymbolNamespace;
 
         let directory = tempfile::tempdir()?;
         for owner in [
-            SymbolOwner::Local,
-            SymbolOwner::NamedLocal {
+            SymbolNamespace::Local,
+            SymbolNamespace::NamedLocal {
                 name: "cloud".to_owned(),
             },
         ] {
@@ -721,17 +721,17 @@ mod tests {
 
     #[test]
     fn invalid_detached_owner_preserves_registered_failure_before_spawn() -> TestResult {
-        use rift_protocol::identity::SymbolOwner;
+        use rift_protocol::identity::SymbolNamespace;
 
         let directory = tempfile::tempdir()?;
-        let owner = SymbolOwner::NamedLocal {
+        let owner = SymbolNamespace::NamedLocal {
             name: String::new(),
         };
         let error = super::spawn_detached_server_with_owner(directory.path(), &owner)
             .expect_err("an invalid owner must refuse before launching");
         assert_eq!(
             error.slug(),
-            rift_error::errors::core::symbol_identity_invalid::SLUG
+            rift_error::errors::core::symbol_fqdn_invalid::SLUG
         );
         assert!(!directory.path().join(".rift").exists());
         let mut spawns = StartSpawns::<StartupCapture>::default();
@@ -741,7 +741,7 @@ mod tests {
                 .expect_err("an invalid captured owner must retain the registered refusal");
             assert_eq!(
                 error.slug(),
-                rift_error::errors::core::symbol_identity_invalid::SLUG
+                rift_error::errors::core::symbol_fqdn_invalid::SLUG
             );
             assert_eq!(spawns.spawn_count, count);
         }

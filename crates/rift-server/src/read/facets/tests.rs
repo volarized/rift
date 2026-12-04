@@ -7,7 +7,7 @@ use rift_error::errors;
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
 use rift_protocol::dependencies::{DependenciesConfiguration, DependencyResolution};
-use rift_protocol::read::{FacetsParams, SymbolFacets, SymbolId};
+use rift_protocol::read::{FacetsParams, SymbolFacets, SymbolFqdn};
 
 use super::{PageBounds, symbol_page};
 
@@ -19,7 +19,7 @@ fn unrevised<T: serde::Serialize>(answer: &T) -> serde_json::Value {
     }
     value
 }
-use crate::read::{ReadService, RiftError, symbol_id};
+use crate::read::{ReadService, RiftError, symbol_fqdn};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -61,17 +61,17 @@ fn rust_service() -> TestResult<(tempfile::TempDir, ReadService)> {
 }
 
 /// The canonical identity of the first declaration named `name`.
-fn identity(service: &ReadService, name: &str) -> TestResult<SymbolId> {
+fn identity(service: &ReadService, name: &str) -> TestResult<SymbolFqdn> {
     let matched = *service
         .index()
         .symbols(name, service.index().limits().results_max().min(10))?
         .iter()
         .find(|matched| matched.symbol.name == name)
         .ok_or("fixture declares the name")?;
-    Ok(symbol_id(service.index(), matched)?.ok_or("established identity")?)
+    Ok(symbol_fqdn(service.index(), matched)?.ok_or("established identity")?)
 }
 
-fn symbol_kinds(service: &ReadService, id: &SymbolId) -> Result<SymbolFacets, RiftError> {
+fn symbol_kinds(service: &ReadService, id: &SymbolFqdn) -> Result<SymbolFacets, RiftError> {
     service.facets(&FacetsParams::of(id.clone()))
 }
 
@@ -80,17 +80,16 @@ fn each_facet_carries_declaration_source_and_syntax_structure() -> TestResult {
     let (_directory, service) = rust_service()?;
     let id = identity(&service, "dim")?;
     let answer = symbol_kinds(&service, &id)?;
-    assert_eq!(answer.symbol, id);
+    assert_eq!(answer.fqdn, id);
     assert_eq!(answer.declarations.len(), 1);
     let declaration = &answer.declarations[0];
-    assert_eq!(declaration.declaration, 0);
     assert_eq!(declaration.kind.0, "function_item");
-    let range = &declaration.range;
+    let range = &declaration.span.range;
     assert_eq!(
         declaration.source.text,
         RUST_SOURCE[usize::try_from(range.start)?..usize::try_from(range.end)?]
     );
-    assert_eq!(declaration.source.span.range, *range);
+    assert_eq!(declaration.source.span, declaration.span);
     assert!(
         declaration
             .source
@@ -106,7 +105,7 @@ fn each_facet_carries_declaration_source_and_syntax_structure() -> TestResult {
             .any(|element| element.kind.0 == "binary_expression" && element.source == "level / 2")
     );
     for (index, element) in declaration.syntax.iter().enumerate() {
-        assert_eq!(element.declaration, Some(0));
+        assert_eq!(element.facet.as_ref(), Some(&declaration.span));
         assert_eq!(element.index, index as u64);
         assert_eq!(
             element.source,
@@ -125,7 +124,7 @@ fn current_rust_facets_reuse_the_admitted_file_and_keep_pinned_parity() -> TestR
     fs::write(&path, &source)?;
     let before = service(directory.path())?;
     let id = identity(&before, "call_light")?;
-    let key = rift_core::SymbolId::new(id.as_str())?;
+    let key = id.clone();
     let request = FacetsParams::of(id);
     assert!(!before.index().edges().outgoing(&key).is_empty());
     assert!(before.index().exact_rust_facet_binding(&key).is_some());
@@ -180,10 +179,9 @@ fn nested_declarations_keep_their_own_syntax_structure() -> TestResult {
 fn declaration_page_keeps_syntax_and_refuses_a_source_byte_breach() -> TestResult {
     let (_directory, service) = rust_service()?;
     let id = identity(&service, "dim")?;
-    let key = rift_core::SymbolId::new(id.as_str())?;
     let error = symbol_page(
         service.index(),
-        (&id, &key),
+        &id,
         0,
         PageBounds {
             facets_max: 1,
@@ -209,9 +207,10 @@ fn declaration_page_keeps_syntax_and_refuses_a_source_byte_breach() -> TestResul
 fn missing_symbol_refuses() -> TestResult {
     let (_directory, service) = rust_service()?;
     let error = service
-        .facets(&FacetsParams::of(SymbolId(
-            "rift://symbol/local/rust/lamp/absent".to_owned(),
-        )))
+        .facets(&FacetsParams::of(
+            SymbolFqdn::parse("rift://symbol/local/~/rust/lamp/absent")
+                .expect("canonical symbol FQDN"),
+        ))
         .expect_err("missing symbol refuses");
     assert_eq!(error.slug(), errors::server::read_symbol_not_found::SLUG);
     Ok(())
@@ -233,8 +232,7 @@ fn declaration_pages_keep_every_syntax_tree() -> TestResult {
     let limits = WorkspaceIndexLimits::default().with_read_bounds(32, 4)?;
     let service = service_with_limits(directory.path(), limits)?;
     let id = identity(&service, "tick")?;
-    let key = rift_core::SymbolId::new(id.as_str())?;
-    assert!(service.index().exact_rust_facet_binding(&key).is_none());
+    assert!(service.index().exact_rust_facet_binding(&id).is_none());
     let first = service.facets(&FacetsParams {
         max_results: 4,
         ..FacetsParams::of(id.clone())
@@ -257,19 +255,17 @@ fn declaration_pages_keep_every_syntax_tree() -> TestResult {
         .iter()
         .chain(&second.declarations)
         .collect::<Vec<_>>();
-    for (ordinal, declaration) in listed.iter().enumerate() {
-        assert_eq!(declaration.declaration, ordinal as u64);
+    assert!(listed.windows(2).all(|pair| pair[0].span < pair[1].span));
+    for (value, declaration) in listed.into_iter().enumerate() {
         assert_eq!(declaration.syntax[0].index, 0);
-        assert_eq!(
-            declaration.source.text,
-            source[usize::try_from(declaration.range.start)?
-                ..usize::try_from(declaration.range.end)?]
-        );
+        let range = usize::try_from(declaration.span.range.start)?
+            ..usize::try_from(declaration.span.range.end)?;
+        assert_eq!(&source[range], format!("pub fn tick() -> u8 {{ {value} }}"));
         assert!(
             declaration
                 .syntax
                 .iter()
-                .all(|element| element.declaration == Some(ordinal as u64))
+                .all(|element| element.facet.as_ref() == Some(&declaration.span))
         );
     }
     Ok(())

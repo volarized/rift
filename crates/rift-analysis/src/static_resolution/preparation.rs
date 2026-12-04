@@ -10,7 +10,7 @@ use super::{
     Declarations, File, StaticReplay, StaticSource, Target, Work, admitted_facts,
     supported_language,
 };
-use crate::analyzer::namespace::RustConfigurations;
+use crate::analyzer::module::RustConfigurations;
 
 // Containment can use retained Rust declarations without captured call facts.
 static EMPTY_STATIC_FACTS: OnceLock<StaticFacts> = OnceLock::new();
@@ -279,12 +279,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use rift_core::ProjectPath;
-    use rift_protocol::identity::SymbolOwner;
+    use rift_protocol::identity::SymbolNamespace;
     use rift_protocol::read::Language;
     use rift_syntax::{DocumentPlacement, SyntaxLimits, SyntaxSource, registry};
 
     use super::{PreparedFile, PreparedFiles, RustConfigurations, StaticSource, Work};
-    use crate::{ExactPackageLimits, NamespaceInput, PackageSource};
+    use crate::{ExactPackageLimits, ModulePlacementInput, PackageSource};
 
     #[derive(Debug, PartialEq, Eq)]
     struct Prepared {
@@ -336,8 +336,8 @@ mod tests {
             .each_ref()
             .map(|path| PackageSource::new(path, source));
         let language = Language::from_identity_segment("typescript").expect("fixture language");
-        let namespace = NamespaceInput::project(
-            &SymbolOwner::Local,
+        let namespace = ModulePlacementInput::project(
+            &SymbolNamespace::Local,
             &language,
             &sources,
             &[],

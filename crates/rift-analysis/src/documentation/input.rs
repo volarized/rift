@@ -613,8 +613,8 @@ fn validate_package_origin(
             .error()
     })?;
     let owner = match (&source.origin.package, &source.origin.runtime) {
-        (Some(package), None) => package.owner(),
-        (None, Some(runtime)) => runtime.owner(),
+        (Some(package), None) => package.namespace(),
+        (None, Some(runtime)) => runtime.namespace(),
         _ => {
             return errors::analysis::documentation_origin_invalid()
                 .field("origin")
@@ -626,7 +626,7 @@ fn validate_package_origin(
             .field("origin")
             .error()
     })?;
-    if parsed.source_owner() != Some(&owner) {
+    if parsed.source_owner() != Some(&owner.address_namespace()) {
         return errors::analysis::documentation_origin_invalid()
             .field("origin")
             .fail();
@@ -979,7 +979,7 @@ mod tests {
     fn package_source(text: &str) -> DocumentationSource {
         let mut record = source("README.md", text);
         record.identity.source = DocumentationSourceIdentity::Package {
-            unit: SourceUnitId("rift://source/cargo/crates.io/beacon/README.md".to_owned()),
+            unit: SourceUnitId("rift://source/cargo/beacon/~/README.md".to_owned()),
         };
         record.origin = SymbolOrigin {
             location: Some(SourceLocationKind::Dependency),
@@ -1018,15 +1018,12 @@ mod tests {
     }
 
     #[test]
-    fn test_released_documentation_checks_full_owner_and_notebook_source_path() {
+    fn test_released_documentation_checks_explicit_origin_and_notebook_source_path() {
         let mut record = package_source("cell");
         let package = record.origin.package.as_mut().expect("package");
         package.registry = "registry.example:8443/team/api".to_owned();
         record.identity.source = DocumentationSourceIdentity::Package {
-            unit: SourceUnitId(
-                "rift://source/cargo/registry.example:8443%2Fteam%2Fapi/beacon/guide.ipynb"
-                    .to_owned(),
-            ),
+            unit: SourceUnitId("rift://source/cargo/beacon/~/guide.ipynb".to_owned()),
         };
         record.format = DocumentationSourceFormat::Notebook;
         record.media_type = "application/x-ipynb+json".to_owned();
@@ -1045,16 +1042,23 @@ mod tests {
             .as_mut()
             .expect("package")
             .registry = "crates.io".to_owned();
+        let selected = DocumentationInput::new(other_registry.clone(), "cell")
+            .expect("another registry has the same source address");
+        assert_eq!(selected.source().identity, record.identity);
+        assert_eq!(selected.source().origin, other_registry.origin);
+        other_registry
+            .origin
+            .package
+            .as_mut()
+            .expect("package")
+            .registry = "https://crates.io".to_owned();
         assert_eq!(
             violation(other_registry, "cell"),
             DocumentationViolation::Origin
         );
         let mut wrong_path = record.clone();
         wrong_path.identity.source = DocumentationSourceIdentity::Package {
-            unit: SourceUnitId(
-                "rift://source/cargo/registry.example:8443%2Fteam%2Fapi/beacon/../guide.ipynb"
-                    .to_owned(),
-            ),
+            unit: SourceUnitId("rift://source/cargo/beacon/~/../guide.ipynb".to_owned()),
         };
         assert_eq!(
             violation(wrong_path, "cell"),
@@ -1063,7 +1067,7 @@ mod tests {
 
         let mut runtime = record.clone();
         runtime.identity.source = DocumentationSourceIdentity::Package {
-            unit: SourceUnitId("rift://source/stdlib/cpython/guide.ipynb".to_owned()),
+            unit: SourceUnitId("rift://source/stdlib/cpython/~/guide.ipynb".to_owned()),
         };
         runtime.origin.location = Some(SourceLocationKind::Stdlib);
         runtime.origin.package = None;

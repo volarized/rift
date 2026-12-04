@@ -255,7 +255,10 @@ impl Primary {
             let (language, next) = coverage.language.get_heap_size_with_tracker(tracker);
             bytes = bytes
                 .saturating_add(language)
-                .saturating_add(vec_bytes(&coverage.unresolved));
+                .saturating_add(vec_bytes(&coverage.unresolved))
+                .saturating_add(btree_material_bytes::<rift_protocol::read::EdgeKind, u64>(
+                    coverage.omitted.len(),
+                ));
             tracker = next;
         }
         bytes = bytes.saturating_add(vec_bytes(&self.external));
@@ -269,6 +272,7 @@ impl Primary {
                 .saturating_add(from);
             tracker = next;
         }
+        let external_references = self.external_references.as_ref().map_or(0, vec_bytes);
         let aliases = self.lexical_alias_candidates.as_ref().map_or(0, vec_bytes);
         let members = self.assigned_members.as_ref().map_or(0, vec_bytes);
         let namespaces = self.namespace_type_sites.as_ref().map_or(0, vec_bytes);
@@ -288,6 +292,7 @@ impl Primary {
             btree_material_bytes::<rift_protocol::read::EdgeKind, u64>(self.omitted.len())
         };
         let bytes = bytes
+            .saturating_add(external_references)
             .saturating_add(aliases)
             .saturating_add(members)
             .saturating_add(namespaces)

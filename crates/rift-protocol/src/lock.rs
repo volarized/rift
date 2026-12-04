@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::configuration::ServerConfiguration;
-use crate::identity::SymbolOwner;
+use crate::identity::SymbolNamespace;
 
 mod context;
 
@@ -132,23 +132,23 @@ pub struct ServerLock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<ServerConfiguration>,
     /// Canonical workspace root held by the serving process.
-    /// Servers **MUST** record `root` and `owner` together.
+    /// Servers **MUST** record `root` and `namespace` together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<PathBuf>,
-    /// Fixed local owner held by the serving process.
-    /// A named local server **MUST** record its accepted registration owner.
+    /// Fixed local namespace held by the serving process.
+    /// A named local server **MUST** record its accepted registration namespace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<SymbolOwner>,
+    pub namespace: Option<SymbolNamespace>,
 }
 
 impl ServerLock {
-    /// Checks that the optional workspace root and local owner form a valid pair.
+    /// Checks that the optional workspace root and local namespace form a valid pair.
     #[must_use]
     pub fn workspace_context_is_valid(&self) -> bool {
-        match (&self.root, &self.owner) {
+        match (&self.root, &self.namespace) {
             (None, None) => true,
-            (Some(root), Some(owner)) => {
-                root.is_absolute() && owner.is_local() && owner.validate().is_ok()
+            (Some(root), Some(namespace)) => {
+                root.is_absolute() && namespace.is_local() && namespace.validate().is_ok()
             }
             _ => false,
         }
@@ -298,7 +298,7 @@ mod tests {
             identity: valid_identity(),
             server: None,
             root: None,
-            owner: None,
+            namespace: None,
         }
     }
 

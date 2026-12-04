@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::symbol_read::{CapturedView, CapturedViewId, SymbolUnavailableReason};
 use sha2::{Digest as _, Sha256};
 
@@ -103,6 +103,15 @@ impl InventoryCoverage {
 }
 
 impl LocalSymbolViewInput {
+    /// Whether this publication retains more than one declaration facet for the symbol.
+    ///
+    /// # Errors
+    /// Returns the captured failure to build the declaration directory.
+    pub fn has_multiple_facets(&self, id: &SymbolFqdn) -> Result<bool, RiftError> {
+        let (_, total) = self.material.index.symbols_by_identity_page(id, 0, 1)?;
+        Ok(total > 1)
+    }
+
     /// Projects selected symbols and their complete commit timelines.
     ///
     /// # Errors
@@ -140,7 +149,7 @@ impl LocalSymbolViewInput {
         let mut timelines = reads.symbol_timelines()?;
         for (identity, symbol) in self.material.index.objects() {
             check_graph_projection(cancellation, deadline)?;
-            let id = rift_protocol::read::SymbolId(identity.as_str().to_owned());
+            let id = SymbolFqdn::parse(identity.as_str())?;
             if !matches_symbol(
                 selection,
                 SymbolAddress::Established(&id),
@@ -247,7 +256,7 @@ impl LocalSymbolViewInput {
     pub fn semantic_seeds(
         &self,
         mut remaining: usize,
-    ) -> Result<Vec<rift_protocol::read::SymbolId>, RiftError> {
+    ) -> Result<Vec<rift_protocol::read::SymbolFqdn>, RiftError> {
         let unavailable = || {
             errors::server::search_coverage_unavailable()
                 .operation("local semantic inventory")
@@ -270,7 +279,7 @@ impl LocalSymbolViewInput {
             remaining = remaining
                 .checked_sub(declarations)
                 .ok_or_else(unavailable)?;
-            seeds.push(rift_protocol::read::SymbolId(id.as_str().to_owned()));
+            seeds.push(id.clone());
         }
         Ok(seeds)
     }
@@ -285,7 +294,7 @@ impl LocalSymbolViewInput {
     /// Returns the captured publication failure.
     pub fn inventory_seeds(
         &self,
-    ) -> Result<(Vec<rift_protocol::read::SymbolId>, InventoryCoverage), RiftError> {
+    ) -> Result<(Vec<rift_protocol::read::SymbolFqdn>, InventoryCoverage), RiftError> {
         let index = &self.material.index;
         let coverage = if self.ready && index.objects_complete() {
             InventoryCoverage::Complete
@@ -295,7 +304,7 @@ impl LocalSymbolViewInput {
         let mut seeds = Vec::new();
         for (id, object) in index.objects() {
             object?;
-            seeds.push(rift_protocol::read::SymbolId(id.as_str().to_owned()));
+            seeds.push(SymbolFqdn::parse(id.as_str())?);
         }
         Ok((seeds, coverage))
     }
@@ -343,21 +352,15 @@ impl LocalSymbolViewInput {
         };
 
         if let SymbolSelection::Identified(selected) = selection {
-            let identity = rift_protocol::identity::SymbolIdentity::parse(selected)?;
-            if !identity.matches_owner(self.owner()) {
+            let identity = rift_protocol::identity::SymbolFqdn::parse(selected)?;
+            if !identity.matches_namespace(self.namespace()) {
                 return errors::server::search_coverage_unavailable()
                     .operation("graph symbol acquisition")
                     .fail();
             }
-            let key = rift_core::SymbolId::new(selected.to_owned()).map_err(|_| {
-                errors::server::search_coverage_unavailable()
-                    .operation("graph symbol acquisition")
-                    .error()
-            })?;
-            if let Some(symbol) = index.object_by_identity(&key)? {
-                let id = rift_protocol::read::SymbolId(selected.to_owned());
-                write(&symbol, SymbolAddress::Established(&id))?;
-            } else if !index.identity_coverage_complete(identity.language()) {
+            if let Some(symbol) = index.object_by_identity(&identity)? {
+                write(&symbol, SymbolAddress::Established(&identity))?;
+            } else if !index.identity_coverage_complete(&identity.language()) {
                 return errors::server::search_coverage_unavailable()
                     .operation("graph symbol acquisition")
                     .fail();
@@ -372,8 +375,7 @@ impl LocalSymbolViewInput {
         };
         for (identity, symbol) in index.objects() {
             check()?;
-            let identity = rift_protocol::read::SymbolId(identity.as_str().to_owned());
-            write(symbol?, SymbolAddress::Established(&identity))?;
+            write(symbol?, SymbolAddress::Established(identity))?;
         }
         for symbol in index.unestablished_objects() {
             check()?;
@@ -405,16 +407,15 @@ impl LocalSymbolViewInput {
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
     ) -> Result<InventoryCoverage, RiftError> {
-        use rift_protocol::read::{FacetsParams, SymbolId};
-        use rift_search::sparql::SymbolAddress;
+        use rift_protocol::read::FacetsParams;
+        use rift_search::sparql::{RevisionIri, SymbolAddress};
 
         let coverage = self.project_symbols(selection.symbols, dataset, cancellation, deadline)?;
-        for (identity, symbol) in self.material.index.objects() {
+        for (id, symbol) in self.material.index.objects() {
             check_graph_projection(cancellation, deadline)?;
-            let id = SymbolId(identity.as_str().to_owned());
             if !matches_symbol(
                 selection.symbols,
-                SymbolAddress::Established(&id),
+                SymbolAddress::Established(id),
                 symbol?.facts().name(),
             ) {
                 continue;
@@ -423,13 +424,15 @@ impl LocalSymbolViewInput {
             loop {
                 check_graph_projection(cancellation, deadline)?;
                 let page = reads.facets(&request)?;
+                let revision = RevisionIri::parse(&page.revision.to_string())?;
                 for syntax_element in page
                     .declarations
                     .into_iter()
                     .flat_map(|declaration| declaration.syntax)
                 {
                     dataset.insert_declared_syntax_element(
-                        &id,
+                        id,
+                        &revision,
                         &syntax_element,
                         selection.source,
                     )?;
@@ -452,8 +455,8 @@ impl LocalSymbolViewInput {
 
     /// Fixed owner of the immutable publication admitted by this input.
     #[must_use]
-    pub fn owner(&self) -> &SymbolOwner {
-        self.material.index.owner()
+    pub fn namespace(&self) -> &SymbolNamespace {
+        self.material.index.namespace()
     }
 }
 
@@ -996,7 +999,7 @@ impl LocalSymbolViews {
         &self,
         id: &str,
         root: &Path,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
     ) -> Result<Result<CapturedView, SymbolUnavailableReason>, RiftError> {
         let id = CapturedViewId::parse(id)?;
         Ok(self.captured_view_at(&id, root, owner, SystemTime::now()))
@@ -1012,7 +1015,7 @@ impl LocalSymbolViews {
         &self,
         id: &CapturedViewId,
         root: &Path,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         now: SystemTime,
     ) -> Result<CapturedView, SymbolUnavailableReason> {
         self.held_view_at(id, root, owner, now)
@@ -1023,7 +1026,7 @@ impl LocalSymbolViews {
         &self,
         id: &CapturedViewId,
         root: &Path,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         now: SystemTime,
     ) -> Result<HeldView, SymbolUnavailableReason> {
         let mut state = self
@@ -1039,7 +1042,7 @@ impl LocalSymbolViews {
                 SymbolUnavailableReason::ViewContext
             });
         };
-        if held.material.index.root() != root || held.material.index.owner() != owner {
+        if held.material.index.root() != root || held.material.index.namespace() != owner {
             return Err(SymbolUnavailableReason::ViewContext);
         }
         if !held.ready {

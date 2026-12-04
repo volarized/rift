@@ -95,7 +95,7 @@ const PREPARED_PARTITIONS_BYTES_MAX: usize = 8 * 1024 * 1024;
 type ExtractedSource = Result<(DocumentationDigest, Arc<Collected>), RiftError>;
 type AttachedDeclarations<'source> =
     BTreeMap<&'source rift_protocol::documentation::DocumentationContentIdentity, AttachedSymbols>;
-type AttachedSymbols = BTreeMap<(u64, u64), BTreeSet<rift_protocol::read::SymbolId>>;
+type AttachedSymbols = BTreeMap<(u64, u64), BTreeSet<rift_protocol::read::SymbolFqdn>>;
 
 /// Extracts every source's facts, in source order.
 ///
@@ -291,7 +291,7 @@ pub(super) struct CollectedBlock {
     line: u64,
     kind: DocumentationBlockKind,
     language: Option<String>,
-    symbol: Option<rift_protocol::read::SymbolId>,
+    symbol: Option<rift_protocol::read::SymbolFqdn>,
 }
 
 impl CollectedBlock {
@@ -336,7 +336,7 @@ pub(super) struct CachedSource {
 
 type AttachedSyntaxFacts = Option<(
     String,
-    Vec<(rift_protocol::read::SymbolId, Vec<(u64, u64)>)>,
+    Vec<(rift_protocol::read::SymbolFqdn, Vec<(u64, u64)>)>,
 )>;
 
 fn extraction_key(
@@ -384,7 +384,7 @@ fn attached_syntax_facts(
 fn attached_identity(
     symbols: &AttachedSymbols,
     symbol: &rift_syntax::SyntaxSymbol,
-) -> Option<rift_protocol::read::SymbolId> {
+) -> Option<rift_protocol::read::SymbolFqdn> {
     let mut identities = symbols
         .get(&(symbol.range.start, symbol.range.end))
         .into_iter()
@@ -496,17 +496,16 @@ mod attachment_tests {
         let symbol = &document.facts().symbols()[0];
         assert_ne!(symbol.range, symbol.item_range);
         let identity = |name: &str| {
-            let identity = rift_protocol::identity::SymbolIdentity::new(
-                rift_protocol::identity::SymbolOwner::Local,
-                language.clone(),
-                rift_protocol::identity::SymbolPath::declaration(
+            let identity = rift_protocol::identity::SymbolFqdn::new(
+                rift_protocol::identity::SymbolNamespace::Local,
+                &language,
+                &rift_protocol::identity::SymbolPath::declaration(
                     vec!["fixture".to_owned()],
                     vec![name.to_owned()],
                 ),
             )
             .expect("canonical current identity");
-            rift_protocol::read::SymbolId::parse(&identity.wire_identity())
-                .expect("symbol identity")
+            rift_protocol::read::SymbolFqdn::parse(identity.as_str()).expect("symbol FQDN")
         };
         let start = identity("start");
         let mut attached = AttachedSymbols::new();
@@ -1151,7 +1150,7 @@ struct BlockDraft {
     structure: &'static str,
     headings: Vec<DocumentationHeading>,
     language: Option<String>,
-    symbol: Option<rift_protocol::read::SymbolId>,
+    symbol: Option<rift_protocol::read::SymbolFqdn>,
 }
 
 fn append_block(

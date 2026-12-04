@@ -542,10 +542,10 @@ pub(crate) async fn captured_seed(
     let end = query::literal(row, "end")?.parse::<u64>()?;
     assert!(start < end, "original byte range: {row}");
     let identity = query::iri(row, "symbol")?;
-    let parsed = rift_protocol::identity::SymbolIdentity::parse(identity)?;
+    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
     assert_eq!(
-        parsed.owner(),
-        &rift_protocol::identity::SymbolOwner::Local,
+        parsed.namespace(),
+        rift_protocol::identity::SymbolNamespace::Local,
         "original owner: {row}"
     );
     assert!(

@@ -13,7 +13,7 @@ use rift_protocol::documentation::{
     DocumentationLinkResolution, DocumentationReference, DocumentationSource, DocumentationTarget,
     DocumentationWarning, DocumentationWarningKind,
 };
-use rift_protocol::read::{Digest, SymbolId, TextRange};
+use rift_protocol::read::{Digest, SymbolFqdn, TextRange};
 
 use super::identity::{is_digest, is_revision_digest};
 use super::input::{source_selection_digest, validate_identity, validate_source_metadata};
@@ -45,13 +45,12 @@ pub fn validate_documentation_hit(
 /// Refuses mismatched references, revisions, duplicate identities, and output bounds.
 pub fn validate_documentation_context(
     context: &rift_protocol::documentation::DocumentationContext,
-    symbol: &SymbolId,
+    symbol: &SymbolFqdn,
 ) -> Result<(), RiftError> {
     use rift_protocol::documentation::{
         DOCUMENTATION_EXCERPT_BYTES_MAX, DOCUMENTATION_SYMBOL_REFERENCES_MAX,
     };
     if !is_revision_digest(&context.documentation_revision)
-        || !valid_symbol_identity(symbol)
         || context.references.len() > DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize
         || context.warnings.len() > DOCUMENTATION_WARNINGS_CEILING as usize
     {
@@ -126,7 +125,7 @@ pub struct DocumentationCollection {
     #[cfg(feature = "collector")]
     limits: super::DocumentationLimits,
     index: DocumentationIndex,
-    references: BTreeMap<SymbolId, Vec<usize>>,
+    references: BTreeMap<SymbolFqdn, Vec<usize>>,
     blocks: BTreeMap<DocumentationDigest, usize>,
     sources: BTreeMap<DocumentationContentIdentity, usize>,
     #[cfg(feature = "collector")]
@@ -467,7 +466,7 @@ impl DocumentationCollection {
     /// Returns references to one exact declaration without repeating name matching.
     pub fn references_to<'collection>(
         &'collection self,
-        symbol: &SymbolId,
+        symbol: &SymbolFqdn,
     ) -> impl Iterator<Item = &'collection DocumentationReference> {
         self.references
             .get(symbol)
@@ -834,7 +833,6 @@ fn validate_block(
             .field("block.identity")
             .fail();
     }
-    let symbol_valid = block.symbol.as_ref().is_none_or(valid_symbol_identity);
     let attached_comment_matches = (source.format
         == rift_protocol::documentation::DocumentationSourceFormat::AttachedComment)
         == block.symbol.is_some();
@@ -843,11 +841,6 @@ fn validate_block(
         .as_ref()
         .is_none_or(|language| valid_text(language, limits));
     let prose_valid = block.kind != DocumentationBlockKind::Prose || block.language.is_none();
-    if !symbol_valid {
-        return errors::analysis::documentation_identity_invalid()
-            .field("block.symbol")
-            .fail();
-    }
     if !attached_comment_matches || !language_valid || !prose_valid {
         return errors::analysis::documentation_format_invalid()
             .field("block.language")
@@ -859,10 +852,6 @@ fn validate_block(
 
 pub(super) fn valid_text(text: &str, limits: Option<&super::DocumentationLimits>) -> bool {
     !text.is_empty() && text_fits(text, limits)
-}
-
-fn valid_symbol_identity(symbol: &SymbolId) -> bool {
-    SymbolId::parse(&symbol.0).is_ok() || rift_core::parse_symbol_identity(&symbol.0).is_ok()
 }
 
 fn validate_headings(
@@ -1006,15 +995,7 @@ fn validate_link_target(
                     .fail()
             }
         }
-        DocumentationTarget::Symbol { symbol } => {
-            if valid_symbol_identity(symbol) {
-                Ok(())
-            } else {
-                errors::analysis::documentation_identity_invalid()
-                    .field("link.target.symbol")
-                    .fail()
-            }
-        }
+        DocumentationTarget::Symbol { .. } => Ok(()),
     }
 }
 
@@ -1057,9 +1038,9 @@ fn validate_references(
     index: &DocumentationIndex,
     blocks: &BTreeMap<&DocumentationDigest, &DocumentationBlock>,
     limits: Option<&super::DocumentationLimits>,
-) -> Result<BTreeMap<SymbolId, Vec<usize>>, RiftError> {
+) -> Result<BTreeMap<SymbolFqdn, Vec<usize>>, RiftError> {
     let mut identities = BTreeSet::new();
-    let mut reverse: BTreeMap<SymbolId, Vec<usize>> = BTreeMap::new();
+    let mut reverse: BTreeMap<SymbolFqdn, Vec<usize>> = BTreeMap::new();
     let mut previous = None;
     for (position, reference) in index.references.iter().enumerate() {
         let block = blocks.get(&reference.block).ok_or_else(|| {
@@ -1068,12 +1049,7 @@ fn validate_references(
                 .error()
         })?;
         let unique = identities.insert(&reference.identity);
-        let symbol_valid = valid_symbol_identity(&reference.target);
-        if !unique
-            || !symbol_valid
-            || !valid_text(&reference.authored, limits)
-            || !is_digest(&reference.identity)
-        {
+        if !unique || !valid_text(&reference.authored, limits) || !is_digest(&reference.identity) {
             return errors::analysis::documentation_identity_invalid()
                 .field("reference.identity")
                 .fail();
@@ -1132,7 +1108,7 @@ mod tests {
         DocumentationSourceIdentity, DocumentationTarget, DocumentationUnresolvedReason,
     };
     use rift_protocol::read::{
-        Digest, ProjectPath, SourceKind, SourceLocationKind, SymbolId, SymbolOrigin, TextRange,
+        Digest, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin, TextRange,
     };
 
     use crate::documentation::{content_digest, documentation_revision};
@@ -1140,10 +1116,11 @@ mod tests {
     use super::DocumentationCollection;
     use crate::documentation::DocumentationViolation;
 
-    fn reference_collection(text: &str) -> (DocumentationCollection, SymbolId) {
+    fn reference_collection(text: &str) -> (DocumentationCollection, SymbolFqdn) {
         let mut candidate = index(vec![source("README.md", text)]);
         candidate.blocks[0].range.end = text.len() as u64;
-        let symbol = SymbolId(rift_core::symbol_identity("rust", "src/lib.rs", "Thing"));
+        let symbol = SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Thing")
+            .expect("canonical symbol FQDN");
         for start in [0, 6] {
             candidate.references.push(DocumentationReference {
                 identity: content_digest(&[u8::try_from(start).expect("fixture reference offset")]),
@@ -1186,7 +1163,8 @@ mod tests {
 
         let mut wrong_target = context.clone();
         wrong_target.references[0].reference.target =
-            SymbolId(rift_core::symbol_identity("rust", "src/lib.rs", "Other"));
+            SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Other")
+                .expect("canonical symbol FQDN");
         let mut wrong_block = context.clone();
         wrong_block.references[0].reference.block = content_digest(b"other block");
         let mut wrong_revision = context.clone();
@@ -1228,6 +1206,7 @@ mod tests {
 
     #[test]
     fn context_refuses_invalid_revision_symbol_and_reference_count() {
+        assert!(SymbolFqdn::parse("invalid").is_err());
         let (collection, symbol) = reference_collection("Thing Thing");
         let context = crate::documentation::documentation_context(&collection, &symbol, |_| None);
         let mut bad_revision = context.clone();
@@ -1238,11 +1217,7 @@ mod tests {
                 context.references[0].clone();
                 rift_protocol::documentation::DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize + 1
             ];
-        for (refused, target) in [
-            (&bad_revision, &symbol),
-            (&too_many, &symbol),
-            (&context, &SymbolId("invalid".to_owned())),
-        ] {
+        for (refused, target) in [(&bad_revision, &symbol), (&too_many, &symbol)] {
             let error = super::validate_documentation_context(refused, target)
                 .expect_err("invalid context bounds");
             assert_refusal(
@@ -1659,7 +1634,9 @@ mod tests {
     fn reverse_references_require_canonical_symbols_and_keep_exact_lookup() {
         let source = source("README.md", "hello world");
         let mut candidate = index(vec![source]);
-        let target = SymbolId("rift://symbol/rust/crates/rift/src/lib.rs/Thing".to_owned());
+        let target =
+            SymbolFqdn::parse("rift://symbol/local/~/rust/@file/crates/rift/src/lib.rs#Thing")
+                .expect("canonical symbol FQDN");
         candidate.references.push(DocumentationReference {
             identity: content_digest(b"reference"),
             block: candidate.blocks[0].identity.clone(),
@@ -1672,18 +1649,17 @@ mod tests {
         assert_eq!(accepted.references_to(&target).count(), 1);
         assert_eq!(
             accepted
-                .references_to(&SymbolId("invalid".to_owned()))
+                .references_to(
+                    &SymbolFqdn::parse("rift://symbol/local/~/rust/other#Thing")
+                        .expect("canonical absent symbol")
+                )
                 .count(),
             0
         );
 
-        candidate.references[0].target = SymbolId("invalid".to_owned());
-        assert_eq!(
-            crate::documentation::failure::violation(
-                &DocumentationCollection::new(candidate).expect_err("invalid symbol")
-            ),
-            DocumentationViolation::Identity
-        );
+        let mut wire = serde_json::to_value(candidate).expect("publication wire");
+        wire["references"][0]["target"] = serde_json::json!("invalid");
+        assert!(serde_json::from_value::<DocumentationIndex>(wire).is_err());
     }
 
     #[test]
@@ -1714,18 +1690,11 @@ mod tests {
             });
         assert!(DocumentationCollection::new(candidate.clone()).is_ok());
 
-        let mut invalid_target = candidate.clone();
-        invalid_target.links[0].resolution = DocumentationLinkResolution::Resolved {
-            target: DocumentationTarget::Symbol {
-                symbol: SymbolId("invalid".to_owned()),
-            },
-        };
-        assert_eq!(
-            crate::documentation::failure::violation(
-                &DocumentationCollection::new(invalid_target).expect_err("invalid symbol target")
-            ),
-            DocumentationViolation::Identity
-        );
+        let mut invalid_target = serde_json::to_value(&candidate).expect("publication wire");
+        invalid_target["links"][0]["resolution"] = serde_json::json!({
+            "state": "resolved", "target": {"kind": "symbol", "symbol": "invalid"}
+        });
+        assert!(serde_json::from_value::<DocumentationIndex>(invalid_target).is_err());
 
         let mut duplicate_warning = candidate;
         let warning = duplicate_warning.warnings[0].clone();
@@ -1887,7 +1856,8 @@ mod tests {
         bad_reference.references.push(DocumentationReference {
             identity: content_digest(b"reference"),
             block: bad_reference.blocks[0].identity.clone(),
-            target: SymbolId(rift_core::symbol_identity("rust", "src/lib.rs", "Thing")),
+            target: SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Thing")
+                .expect("canonical symbol FQDN"),
             range: TextRange { start: 0, end: 12 },
             authored: "Thing".to_owned(),
             evidence: DocumentationReferenceEvidence::UniqueName,

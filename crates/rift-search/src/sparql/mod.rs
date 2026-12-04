@@ -3,13 +3,13 @@
 //! A caller states one read's facts - symbols, syntax elements, source units, revisions, and the edges
 //! between them - as [`GraphFact`] values. [`GraphDatasetBuilder`] writes each fact as triples
 //! over the fixed vocabulary under [`VOCABULARY_NAMESPACE`], within [`GraphLimits`].
-//! [`GraphQuery::parse`] admits one SPARQL 1.1 query, and
+//! [`GraphQuery::parse`] admits one SPARQL 1.2 query, and
 //! [`GraphDataset::evaluate`] answers it as a [`GraphAnswer`].
 //!
 //! # Examples
 //!
 //! ```
-//! use rift_protocol::read::{Language, SymbolId};
+//! use rift_protocol::read::{Language, SymbolFqdn};
 //! use rift_search::sparql::{
 //!     GraphAnswer, GraphDataset, GraphFact, GraphLimits, GraphQuery, GraphTerm,
 //!     QueryCancellation, SymbolRelation,
@@ -17,8 +17,8 @@
 //!
 //! let limits = GraphLimits::default();
 //! let rust = Language { name: "rust".to_owned(), dialect: None };
-//! let main = SymbolId("rift://symbol/local/rust/app/main".to_owned());
-//! let parse = SymbolId("rift://symbol/local/rust/app/parser/parse".to_owned());
+//! let main = SymbolFqdn::parse("rift://symbol/local/~/rust/app#main").expect("canonical symbol FQDN");
+//! let parse = SymbolFqdn::parse("rift://symbol/local/~/rust/app/parser#parse").expect("canonical symbol FQDN");
 //! let mut graph = GraphDataset::builder(limits);
 //! graph.insert(GraphFact::Symbol { symbol: &main, kind: "function", language: &rust })?;
 //! graph.insert(GraphFact::Relation {
@@ -32,7 +32,7 @@
 //! let GraphAnswer::Solutions(table) = dataset.evaluate(&query, &QueryCancellation::new())? else {
 //!     unreachable!("a SELECT answers solutions");
 //! };
-//! assert_eq!(table.rows, vec![vec![Some(GraphTerm::Iri(parse.0.clone()))]]);
+//! assert_eq!(table.rows, vec![vec![Some(GraphTerm::Iri(parse.as_str().to_owned()))]]);
 //! # Ok::<(), rift_error::RiftError>(())
 //! ```
 
@@ -64,8 +64,8 @@ pub use dataset::{
 };
 pub use evaluation::{GraphAnswer, GraphTerm, QueryCancellation, SolutionTable};
 pub use inventory::{
-    OccurrenceSelection, SemanticAdjacency, SemanticEdges, SemanticHeritage, SemanticInventory,
-    TypeSelection,
+    EdgeReification, OccurrenceSelection, SemanticAdjacency, SemanticEdges, SemanticHeritage,
+    SemanticInventory, TypeSelection,
 };
 pub use limits::{
     ALGEBRA_DEPTH_MAX, ANSWER_BYTES_MAX, BRACKETS_MAX, COMPUTED_BYTES_MAX, EVALUATION_TIMEOUT,

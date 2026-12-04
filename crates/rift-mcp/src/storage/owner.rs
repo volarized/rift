@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_error::{RiftError, errors};
 use rift_protocol::canonical::canonical_json;
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 use sha2::{Digest as _, Sha256};
 
 /// Selects storage for one existing project root and its fixed local owner.
@@ -14,21 +14,27 @@ use sha2::{Digest as _, Sha256};
 ///
 /// # Errors
 /// Returns the existing election storage error for an invalid owner or root.
-pub fn workspace_state_directory(root: &Path, owner: &SymbolOwner) -> Result<PathBuf, RiftError> {
+pub fn workspace_state_directory(
+    root: &Path,
+    owner: &SymbolNamespace,
+) -> Result<PathBuf, RiftError> {
     let canonical = validated_root(root, owner)?;
     let state = canonical.join(RIFT_STATE_DIRECTORY);
-    if matches!(owner, SymbolOwner::Local) {
+    if matches!(owner, SymbolNamespace::Local) {
         return Ok(state);
     }
     Ok(state.join(identity_digest(&canonical, owner)?))
 }
 
 /// The full root and owner identity used by independently stored history.
-pub(crate) fn workspace_identity(root: &Path, owner: &SymbolOwner) -> Result<String, RiftError> {
+pub(crate) fn workspace_identity(
+    root: &Path,
+    owner: &SymbolNamespace,
+) -> Result<String, RiftError> {
     identity_digest(&validated_root(root, owner)?, owner)
 }
 
-pub(crate) fn validated_root(root: &Path, owner: &SymbolOwner) -> Result<PathBuf, RiftError> {
+pub(crate) fn validated_root(root: &Path, owner: &SymbolNamespace) -> Result<PathBuf, RiftError> {
     owner.validate().map_err(|error| {
         invalid(
             root,
@@ -54,7 +60,7 @@ pub(crate) fn validated_root(root: &Path, owner: &SymbolOwner) -> Result<PathBuf
     Ok(canonical)
 }
 
-fn identity_digest(root: &Path, owner: &SymbolOwner) -> Result<String, RiftError> {
+fn identity_digest(root: &Path, owner: &SymbolNamespace) -> Result<String, RiftError> {
     let canonical =
         canonical_json(&(root, owner)).map_err(|error| invalid(root, io::Error::other(error)))?;
     Ok(data_encoding::HEXLOWER.encode(&Sha256::digest(canonical.as_bytes())))
@@ -71,13 +77,13 @@ fn invalid(root: &Path, source: io::Error) -> RiftError {
 #[cfg(test)]
 mod tests {
     use super::{workspace_identity, workspace_state_directory};
-    use rift_protocol::identity::SymbolOwner;
+    use rift_protocol::identity::SymbolNamespace;
 
     #[test]
     fn primary_storage_keeps_its_existing_directory() {
         let root = tempfile::tempdir().expect("workspace");
         assert_eq!(
-            workspace_state_directory(root.path(), &SymbolOwner::Local).expect("local storage"),
+            workspace_state_directory(root.path(), &SymbolNamespace::Local).expect("local storage"),
             root.path()
                 .canonicalize()
                 .expect("canonical root")
@@ -90,16 +96,16 @@ mod tests {
     fn named_storage_and_history_bind_both_root_and_owner() {
         let first = tempfile::tempdir().expect("first workspace");
         let second = tempfile::tempdir().expect("second workspace");
-        let cloud = SymbolOwner::NamedLocal {
+        let cloud = SymbolNamespace::NamedLocal {
             name: "cloud".to_owned(),
         };
-        let other = SymbolOwner::NamedLocal {
+        let other = SymbolNamespace::NamedLocal {
             name: "other".to_owned(),
         };
         let state = workspace_state_directory(first.path(), &cloud).expect("named storage");
         assert_ne!(
             state,
-            workspace_state_directory(first.path(), &SymbolOwner::Local).expect("primary")
+            workspace_state_directory(first.path(), &SymbolNamespace::Local).expect("primary")
         );
         assert_ne!(
             state,
@@ -126,10 +132,10 @@ mod tests {
     #[test]
     fn profile_storage_is_distinct_and_released_owners_are_refused() {
         let root = tempfile::tempdir().expect("workspace");
-        let profile = SymbolOwner::ProfileLocal {
+        let profile = SymbolNamespace::ProfileLocal {
             name: "docs".to_owned(),
         };
-        let extra = SymbolOwner::NamedLocal {
+        let extra = SymbolNamespace::NamedLocal {
             name: "docs".to_owned(),
         };
         assert_ne!(
@@ -141,10 +147,10 @@ mod tests {
             workspace_identity(root.path(), &extra).expect("extra history"),
         );
         for owner in [
-            SymbolOwner::Runtime {
+            SymbolNamespace::Runtime {
                 runtime: "rust".to_owned(),
             },
-            SymbolOwner::Package {
+            SymbolNamespace::Package {
                 manager: "cargo".to_owned(),
                 registry: "crates.io".to_owned(),
                 name: "serde".to_owned(),
@@ -171,13 +177,15 @@ mod tests {
     fn invalid_owner_or_root_allocates_no_storage() {
         let root = tempfile::tempdir().expect("workspace");
         let missing = root.path().join("missing");
-        let invalid = SymbolOwner::NamedLocal {
+        let invalid = SymbolNamespace::NamedLocal {
             name: "../cloud".to_owned(),
         };
         assert!(workspace_state_directory(&missing, &invalid).is_err());
-        assert!(workspace_state_directory(&missing, &SymbolOwner::Local).is_err());
+        assert!(workspace_state_directory(&missing, &SymbolNamespace::Local).is_err());
         std::fs::write(root.path().join("file"), "source").expect("file");
-        assert!(workspace_state_directory(&root.path().join("file"), &SymbolOwner::Local).is_err());
+        assert!(
+            workspace_state_directory(&root.path().join("file"), &SymbolNamespace::Local).is_err()
+        );
         assert!(!missing.exists());
         assert!(!root.path().join(".rift").exists());
     }

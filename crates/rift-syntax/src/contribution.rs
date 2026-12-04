@@ -5,10 +5,10 @@ use rift_core::{
     Contribution, ContributionKey, ContributionOrigin, ContributionReference, ExactKind,
     PortableSymbolFacts, ProjectPath, ProviderId, ProviderRevision, ProviderSymbolId,
     SourceApplicability, SourceKind, SourceLocation, SourceRange, SourceRevision, SourceUnitId,
-    SymbolId, TreeRevision, declaration_address,
+    TreeRevision, declaration_address,
 };
 use rift_error::RiftError;
-use rift_protocol::identity::SymbolIdentity;
+use rift_protocol::identity::SymbolFqdn;
 use rift_provider::{ProviderPublication, PublicationLimits, SourceBlock};
 
 use crate::{SyntaxDocument, SyntaxFacts};
@@ -598,9 +598,13 @@ pub struct PlacedAlias {
     /// Provider-local qualified exported name.
     pub qualified_name: String,
     /// Established logical alias identity.
-    pub identity: SymbolId,
+    pub identity: SymbolFqdn,
     /// Defining declaration identity supplied to normalization.
     pub target_identity: String,
+    /// Exact declaration binding selected by the export resolver.
+    pub target_facet: Option<rift_core::DeclarationBinding>,
+    /// Path of the selected source when the alias targets its module.
+    pub module_target: Option<Box<str>>,
     /// Original export statement range.
     pub range: crate::ByteRange,
     /// Written restricted visibility; absent for an unrestricted public export.
@@ -611,18 +615,18 @@ pub struct PlacedAlias {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogicalDeclaration {
     /// Established target identity.
-    pub identity: SymbolId,
+    pub identity: SymbolFqdn,
     /// Language of that logical target.
     pub language: rift_protocol::read::Language,
 }
 
 /// Logical identities of physical declarations keyed by qualified name and ordinal.
-pub type ScopedIdentityAnchors = BTreeMap<String, BTreeMap<usize, SymbolId>>;
+pub type ScopedIdentityAnchors = BTreeMap<String, BTreeMap<usize, SymbolFqdn>>;
 
 /// Where one document's declarations are filed: origin, source unit, and identity path.
 ///
 /// `unit` is the [`SourceUnitId`] every declaration's binding names, and
-/// `identity_path` is the path segment each [`SymbolId`] embeds after the
+/// `identity_path` is the path segment each [`SymbolFqdn`] embeds after the
 /// language. The project placement files a document under
 /// `rift://source/project/<path>` with the path itself as the identity path;
 /// a dependency placement names the package's own unit and embeds
@@ -632,16 +636,16 @@ pub struct DocumentPlacement {
     origin: ContributionOrigin,
     unit: SourceUnitId,
     identity_path: String,
-    identity_anchors: Option<Arc<BTreeMap<String, SymbolId>>>,
+    identity_anchors: Option<Arc<BTreeMap<String, SymbolFqdn>>>,
     scoped_identity_anchors: Option<Arc<ScopedIdentityAnchors>>,
-    module: Option<SymbolId>,
+    module: Option<SymbolFqdn>,
     module_path: Vec<String>,
     aliases: Vec<PlacedAlias>,
     logical_declarations: BTreeMap<String, LogicalDeclaration>,
 }
 
 impl DocumentPlacement {
-    /// Files declarations under `unit`, embedding `identity_path` in every symbol identity.
+    /// Files declarations under `unit` and keys provider declarations by `identity_path`.
     #[must_use]
     pub fn new(
         origin: ContributionOrigin,
@@ -758,13 +762,19 @@ impl DocumentPlacement {
         .into_iter()
         .fold(0usize, usize::saturating_add);
         for alias in &self.aliases {
-            let (identity, next) = alias.identity.get_heap_size_with_tracker(tracker);
+            let (identity, tracker_after_identity) =
+                alias.identity.get_heap_size_with_tracker(tracker);
+            let (target_facet, next) = alias
+                .target_facet
+                .get_heap_size_with_tracker(tracker_after_identity);
             tracker = next;
             bytes = [
                 identity,
+                target_facet,
                 alias.name.capacity(),
                 alias.qualified_name.capacity(),
                 alias.target_identity.capacity(),
+                alias.module_target.as_deref().map_or(0, str::len),
                 alias.visibility.as_ref().map_or(0, String::capacity),
             ]
             .into_iter()
@@ -805,6 +815,11 @@ impl DocumentPlacement {
                     &alias.qualified_name,
                     alias.identity.as_str(),
                     &alias.target_identity,
+                    alias
+                        .target_facet
+                        .as_ref()
+                        .map(rift_protocol::read::SourceUnitSpan::from),
+                    &alias.module_target,
                     alias.range,
                     &alias.visibility,
                 )
@@ -822,7 +837,7 @@ impl DocumentPlacement {
             &self.identity_path,
             anchors,
             scoped,
-            self.module.as_ref().map(SymbolId::as_str),
+            self.module.as_ref().map(SymbolFqdn::as_str),
             &self.module_path,
             aliases,
             declarations,
@@ -843,7 +858,7 @@ impl DocumentPlacement {
         &self.unit
     }
 
-    /// The path segment every symbol identity embeds after the language.
+    /// The path carried in physical declaration keys.
     #[must_use]
     pub fn identity_path(&self) -> &str {
         &self.identity_path
@@ -854,7 +869,7 @@ impl DocumentPlacement {
     /// A declaration the map does not name stays an unresolved fact: a physical provider
     /// key never becomes a public identity.
     #[must_use]
-    pub fn with_identity_anchors(mut self, anchors: BTreeMap<String, SymbolId>) -> Self {
+    pub fn with_identity_anchors(mut self, anchors: BTreeMap<String, SymbolFqdn>) -> Self {
         self.identity_anchors = (!anchors.is_empty()).then(|| Arc::new(anchors));
         self.scoped_identity_anchors = None;
         self
@@ -871,7 +886,7 @@ impl DocumentPlacement {
     #[must_use]
     pub fn with_shared_identity_anchors(
         mut self,
-        anchors: Option<Arc<BTreeMap<String, SymbolId>>>,
+        anchors: Option<Arc<BTreeMap<String, SymbolFqdn>>>,
         scoped: Option<Arc<ScopedIdentityAnchors>>,
     ) -> Self {
         self.identity_anchors = anchors.filter(|anchors| !anchors.is_empty());
@@ -881,26 +896,23 @@ impl DocumentPlacement {
 
     /// Shares the ordinary identity anchors held by this placement.
     #[must_use]
-    pub const fn shared_identity_anchors(&self) -> Option<&Arc<BTreeMap<String, SymbolId>>> {
+    pub const fn shared_identity_anchors(&self) -> Option<&Arc<BTreeMap<String, SymbolFqdn>>> {
         self.identity_anchors.as_ref()
     }
 
-    /// Supplies the established module of the document; an identity that is not
-    /// canonical establishes none.
+    /// Supplies the established module of the document.
     #[must_use]
-    pub fn with_module(mut self, module: Option<SymbolId>) -> Self {
-        let parsed = module
+    pub fn with_module(mut self, module: Option<SymbolFqdn>) -> Self {
+        self.module_path = module
             .as_ref()
-            .and_then(|module| SymbolIdentity::parse(module.as_str()).ok());
-        self.module_path =
-            parsed.map_or_else(Vec::new, |module| module.path().namespace().to_vec());
+            .map_or_else(Vec::new, |module| module.path().module().to_vec());
         self.module = module.filter(|_| !self.module_path.is_empty());
         self
     }
 
     /// The established module of the document.
     #[must_use]
-    pub const fn module(&self) -> Option<&SymbolId> {
+    pub const fn module(&self) -> Option<&SymbolFqdn> {
         self.module.as_ref()
     }
 
@@ -913,7 +925,7 @@ impl DocumentPlacement {
     /// Returns the current established identity for one qualified name, which every
     /// declaration spelling it shares.
     #[must_use]
-    pub fn logical_identity(&self, qualified_name: &str) -> Option<&SymbolId> {
+    pub fn logical_identity(&self, qualified_name: &str) -> Option<&SymbolFqdn> {
         self.logical_declarations
             .get(qualified_name)
             .map(|declaration| &declaration.identity)
@@ -922,7 +934,7 @@ impl DocumentPlacement {
 
     /// Returns the identity of this physical declaration, including any scoped override.
     #[must_use]
-    pub fn logical_identity_for_symbol(&self, symbol: &crate::SyntaxSymbol) -> Option<&SymbolId> {
+    pub fn logical_identity_for_symbol(&self, symbol: &crate::SyntaxSymbol) -> Option<&SymbolFqdn> {
         self.logical_declarations
             .get(&symbol.qualified_name)
             .map(|declaration| &declaration.identity)
@@ -946,21 +958,17 @@ impl DocumentPlacement {
             .as_ref()?
             .get(&symbol.qualified_name)?
             .get(&symbol.declaration_ordinal)?;
-        let scoped = rift_protocol::identity::SymbolIdentity::parse(scoped.as_str()).ok()?;
         let parent = scoped.path().parent()?;
         let owner = *earlier.get(parent.declarations().last()?.as_str())?;
-        let parent = scoped.with_path(parent).ok()?;
+        let parent = scoped.with_path(&parent).ok()?;
         (owner.syntax_element_kind == Some("variable_declarator")
             && owner.kind == "variable"
             && owner.container.is_none()
-            && rift_protocol::identity::SymbolIdentity::parse(
-                self.logical_identity_for_symbol(owner)?.as_str(),
-            )
-            .is_ok_and(|identity| identity == parent))
+            && self.logical_identity_for_symbol(owner) == Some(&parent))
         .then_some(owner)
     }
 
-    fn syntax_identity_anchor(&self, symbol: &crate::SyntaxSymbol) -> Option<&SymbolId> {
+    fn syntax_identity_anchor(&self, symbol: &crate::SyntaxSymbol) -> Option<&SymbolFqdn> {
         self.scoped_identity_anchors
             .as_ref()
             .and_then(|groups| groups.get(&symbol.qualified_name))
@@ -1120,7 +1128,7 @@ impl SyntaxPublicationBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when one symbol identity or one
+    /// Returns [`RiftError`] when one symbol FQDN or one
     /// Contribution is invalid.
     pub fn add_document_placed(
         &mut self,
@@ -1134,7 +1142,7 @@ impl SyntaxPublicationBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when one symbol identity or Contribution is invalid.
+    /// Returns [`RiftError`] when one symbol FQDN or Contribution is invalid.
     pub fn add_facts_placed(
         &mut self,
         syntax: &SyntaxFacts,
@@ -1148,7 +1156,7 @@ impl SyntaxPublicationBuilder {
     ///
     /// # Errors
     ///
-    /// Returns `RiftError` when one symbol identity or Contribution is invalid.
+    /// Returns `RiftError` when one symbol FQDN or Contribution is invalid.
     pub fn add_facts_placed_with_bindings(
         &mut self,
         syntax: &SyntaxFacts,
@@ -1293,7 +1301,8 @@ impl SyntaxPublicationBuilder {
             .visibility(alias.visibility.as_deref().unwrap_or("public"));
             let edge = rift_core::ContributionEdge::new(rift_core::EdgeKind::Alias, target)
                 .with_derivation(rift_protocol::read::EdgeDerivation::Syntax)
-                .with_occurrence(source.clone());
+                .with_occurrence(source.clone())
+                .with_target_facet(alias.target_facet.clone());
             additions.push(
                 Contribution::builder(
                     ContributionKey::new(self.provider.clone(), self.publication, provider_symbol),
@@ -1405,18 +1414,16 @@ impl crate::SyntaxSymbol {
     fn placed_facts(
         &self,
         language: &rift_protocol::read::Language,
-        anchor: Option<&SymbolId>,
+        anchor: Option<&SymbolFqdn>,
     ) -> PortableSymbolFacts {
-        let module = anchor
-            .filter(|_| {
-                language.name == "python"
-                    && self.qualified_name == crate::python::MODULE_QUALIFIED_NAME
-            })
-            .and_then(|id| rift_protocol::identity::SymbolIdentity::parse(id.as_str()).ok());
+        let module = anchor.filter(|_| {
+            language.name == "python" && self.qualified_name == crate::python::MODULE_QUALIFIED_NAME
+        });
         let Some(module) = module else {
             return self.facts(language);
         };
-        let path = module.path().namespace();
+        let path = module.path();
+        let path = path.module();
         let Some(name) = path.last() else {
             return self.facts(language);
         };
@@ -1448,7 +1455,8 @@ impl crate::SyntaxSymbol {
 #[cfg(test)]
 mod tests {
     use crate::provider::SyntaxLimits;
-    use rift_core::{ProjectPath, ProviderRevision, SourceRevision, SymbolId, TreeRevision};
+    use rift_core::{ProjectPath, ProviderRevision, SourceRevision, TreeRevision};
+    use rift_protocol::identity::SymbolFqdn;
 
     use super::{DocumentPlacement, PlacedAlias, SyntaxPublicationBuilder};
     use crate::{RustSyntaxProvider, SyntaxProvider, SyntaxSource};
@@ -1470,11 +1478,16 @@ mod tests {
         use std::{collections::BTreeMap, sync::Arc};
         let baseline = DocumentPlacement::project_path(&ProjectPath::new("file.ts").expect("path"))
             .expect("placement");
-        let id = SymbolId::new("original").expect("id");
+        let id =
+            SymbolFqdn::parse("rift://symbol/local/~/typescript/fixture#original").expect("fqdn");
         let anchors = Arc::new(BTreeMap::from([("f".into(), id.clone())]));
         let scoped = Arc::new(BTreeMap::from([(
             "f".into(),
-            BTreeMap::from([(1, SymbolId::new("physical").expect("id"))]),
+            BTreeMap::from([(
+                1,
+                SymbolFqdn::parse("rift://symbol/local/~/typescript/fixture#physical")
+                    .expect("fqdn"),
+            )]),
         )]));
         let shared = baseline
             .clone()
@@ -1554,14 +1567,14 @@ mod tests {
         assert_eq!(beacon.identity_anchor(), None);
         assert_eq!(
             beacon.key().reference().symbol().as_str(),
-            "rift://symbol/rust/src/lib.rs/Beacon"
+            "rift://declaration/rust/src/lib.rs/Beacon"
         );
         assert_eq!(
             run.facts()
                 .expect("portable facts")
                 .container_reference()
                 .map(|reference| reference.symbol().as_str()),
-            Some("rift://symbol/rust/src/lib.rs/Beacon#1")
+            Some("rift://declaration/rust/src/lib.rs/Beacon#1")
         );
         assert_eq!(
             run.facts().expect("portable facts").visibility_spelling(),
@@ -1606,7 +1619,7 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let address = |name: &str| format!("rift://symbol/rust/src/lib.rs/{name}");
+        let address = |name: &str| format!("rift://declaration/rust/src/lib.rs/{name}");
         assert_eq!(
             keys,
             [
@@ -1629,11 +1642,15 @@ mod tests {
             .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
             .expect("syntax document");
         let alias = |name: &str, module: &str| PlacedAlias {
+            target_facet: None,
             name: name.to_owned(),
             qualified_name: name.to_owned(),
-            identity: SymbolId::new(format!("rift://symbol/local/rust/fixture/{module}/{name}"))
-                .expect("alias identity"),
-            target_identity: format!("rift://symbol/rust/src/task.rs/{name}"),
+            identity: SymbolFqdn::parse(&format!(
+                "rift://symbol/local/~/rust/fixture/{module}/{name}"
+            ))
+            .expect("alias identity"),
+            target_identity: rift_core::declaration_address("rust", "src/task.rs", name, 0),
+            module_target: None,
             range: crate::ByteRange { start: 32, end: 65 },
             visibility: None,
         };
@@ -1669,8 +1686,8 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let address = |name: &str| format!("rift://symbol/rust/src/facade.rs/{name}");
-        let target = |name: &str| vec![format!("rift://symbol/rust/src/task.rs/{name}")];
+        let address = |name: &str| format!("rift://declaration/rust/src/facade.rs/{name}");
+        let target = |name: &str| vec![format!("rift://declaration/rust/src/task.rs/{name}")];
         assert_eq!(
             keys,
             [
@@ -1850,11 +1867,11 @@ mod tests {
         assert_eq!(spawn.identity_anchor(), None);
         assert_eq!(
             spawn.key().reference().symbol().as_str(),
-            "rift://symbol/rust/cargo/tokio@1.53.1/src/lib.rs/spawn"
+            "rift://declaration/rust/cargo/tokio@1.53.1/src/lib.rs/spawn"
         );
         assert_eq!(
             spawn.source().map(|binding| binding.unit().to_string()),
-            Some("rift://source/cargo/registry.example/tokio/src/lib.rs".to_owned())
+            Some("rift://source/cargo/tokio/~/src/lib.rs".to_owned())
         );
         assert_eq!(
             spawn.origin().location(),
@@ -1866,7 +1883,7 @@ mod tests {
                 .expect("portable facts")
                 .container_reference()
                 .map(|reference| reference.symbol().as_str()),
-            Some("rift://symbol/rust/cargo/tokio@1.53.1/src/lib.rs/Runtime#1")
+            Some("rift://declaration/rust/cargo/tokio@1.53.1/src/lib.rs/Runtime#1")
         );
     }
 }

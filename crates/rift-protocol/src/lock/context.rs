@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::{ProductIdentity, ServerLock};
 use crate::configuration::ServerConfiguration;
-use crate::identity::SymbolOwner;
+use crate::identity::SymbolNamespace;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,17 +20,17 @@ pub(super) struct LockInput {
     #[serde(default, deserialize_with = "crate::index::warning::present")]
     root: (bool, Option<PathBuf>),
     #[serde(default, deserialize_with = "crate::index::warning::present")]
-    owner: (bool, Option<SymbolOwner>),
+    namespace: (bool, Option<SymbolNamespace>),
 }
 
 impl TryFrom<LockInput> for ServerLock {
     type Error = &'static str;
 
     fn try_from(input: LockInput) -> Result<Self, Self::Error> {
-        if input.root.0 != input.owner.0
-            || (input.root.0 && (input.root.1.is_none() || input.owner.1.is_none()))
+        if input.root.0 != input.namespace.0
+            || (input.root.0 && (input.root.1.is_none() || input.namespace.1.is_none()))
         {
-            return Err("server lock requires paired workspace root and local owner");
+            return Err("server lock requires paired workspace root and local namespace");
         }
         let lock = Self {
             port: input.port,
@@ -39,10 +39,10 @@ impl TryFrom<LockInput> for ServerLock {
             identity: input.identity,
             server: input.server,
             root: input.root.1,
-            owner: input.owner.1,
+            namespace: input.namespace.1,
         };
         if !lock.workspace_context_is_valid() {
-            return Err("server lock requires paired workspace root and local owner");
+            return Err("server lock requires paired workspace root and local namespace");
         }
         Ok(lock)
     }
@@ -59,7 +59,7 @@ struct LockOutput<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     root: Option<&'a Path>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    owner: Option<&'a SymbolOwner>,
+    namespace: Option<&'a SymbolNamespace>,
 }
 
 impl Serialize for ServerLock {
@@ -69,7 +69,7 @@ impl Serialize for ServerLock {
     {
         if !self.workspace_context_is_valid() {
             return Err(serde::ser::Error::custom(
-                "server lock requires paired workspace root and local owner",
+                "server lock requires paired workspace root and local namespace",
             ));
         }
         LockOutput {
@@ -79,7 +79,7 @@ impl Serialize for ServerLock {
             identity: &self.identity,
             server: self.server.as_ref(),
             root: self.root.as_deref(),
-            owner: self.owner.as_ref(),
+            namespace: self.namespace.as_ref(),
         }
         .serialize(serializer)
     }
@@ -90,12 +90,12 @@ pub(super) fn pair_workspace_context(schema: &mut Schema) {
         "allOf".to_owned(),
         json!([{
             "oneOf": [
-                {"not": {"anyOf": [{"required": ["root"]}, {"required": ["owner"]}]}},
+                {"not": {"anyOf": [{"required": ["root"]}, {"required": ["namespace"]}]}},
                 {
-                    "required": ["root", "owner"],
+                    "required": ["root", "namespace"],
                     "properties": {
                         "root": {"type": "string", "minLength": 1},
-                        "owner": {
+                        "namespace": {
                             "type": "object",
                             "properties": {"kind": {"enum": ["local", "named_local"]}}
                         }
@@ -129,20 +129,21 @@ mod tests {
         let validator = jsonschema::validator_for(&schema).expect("lock validator");
         for (fields, accepted) in [
             (json!({}), true),
-            (json!({"root": root, "owner": {"kind": "local"}}), true),
+            (json!({"root": root, "namespace": {"kind": "local"}}), true),
             (
-                json!({"root": root, "owner": {"kind": "named_local", "name": "cloud"}}),
+                json!({"root": root, "namespace": {"kind": "named_local", "name": "cloud"}}),
                 true,
             ),
             (json!({"root": root}), false),
-            (json!({"owner": {"kind": "local"}}), false),
+            (json!({"root": root, "owner": {"kind": "local"}}), false),
+            (json!({"namespace": {"kind": "local"}}), false),
             (json!({"root": null}), false),
-            (json!({"owner": null}), false),
-            (json!({"root": null, "owner": null}), false),
-            (json!({"root": root, "owner": null}), false),
-            (json!({"root": null, "owner": {"kind": "local"}}), false),
+            (json!({"namespace": null}), false),
+            (json!({"root": null, "namespace": null}), false),
+            (json!({"root": root, "namespace": null}), false),
+            (json!({"root": null, "namespace": {"kind": "local"}}), false),
             (
-                json!({"root": root, "owner": {"kind": "runtime", "runtime": "node", "version": "26.11.1"}}),
+                json!({"root": root, "namespace": {"kind": "runtime", "runtime": "node", "version": "26.11.1"}}),
                 false,
             ),
         ] {
@@ -172,17 +173,17 @@ mod tests {
                 ..legacy.clone()
             },
             ServerLock {
-                owner: Some(SymbolOwner::Local),
+                namespace: Some(SymbolNamespace::Local),
                 ..legacy.clone()
             },
             ServerLock {
                 root: Some(PathBuf::from("relative")),
-                owner: Some(SymbolOwner::Local),
+                namespace: Some(SymbolNamespace::Local),
                 ..legacy.clone()
             },
             ServerLock {
                 root: Some(PathBuf::from("/workspace")),
-                owner: Some(SymbolOwner::NamedLocal {
+                namespace: Some(SymbolNamespace::NamedLocal {
                     name: "bad/name".to_owned(),
                 }),
                 ..legacy

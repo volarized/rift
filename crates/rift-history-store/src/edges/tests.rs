@@ -17,8 +17,9 @@ fn commit(path: &str) -> HistoryCommit {
     }
 }
 
-fn symbol(name: &str) -> SymbolId {
-    SymbolId(format!("rift://symbol/local/rust/app/{name}"))
+fn symbol(name: &str) -> SymbolFqdn {
+    SymbolFqdn::parse(&(format!("rift://symbol/local/~/rust/app/{name}")))
+        .expect("canonical symbol FQDN")
 }
 
 fn key(path: &str, qualified_name: &str) -> DeclarationKey {
@@ -29,7 +30,7 @@ fn key(path: &str, qualified_name: &str) -> DeclarationKey {
 }
 
 /// Binds `<name>.rs:<name>` to the symbol `<name>`; every other key binds nothing.
-fn by_file(key: &DeclarationKey) -> Option<SymbolId> {
+fn by_file(key: &DeclarationKey) -> Option<SymbolFqdn> {
     let bound = key.path.strip_suffix(".rs") == Some(key.qualified_name.as_str());
     bound.then(|| symbol(&key.qualified_name))
 }
@@ -105,8 +106,7 @@ fn a_move_without_its_old_path_answers_no_edge() {
     };
     assert_eq!(edge_commit(&co_change), None);
     let release = HistoryEdge::IntroducedInRelease {
-        revision: Revision::parse("rift://revision/cargo/crates.io/demo@1.0.0")
-            .expect("release revision"),
+        revision: Revision::parse("rift://revision/cargo/demo@1.0.0").expect("release revision"),
     };
     assert_eq!(edge_commit(&release), None);
 }
@@ -202,7 +202,7 @@ fn a_tally_at_the_symbol_bound_answers_every_partner_in_symbol_order() -> Result
 #[test]
 fn a_binding_failure_ends_the_count() {
     let mut tally = CoChangeTally::new(symbol("a"));
-    let mut failing = |_: &DeclarationKey| -> Result<Option<SymbolId>, RiftError> {
+    let mut failing = |_: &DeclarationKey| -> Result<Option<SymbolFqdn>, RiftError> {
         Err(errors::history_store::database()
             .operation("bind")
             .detail("refused")
@@ -241,8 +241,8 @@ fn the_served_tree_uses_each_pinned_release_once_in_release_order() -> Result<()
     assert_eq!(
         releases,
         [
-            "rift://revision/cargo/crates.io/anyhow@1.0.99",
-            "rift://revision/cargo/crates.io/serde@1.0.228",
+            "rift://revision/cargo/anyhow@1.0.99",
+            "rift://revision/cargo/serde@1.0.228",
         ]
     );
     assert!(uses.iter().all(|used| used.workspace == workspace));

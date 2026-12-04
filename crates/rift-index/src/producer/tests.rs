@@ -20,9 +20,9 @@ use crate::located_syntax_element::SyntaxAddress;
 
 const SOURCE: &str =
     "def echo(value):\n    return value\n\ndef shout(value):\n    return echo(value)\n";
-const ECHO: &str = "rift://symbol/pypi/click/python/click/core#echo";
-const MODULE: &str = "rift://symbol/pypi/click/python/click/core";
-const SHOUT: &str = "rift://symbol/pypi/click/python/click/core#shout";
+const ECHO: &str = "rift://symbol/pypi/click/~/python/click/core#echo";
+const MODULE: &str = "rift://symbol/pypi/click/~/python/click/core";
+const SHOUT: &str = "rift://symbol/pypi/click/~/python/click/core#shout";
 /// A plain-text unit, which no syntax provider parses.
 const NOTES: &str = "echo returns its value\n";
 /// The `echo` call inside `shout`.
@@ -42,7 +42,7 @@ fn click() -> PackagePublication {
         name: "click".to_owned(),
         version: "8.3.3".to_owned(),
     };
-    let owner = package.owner().expect("canonical package");
+    let owner = package.namespace().expect("canonical package");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,
@@ -151,7 +151,7 @@ fn a_range_resolves_to_its_place_inside_the_enclosing_declaration() {
     assert!(
         matches!(
             &located.address,
-            SyntaxAddress::Declaration { symbol, declaration: 0, index } if symbol.as_str() == SHOUT && *index > 0
+            SyntaxAddress::Facet { symbol, index, .. } if symbol.as_str() == SHOUT && *index > 0
         ),
         "{located:?}"
     );
@@ -163,7 +163,7 @@ fn a_range_resolves_to_its_place_inside_the_enclosing_declaration() {
         )
         .expect("resolved declaration");
     assert!(
-        matches!(&echo.address, SyntaxAddress::Declaration { symbol, index: 0, .. } if symbol.as_str() == ECHO),
+        matches!(&echo.address, SyntaxAddress::Facet { symbol, index: 0, .. } if symbol.as_str() == ECHO),
         "{echo:?}"
     );
     let between = syntax_elements
@@ -174,7 +174,7 @@ fn a_range_resolves_to_its_place_inside_the_enclosing_declaration() {
         )
         .expect("resolved module");
     assert!(
-        matches!(&between.address, SyntaxAddress::Declaration { symbol, index: 0, .. } if symbol.as_str() == MODULE),
+        matches!(&between.address, SyntaxAddress::Facet { symbol, index: 0, .. } if symbol.as_str() == MODULE),
         "{between:?}"
     );
     let text_unit = publication

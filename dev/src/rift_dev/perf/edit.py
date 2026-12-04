@@ -200,9 +200,9 @@ def declaration(corpus: Corpus, step: int) -> tuple[str, bytes, str]:
         else f"\nexport function {marker}() {{ return {step}; }}\n"
     )
     prefix = (
-        "rift://symbol/local/python/fastapi/exceptions#"
+        "rift://symbol/local/~/python/fastapi/exceptions#"
         if corpus == "fastapi"
-        else "rift://symbol/local/typescript/@file/"
+        else "rift://symbol/local/~/typescript/@file/"
         + quote(PATHS[corpus], safe="/._-!$&'()*+,;=:@")
         + "#"
     )
@@ -217,7 +217,7 @@ async def read_edit(
     while True:
         try:
             result = only_symbol(
-                await client.call("facets", {"symbol": symbol, "max_results": 10})
+                await client.call("facets", {"fqdn": symbol, "max_results": 10})
             )
             break
         except ToolFailure as failure:

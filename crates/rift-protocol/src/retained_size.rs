@@ -1,6 +1,6 @@
 use get_size2::{GetSize, GetSizeTracker};
 
-impl GetSize for crate::identity::SymbolOwner {
+impl<R: GetSize> GetSize for crate::identity::SymbolNamespace<R> {
     fn get_size(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(get_size2::GetSize::get_heap_size(self))
     }
@@ -76,8 +76,8 @@ impl GetSize for crate::read::SourceUnitId {
 
 use crate::read::{
     Documentation, ExactKind, ExtensionKey, Extensions, Language, PackageIdentity, Parameter,
-    RuntimeIdentity, Signature, SignatureLink, Symbol, SymbolId, SymbolKind, SymbolOrigin,
-    TypeBinding, TypeExpression,
+    RuntimeIdentity, Signature, SignatureLink, Symbol, SymbolKind, SymbolOrigin, TypeBinding,
+    TypeExpression,
 };
 
 macro_rules! heap_field {
@@ -200,7 +200,7 @@ impl GetSize for crate::read::TextRange {
     }
 }
 heap_fields!(
-    crate::symbol_read::SymbolDeclaration,
+    crate::symbol_read::SymbolFacet,
     origin,
     path,
     unit,
@@ -285,7 +285,7 @@ impl GetSize for crate::documentation::DocumentationLinkResolution {
 heap_fields!(Language, name, dialect);
 heap_fields!(Documentation, text);
 heap_fields!(ExactKind, 0);
-heap_fields!(SymbolId, 0);
+
 heap_fields!(ExtensionKey, 0);
 heap_fields!(PackageIdentity, manager, registry, name, version);
 heap_fields!(RuntimeIdentity, runtime, version);
@@ -309,7 +309,7 @@ heap_fields!(
 );
 heap_fields!(
     Symbol,
-    id,
+    fqdn,
     language,
     name,
     kind,
@@ -508,7 +508,7 @@ heap_fields!(crate::read::SourceUnitSpan, unit);
 heap_fields!(crate::producer::ProducerName, 0);
 heap_fields!(crate::producer::ProducerRevision, 0);
 heap_fields!(crate::producer::FactProducer, name, revision);
-heap_fields!(crate::read::Edge, from, kind, kinds => vector, to, occurrence, providers => edge_providers, producer, extensions);
+heap_fields!(crate::read::Edge, from, kind, kinds => vector, to, occurrence, target_facet, target_revision, providers => edge_providers, producer, extensions);
 heap_fields!(crate::search::GraphHop, edge);
 
 impl GetSize for crate::read::EdgeKind {
@@ -520,6 +520,7 @@ impl GetSize for crate::read::EdgeKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::SymbolFqdn;
 
     #[test]
     fn local_owner_material_counts_name_capacity() {
@@ -527,10 +528,10 @@ mod tests {
             let mut name = String::with_capacity(512);
             name.push_str("docs");
             let capacity = name.capacity();
-            let owner = if profile {
-                crate::identity::SymbolOwner::ProfileLocal { name }
+            let owner: crate::identity::SymbolNamespace = if profile {
+                crate::identity::SymbolNamespace::ProfileLocal { name }
             } else {
-                crate::identity::SymbolOwner::NamedLocal { name }
+                crate::identity::SymbolNamespace::NamedLocal { name }
             };
             assert_eq!(owner.get_heap_size(), capacity);
             assert_eq!(owner.get_size(), std::mem::size_of_val(&owner) + capacity);
@@ -550,7 +551,7 @@ mod tests {
         let mut name = String::with_capacity(512);
         name.push_str("docs");
         let capacity = project.capacity() + name.capacity();
-        let owner = crate::identity::SymbolOwner::NamedProfileLocal { project, name };
+        let owner = crate::identity::SymbolNamespace::<String>::NamedProfileLocal { project, name };
         assert_eq!(owner.get_heap_size(), capacity);
         assert_eq!(owner.get_size(), std::mem::size_of_val(&owner) + capacity);
     }
@@ -564,7 +565,7 @@ mod tests {
         };
         let (manager, registry, name) = (held("cargo"), held("crates.io"), held("demo"));
         let capacity = manager.capacity() + registry.capacity() + name.capacity();
-        let package = crate::identity::SymbolOwner::Package {
+        let package = crate::identity::SymbolNamespace::Package {
             manager,
             registry,
             name,
@@ -572,7 +573,7 @@ mod tests {
         assert_eq!(package.get_heap_size(), capacity);
         let runtime = held("cpython");
         let capacity = runtime.capacity();
-        let runtime = crate::identity::SymbolOwner::Runtime { runtime };
+        let runtime = crate::identity::SymbolNamespace::<String>::Runtime { runtime };
         assert_eq!(runtime.get_heap_size(), capacity);
     }
 
@@ -583,10 +584,14 @@ mod tests {
         let mut kinds = Vec::with_capacity(32);
         kinds.push(crate::read::EdgeKind::Calls);
         let edge = crate::read::Edge {
-            from: SymbolId("rift://symbol/local/rust/app/caller".to_owned()),
+            target_facet: None,
+            target_revision: None,
+            from: SymbolFqdn::parse("rift://symbol/local/~/rust/app/caller")
+                .expect("canonical symbol FQDN"),
             kind: ExactKind(kind),
             kinds,
-            to: SymbolId("rift://symbol/local/rust/app/callee".to_owned()),
+            to: SymbolFqdn::parse("rift://symbol/local/~/rust/app/callee")
+                .expect("canonical symbol FQDN"),
             occurrence: Some(crate::read::SourceUnitSpan {
                 unit: crate::read::SourceUnitId("rift://source/project/src/lib.rs".to_owned()),
                 range: crate::read::TextRange { start: 0, end: 12 },
@@ -606,8 +611,8 @@ mod tests {
             + producer.revision.as_str().len()
             + edge.kinds.capacity() * std::mem::size_of::<crate::read::EdgeKind>()
             + btree_material_bytes::<crate::read::EdgeProvider, ()>(edge.providers.len())
-            + edge.from.0.capacity()
-            + edge.to.0.capacity();
+            + edge.from.get_heap_size()
+            + edge.to.get_heap_size();
         let hop = crate::search::GraphHop {
             edge,
             direction: crate::search::HopDirection::Out,

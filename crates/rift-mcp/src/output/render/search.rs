@@ -3,7 +3,7 @@
 //! Hits an edge walk reached are written as a tree by the `walk` module.
 
 use rift_protocol::documentation::DocumentationHit;
-use rift_protocol::read::{ProjectPath, SourceUnitId, Symbol, SymbolId, TextRange};
+use rift_protocol::read::{ProjectPath, SourceUnitId, Symbol, SymbolFqdn, TextRange};
 use rift_protocol::search::{
     CommitHit, GraphHop, MatchedField, SearchHit, SearchHitTarget, SymbolChange,
 };
@@ -89,9 +89,9 @@ pub(super) fn walked(hit: &SearchHit) -> Option<(&GraphHop, &[GraphHop])> {
 }
 
 /// The identity of the symbol of `hit`, when its target is a symbol that has one.
-pub(super) fn symbol_id(hit: &SearchHit) -> Option<&SymbolId> {
+pub(super) fn symbol_fqdn(hit: &SearchHit) -> Option<&SymbolFqdn> {
     match split(hit).0 {
-        SearchHitTarget::Symbol { symbol } => symbol.id.as_ref(),
+        SearchHitTarget::Symbol { symbol } => symbol.fqdn.as_ref(),
         _ => None,
     }
 }
@@ -196,7 +196,7 @@ fn symbol_hit(
     let place_label = labels.place().filter(|_| !place.is_empty());
     lines.line(0, &labeled(place_label, facts.as_str()))?;
     match (described.id, view.range) {
-        (Some(id), _) => lines.line(0, &labeled(labels.identity(), &id.0))?,
+        (Some(id), _) => lines.line(0, &labeled(labels.identity(), id.as_str()))?,
         (None, Some(range)) => lines.line(0, &format!("{}..{}", range.start, range.end))?,
         (None, None) => {}
     }
@@ -268,7 +268,7 @@ fn documentation_hit(
     let facts = place_facts(view, &block.place, &Facts::default())?;
     lines.line(0, facts.as_str())?;
     if let Some(symbol) = block.symbol {
-        lines.line(0, &symbol.0)?;
+        lines.line(0, symbol.as_str())?;
     }
     plain_source(lines, view.source)
 }

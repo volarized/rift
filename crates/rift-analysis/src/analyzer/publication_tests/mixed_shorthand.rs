@@ -206,7 +206,7 @@ fn bounded(retained_bytes: u64) -> PackagePublication {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("package owner");
+    let owner = package.namespace().expect("package owner");
     let origin = fixture::origin(&package);
     let language = ShippedLanguage::JavaScript.language();
     let cjs = ProjectPath::new("cjs/index.js").expect("CommonJS source");

@@ -47,7 +47,7 @@ Let's assume we're working with the following example project:
 
 ## Search [#tool-search]
 
-`search` evaluates SPARQL over the facts Rift holds. The request carries `query` and an
+`search` evaluates SPARQL 1.2 over the facts Rift holds. The request carries `query` and an
 optional `language`, whose default is `sparql`:
 
 <ReadExample name="select-symbols" />
@@ -59,8 +59,8 @@ available. An explicit `PREFIX` declaration can name another namespace.
 
 `SELECT` returns typed bindings, `ASK` returns a boolean, and `CONSTRUCT` and `DESCRIBE`
 return triples. The selected variables are the answer's columns. An unbound variable is
-absent from its row. An IRI, blank node, literal with a datatype, and literal with a language
-remain distinct terms.
+absent from its row. An IRI, blank node, literal with a datatype, literal with a language, and
+RDF triple term remain distinct terms.
 
 The example project has no declaration named `load_configs`.
 
@@ -72,7 +72,8 @@ A name is a fact rather than a ranking request:
 
 <ReadExample name="symbol-name" />
 
-Pass the symbol ID returned by search to `symbols` or `facets`. A syntax element relates to
+A symbol's fully qualified name (**FQDN**) is its canonical `rift://symbol/...` address.
+Pass the FQDN returned by search to `symbols` or `facets`. A syntax element relates to
 its symbol through `:of` and can carry a `:range` and `:source`.
 
 ### Full-text search [#search-fulltext]
@@ -124,9 +125,23 @@ is `global` reads this service with no `:scope`.
 
 Global edge queries read facts already collected for the selected package or runtime.
 
+### Package namespaces
+
+A supported manifest that names a package links `rift://namespace/local` to that
+package's namespace. For example, a `pyproject.toml` with `[project]` name
+`utils` links to `rift://namespace/pypi/utils`. Both ends have type `:Namespace`.
+Workspace symbols keep their `local` FQDNs.
+
+```sparql
+SELECT ?package WHERE {
+  <rift://namespace/local> :packageNamespace ?package .
+}
+```
+
 ### Edge provider
 
-Read answers merge edges with the same source, exact kind, target, and physical occurrence.
+Read answers merge edges with the same source, exact kind, target, physical occurrence, and
+selected target revision.
 They omit the [analyses that produced each edge](/docs/developer/protocol/core#edge-provider)
 by default. The edge's `derivation` records how it was established, and optional `producer`
 names an external producer.
@@ -158,6 +173,19 @@ scope remain separate rows. Its enclosing declaration, when available, is a sepa
 <ReadExample name="calls" />
 
 <ReadExample name="transitive-references" />
+
+Use a SPARQL 1.2 annotation to read exact target evidence on a call. This query returns
+calls whose target has multiple facets and whose resolver picked a specific facet.
+
+```sparql
+SELECT ?caller ?target ?unit ?start ?end {
+  ?caller :calls ?target {| :targetFacet [ :unit ?unit ; :start ?start ; :end ?end ] |} .
+}
+```
+
+`:occurrence` names the physical source range of the use. `:targetRevision` names the
+selected package or runtime release when the query's facts contain distinct releases for the
+target namespace. An RDF 1.2 reifier links to its triple term through `rdf:reifies`.
 
 Property paths express fixed depth, alternatives, and closure. SPARQL owns path and
 binding semantics. A fixed two-step path can reach a symbol also reachable in one step.
@@ -199,8 +227,8 @@ set before paging. `ASK` returns a boolean without pagination.
 
 ## Symbols [#tool-symbols]
 
-Pass the symbol ID for `load_config` to `symbols`. `id` takes one ID or a list of them, and the
-answer holds one entry per ID, in request order.
+Pass the symbol FQDN for `load_config` to `symbols`. `fqdn` takes one FQDN or a list of them, and the
+answer holds one entry per FQDN, in request order.
 
 <ReadExample name="local-symbol" />
 
@@ -243,9 +271,9 @@ The local server fills its history store in the background. An incomplete histor
 `complete: false` until the store holds the selected revision.
 
 A package or runtime symbol has no commits in your project, so its `history` names releases
-instead. Rift reads it from the global API: the collected releases of the symbol's owner that
+instead. Rift reads it from the global API: the collected releases of the symbol's namespace that
 introduced, changed, or removed its declaration, newest release first. Each edge names its
-release as a revision such as `rift://revision/cargo/crates.io/demo@1.0.0`:
+release as a revision such as `rift://revision/cargo/demo@1.0.0`:
 
 - `introduced_in_release` - the oldest collected release that declares the symbol
 - `changed_in_release` - the release changed the declaration from the collected release before
@@ -253,7 +281,7 @@ release as a revision such as `rift://revision/cargo/crates.io/demo@1.0.0`:
 - `removed_in_release` - the release no longer declares the symbol the release before it declared
 
 A release history carries no `co_changes` edges. `complete: false` means the history stopped
-before the oldest collected release of the owner.
+before the oldest collected release of the namespace.
 
 <ReadExample name="global-symbol-history" />
 
@@ -262,13 +290,13 @@ later declarations. The server refuses a tree revision once the index serves ano
 
 <span id="symbols-scope" />
 
-A named local identity such as `rift://symbol/local@sdk/rust/docs_sdk#load_config` selects an
+A named local identity such as `rift://symbol/local@sdk/~/rust/docs_sdk#load_config` selects an
 extra project accepted by the connection.
 
 A package or runtime identity names a symbol across releases. Use
-`:registry "npmjs.org"` inside `SERVICE :search` to select that registry. Pass the reported
-`id` and `revision` to `symbols`, or pass `id` and `registry` to select the package's
-defining registry.
+`:registry "npmjs.org"` inside `SERVICE :search` to select that registry. To read a
+package result with `symbols`, pass its reported `fqdn`, `registry` and `revision`.
+For a runtime result, pass its `fqdn` and `revision`.
 
 <ReadExample name="global-symbol-documentation" />
 
@@ -285,18 +313,18 @@ at the same revision:
 
 <ReadExample name="multi-declaration-next" />
 
-For a package or runtime symbol, `revision` can only name a release of the symbol's owner. Released source units remain physical addresses separate from
-logical symbol identities.
+For a package or runtime symbol, `revision` can only name a release of the symbol's namespace. Released source units remain physical addresses separate from
+logical symbol FQDNs.
 
 <ReadExample name="missing-symbol" />
 
-A malformed symbol ID fails validation before lookup.
+A malformed symbol FQDN fails validation before lookup.
 
 <ReadExample name="malformed-symbol" />
 
-An unavailable entry carries the requested `id` and a typed `reason`. When a server reads several
-IDs, a failed global request gives each affected ID the reason `read_failed`. The server refuses
-the request when a project read fails. It also refuses a request for one ID when its global read
+An unavailable entry carries the requested `fqdn` and a typed `reason`. When a server reads several
+FQDNs, a failed global request gives each affected FQDN the reason `read_failed`. The server refuses
+the request when a project read fails. It also refuses a request for one FQDN when its global read
 fails.
 
 For a list spanning several projects, the proxy keeps the entries from projects that answer.
@@ -306,9 +334,11 @@ Each symbol from a project that refuses its read carries the reason `read_failed
 
 ## Facets [#tool-facets]
 
-Pass a symbol ID from `search` or `symbols` to `facets`, or a list of them, when you need a
-declaration's byte range and edges. A successful answer holds one entry per symbol, in request
-order. Each unavailable entry carries its `symbol` and a typed `reason`.
+Pass a symbol FQDN from `search` or `symbols` as `fqdn` to `facets`, or a list of them, to read
+the symbol's facets and edges. The `span` of each facet gives its source unit and byte range
+at the answer's `revision`. Facets are ordered by unit, start byte and end byte. A successful
+answer holds one entry per symbol, in request order. Each unavailable entry carries its `fqdn`
+and a typed `reason`.
 
 When a server reads several symbols, a failed global request gives each affected symbol the
 reason `read_failed`. The server uses the same reason for a project symbol with no declaration.
@@ -318,23 +348,27 @@ and that read fails. The proxy handles lists spanning projects as it does for
 
 <ReadExample name="symbol-facets" />
 
-Use the JSON response for syntax elements within a declaration.
+Use the JSON response for syntax elements within a facet. Each syntax element names its facet
+by span and gives its preorder `index` within that facet.
 
 For a package or runtime symbol, Rift reads the global API at the release `revision`
-names, or at the version the project's dependencies pin when the request names none.
+names. If the request omits it, Rift uses the version the project's dependencies pin
+when there is one. A package read selects its configured registry unless the request
+supplies `registry`. The answer reports the selected package `origin` beside `revision`.
 The declaration's `source.span.unit` names its source unit, such as
-`rift://source/cargo/crates.io/itoa/src/lib.rs`.
+`rift://source/cargo/itoa/~/src/lib.rs`.
 
-Send `page` with the same symbol and revision to read later declarations.
+Send `page` with the same symbol, revision and registry selection to read later
+declarations.
 
 <McpTool name="facets" />
 
 ## Edges [#tool-edges]
 
-`edges` reads the known edges of a symbol and reports the `revision` it read. Pass the symbol ID
+`edges` reads the known edges of a symbol and reports the `revision` it read. Pass the symbol FQDN
 for `load_config`. The answer groups its edges under `in:` and `out:`, and each edge names its
-`kind` and the symbol at its other end. `id` takes one ID or a list of them, and the answer holds
-one entry per ID, in request order. Each entry carries an `outcome`: `found` with the edges,
+`kind` and the symbol at its other end. `fqdn` takes one FQDN or a list of them, and the answer holds
+one entry per FQDN, in request order. Each entry carries an `outcome`: `found` with the edges,
 `missing` when the revision proved the symbol absent, or `unavailable` with a typed `reason`.
 
 <ReadExample name="local-edges" />
@@ -347,7 +381,7 @@ Use [`search`](#tool-search) for walks over several edges.
 
 `flows` reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
 lead from one to the other, shortest first, each listing its steps in call order. Both symbols
-belong to one owner, and `max_results` bounds the flows returned, from 1 to 32.
+belong to one namespace, and `max_results` bounds the flows returned, from 1 to 32.
 
 A git `revision` reads the flows from stored call edges.
 
@@ -392,7 +426,7 @@ As the agents edit the codebase, rift watches the project files and updates the 
 when they change, so the next read can use the new code.
 
 `search` also reaches collected package and runtime facts. `symbols` reads the exact
-owner named in its canonical identity. Edits to project source update
+namespace named in its FQDN. Edits to project source update
 the local index. See [Index](/docs/developer/architecture#index) for local updates and
 [package scope](#symbols-scope) for dependency reads.
 
@@ -420,7 +454,7 @@ project code by adding `revision` to either tool. For example, this reads the fu
 
 ```json
 {
-  "id": "rift://symbol/local/rust/example_project/config#load_config",
+  "fqdn": "rift://symbol/local/~/rust/example_project/config#load_config",
   "revision": "rift://revision/git/main"
 }
 ```

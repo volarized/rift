@@ -270,7 +270,7 @@ Embedding model downloads stay disabled for corpus runs, so repository checks me
 
 The Next.js churn case writes a probe declaration every two seconds while `search` and `facets`,
 by the probe's symbol, read it. It runs at least 50 calls across those reads and requires at least two writes
-during pending reads. Every call must return the same symbol identity, a complete written source
+during pending reads. Every call must return the same symbol FQDN, a complete written source
 revision, and its matching byte range. When a read serves an older revision, the check looks for
 the corresponding `stale_index` diagnostic in the server logs.
 

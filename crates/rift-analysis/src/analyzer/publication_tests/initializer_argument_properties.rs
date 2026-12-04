@@ -13,7 +13,7 @@ fn collect(worker: &str, edge_limit: usize) -> PackageAnalysis {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("package owner");
+    let owner = package.namespace().expect("package owner");
     let origin = fixture::origin(&package);
     let language = ShippedLanguage::JavaScript.language();
     let entry = ProjectPath::new("index.mjs").expect("entry path");
@@ -74,7 +74,7 @@ fn assigned_immediate_javascript_initializers_keep_separate_call_array_propertie
                 })
                 .expect("exact physical property");
             assert!(graph.objects.iter().any(|object| {
-                object.id.as_ref() == Some(&row.symbol)
+                object.fqdn.as_ref() == Some(&row.symbol)
                     && object.container.as_ref() == Some(&owner.symbol)
             }));
             distinct.push(&row.symbol);

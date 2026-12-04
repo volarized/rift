@@ -12,7 +12,7 @@ fn analysis(javascript: &str, captured_metadata: bool) -> PackageAnalysis {
         name: "prettier".to_owned(),
         version: "3.8.5".to_owned(),
     };
-    let owner = package.owner().expect("defining package owner");
+    let owner = package.namespace().expect("defining package owner");
     let origin = ContributionOrigin::new(
         Some(rift_core::SourceLocation::Dependency { package }),
         rift_core::SourceKind::Authored,
@@ -48,30 +48,30 @@ fn analysis(javascript: &str, captured_metadata: bool) -> PackageAnalysis {
     PackageAnalyzer::analyze(input, 1).expect("normalized entry declarations")
 }
 
-fn identity(owner: &SymbolOwner, names: &[&str]) -> SymbolId {
-    let identity = rift_protocol::identity::SymbolIdentity::new(
+fn identity(owner: &SymbolNamespace, names: &[&str]) -> SymbolFqdn {
+    let identity = rift_protocol::identity::SymbolFqdn::new(
         owner.clone(),
-        Language::from_identity_segment("javascript").expect("language"),
-        rift_protocol::identity::SymbolPath::module_specifier(
+        &Language::from_identity_segment("javascript").expect("language"),
+        &rift_protocol::identity::SymbolPath::module_specifier(
             names.first().expect("fixture module"),
             names[1..].iter().map(|name| (*name).to_owned()).collect(),
         ),
     )
     .expect("logical defining identity");
-    SymbolId::parse(&identity.wire_identity()).expect("canonical wire identity")
+    SymbolFqdn::parse(identity.as_str()).expect("canonical wire identity")
 }
 
 #[test]
 fn explicit_alias_keeps_defining_object_and_original_export_span() {
     let analysis = analysis(JAVASCRIPT, true);
     let publication = analysis.publication();
-    let definition = identity(&publication.owner, &["prettier", "format2"]);
-    let alias = identity(&publication.owner, &["prettier", "format"]);
-    let nested = identity(&publication.owner, &["prettier", "SemVer", "format"]);
+    let definition = identity(&publication.namespace, &["prettier", "format2"]);
+    let alias = identity(&publication.namespace, &["prettier", "format"]);
+    let nested = identity(&publication.namespace, &["prettier", "SemVer", "format"]);
     let object = publication
         .objects
         .iter()
-        .find(|object| object.id.as_ref() == Some(&definition))
+        .find(|object| object.fqdn.as_ref() == Some(&definition))
         .expect("defining formatter object");
     assert_eq!(object.name, "format2");
     assert_eq!(object.language.name, "javascript");
@@ -80,7 +80,7 @@ fn explicit_alias_keeps_defining_object_and_original_export_span() {
         publication
             .objects
             .iter()
-            .filter(|object| object.id.as_ref() == Some(&definition))
+            .filter(|object| object.fqdn.as_ref() == Some(&definition))
             .count(),
         1
     );
@@ -88,7 +88,7 @@ fn explicit_alias_keeps_defining_object_and_original_export_span() {
         publication
             .objects
             .iter()
-            .any(|object| object.id.as_ref() == Some(&nested))
+            .any(|object| object.fqdn.as_ref() == Some(&nested))
     );
     let bindings = publication
         .declarations
@@ -164,7 +164,12 @@ fn missing_entry_contract_keeps_both_physical_languages_unresolved() {
             .iter()
             .any(|object| object.name == "format")
     );
-    assert!(publication.objects.iter().all(|object| object.id.is_none()));
+    assert!(
+        publication
+            .objects
+            .iter()
+            .all(|object| object.fqdn.is_none())
+    );
     assert!(publication.declarations.is_empty());
     assert!(publication.edges.is_empty());
     assert!(
@@ -183,19 +188,19 @@ fn alias_collision_retains_definitions_without_arbitrary_target() {
         true,
     );
     let publication = analysis.publication();
-    let lexical = identity(&publication.owner, &["prettier", "format"]);
-    let other = identity(&publication.owner, &["prettier", "format2"]);
+    let lexical = identity(&publication.namespace, &["prettier", "format"]);
+    let other = identity(&publication.namespace, &["prettier", "format2"]);
     assert!(
         publication
             .objects
             .iter()
-            .any(|object| object.id.as_ref() == Some(&lexical))
+            .any(|object| object.fqdn.as_ref() == Some(&lexical))
     );
     assert!(
         publication
             .objects
             .iter()
-            .any(|object| object.id.as_ref() == Some(&other))
+            .any(|object| object.fqdn.as_ref() == Some(&other))
     );
     assert!(
         !publication
@@ -215,8 +220,8 @@ fn alias_collision_retains_definitions_without_arbitrary_target() {
 fn public_alias_keeps_original_export_binding_and_incoming_target() {
     let analysis = analysis(JAVASCRIPT, true);
     let publication = analysis.publication();
-    let definition = identity(&publication.owner, &["prettier", "format2"]);
-    let alias = identity(&publication.owner, &["prettier", "format"]);
+    let definition = identity(&publication.namespace, &["prettier", "format2"]);
+    let alias = identity(&publication.namespace, &["prettier", "format"]);
     let edge = publication
         .edges
         .iter()
@@ -273,7 +278,7 @@ fn public_alias_keeps_original_export_binding_and_incoming_target() {
     let alias_object = publication
         .objects
         .iter()
-        .find(|object| object.id.as_ref() == Some(&alias))
+        .find(|object| object.fqdn.as_ref() == Some(&alias))
         .expect("established alias object");
     assert!(
         alias_object

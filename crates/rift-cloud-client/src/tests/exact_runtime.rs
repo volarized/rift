@@ -1,14 +1,14 @@
 use super::{OperationFixture, StatusCode, assert_registered_field, operation_client};
 use rift_protocol::{
-    read::{FacetsParams, SymbolId},
+    read::{FacetsParams, SymbolFqdn},
     revision::Revision,
     symbol_read::ExactSymbolParams,
 };
 use serde_json::{Value, json};
 
-const ID: &str = "rift://symbol/stdlib/cpython/python/json/dumps";
+const ID: &str = "rift://symbol/stdlib/cpython/~/python/json/dumps";
 const RELEASE: &str = "rift://revision/stdlib/cpython@3.13.0";
-const IMPLEMENTATION: &str = "rift://source/stdlib/cpython/json/__init__.py";
+const IMPLEMENTATION: &str = "rift://source/stdlib/cpython/~/json/__init__.py";
 const STUB: &str = "rift://source/external/typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";
 const OTHER_RESOLVER: &str = "rift://source/project/typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";
 const UNPINNED: &str = "rift://source/external/typeshed-main/stdlib/json/__init__.pyi";
@@ -29,32 +29,44 @@ fn symbol_response() -> Value {
     let external = json!({"location":"external", "source_kind":"authored"});
     json!({
         "outcome":"found", "revision":RELEASE, "pagination":{"page":1,"pages":1,"max_results":10,"total":2},
-        "symbol":{"id":ID,"name":"dumps","kind":"function","language":"python","origin":runtime},
-        "declarations":[declaration(&runtime, IMPLEMENTATION), declaration(&external, STUB)],
+        "symbol":{"fqdn":ID,"name":"dumps","kind":"function","language":"python","origin":runtime},
+        "declarations":[declaration(&external, STUB), declaration(&runtime, IMPLEMENTATION)],
     })
 }
 
 #[tokio::test]
 async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
-    let request: ExactSymbolParams =
-        serde_json::from_value(json!({"id":ID,"revision":RELEASE})).expect("exact runtime request");
+    let request: ExactSymbolParams = serde_json::from_value(json!({"fqdn":ID,"revision":RELEASE}))
+        .expect("exact runtime request");
     let expected = symbol_response();
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(expected.clone())).await;
     let answer = client.symbol(&request).await.expect("paired declarations");
     assert_eq!(serde_json::to_value(answer).expect("answer"), expected);
 
+    let mut reversed = expected.clone();
+    reversed["declarations"]
+        .as_array_mut()
+        .expect("fixture facets")
+        .reverse();
+    let (_server, client) = operation_client(OperationFixture::ExactSymbol(reversed)).await;
+    let error = client
+        .symbol(&request)
+        .await
+        .expect_err("reversed facet order");
+    assert_registered_field(&error, "rift.client.response_invalid", "body");
+
     for (field, value) in [
-        ("/declarations/1/unit", json!(OTHER_RESOLVER)),
-        ("/declarations/1/unit", json!(UNPINNED)),
-        ("/declarations/1/unit", json!(OTHER_PATH)),
+        ("/declarations/0/unit", json!(OTHER_RESOLVER)),
+        ("/declarations/0/unit", json!(UNPINNED)),
+        ("/declarations/0/unit", json!(OTHER_PATH)),
         (
-            "/declarations/1/origin",
+            "/declarations/0/origin",
             expected["symbol"]["origin"].clone(),
         ),
         ("/revision", json!("rift://revision/stdlib/cpython@3.12.0")),
         (
-            "/symbol/id",
-            json!("rift://symbol/stdlib/pypy/python/json/dumps"),
+            "/symbol/fqdn",
+            json!("rift://symbol/stdlib/pypy/~/python/json/dumps"),
         ),
     ] {
         let mut invalid = expected.clone();
@@ -64,17 +76,17 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
         assert_registered_field(&error, "rift.client.response_invalid", "body");
     }
 
-    let other_id = "rift://symbol/stdlib/pypy/python/json/dumps";
+    let other_id = "rift://symbol/stdlib/pypy/~/python/json/dumps";
     let other_release = "rift://revision/stdlib/pypy@3.13.0";
     let other_request: ExactSymbolParams =
-        serde_json::from_value(json!({"id":other_id,"revision":other_release}))
+        serde_json::from_value(json!({"fqdn":other_id,"revision":other_release}))
             .expect("different runtime request");
     let mut other = expected;
     other["revision"] = json!(other_release);
-    other["symbol"]["id"] = json!(other_id);
+    other["symbol"]["fqdn"] = json!(other_id);
     other["symbol"]["origin"]["runtime"]["runtime"] = json!("pypy");
-    other["declarations"][0]["origin"] = other["symbol"]["origin"].clone();
-    other["declarations"][0]["unit"] = json!("rift://source/stdlib/pypy/json/__init__.py");
+    other["declarations"][1]["origin"] = other["symbol"]["origin"].clone();
+    other["declarations"][1]["unit"] = json!("rift://source/stdlib/pypy/~/json/__init__.py");
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(other)).await;
     let error = client
         .symbol(&other_request)
@@ -84,10 +96,11 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
 }
 
 fn syntax_element_response(unit: &str) -> Value {
-    json!({"symbol":ID,"revision":RELEASE,"declarations":[{
-        "declaration":1,"kind":"identifier","range":{"start":0,"end":5},
-        "source":{"span":{"unit":unit,"range":{"start":0,"end":5}},"text":"dumps"},
-        "syntax":[{"declaration":1,"index":0,"unit":unit,"kind":"identifier","language":"python",
+    let span = json!({"unit": unit, "range": {"start": 0, "end": 5}});
+    json!({"fqdn":ID,"revision":RELEASE,"declarations":[{
+        "span":span,"kind":"identifier",
+        "source":{"span":span,"text":"dumps"},
+        "syntax":[{"facet":span,"index":0,"unit":unit,"kind":"identifier","language":"python",
         "range":{"start":0,"end":5},"source":"dumps"}]
     }]})
 }
@@ -97,7 +110,7 @@ async fn runtime_syntax_element_continuation_accepts_the_pinned_typeshed_stub() 
     let request = FacetsParams {
         revision: Some(Revision::parse(RELEASE).expect("exact runtime revision")),
         page: 1,
-        ..FacetsParams::of(SymbolId(ID.to_owned()))
+        ..FacetsParams::of(SymbolFqdn::parse(ID).expect("canonical symbol FQDN"))
     };
     let (_server, client) = operation_client(OperationFixture::Facets(
         syntax_element_response(STUB),
@@ -118,7 +131,7 @@ async fn runtime_syntax_element_continuation_accepts_the_pinned_typeshed_stub() 
         ("/declarations/0/syntax/0/language", json!("rust")),
         (
             "/declarations/0/syntax/0/unit",
-            json!("rift://source/stdlib/pypy/json/__init__.py"),
+            json!("rift://source/stdlib/pypy/~/json/__init__.py"),
         ),
         ("/revision", json!("rift://revision/stdlib/cpython@3.12.0")),
     ] {
