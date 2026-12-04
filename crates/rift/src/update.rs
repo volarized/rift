@@ -774,7 +774,9 @@ fn extract_member(
     seen[position] = true;
     let bytes_max = member_bytes_max(position);
     if size == 0 || size > bytes_max {
-        return errors::cli::update_archive_contents_invalid().fail();
+        return errors::cli::update_archive_member_too_large()
+            .bytes_max(bytes_max)
+            .fail();
     }
     if position == 0 {
         let mut output = fs::File::create(candidate).map_err(|source| {
@@ -1490,6 +1492,34 @@ mod tests {
     }
 
     #[test]
+    fn archive_header_reports_the_member_size_bound_before_extraction() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let candidate = directory.path().join("candidate");
+        let expected = [
+            "rift".to_owned(),
+            "README.md".to_owned(),
+            "LICENSE.md".to_owned(),
+        ];
+        for size in [0, super::RELEASE_BINARY_BYTES_MAX + 1] {
+            let error = super::extract_member(
+                &mut std::io::empty(),
+                std::path::Path::new(&expected[0]),
+                size,
+                &expected,
+                &mut [false; super::RELEASE_ARCHIVE_MEMBER_COUNT],
+                &candidate,
+            )
+            .expect_err("member size must be refused");
+            assert_eq!(
+                error.slug(),
+                errors::cli::update_archive_member_too_large::SLUG
+            );
+            assert!(!candidate.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn checksum_requires_one_matching_entry() -> TestResult {
         use sha2::{Digest as _, Sha256};
 
@@ -1610,23 +1640,23 @@ mod tests {
         duplicated[1] = complete[0].clone();
         let mut empty_binary = complete.clone();
         empty_binary[0].1 = Vec::new();
-        for entries in [
-            extra,
-            renamed,
-            duplicated,
-            empty_binary,
-            complete[..2].to_vec(),
+        let contents = errors::cli::update_archive_contents_invalid::SLUG;
+        for (entries, slug) in [
+            (extra, contents),
+            (renamed, contents),
+            (duplicated, contents),
+            (
+                empty_binary,
+                errors::cli::update_archive_member_too_large::SLUG,
+            ),
+            (complete[..2].to_vec(), contents),
         ] {
             let directory = tempfile::tempdir()?;
             let archive_path = directory.path().join(&artifact.archive_name);
             write_tar_gz(&archive_path, &entries)?;
             let error = super::extract_candidate(&archive_path, directory.path(), &artifact)
                 .expect_err("off-surface archive must fail");
-            assert!(
-                error
-                    .to_string()
-                    .contains("release archive contents are invalid")
-            );
+            assert_eq!(error.slug(), slug, "{error}");
         }
         Ok(())
     }

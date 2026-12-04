@@ -16,7 +16,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.0.108"
+version = "0.0.109"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -119,7 +119,7 @@ percent-encoding = "2.3.1"
 pep440_rs = { version = "0.7.3", default-features = false }
 # `traced!` opens the span of an awaited operation on its first poll through a
 # pinned state machine; tokio already locks this version.
-pin-project-lite = "0.2.17"
+pin-project-lite = "0.2.19"
 rawzip = { version = "0.5.2", default-features = false, features = ["std"] }
 rapidfuzz = { version = "=0.5.0", default-features = false }
 rayon = "1.11.0"
@@ -235,6 +235,10 @@ missing_errors_doc = "warn"
 missing_panics_doc = "warn"
 must_use_candidate = "warn"
 
+[profile.release.package.rift]
+# Published binaries must fit the member bound enforced by installed updaters.
+strip = "symbols"
+
 [profile.test]
 debug = "line-tables-only"
 
@@ -244,6 +248,9 @@ inherits = "release"
 debug = "line-tables-only"
 debug-assertions = true
 overflow-checks = true
+
+[profile.corpus.package.rift]
+strip = "none"
 
 # Every capture digests each workspace file's bytes (`rift-core/src/digest.rs`), and a
 # test fixture or a corpus holds thousands of them; sha2 at opt-level 0 hashes several

@@ -28,6 +28,10 @@ WINDOWS_TARGETS: Final = frozenset(
 )
 SOURCE_DATE_EPOCH: Final = 0
 ZIP_DATE: Final = (1980, 1, 1, 0, 0, 0)
+# The v0.0.83 updater applies these limits before the new binary can run.
+UPDATE_ARCHIVE_BYTES_MAX: Final = 128 * 1024 * 1024
+UPDATE_BINARY_BYTES_MAX: Final = 128 * 1024 * 1024
+UPDATE_DOCUMENT_BYTES_MAX: Final = 4 * 1024 * 1024
 
 
 def release_version(tag: str) -> str:
@@ -121,6 +125,20 @@ def zip_info(name: str, mode: int) -> zipfile.ZipInfo:
     return info
 
 
+def read_member(path: Path, bytes_max: int) -> bytes:
+    """Read a nonempty member within the installed updater's bound."""
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if not 0 < size <= bytes_max:
+            raise ValueError(
+                f"release member {path} is {size} bytes, expected 1 to {bytes_max}"
+            )
+        data = stream.read(bytes_max + 1)
+    if not 0 < len(data) <= bytes_max:
+        raise ValueError(f"release member {path} changed size during packaging")
+    return data
+
+
 def package_release(
     repository: Path,
     tag: str,
@@ -137,9 +155,21 @@ def package_release(
 
     root = name.removesuffix(".zip").removesuffix(".tar.gz")
     members = (
-        (f"{root}/{binary_name(target)}", binary.read_bytes(), 0o755),
-        (f"{root}/README.md", (repository / "README.md").read_bytes(), 0o644),
-        (f"{root}/LICENSE.md", (repository / "LICENSE.md").read_bytes(), 0o644),
+        (
+            f"{root}/{binary_name(target)}",
+            read_member(binary, UPDATE_BINARY_BYTES_MAX),
+            0o755,
+        ),
+        (
+            f"{root}/README.md",
+            read_member(repository / "README.md", UPDATE_DOCUMENT_BYTES_MAX),
+            0o644,
+        ),
+        (
+            f"{root}/LICENSE.md",
+            read_member(repository / "LICENSE.md", UPDATE_DOCUMENT_BYTES_MAX),
+            0o644,
+        ),
     )
 
     output.mkdir(parents=True, exist_ok=True)
@@ -159,6 +189,12 @@ def package_release(
         ):
             for member_name, data, mode in members:
                 add_bytes(archive, member_name, data, mode)
+    size = temporary.stat().st_size
+    if size > UPDATE_ARCHIVE_BYTES_MAX:
+        temporary.unlink()
+        raise ValueError(
+            f"release archive {name} is {size} bytes, exceeds {UPDATE_ARCHIVE_BYTES_MAX}"
+        )
     temporary.replace(destination)
     return destination
 
