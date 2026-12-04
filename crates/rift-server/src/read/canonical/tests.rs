@@ -56,7 +56,7 @@ fn fixture(
         )
         .expect("canonical symbol FQDN")
     } else {
-        rift_protocol::read::SymbolFqdn::parse("rift://symbol/local/javascript/beacon/open")
+        rift_protocol::read::SymbolFqdn::parse("rift://symbol/local/~/javascript/beacon/open")
             .expect("valid exact identity")
     };
     (directory, reads, id)

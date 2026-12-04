@@ -101,6 +101,8 @@ impl SemanticInventory {
             let subject = &pattern.subject;
             let name = predicate.as_str().strip_prefix(VOCABULARY_NAMESPACE);
             match name {
+                Some("packageNamespace") => {}
+                None if class(pattern) == Some("Namespace") => {}
                 Some("name" | "revision") => self.symbols = true,
                 Some("provider" | "from" | "to" | "kinds" | "derivation")
                     if edge(patterns, subject) =>
@@ -166,6 +168,7 @@ impl SemanticInventory {
             match path {
                 PropertyPathExpression::Link(predicate) => {
                     match predicate.as_str().strip_prefix(VOCABULARY_NAMESPACE) {
+                        Some("packageNamespace") => {}
                         Some("calls") => self.adjacency.calls = true,
                         Some("references") => self.adjacency.references = true,
                         Some("hasType") => {

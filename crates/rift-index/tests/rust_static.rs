@@ -198,7 +198,7 @@ fn test_rust_reexport_and_implementation_of_one_type_are_two_symbols() {
                 .map(|key| {
                     let symbol = key.reference().symbol().as_str();
                     symbol
-                        .strip_prefix("rift://symbol/rust/src/")
+                        .strip_prefix("rift://declaration/rust/src/")
                         .unwrap_or(symbol)
                         .to_owned()
                 })
@@ -271,7 +271,7 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
             ("task#Task/size", "field_declaration", 2),
         ] {
             let id = rift_protocol::identity::SymbolFqdn::parse(&format!(
-                "rift://symbol/local/rust/fixture/{name}"
+                "rift://symbol/local/~/rust/fixture/{name}"
             ))
             .expect("identity");
             let object = view
@@ -1674,11 +1674,11 @@ fn test_rust_trait_path_calls_select_the_argument_implementation() {
     for (from, spelled) in [
         (
             "#Reader/pointer",
-            "rift://symbol/stdlib/rust/rust/std/fmt#Pointer/fmt",
+            "rift://symbol/stdlib/rust/~/rust/std/fmt#Pointer/fmt",
         ),
         (
             "#Reader/unknown",
-            "rift://symbol/stdlib/rust/rust/std/fmt#Display/fmt",
+            "rift://symbol/stdlib/rust/~/rust/std/fmt#Display/fmt",
         ),
     ] {
         let calls = index

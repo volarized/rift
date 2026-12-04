@@ -128,7 +128,7 @@ mod tests {
             let unit = SourceUnitId::for_project(&path).expect("unit");
             (
                 NormalizedTarget::Symbol(
-                    SymbolFqdn::parse("rift://symbol/local/javascript/fixture").expect("symbol"),
+                    SymbolFqdn::parse("rift://symbol/local/~/javascript/fixture").expect("symbol"),
                 ),
                 DeclarationBinding::new(unit, SourceRange::new(0, 1).expect("range")),
             )

@@ -624,7 +624,7 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
             .expect("captured semantics");
         let assembled = built
             .semantics
-            .assembled("rift://symbol/rust/src/lib.rs/start")
+            .assembled("rift://declaration/rust/src/lib.rs/start")
             .expect("retained declaration");
         let expected = SymbolFqdn::new(
             owner.clone(),
@@ -644,7 +644,7 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
         assert_eq!(assembled.facts().expect("retained facts").name(), "start");
         if let Some(previous) = &captured {
             let held = previous
-                .assembled("rift://symbol/rust/src/lib.rs/start")
+                .assembled("rift://declaration/rust/src/lib.rs/start")
                 .expect("historical declaration");
             assert_eq!(
                 held.identity().expect("historical proof").as_str(),
@@ -687,7 +687,7 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
                 .expect("current namespace");
         let assembled = built
             .semantics
-            .assembled("rift://symbol/rust/src/lib.rs/start")
+            .assembled("rift://declaration/rust/src/lib.rs/start")
             .expect("declaration");
         let logical = SymbolFqdn::parse(assembled.identity().expect("canonical identity").as_str())
             .expect("shared codec");
@@ -727,14 +727,14 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
         .expect("unresolved current declaration");
         let unknown = unknown
             .semantics
-            .assembled("rift://symbol/rust/src/lib.rs/start")
+            .assembled("rift://declaration/rust/src/lib.rs/start")
             .expect("retained facts");
         assert!(unknown.identity().is_none());
         assert_eq!(unknown.facts().expect("physical facts").name(), "start");
         assert!(
             built
                 .semantics
-                .assembled("rift://symbol/rust/src/lib.rs/start")
+                .assembled("rift://declaration/rust/src/lib.rs/start")
                 .expect("immutable previous declaration")
                 .identity()
                 .is_some()

@@ -701,7 +701,7 @@ fn test_typescript_declared_interface_calls_survive_unrelated_member_writes() {
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/local/typescript/@file/main.ts#Task/run"]
+        ["rift://symbol/local/~/typescript/@file/main.ts#Task/run"]
     );
 }
 
@@ -712,9 +712,9 @@ fn test_typescript_overloaded_methods_keep_one_logical_call_target() {
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
         [
-            "rift://symbol/local/typescript/@file/main.ts#Task/run",
-            "rift://symbol/local/typescript/@file/main.ts#Worker",
-            "rift://symbol/local/typescript/@file/main.ts#Worker/run"
+            "rift://symbol/local/~/typescript/@file/main.ts#Task/run",
+            "rift://symbol/local/~/typescript/@file/main.ts#Worker",
+            "rift://symbol/local/~/typescript/@file/main.ts#Worker/run"
         ]
     );
 }
@@ -725,7 +725,7 @@ fn test_typescript_duplicate_method_implementations_remain_unresolved() {
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/local/typescript/@file/main.ts#Task"]
+        ["rift://symbol/local/~/typescript/@file/main.ts#Task"]
     );
 }
 
@@ -736,7 +736,7 @@ fn test_typescript_deferred_calls_resolve_later_lexical_bindings() {
     let resolved = calls(&result, "main.ts").map(target).collect::<Vec<_>>();
     assert_eq!(
         resolved,
-        ["rift://symbol/local/typescript/@file/main.ts#Tasks/leaf"]
+        ["rift://symbol/local/~/typescript/@file/main.ts#Tasks/leaf"]
     );
 }
 
@@ -750,7 +750,7 @@ fn test_typescript_deferred_callbacks_keep_immediate_shadowing() {
         .collect::<Vec<_>>();
     assert_eq!(
         resolved,
-        ["rift://symbol/local/typescript/@file/main.ts#root/leaf"]
+        ["rift://symbol/local/~/typescript/@file/main.ts#root/leaf"]
     );
 }
 
@@ -823,7 +823,7 @@ fn test_typescript_declared_receiver_types_resolve_imported_members() {
     let resolved = calls(&result, "main.ts").map(target).collect::<Vec<_>>();
     assert_eq!(
         resolved,
-        ["rift://symbol/local/typescript/@file/types.ts#Box/leaf"]
+        ["rift://symbol/local/~/typescript/@file/types.ts#Box/leaf"]
     );
     assert_eq!(
         result
@@ -880,7 +880,7 @@ fn test_python_property_returns_resolve_instance_members_and_aliases() {
     let source = "class Item:\n    def read(self): pass\nclass Owner:\n    @property\n    def item(self) -> Item: return Item()\n    def use(self): return self.item.read()\nclass Child(Owner):\n    def use(self): return self.item.read()\ndef typed(owner: Owner):\n    owner.item.read()\n    alias = owner.item\n    alias.read()\ndef constructed(): return Owner().item.read()\n";
     let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
     let reads = calls(&result, "main.py")
-        .filter(|edge| target(edge) == "rift://symbol/local/python/main#Item/read")
+        .filter(|edge| target(edge) == "rift://symbol/local/~/python/main#Item/read")
         .map(|edge| {
             (
                 source_of(edge, source),
@@ -893,17 +893,20 @@ fn test_python_property_returns_resolve_instance_members_and_aliases() {
         [
             (
                 "self.item.read()",
-                "rift://symbol/local/python/main#Owner/use"
+                "rift://symbol/local/~/python/main#Owner/use"
             ),
             (
                 "self.item.read()",
-                "rift://symbol/local/python/main#Child/use"
+                "rift://symbol/local/~/python/main#Child/use"
             ),
-            ("owner.item.read()", "rift://symbol/local/python/main#typed"),
-            ("alias.read()", "rift://symbol/local/python/main#typed"),
+            (
+                "owner.item.read()",
+                "rift://symbol/local/~/python/main#typed"
+            ),
+            ("alias.read()", "rift://symbol/local/~/python/main#typed"),
             (
                 "Owner().item.read()",
-                "rift://symbol/local/python/main#constructed"
+                "rift://symbol/local/~/python/main#constructed"
             ),
         ],
         "{result:?}"
@@ -913,7 +916,7 @@ fn test_python_property_returns_resolve_instance_members_and_aliases() {
             edge.role == ReferenceRole::Read
                 && edge.edge_kind.is_none()
                 && source_of(edge, source) == "self.item"
-                && target(edge) == "rift://symbol/local/python/main#Owner/item"
+                && target(edge) == "rift://symbol/local/~/python/main#Owner/item"
         }),
         "{result:?}"
     );
@@ -921,7 +924,7 @@ fn test_python_property_returns_resolve_instance_members_and_aliases() {
         result.occurrences.iter().any(|edge| {
             edge.role == ReferenceRole::Type
                 && source_of(edge, source) == "Item"
-                && target(edge) == "rift://symbol/local/python/main#Item"
+                && target(edge) == "rift://symbol/local/~/python/main#Item"
         }),
         "{result:?}"
     );
@@ -934,7 +937,7 @@ fn test_python_property_returns_refuse_shadowing_in_decorated_classes() {
     let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
     assert!(
         calls(&result, "main.py")
-            .all(|edge| target(edge) != "rift://symbol/local/python/main#Item/read"),
+            .all(|edge| target(edge) != "rift://symbol/local/~/python/main#Item/read"),
         "{result:?}"
     );
 }
@@ -958,7 +961,7 @@ fn test_python_property_returns_follow_imported_receiver_annotations() {
     );
     assert_eq!(
         calls(&result, "main.py").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/local/python/models#Item/read"],
+        ["rift://symbol/local/~/python/models#Item/read"],
         "{result:?}"
     );
 }
@@ -983,7 +986,7 @@ fn test_python_property_returns_refuse_descriptors_shadowing_and_ambiguity() {
         let result = resolution("python", &[("main.py", &source)], &[], WORK_MAX);
         assert!(
             calls(&result, "main.py")
-                .all(|edge| { target(edge) != "rift://symbol/local/python/main#Item/read" }),
+                .all(|edge| { target(edge) != "rift://symbol/local/~/python/main#Item/read" }),
             "{source}\n{result:?}"
         );
         assert!(!result.exhausted);
@@ -1011,13 +1014,13 @@ fn test_python_wildcard_imports_keep_modules_without_resolving_exports() {
     assert_eq!(source_of(imports[0], source), "*");
     assert_eq!(source_of(imports[1], source), ".leaf");
     for import in imports {
-        assert_eq!(target(import), "rift://symbol/local/python/pkg/leaf");
+        assert_eq!(target(import), "rift://symbol/local/~/python/pkg/leaf");
         assert_eq!(
             import
                 .edge_from
                 .as_ref()
                 .map(rift_protocol::identity::SymbolFqdn::as_str),
-            Some("rift://symbol/local/python/pkg")
+            Some("rift://symbol/local/~/python/pkg")
         );
     }
     assert_eq!(calls(&result, "pkg/__init__.py").count(), 0);
@@ -1124,7 +1127,7 @@ fn test_typescript_callable_initializers_keep_the_outer_caller() {
     let calls = calls(&result, "main.ts").collect::<Vec<_>>();
     assert_eq!(calls.len(), 2);
     assert!(calls.iter().all(|call| call.edge_from.as_ref().is_some_and(
-        |source| source.as_str() == "rift://symbol/local/typescript/@file/main.ts#root"
+        |source| source.as_str() == "rift://symbol/local/~/typescript/@file/main.ts#root"
     )));
 }
 
@@ -1198,7 +1201,7 @@ fn test_typescript_calls_use_the_enclosing_callable() {
         call.edge_from
             .as_ref()
             .map(rift_protocol::identity::SymbolFqdn::as_str),
-        Some("rift://symbol/local/typescript/@file/main.ts#root")
+        Some("rift://symbol/local/~/typescript/@file/main.ts#root")
     );
 }
 
@@ -1306,7 +1309,7 @@ fn test_typescript_namespace_member_reads_name_the_module() {
             .occurrences
             .iter()
             .any(|edge| edge.role == ReferenceRole::Read
-                && target(edge) == "rift://symbol/local/typescript/@file/jobs.ts")
+                && target(edge) == "rift://symbol/local/~/typescript/@file/jobs.ts")
     );
 }
 
@@ -1329,7 +1332,7 @@ fn test_typescript_namespace_import_retains_an_empty_module() {
             .occurrences
             .iter()
             .any(|edge| edge.role == ReferenceRole::Import
-                && target(edge) == "rift://symbol/local/typescript/@file/empty.ts")
+                && target(edge) == "rift://symbol/local/~/typescript/@file/empty.ts")
     );
 }
 
@@ -1906,7 +1909,7 @@ fn javascript_calls_follow_local_import_aliases_and_keep_each_occurrence() {
         assert_eq!(source_of(call, source), "run()");
         assert_eq!(
             target(call),
-            "rift://symbol/local/javascript/@file/lib/jobs.mjs#start"
+            "rift://symbol/local/~/javascript/@file/lib/jobs.mjs#start"
         );
         assert_eq!(
             call.source_digest,
@@ -1940,15 +1943,15 @@ fn javascript_default_import_and_local_class_method_keep_authored_targets() {
         [
             (
                 "new Task()",
-                "rift://symbol/local/javascript/@file/main.mjs#Task"
+                "rift://symbol/local/~/javascript/@file/main.mjs#Task"
             ),
             (
                 "task.run()",
-                "rift://symbol/local/javascript/@file/main.mjs#Task/run"
+                "rift://symbol/local/~/javascript/@file/main.mjs#Task/run"
             ),
             (
                 "execute()",
-                "rift://symbol/local/javascript/@file/other.mjs#external"
+                "rift://symbol/local/~/javascript/@file/other.mjs#external"
             ),
         ]
     );
@@ -2035,7 +2038,7 @@ fn javascript_literal_require_resolves_only_with_commonjs_mode_and_unshadowed_bi
         calls,
         [(
             "run()",
-            "rift://symbol/local/javascript/@file/jobs.cjs#start"
+            "rift://symbol/local/~/javascript/@file/jobs.cjs#start"
         )]
     );
 }
@@ -2508,7 +2511,7 @@ fn captured_static_replay_rechecks_targets_in_the_new_provider_revision() {
     let initial = calls(&initial, SOURCES[0].0).next().expect("initial call");
     let original = target(initial).to_owned();
     let replacement = rift_protocol::identity::SymbolFqdn::parse(
-        "rift://symbol/local/typescript/@file/leaf.ts#replacement",
+        "rift://symbol/local/~/typescript/@file/leaf.ts#replacement",
     )
     .expect("replacement identity");
     resolution_from_parsed(
@@ -3113,7 +3116,7 @@ fn rust_module_emissions_recheck_placement_with_the_same_physical_syntax() {
         &|graph, docs, namespace, budget| {
             let child = docs[1].placement.clone().with_module(Some(
                 rift_protocol::identity::SymbolFqdn::parse(
-                    "rift://symbol/local/rust/fixture/relocated",
+                    "rift://symbol/local/~/rust/fixture/relocated",
                 )
                 .expect("new module"),
             ));
@@ -3258,8 +3261,8 @@ fn captured_rust_returns_rebind_current_factory_owner_and_preserve_work() {
         calls(answer, LIB.0)
             .find(|call| source_of(call, LIB.1) == "item.read()")
             .and_then(|call| match target(call) {
-                "rift://symbol/local/rust/fixture/items#Item/read" => Some("Item"),
-                "rift://symbol/local/rust/fixture/items#Other/read" => Some("Other"),
+                "rift://symbol/local/~/rust/fixture/items#Item/read" => Some("Item"),
+                "rift://symbol/local/~/rust/fixture/items#Other/read" => Some("Other"),
                 _ => None,
             })
     };
@@ -3479,7 +3482,7 @@ fn a_name_bound_in_many_scopes_resolves_to_its_innermost_binding() {
         .filter(|edge| edge.role == ReferenceRole::Read)
         .map(|edge| {
             target(edge)
-                .strip_prefix("rift://symbol/local/typescript/@file/main.ts#")
+                .strip_prefix("rift://symbol/local/~/typescript/@file/main.ts#")
                 .expect("local declaration")
         })
         .collect::<Vec<_>>();
@@ -3519,7 +3522,7 @@ fn many_conditional_items_leave_only_the_inactive_ones_out() {
     assert!(
         found
             .iter()
-            .all(|call| target(call) == "rift://symbol/local/rust/fixture#leaf")
+            .all(|call| target(call) == "rift://symbol/local/~/rust/fixture#leaf")
     );
 }
 
@@ -3693,16 +3696,19 @@ fn rust_uses_admitted_module_paths_and_excludes_conditional_candidates() {
     assert_eq!(
         calls,
         [
-            ("start()", "rift://symbol/local/rust/fixture/tasks#run"),
+            ("start()", "rift://symbol/local/~/rust/fixture/tasks#run"),
             (
                 "crate::tasks::run()",
-                "rift://symbol/local/rust/fixture/tasks#run"
+                "rift://symbol/local/~/rust/fixture/tasks#run"
             ),
             (
                 "job.execute()",
-                "rift://symbol/local/rust/fixture#Job/execute"
+                "rift://symbol/local/~/rust/fixture#Job/execute"
             ),
-            ("job.wrong()", "rift://symbol/local/rust/fixture#Job/wrong"),
+            (
+                "job.wrong()",
+                "rift://symbol/local/~/rust/fixture#Job/wrong"
+            ),
         ]
     );
     assert!(!result.exhausted);
@@ -3745,7 +3751,7 @@ fn rust_qualified_calls_read_the_written_module_and_type_tokens() {
         .filter(|edge| edge.role == ReferenceRole::Read && edge.edge_kind.is_none())
         .map(|edge| (source_of(edge, source), target(edge)))
         .collect::<Vec<_>>();
-    let module = "rift://symbol/local/rust/fixture/definitions";
+    let module = "rift://symbol/local/~/rust/fixture/definitions";
     assert_eq!(
         read,
         [
@@ -3756,13 +3762,13 @@ fn rust_qualified_calls_read_the_written_module_and_type_tokens() {
             ("definitions", module),
             (
                 "Wrapper",
-                "rift://symbol/local/rust/fixture/definitions#Wrapper"
+                "rift://symbol/local/~/rust/fixture/definitions#Wrapper"
             ),
         ]
     );
     let controls = u64::try_from(source.find("pub fn unrelated").expect("control boundary"))
         .expect("control offset");
-    let leaf = "rift://symbol/local/rust/fixture/definitions#begin";
+    let leaf = "rift://symbol/local/~/rust/fixture/definitions#begin";
     assert_eq!(
         calls(&result, "src/lib.rs")
             .filter(|call| call.binding.range().start() < controls)
@@ -3775,7 +3781,7 @@ fn rust_qualified_calls_read_the_written_module_and_type_tokens() {
             ("imported::begin()", leaf),
             (
                 "crate::definitions::Wrapper::<u8>::make()",
-                "rift://symbol/local/rust/fixture/definitions#Wrapper/make"
+                "rift://symbol/local/~/rust/fixture/definitions#Wrapper/make"
             ),
         ],
     );
@@ -3822,13 +3828,13 @@ fn rust_writes_value_path_terminal_reads_without_competing_call_facts() {
         .filter(|edge| {
             edge.role == ReferenceRole::Read
                 && edge.edge_kind.is_none()
-                && target(edge) != "rift://symbol/local/rust/fixture/values"
+                && target(edge) != "rift://symbol/local/~/rust/fixture/values"
         })
         .map(|edge| {
             (
                 source_of(edge, source),
                 target(edge)
-                    .strip_prefix("rift://symbol/local/rust/fixture/values#")
+                    .strip_prefix("rift://symbol/local/~/rust/fixture/values#")
                     .expect("resolved authored value"),
             )
         })
@@ -3907,7 +3913,7 @@ fn value_shadow(named: u8) -> u8 { let local = named; local }
             (
                 edge.binding.range().start(),
                 target(edge)
-                    .strip_prefix("rift://symbol/local/rust/fixture")
+                    .strip_prefix("rift://symbol/local/~/rust/fixture")
                     .expect("package declaration"),
             )
         })
@@ -3980,11 +3986,11 @@ pub mod inside {
         [
             (
                 position("let root = named"),
-                "rift://symbol/local/rust/fixture#named"
+                "rift://symbol/local/~/rust/fixture#named"
             ),
             (
                 position("let inline = named"),
-                "rift://symbol/local/rust/fixture/inside#named"
+                "rift://symbol/local/~/rust/fixture/inside#named"
             ),
         ]
     );
@@ -4024,15 +4030,15 @@ macro_rules! local { () => { 5u8 }; }
     assert_eq!(
         observed,
         [
-            ("leaf()", "rift://symbol/local/rust/fixture#leaf"),
+            ("leaf()", "rift://symbol/local/~/rust/fixture#leaf"),
             (
                 "crate::wire!()",
-                "rift://symbol/local/rust/fixture/macros#wire"
+                "rift://symbol/local/~/rust/fixture/macros#wire"
             ),
-            ("wire!()", "rift://symbol/local/rust/fixture#wire"),
+            ("wire!()", "rift://symbol/local/~/rust/fixture#wire"),
             (
                 "wrap!(crate::wire!())",
-                "rift://symbol/local/rust/fixture#wrap",
+                "rift://symbol/local/~/rust/fixture#wrap",
             ),
         ]
     );
@@ -4189,7 +4195,7 @@ fn rust_literal_and_pattern_field_labels_keep_physical_owners_and_roles() {
                 (
                     source_of(edge, source),
                     target(edge)
-                        .strip_prefix("rift://symbol/local/rust/fixture#")
+                        .strip_prefix("rift://symbol/local/~/rust/fixture#")
                         .expect("owned Rust field"),
                 )
             })
@@ -4254,7 +4260,7 @@ pub fn unavailable_pattern(value: foreign::Target) -> u8 { let foreign::Target {
                 edge.binding.range().start(),
                 edge.role,
                 target(edge)
-                    .strip_prefix("rift://symbol/local/rust/fixture#")
+                    .strip_prefix("rift://symbol/local/~/rust/fixture#")
                     .expect("package declaration"),
                 &source[byte(range.start())..byte(range.end())],
             )
@@ -4328,7 +4334,7 @@ fn test_python_static_receiver_depth_declines_without_blocking_later_reads() {
         .filter(|edge| {
             edge.role == ReferenceRole::Read
                 && edge.edge_kind.is_none()
-                && target(edge) == "rift://symbol/local/python/main#Value/count"
+                && target(edge) == "rift://symbol/local/~/python/main#Value/count"
         })
         .collect::<Vec<_>>();
     assert_eq!(reads.len(), 1, "{result:?}");
@@ -4337,7 +4343,7 @@ fn test_python_static_receiver_depth_declines_without_blocking_later_reads() {
             .edge_from
             .as_ref()
             .map(rift_protocol::identity::SymbolFqdn::as_str),
-        Some("rift://symbol/local/python/main#short")
+        Some("rift://symbol/local/~/python/main#short")
     );
     assert!(!result.exhausted, "{result:?}");
 }
@@ -4353,13 +4359,13 @@ fn test_python_static_inherited_fields_keep_assigned_receiver_types() {
         .map(target)
         .collect::<Vec<_>>();
     assert!(
-        reads.contains(&"rift://symbol/local/python/main#Base/value"),
+        reads.contains(&"rift://symbol/local/~/python/main#Base/value"),
         "{result:?}"
     );
     assert_eq!(
         reads
             .iter()
-            .filter(|target| **target == "rift://symbol/local/python/main#Value/count")
+            .filter(|target| **target == "rift://symbol/local/~/python/main#Value/count")
             .count(),
         3,
         "{result:?}"
@@ -4378,7 +4384,7 @@ fn test_python_static_checked_receivers_reject_shadowing_and_rebinding() {
         .collect::<Vec<_>>();
     assert_eq!(
         writes,
-        ["rift://symbol/local/python/main#Value/count"],
+        ["rift://symbol/local/~/python/main#Value/count"],
         "{result:?}"
     );
 }
@@ -4395,7 +4401,7 @@ fn test_python_static_alias_cycles_and_function_objects_remain_unresolved() {
         .collect::<Vec<_>>();
     assert_eq!(
         writes,
-        ["rift://symbol/local/python/main#Value/count"],
+        ["rift://symbol/local/~/python/main#Value/count"],
         "{result:?}"
     );
     assert!(!result.exhausted, "{result:?}");
@@ -4415,7 +4421,7 @@ fn test_python_static_inherited_fields_keep_the_declared_base_target() {
         .map(target)
         .collect::<Vec<_>>();
     assert_eq!(
-        accesses, ["rift://symbol/local/python/main#Base/value"; 2],
+        accesses, ["rift://symbol/local/~/python/main#Base/value"; 2],
         "{result:?}"
     );
 }
@@ -4431,12 +4437,12 @@ fn test_python_static_aliases_and_return_annotations_resolve_members() {
         .map(target)
         .collect::<Vec<_>>();
     assert_eq!(
-        writes, ["rift://symbol/local/python/main#Value/count"; 2],
+        writes, ["rift://symbol/local/~/python/main#Value/count"; 2],
         "{result:?}"
     );
     assert!(
         calls(&result, "main.py")
-            .any(|edge| target(edge) == "rift://symbol/local/python/main#Value/run"),
+            .any(|edge| target(edge) == "rift://symbol/local/~/python/main#Value/run"),
         "{result:?}"
     );
 }
@@ -4463,7 +4469,7 @@ fn test_python_static_module_aliases_and_instance_class_attributes() {
             .occurrences
             .iter()
             .any(|edge| edge.role == ReferenceRole::Write
-                && target(edge) == "rift://symbol/local/python/pkg#count"),
+                && target(edge) == "rift://symbol/local/~/python/pkg#count"),
         "{result:?}"
     );
     assert!(
@@ -4472,7 +4478,7 @@ fn test_python_static_module_aliases_and_instance_class_attributes() {
             .iter()
             .any(|edge| edge.role == ReferenceRole::Read
                 && edge.edge_kind.is_none()
-                && target(edge) == "rift://symbol/local/python/pkg#Value/count"),
+                && target(edge) == "rift://symbol/local/~/python/pkg#Value/count"),
         "{result:?}"
     );
     assert!(
@@ -4481,7 +4487,7 @@ fn test_python_static_module_aliases_and_instance_class_attributes() {
             .iter()
             .any(|edge| edge.role == ReferenceRole::Read
                 && edge.edge_kind.is_none()
-                && target(edge) == "rift://symbol/local/python/main#nested/Child/count"),
+                && target(edge) == "rift://symbol/local/~/python/main#nested/Child/count"),
         "{result:?}"
     );
 }
@@ -4516,9 +4522,9 @@ fn test_python_static_imports_keep_submodules_and_captured_external_exports() {
     assert_eq!(
         imported,
         [
-            "rift://symbol/local/python/pkg/models",
-            "rift://symbol/local/python/pkg/bridge",
-            "rift://symbol/local/python/pkg"
+            "rift://symbol/local/~/python/pkg/models",
+            "rift://symbol/local/~/python/pkg/bridge",
+            "rift://symbol/local/~/python/pkg"
         ],
         "{result:?}"
     );
@@ -4585,8 +4591,8 @@ fn test_python_cross_module_aliases_reuse_the_class_terminal() {
         assert_eq!(
             calls(&result, final_path).map(target).collect::<Vec<_>>(),
             [
-                "rift://symbol/local/python/sample/stage_00#Entry",
-                "rift://symbol/local/python/sample/stage_00#Entry/visit",
+                "rift://symbol/local/~/python/sample/stage_00#Entry",
+                "rift://symbol/local/~/python/sample/stage_00#Entry/visit",
             ],
             "{result:?}"
         );
@@ -4619,7 +4625,7 @@ fn test_python_static_reexports_keep_module_import_owners() {
         .iter()
         .find(|edge| {
             edge.binding.unit().key().as_str() == "main.py"
-                && target(edge) == "rift://symbol/local/python/pkg"
+                && target(edge) == "rift://symbol/local/~/python/pkg"
         })
         .expect("written package import");
     assert_eq!(source_of(written, source), "pkg");
@@ -4628,12 +4634,12 @@ fn test_python_static_reexports_keep_module_import_owners() {
             .iter()
             .find(|edge| {
                 edge.binding.unit().key().as_str() == unit
-                    && target(edge) == "rift://symbol/local/python/pkg/models#Value"
+                    && target(edge) == "rift://symbol/local/~/python/pkg/models#Value"
             })
             .expect("terminal value import");
         assert_eq!(
             edge.edge_from.as_ref().expect("import owner").as_str(),
-            format!("rift://symbol/local/python/{owner}")
+            format!("rift://symbol/local/~/python/{owner}")
         );
     }
 }
@@ -4645,10 +4651,10 @@ fn test_python_static_super_calls_and_typed_parameters() {
     assert_eq!(
         calls(&result, "main.py").map(target).collect::<Vec<_>>(),
         [
-            "rift://symbol/local/python/main#Base/__init__",
-            "rift://symbol/local/python/main#Child",
-            "rift://symbol/local/python/main#Base/run",
-            "rift://symbol/local/python/main#Base/run",
+            "rift://symbol/local/~/python/main#Base/__init__",
+            "rift://symbol/local/~/python/main#Child",
+            "rift://symbol/local/~/python/main#Base/run",
+            "rift://symbol/local/~/python/main#Base/run",
         ],
         "{result:?}"
     );
@@ -4660,7 +4666,7 @@ fn test_python_static_annotations_keep_values_and_reject_ambiguous_receivers() {
     let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.py").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/local/python/main#Value/run"],
+        ["rift://symbol/local/~/python/main#Value/run"],
         "{result:?}"
     );
     let reads = result
@@ -4670,13 +4676,13 @@ fn test_python_static_annotations_keep_values_and_reject_ambiguous_receivers() {
         .map(target)
         .collect::<Vec<_>>();
     assert!(
-        reads.contains(&"rift://symbol/local/python/main#Owner/value"),
+        reads.contains(&"rift://symbol/local/~/python/main#Owner/value"),
         "{reads:?}"
     );
     assert_eq!(
         reads
             .iter()
-            .filter(|target| **target == "rift://symbol/local/python/main#Value/count")
+            .filter(|target| **target == "rift://symbol/local/~/python/main#Value/count")
             .count(),
         2,
         "{reads:?}"
@@ -4689,7 +4695,7 @@ fn test_python_static_super_rejects_shadowed_and_static_calls() {
     let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.py").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/local/python/main#Base/run"],
+        ["rift://symbol/local/~/python/main#Base/run"],
         "{result:?}"
     );
 }
@@ -4710,12 +4716,15 @@ fn test_python_static_module_chains_and_decorated_calls_keep_their_owners() {
     let calls = calls(&result, "main.py").collect::<Vec<_>>();
     assert_eq!(calls.len(), 3, "{result:?}");
     for (call, owner) in calls.into_iter().zip(["main", "main", "main#Owner"]) {
-        assert_eq!(target(call), "rift://symbol/local/python/pkg/handlers#leaf");
+        assert_eq!(
+            target(call),
+            "rift://symbol/local/~/python/pkg/handlers#leaf"
+        );
         assert_eq!(
             call.edge_from
                 .as_ref()
                 .map(rift_protocol::identity::SymbolFqdn::as_str),
-            Some(format!("rift://symbol/local/python/{owner}").as_str())
+            Some(format!("rift://symbol/local/~/python/{owner}").as_str())
         );
     }
 }
@@ -4731,8 +4740,8 @@ fn test_python_static_constructor_bindings_follow_named_members_only() {
     assert_eq!(
         methods,
         [
-            "rift://symbol/local/python/main#Value/run",
-            "rift://symbol/local/python/main#Value/run"
+            "rift://symbol/local/~/python/main#Value/run",
+            "rift://symbol/local/~/python/main#Value/run"
         ],
         "{result:?}"
     );
@@ -4752,9 +4761,9 @@ fn test_python_calls_in_local_initializers_keep_the_enclosing_callable() {
     assert_eq!(
         callers,
         [
-            Some("rift://symbol/local/python/main#root"),
-            Some("rift://symbol/local/python/main#root/nested"),
-            Some("rift://symbol/local/python/main#root"),
+            Some("rift://symbol/local/~/python/main#root"),
+            Some("rift://symbol/local/~/python/main#root/nested"),
+            Some("rift://symbol/local/~/python/main#root"),
         ]
     );
 }
@@ -4827,11 +4836,11 @@ fn test_python_static_bindings_keep_lexical_scopes_and_class_order() {
     assert_eq!(
         targets,
         [
-            "rift://symbol/local/python/main#leaf",
-            "rift://symbol/local/python/main#leaf",
-            "rift://symbol/local/python/main#Child/run",
-            "rift://symbol/local/python/main#Child/other",
-            "rift://symbol/local/python/main#leaf",
+            "rift://symbol/local/~/python/main#leaf",
+            "rift://symbol/local/~/python/main#leaf",
+            "rift://symbol/local/~/python/main#Child/run",
+            "rift://symbol/local/~/python/main#Child/other",
+            "rift://symbol/local/~/python/main#leaf",
         ],
         "{result:?}"
     );
@@ -4842,7 +4851,7 @@ fn test_python_static_bindings_keep_lexical_scopes_and_class_order() {
         .map(target)
         .collect::<Vec<_>>();
     assert!(
-        overridden.contains(&"rift://symbol/local/python/main#Right/run"),
+        overridden.contains(&"rift://symbol/local/~/python/main#Right/run"),
         "{overridden:?}"
     );
 }
@@ -4868,7 +4877,7 @@ fn test_python_static_namespace_packages_and_forward_type_arguments() {
     assert_eq!(
         types
             .iter()
-            .filter(|id| **id == "rift://symbol/local/python/pkg/models#Value")
+            .filter(|id| **id == "rift://symbol/local/~/python/pkg/models#Value")
             .count(),
         3,
         "{result:?}"
@@ -4900,7 +4909,7 @@ fn test_python_static_incomplete_bases_keep_only_the_first_base_member() {
     let result = resolution("python", &[("main.py", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.py").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/local/python/main#Left/own"]
+        ["rift://symbol/local/~/python/main#Left/own"]
     );
     assert!(!result.exhausted);
     let exhausted = resolution("python", &[("main.py", source)], &[], 1);
@@ -5046,7 +5055,10 @@ fn test_rust_enclosing_trait_calls_keep_the_implementation_binding() {
         u64::try_from(start).expect("start")
     );
     assert_eq!(binding.range().end(), u64::try_from(end).expect("end"));
-    assert_eq!(target(call), "rift://symbol/local/rust/fixture#Error/make");
+    assert_eq!(
+        target(call),
+        "rift://symbol/local/~/rust/fixture#Error/make"
+    );
 }
 
 #[test]
@@ -5086,7 +5098,7 @@ fn test_typescript_declared_receiver_fields_follow_aliases_without_cycles() {
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/local/typescript/@file/main.ts#Leaf/run"]
+        ["rift://symbol/local/~/typescript/@file/main.ts#Leaf/run"]
     );
     assert!(
         result
@@ -5103,7 +5115,7 @@ fn test_typescript_deferred_lookup_keeps_immediately_invoked_functions_unresolve
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/local/typescript/@file/main.ts#future"]
+        ["rift://symbol/local/~/typescript/@file/main.ts#future"]
     );
 }
 
@@ -5197,7 +5209,7 @@ fn test_typescript_declared_receiver_types_allow_annotation_comments() {
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/local/typescript/@file/main.ts#Box/run"]
+        ["rift://symbol/local/~/typescript/@file/main.ts#Box/run"]
     );
 }
 
@@ -5241,7 +5253,7 @@ fn test_typescript_declaration_type_use_selects_the_physical_merged_alias() {
     assert_eq!(edge.binding.unit().key().as_str(), path);
     assert_eq!(
         target(edge),
-        "rift://symbol/local/typescript/@file/main.d.ts#Shape"
+        "rift://symbol/local/~/typescript/@file/main.d.ts#Shape"
     );
     let physical = edge.target_binding.as_ref().expect("physical alias");
     assert_eq!(physical.unit(), edge.binding.unit());
@@ -5269,7 +5281,7 @@ fn test_typescript_merged_alias_refuses_competing_and_wrong_space_bindings() {
         "declare namespace Shapes { export type Shape = number; } declare namespace Shape { export type Nested = { item?: Shape }; }",
     ];
     for path in ["main.d.ts", "main.ts"] {
-        let logical = format!("rift://symbol/local/typescript/@file/{path}#Shape");
+        let logical = format!("rift://symbol/local/~/typescript/@file/{path}#Shape");
         for source in fixtures {
             let result = resolution("typescript", &[(path, source)], &[], WORK_MAX);
             assert!(
@@ -5293,7 +5305,7 @@ export type Runtime = typeof Result;
 export type Shadow<Result> = Result;
 export namespace Other { export type Result<T> = T; export type Two = Result<string>; }";
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
-    let logical = "rift://symbol/local/typescript/@file/main.ts#Result";
+    let logical = "rift://symbol/local/~/typescript/@file/main.ts#Result";
     let annotation = source.find("Result<number>").expect("type annotation");
     let mut alias_types = result
         .occurrences
@@ -5342,15 +5354,15 @@ fn test_rust_trait_default_and_explicit_bounds_keep_source_and_identity() {
         [
             (
                 "self.remaining()",
-                "rift://symbol/local/rust/fixture#Count/remaining"
+                "rift://symbol/local/~/rust/fixture#Count/remaining"
             ),
             (
                 "item.remaining()",
-                "rift://symbol/local/rust/fixture#Count/remaining"
+                "rift://symbol/local/~/rust/fixture#Count/remaining"
             ),
             (
                 "item.remaining()",
-                "rift://symbol/local/rust/fixture#Count/remaining"
+                "rift://symbol/local/~/rust/fixture#Count/remaining"
             )
         ]
     );
@@ -5369,7 +5381,7 @@ fn test_rust_bound_lookup_refuses_unknown_and_competing_traits() {
     assert_eq!(resolved.len(), 1);
     assert_eq!(
         target(resolved[0]),
-        "rift://symbol/local/rust/fixture#Count/remaining"
+        "rift://symbol/local/~/rust/fixture#Count/remaining"
     );
     assert_eq!(
         resolved[0].binding.range().start(),
@@ -5391,7 +5403,7 @@ fn test_rust_default_feature_conditions_preserve_exact_call_source_and_target() 
     let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
     assert_eq!(found.len(), 1);
     assert_eq!(source_of(found[0], source), "leaf()");
-    assert_eq!(target(found[0]), "rift://symbol/local/rust/fixture#leaf");
+    assert_eq!(target(found[0]), "rift://symbol/local/~/rust/fixture#leaf");
     assert_eq!(
         found[0].binding.range().start(),
         u64::try_from(source.rfind("leaf()").expect("active call")).expect("offset")
@@ -5476,7 +5488,7 @@ fn test_rust_near_value_declarations_hide_outer_functions() {
         let manifest = [("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")];
         let result = resolution("rust", &[("src/lib.rs", &source)], &manifest, WORK_MAX);
         assert!(!result.exhausted, "{body}");
-        let expected = expected.map(|path| format!("rift://symbol/local/rust/fixture{path}"));
+        let expected = expected.map(|path| format!("rift://symbol/local/~/rust/fixture{path}"));
         let found = calls(&result, "src/lib.rs").map(target).collect::<Vec<_>>();
         assert_eq!(
             found,
@@ -5590,7 +5602,7 @@ fn test_rust_reexport_chain_calls_keep_authored_trait_identity() {
     assert_eq!(source_of(found[0], source), "item.read()");
     assert_eq!(
         target(found[0]),
-        "rift://symbol/local/rust/fixture/inner/traits#Count/read"
+        "rift://symbol/local/~/rust/fixture/inner/traits#Count/read"
     );
 }
 
@@ -5615,7 +5627,7 @@ fn test_rust_public_type_reexport_keeps_public_method_access() {
     assert_eq!(source_of(found[0], source), "Item::new()");
     assert_eq!(
         target(found[0]),
-        "rift://symbol/local/rust/fixture/inner/types#Item/new"
+        "rift://symbol/local/~/rust/fixture/inner/types#Item/new"
     );
 }
 
@@ -5630,7 +5642,7 @@ fn test_rust_inactive_generic_bounds_do_not_change_outer_receivers() {
     );
     assert_eq!(
         calls(&result, "src/lib.rs").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/local/rust/fixture#Count/read"]
+        ["rift://symbol/local/~/rust/fixture#Count/read"]
     );
 }
 
@@ -5655,10 +5667,10 @@ fn test_rust_local_return_receiver_uses_the_factory_declaration_scope() {
     assert_eq!(
         found,
         [
-            ("make()", "rift://symbol/local/rust/fixture/items#make"),
+            ("make()", "rift://symbol/local/~/rust/fixture/items#make"),
             (
                 "item.read()",
-                "rift://symbol/local/rust/fixture/items#Item/read"
+                "rift://symbol/local/~/rust/fixture/items#Item/read"
             )
         ]
     );
@@ -5703,7 +5715,7 @@ fn test_rust_alias_of_a_bounded_receiver_keeps_its_type_parameter_scope() {
     assert_eq!(source_of(found[0], source), "alias.read()");
     assert_eq!(
         target(found[0]),
-        "rift://symbol/local/rust/fixture#Count/read"
+        "rift://symbol/local/~/rust/fixture#Count/read"
     );
 }
 
@@ -5722,7 +5734,7 @@ fn test_rust_unit_self_constructor_keeps_its_authored_owner() {
     assert_eq!(source_of(found[0], source), "item.read()");
     assert_eq!(
         target(found[0]),
-        "rift://symbol/local/rust/fixture#Item/read"
+        "rift://symbol/local/~/rust/fixture#Item/read"
     );
 }
 
@@ -5762,7 +5774,7 @@ fn test_rust_crate_visible_nested_modules_keep_import_targets() {
     assert_eq!(source_of(found[0], consumer), "item.read()");
     assert_eq!(
         target(found[0]),
-        "rift://symbol/local/rust/fixture/provider/nested#Count/read"
+        "rift://symbol/local/~/rust/fixture/provider/nested#Count/read"
     );
 }
 
@@ -5890,9 +5902,9 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
         .iter()
         .find(|row| row.name == "run")
         .expect("first overload");
-    let run = SymbolFqdn::parse("rift://symbol/local/typescript/@file/main.d.ts#run")
+    let run = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/main.d.ts#run")
         .expect("run identity");
-    let forward = SymbolFqdn::parse("rift://symbol/local/typescript/@file/main.d.ts#forward")
+    let forward = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/main.d.ts#forward")
         .expect("alias identity");
     let base = DocumentPlacement::project_path(&path).expect("test placement");
     let target_identity =
@@ -5904,6 +5916,7 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
             qualified_name: "run".to_owned(),
             identity: forward,
             target_identity,
+            module_target: None,
             range: first.item_range,
             visibility: None,
         }]);

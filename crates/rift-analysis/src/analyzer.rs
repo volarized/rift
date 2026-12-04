@@ -4018,11 +4018,9 @@ mod tests {
         let publication = analysis.publication();
         assert_eq!(publication.namespace, owner);
         assert_eq!(publication.units.len(), 2);
-        assert!(
-            publication.units.iter().any(|unit| {
-                unit.unit.as_str() == "rift://source/stdlib/cpython/sys/__init__.pyi"
-            })
-        );
+        assert!(publication.units.iter().any(|unit| {
+            unit.unit.as_str() == "rift://source/stdlib/cpython/~/sys/__init__.pyi"
+        }));
         assert!(!publication.objects.is_empty());
         assert!(publication.objects.iter().all(|object| {
             object.origin.package.is_none() && object.origin.runtime.as_ref() == Some(&runtime)
@@ -4039,7 +4037,7 @@ mod tests {
                 && source.origin.runtime.as_ref() == Some(&runtime)
                 && matches!(&source.identity.source,
                     DocumentationSourceIdentity::Package { unit }
-                    if unit.as_str() == "rift://source/stdlib/cpython/README.md")
+                    if unit.as_str() == "rift://source/stdlib/cpython/~/README.md")
         }));
     }
 
@@ -4236,16 +4234,16 @@ mod tests {
         assert_eq!(public, ["spawn"], "the export rule keeps `pub` alone");
         assert_eq!(
             document_identities(&publication, PackageDocumentKind::Symbol),
-            ["rift://symbol/cargo/beacon/rust/beacon#spawn"],
+            ["rift://symbol/cargo/beacon/~/rust/beacon#spawn"],
             "a document stands for every public declaration and no other"
         );
         assert_eq!(
             document_identities(&publication, PackageDocumentKind::File),
-            ["rift://source/cargo/crates.io/beacon/src/lib.rs"]
+            ["rift://source/cargo/beacon/~/src/lib.rs"]
         );
         assert_eq!(
             publication.revision.to_string(),
-            "rift://revision/cargo/crates.io/beacon@1.0.0",
+            "rift://revision/cargo/beacon@1.0.0",
             "the release lives on the publication, never in its ids"
         );
         let kinds = publication
@@ -4280,7 +4278,7 @@ mod tests {
                 ("Task/Ready", true),
                 ("Run/execute", true),
             ] {
-                let symbol = format!("rift://symbol/cargo/beacon/rust/beacon#{name}");
+                let symbol = format!("rift://symbol/cargo/beacon/~/rust/beacon#{name}");
                 let declaration = publication
                     .declarations
                     .iter()
@@ -4385,7 +4383,7 @@ mod tests {
         );
         assert_eq!(
             block.chunks[0].identity,
-            "rift://source/cargo/crates.io/beacon/src/lib.rs"
+            "rift://source/cargo/beacon/~/src/lib.rs"
         );
     }
 
@@ -4877,8 +4875,8 @@ class _Private:
         assert_eq!(
             changed_symbols,
             [
-                "rift://symbol/cargo/beacon/rust/beacon/a",
-                "rift://symbol/cargo/beacon/rust/beacon/a#alpha",
+                "rift://symbol/cargo/beacon/~/rust/beacon/a",
+                "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha",
             ]
         );
         let added = after
@@ -4921,8 +4919,8 @@ class _Private:
         assert_eq!(
             changed_documents,
             [
-                "rift://symbol/cargo/beacon/rust/beacon/a#alpha",
-                "rift://source/cargo/crates.io/beacon/src/a.rs",
+                "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha",
+                "rift://source/cargo/beacon/~/src/a.rs",
             ],
             "the changed declaration's own document and its file's document move"
         );
@@ -4977,9 +4975,9 @@ class _Private:
         assert_eq!(
             added,
             [
-                "rift://symbol/cargo/beacon/rust/beacon/b",
-                "rift://symbol/cargo/beacon/rust/beacon/b",
-                "rift://symbol/cargo/beacon/rust/beacon/b#beta"
+                "rift://symbol/cargo/beacon/~/rust/beacon/b",
+                "rift://symbol/cargo/beacon/~/rust/beacon/b",
+                "rift://symbol/cargo/beacon/~/rust/beacon/b#beta"
             ]
         );
         let unchanged: Vec<&str> = arrived
@@ -4990,9 +4988,9 @@ class _Private:
         assert_eq!(
             unchanged,
             [
-                "rift://symbol/cargo/beacon/rust/beacon/a",
-                "rift://symbol/cargo/beacon/rust/beacon/a",
-                "rift://symbol/cargo/beacon/rust/beacon/a#alpha"
+                "rift://symbol/cargo/beacon/~/rust/beacon/a",
+                "rift://symbol/cargo/beacon/~/rust/beacon/a",
+                "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha"
             ],
             "an untouched declaration and source facet keep their digests"
         );
@@ -5111,7 +5109,7 @@ class _Private:
             block.source.source
                 == DocumentationSourceIdentity::Package {
                     unit: rift_protocol::read::SourceUnitId(
-                        "rift://source/cargo/crates.io/beacon/README.md".to_owned(),
+                        "rift://source/cargo/beacon/~/README.md".to_owned(),
                     ),
                 }
         }));
@@ -5148,7 +5146,13 @@ class _Private:
         )
         .expect("package origin");
         let readme_path = ProjectPath::new("README.md").expect("README path");
-        let notebook_path = ProjectPath::new("notebooks/guide.ipynb").expect("notebook path");
+        // A percent byte expands in the source IRI and again in the encoded notebook identity.
+        let percent_bytes = 850;
+        let notebook_path = ProjectPath::new(format!(
+            "notebooks/{}guide.ipynb",
+            "%".repeat(percent_bytes)
+        ))
+        .expect("notebook path");
         let readme = "# Package guide\n\nValid package documentation.\n";
         let notebook = r#"{"cells":[{"cell_type":"markdown","id":"guide","source":"Notebook text."}],"metadata":{}}"#;
         let files = [
@@ -5160,9 +5164,9 @@ class _Private:
         assert_eq!(
             unit.to_string(),
             format!(
-                "rift://source/cargo/r.example%2F{}/{}/notebooks/guide.ipynb",
-                "a".repeat(4_086),
-                package.name
+                "rift://source/cargo/{}/~/notebooks/{}guide.ipynb",
+                package.name,
+                "%25".repeat(percent_bytes)
             )
         );
         let byte_limit = u64::try_from(readme.len() + notebook.len()).expect("byte count");
@@ -5281,9 +5285,9 @@ class _Private:
         .expect("captured bounded library root");
         let publication = analysis.publication();
         let documentation = &publication.documentation;
-        let markdown_unit = format!("rift://source/cargo/crates.io/beacon/{markdown_path}");
-        let rst_unit = format!("rift://source/cargo/crates.io/beacon/{rst_path}");
-        let attached_unit = format!("rift://source/cargo/crates.io/beacon/{attached_path}");
+        let markdown_unit = format!("rift://source/cargo/beacon/~/{markdown_path}");
+        let rst_unit = format!("rift://source/cargo/beacon/~/{rst_path}");
+        let attached_unit = format!("rift://source/cargo/beacon/~/{attached_path}");
 
         assert_eq!(documentation.coverage.selected, 3);
         assert_eq!(documentation.coverage.parsed, 3);

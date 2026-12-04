@@ -601,6 +601,8 @@ pub struct PlacedAlias {
     pub identity: SymbolFqdn,
     /// Defining declaration identity supplied to normalization.
     pub target_identity: String,
+    /// Path of the selected source when the alias targets its module.
+    pub module_target: Option<Box<str>>,
     /// Original export statement range.
     pub range: crate::ByteRange,
     /// Written restricted visibility; absent for an unrestricted public export.
@@ -641,7 +643,7 @@ pub struct DocumentPlacement {
 }
 
 impl DocumentPlacement {
-    /// Files declarations under `unit`, embedding `identity_path` in every symbol FQDN.
+    /// Files declarations under `unit` and keys provider declarations by `identity_path`.
     #[must_use]
     pub fn new(
         origin: ContributionOrigin,
@@ -765,6 +767,7 @@ impl DocumentPlacement {
                 alias.name.capacity(),
                 alias.qualified_name.capacity(),
                 alias.target_identity.capacity(),
+                alias.module_target.as_deref().map_or(0, str::len),
                 alias.visibility.as_ref().map_or(0, String::capacity),
             ]
             .into_iter()
@@ -805,6 +808,7 @@ impl DocumentPlacement {
                     &alias.qualified_name,
                     alias.identity.as_str(),
                     &alias.target_identity,
+                    &alias.module_target,
                     alias.range,
                     &alias.visibility,
                 )
@@ -843,7 +847,7 @@ impl DocumentPlacement {
         &self.unit
     }
 
-    /// The path segment every symbol FQDN embeds after the language.
+    /// The path carried in physical declaration keys.
     #[must_use]
     pub fn identity_path(&self) -> &str {
         &self.identity_path
@@ -1463,13 +1467,14 @@ mod tests {
         let baseline = DocumentPlacement::project_path(&ProjectPath::new("file.ts").expect("path"))
             .expect("placement");
         let id =
-            SymbolFqdn::parse("rift://symbol/local/typescript/fixture#original").expect("fqdn");
+            SymbolFqdn::parse("rift://symbol/local/~/typescript/fixture#original").expect("fqdn");
         let anchors = Arc::new(BTreeMap::from([("f".into(), id.clone())]));
         let scoped = Arc::new(BTreeMap::from([(
             "f".into(),
             BTreeMap::from([(
                 1,
-                SymbolFqdn::parse("rift://symbol/local/typescript/fixture#physical").expect("fqdn"),
+                SymbolFqdn::parse("rift://symbol/local/~/typescript/fixture#physical")
+                    .expect("fqdn"),
             )]),
         )]));
         let shared = baseline
@@ -1550,14 +1555,14 @@ mod tests {
         assert_eq!(beacon.identity_anchor(), None);
         assert_eq!(
             beacon.key().reference().symbol().as_str(),
-            "rift://symbol/rust/src/lib.rs/Beacon"
+            "rift://declaration/rust/src/lib.rs/Beacon"
         );
         assert_eq!(
             run.facts()
                 .expect("portable facts")
                 .container_reference()
                 .map(|reference| reference.symbol().as_str()),
-            Some("rift://symbol/rust/src/lib.rs/Beacon#1")
+            Some("rift://declaration/rust/src/lib.rs/Beacon#1")
         );
         assert_eq!(
             run.facts().expect("portable facts").visibility_spelling(),
@@ -1602,7 +1607,7 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let address = |name: &str| format!("rift://symbol/rust/src/lib.rs/{name}");
+        let address = |name: &str| format!("rift://declaration/rust/src/lib.rs/{name}");
         assert_eq!(
             keys,
             [
@@ -1628,10 +1633,11 @@ mod tests {
             name: name.to_owned(),
             qualified_name: name.to_owned(),
             identity: SymbolFqdn::parse(&format!(
-                "rift://symbol/local/rust/fixture/{module}/{name}"
+                "rift://symbol/local/~/rust/fixture/{module}/{name}"
             ))
             .expect("alias identity"),
-            target_identity: format!("rift://symbol/rust/src/task.rs/{name}"),
+            target_identity: rift_core::declaration_address("rust", "src/task.rs", name, 0),
+            module_target: None,
             range: crate::ByteRange { start: 32, end: 65 },
             visibility: None,
         };
@@ -1667,8 +1673,8 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let address = |name: &str| format!("rift://symbol/rust/src/facade.rs/{name}");
-        let target = |name: &str| vec![format!("rift://symbol/rust/src/task.rs/{name}")];
+        let address = |name: &str| format!("rift://declaration/rust/src/facade.rs/{name}");
+        let target = |name: &str| vec![format!("rift://declaration/rust/src/task.rs/{name}")];
         assert_eq!(
             keys,
             [
@@ -1848,11 +1854,11 @@ mod tests {
         assert_eq!(spawn.identity_anchor(), None);
         assert_eq!(
             spawn.key().reference().symbol().as_str(),
-            "rift://symbol/rust/cargo/tokio@1.53.1/src/lib.rs/spawn"
+            "rift://declaration/rust/cargo/tokio@1.53.1/src/lib.rs/spawn"
         );
         assert_eq!(
             spawn.source().map(|binding| binding.unit().to_string()),
-            Some("rift://source/cargo/registry.example/tokio/src/lib.rs".to_owned())
+            Some("rift://source/cargo/tokio/~/src/lib.rs".to_owned())
         );
         assert_eq!(
             spawn.origin().location(),
@@ -1864,7 +1870,7 @@ mod tests {
                 .expect("portable facts")
                 .container_reference()
                 .map(|reference| reference.symbol().as_str()),
-            Some("rift://symbol/rust/cargo/tokio@1.53.1/src/lib.rs/Runtime#1")
+            Some("rift://declaration/rust/cargo/tokio@1.53.1/src/lib.rs/Runtime#1")
         );
     }
 }

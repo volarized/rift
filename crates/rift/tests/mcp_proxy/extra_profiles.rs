@@ -118,7 +118,7 @@ async fn extra_project_profiles_serve_distinct_scopes_through_one_connection() -
     assert_eq!(profile_hits.len(), 1);
     assert_eq!(profile_source.as_deref(), Some(PROFILE_SOURCE));
     assert!(
-        profile_id.starts_with("rift://symbol/local@other:docs/"),
+        profile_id.starts_with("rift://symbol/local@other:docs/~/"),
         "{profile_id}"
     );
     let primary_hits = beacons(&client, "local").await?;

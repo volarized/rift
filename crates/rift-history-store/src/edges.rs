@@ -150,7 +150,7 @@ impl CoChangeTally {
 pub struct RevisionUse {
     /// The served workspace revision.
     pub workspace: Revision,
-    /// The package release it uses, as `rift://revision/<manager>/<registry>/<name>@<version>`.
+    /// The package release it uses, as `rift://revision/<authority>/<name>@<version>`.
     pub release: Revision,
 }
 

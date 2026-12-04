@@ -91,7 +91,7 @@ pub struct PackagePublication {
     /// and source unit of the publication carries this namespace across releases.
     pub namespace: SymbolNamespace,
     /// The one release this publication analyzed, a release revision of `namespace`, as
-    /// `rift://revision/cargo/crates.io/demo@1.0.0`.
+    /// `rift://revision/cargo/demo@1.0.0`.
     pub revision: Revision,
     /// The digest of the package source this publication was produced from, over every
     /// unit's path and content in unit order.

@@ -9,7 +9,7 @@ use rift_syntax::ShippedLanguage;
 use super::fixture;
 use crate::{ExactPackageInput, ExactPackageLimits, PackageAnalyzer, PackageSource};
 
-const ROOT: &str = "rift://symbol/cargo/beacon/rust/beacon";
+const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
 
 fn analyze(source: &str) -> PackagePublication {
     analyze_with_limits(source, ExactPackageLimits::new(2, 1 << 20))

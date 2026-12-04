@@ -206,8 +206,8 @@ fn test_click_calls_on_container_elements_are_stored() -> Result<(), Box<dyn std
         assert!(
             index.edges().edges().any(|edge| {
                 edge.kind() == EdgeKind::Calls
-                    && edge.from().as_str() == format!("rift://symbol/local/python/click/{from}")
-                    && edge.to().as_str() == format!("rift://symbol/local/python/click/{to}")
+                    && edge.from().as_str() == format!("rift://symbol/local/~/python/click/{from}")
+                    && edge.to().as_str() == format!("rift://symbol/local/~/python/click/{to}")
             }),
             "{from} -> {to}"
         );

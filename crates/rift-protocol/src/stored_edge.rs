@@ -123,9 +123,9 @@ mod tests {
 
     fn row(provider: EdgeProvider) -> StoredEdge {
         serde_json::from_value(json!({
-            "from": "rift://symbol/local/rust/app/caller",
+            "from": "rift://symbol/local/~/rust/app/caller",
             "kind": "calls", "kinds": ["calls"],
-            "to": "rift://symbol/local/rust/app/callee",
+            "to": "rift://symbol/local/~/rust/app/callee",
             "occurrence": {"unit": "rift://source/project/src/lib.rs", "range": {"start": 10, "end": 16}},
             "provider": provider, "derivation": "resolution"
         })).expect("stored producer row")

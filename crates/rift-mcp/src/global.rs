@@ -24,6 +24,7 @@ use rift_protocol::configuration::GlobalConfiguration;
 use rift_protocol::dependencies::{
     PackageAvailability, PackageContextEntry, REQUESTED_PACKAGES_MAX, RequestedPackage,
 };
+use rift_protocol::identity::{Registry, ReleaseOrigin};
 use rift_protocol::read::{
     DEPENDENCY_WARNINGS_MAX, ExactKind, GlobalFailureClass, GlobalPageWarningCode, PackageIdentity,
     Pagination, ReadWarning, ResultOrder, SearchHit, SearchHitTarget, SearchParams,
@@ -499,10 +500,15 @@ pub(crate) fn workspace_release(
             return None;
         }
         let defining = owner.with_registry(Some(&candidate)).ok()?;
-        rift_protocol::revision::Revision::release(&defining, entry.version.as_deref()?).ok()
+        let release =
+            rift_protocol::revision::Revision::release(&defining, entry.version.as_deref()?)
+                .ok()?;
+        Some((release, candidate))
     });
-    let release = releases.next()?;
-    releases.all(|other| other == release).then_some(release)
+    let selected = releases.next()?;
+    releases
+        .all(|other| other == selected)
+        .then_some(selected.0)
 }
 
 /// Asks the global API which declaration holds each callee's position, one request per
@@ -561,7 +567,7 @@ pub(crate) async fn callee_declarations_bounded(
                 fqdn: id,
                 kind,
                 revision,
-                ..
+                origin,
             } = result
             else {
                 continue;
@@ -578,10 +584,11 @@ pub(crate) async fn callee_declarations_bounded(
                     .as_ref()
                     .map(ToString::to_string)
                     .unwrap_or_default(),
+                origin: position.origin.clone(),
                 line: position.line,
                 character: position.character,
             };
-            named.insert((encoding.clone(), key), (id, kind, revision));
+            named.insert((encoding.clone(), key), (id, kind, revision, origin));
         }
     }
     Ok(CalleeDeclarations { named })
@@ -746,6 +753,7 @@ fn batched_positions(
         request.positions.push(SourcePosition {
             unit,
             revision: Some(revision),
+            origin: key.origin,
             line: key.line,
             character: key.character,
         });
@@ -800,9 +808,16 @@ fn callee_position(
     }
     let (_, revision) = callee_release(callee)?;
     let unit = rift_core::SourceUnitId::for_origin(origin, callee.path()).ok()?;
+    let release_origin = match origin {
+        rift_protocol::read::SourceLocation::Dependency { package } => Some(ReleaseOrigin::from(
+            Registry::parse(&package.registry).ok()?,
+        )),
+        _ => None,
+    };
     Some(CalleePosition {
         unit: unit.to_string(),
         revision: revision.to_string(),
+        origin: release_origin,
         line,
         character,
     })
@@ -1024,17 +1039,22 @@ const MERGE_WEIGHTS: RankingWeights = RankingWeights::fixed(0.5, 0.5, 0.0, 60);
 pub(crate) struct CalleeDeclarations {
     /// The declaration answered at each position asked, with its kind, by the position's
     /// encoding and key.
-    named: HashMap<
-        (PackageDeclarationRequestPositionEncoding, CalleePosition),
-        (SymbolFqdn, ExactKind, rift_protocol::revision::Revision),
-    >,
+    named: HashMap<(PackageDeclarationRequestPositionEncoding, CalleePosition), NamedCallee>,
 }
+
+type NamedCallee = (
+    SymbolFqdn,
+    ExactKind,
+    rift_protocol::revision::Revision,
+    Option<ReleaseOrigin>,
+);
 
 /// One package position as a request carries it and its answer names it.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct CalleePosition {
     unit: String,
     revision: String,
+    origin: Option<ReleaseOrigin>,
     line: u64,
     character: u64,
 }
@@ -1046,12 +1066,13 @@ impl CalleeDeclarations {
     pub(crate) fn declaration(&self, callee: &PackageCallee) -> Option<CalleeDeclaration> {
         let origin = callee_origin(callee)?;
         let key = (wire_encoding(callee), callee_position(callee, &origin)?);
-        let (id, kind, revision) = self.named.get(&key)?;
+        let (id, kind, revision, target_origin) = self.named.get(&key)?;
         Some(CalleeDeclaration {
             id: id.clone(),
             kind: kind.clone(),
             origin,
             revision: revision.clone(),
+            target_origin: target_origin.clone(),
         })
     }
 }
@@ -2078,7 +2099,7 @@ mod tests {
             commit_hit,
         ];
         let expected = [
-            "rift://symbol/local/rust/app/config#load_config",
+            "rift://symbol/local/~/rust/app/config#load_config",
             unit_identity.as_str(),
             "src/lib.rs",
             block_identity.as_str(),
@@ -2147,9 +2168,9 @@ mod tests {
 
         let example: SearchResult = authored_example();
         let symbol = &example.results[0];
-        let undecodable = "rift://symbol/local/rust/app#%FF";
+        let undecodable = "rift://symbol/local/~/rust/app#%FF";
         let oversized = format!(
-            "rift://symbol/local/rust/app#{}",
+            "rift://symbol/local/~/rust/app#{}",
             "a".repeat(rift_ranking::IDENTITY_BYTES_MAX)
         );
         for invalid in [undecodable, oversized.as_str()] {
@@ -2160,7 +2181,7 @@ mod tests {
                 "invalid symbol FQDN is refused before merging: {invalid}"
             );
         }
-        let placed = "rift://symbol/local/rust/app/config#load_config";
+        let placed = "rift://symbol/local/~/rust/app/config#load_config";
         let with_unit = |hit: SearchHit, unit: &str| SearchHit {
             unit: Some(SourceUnitId(unit.to_owned())),
             ..hit
@@ -2667,7 +2688,7 @@ mod tests {
         };
         assert_eq!(
             release(&pinned(&[("demo", Some("1.0.0"))]), &owner).as_deref(),
-            Some("rift://revision/cargo/crates.io/demo@1.0.0")
+            Some("rift://revision/cargo/demo@1.0.0")
         );
         let several = pinned(&[("demo", Some("1.0.0")), ("demo", Some("2.0.0"))]);
         assert_eq!(several.entries().len(), 2, "{:?}", several.entries());
@@ -2678,6 +2699,24 @@ mod tests {
         ] {
             assert_eq!(release(&context, &owner), None, "{:?}", context.entries());
         }
+        let requested = |registry: &str| RequestedPackage {
+            manager: "cargo".to_owned(),
+            registry: Some(registry.to_owned()),
+            name: "demo".to_owned(),
+            version: Some("1.0.0".to_owned()),
+        };
+        let two_origins = DependencyContext::default().with_requested(
+            &[requested("crates.io"), requested("mirror.example")],
+            rift_dependency::PACKAGES_MAX,
+        );
+        assert_eq!(release(&two_origins, &owner), None);
+        let selected = super::Registry::parse("mirror.example").expect("registry");
+        assert_eq!(
+            super::workspace_release(&two_origins, &owner.address_namespace(), Some(&selected))
+                .map(|release| release.to_string())
+                .as_deref(),
+            Some("rift://revision/cargo/demo@1.0.0")
+        );
         let runtime = SymbolNamespace::Runtime {
             runtime: "cpython".to_owned(),
         };
@@ -2816,8 +2855,9 @@ mod tests {
 
     fn position(name: &str, line: u64) -> super::CalleePosition {
         super::CalleePosition {
-            unit: format!("rift://source/pypi/pypi.org/{name}/{name}/core.py"),
-            revision: format!("rift://revision/pypi/pypi.org/{name}@1.0.0"),
+            unit: format!("rift://source/pypi/{name}/~/{name}/core.py"),
+            revision: format!("rift://revision/pypi/{name}@1.0.0"),
+            origin: Some(super::Registry::parse("pypi.org").expect("origin").into()),
             line,
             character: 4,
         }
@@ -3074,7 +3114,7 @@ mod tests {
         use rift_protocol::read::{Pagination, ReadWarning, SearchHit, SearchParams, SearchResult};
         use serde_json::json;
 
-        let unit = "rift://source/cargo/crates.io/demo/src/lib.rs";
+        let unit = "rift://source/cargo/demo/~/src/lib.rs";
         let package = json!({"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"});
         let hit = |value: serde_json::Value| -> SearchHit {
             serde_json::from_value(value).expect("search hit fixture")
@@ -3087,7 +3127,7 @@ mod tests {
         };
         let declaration = hit(json!({
             "hit": {"target": "symbol", "symbol": {
-                "fqdn": "rift://symbol/cargo/demo/rust/demo#helper_beacon",
+                "fqdn": "rift://symbol/cargo/demo/~/rust/demo#helper_beacon",
                 "language": "rust", "name": "helper_beacon", "kind": "function",
                 "origin": {"location": "dependency", "package": package, "source_kind": "authored"}
             }},
@@ -3177,8 +3217,8 @@ mod captured_runtime_tests {
     use super::declared_kinds_match;
     use rift_protocol::read::{SymbolFacets, SymbolFqdn};
 
-    const ID: &str = "rift://symbol/stdlib/cpython/python/builtins#len";
-    const UNIT: &str = "rift://source/stdlib/cpython/builtins.pyi";
+    const ID: &str = "rift://symbol/stdlib/cpython/~/python/builtins#len";
+    const UNIT: &str = "rift://source/stdlib/cpython/~/builtins.pyi";
     const STUB: &str = "x = 1\ndef len(obj): ...\n";
     const DECLARED: &str = "def len(obj): ...";
 
@@ -3207,7 +3247,7 @@ mod captured_runtime_tests {
                 element
             })
             .collect::<Vec<_>>();
-        let answer = serde_json::json!({"fqdn":symbol.unwrap_or("rift://symbol/stdlib/cpython/python/builtins#other"),"revision":revision,"pagination":{"page":1,"pages":1,"max_results":10,"total":1},"declarations":[{
+        let answer = serde_json::json!({"fqdn":symbol.unwrap_or("rift://symbol/stdlib/cpython/~/python/builtins#other"),"revision":revision,"pagination":{"page":1,"pages":1,"max_results":10,"total":1},"declarations":[{
             "span":span,"kind":root["kind"],
             "source":{"span":span,"text":root["source"]},"syntax":syntax
         }]});
@@ -3237,7 +3277,7 @@ mod captured_runtime_tests {
             Some(ID),
             &[syntax_element(
                 0,
-                "rift://source/stdlib/cpython/other.pyi",
+                "rift://source/stdlib/cpython/~/other.pyi",
                 6,
                 DECLARED,
             )],

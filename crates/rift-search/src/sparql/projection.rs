@@ -116,7 +116,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut builder = GraphDataset::builder(GraphLimits::default());
         let fixture = json!({
-            "from": "rift://symbol/local/rust/app/caller", "to": "rift://symbol/local/rust/app/callee",
+            "from": "rift://symbol/local/~/rust/app/caller", "to": "rift://symbol/local/~/rust/app/callee",
             "kind": "calls", "kinds": ["calls"], "provider": "static", "derivation": "resolution",
             "occurrence": {"unit": "rift://source/project/src/lib.rs", "range": {"start": 10, "end": 16}}
         });

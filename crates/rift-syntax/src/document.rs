@@ -1299,7 +1299,7 @@ impl SyntaxFacts {
 
 #[cfg(test)]
 mod tests {
-    use rift_core::{PROVIDER_SYMBOL_ID_BYTES_MAX, symbol_identity};
+    use rift_core::{PROVIDER_SYMBOL_ID_BYTES_MAX, declaration_address};
 
     use super::*;
     use crate::contribution::DocumentPlacement;
@@ -1711,7 +1711,7 @@ mod tests {
             .iter()
             .map(|symbol| symbol.provider_address("yaml", path().as_str()))
             .collect::<Vec<_>>();
-        let first = symbol_identity("yaml", path().as_str(), "updates > package-ecosystem");
+        let first = declaration_address("yaml", path().as_str(), "updates > package-ecosystem", 0);
         assert_eq!(addresses, [first.clone(), format!("{first}#1")]);
     }
 

@@ -107,8 +107,8 @@ fn python_repeated_declarations_share_one_identity() {
             .map(SymbolFqdn::as_str)
             .collect::<Vec<_>>(),
         [
-            "rift://symbol/local/python/main",
-            "rift://symbol/local/python/main#beacon"
+            "rift://symbol/local/~/python/main",
+            "rift://symbol/local/~/python/main#beacon"
         ]
     );
 }
@@ -122,7 +122,7 @@ fn python_captured_digest_keeps_module_for_malformed_source_facts() {
         ordinary.keys().map(String::as_str).collect::<Vec<_>>(),
         ["."]
     );
-    assert_eq!(ordinary["."].as_str(), "rift://symbol/local/python/main");
+    assert_eq!(ordinary["."].as_str(), "rift://symbol/local/~/python/main");
 }
 use rift_protocol::identity::SymbolNamespace;
 use rift_syntax::SyntaxLimits;

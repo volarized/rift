@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use super::{CapturedViewId, ExactSymbolParams, ExactSymbolResult, SymbolFacet};
 use crate::read::{Symbol, SymbolFqdn, SymbolInclude};
 
-const ID: &str = "rift://symbol/local/rust/app/parser/parse";
+const ID: &str = "rift://symbol/local/~/rust/app/parser/parse";
 const VIEW: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const COMMIT_REVISION: &str = "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1";
 
@@ -77,7 +77,7 @@ fn exact_requests_validate_identity_and_reject_removed_fields() {
     for malformed in [
         "parse",
         "rift://symbol/rust/src/lib.rs/parse#",
-        "rift://symbol/local/rust/app/%70arse",
+        "rift://symbol/local/~/rust/app/%70arse",
     ] {
         assert!(serde_json::from_value::<ExactSymbolParams>(json!({"fqdn": malformed})).is_err());
     }
@@ -227,14 +227,14 @@ fn source_less_success_stays_distinct_from_missing_and_unavailable() {
     let result: ExactSymbolResult = serde_json::from_value(found.clone()).expect("valid fixture");
     assert!(result.is_valid_for(&requested));
     assert_eq!(serde_json::to_value(result).expect("valid fixture"), found);
-    for altered in [Value::Null, json!("rift://symbol/local/rust/app/other")] {
+    for altered in [Value::Null, json!("rift://symbol/local/~/rust/app/other")] {
         let mut value = found.clone();
         value["symbol"]["fqdn"] = altered;
         let result: ExactSymbolResult = serde_json::from_value(value).expect("valid fixture");
         assert!(!result.is_valid_for(&requested));
     }
     let mut released = found.clone();
-    released["revision"] = json!("rift://revision/cargo/crates.io/app@1.0.0");
+    released["revision"] = json!("rift://revision/cargo/app@1.0.0");
     assert!(
         !serde_json::from_value::<ExactSymbolResult>(released)
             .expect("valid fixture")
@@ -256,7 +256,7 @@ fn source_less_success_stays_distinct_from_missing_and_unavailable() {
     let missing = json!({
         "outcome": "missing",
         "symbol_not_found": {"fqdn": ID, "alternatives": [{
-            "fqdn": "rift://symbol/local/rust/app/parser/read",
+            "fqdn": "rift://symbol/local/~/rust/app/parser/read",
             "name": "read",
             "match_context": ["module", "name"]
         }]},
@@ -284,12 +284,12 @@ fn exact_request_schema_advertises_codec_owners_and_declaration_bounds() {
     let validator = jsonschema::validator_for(&schema).expect("schema compiles");
     for id in [
         ID,
-        "rift://symbol/local@sdk/rust/app#load",
-        "rift://symbol/local:docs/typescript/page#beacon",
-        "rift://symbol/local@sdk:docs/typescript/page#beacon",
-        "rift://symbol/npm/@types/node/typescript/node:buffer#Buffer",
-        "rift://symbol/stdlib/cpython/python/builtins#len",
-        "rift://symbol/cargo/demo/rust/demo#run",
+        "rift://symbol/local@sdk/~/rust/app#load",
+        "rift://symbol/local:docs/~/typescript/page#beacon",
+        "rift://symbol/local@sdk:docs/~/typescript/page#beacon",
+        "rift://symbol/npm/@types/node/~/typescript/node:buffer#Buffer",
+        "rift://symbol/stdlib/cpython/~/python/builtins#len",
+        "rift://symbol/cargo/demo/~/rust/demo#run",
     ] {
         SymbolFqdn::parse(id).expect("canonical fixture");
         assert!(validator.is_valid(&json!({"fqdn": id})), "{id}");
@@ -310,7 +310,7 @@ fn exact_request_schema_advertises_codec_owners_and_declaration_bounds() {
     assert!(!view_validator.is_valid(&json!(VIEW.to_uppercase())));
 }
 
-const PACKAGE_ID: &str = "rift://symbol/cargo/demo/rust/demo#run";
+const PACKAGE_ID: &str = "rift://symbol/cargo/demo/~/rust/demo#run";
 
 /// A found package symbol whose history lists three release edges, newest release first.
 fn released_symbol() -> Value {
@@ -320,19 +320,19 @@ fn released_symbol() -> Value {
     json!({
         "outcome": "found",
         "symbol": symbol,
-        "revision": "rift://revision/cargo/crates.io/demo@1.1.0",
+        "revision": "rift://revision/cargo/demo@1.1.0",
         "declarations": [],
         "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0},
         "history": {
             "symbol": PACKAGE_ID,
             "edges": [
-                {"edge": "removed_in_release", "revision": "rift://revision/cargo/crates.io/demo@2.0.0"},
+                {"edge": "removed_in_release", "revision": "rift://revision/cargo/demo@2.0.0"},
                 {
                     "edge": "changed_in_release",
-                    "revision": "rift://revision/cargo/crates.io/demo@1.1.0",
+                    "revision": "rift://revision/cargo/demo@1.1.0",
                     "change": "signature_changed"
                 },
-                {"edge": "introduced_in_release", "revision": "rift://revision/cargo/crates.io/demo@1.0.0"}
+                {"edge": "introduced_in_release", "revision": "rift://revision/cargo/demo@1.0.0"}
             ],
             "complete": true
         }
@@ -373,7 +373,8 @@ fn release_history_answers_only_for_its_package_owner() {
         serde_json::from_value::<ExactSymbolResult>(altered)
             .map(|result| result.is_valid_for(&requested))
     };
-    let other_owner = json!([{"edge": "introduced_in_release", "revision": "rift://revision/cargo/crates.io/other@1.0.0"}]);
+    let other_owner =
+        json!([{"edge": "introduced_in_release", "revision": "rift://revision/cargo/other@1.0.0"}]);
     assert!(
         !altered("edges", other_owner).expect("valid fixture"),
         "a release of another owner"
@@ -389,11 +390,8 @@ fn release_history_answers_only_for_its_package_owner() {
         "a commit edge for a package"
     );
     assert!(
-        !altered(
-            "symbol",
-            json!("rift://symbol/cargo/crates.io/demo/rust/demo/stop")
-        )
-        .expect("valid fixture"),
+        !altered("symbol", json!("rift://symbol/cargo/demo/~/rust/demo#stop"))
+            .expect("valid fixture"),
         "a history of another symbol"
     );
     assert!(
@@ -446,7 +444,7 @@ fn symbol_fqdns_name_the_refused_field_and_the_broken_rule() {
         fqdn: SymbolFqdns,
     }
 
-    const ID: &str = "rift://symbol/local/rust/app/parser#parse";
+    const ID: &str = "rift://symbol/local/~/rust/app/parser#parse";
     let refusal = |value: Value| {
         let refused = serde_path_to_error::deserialize::<_, Selection>(value)
             .expect_err("the selection is refused");

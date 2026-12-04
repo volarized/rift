@@ -336,7 +336,7 @@ fn restored_facts_in_child() {
         assert!(identity.matches_namespace(&restored.publication().namespace));
         assert_eq!(
             restored.publication().revision.to_string(),
-            "rift://revision/cargo/crates.io/beacon@2.0.0"
+            "rift://revision/cargo/beacon@2.0.0"
         );
         assert!(declaration.unit.0.ends_with("/src/moved.rs"));
     }

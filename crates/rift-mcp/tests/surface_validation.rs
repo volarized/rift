@@ -166,7 +166,7 @@ fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
 fn exact_reads_require_the_fqdn_field() {
     use rift_protocol::{mcp_edges::EdgesParams, mcp_symbol::SymbolsParams, read::FacetsParams};
 
-    let address = "rift://symbol/local/rust/app#beacon";
+    let address = "rift://symbol/local/~/rust/app#beacon";
     for field in ["fqdn", "id", "symbol"] {
         let request = json!({ (field): address });
         let accepted = field == "fqdn";
@@ -228,7 +228,7 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
     assert_eq!(
         request_reaches_dependencies(
             "facets",
-            &json!({"fqdn":"rift://symbol/local/rust/demo#beacon"})
+            &json!({"fqdn":"rift://symbol/local/~/rust/demo#beacon"})
         ),
         Some(false)
     );
@@ -1224,7 +1224,7 @@ async fn a_runtime_walk_with_captured_sources_matches_the_served_schema() -> Tes
     assert_eq!(rows.len(), 1, "{structured}");
     assert_eq!(
         workspace_client::query::iri(&rows[0], "symbol")?,
-        "rift://symbol/stdlib/cpython/python/builtins#len",
+        "rift://symbol/stdlib/cpython/~/python/builtins#len",
         "{structured}"
     );
     assert!(structured.get("warnings").is_none(), "{structured}");

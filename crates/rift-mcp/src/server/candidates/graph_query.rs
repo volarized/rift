@@ -13,7 +13,7 @@ use rift_protocol::read::{Pagination, ReadWarning, SearchResult};
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
 use rift_search::sparql::{
-    AdjacencySelection, GraphDataset, GraphLimits, GraphQuery, QueryAnswerProjection,
+    AdjacencySelection, GraphDataset, GraphFact, GraphLimits, GraphQuery, QueryAnswerProjection,
     QueryCancellation, SemanticInventory,
 };
 use rift_server::InventoryCoverage;
@@ -415,6 +415,7 @@ impl RiftMcp {
             } else if query.symbol_selection().is_some()
                 || query.history_selection().is_some()
                 || query.syntax_element_selection().is_some()
+                || query.reads_only_package_namespaces()
                 || !query.reads_base()
             {
                 Ok(Ok(AcquiredAdjacency::default()))
@@ -710,7 +711,7 @@ impl AcquiredGraph {
             }
         }
         let input = reads.local_search_view_input(true)?;
-        let mut dataset = GraphDataset::builder(limits);
+        let mut dataset = local_graph(query, limits, &reads, cancellation)?;
         let mut inventory = InventoryCoverage::Complete;
         if let Some(selected) = &selected {
             if let Err(error) = acquired.project(&mut dataset, selected, &input) {
@@ -792,6 +793,24 @@ impl AcquiredGraph {
         };
         retention.store(views, input, cancellation)
     }
+}
+
+fn local_graph(
+    query: &GraphQuery,
+    limits: GraphLimits,
+    reads: &rift_server::ReadService,
+    cancellation: &QueryCancellation,
+) -> Result<rift_search::sparql::GraphDatasetBuilder, RiftError> {
+    let mut dataset = GraphDataset::builder(limits);
+    if query.reads_package_namespaces() {
+        for namespace in reads.dependency_context().package_namespaces() {
+            if cancellation.is_cancelled() {
+                return errors::search::query_cancelled().fail();
+            }
+            dataset.insert(GraphFact::PackageNamespace(namespace))?;
+        }
+    }
+    Ok(dataset)
 }
 
 struct QueryRetention<'answer> {
@@ -1035,7 +1054,7 @@ mod tests {
         let mut triples = vec![triple(
             "to",
             RdfTerm::Iri {
-                value: "rift://symbol/local/rust/app#callee".to_owned(),
+                value: "rift://symbol/local/~/rust/app#callee".to_owned(),
             },
         )];
         triples.extend(["engine", "lsp", "static"].map(|provider| {
@@ -1571,10 +1590,10 @@ mod tests {
         Ok(())
     }
 
-    const ROOT: &str = "rift://symbol/cargo/demo/rust/demo#root";
-    const A: &str = "rift://symbol/cargo/demo/rust/demo#a";
-    const B: &str = "rift://symbol/cargo/dependency/rust/dependency#b";
-    const C: &str = "rift://symbol/cargo/dependency/rust/dependency#c";
+    const ROOT: &str = "rift://symbol/cargo/demo/~/rust/demo#root";
+    const A: &str = "rift://symbol/cargo/demo/~/rust/demo#a";
+    const B: &str = "rift://symbol/cargo/dependency/~/rust/dependency#b";
+    const C: &str = "rift://symbol/cargo/dependency/~/rust/dependency#c";
     const VIEW: &str = "7acfa78d70b3a8211b44149026dbab4c5f28bbf93240d7817235d3722481069d";
 
     fn json_response(value: &Value) -> impl axum::response::IntoResponse + use<> {
@@ -1638,7 +1657,7 @@ mod tests {
         });
         let prefix = "// header\n";
         let text = format!("{prefix}fn {name}() {{ \"café\"; }}");
-        let unit = format!("rift://source/cargo/crates.io/{package}/src/{name}.rs");
+        let unit = format!("rift://source/cargo/{package}/~/src/{name}.rs");
         let digest =
             data_encoding::HEXLOWER.encode(rift_core::FileDigest::of(text.as_bytes()).as_bytes());
         (
@@ -1705,10 +1724,10 @@ mod tests {
             }))
     }
 
-    const PACKAGE_GREETING: &str = "rift://symbol/pypi/greeting/python/greeting/core#greet";
-    const PACKAGE_BRIDGE: &str = "rift://symbol/pypi/otherpkg/python/otherpkg#bridge";
-    const PACKAGE_ENTRY: &str = "rift://symbol/pypi/otherpkg/python/otherpkg#entry";
-    const PACKAGE_OUTER: &str = "rift://symbol/pypi/otherpkg/python/otherpkg#outer";
+    const PACKAGE_GREETING: &str = "rift://symbol/pypi/greeting/~/python/greeting/core#greet";
+    const PACKAGE_BRIDGE: &str = "rift://symbol/pypi/otherpkg/~/python/otherpkg#bridge";
+    const PACKAGE_ENTRY: &str = "rift://symbol/pypi/otherpkg/~/python/otherpkg#entry";
+    const PACKAGE_OUTER: &str = "rift://symbol/pypi/otherpkg/~/python/otherpkg#outer";
 
     fn reverse_graph_routes() -> axum::Router {
         use axum::routing::post;
@@ -1837,7 +1856,7 @@ mod tests {
         for (query, expected) in [
             (
                 query.clone(),
-                ["rift://symbol/local/python/app#hello", PACKAGE_BRIDGE].as_slice(),
+                ["rift://symbol/local/~/python/app#hello", PACKAGE_BRIDGE].as_slice(),
             ),
             (inverse, [PACKAGE_OUTER].as_slice()),
         ] {
@@ -1905,7 +1924,7 @@ mod tests {
         let QueryReadResult::Results(answer) = response else {
             return Err(format!("identified callers remain available: {response:?}").into());
         };
-        let expected = ["rift://symbol/local/python/app#hello", PACKAGE_BRIDGE];
+        let expected = ["rift://symbol/local/~/python/app#hello", PACKAGE_BRIDGE];
         assert!(
             matches!(&answer.answer, QueryAnswer::Bindings { bindings, .. }
         if bindings.len() == expected.len() && bindings.iter().all(|row|
@@ -2141,17 +2160,11 @@ mod tests {
         assert_eq!(bindings.len(), 1);
         let row = serde_json::to_value(&bindings[0])?;
         assert_eq!(row["source"]["value"], "fn a() { \"café\"; }");
-        assert_eq!(
-            row["unit"]["value"],
-            "rift://source/cargo/crates.io/demo/src/a.rs"
-        );
+        assert_eq!(row["unit"]["value"], "rift://source/cargo/demo/~/src/a.rs");
         assert_eq!(row["provider"]["value"], "static");
         assert_eq!(row["start"]["value"], "10");
         assert_eq!(row["end"]["value"], "29");
-        assert_eq!(
-            row["revision"]["value"],
-            "rift://revision/cargo/crates.io/demo@1.0.0"
-        );
+        assert_eq!(row["revision"]["value"], "rift://revision/cargo/demo@1.0.0");
 
         let metadata = server.graph_query(QueryParams {
             query: format!("SELECT ?kind {{ <{ROOT}> :calls ?target . ?syntax_element :of ?target; :index 0; :kind ?kind }}"),
@@ -2199,13 +2212,13 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        json!({"symbols":[{"fqdn":ROOT,"revision":release,"declarations":declarations,"pagination":pagination}]})
+        json!({"symbols":[{"fqdn":ROOT,"revision":release,"origin":{"kind":"registry","endpoint":"crates.io"},"declarations":declarations,"pagination":pagination}]})
     }
 
     #[tokio::test]
     async fn graph_query_reads_remote_syntax_element_pages_at_the_selected_release() -> TestResult {
-        const RELEASE: &str = "rift://revision/cargo/crates.io/demo@1.0.0";
-        const UNIT: &str = "rift://source/cargo/crates.io/demo/src/lib.rs";
+        const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
+        const UNIT: &str = "rift://source/cargo/demo/~/src/lib.rs";
         let pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = Arc::clone(&pages);
         let app = remote_graph_routes(
@@ -2217,6 +2230,7 @@ mod tests {
             let request: Value = serde_json::from_slice(&bytes).expect("exact symbol request");
             assert_eq!(request["fqdn"], ROOT);
             assert_eq!(request["revision"], RELEASE);
+            assert_eq!(request["registry"], "crates.io");
             let origin = json!({
                 "source_kind":"authored", "location":"dependency",
                 "package":{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}
@@ -2234,6 +2248,7 @@ mod tests {
                 let request: Value = serde_json::from_slice(&bytes).expect("exact syntax element request");
                 assert_eq!(request["fqdn"], ROOT);
                 assert_eq!(request["revision"], RELEASE);
+            assert_eq!(request["registry"], "crates.io");
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 json_response(&remote_facet_page(&request, RELEASE, UNIT))
             }
@@ -2328,6 +2343,104 @@ mod tests {
             if matches!(&result.answer, QueryAnswer::Bindings { bindings, .. }
                 if matches!(&bindings[0]["n"], rift_protocol::query::RdfTerm::Literal { value, .. } if value == "2"))),
             "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn graph_projects_only_manifest_package_links_and_keeps_symbols_local() -> TestResult {
+        use rift_protocol::identity::SymbolFqdn;
+        use rift_protocol::query::RdfTerm;
+
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(
+            directory.path(),
+            "[[dependencies.packages]]
+manager='pypi'
+registry='pypi.org'
+name='graph-fixture'
+version='1.0.0'
+",
+        )?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]
+name='graph-fixture'
+version='1.0.0'
+[lib]
+path='lib.rs'
+",
+        )?;
+        std::fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn alpha() {}
+pub fn beta() {}
+",
+        )?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let query = "SELECT ?value FROM NAMED <urn:rift:graph:local> {
+            GRAPH <urn:rift:graph:local> {
+                <rift://namespace/local> a :Namespace; :packageNamespace ?value .
+                ?value a :Namespace .
+            }
+        }";
+        for (query, expected) in [
+            (query, Some("rift://namespace/cargo/graph-fixture")),
+            (
+                "SELECT ?value { <rift://namespace/local> :packageNamespace ?value . }",
+                Some("rift://namespace/cargo/graph-fixture"),
+            ),
+            ("SELECT ?value { ?value a :Symbol; :name 'alpha' . }", None),
+        ] {
+            let response = server
+                .graph_query(QueryParams {
+                    query: query.to_owned(),
+                    language: QueryLanguage::Sparql,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|failure| format!("{failure:?}"))?
+                .0
+                .result;
+            let QueryReadResult::Results(result) = response else {
+                return Err(format!("expected query results, got {response:?}").into());
+            };
+            let QueryAnswer::Bindings { bindings, .. } = &result.answer else {
+                return Err(format!("expected bindings, got {:?}", result.answer).into());
+            };
+            let [binding] = bindings.as_slice() else {
+                return Err(format!("expected one binding, got {bindings:?}").into());
+            };
+            let RdfTerm::Iri { value } = &binding["value"] else {
+                return Err(format!("expected an IRI, got {binding:?}").into());
+            };
+            if let Some(expected) = expected {
+                assert_eq!(value, expected);
+            } else {
+                assert!(SymbolFqdn::parse(value)?.namespace().is_local(), "{value}");
+            }
+        }
+        let unsupported = server
+            .graph_query(QueryParams {
+                query: "SELECT ?value { <rift://namespace/local> :packageNamespace ?value .                          ?value :unservedNamespaceField ?unknown . }".to_owned(),
+                language: QueryLanguage::Sparql,
+                ..Default::default()
+            })
+            .await
+            .map_err(|failure| format!("{failure:?}"))?
+            .0
+            .result;
+        assert!(
+            matches!(
+                unsupported,
+                QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
+                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    ..
+                })
+            ),
+            "{unsupported:?}"
         );
         Ok(())
     }
@@ -2628,8 +2741,8 @@ mod tests {
             &files,
             ":implements",
             &[
-                "rift://symbol/cargo/serde_json/rust/serde_json#to_string",
-                "rift://symbol/stdlib/rust/rust/std/fmt#Display",
+                "rift://symbol/cargo/serde_json/~/rust/serde_json#to_string",
+                "rift://symbol/stdlib/rust/~/rust/std/fmt#Display",
             ],
         )
         .await
@@ -2652,9 +2765,9 @@ mod tests {
             &files,
             ":extends",
             &[
-                "rift://symbol/pypi/greeting/python/greeting/core#greet",
-                "rift://symbol/stdlib/cpython/python/builtins#len",
-                "rift://symbol/pypi/greeting/python/greeting/core#Base",
+                "rift://symbol/pypi/greeting/~/python/greeting/core#greet",
+                "rift://symbol/stdlib/cpython/~/python/builtins#len",
+                "rift://symbol/pypi/greeting/~/python/greeting/core#Base",
             ],
         )
         .await
@@ -2677,8 +2790,8 @@ mod tests {
             &files,
             ":implements",
             &[
-                "rift://symbol/npm/zod/typescript/zod#parse",
-                "rift://symbol/npm/zod/typescript/zod#ZodType",
+                "rift://symbol/npm/zod/~/typescript/zod#parse",
+                "rift://symbol/npm/zod/~/typescript/zod#ZodType",
             ],
         )
         .await

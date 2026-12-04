@@ -18,6 +18,8 @@ pub enum VocabularyClass {
     Edge,
     /// A logical, timeless unit of code.
     Symbol,
+    /// A source namespace, including a project or a package.
+    Namespace,
     /// A physical part of a symbol, addressed by its content.
     SyntaxElement,
     /// One physical usage of a symbol.
@@ -106,6 +108,8 @@ pub enum VocabularyProperty {
     CommitCount,
     /// A revision depends on a revision.
     Uses,
+    /// The package namespace declared by a workspace manifest.
+    PackageNamespace,
 }
 
 /// A resource a vocabulary property connects.
@@ -145,6 +149,7 @@ pub struct PropertyDefinition {
 
 const EDGE: VocabularyResource = VocabularyResource::Class(VocabularyClass::Edge);
 const SYMBOL: VocabularyResource = VocabularyResource::Class(VocabularyClass::Symbol);
+const NAMESPACE: VocabularyResource = VocabularyResource::Class(VocabularyClass::Namespace);
 const SYNTAX_ELEMENT: VocabularyResource =
     VocabularyResource::Class(VocabularyClass::SyntaxElement);
 const OCCURRENCE: VocabularyResource = VocabularyResource::Class(VocabularyClass::Occurrence);
@@ -165,7 +170,10 @@ impl VocabularyClass {
         match self {
             Self::Edge => "One directed edge between symbols, with its provider and derivation.",
             Self::Symbol => {
-                "A logical, timeless unit of code with an FQDN such as `rift://symbol/<namespace>/<language>/<qualified path>`. Several declarations of one path are several facets of one symbol."
+                "A logical, timeless unit of code: `rift://symbol/<namespace>/~/<language>/<module>[#<fragment>]`. Several declarations of one path are several facets of one symbol."
+            }
+            Self::Namespace => {
+                "A source namespace, such as `rift://namespace/local` or `rift://namespace/npm/@types/node`."
             }
             Self::SyntaxElement => {
                 "A syntax element inside a facet carries `of`, `facet` and `index`. Outside every facet it carries `unit` and `index`. Its `range` locates it at the read's revision."
@@ -174,7 +182,7 @@ impl VocabularyClass {
                 "One physical definition or use of a symbol. A definition occurrence identifies a facet by its unit, byte range and revision."
             }
             Self::Revision => {
-                "A point on the history axis: `rift://revision/git/<commit sha>`, a package or runtime release such as `rift://revision/cargo/crates.io/demo@1.0.0`, or a served working tree `rift://revision/tree/<origin>.<serial>`."
+                "A point on the history axis: `rift://revision/git/<commit sha>`, a package or runtime release such as `rift://revision/cargo/demo@1.0.0`, or a served working tree `rift://revision/tree/<origin>.<serial>`."
             }
             Self::SourceUnit => {
                 "A physical file with a revision-free identity, such as `rift://source/project/src/lib.rs`."
@@ -367,6 +375,11 @@ impl VocabularyProperty {
                 &[REVISION],
                 Resource(REVISION),
                 "The workspace revision depends on the package or runtime revision.",
+            ),
+            Self::PackageNamespace => (
+                &[NAMESPACE],
+                Resource(NAMESPACE),
+                "A workspace manifest declares this package namespace.",
             ),
         };
         PropertyDefinition {

@@ -45,7 +45,7 @@ export function create() { return Result.make(); }
         &[("main.ts", source)],
         r#"{"name":"fixture","version":"1.0.0","type":"module"}"#,
     );
-    let identity = "rift://symbol/local/typescript/@file/main.ts#Result";
+    let identity = "rift://symbol/local/~/typescript/@file/main.ts#Result";
     let mut actual = index
         .edges()
         .edges()
@@ -3695,7 +3695,7 @@ fn test_npm_entries_outside_the_index_leave_the_package_index_its_own_path() {
         let expected = ["big.js", "index.js"]
             .into_iter()
             .filter(|path| !limited || *path == "index.js")
-            .map(|path| format!("rift://symbol/local/javascript/@file/{path}#load"))
+            .map(|path| format!("rift://symbol/local/~/javascript/@file/{path}#load"))
             .collect::<Vec<_>>();
         assert_eq!(identities, expected, "{main}");
     }

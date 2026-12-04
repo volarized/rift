@@ -6,9 +6,9 @@ use rift_protocol::{
 };
 use serde_json::{Value, json};
 
-const ID: &str = "rift://symbol/stdlib/cpython/python/json/dumps";
+const ID: &str = "rift://symbol/stdlib/cpython/~/python/json/dumps";
 const RELEASE: &str = "rift://revision/stdlib/cpython@3.13.0";
-const IMPLEMENTATION: &str = "rift://source/stdlib/cpython/json/__init__.py";
+const IMPLEMENTATION: &str = "rift://source/stdlib/cpython/~/json/__init__.py";
 const STUB: &str = "rift://source/external/typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";
 const OTHER_RESOLVER: &str = "rift://source/project/typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";
 const UNPINNED: &str = "rift://source/external/typeshed-main/stdlib/json/__init__.pyi";
@@ -66,7 +66,7 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
         ("/revision", json!("rift://revision/stdlib/cpython@3.12.0")),
         (
             "/symbol/fqdn",
-            json!("rift://symbol/stdlib/pypy/python/json/dumps"),
+            json!("rift://symbol/stdlib/pypy/~/python/json/dumps"),
         ),
     ] {
         let mut invalid = expected.clone();
@@ -76,7 +76,7 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
         assert_registered_field(&error, "rift.client.response_invalid", "body");
     }
 
-    let other_id = "rift://symbol/stdlib/pypy/python/json/dumps";
+    let other_id = "rift://symbol/stdlib/pypy/~/python/json/dumps";
     let other_release = "rift://revision/stdlib/pypy@3.13.0";
     let other_request: ExactSymbolParams =
         serde_json::from_value(json!({"fqdn":other_id,"revision":other_release}))
@@ -86,7 +86,7 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
     other["symbol"]["fqdn"] = json!(other_id);
     other["symbol"]["origin"]["runtime"]["runtime"] = json!("pypy");
     other["declarations"][1]["origin"] = other["symbol"]["origin"].clone();
-    other["declarations"][1]["unit"] = json!("rift://source/stdlib/pypy/json/__init__.py");
+    other["declarations"][1]["unit"] = json!("rift://source/stdlib/pypy/~/json/__init__.py");
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(other)).await;
     let error = client
         .symbol(&other_request)
@@ -131,7 +131,7 @@ async fn runtime_syntax_element_continuation_accepts_the_pinned_typeshed_stub() 
         ("/declarations/0/syntax/0/language", json!("rust")),
         (
             "/declarations/0/syntax/0/unit",
-            json!("rift://source/stdlib/pypy/json/__init__.py"),
+            json!("rift://source/stdlib/pypy/~/json/__init__.py"),
         ),
         ("/revision", json!("rift://revision/stdlib/cpython@3.12.0")),
     ] {

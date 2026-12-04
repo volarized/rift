@@ -978,7 +978,7 @@ mod tests {
         .expect("semantics")
         .semantics;
         let assembled = semantics
-            .assembled("rift://symbol/rust/src/lib.rs/beacon")
+            .assembled("rift://declaration/rust/src/lib.rs/beacon")
             .expect("assembled symbol");
         assert_eq!(
             assembled

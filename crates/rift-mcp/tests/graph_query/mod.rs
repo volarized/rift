@@ -461,7 +461,7 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
 
     let uncovered = statement(
         &client,
-        "ASK { <rift://symbol/pypi/otherpkg/python/otherpkg#entry> \
+        "ASK { <rift://symbol/pypi/otherpkg/~/python/otherpkg#entry> \
          :usages ?u . ?u :kind 'calls' }",
     )
     .await?;
@@ -853,7 +853,7 @@ async fn disabled_local_symbol_inventory_keeps_an_exact_local_symbol() -> TestRe
     .await?;
     let answer = statement(
         &client,
-        "SELECT ?name { <rift://symbol/local/python/graph#beacon> :name ?name }",
+        "SELECT ?name { <rift://symbol/local/~/python/graph#beacon> :name ?name }",
     )
     .await?;
     let [row] = query::rows(&answer)? else {

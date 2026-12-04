@@ -11,7 +11,7 @@ fn readers(body: &str) -> Vec<String> {
     calls(&result, "main.py")
         .filter(|edge| {
             source_of(edge, &source).ends_with(".read()")
-                && target(edge) == "rift://symbol/local/python/main#Item/read"
+                && target(edge) == "rift://symbol/local/~/python/main#Item/read"
         })
         .filter_map(|edge| edge.edge_from.as_ref())
         .map(|from| {
@@ -223,8 +223,8 @@ fn test_python_cyclic_elements_and_attributes_stay_within_their_budget() {
         .filter_map(|edge| edge.edge_from.as_ref())
         .map(|from| from.as_str().to_owned())
         .collect::<Vec<_>>();
-    let mut expected = vec!["rift://symbol/local/python/main#Owner/use"; names.len()];
-    expected.push("rift://symbol/local/python/main#use");
+    let mut expected = vec!["rift://symbol/local/~/python/main#Owner/use"; names.len()];
+    expected.push("rift://symbol/local/~/python/main#use");
     assert_eq!(owners, expected);
 }
 

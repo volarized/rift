@@ -266,7 +266,7 @@ struct Context {
 
 impl Context {
     fn new(owner: &SymbolNamespace, revision: &Revision) -> Result<Self, RiftError> {
-        if !revision.answers_for(owner) {
+        if owner.validate().is_err() || !revision.answers_for(owner) {
             return Err(invalid("publication revision belongs to another owner"));
         }
         let version = revision

@@ -117,7 +117,7 @@ pub struct CapturedView {
 #[schemars(extend("rift:since" = "v0.0.4"))]
 #[schemars(extend("examples" = [
     {
-        "fqdn": "rift://symbol/local/rust/app/parser#parse",
+        "fqdn": "rift://symbol/local/~/rust/app/parser#parse",
         "include": {
             "documentation": true
         }
@@ -157,17 +157,17 @@ pub struct ExactSymbolParams {
 #[schemars(extend("rift:since" = "v0.0.109"))]
 #[schemars(extend("examples" = [
     {
-        "fqdn": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+        "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
         "registry": "crates.io",
-        "revision": "rift://revision/cargo/crates.io/itoa@1.0.18"
+        "revision": "rift://revision/cargo/itoa@1.0.18"
     },
     {
         "fqdn": [
-            "rift://symbol/cargo/itoa/rust/itoa#Buffer",
-            "rift://symbol/cargo/itoa/rust/itoa#Integer"
+            "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+            "rift://symbol/cargo/itoa/~/rust/itoa#Integer"
         ],
         "registry": "crates.io",
-        "revision": "rift://revision/cargo/crates.io/itoa@1.0.18"
+        "revision": "rift://revision/cargo/itoa@1.0.18"
     }
 ]))]
 pub struct ExactSymbolsParams {
@@ -549,7 +549,7 @@ pub enum SymbolUnavailableReason {
 #[schemars(extend("examples" = [
     {
         "outcome": "unavailable",
-        "fqdn": "rift://symbol/local/rust/app/parser#parse",
+        "fqdn": "rift://symbol/local/~/rust/app/parser#parse",
         "reason": "insufficient_coverage"
     }
 ]))]
@@ -581,6 +581,9 @@ pub enum ExactSymbolResult {
         symbol_not_found: SymbolNotFound,
         /// The revision this answer was read at: a commit, a release, or a working tree.
         revision: Revision,
+        /// The origin searched for this package symbol.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<crate::identity::ReleaseOrigin>,
         /// Warnings, including incomplete candidate work.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<ReadWarning>,
@@ -627,8 +630,11 @@ impl ExactSymbolResult {
     fn is_valid_for_selection(&self, requested: &SymbolFqdn, registry: Option<&Registry>) -> bool {
         let answered = self
             .revision()
-            .is_none_or(|revision| revision.answers_for_symbol(requested, registry));
+            .is_none_or(|revision| revision.answers_for_symbol(requested));
+        let package = requested.namespace().is_package();
+        let selector_valid = package || registry.is_none();
         answered
+            && selector_valid
             && match self {
                 Self::Found {
                     symbol,
@@ -637,6 +643,8 @@ impl ExactSymbolResult {
                     ..
                 } => {
                     symbol.fqdn.as_ref() == Some(requested)
+                        && registry
+                            .is_none_or(|registry| symbol.registry.as_ref() == Some(registry))
                         && history
                             .as_ref()
                             .is_none_or(|history| history.is_valid_for(requested))
@@ -648,9 +656,16 @@ impl ExactSymbolResult {
                             .all(|declaration| declaration.is_valid_for(symbol))
                 }
                 Self::Missing {
-                    symbol_not_found, ..
+                    symbol_not_found,
+                    origin,
+                    ..
                 } => {
-                    symbol_not_found.fqdn == *requested && symbol_not_found.alternatives.len() <= 3
+                    crate::identity::ReleaseOrigin::valid_selection(
+                        package,
+                        origin.as_ref(),
+                        registry,
+                    ) && symbol_not_found.fqdn == *requested
+                        && symbol_not_found.alternatives.len() <= 3
                 }
                 Self::Unavailable { fqdn, .. } => fqdn == requested,
             }

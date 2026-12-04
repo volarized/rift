@@ -1328,7 +1328,7 @@ mod tests {
             panic!("one caller")
         };
         assert!(answer.complete);
-        let spelled = SymbolFqdn::parse("rift://symbol/cargo/dependency/rust/dependency#alias")
+        let spelled = SymbolFqdn::parse("rift://symbol/cargo/dependency/~/rust/dependency#alias")
             .expect("canonical symbol FQDN");
         assert_eq!(
             answer.local,

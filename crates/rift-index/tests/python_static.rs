@@ -64,7 +64,7 @@ fn test_python_reexports_keep_the_written_module_and_terminal_import() {
         ),
         ("pkg/refused.py", refused),
     ]);
-    let prefix = "rift://symbol/local/python/pkg/";
+    let prefix = "rift://symbol/local/~/python/pkg/";
     for (kind, owner, target, spelling) in [
         ("imports", "use", "barrel", ".barrel"),
         ("imports", "use", "model#Settings", "Selected"),
@@ -138,13 +138,13 @@ fn test_python_generic_mro_stores_the_ordered_local_target() {
         .edges()
         .filter(|edge| {
             edge.kind().as_ref() == "calls"
-                && edge.from().as_str() == "rift://symbol/local/python/main#Child/use"
+                && edge.from().as_str() == "rift://symbol/local/~/python/main#Child/use"
         })
         .collect::<Vec<_>>();
     assert_eq!(calls.len(), 1);
     assert_eq!(
         calls[0].to().as_str(),
-        "rift://symbol/local/python/main#Right/leaf"
+        "rift://symbol/local/~/python/main#Right/leaf"
     );
     let binding = calls[0].occurrence();
     let start = usize::try_from(binding.range().start()).expect("start");
@@ -166,8 +166,8 @@ fn test_python_generic_ancestry_stores_inherited_calls_and_overrides() {
             .edges()
             .find(|edge| {
                 edge.kind().as_ref() == kind
-                    && edge.from().as_str() == format!("rift://symbol/local/python/main#{from}")
-                    && edge.to().as_str() == format!("rift://symbol/local/python/main#{to}")
+                    && edge.from().as_str() == format!("rift://symbol/local/~/python/main#{from}")
+                    && edge.to().as_str() == format!("rift://symbol/local/~/python/main#{to}")
             })
             .expect("stored inherited member");
         let binding = edge.occurrence();
@@ -190,8 +190,8 @@ fn test_python_overloads_store_implementation_calls_and_returned_receivers() {
             .edges()
             .find(|edge| {
                 edge.kind().as_ref() == "calls"
-                    && edge.from().as_str() == "rift://symbol/local/python/main#use"
-                    && edge.to().as_str() == format!("rift://symbol/local/python/main#{target}")
+                    && edge.from().as_str() == "rift://symbol/local/~/python/main#use"
+                    && edge.to().as_str() == format!("rift://symbol/local/~/python/main#{target}")
             })
             .expect("stored resolved call");
         let range = edge.occurrence().range();
@@ -213,15 +213,15 @@ fn test_python_property_returns_store_calls_and_property_reads() {
         .edges()
         .filter(|edge| {
             edge.kind().as_ref() == "calls"
-                && edge.to().as_str() == "rift://symbol/local/python/main#Item/read"
+                && edge.to().as_str() == "rift://symbol/local/~/python/main#Item/read"
         })
         .collect::<Vec<_>>();
     assert_eq!(calls.len(), 2, "{:?}", index.edges());
     for edge in calls {
         assert!(
             [
-                "rift://symbol/local/python/main#Owner/use",
-                "rift://symbol/local/python/main#use"
+                "rift://symbol/local/~/python/main#Owner/use",
+                "rift://symbol/local/~/python/main#use"
             ]
             .contains(&edge.from().as_str())
         );
@@ -236,7 +236,7 @@ fn test_python_property_returns_store_calls_and_property_reads() {
             .edges()
             .edges()
             .any(|edge| edge.kind().as_ref() == "reads"
-                && edge.to().as_str() == "rift://symbol/local/python/main#Owner/item")
+                && edge.to().as_str() == "rift://symbol/local/~/python/main#Owner/item")
     );
     assert!(index.edges().is_complete());
     assert_eq!(index.edges().dropped_edges(), 0);
@@ -255,8 +255,8 @@ fn test_python_wildcard_import_stores_the_module_and_explicit_alias() {
         .edges()
         .filter(|edge| {
             edge.kind().as_ref() == "imports"
-                && edge.from().as_str() == "rift://symbol/local/python/pkg"
-                && edge.to().as_str() == "rift://symbol/local/python/pkg/leaf"
+                && edge.from().as_str() == "rift://symbol/local/~/python/pkg"
+                && edge.to().as_str() == "rift://symbol/local/~/python/pkg/leaf"
         })
         .map(|edge| {
             let binding = edge.occurrence();
@@ -273,14 +273,14 @@ fn test_python_wildcard_import_stores_the_module_and_explicit_alias() {
     });
     assert_eq!(imported, expected);
     for (kind, from) in [
-        ("imports", "rift://symbol/local/python/bridge"),
-        ("aliases", "rift://symbol/local/python/bridge#value"),
+        ("imports", "rift://symbol/local/~/python/bridge"),
+        ("aliases", "rift://symbol/local/~/python/bridge#value"),
     ] {
         assert!(
             index.edges().edges().any(|edge| {
                 edge.kind().as_ref() == kind
                     && edge.from().as_str() == from
-                    && edge.to().as_str() == "rift://symbol/local/python/pkg/leaf#value"
+                    && edge.to().as_str() == "rift://symbol/local/~/python/pkg/leaf#value"
             }),
             "{kind}: {:?}",
             index.edges()
@@ -305,7 +305,7 @@ fn test_python_overloads_do_not_store_replaced_slots() {
             .edges()
             .edges()
             .all(|edge| edge.kind().as_ref() != "calls"
-                || edge.to().as_str() != "rift://symbol/local/python/main#Owner/build")
+                || edge.to().as_str() != "rift://symbol/local/~/python/main#Owner/build")
     );
 }
 
@@ -349,8 +349,8 @@ fn test_python_package_self_imports_store_submodule_imports_and_calls() {
             .edges()
             .find(|edge| {
                 edge.kind().as_ref() == kind
-                    && edge.from().as_str() == format!("rift://symbol/local/python/{from}")
-                    && edge.to().as_str() == format!("rift://symbol/local/python/{to}")
+                    && edge.from().as_str() == format!("rift://symbol/local/~/python/{from}")
+                    && edge.to().as_str() == format!("rift://symbol/local/~/python/{to}")
             })
             .unwrap_or_else(|| panic!("{kind} {from} -> {to}: {:?}", index.edges()));
         let binding = edge.occurrence();
@@ -372,8 +372,8 @@ fn stored(
 ) -> Option<String> {
     let edge = index.edges().edges().find(|edge| {
         edge.kind().as_ref() == kind
-            && edge.from().as_str() == format!("rift://symbol/local/python/{from}")
-            && edge.to().as_str() == format!("rift://symbol/local/python/{to}")
+            && edge.from().as_str() == format!("rift://symbol/local/~/python/{from}")
+            && edge.to().as_str() == format!("rift://symbol/local/~/python/{to}")
     })?;
     let range = edge.occurrence().range();
     let start = usize::try_from(range.start()).ok()?;
@@ -403,7 +403,7 @@ fn test_python_callable_aliases_store_calls_and_class_bases() {
             .edges()
             .edges()
             .all(|edge| edge.kind().as_ref() != "extends"
-                || edge.from().as_str() != "rift://symbol/local/python/main#Other")
+                || edge.from().as_str() != "rift://symbol/local/~/python/main#Other")
     );
     assert!(index.edges().is_complete());
 }
@@ -425,8 +425,8 @@ fn test_python_bare_decorators_store_calls() {
             .edges()
             .edges()
             .filter(|edge| edge.kind().as_ref() == "calls"
-                && edge.to().as_str().starts_with("rift://symbol/local/"))
-            .all(|edge| edge.to().as_str() == "rift://symbol/local/python/main#decorate")
+                && edge.to().as_str().starts_with("rift://symbol/local/~/"))
+            .all(|edge| edge.to().as_str() == "rift://symbol/local/~/python/main#decorate")
     );
     // `@property` calls the standard-library builtin, never a local declaration (D23).
     assert!(
@@ -434,7 +434,7 @@ fn test_python_bare_decorators_store_calls() {
             .edges()
             .edges()
             .any(|edge| edge.kind().as_ref() == "calls"
-                && edge.to().as_str() == "rift://symbol/stdlib/cpython/python/builtins#property")
+                && edge.to().as_str() == "rift://symbol/stdlib/cpython/~/python/builtins#property")
     );
     assert!(index.edges().is_complete());
 }
@@ -484,11 +484,11 @@ fn test_python_conditional_receivers_store_calls_before_and_after_a_none_reset()
         .edges()
         .filter(|edge| {
             edge.kind().as_ref() == "calls"
-                && edge.from().as_str() == "rift://symbol/local/python/main#use"
+                && edge.from().as_str() == "rift://symbol/local/~/python/main#use"
                 && edge
                     .to()
                     .as_str()
-                    .starts_with("rift://symbol/local/python/main#Item/")
+                    .starts_with("rift://symbol/local/~/python/main#Item/")
         })
         .map(|edge| {
             let occurrence = edge.occurrence();
@@ -501,14 +501,20 @@ fn test_python_conditional_receivers_store_calls_before_and_after_a_none_reset()
     let expected = [
         (
             "first.start()",
-            "rift://symbol/local/python/main#Item/start",
+            "rift://symbol/local/~/python/main#Item/start",
         ),
         (
             "second.start()",
-            "rift://symbol/local/python/main#Item/start",
+            "rift://symbol/local/~/python/main#Item/start",
         ),
-        ("first.stop()", "rift://symbol/local/python/main#Item/stop"),
-        ("second.stop()", "rift://symbol/local/python/main#Item/stop"),
+        (
+            "first.stop()",
+            "rift://symbol/local/~/python/main#Item/stop",
+        ),
+        (
+            "second.stop()",
+            "rift://symbol/local/~/python/main#Item/stop",
+        ),
     ]
     .map(|(spelling, target)| {
         let start = source.find(spelling).expect("first written call");
@@ -760,8 +766,8 @@ fn test_python_aliased_annotation_reads_its_written_module_qualifier() {
             .edges()
             .filter(|edge| {
                 edge.kind().as_ref() == "reads"
-                    && edge.from().as_str() == "rift://symbol/local/python/use#g"
-                    && edge.to().as_str() == "rift://symbol/local/python/p/a"
+                    && edge.from().as_str() == "rift://symbol/local/~/python/use#g"
+                    && edge.to().as_str() == "rift://symbol/local/~/python/p/a"
             })
             .map(|edge| {
                 let site = edge.occurrence();

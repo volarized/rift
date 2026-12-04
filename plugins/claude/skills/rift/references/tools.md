@@ -18,7 +18,7 @@ Parameters:
 
 ## facets
 
-Reads every declaration of `symbol`, or of each symbol of a list, with its location,
+Reads every declaration of `fqdn`, or of each symbol of a list, with its location,
 source, and syntax structure. The answer holds one entry per symbol, in request order.
 The result includes each declaration's syntax tree.
 `page` selects declarations at the revision the answer names.

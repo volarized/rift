@@ -99,7 +99,7 @@ where
         let field = named_member(&steps[..shape.followed()]);
         let canonical = tool == "symbols" && field.as_deref() == Some("fqdn");
         let accepted = if canonical {
-            Some("rift://symbol/<namespace>/<language>/<qualified_path>".to_owned())
+            Some("rift://symbol/<namespace>/~/<language>/<module>[#<fragment>]".to_owned())
         } else {
             (!shape.accepted().is_empty()).then(|| shape.accepted().join(", "))
         };
@@ -120,7 +120,7 @@ where
             .mcp();
         if canonical {
             failure = failure.with_message(
-                "Invalid `fqdn`. Pass a symbol FQDN in the form rift://symbol/<namespace>/<language>/<qualified_path>.",
+                "Invalid `fqdn`. Pass a symbol FQDN in the form rift://symbol/<namespace>/~/<language>/<module>[#<fragment>].",
             );
         }
         let error = failure.tool_error(wire::ErrorPhase::Read);

@@ -236,7 +236,7 @@ fn a_refused_resource_text_is_the_registered_failure_as_a_json_rpc_error() {
 
 #[test]
 fn a_definite_symbol_miss_has_text_and_a_typed_body() {
-    let id = "rift://symbol/local/rust/app/a/A";
+    let id = "rift://symbol/local/~/rust/app/a/A";
     let message = format!("Symbol {id} not found.");
     let structured = serde_json::json!({
         "symbol_not_found": {"fqdn": id, "message": message, "alternatives": []},

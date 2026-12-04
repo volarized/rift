@@ -15,7 +15,7 @@ pub(super) fn public_owner(
     Ok(owner)
 }
 
-/// The owner a backend key names: `cloud`, `:docs`, or `cloud:docs`.
+/// The owner a backend key names: `sdk`, `:docs`, or `sdk:docs`.
 fn backend_owner(backend: &str) -> Option<SymbolNamespace> {
     if ["local", "global"].contains(&backend) {
         return None;
@@ -276,14 +276,14 @@ mod tests {
     #[test]
     fn named_identity_roundtrip_preserves_escaping() -> Result<(), Box<dyn std::error::Error>> {
         let original =
-            SymbolFqdn::parse("rift://symbol/local/typescript/@file/src/main.ts#name%2Fpart%7E2")?;
+            SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/src/main.ts#name%2Fpart~2")?;
         let mut qualified = original.clone();
-        qualify_id(&mut qualified, "cloud")?;
+        qualify_id(&mut qualified, "sdk")?;
         assert_eq!(
             qualified.as_str(),
-            "rift://symbol/local@cloud/typescript/@file/src/main.ts#name%2Fpart%7E2"
+            "rift://symbol/local@sdk/~/typescript/@file/src/main.ts#name%2Fpart~2"
         );
-        assert_eq!(dispatch_id(&qualified, "cloud")?, original);
+        assert_eq!(dispatch_id(&qualified, "sdk")?, original);
         assert!(dispatch_id(&qualified, "other").is_err());
         Ok(())
     }
@@ -291,13 +291,13 @@ mod tests {
     #[test]
     fn profile_identity_roundtrip_keeps_extra_with_same_name_distinct()
     -> Result<(), Box<dyn std::error::Error>> {
-        let original = SymbolFqdn::parse("rift://symbol/local/rust/app#name%2Fpart%7E2")?;
+        let original = SymbolFqdn::parse("rift://symbol/local/~/rust/app#name%2Fpart~2")?;
         let mut profile = original.clone();
         let mut extra = original.clone();
         qualify_id(&mut profile, ":docs")?;
         qualify_id(&mut extra, "docs")?;
-        assert!(profile.as_str().starts_with("rift://symbol/local:docs/"));
-        assert!(extra.as_str().starts_with("rift://symbol/local@docs/"));
+        assert!(profile.as_str().starts_with("rift://symbol/local:docs/~/"));
+        assert!(extra.as_str().starts_with("rift://symbol/local@docs/~/"));
         assert_ne!(profile, extra);
         assert_eq!(dispatch_id(&profile, ":docs")?, original);
         assert_eq!(dispatch_id(&extra, "docs")?, original);
@@ -310,31 +310,31 @@ mod tests {
     #[test]
     fn extra_profile_identity_roundtrip_keeps_extra_and_root_profile_distinct()
     -> Result<(), Box<dyn std::error::Error>> {
-        let original = SymbolFqdn::parse("rift://symbol/local/rust/app#beacon")?;
+        let original = SymbolFqdn::parse("rift://symbol/local/~/rust/app#beacon")?;
         let mut extra_profile = original.clone();
-        qualify_id(&mut extra_profile, "cloud:docs")?;
+        qualify_id(&mut extra_profile, "sdk:docs")?;
         assert_eq!(
             extra_profile.as_str(),
-            "rift://symbol/local@cloud:docs/rust/app#beacon"
+            "rift://symbol/local@sdk:docs/~/rust/app#beacon"
         );
-        assert_eq!(dispatch_id(&extra_profile, "cloud:docs")?, original);
-        for backend in ["cloud", ":docs", "cloud:api", "other:docs"] {
+        assert_eq!(dispatch_id(&extra_profile, "sdk:docs")?, original);
+        for backend in ["sdk", ":docs", "sdk:api", "other:docs"] {
             assert!(dispatch_id(&extra_profile, backend).is_err(), "{backend}");
         }
         let owner = SymbolNamespace::NamedProfileLocal {
-            project: "cloud".to_owned(),
+            project: "sdk".to_owned(),
             name: "docs".to_owned(),
         };
-        assert_eq!(backend_key(&owner).as_deref(), Some("cloud:docs"));
-        assert_eq!(backend_owner("cloud:docs"), Some(owner));
+        assert_eq!(backend_key(&owner).as_deref(), Some("sdk:docs"));
+        assert_eq!(backend_owner("sdk:docs"), Some(owner));
         assert_eq!(backend_owner("global"), None);
         assert_eq!(
             scope_key(&rift_protocol::read::SearchScope::NamedProfileLocal {
-                project: "cloud".to_owned(),
+                project: "sdk".to_owned(),
                 name: "docs".to_owned(),
             })
             .as_deref(),
-            Some("cloud:docs")
+            Some("sdk:docs")
         );
         assert_eq!(scope_key(&rift_protocol::read::SearchScope::All), None);
         Ok(())
@@ -344,21 +344,21 @@ mod tests {
     fn named_identity_keeps_package_runtime_and_raw_facts_unchanged()
     -> Result<(), Box<dyn std::error::Error>> {
         for value in [
-            "rift://symbol/cargo/serde/rust/serde#Serialize",
-            "rift://symbol/stdlib/rust/rust/core#Option",
+            "rift://symbol/cargo/serde/~/rust/serde#Serialize",
+            "rift://symbol/stdlib/rust/~/rust/core#Option",
         ] {
             let mut id = SymbolFqdn::parse(value)?;
             let original = id.clone();
-            qualify_id(&mut id, "cloud")?;
+            qualify_id(&mut id, "sdk")?;
             assert_eq!(id, original);
-            assert_eq!(dispatch_id(&id, "cloud")?, original);
+            assert_eq!(dispatch_id(&id, "sdk")?, original);
         }
         let mut hit: SearchHit = serde_json::from_value(serde_json::json!({
             "hit":{"target":"symbol","symbol":{"language":"rust","name":"raw","kind":"function"}},
             "path":"lib.rs","range":{"start":0,"end":12},"line":1,"source":"fn raw() {}"
         }))?;
         let original = hit.clone();
-        qualify_hit(&mut hit, "cloud")?;
+        qualify_hit(&mut hit, "sdk")?;
         assert_eq!(hit, original);
         Ok(())
     }
@@ -367,12 +367,12 @@ mod tests {
     fn named_projects_keep_same_local_object_distinct_without_changing_physical_source()
     -> Result<(), Box<dyn std::error::Error>> {
         let original: SearchHit = serde_json::from_value(serde_json::json!({
-            "hit":{"target":"symbol","symbol":{"fqdn":"rift://symbol/local/rust/app#load", "language":"rust","name":"load","kind":"function"}},
+            "hit":{"target":"symbol","symbol":{"fqdn":"rift://symbol/local/~/rust/app#load", "language":"rust","name":"load","kind":"function"}},
             "path":"lib.rs","range":{"start":0,"end":12},"line":1,"source":"fn load() {}"
         }))?;
         let mut first = original.clone();
         let mut second = original.clone();
-        qualify_hit(&mut first, "cloud")?;
+        qualify_hit(&mut first, "sdk")?;
         qualify_hit(&mut second, "other")?;
         let (
             rift_protocol::read::SearchHitTarget::Symbol {
@@ -387,8 +387,8 @@ mod tests {
         };
         assert_ne!(first_symbol.fqdn, second_symbol.fqdn);
         assert_eq!(
-            dispatch_id(first_symbol.fqdn.as_ref().ok_or("first ID")?, "cloud")?,
-            SymbolFqdn::parse("rift://symbol/local/rust/app#load")?
+            dispatch_id(first_symbol.fqdn.as_ref().ok_or("first ID")?, "sdk")?,
+            SymbolFqdn::parse("rift://symbol/local/~/rust/app#load")?
         );
         assert_eq!(first.path, original.path);
         assert_eq!(second.path, original.path);
@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn named_symbol_links_change_only_typed_identities() -> Result<(), Box<dyn std::error::Error>> {
         let mut result: SymbolResult = serde_json::from_value(serde_json::json!({
-            "symbol":{"fqdn":"rift://symbol/local/rust/app#load", "language":"rust", "name":"load", "kind":"function", "container":"rift://symbol/local/rust/app", "documentation":[{"format":"markdown","text":"rift://symbol/local/rust/app#load"}], "signatures":[{"display":"load()", "language":"rust", "links":[{"range":{"start":0,"end":4},"symbol":"rift://symbol/local/rust/app#load"}]}]},
+            "symbol":{"fqdn":"rift://symbol/local/~/rust/app#load", "language":"rust", "name":"load", "kind":"function", "container":"rift://symbol/local/~/rust/app", "documentation":[{"format":"markdown","text":"rift://symbol/local/~/rust/app#load"}], "signatures":[{"display":"load()", "language":"rust", "links":[{"range":{"start":0,"end":4},"symbol":"rift://symbol/local/~/rust/app#load"}]}]},
             "revision":"rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123","pagination":{"page":1,"pages":1,"max_results":10,"total":1}, "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
         }))?;
         let original = result.clone();
@@ -416,11 +416,11 @@ mod tests {
         let old_declarations = &original.declarations;
         assert_eq!(
             symbol.fqdn.as_ref().map(SymbolFqdn::as_str),
-            Some("rift://symbol/local@example/rust/app#load")
+            Some("rift://symbol/local@example/~/rust/app#load")
         );
         assert_eq!(
             symbol.signatures[0].links[0].symbol.as_str(),
-            "rift://symbol/local@example/rust/app#load"
+            "rift://symbol/local@example/~/rust/app#load"
         );
         assert_eq!(symbol.documentation, old_symbol.documentation);
         assert_eq!(

@@ -94,11 +94,11 @@ fn typescript_local_files_and_tsx_use_relative_modules() {
     for (path, address) in [
         (
             "src/main.ts",
-            "rift://symbol/local/typescript/@file/src/main.ts#beacon",
+            "rift://symbol/local/~/typescript/@file/src/main.ts#beacon",
         ),
         (
             "src/main.tsx",
-            "rift://symbol/local/typescript:tsx/@file/src/main.tsx#beacon",
+            "rift://symbol/local/~/typescript:tsx/@file/src/main.tsx#beacon",
         ),
     ] {
         let found = prepared(
@@ -156,7 +156,7 @@ fn python_nested_projects_and_package_initializers_keep_module_names() {
         identity(&found, "nested/src/pkg/__init__.py", "beacon")
             .as_str()
             .to_owned(),
-        "rift://symbol/local/python/pkg#beacon"
+        "rift://symbol/local/~/python/pkg#beacon"
     );
 }
 
@@ -198,7 +198,7 @@ fn python_module_keeps_id_with_broken_function() {
         let found = prepared(&[(path, text)], &[]);
         assert_eq!(
             identity(&found, path, ".").as_str().to_owned(),
-            "rift://symbol/local/python/pkg/bad"
+            "rift://symbol/local/~/python/pkg/bad"
         );
         assert!(!found.anchors[path].contains_key("broken"));
     }
@@ -229,7 +229,7 @@ fn missing_container_token_keeps_valid_member_identity() {
     let found = prepared(&[("main.ts", "class Container { method() {}\n")], &[]);
     assert_eq!(
         identity(&found, "main.ts", "method").as_str().to_owned(),
-        "rift://symbol/local/typescript/@file/main.ts#method"
+        "rift://symbol/local/~/typescript/@file/main.ts#method"
     );
     assert!(!found.anchors["main.ts"].contains_key("Container"));
 }
@@ -251,7 +251,7 @@ fn document_declarations_use_original_paths_and_qualified_names() {
             );
             assert_eq!(
                 found.anchors[path][name].as_str(),
-                format!("rift://symbol/local/{language}/@file/{path}#{name}")
+                format!("rift://symbol/local/~/{language}/@file/{path}#{name}")
             );
         }
     }
@@ -298,13 +298,13 @@ fn python_local_package_fallback_keeps_captured_roots_for_other_packages() {
         identity(&found, "pdm/pkg/__init__.py", "pdm_beacon")
             .as_str()
             .to_owned(),
-        "rift://symbol/local/python/pkg#pdm_beacon"
+        "rift://symbol/local/~/python/pkg#pdm_beacon"
     );
     assert_eq!(
         identity(&found, "other/src/pkg/main.py", "beacon")
             .as_str()
             .to_owned(),
-        "rift://symbol/local/python/pkg/main#beacon"
+        "rift://symbol/local/~/python/pkg/main#beacon"
     );
 }
 
@@ -321,6 +321,6 @@ fn python_project_files_outside_distribution_keep_local_identity() {
         identity(&found, "docs_src/tutorial.py", "Item")
             .as_str()
             .to_owned(),
-        "rift://symbol/local/python/docs_src/tutorial#Item"
+        "rift://symbol/local/~/python/docs_src/tutorial#Item"
     );
 }

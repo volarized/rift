@@ -1,7 +1,11 @@
+use std::borrow::Cow;
+
+use percent_encoding::utf8_percent_encode;
 use rift_error::RiftError;
 
 use super::{
-    SYMBOL_FQDN_BYTES_MAX, SymbolFqdnViolation, decode_component, encode_component, valid_component,
+    SYMBOL_COMPONENT_ESCAPE_SET, SYMBOL_FQDN_BYTES_MAX, SymbolFqdnViolation, decode_component,
+    valid_component,
 };
 
 const FILE_MODULE: &str = "@file";
@@ -178,13 +182,13 @@ impl SymbolPath {
         if !self.file && first == FILE_MODULE {
             wire.push_str(ESCAPED_FILE_MODULE);
         } else {
-            wire.push_str(&encode_component(first));
+            wire.push_str(&encode_symbol_component(first));
         }
         for (components, first_delimiter) in [(module_tail, '/'), (self.declarations(), '#')] {
             let mut delimiter = first_delimiter;
             for component in components {
                 wire.push(delimiter);
-                wire.push_str(&encode_component(component));
+                wire.push_str(&encode_symbol_component(component));
                 delimiter = '/';
             }
         }
@@ -193,6 +197,10 @@ impl SymbolPath {
         }
         Ok(wire)
     }
+}
+
+fn encode_symbol_component(value: &str) -> Cow<'_, str> {
+    utf8_percent_encode(value, SYMBOL_COMPONENT_ESCAPE_SET).into()
 }
 
 #[cfg(test)]

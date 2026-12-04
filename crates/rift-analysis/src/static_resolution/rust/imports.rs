@@ -266,10 +266,11 @@ impl Imports {
                 {
                     continue;
                 }
-                let identity = rift_core::symbol_identity(
+                let identity = rift_core::declaration_address(
                     "rust",
                     file.document.placement.identity_path(),
                     &symbol.qualified_name,
+                    0,
                 );
                 declarations
                     .entry(identity)

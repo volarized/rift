@@ -2460,7 +2460,7 @@ fn package_source_path(package: &PackageIdentity, unit: &str) -> Result<String, 
                 source,
             )
         })?;
-    if unit.source_owner() != Some(&owner) {
+    if unit.source_owner() != Some(&owner.address_namespace()) {
         return Err(invalid);
     }
     Ok(unit.key().as_str().to_owned())

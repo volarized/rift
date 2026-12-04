@@ -692,9 +692,9 @@ mod tests {
         assert!(text_states(SYMBOLS_TOOL, &search).is_err());
         assert!(text_states(FACETS_TOOL, &search).is_err());
         let syntax_elements = result_of(
-            "rift://symbol/local/rust/app#beacon\nNo declaration source available.\n",
+            "rift://symbol/local/~/rust/app#beacon\nNo declaration source available.\n",
             json!({"symbols": [{
-                "fqdn": "rift://symbol/local/rust/app#beacon",
+                "fqdn": "rift://symbol/local/~/rust/app#beacon",
                 "declarations": [],
                 "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1"
             }]}),

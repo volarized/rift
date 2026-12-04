@@ -419,7 +419,7 @@ fn default_symbol_lookup_params_page() -> u64 {
         "hits": [
             {
                 "symbol": {
-                    "fqdn": "rift://symbol/local/rust/app/config#load_config",
+                    "fqdn": "rift://symbol/local/~/rust/app/config#load_config",
                     "language": "rust",
                     "name": "load_config",
                     "kind": "function",
@@ -448,7 +448,7 @@ fn default_symbol_lookup_params_page() -> u64 {
                                         "start": 42,
                                         "end": 48
                                     },
-                                    "symbol": "rift://symbol/local/rust/app/config#Config"
+                                    "symbol": "rift://symbol/local/~/rust/app/config#Config"
                                 }
                             ],
                             "language": "rust",
@@ -495,7 +495,7 @@ fn default_symbol_lookup_params_page() -> u64 {
                     "end": 355
                 },
                 "history": {
-                    "symbol": "rift://symbol/local/rust/app/config#load_config",
+                    "symbol": "rift://symbol/local/~/rust/app/config#load_config",
                     "edges": [
                         {
                             "edge": "changed_in",
@@ -526,7 +526,7 @@ fn default_symbol_lookup_params_page() -> u64 {
                         },
                         {
                             "edge": "co_changes",
-                            "symbol": "rift://symbol/local/rust/app/config#Config",
+                            "symbol": "rift://symbol/local/~/rust/app/config#Config",
                             "commits": 2
                         }
                     ],
@@ -807,12 +807,12 @@ pub struct FacetRegion {
 #[schemars(extend("rift:since" = "v0.0.4"))]
 #[schemars(extend("examples" = [
     {
-        "fqdn": "rift://symbol/local/rust/app/config#load_config"
+        "fqdn": "rift://symbol/local/~/rust/app/config#load_config"
     },
     {
         "fqdn": [
-            "rift://symbol/local/rust/app/config#load_config",
-            "rift://symbol/local/rust/app/config#parse_config"
+            "rift://symbol/local/~/rust/app/config#load_config",
+            "rift://symbol/local/~/rust/app/config#parse_config"
         ]
     }
 ]))]
@@ -872,7 +872,7 @@ fn default_page() -> u64 {
 #[schemars(transform = schema::declare_facets_result_empty_defaults)]
 #[schemars(extend("examples" = [
     {
-        "fqdn": "rift://symbol/local/rust/app/config#Config",
+        "fqdn": "rift://symbol/local/~/rust/app/config#Config",
         "declarations": [
             {
                 "span": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
@@ -1072,6 +1072,9 @@ pub struct SymbolFacets {
     pub pagination: Pagination,
     /// The revision this answer was read at.
     pub revision: crate::revision::Revision,
+    /// The origin selected for a package release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::identity::ReleaseOrigin>,
     /// Conditions affecting this answer. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReadWarning>,
@@ -2495,14 +2498,15 @@ impl JsonSchema for SourceUnitId {
             "not": {"anyOf": [
                 {"pattern": "/\\.{1,2}(?:/|$)"},
                 {"pattern": "^rift://source/[^/]+/[A-Za-z]:"},
-                {"pattern": "^rift://source/(?:(?:cargo|npm|pypi)/[^/]+/(?:@[^/]+/)?[^/]+/)[A-Za-z]:"},
-                {"pattern": "^rift://source/stdlib/[^/]+/[A-Za-z]:"}
+                {"pattern": "^rift://source/(?:cargo|pypi)/[^/]*@"},
+                {"pattern": "^rift://source/npm/(?:@[^/]+/)?[^/]+@[^/]+/~/"},
+                {"pattern": crate::identity::RELEASED_SOURCE_DRIVE_PATTERN}
             ]},
-            "description": "Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.",
+            "description": "Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.",
             "examples": [
                 "rift://source/project/src/lib.rs",
-                "rift://source/npm/npmjs.org/@types/node/fs.d.ts",
-                "rift://source/stdlib/cpython/Lib/sys.py"
+                "rift://source/npm/@types/node/~/fs.d.ts",
+                "rift://source/stdlib/cpython/~/Lib/sys.py"
             ]
         })
     }
@@ -2787,7 +2791,7 @@ pub struct SymbolHistory {
 
 /// One edge from a symbol in its history. Every commit edge names the commit as a
 /// `rift://revision/git/<commit>` revision. Every release edge names the release as a
-/// `rift://revision/<manager>/<registry>/<name>@<version>` or
+/// `rift://revision/<authority>/<name>@<version>` or
 /// `rift://revision/stdlib/<runtime>@<version>` revision of the symbol's namespace.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "edge", rename_all = "snake_case", deny_unknown_fields)]
@@ -2882,8 +2886,7 @@ impl SymbolHistory {
         self.co_changes_truncated.is_none()
             && self.edges.iter().all(|edge| {
                 edge.release().is_some_and(|revision| {
-                    revision.answers_for_symbol(requested, None)
-                        && revision.release_version().is_some()
+                    revision.answers_for_symbol(requested) && revision.release_version().is_some()
                 })
             })
     }
@@ -3138,8 +3141,8 @@ mod tests {
             Some("packages/@scope/caf\u{e9} file.rs")
         );
         assert!(SourceUnitId::parse(unit.as_str()).is_ok_and(|parsed| parsed == unit));
-        let package = SourceUnitId::parse("rift://source/cargo/crates.io/demo/src/lib.rs")
-            .expect("package unit");
+        let package =
+            SourceUnitId::parse("rift://source/cargo/demo/~/src/lib.rs").expect("package unit");
         assert_eq!(package.project_path(), None);
         for refused in ["", "/src/lib.rs", "src/../lib.rs", "src//lib.rs"] {
             let spelled = SourceUnitId::project(refused);
@@ -3869,7 +3872,7 @@ mod tests {
             ),
             (
                 serde_json::to_value(schema_for!(SymbolFqdn)).expect("symbol schema"),
-                "rift://symbol/local/json/packages/@scope/name/name",
+                "rift://symbol/local/~/json/packages/@scope/name/name",
             ),
         ];
         for (schema, identity) in cases {
@@ -3960,7 +3963,7 @@ mod tests {
             ),
             (
                 ReadWarning::SymbolDisagreement {
-                    symbol: SymbolFqdn::parse("rift://symbol/local/rust/app/Beacon")
+                    symbol: SymbolFqdn::parse("rift://symbol/local/~/rust/app/Beacon")
                         .expect("canonical symbol FQDN"),
                     providers: vec!["history".to_owned(), "syntax".to_owned()],
                     detail: "normalization selected one presentation for this symbol; \
@@ -3969,7 +3972,7 @@ mod tests {
                 },
                 json!({
                     "code": "symbol_disagreement",
-                    "symbol": "rift://symbol/local/rust/app/Beacon",
+                    "symbol": "rift://symbol/local/~/rust/app/Beacon",
                     "providers": ["history", "syntax"],
                     "detail": "normalization selected one presentation for this symbol; \
                                history, syntax disagree on at least one field",
@@ -4404,9 +4407,9 @@ mod tests {
         let schema = serde_json::to_value(schema_for!(SymbolFqdn)).expect("symbol schema");
         let validator = jsonschema::validator_for(&schema).expect("symbol validator");
         for value in [
-            "rift://symbol/local/python/app#member",
-            "rift://symbol/cargo/example/rust/example#member",
-            "rift://symbol/stdlib/python/python/sys#version",
+            "rift://symbol/local/~/python/app#member",
+            "rift://symbol/cargo/example/~/rust/example#member",
+            "rift://symbol/stdlib/python/~/python/sys#version",
         ] {
             let parsed: SymbolFqdn = serde_json::from_value(json!(value)).expect("canonical ID");
             assert_eq!(
@@ -4417,8 +4420,8 @@ mod tests {
         }
         for value in [
             "rift://symbol/rust/src/lib.rs/member#",
-            "rift://symbol/local/python/app//member",
-            "rift://symbol/local/python/app/../member",
+            "rift://symbol/local/~/python/app//member",
+            "rift://symbol/local/~/python/app/../member",
         ] {
             assert!(
                 serde_json::from_value::<SymbolFqdn>(json!(value)).is_err(),
@@ -4427,7 +4430,7 @@ mod tests {
             assert!(SymbolFqdn::parse(value).is_err(), "{value}");
             assert!(!validator.is_valid(&json!(value)), "{value}");
         }
-        let overbound = format!("rift://symbol/local/python/app/{}", "S".repeat(8192));
+        let overbound = format!("rift://symbol/local/~/python/app/{}", "S".repeat(8192));
         assert!(serde_json::from_value::<SymbolFqdn>(json!(overbound)).is_err());
         assert!(SymbolFqdn::parse(&overbound).is_err());
         assert!(!validator.is_valid(&json!(overbound)));

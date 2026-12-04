@@ -396,10 +396,16 @@ fn placement_digest_covers_every_alias_field() {
         name: "Job".to_owned(),
         qualified_name: "Job".to_owned(),
         identity: rift_protocol::identity::SymbolFqdn::parse(
-            "rift://symbol/local/rust/fixture/facade/Job",
+            "rift://symbol/local/~/rust/fixture/facade/Job",
         )
         .expect("alias identity"),
-        target_identity: format!("rift://symbol/rust/src/{target}.rs/Job"),
+        target_identity: rift_core::declaration_address(
+            "rust",
+            &format!("src/{target}.rs"),
+            "Job",
+            0,
+        ),
+        module_target: None,
         range: ByteRange { start: 0, end: 10 },
         visibility: None,
     };

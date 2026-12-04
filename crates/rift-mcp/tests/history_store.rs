@@ -205,7 +205,7 @@ async fn a_symbol_history_answers_from_the_store_with_authors_across_a_move() ->
         co_changes.iter().all(|edge| edge["edge"] == "co_changes"
             && edge["symbol"]
                 .as_str()
-                .is_some_and(|symbol| symbol.starts_with("rift://symbol/local/toml/"))),
+                .is_some_and(|symbol| symbol.starts_with("rift://symbol/local/~/toml/"))),
         "only the fixture's TOML documents change with it: {history}"
     );
     let edges: Vec<(String, String)> = commits

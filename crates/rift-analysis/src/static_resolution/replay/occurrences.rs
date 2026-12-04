@@ -309,7 +309,7 @@ mod tests {
         let digest = FileDigest::of(source.as_bytes());
         let source_range = SourceRange::new(0, 1).expect("source range");
         let identity = NormalizedTarget::Symbol(
-            SymbolFqdn::parse("rift://symbol/local/typescript/@file/entry.ts#leaf")
+            SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/entry.ts#leaf")
                 .expect("symbol FQDN"),
         );
         let binding = DeclarationBinding::new(unit.clone(), source_range);

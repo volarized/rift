@@ -141,7 +141,7 @@ fn declaration_bound_keeps_original_units_and_reports_incomplete_coverage() {
             ..rift_protocol::configuration::PackageConfiguration::default()
         },
     );
-    let id = "rift://symbol/pypi/click/python/click/core";
+    let id = "rift://symbol/pypi/click/~/python/click/core";
     assert_eq!(result.objects.len(), 1);
     assert_eq!(
         result.objects[0].fqdn.as_ref().map(SymbolFqdn::as_str),
@@ -202,7 +202,7 @@ fn same_module_keeps_implementation_and_stub_bindings_on_one_object() {
         Some("src"),
         &["click"],
     );
-    let id = "rift://symbol/pypi/click/python/click/core#echo";
+    let id = "rift://symbol/pypi/click/~/python/click/core#echo";
     assert_eq!(result.format_revision, PACKAGE_PUBLICATION_FORMAT_REVISION);
     assert_eq!(
         result.identity_format,
@@ -308,7 +308,7 @@ fn malformed_and_omitted_declarations_cannot_prove_complete_coverage() {
             assert_eq!(result.declarations.len(), 1);
             assert_eq!(
                 result.declarations[0].symbol.as_str(),
-                "rift://symbol/pypi/click/python/click/core"
+                "rift://symbol/pypi/click/~/python/click/core"
             );
             let range = result
                 .warnings
@@ -549,10 +549,7 @@ fn assert_archive_script_facts(publication: &PackagePublication, text: &str) {
         .find(|record| record.path.0 == "bin/demo")
         .expect("original script source");
     assert_eq!(physical.source, text);
-    assert_eq!(
-        physical.unit.as_str(),
-        "rift://source/pypi/pypi.org/demo/bin/demo"
-    );
+    assert_eq!(physical.unit.as_str(), "rift://source/pypi/demo/~/bin/demo");
     let declarations = publication
         .declarations
         .iter()
@@ -770,8 +767,8 @@ fn python_qualified_member_calls_keep_class_and_runtime_reads() {
         ),
         (
             "time.time()",
-            "/cpython/python/time",
-            "/cpython/python/time#time",
+            "/cpython/~/python/time",
+            "/cpython/~/python/time#time",
             "time",
         ),
     ] {
@@ -952,8 +949,8 @@ fn python_annotations_keep_their_checked_root_module_tokens() {
         "    return demo.members.Item()\n",
         "def shadowed(demo):\n    item: demo.members.Item\n    return item\n",
     );
-    const ROOT: &str = "rift://symbol/pypi/click/python/demo";
-    const TYPE: &str = "rift://symbol/pypi/click/python/demo/members#Item";
+    const ROOT: &str = "rift://symbol/pypi/click/~/python/demo";
+    const TYPE: &str = "rift://symbol/pypi/click/~/python/demo/members#Item";
     let files = [
         ("demo/__init__.py", ""),
         ("demo/members.py", "class Item: pass\n"),

@@ -152,19 +152,25 @@ pub(crate) fn placed_aliases(
         if bytes.is_none() {
             return Err(invalid());
         }
-        let target_identity = if export.identity.namespace() == export.target.namespace() {
-            let target = *positions
-                .get(export.target_path.as_str())
-                .ok_or_else(&invalid)?;
-            let placement = placements.get(target).ok_or_else(&invalid)?;
-            rift_core::symbol_identity(
-                &selected[target].syntax.language().identity_segment(),
-                placement.identity_path(),
-                &export.target_qualified_name,
-            )
-        } else {
-            export.target.as_str().to_owned()
-        };
+        let (target_identity, module_target) =
+            if export.identity.namespace() == export.target.namespace() {
+                let target = *positions
+                    .get(export.target_path.as_str())
+                    .ok_or_else(&invalid)?;
+                let placement = placements.get(target).ok_or_else(&invalid)?;
+                let path = placement.identity_path();
+                (
+                    rift_core::declaration_address(
+                        &selected[target].syntax.language().identity_segment(),
+                        path,
+                        &export.target_qualified_name,
+                        0,
+                    ),
+                    (export.target_qualified_name == ".").then(|| Box::<str>::from(path)),
+                )
+            } else {
+                (export.target.as_str().to_owned(), None)
+            };
         aliases
             .entry(export.path.clone())
             .or_default()
@@ -173,6 +179,7 @@ pub(crate) fn placed_aliases(
                 qualified_name: export.qualified_name.clone(),
                 identity: export.identity.clone(),
                 target_identity,
+                module_target,
                 range,
                 visibility: prepared.alias_visibilities.get(&export.identity).cloned(),
             });
@@ -486,7 +493,8 @@ fn python_script_origin<'source>(
     let original = physical.key().as_str();
     let extension = original.rsplit_once('.');
     (manager == "pypi"
-        && physical.source_owner()? == input.namespace()
+        && physical.source_owner()? == &input.namespace().address_namespace()
+        && crate::input::observed_origin(source.origin()?)?.0 == *input.namespace()
         && source.origin()?.source_kind() == rift_protocol::read::SourceKind::Authored
         && !matches!(extension, Some((_, "py" | "pyi")))
         && source.path().as_str().strip_suffix(".py")? == original)
@@ -513,10 +521,12 @@ fn selected_python_script(
         && stem.contains('-')
         && stem.split(['-', '.']).all(python_identifier_is_valid)
         && source.source_unit().is_none_or(|unit| {
-            unit.source_owner() == Some(input.namespace())
+            unit.source_owner() == Some(&input.namespace().address_namespace())
                 && unit.key().as_str() == path
                 && source.origin().is_some_and(|origin| {
                     origin.source_kind() == rift_protocol::read::SourceKind::Authored
+                        && crate::input::observed_origin(origin)
+                            .is_some_and(|(owner, _)| &owner == input.namespace())
                 })
         })
         && roots.iter().any(|root| {

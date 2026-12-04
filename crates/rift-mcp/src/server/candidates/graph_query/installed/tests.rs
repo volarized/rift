@@ -94,7 +94,10 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
         assert_eq!(analysis.publication().namespace, owner);
         assert_eq!(
             selected.symbol.as_str(),
-            format!("rift://symbol/{manager}/{name}/{}/{suffix}", language.name)
+            format!(
+                "rift://symbol/{manager}/{name}/~/{}/{suffix}",
+                language.name
+            )
         );
         assert!(selected.range.start <= offset && offset < selected.range.end);
     }
@@ -138,7 +141,7 @@ fn captured_runtime_stub_uses_exact_runtime_owner() -> TestResult {
     )?;
     assert_eq!(
         selected.symbol.as_str(),
-        "rift://symbol/stdlib/cpython/python/builtins#list/append"
+        "rift://symbol/stdlib/cpython/~/python/builtins#list/append"
     );
     assert_eq!(
         analysis.publication().namespace,
@@ -208,7 +211,7 @@ fn an_unnamed_declaration_never_selects_the_named_enclosing_module() -> TestResu
         assert_eq!(
             analysis.publication().declarations.iter().any(|item| {
                 item.symbol.as_str()
-                    == "rift://symbol/npm/greeting/typescript/greeting/internal.d.ts"
+                    == "rift://symbol/npm/greeting/~/typescript/greeting/internal.d.ts"
             }),
             has_module,
             "{text}",

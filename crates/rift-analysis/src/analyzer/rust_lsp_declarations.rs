@@ -181,7 +181,7 @@ fn matches_source(
     let Ok(identity) = SourceUnitId::parse(unit.unit.as_str()) else {
         return false;
     };
-    identity.source_owner() == Some(&publication.namespace)
+    identity.source_owner() == Some(&publication.namespace.address_namespace())
         && identity.key().as_str() == file.path.as_str()
         && file.digest == FileDigest::of(unit.source.as_bytes())
         && file_digest(file.digest) == unit.content_digest

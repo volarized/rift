@@ -62,7 +62,7 @@ const PYTHON_FILES: &[(&str, &str)] = &[
         include_str!("fixtures/engine_facts/python/main.py"),
     ),
 ];
-const PYTHON_OWNER: &str = "rift://symbol/local/python/";
+const PYTHON_OWNER: &str = "rift://symbol/local/~/python/";
 const PYTHON_EMBEDDED: &str = "[languages.python.lsp]\nembedded = \"ty\"\n";
 const PYTHON_LIVE: &str =
     "[languages.python.lsp]\ncommand = [\"uvx\", \"ty@0.0.103\", \"server\"]\n";
@@ -88,7 +88,7 @@ const TYPESCRIPT_PACKAGE: (&str, &str) = (
     include_str!("fixtures/engine_facts/typescript/package.json"),
 );
 #[cfg(unix)]
-const TYPESCRIPT_OWNER: &str = "rift://symbol/local/typescript/@file/src/";
+const TYPESCRIPT_OWNER: &str = "rift://symbol/local/~/typescript/@file/src/";
 /// The live server's packages are installed into the workspace and left out of the index.
 #[cfg(unix)]
 const TYPESCRIPT_LIVE_SOURCES: &str = "[source]\nexclude = [\"node_modules/**\"]\n";
@@ -105,7 +105,7 @@ const RUST_FILES: &[(&str, &str)] = &[
         include_str!("fixtures/engine_facts/rust/src/lib.rs"),
     ),
 ];
-const RUST_OWNER: &str = "rift://symbol/local/rust/fixture#";
+const RUST_OWNER: &str = "rift://symbol/local/~/rust/fixture#";
 #[cfg(unix)]
 const RUST_RECORDED: &str = include_str!("fixtures/engine_facts/rust/recorded.sh");
 const RUST_LIVE: &str =

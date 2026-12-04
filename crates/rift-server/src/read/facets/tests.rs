@@ -208,7 +208,7 @@ fn missing_symbol_refuses() -> TestResult {
     let (_directory, service) = rust_service()?;
     let error = service
         .facets(&FacetsParams::of(
-            SymbolFqdn::parse("rift://symbol/local/rust/lamp/absent")
+            SymbolFqdn::parse("rift://symbol/local/~/rust/lamp/absent")
                 .expect("canonical symbol FQDN"),
         ))
         .expect_err("missing symbol refuses");

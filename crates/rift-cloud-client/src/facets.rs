@@ -163,6 +163,17 @@ fn valid_result(
     let RevisionPoint::Release(owner, _) = result.revision.point() else {
         return false;
     };
+    let selected_origin = match (owner, &result.origin) {
+        (SymbolNamespace::Package { .. }, Some(origin)) => {
+            origin.is_valid()
+                && request
+                    .registry
+                    .as_ref()
+                    .is_none_or(|registry| origin.registry() == Some(registry))
+        }
+        (SymbolNamespace::Runtime { .. }, None) => request.registry.is_none(),
+        _ => false,
+    };
     let within_page = result.declarations.len() <= bounds.facets_max
         && result.declarations.len() as u64 <= request.max_results;
     let ordered = result
@@ -220,14 +231,13 @@ fn valid_result(
                 request.max_results,
                 result.pagination.total,
             );
-    let revision_valid = result
-        .revision
-        .answers_for_symbol(symbol, request.registry.as_ref())
+    let revision_valid = result.revision.answers_for_symbol(symbol)
         && request
             .revision
             .as_ref()
             .is_none_or(|requested| requested == &result.revision);
-    within_page
+    selected_origin
+        && within_page
         && ordered
         && declarations_valid
         && within_source
@@ -255,7 +265,7 @@ fn source_matches(root: &SyntaxElement, element: &SyntaxElement) -> bool {
 /// Checks the syntax element's source identity and the exact number of bytes its range spans.
 fn valid_syntax_element(
     syntax_element: &SyntaxElement,
-    owner: &SymbolNamespace,
+    owner: &rift_protocol::identity::SymbolAddressNamespace,
     language: &Language,
 ) -> bool {
     let in_release = SourceUnitId::parse(syntax_element.unit.as_str()).is_ok_and(|unit| {

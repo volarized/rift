@@ -8,8 +8,9 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rift_error::{RiftError, errors};
 
 use crate::constants::{
-    PERCENT_ESCAPE_BYTES, SOURCE_RESOLVER_ID_BYTES_MAX, SOURCE_UNIT_ID_BYTES_MAX,
-    SOURCE_UNIT_SEPARATOR, SOURCE_UNIT_SEPARATOR_BYTES, SOURCE_UNIT_URI_PREFIX, SYMBOL_URI_PREFIX,
+    DECLARATION_ADDRESS_PREFIX, PERCENT_ESCAPE_BYTES, SOURCE_RESOLVER_ID_BYTES_MAX,
+    SOURCE_UNIT_ID_BYTES_MAX, SOURCE_UNIT_SEPARATOR, SOURCE_UNIT_SEPARATOR_BYTES,
+    SOURCE_UNIT_URI_PREFIX, SYMBOL_URI_PREFIX,
 };
 use crate::{PackageIdentity, ProjectPath, SourcePath};
 
@@ -51,37 +52,11 @@ pub fn encode_path(value: &str) -> String {
     utf8_percent_encode(value, RIFT_PATH_ESCAPE_SET).to_string()
 }
 
-/// Mints the provider-local address for one symbol declaration:
-/// `rift://symbol/{language_segment}/{escaped_path}/{escaped_qualified_name}`.
-///
-/// `language_segment` is the declaring language's address spelling - `name`, or
-/// `name:dialect` - as `Language::identity_segment` mints it. The address keeps the language,
-/// source path and qualified name for provider and lexical lookups. Its qualified name is one
-/// segment, with escaped slashes, so the final literal slash separates the path and name.
-#[must_use]
-pub fn symbol_identity(language_segment: &str, path: &str, qualified_name: &str) -> String {
-    format!(
-        "{SYMBOL_URI_PREFIX}{language_segment}/{}/{}",
-        encode_path(path),
-        utf8_percent_encode(qualified_name, RIFT_SYMBOL_ESCAPE_SET)
-    )
-}
-
-/// Marks the declaration ordinal in a provider-local declaration address.
-///
-/// `symbol_identity` escapes `#` inside every segment, so the marker never meets a byte
-/// of the language, path, or qualified name.
+/// Marks the ordinal of a declaration after the first spelling of a name in a file.
 const DECLARATION_ORDINAL_MARKER: char = '#';
 
-/// Mints the provider-local address of one declaration: the `symbol_identity` of its
-/// qualified name, followed by `#<ordinal>` for every declaration after the first one
-/// spelling that name in the file.
-///
-/// Several declarations of one qualified name are one logical symbol; the ordinal - the
-/// declaration's position among them, counted from 0 in source order - keeps their
-/// provider keys apart. An export alias that spells the name takes an ordinal after them.
-/// The address is a provider key, never a public identity, and nothing reads the ordinal
-/// back out of it.
+/// Forms the provider key of a physical declaration from its language, source path, name,
+/// and zero-based ordinal. The ordinal is omitted for the first declaration of the name.
 #[must_use]
 pub fn declaration_address(
     language_segment: &str,
@@ -89,106 +64,16 @@ pub fn declaration_address(
     qualified_name: &str,
     ordinal: usize,
 ) -> String {
-    let address = symbol_identity(language_segment, path, qualified_name);
-    if ordinal == 0 {
-        return address;
+    let mut address = format!(
+        "{DECLARATION_ADDRESS_PREFIX}{language_segment}/{}/{}",
+        encode_path(path),
+        utf8_percent_encode(qualified_name, RIFT_SYMBOL_ESCAPE_SET)
+    );
+    if ordinal != 0 {
+        write!(&mut address, "{DECLARATION_ORDINAL_MARKER}{ordinal}")
+            .expect("String accepts formatted bytes");
     }
-    format!("{address}{DECLARATION_ORDINAL_MARKER}{ordinal}")
-}
-
-/// Parsed parts of a provider-local symbol address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedSymbolIdentity {
-    language_segment: String,
-    path: String,
-    qualified_name: String,
-}
-
-impl ParsedSymbolIdentity {
-    /// Returns the language segment from the provider-local address.
-    #[must_use]
-    pub fn language_segment(&self) -> &str {
-        &self.language_segment
-    }
-
-    /// Returns the decoded project path or resolver and source-unit key.
-    #[must_use]
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    /// Returns the decoded qualified name from the provider-local address.
-    #[must_use]
-    pub fn qualified_name(&self) -> &str {
-        &self.qualified_name
-    }
-
-    /// Returns the canonical spelling of the provider-local address.
-    #[must_use]
-    pub fn wire_identity(&self) -> String {
-        symbol_identity(
-            &self.language_segment,
-            self.path.as_str(),
-            &self.qualified_name,
-        )
-    }
-}
-
-/// Failure to parse a provider-local symbol address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SymbolIdentityError;
-
-impl std::fmt::Display for SymbolIdentityError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("provider-local symbol address is not canonical")
-    }
-}
-
-impl std::error::Error for SymbolIdentityError {}
-
-/// Parses one provider-local `rift://symbol/` address.
-///
-/// # Errors
-///
-/// Returns [`SymbolIdentityError`] for invalid structure, language, path, encoding, or spelling.
-pub fn parse_symbol_identity(value: &str) -> Result<ParsedSymbolIdentity, SymbolIdentityError> {
-    use rift_protocol::identity::SYMBOL_FQDN_BYTES_MAX;
-
-    if value.len() > SYMBOL_FQDN_BYTES_MAX {
-        return Err(SymbolIdentityError);
-    }
-    let remainder = value
-        .strip_prefix(SYMBOL_URI_PREFIX)
-        .ok_or(SymbolIdentityError)?;
-    let (language_segment, remainder) = remainder.split_once('/').ok_or(SymbolIdentityError)?;
-    rift_protocol::read::Language::from_identity_segment(language_segment)
-        .map_err(|_| SymbolIdentityError)?;
-    let (encoded_path, encoded_name) = remainder.rsplit_once('/').ok_or(SymbolIdentityError)?;
-    let path = percent_encoding::percent_decode_str(encoded_path)
-        .decode_utf8()
-        .map_err(|_| SymbolIdentityError)?
-        .into_owned();
-    let qualified_name = percent_encoding::percent_decode_str(encoded_name)
-        .decode_utf8()
-        .map_err(|_| SymbolIdentityError)?
-        .into_owned();
-    if path.is_empty() || qualified_name.is_empty() {
-        return Err(SymbolIdentityError);
-    }
-    if ProjectPath::new(&path).is_err()
-        && SourceUnitId::parse(&format!("{SOURCE_UNIT_URI_PREFIX}{encoded_path}")).is_err()
-    {
-        return Err(SymbolIdentityError);
-    }
-    let parsed = ParsedSymbolIdentity {
-        language_segment: language_segment.to_owned(),
-        path,
-        qualified_name,
-    };
-    if parsed.wire_identity() != value {
-        return Err(SymbolIdentityError);
-    }
-    Ok(parsed)
+    address
 }
 
 /// Invalid stable identity.
@@ -259,7 +144,7 @@ define_id!(ProviderId, "Provider component identity.");
 define_id!(ProviderSymbolId, "Provider-local symbol identity.");
 
 impl ProviderSymbolId {
-    /// Uses a syntax symbol address as its bounded provider-local identity.
+    /// Uses a declaration key or FQDN as a bounded provider-local identity.
     ///
     /// Addresses within the provider bound keep their spelling. A longer address uses
     /// its complete SHA-256 digest. This key identifies the provider Contribution,
@@ -269,7 +154,9 @@ impl ProviderSymbolId {
     ///
     /// Returns [`RiftError`] when the address is not a symbol address or contains control text.
     pub fn for_symbol(address: &str) -> Result<Self, RiftError> {
-        if !address.starts_with(SYMBOL_URI_PREFIX) || address.chars().any(char::is_control) {
+        let has_prefix = address.starts_with(DECLARATION_ADDRESS_PREFIX)
+            || address.starts_with(SYMBOL_URI_PREFIX);
+        if !has_prefix || address.chars().any(char::is_control) {
             return errors::core::identity_invalid().fail();
         }
         if address.len() <= crate::PROVIDER_SYMBOL_ID_BYTES_MAX {
@@ -352,7 +239,7 @@ pub struct SourceUnitId {
     key: SourcePath,
     // Local units make up most declaration and occurrence bindings. Keep the optional
     // released owner out of the common value and share it when a released unit is cloned.
-    owner: Option<Arc<rift_protocol::identity::SymbolNamespace>>,
+    owner: Option<Arc<rift_protocol::identity::SymbolAddressNamespace>>,
 }
 
 impl SourceUnitId {
@@ -409,8 +296,8 @@ impl SourceUnitId {
 
     /// The unit of one file inside its defining registry package.
     ///
-    /// Registry endpoint, package namespace and exact version remain in the address;
-    /// the source path counts from the package root.
+    /// The address carries the package namespace and its root-relative source path.
+    /// The package records its selected origin and version separately.
     ///
     /// # Errors
     /// Returns an identity error for an invalid owner, path or encoded length.
@@ -456,7 +343,7 @@ impl SourceUnitId {
 
     /// Defining released owner, absent for a generic resolver unit.
     #[must_use]
-    pub fn source_owner(&self) -> Option<&rift_protocol::identity::SymbolNamespace> {
+    pub fn source_owner(&self) -> Option<&rift_protocol::identity::SymbolAddressNamespace> {
         self.owner.as_deref()
     }
 
@@ -467,6 +354,16 @@ impl SourceUnitId {
     /// Returns an identity error for a local owner or an invalid released owner or path.
     pub fn for_owner(
         owner: rift_protocol::identity::SymbolNamespace,
+        path: &str,
+    ) -> Result<Self, RiftError> {
+        owner
+            .validate()
+            .map_err(|_| errors::core::identity_invalid().error())?;
+        Self::for_address_owner(owner.into_address_namespace(), path)
+    }
+
+    fn for_address_owner(
+        owner: rift_protocol::identity::SymbolAddressNamespace,
         path: &str,
     ) -> Result<Self, RiftError> {
         rift_protocol::identity::released_source_identity(&owner, path)
@@ -517,7 +414,7 @@ impl SourceUnitId {
                         .identity("source_unit")
                         .error()
                 })?;
-            return Self::for_owner(owner, &path);
+            return Self::for_address_owner(owner, &path);
         }
         let resolver = SourceResolverId::new(resolver).map_err(|cause| {
             errors::core::source_unit_id_invalid_resolver()
@@ -682,8 +579,7 @@ mod tests {
     use super::{
         CompositionId, CompositionRevision, IndexRevision, ModelId, ModelRevision, ProviderId,
         ProviderRevision, ProviderSymbolId, SourceResolverId, SourceRevision, SourceUnitId,
-        TreeRevision, WorkspaceId, declaration_address, encode_path, parse_symbol_identity,
-        symbol_identity,
+        TreeRevision, WorkspaceId, declaration_address, encode_path,
     };
     use crate::constants::{
         SOURCE_RESOLVER_ID_BYTES_MAX, SOURCE_UNIT_ID_BYTES_MAX, SOURCE_UNIT_URI_PREFIX,
@@ -744,61 +640,16 @@ mod tests {
     }
 
     #[test]
-    fn symbol_identity_pins_the_exact_wire_spelling_with_escaped_characters() {
-        let identity = symbol_identity("rust", "src/café mod.rs", "Rift::separated name");
+    fn declaration_address_pins_spelling_with_escaped_characters() {
+        let identity = declaration_address("rust", "src/café mod.rs", "Rift::separated name", 0);
         assert_eq!(
             identity,
-            "rift://symbol/rust/src/caf%C3%A9%20mod.rs/Rift::separated%20name"
+            "rift://declaration/rust/src/caf%C3%A9%20mod.rs/Rift::separated%20name"
         );
     }
 
     #[test]
-    fn parse_symbol_identity_accepts_only_canonical_wire_spelling() {
-        let identity = symbol_identity("rust", "src/café mod.rs", "Rift::separated name");
-        let parsed = parse_symbol_identity(&identity).expect("canonical provider-local address");
-        assert_eq!(parsed.language_segment(), "rust");
-        assert_eq!(parsed.path(), "src/café mod.rs");
-        assert_eq!(parsed.qualified_name(), "Rift::separated name");
-        assert_eq!(parsed.wire_identity(), identity);
-        let oversized = format!("rift://symbol/rust/src/lib.rs/{}", "x".repeat(8192));
-        let error = parse_symbol_identity(&oversized).expect_err("identity exceeds byte bound");
-        assert_eq!(
-            error.to_string(),
-            "provider-local symbol address is not canonical"
-        );
-
-        for invalid in [
-            "invalid",
-            "rift://symbol/Rust/src/lib.rs/Thing",
-            "rift://symbol/rust//Thing",
-            "rift://symbol/rust/src/lib.rs/",
-            "rift://symbol/rust/src%2flib.rs/Thing",
-            "rift://symbol/rust/src%FF.rs/Thing",
-            "rift://symbol/rust/src/../lib.rs/Thing",
-        ] {
-            assert!(
-                parse_symbol_identity(invalid).is_err(),
-                "accepted {invalid}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_symbol_identity_accepts_bounded_package_paths() {
-        let path = format!("cargo/crates.io/beacon/{}lib.rs", "a/".repeat(490));
-        assert!(ProjectPath::new(&path).is_err());
-        let identity = symbol_identity("rust", &path, "serve");
-        let parsed = parse_symbol_identity(&identity).expect("package provider-local address");
-        assert_eq!(parsed.path(), path);
-        assert_eq!(parsed.qualified_name(), "serve");
-        assert_eq!(parsed.wire_identity(), identity);
-
-        let oversized_key = format!("cargo/{}", "x".repeat(4_097));
-        assert!(parse_symbol_identity(&symbol_identity("rust", &oversized_key, "serve")).is_err());
-    }
-
-    #[test]
-    fn symbol_identity_keeps_slashes_inside_the_qualified_name() {
+    fn declaration_address_keeps_slashes_inside_the_qualified_name() {
         for (name, encoded) in [
             (
                 "js/bun/test/expect.test.ts",
@@ -809,8 +660,8 @@ mod tests {
             ("/leading//trailing/", "%2Fleading%2F%2Ftrailing%2F"),
         ] {
             assert_eq!(
-                symbol_identity("json", "test/expected-durations.json", name),
-                format!("rift://symbol/json/test/expected-durations.json/{encoded}"),
+                declaration_address("json", "test/expected-durations.json", name, 0),
+                format!("rift://declaration/json/test/expected-durations.json/{encoded}"),
                 "qualified-name slashes must stay separate from path separators: {name}"
             );
         }
@@ -819,26 +670,14 @@ mod tests {
     #[test]
     fn declaration_address_keeps_the_first_declaration_on_its_name_address() {
         let first = declaration_address("json", "names space.json", "a#1", 0);
-        assert_eq!(first, symbol_identity("json", "names space.json", "a#1"));
-        assert_eq!(first, "rift://symbol/json/names%20space.json/a%231");
+        assert_eq!(first, "rift://declaration/json/names%20space.json/a%231");
         let second = declaration_address("json", "names space.json", "a", 1);
-        assert_eq!(second, "rift://symbol/json/names%20space.json/a#1");
+        assert_eq!(second, "rift://declaration/json/names%20space.json/a#1");
         assert_ne!(
             first, second,
             "an escaped name never meets the ordinal marker"
         );
         assert!(ProviderSymbolId::for_symbol(&second).is_ok());
-    }
-
-    /// Pins a shipped rust `SymbolFqdn` byte-for-byte: generalizing the minting
-    /// function over the language segment must not move any published rust
-    /// identity.
-    #[test]
-    fn symbol_identity_keeps_the_shipped_rust_spelling() {
-        assert_eq!(
-            symbol_identity("rust", "src/lib.rs", "Beacon"),
-            "rift://symbol/rust/src/lib.rs/Beacon"
-        );
     }
 
     #[test]
@@ -888,10 +727,10 @@ mod tests {
     }
 
     #[test]
-    fn symbol_identity_files_a_dialect_segment_between_scheme_and_path() {
+    fn declaration_address_files_a_dialect_segment_between_scheme_and_path() {
         assert_eq!(
-            symbol_identity("typescript:tsx", "src/App.tsx", "render"),
-            "rift://symbol/typescript:tsx/src/App.tsx/render"
+            declaration_address("typescript:tsx", "src/App.tsx", "render", 0),
+            "rift://declaration/typescript:tsx/src/App.tsx/render"
         );
     }
 
@@ -1032,7 +871,7 @@ mod tests {
             );
             assert!(id.owner.is_none());
         }
-        let runtime = "rift://source/stdlib/cpython/Lib/sys.py";
+        let runtime = "rift://source/stdlib/cpython/~/Lib/sys.py";
         let id = SourceUnitId::parse(runtime).expect("runtime source owner");
         assert!(matches!(
             id.source_owner(),
@@ -1041,7 +880,7 @@ mod tests {
         assert_eq!(id.to_string(), runtime);
         for value in [
             "rift://source/project/a//b",
-            "rift://source/stdlib/cpython@3.12.9/Lib/sys.py",
+            "rift://source/stdlib/cpython@3.12.9/~/Lib/sys.py",
         ] {
             assert!(SourceUnitId::parse(value).is_err(), "{value}");
         }
@@ -1065,7 +904,7 @@ mod tests {
 
     #[test]
     fn source_unit_clones_share_the_released_owner() {
-        let unit = SourceUnitId::parse("rift://source/stdlib/cpython/Lib/sys.py")
+        let unit = SourceUnitId::parse("rift://source/stdlib/cpython/~/Lib/sys.py")
             .expect("runtime source owner");
         let clone = unit.clone();
         assert_eq!(unit, clone);
@@ -1243,10 +1082,10 @@ mod tests {
             "workspace"
         );
         assert_eq!(
-            SymbolFqdn::parse("rift://symbol/local/python/rift#main")
+            SymbolFqdn::parse("rift://symbol/local/~/python/rift#main")
                 .expect("canonical FQDN")
                 .to_string(),
-            "rift://symbol/local/python/rift#main"
+            "rift://symbol/local/~/python/rift#main"
         );
         assert!(SymbolFqdn::parse("beacon").is_err());
         assert_eq!(
@@ -1297,10 +1136,7 @@ mod tests {
         let path = ProjectPath::new("src/lib.rs").expect("valid path");
         let unit = SourceUnitId::for_package(&package("cargo", "helper", "0.1.0"), &path)
             .expect("unit fits protocol bound");
-        assert_eq!(
-            unit.to_string(),
-            "rift://source/cargo/crates.io/helper/src/lib.rs"
-        );
+        assert_eq!(unit.to_string(), "rift://source/cargo/helper/~/src/lib.rs");
         assert_eq!(unit.resolver().as_str(), "cargo");
         assert_eq!(unit.key().as_str(), "src/lib.rs");
     }

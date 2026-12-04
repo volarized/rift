@@ -1505,11 +1505,9 @@ fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDom
                 slot.insert(Some((revision, package)));
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
-                if slot
-                    .get()
-                    .as_ref()
-                    .is_some_and(|(previous, _)| previous != &revision)
-                {
+                if slot.get().as_ref().is_some_and(|(previous, selected)| {
+                    previous != &revision || selected != &package
+                }) {
                     slot.insert(None);
                 }
             }
@@ -1525,6 +1523,10 @@ fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDom
         let RevisionPoint::Release(owner, version) = revision.point() else {
             return Err(coverage_failure());
         };
+        let registry = package
+            .as_ref()
+            .map(|package| Registry::parse(&package.registry))
+            .transpose()?;
         if let Some(package) = package {
             domain.packages.push(package);
         } else if let SymbolNamespace::Runtime { runtime } = owner {
@@ -1536,7 +1538,7 @@ fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDom
         domain.revisions.insert(
             address,
             Some(RemoteRevision {
-                registry: owner.registry(),
+                registry,
                 iri: RevisionIri::parse(&revision.to_string())?,
             }),
         );
@@ -1619,7 +1621,7 @@ mod budget_tests {
         let public = requested("npmjs.org");
         let other = requested("registry.example/npm");
         let symbol = SymbolFqdn::parse(
-            "rift://symbol/npm/@scope/parser/typescript/@scope/parser/sub#default",
+            "rift://symbol/npm/@scope/parser/~/typescript/@scope/parser/sub#default",
         )
         .expect("canonical package symbol");
         let workspace = DependencyContext::default();
@@ -1636,7 +1638,7 @@ mod budget_tests {
                 .expect("exact release")
                 .iri
                 .as_str(),
-            "rift://revision/npm/npmjs.org/@scope/parser@1.0.0"
+            "rift://revision/npm/@scope/parser@1.0.0"
         );
 
         let ambiguous = exact_domain(&workspace.with_requested(&[public, other], 2))

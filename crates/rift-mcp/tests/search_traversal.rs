@@ -2445,13 +2445,13 @@ async fn search_calls_keep_local_and_captured_runtime_targets_without_a_global_c
         targets,
         std::collections::BTreeSet::from([
             leaf.as_str(),
-            "rift://symbol/stdlib/cpython/python/builtins#len"
+            "rift://symbol/stdlib/cpython/~/python/builtins#len"
         ]),
         "{answer}"
     );
     let absent = call_retrying_acceptance(
         &client,
-        tool_request("search", &json!({"query":format!("ASK {{ <{caller}> :calls <rift://symbol/local/python/absent> }}")})),
+        tool_request("search", &json!({"query":format!("ASK {{ <{caller}> :calls <rift://symbol/local/~/python/absent> }}")})),
     )
     .await?;
     assert_eq!(
@@ -2593,6 +2593,7 @@ async fn search_traversal_outgoing_asks_a_utf16_engines_dependency_callee_in_utf
         json!([{
             "unit": global_api::named_unit(&global_api::NAMED_POSITIONS[1]),
             "revision": global_api::named_release(&global_api::NAMED_POSITIONS[1]),
+            "origin": {"kind": "registry", "endpoint": "pypi.org"},
             "line": 0,
             "character": 4
         }])

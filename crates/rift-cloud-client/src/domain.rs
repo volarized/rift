@@ -325,7 +325,7 @@ fn package_source_unit_prefix(
     let owner = package
         .namespace()
         .map_err(|source| invalid_source("source_identity", source))?;
-    if parsed.source_owner() != Some(&owner) {
+    if parsed.source_owner() != Some(&owner.address_namespace()) {
         return Err(invalid("source_identity"));
     }
     Ok(unit.0.clone())
@@ -944,7 +944,7 @@ mod tests {
     }
 
     fn symbol(package: &PackageIdentity) -> Symbol {
-        let id = "rift://symbol/cargo/helper/rust/helper#helper_beacon".to_owned();
+        let id = "rift://symbol/cargo/helper/~/rust/helper#helper_beacon".to_owned();
         Symbol {
             fqdn: Some(id),
             registry: Some(package.registry.clone()),
@@ -967,7 +967,7 @@ mod tests {
     }
 
     fn unit() -> String {
-        "rift://source/cargo/crates.io/helper/src/lib.rs".to_owned()
+        "rift://source/cargo/helper/~/src/lib.rs".to_owned()
     }
 
     fn documentation() -> rift_protocol::documentation::DocumentationHit {
@@ -975,11 +975,11 @@ mod tests {
             "documentation_revision":"0123abcd",
             "block": {
                 "identity":"1".repeat(64), "content_digest":"2".repeat(64),
-                "source":{"source":{"kind":"package","unit":"rift://source/cargo/crates.io/helper/README.md"}},
+                "source":{"source":{"kind":"package","unit":"rift://source/cargo/helper/~/README.md"}},
                 "range":{"start":0,"end":40}, "line":1, "kind":"prose"
             },
             "source": {
-                "identity":{"source":{"kind":"package","unit":"rift://source/cargo/crates.io/helper/README.md"}},
+                "identity":{"source":{"kind":"package","unit":"rift://source/cargo/helper/~/README.md"}},
                 "revision":"3".repeat(64), "content_digest":"4".repeat(64),
                 "origin":{"location":"dependency","source_kind":"authored","package":{"manager":"cargo","registry":"crates.io","name":"helper","version":"1.0.0"}},
                 "format":"markdown", "media_type":"text/markdown", "selection":"package_archive", "byte_length":40
@@ -1004,7 +1004,7 @@ mod tests {
         use rift_protocol::documentation as docs;
         use rift_protocol::read::{Digest, SymbolFqdn, TextRange as Range};
 
-        let target = SymbolFqdn::parse("rift://symbol/cargo/helper/rust/helper#helper_beacon")
+        let target = SymbolFqdn::parse("rift://symbol/cargo/helper/~/rust/helper#helper_beacon")
             .expect("canonical symbol FQDN");
         let context = docs::DocumentationContext {
             documentation_revision: Digest("0123abcd".to_owned()),
@@ -1062,7 +1062,7 @@ mod tests {
                 let mut hit = original.clone();
                 hit.block.source.source = DocumentationSourceIdentity::Package {
                     unit: rift_protocol::read::SourceUnitId(
-                        "rift://source/cargo/crates.io/other/README.md".to_owned(),
+                        "rift://source/cargo/other/~/README.md".to_owned(),
                     ),
                 };
                 hit
@@ -1120,7 +1120,7 @@ mod tests {
         let mut omitted = documentation().source.identity;
         omitted.source = docs::DocumentationSourceIdentity::Package {
             unit: rift_protocol::read::SourceUnitId(
-                "rift://source/cargo/crates.io/other/README.md".to_owned(),
+                "rift://source/cargo/other/~/README.md".to_owned(),
             ),
         };
         context.warnings.push(docs::DocumentationWarning {
@@ -1205,7 +1205,7 @@ mod tests {
         assert_eq!(
             candidate.identity,
             rift_ranking::DocumentIdentity::new(
-                "rift://symbol/cargo/helper/rust/helper#helper_beacon"
+                "rift://symbol/cargo/helper/~/rust/helper#helper_beacon"
             )
             .expect("document identity")
             .scoped(&["crates.io"])
@@ -1283,7 +1283,7 @@ mod tests {
         };
         assert_eq!(
             symbol.fqdn.as_ref().expect("fqdn").as_str().to_owned(),
-            "rift://symbol/cargo/helper/rust/helper#helper_beacon"
+            "rift://symbol/cargo/helper/~/rust/helper#helper_beacon"
         );
         assert_eq!(symbol.documentation[0].text, "Beacon docs");
         assert_eq!(
@@ -1305,7 +1305,7 @@ mod tests {
                     "origin": origin
                 }},
                 "matched_by": ["name"], "range": {"start": 0, "end": 4}, "line": 1,
-                "unit": "rift://source/cargo/crates.io/demo/src/lib.rs"
+                "unit": "rift://source/cargo/demo/~/src/lib.rs"
             }))
             .expect("canonical hit fixture")
         };
@@ -1319,8 +1319,8 @@ mod tests {
                 "runtime": name, "version": "3.12.9"
             }})
         };
-        let package_id = "rift://symbol/cargo/demo/rust/demo#beacon";
-        let runtime_id = "rift://symbol/stdlib/cpython/python/builtins#beacon";
+        let package_id = "rift://symbol/cargo/demo/~/rust/demo#beacon";
+        let runtime_id = "rift://symbol/stdlib/cpython/~/python/builtins#beacon";
         assert!(canonical_candidate(hit(package_id, "rust", package("demo"))).is_ok());
         assert!(canonical_candidate(hit(runtime_id, "python", runtime("cpython"))).is_ok());
         for (id, language, origin) in [
@@ -1373,7 +1373,7 @@ mod tests {
             contributing_fields: vec![PackageSearchHitContributingField::QualifiedName],
             additional_properties: HashMap::new(),
         };
-        hit.unit = "rift://source/cargo/crates.io/other/src/lib.rs".to_owned();
+        hit.unit = "rift://source/cargo/other/~/src/lib.rs".to_owned();
         assert_response_field(
             &(PackageSearchCandidate::try_from(hit)).expect_err("registered refusal"),
             "source_identity",

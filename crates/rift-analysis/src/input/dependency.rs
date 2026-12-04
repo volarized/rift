@@ -132,6 +132,11 @@ impl<'input> PackageDependency<'input> {
             .publication
             .revision
             .answers_for(&self.publication.namespace)
+            || self
+                .publication
+                .namespace
+                .registry()
+                .is_none_or(|registry| registry.as_str() != "crates.io")
             || !selector.matches(self.name, &self.publication.revision)
         {
             return Err(invalid());
@@ -265,7 +270,14 @@ impl<'input> PackageDependency<'input> {
             source.path().as_str() == unit.path.0.as_str()
         })?;
         let physical = source.source_unit()?;
-        if physical.source_owner() != Some(&self.publication.namespace)
+        if physical.source_owner() != Some(&self.publication.namespace.address_namespace())
+            || source
+                .origin()
+                .and_then(super::observed_origin)
+                .is_none_or(|(owner, version)| {
+                    owner != self.publication.namespace
+                        || self.publication.revision.release_version() != Some(version)
+                })
             || physical.to_string() != unit.unit.as_str()
         {
             return None;
@@ -371,18 +383,12 @@ impl CargoDependency {
     }
 
     fn matches(&self, binding: &str, release: &Revision) -> bool {
-        let RevisionPoint::Release(
-            SymbolNamespace::Package {
-                manager,
-                registry,
-                name,
-            },
-            version,
-        ) = release.point()
+        let RevisionPoint::Release(SymbolNamespace::Package { manager, name, .. }, version) =
+            release.point()
         else {
             return false;
         };
-        if manager != "cargo" || registry != "crates.io" {
+        if manager != "cargo" {
             return false;
         }
         let expected = format!("={version}");

@@ -282,13 +282,15 @@ mod tests {
                 }],
             }],
             hubs: vec![MapHub {
-                symbol: SymbolFqdn::parse("rift://symbol/local/rust/rift_server/read#ReadService")
-                    .expect("canonical symbol FQDN"),
+                symbol: SymbolFqdn::parse(
+                    "rift://symbol/local/~/rust/rift_server/read#ReadService",
+                )
+                .expect("canonical symbol FQDN"),
                 kind: ExactKind("struct".to_owned()),
                 references: 87,
             }],
             entry_points: vec![
-                SymbolFqdn::parse("rift://symbol/local/rust/rift#main")
+                SymbolFqdn::parse("rift://symbol/local/~/rust/rift#main")
                     .expect("canonical symbol FQDN"),
             ],
             docs: vec![ProjectPath("README.md".to_owned())],
@@ -357,12 +359,12 @@ mod tests {
         );
         assert_eq!(
             value["hubs"][0]["symbol"],
-            json!("rift://symbol/local/rust/rift_server/read#ReadService")
+            json!("rift://symbol/local/~/rust/rift_server/read#ReadService")
         );
         assert_eq!(value["hubs"][0]["kind"], json!("struct"));
         assert_eq!(
             value["entry_points"][0],
-            json!("rift://symbol/local/rust/rift#main")
+            json!("rift://symbol/local/~/rust/rift#main")
         );
         assert_eq!(value["docs"][0], json!("README.md"));
         assert_eq!(

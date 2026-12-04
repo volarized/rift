@@ -3654,7 +3654,7 @@ impl RiftMcp {
         u32::try_from(self.limits.results_max()).unwrap_or(u32::MAX)
     }
 
-    /// Reads every declaration of `symbol`, or of each symbol of a list, with its location,
+    /// Reads every declaration of `fqdn`, or of each symbol of a list, with its location,
     /// source, and syntax structure. The answer holds one entry per symbol, in request order.
     /// The result includes each declaration's syntax tree.
     /// `page` selects declarations at the revision the answer names.
@@ -5613,7 +5613,7 @@ done
         client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     ) -> TestResult<CallToolResult> {
         let request = CallToolRequestParams::new("facets").with_arguments(arguments(
-            &json!({"fqdn": "rift://symbol/local/rust/beacon"}),
+            &json!({"fqdn": "rift://symbol/local/~/rust/beacon"}),
         )?);
         Ok(client.call_tool(request).await?)
     }
@@ -5904,10 +5904,10 @@ done
     #[test]
     fn package_and_runtime_symbols_are_release_symbols_and_project_symbols_are_not() {
         for (id, released) in [
-            ("rift://symbol/cargo/demo/rust/demo/beacon", true),
-            ("rift://symbol/stdlib/cpython/python/builtins/len", true),
-            ("rift://symbol/local@sdk/rust/app/beacon", false),
-            ("rift://symbol/local/rust/app/beacon", false),
+            ("rift://symbol/cargo/demo/~/rust/demo/beacon", true),
+            ("rift://symbol/stdlib/cpython/~/python/builtins/len", true),
+            ("rift://symbol/local@sdk/~/rust/app/beacon", false),
+            ("rift://symbol/local/~/rust/app/beacon", false),
         ] {
             let symbol = rift_protocol::read::SymbolFqdn::parse(id).expect("canonical symbol FQDN");
             assert_eq!(super::is_release_symbol(&symbol), released, "{id}");

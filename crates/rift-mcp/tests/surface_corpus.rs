@@ -379,10 +379,10 @@ fn traversal_search_corpus() -> Vec<(&'static str, Value)> {
 }
 
 /// The declaration every walk in this corpus starts at.
-pub(crate) const TRAVERSAL_CALLEE: &str = "rift://symbol/local/python/traversal_callee#callee";
+pub(crate) const TRAVERSAL_CALLEE: &str = "rift://symbol/local/~/python/traversal_callee#callee";
 /// The one declaration referencing it, and the seed of every outgoing walk.
 pub(crate) const TRAVERSAL_CALLER: &str =
-    "rift://symbol/local/python/traversal_caller#calls_callee";
+    "rift://symbol/local/~/python/traversal_caller#calls_callee";
 
 /// Edge and flow reads: a project symbol, a collected package symbol, and a pair the
 /// traversal fixture joins by one call edge.

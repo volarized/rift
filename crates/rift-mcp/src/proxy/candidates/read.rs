@@ -472,11 +472,8 @@ impl ListRead for FacetsParams {
             && answer.symbols.iter().zip(&self.fqdn).all(|(entry, id)| {
                 entry.fqdn() == id
                     && match entry {
-                        FacetsEntry::Read(facets) => {
-                            SymbolFqdn::parse(id.as_str()).is_ok_and(|identity| {
-                                facets.revision.answers_for_symbol(&identity, None)
-                            })
-                        }
+                        FacetsEntry::Read(facets) => SymbolFqdn::parse(id.as_str())
+                            .is_ok_and(|identity| facets.revision.answers_for_symbol(&identity)),
                         FacetsEntry::Unavailable(_) => true,
                     }
             })

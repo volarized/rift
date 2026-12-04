@@ -384,7 +384,7 @@ def churn_source(edit: int) -> str:
     return f"pub fn corpus_probe() {{ let value = {edit}; }}\n"
 
 
-CHURN_PROBE_ID = "rift://symbol/local/rust/rift_corpus_probe#corpus_probe"
+CHURN_PROBE_ID = "rift://symbol/local/~/rust/rift_corpus_probe#corpus_probe"
 CHURN_REQUESTS: dict[str, JsonObject] = {
     "search": {
         "query": f"SELECT (<{CHURN_PROBE_ID}> AS ?symbol) ?unit ?source ?start ?end "
@@ -779,8 +779,8 @@ class Corpus:
             )
         anchor = (
             {
-                "bun": "rift://symbol/local/rust/bun_bundler/defines#const_default_define_value/TEST",
-                "fastapi": "rift://symbol/local/python/fastapi/routing#APIRouter",
+                "bun": "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST",
+                "fastapi": "rift://symbol/local/~/python/fastapi/routing#APIRouter",
             }.get(self.pin.name)
             if minimum == SYMBOL_COUNT
             else None
@@ -1126,13 +1126,13 @@ class Corpus:
         require(bool(canonical), "symbol pool has no established canonical identities")
         anchor = min(canonical)
         if self.pin.name == "bun":
-            anchor = "rift://symbol/local/rust/bun_bundler/defines#const_default_define_value/TEST"
+            anchor = "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST"
             require(
                 anchor in canonical,
                 "Bun lost its established Rust TEST identity",
             )
         elif self.pin.name == "fastapi":
-            anchor = "rift://symbol/local/python/fastapi/routing#APIRouter"
+            anchor = "rift://symbol/local/~/python/fastapi/routing#APIRouter"
             require(
                 anchor in canonical, "FastAPI lost its established APIRouter identity"
             )
@@ -1595,11 +1595,11 @@ class Corpus:
     async def require_linked_reads(self, client: Client) -> None:
         anchors = {
             "bun": (
-                "rift://symbol/local/rust/bun_bundler/defines#const_default_define_value/TEST",
+                "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST",
                 "src/bundler/defines.rs",
             ),
             "nextjs": (
-                "rift://symbol/local/rust/next_code_frame/tests#test_with_message",
+                "rift://symbol/local/~/rust/next_code_frame/tests#test_with_message",
                 "crates/next-code-frame/src/tests.rs",
             ),
         }
@@ -1668,7 +1668,7 @@ class Corpus:
                     ):
                         identity = iri(hit, "symbol")
                         require(
-                            identity.startswith("rift://symbol/local/python/"),
+                            identity.startswith("rift://symbol/local/~/python/"),
                             "shallow class lost its canonical Python identity",
                         )
                         require(
@@ -1813,7 +1813,7 @@ class Corpus:
                     and answer.get("reason") == "insufficient_coverage",
                     "incomplete lexical ranking reported a complete answer",
                 )
-                anchor = "rift://symbol/local/rust/bun_bundler/defines#const_default_define_value/TEST"
+                anchor = "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST"
                 captured = await client.call(
                     "search",
                     {"query": f"SELECT ?name {{ <{anchor}> a :Symbol; :name ?name }}"},

@@ -426,29 +426,32 @@ mod tests {
             )
             .path_start
         };
-        let raw = "rift://symbol/local/rust/fixture/Thing/method";
+        let raw = "rift://symbol/local/~/rust/fixture/Thing/method";
         assert_eq!(
             &raw[usize::from(start(raw, &["fixture", "Thing", "method"]))..],
             "fixture/Thing/method"
         );
-        let raw = "rift://symbol/local/rust/fixture#Thing/method";
+        let raw = "rift://symbol/local/~/rust/fixture#Thing/method";
         assert_eq!(
             &raw[usize::from(start(raw, &["fixture", "Thing", "method"]))..],
             "fixture#Thing/method"
         );
         assert_eq!(
             start(
-                "rift://symbol/local/rust/fixture/a%2Fb",
+                "rift://symbol/local/~/rust/fixture/a%2Fb",
                 &["fixture", "a/b"]
             ),
             u16::MAX
         );
         assert_eq!(
-            start("rift://symbol/local/rust/fixture/a/b", &["fixture", "a/b"]),
+            start(
+                "rift://symbol/local/~/rust/fixture/a/b",
+                &["fixture", "a/b"]
+            ),
             u16::MAX
         );
         assert_eq!(
-            start("rift://symbol/local/rust/fixture/%25", &["fixture", "%"]),
+            start("rift://symbol/local/~/rust/fixture/%25", &["fixture", "%"]),
             u16::MAX
         );
     }

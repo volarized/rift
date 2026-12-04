@@ -320,7 +320,7 @@ mod tests {
         let [selection] = query.retrieval_requests() else {
             return Err("one retrieval service".into());
         };
-        let id = "rift://symbol/npm/@scope/parser/typescript/@scope/parser/sub#default";
+        let id = "rift://symbol/npm/@scope/parser/~/typescript/@scope/parser/sub#default";
         let hit = |registry: &str, name: &str| {
             json!({"hit": {"target": "symbol", "symbol": {
                 "fqdn": id, "registry": registry, "name": name, "kind": "function",

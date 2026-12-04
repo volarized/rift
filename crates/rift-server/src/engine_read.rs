@@ -3034,7 +3034,7 @@ mod tests {
     #[test]
     fn callee_hops_keep_one_edge_per_callee_id() {
         let id = |name: &str| {
-            SymbolFqdn::parse(&(format!("rift://symbol/local/python/@file/lib.py#{name}")))
+            SymbolFqdn::parse(&(format!("rift://symbol/local/~/python/@file/lib.py#{name}")))
                 .expect("canonical symbol FQDN")
         };
         let hops = super::callee_hops(
@@ -3646,7 +3646,7 @@ pub fn unlocated() {}
         name: &str,
     ) -> Result<crate::callee::PackageCallee, Box<dyn std::error::Error>> {
         let caller = rift_protocol::identity::SymbolFqdn::parse(
-            "rift://symbol/local/python/@file/app.py#hello",
+            "rift://symbol/local/~/python/@file/app.py#hello",
         )?;
         let uri: lsp_types::Uri = format!("vendored://stdlib/{stub}").parse()?;
         let call = crate::callee::NamedCallee {
@@ -3670,9 +3670,9 @@ pub fn unlocated() {}
     #[test]
     fn named_package_callees_end_one_edge_each_and_the_rest_drop() -> TestResult {
         let caller = rift_protocol::identity::SymbolFqdn::parse(
-            "rift://symbol/local/python/@file/app.py#hello",
+            "rift://symbol/local/~/python/@file/app.py#hello",
         )?;
-        let len = SymbolFqdn::parse("rift://symbol/stdlib/cpython/python/builtins/len")
+        let len = SymbolFqdn::parse("rift://symbol/stdlib/cpython/~/python/builtins/len")
             .expect("canonical symbol FQDN");
         let python = rift_protocol::read::RuntimeIdentity {
             runtime: "cpython".to_owned(),
@@ -3695,6 +3695,7 @@ pub fn unlocated() {}
                     runtime: Some(python.clone()),
                 },
                 revision: python.release().expect("runtime release"),
+                target_origin: None,
             })
         });
         let edges: Vec<&SymbolFqdn> = references
@@ -3710,7 +3711,7 @@ pub fn unlocated() {}
             .ok_or("the edge's end is a package declaration")?;
         assert_eq!(
             declaration.unit.0,
-            "rift://source/stdlib/cpython/builtins.pyi"
+            "rift://source/stdlib/cpython/~/builtins.pyi"
         );
         assert_eq!(declaration.symbol.name, "len");
         assert_eq!(declaration.symbol.kind.0, "function", "the stored kind");
@@ -4251,7 +4252,7 @@ pub fn unlocated() {}
                 .fqdn
                 .as_ref()
                 .map(rift_protocol::identity::SymbolFqdn::as_str),
-            Some("rift://symbol/local/toml/@file/settings.toml#beacon")
+            Some("rift://symbol/local/~/toml/@file/settings.toml#beacon")
         );
         let language = rift_protocol::read::Language::from_identity_segment("toml")?;
         let identity = |name: &str| {
@@ -4423,7 +4424,7 @@ done
             .map(|index| {
                 let mut edge = edge.clone();
                 edge.edge.from = SymbolFqdn::parse(
-                    &(format!("rift://symbol/local/python/@file/prior.py#caller_{index}")),
+                    &(format!("rift://symbol/local/~/python/@file/prior.py#caller_{index}")),
                 )
                 .expect("canonical symbol FQDN");
                 edge.edge.to = SymbolFqdn::parse(prior.as_str()).expect("canonical symbol FQDN");
@@ -5241,7 +5242,7 @@ done
         let prior_edges = (0..super::TRAVERSAL_SYMBOLS_MAX)
             .map(|index| {
                 let end = SymbolFqdn::parse(
-                    &(format!("rift://symbol/local/python/@file/prior.py#callee_{index}")),
+                    &(format!("rift://symbol/local/~/python/@file/prior.py#callee_{index}")),
                 )
                 .expect("canonical symbol FQDN");
                 super::call_hop(

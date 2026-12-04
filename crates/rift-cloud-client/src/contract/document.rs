@@ -555,7 +555,7 @@ fn edges() -> Value {
                             "summary": "Exact edge request",
                             "value": {
                                 "edges": {
-                                    "fqdn": "rift://symbol/pypi/idna/python/idna/codec#Codec",
+                                    "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
                                     "direction": "out",
                                     "kinds": ["contains"],
                                 },
@@ -628,10 +628,10 @@ fn flows() -> Value {
                         "pair": {
                             "summary": "Flows between two package symbols",
                             "value": {
-                                "from": "rift://symbol/pypi/idna/python/idna/codec#Codec/encode",
-                                "to": "rift://symbol/pypi/idna/python/idna/core#encode",
+                                "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
+                                "to": "rift://symbol/pypi/idna/~/python/idna/core#encode",
                                 "registry": "pypi.org",
-                                "revision": "rift://revision/pypi/pypi.org/idna@3.12",
+                                "revision": "rift://revision/pypi/idna@3.12",
                             },
                         },
                     },
@@ -648,12 +648,12 @@ fn flows() -> Value {
                             "pair": {
                                 "summary": "One flow",
                                 "value": {
-                                    "from": "rift://symbol/pypi/idna/python/idna/codec#Codec/encode",
-                                    "to": "rift://symbol/pypi/idna/python/idna/core#encode",
-                                    "revision": "rift://revision/pypi/pypi.org/idna@3.12",
+                                    "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
+                                    "to": "rift://symbol/pypi/idna/~/python/idna/core#encode",
+                                    "revision": "rift://revision/pypi/idna@3.12",
                                     "flows": [{"steps": [
-                                        "rift://symbol/pypi/idna/python/idna/codec#Codec/encode",
-                                        "rift://symbol/pypi/idna/python/idna/core#encode",
+                                        "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
+                                        "rift://symbol/pypi/idna/~/python/idna/core#encode",
                                     ]}],
                                 },
                             },
@@ -678,9 +678,9 @@ fn symbols() -> Value {
                     "examples": {
                         "exact": {
                             "value": {
-                                "fqdn": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+                                "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
                                 "registry": "crates.io",
-                                "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
+                                "revision": "rift://revision/cargo/itoa@1.0.18",
                                 "max_results": 5,
                             },
                         },
@@ -739,19 +739,19 @@ fn facets() -> Value {
                     "examples": {
                         "symbol": {
                             "value": {
-                                "fqdn": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+                                "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
                                 "registry": "crates.io",
-                                "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
+                                "revision": "rift://revision/cargo/itoa@1.0.18",
                             },
                         },
                         "symbols": {
                             "value": {
                                 "fqdn": [
-                                    "rift://symbol/cargo/itoa/rust/itoa#Buffer",
-                                    "rift://symbol/cargo/itoa/rust/itoa#absent",
+                                    "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+                                    "rift://symbol/cargo/itoa/~/rust/itoa#absent",
                                 ],
                                 "registry": "crates.io",
-                                "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
+                                "revision": "rift://revision/cargo/itoa@1.0.18",
                             },
                         },
                         "positions": {
@@ -760,14 +760,16 @@ fn facets() -> Value {
                                 "position_encoding": "utf-16",
                                 "positions": [
                                     {
-                                        "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
-                                        "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
+                                        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+                                        "revision": "rift://revision/cargo/itoa@1.0.18",
+                                        "origin": {"kind":"registry","endpoint":"crates.io"},
                                         "line": 71,
                                         "character": 11,
                                     },
                                     {
-                                        "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
-                                        "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
+                                        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+                                        "revision": "rift://revision/cargo/itoa@1.0.18",
+                                        "origin": {"kind":"registry","endpoint":"crates.io"},
                                         "line": 0,
                                         "character": 0,
                                     },
@@ -795,7 +797,7 @@ fn facets() -> Value {
                                 "value": {"symbols": [
                                     facets_200_symbol_value(),
                                     {
-                                        "fqdn": "rift://symbol/cargo/itoa/rust/itoa#absent",
+                                        "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#absent",
                                         "reason": "read_failed",
                                     },
                                 ]},
@@ -806,20 +808,23 @@ fn facets() -> Value {
                                     "results": [
                                         {
                                             "position": {
-                                                "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
-                                                "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
+                                                "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+                                                "revision": "rift://revision/cargo/itoa@1.0.18",
+                                                "origin": {"kind":"registry","endpoint":"crates.io"},
                                                 "line": 71,
                                                 "character": 11,
                                             },
-                                            "fqdn": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+                                            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
                                             "kind": "struct",
-                                            "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
+                                            "revision": "rift://revision/cargo/itoa@1.0.18",
+                                            "origin": {"kind":"registry","endpoint":"crates.io"},
                                             "outcome": "found",
                                         },
                                         {
                                             "position": {
-                                                "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
-                                                "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
+                                                "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+                                                "revision": "rift://revision/cargo/itoa@1.0.18",
+                                                "origin": {"kind":"registry","endpoint":"crates.io"},
                                                 "line": 0,
                                                 "character": 0,
                                             },
@@ -931,7 +936,7 @@ fn search_200_valid_value_items_1() -> Value {
             "version": "1.0.18",
         },
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
             "registry": "crates.io",
             "language": "rust",
             "name": "Buffer",
@@ -959,7 +964,7 @@ fn search_200_valid_value_items_1() -> Value {
             ],
             "document_local": false,
         },
-        "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
         "range": {
             "start": 2357,
             "end": 2427,
@@ -980,7 +985,7 @@ fn search_200_valid_value_items_2() -> Value {
             "version": "1.0.18",
         },
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/rust/itoa#Buffer/format",
+            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/format",
             "registry": "crates.io",
             "language": "rust",
             "name": "format",
@@ -996,7 +1001,7 @@ fn search_200_valid_value_items_2() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+            "container": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
             "modifiers": [],
             "visibility": "pub",
             "types": [],
@@ -1020,7 +1025,7 @@ fn search_200_valid_value_items_2() -> Value {
             ],
             "document_local": false,
         },
-        "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
         "range": {
             "start": 3181,
             "end": 3484,
@@ -1041,7 +1046,7 @@ fn search_200_valid_value_items_3() -> Value {
             "version": "1.0.18",
         },
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/rust/itoa#Buffer/new",
+            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/new",
             "registry": "crates.io",
             "language": "rust",
             "name": "new",
@@ -1057,7 +1062,7 @@ fn search_200_valid_value_items_3() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+            "container": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
             "modifiers": [],
             "visibility": "pub",
             "types": [],
@@ -1081,7 +1086,7 @@ fn search_200_valid_value_items_3() -> Value {
             ],
             "document_local": false,
         },
-        "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
         "range": {
             "start": 2881,
             "end": 3006,
@@ -1102,7 +1107,7 @@ fn search_200_valid_value_items_4() -> Value {
             "version": "1.0.18",
         },
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/rust/itoa/private#Sealed/write",
+            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa/private#Sealed/write",
             "registry": "crates.io",
             "language": "rust",
             "name": "write",
@@ -1118,7 +1123,7 @@ fn search_200_valid_value_items_4() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/rust/itoa/private#Sealed",
+            "container": "rift://symbol/cargo/itoa/~/rust/itoa/private#Sealed",
             "modifiers": [],
             "visibility": "private",
             "types": [],
@@ -1137,7 +1142,7 @@ fn search_200_valid_value_items_4() -> Value {
             "documentation": [],
             "document_local": false,
         },
-        "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
         "range": {
             "start": 4029,
             "end": 4076,
@@ -1158,7 +1163,7 @@ fn search_200_valid_value_items_5() -> Value {
             "version": "1.0.18",
         },
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/rust/itoa#Integer",
+            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Integer",
             "registry": "crates.io",
             "language": "rust",
             "name": "Integer",
@@ -1186,7 +1191,7 @@ fn search_200_valid_value_items_5() -> Value {
             ],
             "document_local": false,
         },
-        "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
         "range": {
             "start": 3639,
             "end": 3836,
@@ -1207,7 +1212,7 @@ fn search_200_valid_value_items_6() -> Value {
             "version": "1.0.18",
         },
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/rust/itoa/private#Sealed",
+            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa/private#Sealed",
             "registry": "crates.io",
             "language": "rust",
             "name": "Sealed",
@@ -1223,7 +1228,7 @@ fn search_200_valid_value_items_6() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/rust/itoa/private",
+            "container": "rift://symbol/cargo/itoa/~/rust/itoa/private",
             "modifiers": [],
             "visibility": "pub",
             "types": [],
@@ -1231,7 +1236,7 @@ fn search_200_valid_value_items_6() -> Value {
             "documentation": [],
             "document_local": false,
         },
-        "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
         "range": {
             "start": 3943,
             "end": 4082,
@@ -1289,7 +1294,7 @@ fn search_200_documentation_value_items_1_documentation() -> Value {
             "identity": "46e487b5adde3604c4215057f426a24d62fab95d73378462d7315a36a4b1ef1c",
             "source": {
                 "source": {
-                    "unit": "rift://source/cargo/crates.io/itoa/README.md",
+                    "unit": "rift://source/cargo/itoa/~/README.md",
                     "kind": "package",
                 },
             },
@@ -1308,7 +1313,7 @@ fn search_200_documentation_value_items_1_documentation() -> Value {
             "kind": "prose",
             "chunks": [
                 {
-                    "identity": "rift://source/cargo/crates.io/itoa/README.md",
+                    "identity": "rift://source/cargo/itoa/~/README.md",
                     "range": {
                         "start": 0,
                         "end": 2299,
@@ -1319,7 +1324,7 @@ fn search_200_documentation_value_items_1_documentation() -> Value {
         "source": {
             "identity": {
                 "source": {
-                    "unit": "rift://source/cargo/crates.io/itoa/README.md",
+                    "unit": "rift://source/cargo/itoa/~/README.md",
                     "kind": "package",
                 },
             },
@@ -1364,7 +1369,7 @@ fn search_200_documentation_value_items_2_documentation() -> Value {
             "identity": "f663ab705633739b8337b6bf483ada4a06b675b7930fb15f704d3394fff9cfd9",
             "source": {
                 "source": {
-                    "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+                    "unit": "rift://source/cargo/itoa/~/src/lib.rs",
                     "kind": "package",
                 },
             },
@@ -1377,19 +1382,19 @@ fn search_200_documentation_value_items_2_documentation() -> Value {
             "kind": "prose",
             "chunks": [
                 {
-                    "identity": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+                    "identity": "rift://source/cargo/itoa/~/src/lib.rs",
                     "range": {
                         "start": 0,
                         "end": 16904,
                     },
                 },
             ],
-            "symbol": "rift://symbol/cargo/itoa/rust/itoa#Integer",
+            "symbol": "rift://symbol/cargo/itoa/~/rust/itoa#Integer",
         },
         "source": {
             "identity": {
                 "source": {
-                    "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+                    "unit": "rift://source/cargo/itoa/~/src/lib.rs",
                     "kind": "package",
                 },
             },
@@ -1435,7 +1440,7 @@ fn search_200_documentation_value_items_3_documentation() -> Value {
             "identity": "85dfa46fdad18c2999e196ad6a0563a89b67e60a521195e1b006aefe89131331",
             "source": {
                 "source": {
-                    "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+                    "unit": "rift://source/cargo/itoa/~/src/lib.rs",
                     "kind": "package",
                 },
             },
@@ -1448,19 +1453,19 @@ fn search_200_documentation_value_items_3_documentation() -> Value {
             "kind": "prose",
             "chunks": [
                 {
-                    "identity": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+                    "identity": "rift://source/cargo/itoa/~/src/lib.rs",
                     "range": {
                         "start": 0,
                         "end": 16904,
                     },
                 },
             ],
-            "symbol": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+            "symbol": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
         },
         "source": {
             "identity": {
                 "source": {
-                    "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+                    "unit": "rift://source/cargo/itoa/~/src/lib.rs",
                     "kind": "package",
                 },
             },
@@ -1540,7 +1545,7 @@ fn search_200_documentation() -> Value {
 fn edges_200_value_symbols_1() -> Value {
     json!({
         "symbol": {
-            "fqdn": "rift://symbol/pypi/idna/python/idna/codec#Codec",
+            "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
             "registry": "pypi.org",
             "language": "python",
             "name": "Codec",
@@ -1569,7 +1574,7 @@ fn edges_200_value_symbols_1() -> Value {
                     },
                     "source_kind": "authored",
                 },
-                "unit": "rift://source/pypi/pypi.org/idna/idna/codec.py",
+                "unit": "rift://source/pypi/idna/~/idna/codec.py",
                 "range": {
                     "start": 188,
                     "end": 764,
@@ -1586,7 +1591,7 @@ fn edges_200_value_symbols_1() -> Value {
 fn edges_200_value_symbols_2() -> Value {
     json!({
         "symbol": {
-            "fqdn": "rift://symbol/pypi/idna/python/idna/codec#Codec/decode",
+            "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/decode",
             "registry": "pypi.org",
             "language": "python",
             "name": "decode",
@@ -1602,7 +1607,7 @@ fn edges_200_value_symbols_2() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/pypi/idna/python/idna/codec#Codec",
+            "container": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
             "signatures": [
                 {
                     "display": "def decode(self, data: bytes, errors: str = \"strict\") -> Tuple[str, int]:",
@@ -1622,7 +1627,7 @@ fn edges_200_value_symbols_2() -> Value {
                     },
                     "source_kind": "authored",
                 },
-                "unit": "rift://source/pypi/pypi.org/idna/idna/codec.py",
+                "unit": "rift://source/pypi/idna/~/idna/codec.py",
                 "range": {
                     "start": 495,
                     "end": 764,
@@ -1639,7 +1644,7 @@ fn edges_200_value_symbols_2() -> Value {
 fn edges_200_value_symbols_3() -> Value {
     json!({
         "symbol": {
-            "fqdn": "rift://symbol/pypi/idna/python/idna/codec#Codec/encode",
+            "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
             "registry": "pypi.org",
             "language": "python",
             "name": "encode",
@@ -1655,7 +1660,7 @@ fn edges_200_value_symbols_3() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/pypi/idna/python/idna/codec#Codec",
+            "container": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
             "signatures": [
                 {
                     "display": "def encode(self, data: str, errors: str = \"strict\") -> Tuple[bytes, int]:",
@@ -1675,7 +1680,7 @@ fn edges_200_value_symbols_3() -> Value {
                     },
                     "source_kind": "authored",
                 },
-                "unit": "rift://source/pypi/pypi.org/idna/idna/codec.py",
+                "unit": "rift://source/pypi/idna/~/idna/codec.py",
                 "range": {
                     "start": 219,
                     "end": 489,
@@ -1701,15 +1706,15 @@ fn edges_200_value() -> Value {
     json!({
         "groups": [
             {
-                "seed": "rift://symbol/pypi/idna/python/idna/codec#Codec",
+                "seed": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
                 "edges": [
                     {
                         "id": "63d8dd9d4533c338f4f1d9953fad4eab6b92b5723a55f88b888fe9abfca1d9dd",
                         "edge": {
-                            "from": "rift://symbol/pypi/idna/python/idna/codec#Codec",
+                            "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
                             "kind": "contains",
                             "kinds": ["contains"],
-                            "to": "rift://symbol/pypi/idna/python/idna/codec#Codec/decode",
+                            "to": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/decode",
                             "derivation": "resolution",
                             "producer": {
                                 "name": "canonical-containment",
@@ -1720,10 +1725,10 @@ fn edges_200_value() -> Value {
                     {
                         "id": "b883e8af769222c814e984fc66de5d04385b52127d77e0953d48fdae4837048f",
                         "edge": {
-                            "from": "rift://symbol/pypi/idna/python/idna/codec#Codec",
+                            "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
                             "kind": "contains",
                             "kinds": ["contains"],
-                            "to": "rift://symbol/pypi/idna/python/idna/codec#Codec/encode",
+                            "to": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
                             "derivation": "resolution",
                             "producer": {
                                 "name": "canonical-containment",
@@ -1738,7 +1743,7 @@ fn edges_200_value() -> Value {
         "symbols": edges_200_value_symbols(),
         "sources": [
             {
-                "unit": "rift://source/pypi/pypi.org/idna/idna/codec.py",
+                "unit": "rift://source/pypi/idna/~/idna/codec.py",
                 "digest": "33648658dedcb3fe81df6426293c9337ac50199798420436c225f7fc347a9681",
             },
         ],
@@ -1762,7 +1767,7 @@ fn symbols_200_exact_value() -> Value {
     json!({
         "outcome": "found",
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
             "registry": "crates.io",
             "language": "rust",
             "name": "Buffer",
@@ -1786,7 +1791,7 @@ fn symbols_200_exact_value() -> Value {
                 },
             ],
         },
-        "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
+        "revision": "rift://revision/cargo/itoa@1.0.18",
         "declarations": [
             {
                 "origin": {
@@ -1799,7 +1804,7 @@ fn symbols_200_exact_value() -> Value {
                     },
                     "source_kind": "authored",
                 },
-                "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+                "unit": "rift://source/cargo/itoa/~/src/lib.rs",
                 "range": {
                     "start": 2357,
                     "end": 2427,
@@ -1832,9 +1837,9 @@ fn symbols_200_exact() -> Value {
 fn facets_200_symbol_value_declarations_1_syntax() -> Value {
     json!([
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 0,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "struct_item",
             "kinds": ["declaration", "definition"],
@@ -1846,9 +1851,9 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "regions": [],
         },
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 1,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "visibility_modifier",
             "kinds": [],
@@ -1861,9 +1866,9 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 0,
         },
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 2,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "type_identifier",
             "kinds": [],
@@ -1876,9 +1881,9 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 0,
         },
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 3,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "field_declaration_list",
             "kinds": [],
@@ -1891,9 +1896,9 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 0,
         },
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 4,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "field_declaration",
             "kinds": ["declaration", "definition"],
@@ -1906,9 +1911,9 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 3,
         },
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 5,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "field_identifier",
             "kinds": [],
@@ -1921,9 +1926,9 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 4,
         },
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 6,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "array_type",
             "kinds": [],
@@ -1936,9 +1941,9 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 4,
         },
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 7,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "generic_type",
             "kinds": [],
@@ -1951,9 +1956,9 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 6,
         },
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 8,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "type_identifier",
             "kinds": [],
@@ -1966,9 +1971,9 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 7,
         },
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 9,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "type_arguments",
             "kinds": [],
@@ -1981,9 +1986,9 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 7,
         },
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 10,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "primitive_type",
             "kinds": [],
@@ -1996,9 +2001,9 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 9,
         },
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 11,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "scoped_identifier",
             "kinds": [],
@@ -2011,9 +2016,9 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 6,
         },
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 12,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "identifier",
             "kinds": [],
@@ -2026,9 +2031,9 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 11,
         },
         {
-            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 13,
-            "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
             "language": "rust",
             "kind": "identifier",
             "kinds": [],
@@ -2045,11 +2050,11 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
 
 fn facets_200_symbol_value_declarations_1() -> Value {
     json!({
-        "span": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
+        "span": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
         "kind": "struct_item",
         "source": {
             "span": {
-                "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+                "unit": "rift://source/cargo/itoa/~/src/lib.rs",
                 "range": {
                     "start": 2357,
                     "end": 2427,
@@ -2068,8 +2073,9 @@ fn facets_200_symbol_value_declarations() -> Value {
 
 fn facets_200_symbol_value() -> Value {
     json!({
-        "fqdn": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
-        "revision": "rift://revision/cargo/crates.io/itoa@1.0.18",
+        "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+        "revision": "rift://revision/cargo/itoa@1.0.18",
+        "origin": {"kind":"registry","endpoint":"crates.io"},
         "warnings": [],
         "declarations": facets_200_symbol_value_declarations(),
         "pagination": {
@@ -2090,7 +2096,7 @@ fn facets_200_symbol() -> Value {
 fn patterns_200_valid_value_items_1_declaration() -> Value {
     json!({
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/rust/itoa#Buffer/format",
+            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/format",
             "registry": "crates.io",
             "language": "rust",
             "name": "format",
@@ -2106,7 +2112,7 @@ fn patterns_200_valid_value_items_1_declaration() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+            "container": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
             "modifiers": [],
             "visibility": "pub",
             "types": [],
@@ -2147,7 +2153,7 @@ fn patterns_200_valid_value_items_1() -> Value {
             "name": "itoa",
             "version": "1.0.18",
         },
-        "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
+        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
         "range": {
             "start": 3181,
             "end": 3194,

@@ -397,7 +397,7 @@ mod tests {
                 SourceRange::new(start, end).expect("test span"),
             ),
             target: NormalizedTarget::Symbol(
-                SymbolFqdn::parse("rift://symbol/local/typescript/@file/file.ts#run")
+                SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/file.ts#run")
                     .expect("target"),
             ),
             target_binding: None,

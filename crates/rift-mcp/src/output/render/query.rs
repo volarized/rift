@@ -479,7 +479,7 @@ mod tests {
                         "value": "1.0E0",
                         "datatype": "http://www.w3.org/2001/XMLSchema#double"
                     },
-                    "symbol": { "type": "iri", "value": "rift://symbol/local/rust/app/retry" }
+                    "symbol": { "type": "iri", "value": "rift://symbol/local/~/rust/app/retry" }
                 }]
             }
         }))?;
@@ -487,9 +487,9 @@ mod tests {
             text,
             concat!(
                 "row 1 | page 1/1\n\n",
-                "| ?source             | ?rank               | ?symbol                              |\n",
-                "| ------------------- | ------------------- | ------------------------------------ |\n",
-                "| \"a | b\\\\c\\n<t>*x*_\" | \"1.0E0\"^^xsd:double | <rift://symbol/local/rust/app/retry> |\n",
+                "| ?source             | ?rank               | ?symbol                                |\n",
+                "| ------------------- | ------------------- | -------------------------------------- |\n",
+                "| \"a | b\\\\c\\n<t>*x*_\" | \"1.0E0\"^^xsd:double | <rift://symbol/local/~/rust/app/retry> |\n",
             )
         );
         Ok(())
@@ -501,7 +501,7 @@ mod tests {
         let sha1 = format!("12345678{}", "a".repeat(32));
         let sha256 = format!("abcdef01{}", "b".repeat(56));
         let literal = |value: &str| serde_json::json!({ "type": "literal", "value": value, "datatype": XSD_STRING });
-        let release = "rift://revision/cargo/crates.io/demo@1.0.0";
+        let release = "rift://revision/cargo/demo@1.0.0";
         let structured = serde_json::json!({
             "answer": {
                 "result": "bindings",

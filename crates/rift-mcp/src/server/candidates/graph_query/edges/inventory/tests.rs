@@ -133,9 +133,9 @@ async fn a_seeded_readiness_only_walk_keeps_its_accepted_capture()
 
 fn references() -> (SymbolFqdn, Vec<QueryOccurrence>) {
     let target =
-        SymbolFqdn::parse("rift://symbol/local/rust/test/target").expect("canonical symbol FQDN");
+        SymbolFqdn::parse("rift://symbol/local/~/rust/test/target").expect("canonical symbol FQDN");
     let caller =
-        SymbolFqdn::parse("rift://symbol/local/rust/test/caller").expect("canonical symbol FQDN");
+        SymbolFqdn::parse("rift://symbol/local/~/rust/test/caller").expect("canonical symbol FQDN");
     let occurrences = [10, 30]
         .into_iter()
         .map(|start| QueryOccurrence {
@@ -202,7 +202,7 @@ async fn package_calls_spend_inventory_records_before_naming()
     let engines = server.engine_pool_for(&resolved.published).await;
     let reads = &resolved.published.reads;
     let roots = rift_server::CalleeRoots::read(reads, &engines);
-    let seed = SymbolFqdn::parse("rift://symbol/local/rust/fixture#encode")?;
+    let seed = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#encode")?;
     let mut calls = Box::pin(rift_server::graph_calls(
         reads,
         &engines,
@@ -228,7 +228,7 @@ async fn package_calls_spend_inventory_records_before_naming()
     let (callee, occurrences) = calls.packages.pop().ok_or("package target")?;
     calls.name_package_call(
         &callee,
-        SymbolFqdn::parse("rift://symbol/cargo/serde_json/rust/serde_json/ser#to_string")?,
+        SymbolFqdn::parse("rift://symbol/cargo/serde_json/~/rust/serde_json/ser#to_string")?,
         occurrences,
     );
     assert_eq!(

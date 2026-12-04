@@ -201,7 +201,7 @@ fn files_without_local_named_exports_keep_unresolved_external_bindings() {
 fn scoped_owners_recheck_collisions_outside_the_candidate_path() {
     let id = |name| {
         SymbolFqdn::parse(&format!(
-            "rift://symbol/local/typescript/@file/file.ts#{name}"
+            "rift://symbol/local/~/typescript/@file/file.ts#{name}"
         ))
         .expect("FQDN")
     };

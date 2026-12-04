@@ -4,7 +4,7 @@ use rift_protocol::read::{EdgeKind, SymbolFqdn, SymbolKind};
 
 use super::publication;
 
-const PACKAGE: &str = "rift://symbol/pypi/click/python";
+const PACKAGE: &str = "rift://symbol/pypi/click/~/python";
 
 #[test]
 fn wheel_stub_directory_uses_the_admitted_logical_module_and_authored_units() {
@@ -170,7 +170,7 @@ fn captured_wheel_metadata_establishes_the_original_stub_paths() {
             .find(|unit| unit.path.0 == stub.as_str())
             .expect("unchanged stored stub path");
         let declared = publication.declarations.iter().any(|declaration| {
-            declaration.symbol.as_str() == "rift://symbol/pypi/types-widget/python/widget#run"
+            declaration.symbol.as_str() == "rift://symbol/pypi/types-widget/~/python/widget#run"
                 && declaration.unit == unit.unit
         });
         assert_eq!(
@@ -195,7 +195,7 @@ fn a_wheel_script_remains_separate_from_inferred_stub_import_roots() {
     const RECORD: &str = "widget-stubs/__init__.pyi,,\nwidget,,\n";
     const STUB: &str = "from widget import invoke\n\ndef run() -> int: ...\n";
     const SCRIPT: &str = "def local():\n    return 1\n\ndef invoke():\n    return local()\n";
-    const ROOT: &str = "rift://symbol/pypi/types-widget/python/widget#run";
+    const ROOT: &str = "rift://symbol/pypi/types-widget/~/python/widget#run";
 
     let package = PackageIdentity {
         manager: "pypi".to_owned(),

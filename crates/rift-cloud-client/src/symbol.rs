@@ -171,7 +171,7 @@ pub(crate) fn validate_release_selector(
         SymbolNamespace::Runtime { .. } => return Err(invalid("registry")),
         _ => return Err(invalid(id_field)),
     }
-    if revision.is_some_and(|revision| !revision.answers_for_symbol(&identity, registry)) {
+    if revision.is_some_and(|revision| !revision.answers_for_symbol(&identity)) {
         return Err(invalid("revision"));
     }
     Ok(identity)
@@ -208,10 +208,10 @@ fn valid_result(
             let RevisionPoint::Release(owner, version) = revision.point() else {
                 return false;
             };
-            let registry = symbol.registry.as_ref();
-            if registry.is_some() != matches!(owner, SymbolNamespace::Package { .. })
-                || !revision.answers_for_symbol(&identity, registry)
-            {
+            let Ok(selected_owner) = owner.with_registry(symbol.registry.as_ref()) else {
+                return false;
+            };
+            if !revision.answers_for_symbol(&identity) {
                 return false;
             }
             let version = Some(version);
@@ -227,7 +227,7 @@ fn valid_result(
                 && declarations
                     .windows(2)
                     .all(|pair| (&pair[0].unit, &pair[0].range) < (&pair[1].unit, &pair[1].range))
-                && (valid_origin(&symbol.origin, owner, version)
+                && (valid_origin(&symbol.origin, &selected_owner, version)
                     || (declarations.is_empty()
                         && symbol.origin.source_kind == SourceKind::Synthetic
                         && symbol.origin.location.is_none()
@@ -237,7 +237,7 @@ fn valid_result(
                     declaration.unit.as_ref().is_some_and(|unit| {
                         SourceUnitId::parse(unit.as_str()).is_ok_and(|unit| {
                             (unit.source_owner() == Some(owner)
-                                && valid_origin(&declaration.origin, owner, version))
+                                && valid_origin(&declaration.origin, &selected_owner, version))
                                 || (typeshed_stdlib_unit(&unit, owner, &identity.language())
                                     && declaration.origin.location
                                         == Some(SourceLocationKind::External)
@@ -253,7 +253,7 @@ fn valid_result(
                         && valid_documentation(
                             context,
                             &request.fqdn,
-                            (owner, &symbol.origin),
+                            (&selected_owner, &symbol.origin),
                             source_bytes_max,
                         )
                 })
@@ -265,7 +265,7 @@ fn valid_result(
 /// A pinned Typeshed standard-library stub that can declare a Python runtime symbol.
 pub(crate) fn typeshed_stdlib_unit(
     unit: &SourceUnitId,
-    owner: &SymbolNamespace,
+    owner: &rift_protocol::identity::SymbolAddressNamespace,
     language: &Language,
 ) -> bool {
     if !matches!(owner, SymbolNamespace::Runtime { runtime } if runtime == "cpython")
@@ -353,6 +353,7 @@ fn valid_documentation(
             crate::domain::validate_documentation_context(context, target, package).is_ok()
         }
         SymbolNamespace::Runtime { .. } => {
+            let namespace = owner.address_namespace();
             if rift_analysis::documentation::validate_documentation_context(context, target)
                 .is_err()
             {
@@ -366,7 +367,7 @@ fn valid_documentation(
                         return false;
                     };
                     rift_core::SourceUnitId::parse(&unit.0)
-                        .is_ok_and(|unit| unit.source_owner() == Some(owner))
+                        .is_ok_and(|unit| unit.source_owner() == Some(&namespace))
                 };
             context.references.iter().all(|reference| {
                 let source = &reference.documentation.source;

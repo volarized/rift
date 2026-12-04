@@ -7,7 +7,7 @@ use rift_error::RiftError;
 use rift_protocol::edge_read::{
     EdgeInclude, EdgeRecord, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult, EdgeSelection,
 };
-use rift_protocol::identity::SymbolNamespace;
+use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolNamespace};
 use rift_protocol::mcp_edges::{SYMBOL_EDGES_MAX, SymbolEdge, SymbolEdges};
 use rift_protocol::mcp_facets::SymbolFacets;
 use rift_protocol::mcp_symbol::{
@@ -75,12 +75,16 @@ pub(super) fn project_symbol_edges(
         ExactSymbolResult::Found { revision, .. } => SymbolEdges::Found {
             fqdn: id.clone(),
             revision,
+            origin: None,
             edges: project_edges(reads, id),
             warnings: Vec::new(),
         },
-        ExactSymbolResult::Missing { revision, .. } => SymbolEdges::Missing {
+        ExactSymbolResult::Missing {
+            revision, origin, ..
+        } => SymbolEdges::Missing {
             fqdn: id.clone(),
             revision,
+            origin,
             warnings: Vec::new(),
         },
         ExactSymbolResult::Unavailable {
@@ -314,16 +318,26 @@ pub(super) async fn release_sections(
     found: &mut FoundSymbol,
 ) {
     let revision = &found.revision;
+    let registry = found.symbol.registry.as_ref();
     let offset = found.pagination.offset();
     let declarations = &mut found.declarations;
     let sources = async {
         if sections.contains(&SymbolSection::Source) && !declarations.is_empty() {
-            attach_release_sources(client, deadline, id, revision, offset, declarations).await;
+            attach_release_sources(
+                client,
+                deadline,
+                id,
+                revision,
+                registry,
+                offset,
+                declarations,
+            )
+            .await;
         }
     };
     let history = async {
         if sections.contains(&SymbolSection::History) {
-            release_history(client, deadline, id, revision).await
+            release_history(client, deadline, id, revision, registry).await
         } else {
             None
         }
@@ -340,8 +354,9 @@ pub(super) async fn release_symbol_edges(
     deadline: RequestDeadline,
     ids: &SymbolFqdns,
     revision: &Revision,
+    registry: Option<&Registry>,
 ) -> Option<Vec<Vec<SymbolEdge>>> {
-    release_edge_inventories(client, deadline, ids, revision)
+    release_edge_inventories(client, deadline, ids, revision, registry)
         .await
         .map(|inventories| {
             inventories
@@ -356,10 +371,20 @@ async fn attach_release_sources(
     deadline: RequestDeadline,
     id: &SymbolFqdn,
     revision: &Revision,
+    registry: Option<&Registry>,
     offset: usize,
     declarations: &mut [SymbolFacet],
 ) {
-    let result = release_sources(client, deadline, id, revision, offset, declarations).await;
+    let result = release_sources(
+        client,
+        deadline,
+        id,
+        revision,
+        registry,
+        offset,
+        declarations,
+    )
+    .await;
     if let Err(error) = result {
         section_warning("source", &format!("{error:?}"));
     } else if declarations
@@ -378,6 +403,7 @@ async fn release_sources(
     deadline: RequestDeadline,
     id: &SymbolFqdn,
     revision: &Revision,
+    registry: Option<&Registry>,
     offset: usize,
     declarations: &mut [SymbolFacet],
 ) -> Result<(), ToolFailure> {
@@ -394,7 +420,7 @@ async fn release_sources(
         .collect();
     let mut remaining = FACETS_SOURCE_BYTES_MAX;
     let mut request = FacetsParams {
-        registry: None,
+        registry: registry.cloned(),
         fqdn: rift_protocol::symbol_read::SymbolFqdns::one(id.clone()),
         revision: Some(revision.clone()),
         page: first as u64,
@@ -438,9 +464,10 @@ async fn release_history(
     deadline: RequestDeadline,
     id: &SymbolFqdn,
     revision: &Revision,
+    registry: Option<&Registry>,
 ) -> Option<SymbolHistory> {
     let request = ExactSymbolParams {
-        registry: None,
+        registry: registry.cloned(),
         fqdn: id.clone(),
         revision: Some(revision.clone()),
         page: 1,
@@ -483,12 +510,14 @@ async fn release_edge_inventories(
     deadline: RequestDeadline,
     ids: &SymbolFqdns,
     revision: &Revision,
+    registry: Option<&Registry>,
 ) -> Option<Vec<ReleaseAdjacency>> {
     let outgoing = Box::pin(release_edges(
         client,
         deadline,
         ids,
         revision,
+        registry,
         TraversalDirection::Out,
         None,
     ))
@@ -499,6 +528,7 @@ async fn release_edge_inventories(
         deadline,
         ids,
         revision,
+        registry,
         TraversalDirection::In,
         view,
     ))
@@ -571,26 +601,28 @@ pub(super) async fn attach_release_facet_edges<'a>(
     deadline: RequestDeadline,
     facets: impl Iterator<Item = &'a mut SymbolFacets>,
 ) {
-    let mut releases: Vec<(Revision, Vec<&mut SymbolFacets>)> = Vec::new();
+    let mut releases: Vec<(Revision, Option<ReleaseOrigin>, Vec<&mut SymbolFacets>)> = Vec::new();
     for symbol in facets {
         if symbol.declarations.is_empty() {
             continue;
         }
         match releases
             .iter_mut()
-            .find(|(revision, _)| *revision == symbol.revision)
+            .find(|(revision, origin, _)| *revision == symbol.revision && *origin == symbol.origin)
         {
-            Some((_, members)) => members.push(symbol),
-            None => releases.push((symbol.revision.clone(), vec![symbol])),
+            Some((_, _, members)) => members.push(symbol),
+            None => releases.push((symbol.revision.clone(), symbol.origin.clone(), vec![symbol])),
         }
     }
-    for (revision, members) in releases {
+    for (revision, origin, members) in releases {
         let Ok(ids) = SymbolFqdns::new(members.iter().map(|symbol| symbol.fqdn.clone()).collect())
         else {
             section_warning("edges", "the answer names one symbol twice");
             continue;
         };
-        let Some(inventories) = release_edge_inventories(client, deadline, &ids, &revision).await
+        let registry = origin.as_ref().and_then(ReleaseOrigin::registry);
+        let Some(inventories) =
+            release_edge_inventories(client, deadline, &ids, &revision, registry).await
         else {
             continue;
         };
@@ -608,6 +640,7 @@ async fn release_edges(
     deadline: RequestDeadline,
     ids: &SymbolFqdns,
     revision: &Revision,
+    registry: Option<&Registry>,
     direction: TraversalDirection,
     view: Option<CapturedViewId>,
 ) -> Option<EdgeSearchPage> {
@@ -615,14 +648,10 @@ async fn release_edges(
         return None;
     };
     let (packages, runtimes) = match owner {
-        SymbolNamespace::Package {
-            manager,
-            registry,
-            name,
-        } => (
+        SymbolNamespace::Package { manager, name, .. } => (
             vec![PackageIdentity {
                 manager: manager.clone(),
-                registry: registry.clone(),
+                registry: registry?.as_str().to_owned(),
                 name: name.clone(),
                 version: version.to_owned(),
             }],
@@ -686,8 +715,8 @@ mod tests {
     use rift_protocol::symbol_read::SYMBOL_MAX_RESULTS;
     use serde_json::json;
 
-    const SYMBOL: &str = "rift://symbol/local/rust/app/known";
-    const NEIGHBOR: &str = "rift://symbol/local/rust/app/helper";
+    const SYMBOL: &str = "rift://symbol/local/~/rust/app/known";
+    const NEIGHBOR: &str = "rift://symbol/local/~/rust/app/helper";
 
     /// An edge store the edge bound cut short still answers what it holds, and each section
     /// that reads it records that the captured index omits some edges.

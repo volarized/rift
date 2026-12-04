@@ -2,11 +2,13 @@
 #![allow(clippy::too_many_arguments)]
 
 #[derive(Debug, toasty::Model)]
-#[table = "collection_batch_v1"]
+#[table = "collection_checkpoints"]
 #[index(
-    producer, category, unit, contract, revision, context, source, sequence
+    producer, category, unit, release, origin, contract, revision, context, source, sequence
 )]
-#[unique(producer, category, unit, contract, revision, context, source, witness)]
+#[unique(
+    producer, category, unit, release, origin, contract, revision, context, source, witness
+)]
 pub(super) struct Checkpoint {
     #[key]
     #[auto]
@@ -14,6 +16,8 @@ pub(super) struct Checkpoint {
     producer: String,
     category: String,
     unit: String,
+    release: String,
+    origin: Vec<u8>,
     contract: i64,
     revision: Vec<u8>,
     context: Vec<u8>,

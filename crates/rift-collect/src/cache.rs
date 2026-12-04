@@ -2,11 +2,7 @@ use std::path::Path;
 
 use crate::{DEPENDENCIES_MAX, SOURCE_COUNT_MAX, SourceDependencies};
 use rift_core::{FileDigest, SourceUnitId};
-use toasty::{
-    Db,
-    db::Connection,
-    migration::{MigrationFile, MigrationSet},
-};
+use toasty::{Db, db::Connection};
 use toasty_driver_sqlite::Sqlite;
 
 use crate::{
@@ -17,29 +13,25 @@ use crate::{
 // A source whose dependencies have changed many times may fall out of the reuse window.
 const CHECKPOINT_CANDIDATES_MAX: usize = 16;
 
-// Adopt existing v1 caches in place. The model owns queries and writes.
-const MIGRATIONS: MigrationSet = MigrationSet::new(&[MigrationFile::new(
-    1,
-    "collection_checkpoints",
-    "CREATE TABLE IF NOT EXISTS collection_batch_v1 (
-         sequence INTEGER PRIMARY KEY,
-         producer TEXT NOT NULL,
-         category TEXT NOT NULL,
-         unit TEXT NOT NULL,
-         contract INTEGER NOT NULL,
-         revision BLOB NOT NULL,
-         context BLOB NOT NULL,
-         source BLOB NOT NULL,
-         witness BLOB NOT NULL,
-         dependencies BLOB NOT NULL,
-         checksum BLOB NOT NULL,
-         record BLOB NOT NULL,
-         UNIQUE (producer, category, unit, contract, revision, context, source, witness)
-     )
--- #[toasty::breakpoint]
-CREATE INDEX IF NOT EXISTS collection_batch_lookup_v1
-ON collection_batch_v1 (producer, category, unit, contract, revision, context, source, sequence DESC)",
-)]);
+const CREATE_CHECKPOINTS: &str = "CREATE TABLE IF NOT EXISTS collection_checkpoints (
+    sequence INTEGER PRIMARY KEY,
+    producer TEXT NOT NULL,
+    category TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    release TEXT NOT NULL,
+    origin BLOB NOT NULL,
+    contract INTEGER NOT NULL,
+    revision BLOB NOT NULL,
+    context BLOB NOT NULL,
+    source BLOB NOT NULL,
+    witness BLOB NOT NULL,
+    dependencies BLOB NOT NULL,
+    checksum BLOB NOT NULL,
+    record BLOB NOT NULL,
+    UNIQUE (producer, category, unit, release, origin, contract, revision, context, source, witness)
+)";
+const CREATE_LOOKUP: &str = "CREATE INDEX IF NOT EXISTS collection_checkpoint_lookup
+    ON collection_checkpoints (producer, category, unit, release, origin, contract, revision, context, source, sequence DESC)";
 
 mod model;
 
@@ -49,6 +41,8 @@ struct CheckpointKey<'a> {
     producer: &'a Producer,
     category: Category,
     source: &'a CollectionSource,
+    release: String,
+    origin: Vec<u8>,
 }
 
 impl CheckpointKey<'_> {
@@ -62,6 +56,8 @@ impl CheckpointKey<'_> {
             .filter(fields.producer().eq(self.producer.id().as_str()))
             .filter(fields.category().eq(self.category.as_str()))
             .filter(fields.unit().eq(unit))
+            .filter(fields.release().eq(self.release.as_str()))
+            .filter(fields.origin().eq(self.origin.clone()))
             .filter(fields.contract().eq(i64::from(CONTRACT_VERSION)))
             .filter(fields.revision().eq(revision.as_bytes().to_vec()))
             .filter(fields.context().eq(context.as_bytes().to_vec()))
@@ -106,8 +102,15 @@ impl CollectionCache {
         {
             let mut connection = cache.database.connection().await?;
             configure(&mut connection).await?;
+            let mut transaction = connection.transaction().await?;
+            toasty::sql::query(CREATE_CHECKPOINTS)
+                .exec(&mut transaction)
+                .await?;
+            toasty::sql::query(CREATE_LOOKUP)
+                .exec(&mut transaction)
+                .await?;
+            transaction.commit().await?;
         }
-        MIGRATIONS.apply(&cache.database).await?;
         Ok(cache)
     }
 
@@ -151,6 +154,11 @@ impl CollectionCache {
                 producer,
                 category,
                 source,
+                release: source
+                    .release()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+                origin: serde_json::to_vec(&source.origin())?,
             };
             let batch = if let Some(batch) = self.load(&key, inventory).await? {
                 stats.reused += 1;
@@ -254,6 +262,8 @@ impl CollectionCache {
             producer: key.producer.id().as_str(),
             category: key.category.as_str(),
             unit,
+            release: key.release.as_str(),
+            origin: key.origin.clone(),
             contract: i64::from(CONTRACT_VERSION),
             revision,
             context,

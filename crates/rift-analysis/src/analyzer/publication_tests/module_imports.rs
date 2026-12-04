@@ -790,9 +790,9 @@ fn package_retains_private_properties_of_distinct_returned_literals() {
     assert!(property("opaque: 6").is_none());
 }
 
-const MODULE: &str = "rift://symbol/npm/app/typescript/app";
-const SIBLING: &str = "rift://symbol/npm/app/typescript/app/near";
-const DEPENDENCY: &str = "rift://symbol/npm/zod/typescript/zod#ZodType";
+const MODULE: &str = "rift://symbol/npm/app/~/typescript/app";
+const SIBLING: &str = "rift://symbol/npm/app/~/typescript/app/near";
+const DEPENDENCY: &str = "rift://symbol/npm/zod/~/typescript/zod#ZodType";
 const ENTRY: &str = "src/index.ts";
 const NEAR: &str = "src/near.ts";
 const MANIFEST: &str = r#"{"name":"app","version":"1.0.0","type":"module","exports":{".":{"types":"./src/index.ts"},"./near":{"types":"./src/near.ts"}},"dependencies":{"shape":"npm:zod@^4"}}"#;
@@ -1174,7 +1174,7 @@ fn analyze_javascript_module(
 
 #[test]
 fn javascript_file_module_calls_keep_the_physical_entry_and_target() {
-    const MODULE: &str = "rift://symbol/npm/beacon/javascript/beacon";
+    const MODULE: &str = "rift://symbol/npm/beacon/~/javascript/beacon";
     for (mode, suffix, source, target_text, import) in [
         (
             "module",
@@ -1358,7 +1358,7 @@ fn assert_javascript_module_imports(
 
 #[test]
 fn javascript_file_module_calls_do_not_create_a_legacy_script_owner() {
-    const MODULE: &str = "rift://symbol/npm/beacon/javascript/beacon";
+    const MODULE: &str = "rift://symbol/npm/beacon/~/javascript/beacon";
     let analysis = analyze_javascript_module(
         "commonjs",
         "index.js",
@@ -1378,8 +1378,8 @@ fn javascript_file_module_calls_do_not_create_a_legacy_script_owner() {
 
 #[test]
 fn javascript_file_module_calls_do_not_displace_typescript_module_imports() {
-    const JS: &str = "rift://symbol/npm/beacon/javascript/beacon";
-    const TS: &str = "rift://symbol/npm/beacon/typescript/beacon";
+    const JS: &str = "rift://symbol/npm/beacon/~/javascript/beacon";
+    const TS: &str = "rift://symbol/npm/beacon/~/typescript/beacon";
     let analysis = fixture::package_result_with_metadata(
         ShippedLanguage::TypeScript,
         vec![
@@ -1494,7 +1494,7 @@ export {{ owned, held }};
             .iter()
             .find(|unit| unit.path.0 == entry)
             .expect("physical entry");
-        let module = format!("rift://symbol/npm/beacon/{language}/beacon");
+        let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
         let target_base = format!("{module}/{leaf}");
         let direct_end = source.find("const owned").expect("first declaration");
         assert_direct_module_runtime_roles(
@@ -1720,7 +1720,7 @@ fn npm_complete_file_modules_can_publish_without_outgoing_edges() {
                 unit.path.0 == entry && unit.source == source && unit.source_complete
             })
         );
-        let id = format!("rift://symbol/npm/beacon/{language}/beacon");
+        let id = format!("rift://symbol/npm/beacon/~/{language}/beacon");
         let symbols = publication
             .objects
             .iter()
@@ -1871,8 +1871,8 @@ fn empty_file_modules_refuse_a_competing_selected_source() {
 
 #[test]
 fn empty_file_module_objects_follow_existing_module_edge_owners_at_the_cap() {
-    const ENTRY: &str = "rift://symbol/npm/beacon/javascript/beacon";
-    const WORKER: &str = "rift://symbol/npm/beacon/javascript/beacon/worker.mjs";
+    const ENTRY: &str = "rift://symbol/npm/beacon/~/javascript/beacon";
+    const WORKER: &str = "rift://symbol/npm/beacon/~/javascript/beacon/worker.mjs";
 
     let analysis = fixture::package_result_with_metadata(
         ShippedLanguage::JavaScript,
@@ -1961,7 +1961,7 @@ fn npm_commonjs_module_reads_follow_the_written_binding() {
         .iter()
         .find(|unit| unit.path.0 == "index.js")
         .expect("checked CommonJS unit");
-    let module = "rift://symbol/npm/beacon/javascript/beacon";
+    let module = "rift://symbol/npm/beacon/~/javascript/beacon";
     let neighbor = format!("{module}/neighbor.js");
     for target in [module, neighbor.as_str()] {
         assert!(found.declarations.iter().any(|row| {
@@ -2024,7 +2024,7 @@ fn npm_constructor_calls_an_imported_stable_class_value() {
         .iter()
         .find(|unit| unit.path.0 == "index.mjs")
         .expect("checked constructor unit");
-    let module = "rift://symbol/npm/beacon/javascript/beacon";
+    let module = "rift://symbol/npm/beacon/~/javascript/beacon";
     let from = format!("{module}#Holder/constructor");
     for (written, suffix, expected) in [
         ("new Target()", "Target", true),
@@ -2932,7 +2932,7 @@ fn npm_callback_parameter_keeps_a_same_named_module_export() {
             object.name == "item" && object.kinds.contains(&SymbolKind::Parameter)
         })
     );
-    let module = "rift://symbol/npm/beacon/javascript/beacon";
+    let module = "rift://symbol/npm/beacon/~/javascript/beacon";
     let unit = found
         .units
         .iter()

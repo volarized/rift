@@ -3,7 +3,7 @@ use rift_error::RiftError;
 use std::collections::HashSet;
 
 use rift_protocol::{
-    identity::{SymbolFqdn, SymbolNamespace, parse_source_unit_identity},
+    identity::{SymbolAddressNamespace, SymbolFqdn, SymbolNamespace, parse_source_unit_identity},
     source_read::{DeclarationPositionResult, FindDeclarationsParams, FindDeclarationsResult},
 };
 
@@ -40,13 +40,18 @@ impl GlobalClient {
                         "field failed validation",
                     ));
                 }
-                let mut owners = HashSet::new();
+                let mut selections = HashSet::new();
                 for position in &request.positions {
-                    owners.insert(global_source_owner(position.unit.as_str())?);
+                    selections.insert((
+                        global_source_owner(position.unit.as_str())?,
+                        position.revision.as_ref(),
+                        position.origin.as_ref(),
+                    ));
                 }
                 let capabilities = self.capabilities().await?;
                 crate::require_feature(&capabilities, crate::Feature::Declarations)?;
-                if owners.len() > smaller_bound(capabilities.bounds.packages_max, PACKAGES_MAX) {
+                if selections.len() > smaller_bound(capabilities.bounds.packages_max, PACKAGES_MAX)
+                {
                     return Err(failure::request_invalid(
                         "find_declarations",
                         "positions",
@@ -101,7 +106,7 @@ impl GlobalClient {
     }
 }
 
-fn global_source_owner(unit: &str) -> Result<SymbolNamespace, RiftError> {
+fn global_source_owner(unit: &str) -> Result<SymbolAddressNamespace, RiftError> {
     let (owner, _) = parse_source_unit_identity(unit)?;
     match owner {
         Some(owner @ (SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. })) => {

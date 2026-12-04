@@ -225,11 +225,11 @@ fn captured_types_root_and_container_members_have_defining_module_names() {
     );
     assert_eq!(
         found["format"].as_str(),
-        "rift://symbol/npm/prettier/typescript/prettier#format"
+        "rift://symbol/npm/prettier/~/typescript/prettier#format"
     );
     assert_eq!(
         found["SemVer.format"].as_str(),
-        "rift://symbol/npm/prettier/typescript/prettier#SemVer/format"
+        "rift://symbol/npm/prettier/~/typescript/prettier#SemVer/format"
     );
     assert_ne!(found["format"], found["SemVer.format"]);
 }
@@ -272,11 +272,11 @@ fn javascript_export_alias_keeps_defining_name_and_container_separate() {
     let found = &found["index.mjs"];
     assert_eq!(
         found["format2"].as_str(),
-        "rift://symbol/npm/prettier/javascript/prettier#format2"
+        "rift://symbol/npm/prettier/~/javascript/prettier#format2"
     );
     assert_eq!(
         found["SemVer.format"].as_str(),
-        "rift://symbol/npm/prettier/javascript/prettier#SemVer/format"
+        "rift://symbol/npm/prettier/~/javascript/prettier#SemVer/format"
     );
     assert!(
         !found.contains_key("format"),
@@ -345,7 +345,7 @@ fn typescript_overload_signatures_bind_one_function() {
     assert_eq!(found.len(), 3);
     assert_eq!(
         found["format"].as_str(),
-        "rift://symbol/npm/prettier/typescript/prettier#format"
+        "rift://symbol/npm/prettier/~/typescript/prettier#format"
     );
     for ordinal in 0..2 {
         let key = format!("format.$overload#{ordinal}.value");
@@ -365,7 +365,7 @@ fn competing_function_bodies_share_one_identity() {
     assert_eq!(found.len(), 1);
     assert_eq!(
         found["format"].as_str(),
-        "rift://symbol/npm/prettier/typescript/prettier#format"
+        "rift://symbol/npm/prettier/~/typescript/prettier#format"
     );
 }
 
@@ -380,9 +380,9 @@ fn members_of_a_repeated_container_take_its_one_path() {
     assert_eq!(
         identities,
         [
-            "rift://symbol/npm/prettier/typescript/prettier#Tools",
-            "rift://symbol/npm/prettier/typescript/prettier#Tools/a",
-            "rift://symbol/npm/prettier/typescript/prettier#Tools/b",
+            "rift://symbol/npm/prettier/~/typescript/prettier#Tools",
+            "rift://symbol/npm/prettier/~/typescript/prettier#Tools/a",
+            "rift://symbol/npm/prettier/~/typescript/prettier#Tools/b",
         ]
         .into_iter()
         .collect(),
@@ -408,7 +408,7 @@ fn literal_occurrence_spelling_in_source_name_is_not_a_qualifier() {
                 .is_some_and(|name| name == "method~2")
         })
         .expect("literal named method");
-    assert!(member.as_str().ends_with("/method%7E2"), "{member:?}");
+    assert!(member.as_str().ends_with("/method~2"), "{member:?}");
 }
 
 #[test]
@@ -835,7 +835,7 @@ fn local_owner_without_captured_entry_metadata_uses_relative_module() {
     let result = prepared_project(&rift_protocol::identity::SymbolNamespace::Local, None);
     assert_eq!(
         result.anchors["index.d.ts"]["format"].as_str(),
-        "rift://symbol/local/typescript/@file/index.d.ts#format"
+        "rift://symbol/local/~/typescript/@file/index.d.ts#format"
     );
     assert!(result.exports.is_empty());
     assert!(result.mappings.is_empty());

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rift_error::RiftError;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolFqdn};
 use rift_protocol::read::{EdgeKind, ReadWarning, SymbolKind};
 use rift_protocol::revision::Revision;
 use rift_search::sparql::RevisionIri;
@@ -112,12 +112,25 @@ impl AdjacencyWalk<'_> {
                 named.push(None);
                 continue;
             }
+            let registry = declaration
+                .target_origin
+                .as_ref()
+                .and_then(ReleaseOrigin::registry);
+            if let CalleePackage::Installed(package) = callee.package()
+                && declaration.id.matches_namespace(&package.namespace()?)
+                && registry.map(Registry::as_str) != Some(package.registry.as_str())
+            {
+                named.push(None);
+                continue;
+            }
             let selected_revision = RevisionIri::parse(&declaration.revision.to_string())?;
             if self
                 .acquired
                 .named_package_symbols
                 .get(&declaration.id)
-                .is_some_and(|(_, held)| held != &selected_revision)
+                .is_some_and(|(symbol, held)| {
+                    held != &selected_revision || symbol.registry.as_ref() != registry
+                })
             {
                 named.push(None);
                 continue;
@@ -134,7 +147,11 @@ impl AdjacencyWalk<'_> {
                 }
                 claim_request(&mut self.remaining, &mut self.reached)?;
                 let answer = client
-                    .symbol(&exact_request(&declaration.id, &declaration.revision))
+                    .symbol(&exact_request(
+                        &declaration.id,
+                        &declaration.revision,
+                        registry.cloned(),
+                    ))
                     .await?;
                 let rift_protocol::symbol_read::ExactSymbolResult::Found {
                     symbol, revision, ..

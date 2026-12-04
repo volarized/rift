@@ -49,19 +49,20 @@ impl RiftMcp {
 
 /// The symbol the examples of a server reading the global scope by default name: a trait of a
 /// crates.io release the global index holds.
-const GLOBAL_EXAMPLE_SYMBOL: &str = "rift://symbol/cargo/serde_core/rust/serde_core/ser#Serialize";
+const GLOBAL_EXAMPLE_SYMBOL: &str =
+    "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serialize";
 
 /// The caller the flow example of a server reading the global scope by default starts at, in
 /// the package of [`GLOBAL_EXAMPLE_SYMBOL`].
 const GLOBAL_EXAMPLE_CALLER: &str =
-    "rift://symbol/cargo/serde_core/rust/serde_core/ser#Serialize/serialize";
+    "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serialize/serialize";
 
 /// The callee the flow example of a server reading the global scope by default ends at.
 const GLOBAL_EXAMPLE_CALLEE: &str =
-    "rift://symbol/cargo/serde_core/rust/serde_core/ser#Serializer/serialize_str";
+    "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serializer/serialize_str";
 
 /// The release of [`GLOBAL_EXAMPLE_SYMBOL`]'s package the pinned examples read.
-const GLOBAL_EXAMPLE_REVISION: &str = "rift://revision/cargo/crates.io/serde_core@1.0.229";
+const GLOBAL_EXAMPLE_REVISION: &str = "rift://revision/cargo/serde_core@1.0.229";
 
 /// The search example of a server reading the global scope by default. Its `SERVICE :search`
 /// names no `:scope`, so the workspace's default scope selects the package it names.

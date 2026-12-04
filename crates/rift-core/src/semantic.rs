@@ -1313,7 +1313,8 @@ mod tests {
         )
         .source(binding)
         .identity_anchor(
-            SymbolFqdn::parse("rift://symbol/local/rust/@file/src/lib.rs#Beacon").expect("symbol"),
+            SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Beacon")
+                .expect("symbol"),
         )
         .build()
         .expect("contribution")
@@ -1506,9 +1507,9 @@ mod tests {
     #[test]
     fn test_source_less_identity_anchors_keep_owner_and_language() {
         for address in [
-            "rift://symbol/local/rust/Beacon",
-            "rift://symbol/stdlib/rust/rust/core#Beacon",
-            "rift://symbol/cargo/tokio/rust/tokio#Beacon",
+            "rift://symbol/local/~/rust/Beacon",
+            "rift://symbol/stdlib/rust/~/rust/core#Beacon",
+            "rift://symbol/cargo/tokio/~/rust/tokio#Beacon",
         ] {
             let identity = SymbolFqdn::parse(address).expect("canonical identity");
             let contribution = Contribution::builder(
@@ -1534,7 +1535,9 @@ mod tests {
             facts(),
             ContributionOrigin::new(None, SourceKind::Synthetic).expect("synthetic origin"),
         )
-        .identity_anchor(SymbolFqdn::parse("rift://symbol/local/python/Beacon").expect("identity"))
+        .identity_anchor(
+            SymbolFqdn::parse("rift://symbol/local/~/python/Beacon").expect("identity"),
+        )
         .build()
         .expect_err("conflicting language");
         assert_eq!(
@@ -1545,7 +1548,7 @@ mod tests {
 
     #[test]
     fn test_source_less_identity_anchor_without_presentation_remains_validated() {
-        let identity = SymbolFqdn::parse("rift://symbol/local/rust/Beacon").expect("identity");
+        let identity = SymbolFqdn::parse("rift://symbol/local/~/rust/Beacon").expect("identity");
         let contribution = Contribution::fact_builder(
             ContributionKey::new(provider("lsp"), publication(1), provider_symbol("Beacon")),
             SourceApplicability::Independent,
@@ -1921,8 +1924,8 @@ mod tests {
     fn symbol_record_state_requires_matching_identity() {
         let key = contribution().key().clone();
         let index_revision = IndexRevision::new(1).expect("index revision");
-        let identity =
-            SymbolFqdn::parse("rift://symbol/local/rust/@file/src/lib.rs#Beacon").expect("symbol");
+        let identity = SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Beacon")
+            .expect("symbol");
         let record = SymbolRecord::new(
             index_revision,
             Some(identity.clone()),

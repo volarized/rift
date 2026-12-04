@@ -91,11 +91,7 @@ async fn proxy_keeps_dependency_call_paths_and_original_source_bytes() -> TestRe
     );
     let unit = query::iri(projected, "unit")?;
     let (owner, path) = rift_protocol::identity::parse_source_unit_identity(unit)?;
-    let registry = rift_protocol::identity::Registry::parse("pypi.org")?;
-    assert_eq!(
-        owner,
-        Some(parsed.namespace().with_registry(Some(&registry))?)
-    );
+    assert_eq!(owner, Some(parsed.namespace()));
     assert_eq!(path.as_str(), "greeting/core.py");
     let start = query::literal(projected, "start")?.parse::<usize>()?;
     let end = query::literal(projected, "end")?.parse::<usize>()?;

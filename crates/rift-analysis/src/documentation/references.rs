@@ -515,7 +515,7 @@ mod tests {
 
     #[test]
     fn canonical_documentation_symbol_matches_raw_identity_name_and_range_refusals() {
-        assert!(SymbolFqdn::parse("rift://symbol/local/rust/app/%GG").is_err());
+        assert!(SymbolFqdn::parse("rift://symbol/local/~/rust/app/%GG").is_err());
         let rust = language();
         let python = Language::from_identity_segment("python").expect("Python");
         let unit = source("src/lib.rs");
@@ -551,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn test_released_declaration_path_keeps_registry_and_runtime_owners() {
+    fn test_released_declaration_addresses_share_package_coordinates_across_registries() {
         use rift_protocol::identity::SymbolNamespace;
 
         let owners = [
@@ -569,7 +569,7 @@ mod tests {
                 runtime: "rustc".to_owned(),
             },
         ];
-        let mut addresses = std::collections::BTreeSet::new();
+        let mut addresses = Vec::new();
         for owner in owners {
             let unit = rift_core::SourceUnitId::for_owner(owner.clone(), "src/lib.rs")
                 .expect("released source unit");
@@ -606,17 +606,13 @@ mod tests {
                 TextRange { start: 0, end: 20 },
             )
             .expect("declaration retains complete source owner");
-            assert!(addresses.insert((identity, address)));
+            addresses.push((identity, address));
         }
-        assert_eq!(addresses.len(), 3);
-        assert_eq!(
-            addresses
-                .iter()
-                .map(|(id, _)| id)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            2
-        );
+        let [public, mirror, runtime] = addresses.as_slice() else {
+            panic!("three source selections");
+        };
+        assert_eq!(public, mirror);
+        assert_ne!(public, runtime);
     }
 
     #[test]
@@ -770,7 +766,7 @@ mod tests {
     fn test_mismatched_symbol_fqdn_language_is_refused() {
         let source = source("src/lib.rs");
         let language = language();
-        let identity = SymbolFqdn::parse("rift://symbol/local/python/@file/src/lib.rs#close")
+        let identity = SymbolFqdn::parse("rift://symbol/local/~/python/@file/src/lib.rs#close")
             .expect("canonical symbol FQDN");
         let range = TextRange { start: 0, end: 20 };
         let error =

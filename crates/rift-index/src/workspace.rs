@@ -8831,9 +8831,8 @@ pub fn declaration_identity(matched: SymbolMatch<'_>) -> DocumentIdentity {
     })
 }
 
-/// One index document for a symbol declaration. `identity` is minted by the same
-/// [`rift_core::symbol_identity`] the read service uses for that declaration's wire
-/// `SymbolFqdn`, so a lexical hit's identity equals the id `symbols` returns for it.
+/// One index document for a physical declaration. The provider key resolves a lexical
+/// hit to the declaration before the read service looks up its symbol FQDN.
 ///
 /// Every field a provider published lands in its own column. A provider that publishes
 /// no signature leaves that field absent. The declaration's source stays out: it is a
@@ -9182,7 +9181,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
-    use rift_core::symbol_identity;
+    use rift_core::declaration_address;
     use rift_protocol::identity::SymbolPath;
     use rift_ranking::IdentifierMatchClass;
     use rift_syntax::SyntaxDocument;
@@ -9290,11 +9289,12 @@ mod tests {
             .expect("sibling source");
         let index = indexed(root, &TextFileInclusion::default());
         let caller =
-            rift_protocol::identity::SymbolFqdn::parse("rift://symbol/local/rust/beacon#caller")
+            rift_protocol::identity::SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#caller")
                 .expect("caller identity");
-        let duplicate =
-            rift_protocol::identity::SymbolFqdn::parse("rift://symbol/local/rust/beacon#ambiguous")
-                .expect("duplicate identity");
+        let duplicate = rift_protocol::identity::SymbolFqdn::parse(
+            "rift://symbol/local/~/rust/beacon#ambiguous",
+        )
+        .expect("duplicate identity");
         let (file, selected) = index
             .exact_rust_facet_binding(&caller)
             .expect("admitted binding");
@@ -9721,7 +9721,7 @@ mod tests {
             let fields = DocumentFields::empty().with(SearchableField::QualifiedName, &overlong);
             assert!(
                 document(
-                    format!("rift://symbol/rust/src/{name}.rs#{overlong}"),
+                    format!("rift://declaration/rust/src/{name}.rs#{overlong}"),
                     &path,
                     DocumentKind::Symbol,
                     fields,
@@ -9977,7 +9977,7 @@ mod tests {
             lazy_view.retained_material_bytes()
         );
         assert!(prepared.documentation_layer().is_ok());
-        let leaf = "rift://symbol/local/typescript/@file/a.ts#leaf";
+        let leaf = "rift://symbol/local/~/typescript/@file/a.ts#leaf";
         assert_eq!(
             prepared
                 .symbols_by_provider_identity(leaf, 2)
@@ -10040,7 +10040,7 @@ mod tests {
         );
         let leaf = ProjectPath::new("a.ts").expect("leaf path");
         let caller = ProjectPath::new("b.ts").expect("caller path");
-        let target = SymbolFqdn::parse("rift://symbol/local/typescript/@file/a.ts#leaf")
+        let target = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/a.ts#leaf")
             .expect("leaf identity");
 
         // The file a partial publication holds has no call at all. A static pass over it
@@ -13539,8 +13539,8 @@ mod tests {
             .iter()
             .map(|document| document.identity().as_str())
             .collect();
-        assert!(identities.contains(&"rift://symbol/json/config.json/server"));
-        assert!(identities.contains(&"rift://symbol/yaml/deploy.yml/retries"));
+        assert!(identities.contains(&"rift://declaration/json/config.json/server"));
+        assert!(identities.contains(&"rift://declaration/yaml/deploy.yml/retries"));
         assert_eq!(
             units
                 .iter()
@@ -14729,7 +14729,7 @@ mod tests {
             .expect("the update symbol must produce a lexical unit");
         assert_eq!(
             update.identity().as_str(),
-            "rift://symbol/rust/src/lib.rs/Rift::update"
+            "rift://declaration/rust/src/lib.rs/Rift::update"
         );
         assert_eq!(document_path(update).as_str(), "src/lib.rs");
         assert_eq!(
@@ -15191,7 +15191,7 @@ mod tests {
         .expect("named capture");
         let primary = WorkspaceIndex::build(root.path(), limits, &visibility, &text)
             .expect("primary capture");
-        let provider = symbol_identity("rust", "src/lib.rs", "beacon_0");
+        let provider = declaration_address("rust", "src/lib.rs", "beacon_0", 0);
         let identity = named
             .semantics
             .assembled(&provider)
@@ -15338,7 +15338,7 @@ mod tests {
         contents
             .capture_build_paths(root.path(), WorkspaceIndexLimits::default(), &|| false)
             .expect("captured entry kinds");
-        let provider = symbol_identity("python", "fastapi/__init__.py", "serve");
+        let provider = declaration_address("python", "fastapi/__init__.py", "serve", 0);
         let first = built_contents(
             root.path(),
             contents.clone(),
@@ -15430,7 +15430,7 @@ mod tests {
             .expect("present hook observation");
         let hooked = built_contents(root.path(), contents, WorkspaceIndexLimits::default(), None)
             .expect("hook keeps project facts");
-        let provider = symbol_identity("python", "fastapi/__init__.py", "serve");
+        let provider = declaration_address("python", "fastapi/__init__.py", "serve", 0);
         assert_eq!(
             hooked
                 .semantics
@@ -15438,7 +15438,7 @@ mod tests {
                 .expect("retained facts")
                 .identity()
                 .map(rift_protocol::identity::SymbolFqdn::as_str),
-            Some("rift://symbol/local/python/fastapi#serve")
+            Some("rift://symbol/local/~/python/fastapi#serve")
         );
     }
 
@@ -15460,7 +15460,7 @@ mod tests {
         )
         .expect("workspace capture");
         for name in ["serve", "caller"] {
-            let provider = symbol_identity("python", "service.py", name);
+            let provider = declaration_address("python", "service.py", name, 0);
             let declarations = index
                 .symbols_by_provider_identity(&provider, 1)
                 .expect("workspace declaration directory");
@@ -15515,7 +15515,7 @@ mod tests {
         Option<&'static str>,
     );
 
-    const COMMONJS_FOLDER_INDEX: &str = "rift://symbol/local/javascript/@file/sub/index.js#open";
+    const COMMONJS_FOLDER_INDEX: &str = "rift://symbol/local/~/javascript/@file/sub/index.js#open";
 
     #[test]
     fn captured_commonjs_folder_observes_earlier_runtime_paths() {
@@ -15581,28 +15581,28 @@ mod tests {
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js"),
                 true,
-                Some("rift://symbol/local/javascript/@file/sub/entry.js#open"),
+                Some("rift://symbol/local/~/javascript/@file/sub/entry.js#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js"),
                 false,
-                Some("rift://symbol/local/javascript/@file/sub/entry.js#open"),
+                Some("rift://symbol/local/~/javascript/@file/sub/entry.js#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js.js"),
                 true,
-                Some("rift://symbol/local/javascript/@file/sub/entry.js.js#open"),
+                Some("rift://symbol/local/~/javascript/@file/sub/entry.js.js#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js/index.js"),
                 true,
-                Some("rift://symbol/local/javascript/@file/sub/entry.js/index.js#open"),
+                Some("rift://symbol/local/~/javascript/@file/sub/entry.js/index.js#open"),
             ),
         ]);
     }
@@ -15658,11 +15658,11 @@ mod tests {
             for (kind, source) in [
                 (
                     EdgeKind::Aliases,
-                    "rift://symbol/local/javascript/beacon#open",
+                    "rift://symbol/local/~/javascript/beacon#open",
                 ),
                 (
                     EdgeKind::Calls,
-                    "rift://symbol/local/javascript/@file/user.js#use",
+                    "rift://symbol/local/~/javascript/@file/user.js#use",
                 ),
             ] {
                 let source =
@@ -15738,11 +15738,11 @@ mod tests {
             ("javascript", None),
             (
                 "typescript",
-                Some("rift://symbol/local/typescript/@file/sub/types.d.ts#open"),
+                Some("rift://symbol/local/~/typescript/@file/sub/types.d.ts#open"),
             ),
         ] {
             let source = rift_protocol::identity::SymbolFqdn::parse(&format!(
-                "rift://symbol/local/{language}/beacon#open"
+                "rift://symbol/local/~/{language}/beacon#open"
             ))
             .expect("entry identity");
             assert_eq!(
@@ -15792,7 +15792,7 @@ mod tests {
                 Some(&None)
             );
         }
-        let provider = symbol_identity("python", "main.py", "serve");
+        let provider = declaration_address("python", "main.py", "serve", 0);
         let matches = index
             .symbols_by_provider_identity(&provider, 1)
             .expect("captured provider directory");
@@ -15876,7 +15876,7 @@ mod tests {
         fs::write(root.path().join("main.py"), source).expect("module source");
         fs::write(root.path().join("pyproject.toml"), metadata).expect("static metadata");
         let mut contents = captured_python_contents(root.path(), "main.py", source, metadata);
-        let provider = symbol_identity("python", "main.py", "serve");
+        let provider = declaration_address("python", "main.py", "serve", 0);
         let unknown = built_contents(
             root.path(),
             contents.clone(),
@@ -15891,7 +15891,7 @@ mod tests {
                 .expect("retained facts")
                 .identity()
                 .map(rift_protocol::identity::SymbolFqdn::as_str),
-            Some("rift://symbol/local/python/main#serve")
+            Some("rift://symbol/local/~/python/main#serve")
         );
         contents
             .capture_build_paths(root.path(), WorkspaceIndexLimits::default(), &|| false)
@@ -15922,7 +15922,7 @@ mod tests {
                 .expect("retained facts")
                 .identity()
                 .map(rift_protocol::identity::SymbolFqdn::as_str),
-            Some("rift://symbol/local/python/main#serve")
+            Some("rift://symbol/local/~/python/main#serve")
         );
     }
 
@@ -15943,7 +15943,7 @@ mod tests {
             Some(&first.semantics),
         )
         .expect("changed metadata publication");
-        let provider = symbol_identity("rust", "src/lib.rs", "beacon_0");
+        let provider = declaration_address("rust", "src/lib.rs", "beacon_0", 0);
         let before = first.semantics.assembled(&provider).expect("first symbol");
         let after = second
             .semantics
@@ -16388,7 +16388,7 @@ mod tests {
         };
         let previous = build();
         let matched = previous.symbols("open", 1).expect("physical declaration");
-        let provider = symbol_identity("rust", "src/lib.rs", "open");
+        let provider = declaration_address("rust", "src/lib.rs", "open", 0);
         let retained = previous
             .symbols_by_provider_identity(&provider, 1)
             .expect("opaque provider identity");

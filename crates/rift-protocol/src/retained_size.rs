@@ -1,6 +1,6 @@
 use get_size2::{GetSize, GetSizeTracker};
 
-impl GetSize for crate::identity::SymbolNamespace {
+impl<R: GetSize> GetSize for crate::identity::SymbolNamespace<R> {
     fn get_size(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(get_size2::GetSize::get_heap_size(self))
     }
@@ -528,7 +528,7 @@ mod tests {
             let mut name = String::with_capacity(512);
             name.push_str("docs");
             let capacity = name.capacity();
-            let owner = if profile {
+            let owner: crate::identity::SymbolNamespace = if profile {
                 crate::identity::SymbolNamespace::ProfileLocal { name }
             } else {
                 crate::identity::SymbolNamespace::NamedLocal { name }
@@ -551,7 +551,7 @@ mod tests {
         let mut name = String::with_capacity(512);
         name.push_str("docs");
         let capacity = project.capacity() + name.capacity();
-        let owner = crate::identity::SymbolNamespace::NamedProfileLocal { project, name };
+        let owner = crate::identity::SymbolNamespace::<String>::NamedProfileLocal { project, name };
         assert_eq!(owner.get_heap_size(), capacity);
         assert_eq!(owner.get_size(), std::mem::size_of_val(&owner) + capacity);
     }
@@ -573,7 +573,7 @@ mod tests {
         assert_eq!(package.get_heap_size(), capacity);
         let runtime = held("cpython");
         let capacity = runtime.capacity();
-        let runtime = crate::identity::SymbolNamespace::Runtime { runtime };
+        let runtime = crate::identity::SymbolNamespace::<String>::Runtime { runtime };
         assert_eq!(runtime.get_heap_size(), capacity);
     }
 
@@ -584,11 +584,11 @@ mod tests {
         let mut kinds = Vec::with_capacity(32);
         kinds.push(crate::read::EdgeKind::Calls);
         let edge = crate::read::Edge {
-            from: SymbolFqdn::parse("rift://symbol/local/rust/app/caller")
+            from: SymbolFqdn::parse("rift://symbol/local/~/rust/app/caller")
                 .expect("canonical symbol FQDN"),
             kind: ExactKind(kind),
             kinds,
-            to: SymbolFqdn::parse("rift://symbol/local/rust/app/callee")
+            to: SymbolFqdn::parse("rift://symbol/local/~/rust/app/callee")
                 .expect("canonical symbol FQDN"),
             occurrence: Some(crate::read::SourceUnitSpan {
                 unit: crate::read::SourceUnitId("rift://source/project/src/lib.rs".to_owned()),

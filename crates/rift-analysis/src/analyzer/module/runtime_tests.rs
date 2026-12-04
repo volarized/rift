@@ -74,7 +74,7 @@ fn assert_runtime_library_root(name: &str) {
             .expect("canonical module object")
             .as_str()
             .to_owned(),
-        format!("rift://symbol/stdlib/{name}/python/json")
+        format!("rift://symbol/stdlib/{name}/~/python/json")
     );
     assert_eq!(module.name, "json");
     assert!(module.registry.is_none());
@@ -89,7 +89,7 @@ fn assert_runtime_library_root(name: &str) {
         let id = object.fqdn.as_ref().expect("canonical runtime object");
         assert_eq!(
             id.as_str(),
-            format!("rift://symbol/stdlib/{name}/python/json#{declaration_name}")
+            format!("rift://symbol/stdlib/{name}/~/python/json#{declaration_name}")
         );
         let identity = SymbolFqdn::parse(id.as_str()).expect("canonical runtime address");
         assert!(identity.matches_namespace(&owner));
@@ -365,7 +365,7 @@ fn explicit_python_reexports_alias_the_defining_declaration() {
     .expect("same owner and original layout");
     let analysis = PackageAnalyzer::analyze(input, 1).expect("runtime publication");
     let publication = analysis.publication();
-    let prefix = "rift://symbol/stdlib/python/python/";
+    let prefix = "rift://symbol/stdlib/python/~/python/";
     let mut aliases = publication
         .edges
         .iter()

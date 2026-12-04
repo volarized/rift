@@ -83,13 +83,15 @@ impl RiftMcp {
         }
         let configuration = resolved.published.configuration.global_configuration();
         let context = resolved.published.reads.dependency_context();
-        let release = match identity.namespace() {
-            SymbolNamespace::Package { manager, .. } => crate::global::workspace_release(
-                context,
-                &identity.namespace(),
-                configuration.registries.for_manager(&manager).as_ref(),
-            ),
-            owner => selected_release(context, &owner),
+        let (release, registry) = match identity.namespace() {
+            ref owner @ SymbolNamespace::Package { ref manager, .. } => {
+                let registry = configuration.registries.for_manager(manager);
+                (
+                    crate::global::workspace_release(context, owner, registry.as_ref()),
+                    registry,
+                )
+            }
+            owner => (selected_release(context, &owner), None),
         };
         let Some(revision) =
             release.filter(|_| configuration.enabled && !query.names_local_graph())
@@ -99,7 +101,7 @@ impl RiftMcp {
             )));
         };
         let id = SymbolFqdn::parse(id)?;
-        let mut request = exact_request(&id, &revision);
+        let mut request = exact_request(&id, &revision, registry.clone());
         request.include.history = query.history_selection().is_some();
         let answer = self.global.exact_symbol(&configuration, &request).await?;
         if answer.revision().is_some_and(|answer| answer != &revision) {
@@ -143,7 +145,14 @@ impl RiftMcp {
         }
         if facets.is_some()
             && let Some(reason) = self
-                .acquire_remote_facets(&configuration, &id, &revision, limits, &mut result)
+                .acquire_remote_facets(
+                    &configuration,
+                    &id,
+                    &revision,
+                    registry,
+                    limits,
+                    &mut result,
+                )
                 .await?
         {
             return Ok(Err(reason));
@@ -155,11 +164,13 @@ impl RiftMcp {
         configuration: &rift_protocol::configuration::GlobalConfiguration,
         id: &SymbolFqdn,
         revision: &Revision,
+        registry: Option<rift_protocol::identity::Registry>,
         limits: GraphLimits,
         result: &mut ExactFacts,
     ) -> Result<Option<SearchUnavailable>, RiftError> {
         let mut request = FacetsParams::of(id.clone());
         request.revision = Some(revision.clone());
+        request.registry = registry;
         let mut remaining_bytes = limits.literal_bytes_max();
         for _ in 0..SYNTAX_ELEMENT_PAGES_MAX {
             let mut page = self.global.symbol_kinds(configuration, &request).await?;
@@ -225,9 +236,13 @@ fn record_facet_cut(bound: &'static str) {
     );
 }
 
-pub(super) fn exact_request(id: &SymbolFqdn, revision: &Revision) -> ExactSymbolParams {
+pub(super) fn exact_request(
+    id: &SymbolFqdn,
+    revision: &Revision,
+    registry: Option<rift_protocol::identity::Registry>,
+) -> ExactSymbolParams {
     ExactSymbolParams {
-        registry: None,
+        registry,
         fqdn: id.clone(),
         include: rift_protocol::read::SymbolInclude::default(),
         revision: Some(revision.clone()),

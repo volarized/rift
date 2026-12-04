@@ -45,7 +45,7 @@ static REGEX_EDGE_SEARCH_REQUEST_VIEW: std::sync::LazyLock<regex::Regex> = std::
 static REGEX_EXACT_SYMBOLS_PARAMS_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new(
-            "^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*|tree/[0-9a-f]{16}\\.(?:0|[1-9][0-9]{0,19})|stdlib/[a-z][a-z0-9_-]*@[^/?#]+|[a-z][a-z0-9_-]*/[^/?#]+/(?:@[a-z0-9._-]+/)?[a-z0-9._-]+@[^/?#]+)$",
+            "^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*|tree/[0-9a-f]{16}\\.(?:0|[1-9][0-9]{0,19})|stdlib/[a-z][a-z0-9_-]*@[^/?#]+|[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+@[^@/?#]+)$",
         )
         .expect("invalid regex")
 });
@@ -53,6 +53,8 @@ static REGEX_FACT_PRODUCER_NAME: std::sync::LazyLock<regex::Regex> = std::sync::
 regex::Regex::new("^[a-z][a-z0-9._-]*$").expect("invalid regex"));
 static REGEX_FACT_PRODUCER_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 regex::Regex::new("^[A-Za-z0-9][A-Za-z0-9._+-]*$").expect("invalid regex"));
+static REGEX_RELEASE_ORIGIN_OBJECT_COMMIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+regex::Regex::new("^(?:[0-9a-f]{40}|[0-9a-f]{64})$").expect("invalid regex"));
 static REGEX_SEARCH_HIT_UNIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new(
@@ -63,7 +65,7 @@ static REGEX_SEARCH_HIT_UNIT: std::sync::LazyLock<regex::Regex> = std::sync::Laz
 static REGEX_SYMBOL_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new(
-            "^rift://symbol/(?:local(?:@[a-z][a-z0-9_-]*)?(?::[a-z][a-z0-9_-]*)?/|stdlib/[a-z][a-z0-9_-]*/|[a-z][a-z0-9_-]*/(?:@[a-z0-9._-]+/)?[a-z0-9._-]+/)[a-z][a-z0-9._-]*(?::[a-z][a-z0-9._-]*)?/(?:[A-Za-z0-9._!$&'()*+,;=:@-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@-]|%[0-9A-F]{2})+)*(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@-]|%[0-9A-F]{2})+)*)?$",
+            "^rift://symbol/(?:local(?:@[a-z][a-z0-9_-]*)?(?::[a-z][a-z0-9_-]*)?|stdlib/[a-z][a-z0-9_-]*|[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+)/~/[a-z][a-z0-9._-]*(?::[a-z][a-z0-9._-]*)?/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*)?$",
         )
         .expect("invalid regex")
 });
@@ -204,7 +206,7 @@ pub struct PackageIdentity {
     #[validate(length(max = 4_096u64))]
     pub version: String,
 }
-/// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
+/// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
 pub type SourceUnitId = String;
 /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
 /// and is connected through Edge.
@@ -220,7 +222,7 @@ pub type SourceUnitId = String;
 )]
 #[serde(default)]
 pub struct Symbol {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub fqdn: Option<String>,
     /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
@@ -246,7 +248,7 @@ pub struct Symbol {
     /// package.
     #[validate(nested)]
     pub origin: Option<SymbolOrigin>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub container: Option<String>,
     /// Language keywords qualifying the declaration: `export`, `async`, `const`. Absent
@@ -282,7 +284,7 @@ pub struct Symbol {
     #[default(Some(false))]
     pub document_local: Option<bool>,
 }
-/// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+/// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
 pub type SymbolFqdn = String;
 /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
 pub type Registry = String;
@@ -835,7 +837,7 @@ pub struct TypeExpression {
     /// The type as it is written: `Optional[Config]`, `&mut [u8]`, `string | null`.
     #[validate(length(min = 1u64))]
     pub source: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub resolved: Option<String>,
     /// Facts a provider carries that the model has no field for, under a reverse-domain key.
@@ -926,7 +928,7 @@ pub struct SignatureLink {
     /// validation tests instead.
     #[validate(nested)]
     pub range: TextRange,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub symbol: String,
 }
@@ -1113,7 +1115,7 @@ pub struct DocumentationBlock {
     /// Existing ranked documents intersecting this block, in source order.
     #[validate(nested)]
     pub chunks: Option<Vec<DocumentationChunk>>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub symbol: Option<String>,
 }
@@ -1562,7 +1564,7 @@ pub struct DocumentationReference {
     pub identity: String,
     /// Full lowercase SHA-256 digest for documentation content and identity.
     pub block: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub target: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -1786,7 +1788,7 @@ pub struct SearchHit {
         regex(path = "REGEX_DOCUMENTATION_LICENSE_FILE_PATH")
     )]
     pub path: Option<String>,
-    /// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
+    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     #[validate(
         length(min = 17u64, max = 8_192u64),
         regex(path = "REGEX_SEARCH_HIT_UNIT")
@@ -2033,7 +2035,7 @@ pub struct GraphHop {
 )]
 #[serde(deny_unknown_fields)]
 pub struct Edge {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub from: String,
     /// A provider-local kind preserving the construct name used by that language implementation.
@@ -2043,7 +2045,7 @@ pub struct Edge {
     /// and `use` alike.
     #[validate(length(min = 1u64))]
     pub kinds: Vec<EdgeKind>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub to: String,
     /// One byte range in a source-catalog unit.
@@ -2285,7 +2287,7 @@ impl<'de> serde::Deserialize<'de> for EdgeKind {
 )]
 #[serde(deny_unknown_fields)]
 pub struct SourceUnitSpan {
-    /// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
+    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     #[validate(
         length(min = 17u64, max = 8_192u64),
         regex(path = "REGEX_SEARCH_HIT_UNIT")
@@ -2565,7 +2567,7 @@ impl<'de> serde::Deserialize<'de> for SymbolVersionKind {
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchTraversal {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub seed: Option<String>,
     /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
@@ -2581,7 +2583,7 @@ pub struct SearchTraversal {
     #[validate(range(min = 1, max = 2))]
     #[default(Some(1u64))]
     pub depth: Option<u64>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub to: Option<String>,
 }
@@ -2639,7 +2641,7 @@ pub struct ExactSymbolsParams {
     pub registry: Option<String>,
     /// The optional `symbols` projections the caller opts into. An omitted member is `false`.
     pub include: Option<SymbolInclude>,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
         regex(path = "REGEX_EXACT_SYMBOLS_PARAMS_REVISION")
@@ -2665,7 +2667,7 @@ pub struct SymbolInclude {
     /// collected releases that introduced, changed, or removed a package or runtime symbol.
     pub history: Option<bool>,
 }
-/// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+/// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
 pub type Revision = String;
 /// One exact answer per requested address, in request order.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2702,7 +2704,7 @@ pub struct SymbolFacet {
     /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
     /// fails the read that touches them with `content_unavailable`.
     pub path: Option<String>,
-    /// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
+    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     pub unit: Option<String>,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -2743,7 +2745,7 @@ pub struct Pagination {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolHistory {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub symbol: String,
     /// The commit edges newest first, then the `co_changes` edges, most shared commits
     /// first. A package or runtime symbol's release edges come newest release first.
@@ -2759,7 +2761,7 @@ pub struct SymbolHistory {
 }
 /// One edge from a symbol in its history. Every commit edge names the commit as a
 /// `rift://revision/git/<commit>` revision. Every release edge names the release as a
-/// `rift://revision/<manager>/<registry>/<name>@<version>` or
+/// `rift://revision/<authority>/<name>@<version>` or
 /// `rift://revision/stdlib/<runtime>@<version>` revision of the symbol's namespace.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
@@ -2824,7 +2826,7 @@ impl HistoryEdge {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryCommit {
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
     /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
     /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
@@ -2901,7 +2903,7 @@ pub struct CoChangeTruncation {
 pub struct ReadWarning {
     #[default(Some("object_unavailable".to_string()))]
     pub code: Option<String>,
-    /// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
+    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     pub unit: Option<String>,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -2951,7 +2953,7 @@ pub struct ReadWarning {
     pub files: Option<Vec<String>>,
     /// The files past `max_chunk` the request's `paths` reach.
     pub skipped: Option<u64>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub symbol: Option<String>,
     /// Providers whose Contribution carries a differing value for at least one
     /// presentation field, sorted and deduplicated.
@@ -3161,7 +3163,7 @@ impl<'de> serde::Deserialize<'de> for GlobalPageWarningCode {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolNotFound {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub fqdn: String,
     /// Actual structural candidates, never substitutions for the requested object.
     pub alternatives: Vec<SymbolAlternative>,
@@ -3172,7 +3174,7 @@ pub struct SymbolNotFound {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolAlternative {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub fqdn: String,
     /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
     pub registry: Option<String>,
@@ -3244,6 +3246,34 @@ impl<'de> serde::Deserialize<'de> for SymbolMatchContext {
                 )
             }
         }
+    }
+}
+/// The selected source of a package release's bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum ReleaseOrigin {
+    /// A package registry and its canonical endpoint.
+    #[default]
+    Registry(ReleaseOriginRegistry),
+    /// An exact commit of a Git repository.
+    Object(ReleaseOriginObject),
+    /// A local source directory.
+    Object2(ReleaseOriginObject2),
+}
+impl ReleaseOrigin {
+    /// A package registry and its canonical endpoint.
+    pub fn registry(endpoint: String) -> Self {
+        Self::Registry(ReleaseOriginRegistry {
+            endpoint,
+            ..Default::default()
+        })
+    }
+    /// A local source directory.
+    pub fn object2(path: String) -> Self {
+        Self::Object2(ReleaseOriginObject2 {
+            path,
+            ..Default::default()
+        })
     }
 }
 /// Why an exact selection cannot establish presence or definite absence.
@@ -3338,7 +3368,7 @@ pub struct FacetsParams {
     #[validate(range(min = 1))]
     #[default(Some(1u64))]
     pub page: Option<u64>,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
         regex(path = "REGEX_EXACT_SYMBOLS_PARAMS_REVISION")
@@ -3366,14 +3396,16 @@ pub enum FacetsEntry {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct SymbolFacets {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub fqdn: String,
     /// Facets in unit and byte range order. Each facet lists its syntax elements in preorder.
     pub declarations: Vec<FacetDeclaration>,
     /// The requested page and the size of its complete result set.
     pub pagination: Pagination,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
+    /// The selected source of a package release's bytes.
+    pub origin: Option<ReleaseOrigin>,
     /// Conditions affecting this answer. Absent when empty.
     #[default(Some(Default::default()))]
     pub warnings: Option<Vec<ReadWarning>>,
@@ -3498,7 +3530,7 @@ pub struct SyntaxElement {
     /// Pre-order position inside the facet, or inside the unit when `facet` is absent.
     /// The facet's item syntax element and the unit's file syntax element are 0.
     pub index: u64,
-    /// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
+    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     pub unit: String,
     /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
     pub language: String,
@@ -3652,7 +3684,7 @@ impl<'de> serde::Deserialize<'de> for SyntaxKind {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct UnavailableFacets {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub fqdn: String,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
@@ -3719,18 +3751,20 @@ impl<'de> serde::Deserialize<'de> for PositionEncoding {
 )]
 #[serde(deny_unknown_fields)]
 pub struct SourcePosition {
-    /// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
+    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     #[validate(
         length(min = 17u64, max = 8_192u64),
         regex(path = "REGEX_SEARCH_HIT_UNIT")
     )]
     pub unit: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
         regex(path = "REGEX_EXACT_SYMBOLS_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
+    /// The selected source of a package release's bytes.
+    pub origin: Option<ReleaseOrigin>,
     /// Zero-based source line.
     #[validate(range(min = 0_u64, max = 2_147_483_647_u64))]
     pub line: u64,
@@ -3780,16 +3814,16 @@ impl DeclarationPositionResult {
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct FlowsParams {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub from: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub to: String,
     /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
     #[validate(length(min = 1u64, max = 4_096u64))]
     pub registry: Option<String>,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
         regex(path = "REGEX_EXACT_SYMBOLS_PARAMS_REVISION")
@@ -3804,11 +3838,11 @@ pub struct FlowsParams {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct FlowsResult {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub from: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub to: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
     /// Distinct flows, shortest first, then in step order.
     pub flows: Vec<Flow>,
@@ -3899,7 +3933,7 @@ pub struct EdgeSearchPage {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeGroup {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub seed: String,
     /// Merged records, preserving distinct kinds and physical occurrences. Producer rows of the same edge consume one slot.
     pub edges: Vec<EdgeRecord>,
@@ -3939,9 +3973,9 @@ pub struct EdgeOccurrence {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct QueryOccurrence {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub target: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub enclosing: Option<String>,
     /// One byte range in a source-catalog unit.
     pub source: SourceUnitSpan,
@@ -3963,7 +3997,7 @@ pub struct QuerySymbol {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySource {
-    /// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
+    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     pub unit: String,
     /// Complete lowercase SHA-256 digest of immutable source bytes.
     pub digest: String,
@@ -4315,7 +4349,7 @@ pub struct PackageSearchHit {
     /// The provider's qualified declaration name used for identifier ranking, with its original spelling.
     #[validate(length(min = 1u64, max = 8_192u64))]
     pub qualified_name: String,
-    /// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
+    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     #[validate(
         length(min = 17u64, max = 8_192u64),
         regex(path = "REGEX_SEARCH_HIT_UNIT")
@@ -4467,7 +4501,7 @@ pub struct PackagePatternDeclaration {
 pub struct PackagePatternHit {
     /// One package as its package manager identifies it.
     pub package: PackageIdentity,
-    /// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
+    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -5583,7 +5617,7 @@ pub struct DocumentationSourceIdentityProjectPath {
 pub struct DocumentationSourceIdentitySourceUnitId {
     #[default("package".to_string())]
     pub kind: String,
-    /// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
+    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     #[validate(
         length(min = 17u64, max = 8_192u64),
         regex(path = "REGEX_SEARCH_HIT_UNIT")
@@ -5709,7 +5743,7 @@ pub struct SearchHitTargetCommitHit {
 #[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum ExactSymbolsParamsFqdn {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[default]
     SymbolFqdn(SymbolFqdn),
     Array(Vec<String>),
@@ -5723,7 +5757,7 @@ pub struct ExactSymbolResultObject {
     /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
     /// and is connected through Edge.
     pub symbol: Symbol,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
     /// Declaration bindings in deterministic source order.
     pub declarations: Vec<SymbolFacet>,
@@ -5751,8 +5785,10 @@ pub struct ExactSymbolResultObject2 {
     pub outcome: String,
     /// Definite absence after a complete exact selection, with bounded alternatives.
     pub symbol_not_found: SymbolNotFound,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
+    /// The selected source of a package release's bytes.
+    pub origin: Option<ReleaseOrigin>,
     /// Warnings, including incomplete candidate work.
     pub warnings: Option<Vec<ReadWarning>>,
 }
@@ -5762,9 +5798,9 @@ pub struct ExactSymbolResultObject2 {
 pub struct ExactSymbolResultObject3 {
     #[default("unavailable".to_string())]
     pub outcome: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub fqdn: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: Option<String>,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
@@ -5827,7 +5863,7 @@ pub struct HistoryEdgeObject2 {
 pub struct HistoryEdgeSymbolFqdn {
     #[default("co_changes".to_string())]
     pub edge: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub symbol: String,
     /// How many listed commits changed both symbols.
     pub commits: u64,
@@ -5839,7 +5875,7 @@ pub struct HistoryEdgeSymbolFqdn {
 pub struct HistoryEdgeRevision {
     #[default("introduced_in_release".to_string())]
     pub edge: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
 }
 /// The release changed the symbol's declaration from the collected release before it.
@@ -5848,7 +5884,7 @@ pub struct HistoryEdgeRevision {
 pub struct HistoryEdgeObject3 {
     #[default("changed_in_release".to_string())]
     pub edge: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
     /// Which part of a declaration a `changed_in` commit or a `changed_in_release` release
     /// changed.
@@ -5861,8 +5897,65 @@ pub struct HistoryEdgeObject3 {
 pub struct HistoryEdgeRevision2 {
     #[default("removed_in_release".to_string())]
     pub edge: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
+}
+/// A package registry and its canonical endpoint.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReleaseOriginRegistry {
+    #[default("registry".to_string())]
+    pub kind: String,
+    /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
+    #[validate(length(min = 1u64, max = 4_096u64))]
+    pub endpoint: String,
+}
+/// An exact commit of a Git repository.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReleaseOriginObject {
+    #[default("git".to_string())]
+    pub kind: String,
+    /// Canonical repository URL.
+    #[validate(length(min = 1u64, max = 4_096u64))]
+    pub url: String,
+    /// Complete lowercase Git commit id.
+    #[validate(length(min = 1u64), regex(path = "REGEX_RELEASE_ORIGIN_OBJECT_COMMIT"))]
+    pub commit: String,
+}
+/// A local source directory.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReleaseOriginObject2 {
+    #[default("path".to_string())]
+    pub kind: String,
+    /// Local directory where the release was read.
+    #[validate(length(min = 1u64, max = 4_096u64))]
+    pub path: String,
 }
 /// The symbol whose declarations the server reads, or a list of distinct symbols. The
 /// answer holds one entry per symbol, in request order. A package or runtime symbol is
@@ -5870,7 +5963,7 @@ pub struct HistoryEdgeRevision2 {
 #[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum FacetsParamsFqdn {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[default]
     SymbolFqdn(SymbolFqdn),
     Array(Vec<String>),
@@ -5883,12 +5976,14 @@ pub struct DeclarationPositionResultObject {
     pub outcome: String,
     /// One exact position in a source unit, at the release of a package or runtime unit.
     pub position: SourcePosition,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub fqdn: String,
     /// A provider-local kind preserving the construct name used by that language implementation.
     pub kind: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
+    /// The selected source of a package release's bytes.
+    pub origin: Option<ReleaseOrigin>,
 }
 /// The complete facts of the position's release hold no declaration at this position.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -5915,7 +6010,7 @@ pub struct DeclarationPositionResultObject2 {
 #[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum EdgeSelectionFqdn {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     #[default]
     SymbolFqdn(SymbolFqdn),
     Array(Vec<String>),
@@ -6136,7 +6231,7 @@ pub struct PackageSearchItemVariant0 {
     pub symbol: Symbol,
     /// The provider's qualified declaration name used for identifier ranking, with its original spelling.
     pub qualified_name: String,
-    /// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
+    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -6209,7 +6304,7 @@ pub struct PackageSearchItemVariant2 {
     /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
     /// fails the read that touches them with `content_unavailable`.
     pub path: Option<String>,
-    /// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
+    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     pub unit: Option<String>,
     /// Shortest edge path to this hit, present when a traversal reached it,
     /// including a hit also matched lexically.

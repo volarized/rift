@@ -4,22 +4,22 @@
 //!
 //! ```text
 //! 3 results
-//!   at rift://symbol/rust/src/config.rs/load_config
+//!   at rift://symbol/local/~/rust/@file/src/config.rs#load_config
 //!
 //!     ↳ referenced
 //!       by fn run(args: &Arguments) -> Result<(), ConfigError>
 //!       in src/app.rs:20
-//!       at rift://symbol/rust/src/app.rs/run
+//!       at rift://symbol/local/~/rust/@file/src/app.rs#run
 //!
 //!       ↳ referenced
 //!         by async fn main() -> Result<(), ConfigError>
 //!         in src/main.rs:9
-//!         at rift://symbol/rust/src/main.rs/main
+//!         at rift://symbol/local/~/rust/@file/src/main.rs#main
 //!
 //!     ↳ referenced
 //!       by fn reload_config() -> Result<(), ConfigError>
 //!       in src/watch.rs:41
-//!       at rift://symbol/rust/src/watch.rs/reload_config
+//!       at rift://symbol/local/~/rust/@file/src/watch.rs#reload_config
 //! ```
 //!
 //! The root is the symbol the walk starts from. Each hop of a `traversal_path` is one level: the

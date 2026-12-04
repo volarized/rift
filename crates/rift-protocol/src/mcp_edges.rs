@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{Registry, SymbolFqdn};
+use crate::identity::{Registry, ReleaseOrigin, SymbolFqdn};
 use crate::read::{ExactKind, ReadWarning, TraversalDirection};
 use crate::revision::Revision;
 use crate::symbol_read::{SYMBOL_FQDNS_MAX, SymbolFqdns, SymbolUnavailableReason};
@@ -16,8 +16,8 @@ pub const SYMBOL_EDGES_MAX: u64 = 10_000;
 #[serde(deny_unknown_fields)]
 #[schemars(extend("rift:since" = "v0.0.109"))]
 #[schemars(extend("examples" = [
-    {"fqdn": "rift://symbol/local/rust/app/parser#parse"},
-    {"fqdn": ["rift://symbol/local/rust/app/parser#parse", "rift://symbol/local/rust/app/parser#Parser"]}
+    {"fqdn": "rift://symbol/local/~/rust/app/parser#parse"},
+    {"fqdn": ["rift://symbol/local/~/rust/app/parser#parse", "rift://symbol/local/~/rust/app/parser#Parser"]}
 ]))]
 pub struct EdgesParams {
     /// Canonical symbol address, or a list of distinct addresses. The answer holds one
@@ -55,6 +55,9 @@ pub enum SymbolEdges {
         fqdn: SymbolFqdn,
         /// The revision the edges were read at.
         revision: Revision,
+        /// The origin selected for a package release.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ReleaseOrigin>,
         /// Known edges, `in` before `out`, each once, in deterministic order.
         #[schemars(length(max = SYMBOL_EDGES_MAX))]
         edges: Vec<SymbolEdge>,
@@ -68,6 +71,9 @@ pub enum SymbolEdges {
         fqdn: SymbolFqdn,
         /// The revision searched for the symbol.
         revision: Revision,
+        /// The origin searched for this package symbol.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ReleaseOrigin>,
         /// Read conditions sent to the server log.
         #[serde(skip)]
         warnings: Vec<ReadWarning>,
@@ -153,11 +159,11 @@ impl SymbolEdges {
 #[schemars(extend("examples" = [
     {"symbols": [{
         "outcome": "found",
-        "fqdn": "rift://symbol/local/rust/app/parser#parse",
+        "fqdn": "rift://symbol/local/~/rust/app/parser#parse",
         "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
         "edges": [
-            {"direction": "in", "kind": "calls", "symbol": "rift://symbol/local/rust/app#main"},
-            {"direction": "out", "kind": "calls", "symbol": "rift://symbol/local/rust/app/lexer#next"}
+            {"direction": "in", "kind": "calls", "symbol": "rift://symbol/local/~/rust/app#main"},
+            {"direction": "out", "kind": "calls", "symbol": "rift://symbol/local/~/rust/app/lexer#next"}
         ]
     }]}
 ]))]
@@ -175,10 +181,22 @@ impl EdgesResult {
         self.symbols.len() == request.fqdn.as_slice().len()
             && self.symbols.iter().zip(&request.fqdn).all(|(entry, fqdn)| {
                 let edges = entry.edges();
-                let answered = entry.revision().is_none_or(|revision| {
-                    revision.answers_for_symbol(fqdn, request.registry.as_ref())
-                });
+                let answered = entry
+                    .revision()
+                    .is_none_or(|revision| revision.answers_for_symbol(fqdn));
+                let package = fqdn.namespace().is_package();
+                let selected = match entry {
+                    SymbolEdges::Found { origin, .. } | SymbolEdges::Missing { origin, .. } => {
+                        ReleaseOrigin::valid_selection(
+                            package,
+                            origin.as_ref(),
+                            request.registry.as_ref(),
+                        )
+                    }
+                    SymbolEdges::Unavailable { .. } => package || request.registry.is_none(),
+                };
                 entry.fqdn() == fqdn
+                    && selected
                     && answered
                     && u64::try_from(edges.len()).is_ok_and(|count| count <= SYMBOL_EDGES_MAX)
                     && edges.iter().all(|edge| edge.kind.is_valid())
@@ -192,7 +210,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const ID: &str = "rift://symbol/local/rust/app/parser#parse";
+    const ID: &str = "rift://symbol/local/~/rust/app/parser#parse";
 
     #[test]
     fn edges_name_in_and_out_and_refuse_the_former_directions()
@@ -203,8 +221,8 @@ mod tests {
             "fqdn": ID,
             "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
             "edges": [
-                {"direction": "in", "kind": "calls", "symbol": "rift://symbol/local/rust/app#main"},
-                {"direction": "out", "kind": "calls", "symbol": "rift://symbol/local/rust/app/lexer#next"}
+                {"direction": "in", "kind": "calls", "symbol": "rift://symbol/local/~/rust/app#main"},
+                {"direction": "out", "kind": "calls", "symbol": "rift://symbol/local/~/rust/app/lexer#next"}
             ]
         }]}))?;
         assert!(answer.is_valid_for_request(&request));
@@ -227,10 +245,10 @@ mod tests {
     fn each_entry_names_its_outcome() -> Result<(), Box<dyn std::error::Error>> {
         const TREE: &str = "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123";
         let request: EdgesParams =
-            serde_json::from_value(json!({"fqdn": [ID, "rift://symbol/local/rust/app#main"]}))?;
+            serde_json::from_value(json!({"fqdn": [ID, "rift://symbol/local/~/rust/app#main"]}))?;
         let answer: EdgesResult = serde_json::from_value(json!({"symbols": [
             {"outcome": "missing", "fqdn": ID, "revision": TREE},
-            {"outcome": "unavailable", "fqdn": "rift://symbol/local/rust/app#main", "reason": "read_failed"}
+            {"outcome": "unavailable", "fqdn": "rift://symbol/local/~/rust/app#main", "reason": "read_failed"}
         ]}))?;
         assert!(answer.is_valid_for_request(&request));
         assert!(answer.symbols.iter().all(|entry| entry.edges().is_empty()));

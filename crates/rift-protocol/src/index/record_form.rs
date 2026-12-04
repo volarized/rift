@@ -384,13 +384,13 @@ pub enum UnitRecordSymbol {
     /// The part of the FQDN after the unit's `base`: `.` for the base itself, `./path` for a deeper
     /// path, `.#fragment` for a declaration inside it.
     Unit(UnitSymbolSuffix),
-    /// The part of the FQDN after the namespace's `rift://symbol/<namespace>/` prefix.
+    /// The part of the FQDN after the namespace's `rift://symbol/<namespace>/~/` prefix.
     Namespace(NamespaceSymbolPath),
     /// The full FQDN of a symbol of another namespace.
     Full(SymbolFqdn),
 }
 
-/// The part of an FQDN after the namespace's `rift://symbol/<namespace>/` prefix. It starts at the
+/// The part of an FQDN after the namespace's `rift://symbol/<namespace>/~/` prefix. It starts at the
 /// language segment, as `python/demo#leaf`, so it never starts with `.` or a scheme.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct NamespaceSymbolPath(String);
@@ -599,7 +599,7 @@ mod tests {
             let symbol = unit(value).expect(value);
             assert_eq!(serde_json::to_value(&symbol).expect(value), value);
         }
-        let full = "rift://symbol/stdlib/cpython/python/builtins#len";
+        let full = "rift://symbol/stdlib/cpython/~/python/builtins#len";
         assert!(matches!(
             unit(full).expect("full"),
             UnitRecordSymbol::Full(_)
@@ -626,7 +626,7 @@ mod tests {
         assert!(serde_json::from_value::<RecordSymbol>(serde_json::json!(".")).is_err());
         assert!(
             serde_json::from_value::<NamespaceSymbolPath>(serde_json::json!(
-                "rift://symbol/pypi/demo/python/demo"
+                "rift://symbol/pypi/demo/~/python/demo"
             ))
             .is_err()
         );

@@ -11,12 +11,12 @@ use super::{
     SyntaxFact, SyntaxLocation,
 };
 
-const MAIN: &str = "rift://symbol/local/rust/app/main";
-const PARSE: &str = "rift://symbol/local/rust/app/parser/parse";
-const LOAD: &str = "rift://symbol/local/rust/app/config/load";
+const MAIN: &str = "rift://symbol/local/~/rust/app/main";
+const PARSE: &str = "rift://symbol/local/~/rust/app/parser/parse";
+const LOAD: &str = "rift://symbol/local/~/rust/app/config/load";
 const UNIT: &str = "rift://source/project/src/main.rs";
 const COMMIT: &str = "rift://revision/git/0123456789abcdef0123456789abcdef01234567";
-const RELEASE: &str = "rift://revision/cargo/crates.io/demo@1.0.0";
+const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
 const TREE: &str = "rift://revision/tree/9f86d081884c7d65.1";
 
 fn symbol(id: &str) -> SymbolFqdn {
@@ -208,7 +208,7 @@ fn a_facet_at_the_same_bytes_in_two_revisions_has_two_graph_addresses() {
             &dataset,
             "SELECT ?revision WHERE {
                 ?item :index 0 ; :facet ?facet .
-                ?facet :of <rift://symbol/local/rust/app/main> ; :revision ?revision
+                ?facet :of <rift://symbol/local/~/rust/app/main> ; :revision ?revision
             }"
         ),
         vec![vec![COMMIT.to_owned()], vec![TREE.to_owned()]]
@@ -229,7 +229,7 @@ fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
     assert_eq!(
         rows(
             &dataset,
-            "SELECT ?target { <rift://symbol/local/rust/app/main> (:calls/:references) ?target }"
+            "SELECT ?target { <rift://symbol/local/~/rust/app/main> (:calls/:references) ?target }"
         ),
         vec![vec![LOAD.to_owned()]]
     );
@@ -280,12 +280,12 @@ fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
             vec!["source_file", "0", "30"],
         ]
     );
-    let usages = "SELECT ?user ?start { <rift://symbol/local/rust/app/parser/parse> :usages ?n . ?n :of ?user ; :range/:start ?start }";
+    let usages = "SELECT ?user ?start { <rift://symbol/local/~/rust/app/parser/parse> :usages ?n . ?n :of ?user ; :range/:start ?start }";
     assert_eq!(rows(&dataset, usages), vec![vec![MAIN, "16"]]);
     assert_eq!(
         rows(
             &dataset,
-            "SELECT ?from { <rift://symbol/local/rust/app/config/load> :renamedFrom ?from }"
+            "SELECT ?from { <rift://symbol/local/~/rust/app/config/load> :renamedFrom ?from }"
         ),
         vec![vec![PARSE.to_owned()]]
     );
@@ -470,6 +470,32 @@ fn test_graph_dataset_repeated_fact_costs_no_triples() {
         count,
         "repeated syntax elements and types add no triple"
     );
+}
+
+#[test]
+fn package_namespace_link_has_one_edge_and_two_types_within_the_graph_bound() {
+    use rift_protocol::identity::SymbolNamespace;
+
+    let package = SymbolNamespace::Package {
+        manager: "npm".into(),
+        registry: (),
+        name: "@types/node".into(),
+    };
+    let fact = GraphFact::PackageNamespace(&package);
+    let bounds = |triples| {
+        GraphLimits::builder()
+            .triples_max(triples)
+            .build()
+            .expect("bounds")
+    };
+    let mut limited = GraphDataset::builder(bounds(2));
+    assert!(limited.insert(fact).is_err());
+    assert_eq!(limited.build().triple_count(), 0);
+
+    let mut accepted = GraphDataset::builder(bounds(3));
+    accepted.insert(fact).expect("package namespace link");
+    accepted.insert(fact).expect("duplicate costs no triples");
+    assert_eq!(accepted.build().triple_count(), 3);
 }
 
 #[test]
@@ -723,7 +749,7 @@ fn structure_refusal(text: &str, limits: &GraphLimits) -> String {
 #[test]
 fn anchored_usage_acquisition_selects_a_single_local_call_kind() {
     let limits = GraphLimits::default();
-    let package = "rift://symbol/cargo/crates.io/demo/rust/demo/parse";
+    let package = "rift://symbol/cargo/demo/~/rust/demo#parse";
     for (anchor, constraint, expected) in [
         (PARSE, r#"?usage :kind "calls" ."#, EdgeKind::Calls),
         (
@@ -769,7 +795,7 @@ fn anchored_usage_acquisition_selects_a_single_local_call_kind() {
 #[test]
 fn anchored_acquisition_keeps_row_expressions_and_refuses_graph_subqueries() {
     let limits = GraphLimits::default();
-    let anchor = "<rift://symbol/local/python/fixture/beacon>";
+    let anchor = "<rift://symbol/local/~/python/fixture/beacon>";
     let rows_only = GraphQuery::parse(
         &format!(
             "SELECT (COUNT(?usage) AS ?n) {{ {anchor} :usages ?usage FILTER (ISBLANK(?usage)) }}"
@@ -983,7 +1009,7 @@ fn semantic_inventory_requests_engine_types_and_heritage() {
 #[test]
 fn history_queries_select_their_symbols_and_revision_facts() {
     let limits = GraphLimits::default();
-    let id = "rift://symbol/local/rust/app/beacon";
+    let id = "rift://symbol/local/~/rust/app/beacon";
     for predicate in ["introducedIn", "changedIn", "removedIn"] {
         let text =
             format!("SELECT ?revision {{ <{id}> :{predicate} ?revision . ?revision a :Revision }}");
@@ -1054,7 +1080,7 @@ fn history_projection_preserves_commit_and_release_events() {
         co_changes_truncated: None,
     };
     let released = SymbolHistory {
-        symbol: symbol("rift://symbol/cargo/crates.io/demo/rust/demo/main"),
+        symbol: symbol("rift://symbol/cargo/demo/~/rust/demo#main"),
         edges: vec![
             HistoryEdge::IntroducedInRelease {
                 revision: release.clone(),

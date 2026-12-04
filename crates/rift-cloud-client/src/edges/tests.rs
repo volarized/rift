@@ -2,8 +2,8 @@ use super::{OperationFixture, operation_client};
 use rift_protocol::edge_read::{EdgeSearchRequest, EdgeSearchResult};
 use serde_json::{Value, json};
 
-const SEED: &str = "rift://symbol/cargo/demo/rust/demo#entry";
-const TARGET: &str = "rift://symbol/cargo/demo/rust/demo#helper";
+const SEED: &str = "rift://symbol/cargo/demo/~/rust/demo#entry";
+const TARGET: &str = "rift://symbol/cargo/demo/~/rust/demo#helper";
 
 pub(crate) fn request() -> EdgeSearchRequest {
     serde_json::from_value(json!({"edges":{"fqdn":SEED,"direction":"out","kinds":["calls"]},"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]})).expect("strict request")
@@ -63,9 +63,9 @@ async fn missing_edge_coverage_keeps_its_typed_reason() {
 }
 
 fn page(start: u64, complete: bool, _next: Option<&str>) -> Value {
-    json!({"groups":[{"seed":SEED,"complete":complete,"edges":[{"id":format!("{start:064x}"),"edge":{"from":SEED,"to":TARGET,"kind":"call","kinds":["calls"],"derivation":"resolution","occurrence":{"unit":"rift://source/cargo/crates.io/demo/src/lib.rs","range":{"start":start,"end":start+1}}}}]}],
+    json!({"groups":[{"seed":SEED,"complete":complete,"edges":[{"id":format!("{start:064x}"),"edge":{"from":SEED,"to":TARGET,"kind":"call","kinds":["calls"],"derivation":"resolution","occurrence":{"unit":"rift://source/cargo/demo/~/src/lib.rs","range":{"start":start,"end":start+1}}}}]}],
         "symbols":[symbol(SEED,"entry"),symbol(TARGET,"helper")],
-        "sources":[{"unit":"rift://source/cargo/crates.io/demo/src/lib.rs","digest":full_digest("...")}],
+        "sources":[{"unit":"rift://source/cargo/demo/~/src/lib.rs","digest":full_digest("...")}],
         "analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1","view":{"id":"a".repeat(64),"expires_at":"2099-01-01T00:00:00Z"}})
 }
 
@@ -302,7 +302,7 @@ async fn complete_empty_subject_is_authoritative_and_file_level_occurrence_survi
     assert!(result.groups[0].edges.is_empty());
     let mut occurrence = page(0, true, None);
     occurrence["groups"][0]["edges"] = json!([]);
-    occurrence["groups"][0]["occurrences"] = json!([{"id":"1".repeat(64),"occurrence":{"target":SEED,"source":{"unit":"rift://source/cargo/crates.io/demo/src/lib.rs","range":{"start":0,"end":1}},"kind":"references"}}]);
+    occurrence["groups"][0]["occurrences"] = json!([{"id":"1".repeat(64),"occurrence":{"target":SEED,"source":{"unit":"rift://source/cargo/demo/~/src/lib.rs","range":{"start":0,"end":1}},"kind":"references"}}]);
     let mut incoming = request();
     incoming.edges.direction = rift_protocol::read::TraversalDirection::In;
     incoming.edges.kinds = vec![rift_protocol::read::EdgeKind::References];
@@ -420,7 +420,7 @@ async fn assert_edge_page_window(local: usize, remote: u64, expected: i64, occur
 fn located_projection(identity: u64, edge: Option<u64>, start: u64) -> Value {
     json!({"id":format!("{identity:064x}"), "edge":edge.map(|id|format!("{id:064x}")),
         "occurrence":{"target":TARGET,"enclosing":SEED,
-        "source":{"unit":"rift://source/cargo/crates.io/demo/src/lib.rs","range":{"start":start,"end":start+1}},"kind":"calls"}})
+        "source":{"unit":"rift://source/cargo/demo/~/src/lib.rs","range":{"start":start,"end":start+1}},"kind":"calls"}})
 }
 
 #[tokio::test]

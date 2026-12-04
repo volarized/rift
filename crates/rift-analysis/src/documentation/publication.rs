@@ -1119,7 +1119,7 @@ mod tests {
     fn reference_collection(text: &str) -> (DocumentationCollection, SymbolFqdn) {
         let mut candidate = index(vec![source("README.md", text)]);
         candidate.blocks[0].range.end = text.len() as u64;
-        let symbol = SymbolFqdn::parse("rift://symbol/local/rust/@file/src/lib.rs#Thing")
+        let symbol = SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Thing")
             .expect("canonical symbol FQDN");
         for start in [0, 6] {
             candidate.references.push(DocumentationReference {
@@ -1163,7 +1163,7 @@ mod tests {
 
         let mut wrong_target = context.clone();
         wrong_target.references[0].reference.target =
-            SymbolFqdn::parse("rift://symbol/local/rust/@file/src/lib.rs#Other")
+            SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Other")
                 .expect("canonical symbol FQDN");
         let mut wrong_block = context.clone();
         wrong_block.references[0].reference.block = content_digest(b"other block");
@@ -1635,7 +1635,7 @@ mod tests {
         let source = source("README.md", "hello world");
         let mut candidate = index(vec![source]);
         let target =
-            SymbolFqdn::parse("rift://symbol/local/rust/@file/crates/rift/src/lib.rs#Thing")
+            SymbolFqdn::parse("rift://symbol/local/~/rust/@file/crates/rift/src/lib.rs#Thing")
                 .expect("canonical symbol FQDN");
         candidate.references.push(DocumentationReference {
             identity: content_digest(b"reference"),
@@ -1650,7 +1650,7 @@ mod tests {
         assert_eq!(
             accepted
                 .references_to(
-                    &SymbolFqdn::parse("rift://symbol/local/rust/other#Thing")
+                    &SymbolFqdn::parse("rift://symbol/local/~/rust/other#Thing")
                         .expect("canonical absent symbol")
                 )
                 .count(),
@@ -1856,7 +1856,7 @@ mod tests {
         bad_reference.references.push(DocumentationReference {
             identity: content_digest(b"reference"),
             block: bad_reference.blocks[0].identity.clone(),
-            target: SymbolFqdn::parse("rift://symbol/local/rust/@file/src/lib.rs#Thing")
+            target: SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Thing")
                 .expect("canonical symbol FQDN"),
             range: TextRange { start: 0, end: 12 },
             authored: "Thing".to_owned(),

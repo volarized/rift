@@ -18,7 +18,7 @@ fn commit(path: &str) -> HistoryCommit {
 }
 
 fn symbol(name: &str) -> SymbolFqdn {
-    SymbolFqdn::parse(&(format!("rift://symbol/local/rust/app/{name}")))
+    SymbolFqdn::parse(&(format!("rift://symbol/local/~/rust/app/{name}")))
         .expect("canonical symbol FQDN")
 }
 
@@ -106,8 +106,7 @@ fn a_move_without_its_old_path_answers_no_edge() {
     };
     assert_eq!(edge_commit(&co_change), None);
     let release = HistoryEdge::IntroducedInRelease {
-        revision: Revision::parse("rift://revision/cargo/crates.io/demo@1.0.0")
-            .expect("release revision"),
+        revision: Revision::parse("rift://revision/cargo/demo@1.0.0").expect("release revision"),
     };
     assert_eq!(edge_commit(&release), None);
 }
@@ -242,8 +241,8 @@ fn the_served_tree_uses_each_pinned_release_once_in_release_order() -> Result<()
     assert_eq!(
         releases,
         [
-            "rift://revision/cargo/crates.io/anyhow@1.0.99",
-            "rift://revision/cargo/crates.io/serde@1.0.228",
+            "rift://revision/cargo/anyhow@1.0.99",
+            "rift://revision/cargo/serde@1.0.228",
         ]
     );
     assert!(uses.iter().all(|used| used.workspace == workspace));

@@ -338,7 +338,7 @@ async fn await_local_caller(
     fixture: &GlobalFixture,
 ) -> TestResult {
     let incoming = json!({
-        "traversal": { "seed": "rift://symbol/local/rust/walk#beacon", "direction": "in" }
+        "traversal": { "seed": "rift://symbol/local/~/rust/walk#beacon", "direction": "in" }
     });
     let (answer, logged_warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         client,
@@ -350,7 +350,7 @@ async fn await_local_caller(
         .ok_or("the local caller walk returns results")?;
     assert_eq!(results.len(), 1, "{answer:#}");
     assert_eq!(
-        results[0]["hit"]["symbol"]["fqdn"], "rift://symbol/local/rust/walk#caller",
+        results[0]["hit"]["symbol"]["fqdn"], "rift://symbol/local/~/rust/walk#caller",
         "{answer:#}"
     );
     assert!(
@@ -428,7 +428,7 @@ async fn outgoing_walk_past_a_held_global_answer(hold: Hold) -> TestResult {
         .await?;
     await_local_caller(&client, &fixture).await?;
     let walk = json!({
-        "traversal": { "seed": "rift://symbol/local/rust/walk#caller", "direction": "out" }
+        "traversal": { "seed": "rift://symbol/local/~/rust/walk#caller", "direction": "out" }
     });
     let started = tokio::time::Instant::now();
     let (answer, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
@@ -526,7 +526,7 @@ async fn unversioned_python_runtime_positions_remain_unasked() -> TestResult {
     files.push((".python-version", "3.12.3\n"));
     let (_directory, client, server_task) = served_workspace(&files, Some(configuration)).await?;
     let walk = json!({
-        "traversal": {"seed": "rift://symbol/local/python/app#counted", "direction": "out"}
+        "traversal": {"seed": "rift://symbol/local/~/python/app#counted", "direction": "out"}
     });
     let (answer, logged_warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         &client,
@@ -817,7 +817,7 @@ async fn a_package_symbol_read_names_the_release_the_workspace_pins() -> TestRes
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (directory, client, server_task) = workspace.served;
     let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    let release = "rift://revision/cargo/crates.io/demo@1.0.0";
+    let release = "rift://revision/cargo/demo@1.0.0";
     let read = call_tool(&client, "symbols", json!({"fqdn": id})).await?;
     assert_eq!(read["revision"], release, "{read:#}");
     assert_eq!(
@@ -877,7 +877,7 @@ async fn a_package_symbol_history_names_the_releases_the_global_api_answers() ->
         json!([
             {
                 "edge": "changed_in_release",
-                "revision": "rift://revision/cargo/crates.io/demo@1.0.0",
+                "revision": "rift://revision/cargo/demo@1.0.0",
                 "change": "body_changed"
             },
             {"edge": "introduced_in_release", "revision": global_api::INTRODUCING_RELEASE}
@@ -923,13 +923,14 @@ async fn package_symbol_edges_name_their_outcome() -> TestResult {
             {
                 "outcome": "unavailable",
                 "fqdn": id,
-                "revision": "rift://revision/cargo/crates.io/demo@1.0.0",
+                "revision": "rift://revision/cargo/demo@1.0.0",
                 "reason": "read_failed"
             },
             {
                 "outcome": "missing",
                 "fqdn": absent,
-                "revision": "rift://revision/cargo/crates.io/demo@1.0.0"
+                "revision": "rift://revision/cargo/demo@1.0.0",
+                "origin": {"kind":"registry","endpoint":"crates.io"}
             }
         ]}),
         "{answer:#}"
@@ -1048,7 +1049,8 @@ async fn a_refused_release_keeps_other_symbols_and_edges_in_list_order() -> Test
         edges,
         json!({"symbols": [
             {"fqdn": refused, "outcome": "unavailable", "reason": "read_failed"},
-            {"fqdn": beacon, "outcome": "found", "revision": "rift://revision/cargo/crates.io/demo@1.0.0",
+            {"fqdn": beacon, "outcome": "found", "revision": "rift://revision/cargo/demo@1.0.0",
+             "origin": {"kind": "registry", "endpoint": "crates.io"},
              "edges": [{"direction": "out", "kind": "contains", "symbol": helper}]}
         ]}),
         "{edges:#}"
@@ -1107,7 +1109,8 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
         json!({"symbols": [{
             "outcome": "found",
             "fqdn": id,
-            "revision": "rift://revision/cargo/crates.io/demo@1.0.0",
+            "revision": "rift://revision/cargo/demo@1.0.0",
+            "origin": {"kind": "registry", "endpoint": "crates.io"},
             "edges": [{"direction":"out", "kind":"contains", "symbol": target}]
         }]}),
         "{answer:#}"
@@ -1156,7 +1159,7 @@ async fn a_package_history_query_reads_release_edges() -> TestResult {
     let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
     for (predicate, revision) in [
         ("introducedIn", global_api::INTRODUCING_RELEASE),
-        ("changedIn", "rift://revision/cargo/crates.io/demo@1.0.0"),
+        ("changedIn", "rift://revision/cargo/demo@1.0.0"),
     ] {
         let text = format!("SELECT ?release {{ <{id}> :{predicate} ?release }}");
         let request = tool_request("search", &json!({"query": text}));

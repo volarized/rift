@@ -390,7 +390,7 @@ fn starts_with_word(text: &str, word: &str) -> bool {
 /// The location kind and package or runtime of an origin that is not the project default.
 ///
 /// A dependency or runtime release is written as its release revision, the value a read's
-/// `revision` takes, as `rift://revision/cargo/crates.io/serde@1.0.0`; the project's own
+/// `revision` takes, as `rift://revision/cargo/serde@1.0.0`; the project's own
 /// package is written as `name@version`, since no read selects it by release. The default is
 /// a project declaration without a package; its facts are not written.
 fn origin_fact(origin: &SymbolOrigin) -> Result<String, TextError> {

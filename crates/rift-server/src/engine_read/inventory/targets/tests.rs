@@ -141,7 +141,7 @@ fn external_types_and_heritage_never_reenter_the_local_mapper() -> TestResult {
         assert!(found.heritage.is_empty());
         assert!(found.warnings.is_empty());
         assert_eq!(found.packages.len(), 3);
-        let id = SymbolFqdn::parse("rift://symbol/pypi/greeting/python/core#Foreign")
+        let id = SymbolFqdn::parse("rift://symbol/pypi/greeting/~/python/core#Foreign")
             .expect("canonical symbol FQDN");
         for target in found.packages {
             assert_eq!(target.target.path().as_str(), "core.py");
@@ -378,7 +378,7 @@ fn engine_targets_at_statically_named_sites_take_the_static_name_of_their_owner(
             },
         ],
     )?;
-    let int = "rift://symbol/stdlib/cpython/python/builtins#int";
+    let int = "rift://symbol/stdlib/cpython/~/python/builtins#int";
     let mut named = resolved
         .packages
         .iter()

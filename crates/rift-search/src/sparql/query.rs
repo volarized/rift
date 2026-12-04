@@ -139,7 +139,20 @@ impl GraphQuery {
     /// Whether evaluation requires code facts outside its retrieval services.
     #[must_use]
     pub const fn reads_base(&self) -> bool {
-        self.admission.reads_base
+        self.admission.base.any
+    }
+
+    /// Whether the algebra may inspect package namespace facts from workspace manifests.
+    #[must_use]
+    pub const fn reads_package_namespaces(&self) -> bool {
+        self.admission.base.package_namespaces
+    }
+
+    /// Whether the admitted base-graph patterns read only workspace package namespaces.
+    #[must_use]
+    pub fn reads_only_package_namespaces(&self) -> bool {
+        self.reads_package_namespaces()
+            && self.admission.semantics == Some(super::SemanticInventory::default())
     }
 
     /// Whether the algebra can be answered by the complete local symbol inventory.

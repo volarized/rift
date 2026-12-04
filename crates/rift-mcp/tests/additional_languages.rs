@@ -232,7 +232,7 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
         None,
     )
     .await?;
-    let symbol = "rift://symbol/local/javascript/beacon#open";
+    let symbol = "rift://symbol/local/~/javascript/beacon#open";
     let default = call_retrying_acceptance(
         &client,
         tool_request("facets", &json!({"fqdn":symbol,"max_results":4})),

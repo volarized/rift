@@ -50,9 +50,9 @@ fn test_python_external_bases_keep_members_found_before_them() {
         for call in [
             (
                 "super().__init__()",
-                "rift://symbol/local/python/main#Base/__init__",
+                "rift://symbol/local/~/python/main#Base/__init__",
             ),
-            ("self.leaf()", "rift://symbol/local/python/main#Base/leaf"),
+            ("self.leaf()", "rift://symbol/local/~/python/main#Base/leaf"),
         ] {
             assert!(
                 calls.contains(&(call.0.to_owned(), call.1.to_owned())),
@@ -61,8 +61,8 @@ fn test_python_external_bases_keep_members_found_before_them() {
         }
         assert!(
             overrides.contains(&(
-                "rift://symbol/local/python/main#Child/__init__".to_owned(),
-                "rift://symbol/local/python/main#Base/__init__".to_owned()
+                "rift://symbol/local/~/python/main#Child/__init__".to_owned(),
+                "rift://symbol/local/~/python/main#Base/__init__".to_owned()
             )),
             "{overrides:?}"
         );
@@ -82,7 +82,7 @@ fn test_python_external_bases_refuse_members_after_them_and_unknown_bases() {
         assert!(
             calls
                 .iter()
-                .all(|(_, target)| target != "rift://symbol/local/python/main/Middle/leaf"),
+                .all(|(_, target)| target != "rift://symbol/local/~/python/main/Middle/leaf"),
             "{source}\n{calls:?}"
         );
     }

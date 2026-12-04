@@ -73,8 +73,9 @@ pub(super) fn validate_page(
                 declaration.is_valid_for(&symbol.symbol)
                     && crate::symbol::valid_origin(&declaration.origin, &owner, version)
                     && declaration.unit.as_ref().is_some_and(|unit| {
-                        parse_source_unit_identity(unit.as_str())
-                            .is_ok_and(|(physical, _)| physical.as_ref() == Some(&owner))
+                        parse_source_unit_identity(unit.as_str()).is_ok_and(|(physical, _)| {
+                            physical.as_ref() == Some(&owner.address_namespace())
+                        })
                     })
             })
         {

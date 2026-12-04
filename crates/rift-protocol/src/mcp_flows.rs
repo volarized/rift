@@ -19,7 +19,7 @@ pub const FLOW_STEPS_MAX: u64 = 9;
 #[serde(deny_unknown_fields)]
 #[schemars(extend("rift:since" = "v0.0.109"))]
 #[schemars(extend("examples" = [
-    {"from": "rift://symbol/local/rust/app#main", "to": "rift://symbol/local/rust/app/parser#parse"}
+    {"from": "rift://symbol/local/~/rust/app#main", "to": "rift://symbol/local/~/rust/app/parser#parse"}
 ]))]
 pub struct FlowsParams {
     /// The symbol each flow starts at: the first caller.
@@ -57,13 +57,13 @@ pub struct Flow {
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
     {
-        "from": "rift://symbol/local/rust/app#main",
-        "to": "rift://symbol/local/rust/app/parser#parse",
+        "from": "rift://symbol/local/~/rust/app#main",
+        "to": "rift://symbol/local/~/rust/app/parser#parse",
         "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
         "flows": [{"steps": [
-            "rift://symbol/local/rust/app#main",
-            "rift://symbol/local/rust/app/config#load",
-            "rift://symbol/local/rust/app/parser#parse"
+            "rift://symbol/local/~/rust/app#main",
+            "rift://symbol/local/~/rust/app/config#load",
+            "rift://symbol/local/~/rust/app/parser#parse"
         ]}]
     }
 ]))]
@@ -106,15 +106,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const FROM: &str = "rift://symbol/local/rust/app#main";
-    const TO: &str = "rift://symbol/local/rust/app/parser#parse";
+    const FROM: &str = "rift://symbol/local/~/rust/app#main";
+    const TO: &str = "rift://symbol/local/~/rust/app/parser#parse";
     const TREE: &str = "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123";
 
     #[test]
     fn flows_join_the_requested_pair_shortest_first() -> Result<(), Box<dyn std::error::Error>> {
         let request: FlowsParams = serde_json::from_value(json!({"from": FROM, "to": TO}))?;
         assert_eq!(request.max_results, FLOWS_MAX_RESULTS_DEFAULT);
-        let middle = "rift://symbol/local/rust/app/config#load";
+        let middle = "rift://symbol/local/~/rust/app/config#load";
         let answer: FlowsResult = serde_json::from_value(json!({
             "from": FROM, "to": TO, "revision": TREE,
             "flows": [{"steps": [FROM, TO]}, {"steps": [FROM, middle, TO]}]

@@ -1541,58 +1541,58 @@ mod tests {
         let unit = source_unit(path);
         let cases = [
             (
-                "rift://symbol/local/rust/crate/a%2Fb#one",
-                "rift://symbol/local/rust/crate/a%2Fb#two/child",
-                Some("rift://symbol/local/rust/crate/a%2Fb"),
+                "rift://symbol/local/~/rust/crate/a%2Fb#one",
+                "rift://symbol/local/~/rust/crate/a%2Fb#two/child",
+                Some("rift://symbol/local/~/rust/crate/a%2Fb"),
             ),
             (
-                "rift://symbol/local/rust/crate/mod#one",
-                "rift://symbol/local/rust/crate/modx#two",
-                Some("rift://symbol/local/rust/crate"),
+                "rift://symbol/local/~/rust/crate/mod#one",
+                "rift://symbol/local/~/rust/crate/modx#two",
+                Some("rift://symbol/local/~/rust/crate"),
             ),
             (
-                "rift://symbol/local/rust/crate#one",
-                "rift://symbol/local/rust/crate/child#two",
-                Some("rift://symbol/local/rust/crate"),
+                "rift://symbol/local/~/rust/crate#one",
+                "rift://symbol/local/~/rust/crate/child#two",
+                Some("rift://symbol/local/~/rust/crate"),
             ),
             (
-                "rift://symbol/local/rust/one#item",
-                "rift://symbol/local/rust/two#item",
+                "rift://symbol/local/~/rust/one#item",
+                "rift://symbol/local/~/rust/two#item",
                 None,
             ),
             (
-                "rift://symbol/local/rust/crate#one",
-                "rift://symbol/local@other/rust/crate#two",
+                "rift://symbol/local/~/rust/crate#one",
+                "rift://symbol/local@other/~/rust/crate#two",
                 None,
             ),
             (
-                "rift://symbol/local/rust/crate#one",
-                "rift://symbol/local/python/crate#two",
+                "rift://symbol/local/~/rust/crate#one",
+                "rift://symbol/local/~/python/crate#two",
                 None,
             ),
             (
-                "rift://symbol/npm/@types/node/typescript/node#one",
-                "rift://symbol/npm/@types/node/typescript/node#two",
-                Some("rift://symbol/npm/@types/node/typescript/node"),
+                "rift://symbol/npm/@types/node/~/typescript/node#one",
+                "rift://symbol/npm/@types/node/~/typescript/node#two",
+                Some("rift://symbol/npm/@types/node/~/typescript/node"),
             ),
             (
-                "rift://symbol/stdlib/cpython/python/builtins#one",
-                "rift://symbol/stdlib/cpython/python/builtins#two",
-                Some("rift://symbol/stdlib/cpython/python/builtins"),
+                "rift://symbol/stdlib/cpython/~/python/builtins#one",
+                "rift://symbol/stdlib/cpython/~/python/builtins#two",
+                Some("rift://symbol/stdlib/cpython/~/python/builtins"),
             ),
             (
-                "rift://symbol/local/typescript/@file/src/lib.ts#one",
-                "rift://symbol/local/typescript/@file/src/lib.ts#two/child",
-                Some("rift://symbol/local/typescript/@file/src/lib.ts"),
+                "rift://symbol/local/~/typescript/@file/src/lib.ts#one",
+                "rift://symbol/local/~/typescript/@file/src/lib.ts#two/child",
+                Some("rift://symbol/local/~/typescript/@file/src/lib.ts"),
             ),
             (
-                "rift://symbol/local/typescript/@file/src/lib.ts#one",
-                "rift://symbol/local/typescript/@file/src/main.ts#two",
+                "rift://symbol/local/~/typescript/@file/src/lib.ts#one",
+                "rift://symbol/local/~/typescript/@file/src/main.ts#two",
                 None,
             ),
             (
-                "rift://symbol/local/typescript/@file/src/lib.ts#one",
-                "rift://symbol/local/typescript/src/lib.ts#two",
+                "rift://symbol/local/~/typescript/@file/src/lib.ts#one",
+                "rift://symbol/local/~/typescript/src/lib.ts#two",
                 None,
             ),
         ];
@@ -1609,21 +1609,21 @@ mod tests {
             );
         }
         let graph = graph(vec![
-            definition("left", "rift://symbol/local/rust/crate#one", path, (0, 4)),
+            definition("left", "rift://symbol/local/~/rust/crate#one", path, (0, 4)),
             definition_with_anchor("right", None, path, (5, 9)),
         ]);
         assert_eq!(
             EdgeStore::build(&graph)
                 .edge_module(&unit)
                 .map(SymbolFqdn::as_str),
-            Some("rift://symbol/local/rust/crate")
+            Some("rift://symbol/local/~/rust/crate")
         );
     }
 
     #[test]
     fn test_edge_module_scope_keeps_import_and_type_occurrences() {
         let alpha = fixture_symbol("alpha");
-        let module = symbol("rift://symbol/local/rust/fixture");
+        let module = symbol("rift://symbol/local/~/rust/fixture");
         let store = EdgeStore::build(&graph(vec![
             definition("alpha", alpha.as_str(), "src/lib.rs", (0, 40)),
             reference(
@@ -2137,7 +2137,7 @@ mod tests {
                 ..StaticResolution::default()
             }
         };
-        let module = symbol("rift://symbol/local/rust/fixture");
+        let module = symbol("rift://symbol/local/~/rust/fixture");
         for cap in 0..=6 {
             let before = DEFINITION_BUILDS.get();
             let (shared, _) =

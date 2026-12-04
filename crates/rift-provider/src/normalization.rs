@@ -1577,7 +1577,7 @@ mod tests {
         rows.push(row(
             "retained",
             100,
-            Some("rift://symbol/local/rust/app#Retained"),
+            Some("rift://symbol/local/~/rust/app#Retained"),
         ));
         publications(vec![publication("syntax", revision, rows)])
     }
@@ -1588,7 +1588,7 @@ mod tests {
         let changed = |revision| {
             moving_publication(
                 revision,
-                Some(("rift://symbol/local/rust/app#Marker", 150)),
+                Some(("rift://symbol/local/~/rust/app#Marker", 150)),
                 false,
             )
         };
@@ -1661,8 +1661,11 @@ mod tests {
         let first = normalize(&moving_publication(1, None, false), 1, None);
         let target = || reference("syntax", "marker");
         assert!(first.record_for(&target()).is_none());
-        let with_marker =
-            moving_publication(2, Some(("rift://symbol/local/rust/app#Marker", 150)), false);
+        let with_marker = moving_publication(
+            2,
+            Some(("rift://symbol/local/~/rust/app#Marker", 150)),
+            false,
+        );
         let second = check_admitted(&with_marker, 2, &first, true);
         assert!(second.identity_for(&target()).is_some());
         assert_ne!(first.edges()[0].target(), second.edges()[0].target());
@@ -1679,10 +1682,14 @@ mod tests {
             moving_publication(2, None, true),
             moving_publication(
                 2,
-                Some(("rift://symbol/local/rust/app#Retained", 150)),
+                Some(("rift://symbol/local/~/rust/app#Retained", 150)),
                 false,
             ),
-            moving_publication(2, Some(("rift://symbol/local/rust/app#Marker", 20)), false),
+            moving_publication(
+                2,
+                Some(("rift://symbol/local/~/rust/app#Marker", 20)),
+                false,
+            ),
             Arc::new(
                 moving_publication(2, None, false)
                     .replaced(publication(
@@ -1763,8 +1770,8 @@ mod tests {
 
     #[test]
     fn test_source_less_anchors_keep_distinct_owners_and_unresolved_facts() {
-        let package = "rift://symbol/cargo/tokio/rust/tokio#Beacon";
-        let runtime = "rift://symbol/stdlib/rust/rust/core#Beacon";
+        let package = "rift://symbol/cargo/tokio/~/rust/tokio#Beacon";
+        let runtime = "rift://symbol/stdlib/rust/~/rust/core#Beacon";
         let anchored = |provider, identity| {
             contribution(ContributionInput {
                 provider,
@@ -1948,7 +1955,7 @@ mod tests {
     #[test]
     fn shared_declaration_binding_joins_provider_facts() {
         let declaration = binding("src/lib.rs", 0);
-        let identity = "rift://symbol/local/rust/app#Beacon";
+        let identity = "rift://symbol/local/~/rust/app#Beacon";
         let set = publications(vec![
             publication(
                 "syntax",
@@ -1989,7 +1996,7 @@ mod tests {
                     "Beacon",
                     1,
                     binding("src/lib.rs", 0),
-                    Some("rift://symbol/local/rust/app#Beacon"),
+                    Some("rift://symbol/local/~/rust/app#Beacon"),
                     vec![],
                 )],
             ),
@@ -2054,7 +2061,7 @@ mod tests {
                     "Beacon",
                     1,
                     binding("src/lib.rs", 0),
-                    Some("rift://symbol/local/rust/app#Beacon"),
+                    Some("rift://symbol/local/~/rust/app#Beacon"),
                     vec![],
                 )],
             ),
@@ -2067,7 +2074,7 @@ mod tests {
                     "Other",
                     1,
                     binding("src/other.rs", 0),
-                    Some("rift://symbol/local/rust/other#Other"),
+                    Some("rift://symbol/local/~/rust/other#Other"),
                     vec![EquivalenceEvidence::Explicit(syntax)],
                 )],
             ),
@@ -2134,23 +2141,23 @@ mod tests {
     #[test]
     fn explicit_owner_anchor_replaces_previous_provider_local_identity() {
         assert_explicit_anchor_replacement(
-            "rift://symbol/cargo/tokio/rust/tokio#Beacon",
-            "rift://symbol/cargo/tokio-util/rust/tokio#Beacon",
+            "rift://symbol/cargo/tokio/~/rust/tokio#Beacon",
+            "rift://symbol/cargo/tokio-util/~/rust/tokio#Beacon",
         );
     }
 
     #[test]
     fn explicit_namespace_anchor_replaces_previous_provider_local_identity() {
         assert_explicit_anchor_replacement(
-            "rift://symbol/cargo/tokio/rust/tokio/old_module#Beacon",
-            "rift://symbol/cargo/tokio/rust/tokio/new_module#Beacon",
+            "rift://symbol/cargo/tokio/~/rust/tokio/old_module#Beacon",
+            "rift://symbol/cargo/tokio/~/rust/tokio/new_module#Beacon",
         );
     }
 
     #[test]
     fn competing_canonical_anchors_remain_distinct_despite_explicit_equivalence() {
-        let first_identity = "rift://symbol/cargo/tokio/rust/tokio#Beacon";
-        let other_identity = "rift://symbol/cargo/tokio/rust/tokio#Other";
+        let first_identity = "rift://symbol/cargo/tokio/~/rust/tokio#Beacon";
+        let other_identity = "rift://symbol/cargo/tokio/~/rust/tokio#Other";
         let first = contribution(ContributionInput {
             provider: "syntax",
             publication: 1,
@@ -2191,7 +2198,7 @@ mod tests {
 
     #[test]
     fn equal_canonical_anchors_join_independent_provider_contributions() {
-        let identity = "rift://symbol/cargo/tokio/rust/tokio#Beacon";
+        let identity = "rift://symbol/cargo/tokio/~/rust/tokio#Beacon";
         let anchored = |provider| {
             contribution(ContributionInput {
                 provider,
@@ -2224,8 +2231,8 @@ mod tests {
 
     #[test]
     fn canonical_anchor_union_preserves_record_and_member_order() {
-        let shared = "rift://symbol/local/rust/app#Shared";
-        let distinct = "rift://symbol/local/rust/app#Distinct";
+        let shared = "rift://symbol/local/~/rust/app#Shared";
+        let distinct = "rift://symbol/local/~/rust/app#Distinct";
         let rows = [
             ("z-first", Some(shared)),
             ("intervening", Some(distinct)),
@@ -2281,7 +2288,7 @@ mod tests {
     #[test]
     fn missing_current_namespace_does_not_inherit_a_previous_anchor() {
         for current_path in ["src/lib.rs", "src/moved.rs"] {
-            let previous_identity = "rift://symbol/local/rust/app#Beacon";
+            let previous_identity = "rift://symbol/local/~/rust/app#Beacon";
             let first_set = publications(vec![publication(
                 "syntax",
                 1,
@@ -2347,7 +2354,7 @@ mod tests {
                 "Beacon",
                 1,
                 binding("src/lib.rs", 0),
-                Some("rift://symbol/local/rust/app#Beacon"),
+                Some("rift://symbol/local/~/rust/app#Beacon"),
                 vec![],
             )],
         )]);
@@ -2361,7 +2368,7 @@ mod tests {
                 "Beacon",
                 2,
                 binding("src/lib.rs", 0),
-                Some("rift://symbol/local/rust/app#Beacon"),
+                Some("rift://symbol/local/~/rust/app#Beacon"),
                 vec![],
             )],
         )]);
@@ -2371,7 +2378,7 @@ mod tests {
                 .record_for(&reference("syntax", "Beacon"))
                 .and_then(rift_core::SymbolRecord::identity)
                 .map(SymbolFqdn::as_str),
-            Some("rift://symbol/local/rust/app#Beacon")
+            Some("rift://symbol/local/~/rust/app#Beacon")
         );
     }
 
@@ -2384,7 +2391,7 @@ mod tests {
             "Beacon",
             1,
             binding("src/lib.rs", 0),
-            Some("rift://symbol/local/rust/app#Beacon"),
+            Some("rift://symbol/local/~/rust/app#Beacon"),
             vec![],
         );
         let semantic_base = exact(
@@ -2427,12 +2434,12 @@ mod tests {
         assert!(matches!(
             graph.references()[0].targets(),
             [super::NormalizedTarget::Symbol(identity)]
-                if identity.as_str() == "rift://symbol/local/rust/app#Beacon"
+                if identity.as_str() == "rift://symbol/local/~/rust/app#Beacon"
         ));
         assert!(matches!(
             graph.edges()[0].target(),
             super::NormalizedTarget::Symbol(identity)
-                if identity.as_str() == "rift://symbol/local/rust/app#Beacon"
+                if identity.as_str() == "rift://symbol/local/~/rust/app#Beacon"
         ));
         assert!(matches!(
             graph.edges()[1].target(),

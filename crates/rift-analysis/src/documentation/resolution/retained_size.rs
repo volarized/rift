@@ -227,7 +227,7 @@ mod tests {
         };
         assert_eq!(bare.get_heap_size(), 0);
 
-        let symbol = SymbolFqdn::parse("rift://symbol/local/rust/app/Client/open")
+        let symbol = SymbolFqdn::parse("rift://symbol/local/~/rust/app/Client/open")
             .expect("canonical symbol FQDN");
         let held = symbol.get_heap_size();
         let matched = DependencyState::Reference(ReferenceState::Match(

@@ -14,6 +14,8 @@ async fn jvm_syntax_records_valid_utf8_sites_from_parser_filenames() {
     let source = "public class Client { void run() { café(); } void café() {} }";
     let admitted = CollectionSource::new(
         unit.clone(),
+        None,
+        None,
         r"C:\repo\Client.java".to_owned(),
         source.into(),
     )
@@ -40,8 +42,14 @@ async fn jvm_syntax_records_valid_utf8_sites_from_parser_filenames() {
 #[tokio::test]
 async fn unsupported_source_does_not_emit_observations() {
     let unit = SourceUnitId::parse("rift://source/project/Readme.md").expect("fixture unit");
-    let admitted = CollectionSource::new(unit.clone(), "Readme.md".to_owned(), "# Readme".into())
-        .expect("fixture source");
+    let admitted = CollectionSource::new(
+        unit.clone(),
+        None,
+        None,
+        "Readme.md".to_owned(),
+        "# Readme".into(),
+    )
+    .expect("fixture source");
     let mut inventory = Inventory::default();
     inventory.insert(admitted).expect("fixture inventory");
     let mut input = CollectionInput::new(&inventory, &unit).expect("fixture input");

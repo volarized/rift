@@ -1654,6 +1654,7 @@ fn facets_result(
         declarations: page.declarations,
         pagination: Pagination::new(requested_page, max_results, page.total as u64),
         revision,
+        origin: None,
         warnings,
     }
 }
@@ -3245,7 +3246,7 @@ pub(crate) mod tests {
                 .any(|warning| matches!(warning, ReadWarning::SymbolNotFound { .. }))
         );
         let raw_address = format!(
-            "rift://symbol/local/rust/beacon#{}",
+            "rift://symbol/local/~/rust/beacon#{}",
             rift_core::encode_path(&retained),
         );
         let refused = rift_protocol::identity::SymbolFqdn::new(
@@ -4312,7 +4313,7 @@ pub(crate) mod tests {
         at_head.accept_revision(Some(&commit))?;
         working.accept_revision(Some(&tree))?;
         working.accept_revision(None)?;
-        let release = Revision::parse("rift://revision/cargo/crates.io/demo@1.0.0")?;
+        let release = Revision::parse("rift://revision/cargo/demo@1.0.0")?;
         let moved = Revision::tree("0000000000000000.1")?;
         for (service, requested) in [
             (&working, &reference),

@@ -598,9 +598,9 @@ fn supplemental_rust_macro_import_keeps_prior_edges_at_the_cap() {
         if edge.kind() == EdgeKind::Imports && edge.to().as_str().ends_with("#chosen") {
             supplemental += 1;
         } else if (edge.kind() == EdgeKind::Contains
-            && edge.from().as_str() == "rift://symbol/cargo/beacon/rust/beacon")
+            && edge.from().as_str() == "rift://symbol/cargo/beacon/~/rust/beacon")
             || (edge.kind() == EdgeKind::Reads
-                && edge.to().as_str() == "rift://symbol/cargo/beacon/rust/beacon")
+                && edge.to().as_str() == "rift://symbol/cargo/beacon/~/rust/beacon")
         {
             root_additions += 1;
         } else {
@@ -634,7 +634,7 @@ fn supplemental_rust_macro_import_keeps_prior_edges_at_the_cap() {
 fn supplemental_rust_extern_crate_aliases_keep_prior_edges_at_the_cap() {
     use rift_protocol::read::EdgeKind;
 
-    const ROOT: &str = "rift://symbol/cargo/beacon/rust/beacon";
+    const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
     let body = format!(
         "use std::fmt::Debug;\npub fn leaf() {{}}\n\
          pub fn alpha() {{ facade::leaf(); platform::thread::yield_now(); }}\n\
@@ -690,14 +690,14 @@ fn supplemental_rust_extern_crate_aliases_keep_prior_edges_at_the_cap() {
         (
             EdgeKind::Imports,
             ROOT,
-            "rift://symbol/stdlib/rust/rust/std",
+            "rift://symbol/stdlib/rust/~/rust/std",
             "std",
         ),
         (EdgeKind::Calls, &alpha, &leaf, "facade::leaf()"),
         (
             EdgeKind::Calls,
             &alpha,
-            "rift://symbol/stdlib/rust/rust/std/thread#yield_now",
+            "rift://symbol/stdlib/rust/~/rust/std/thread#yield_now",
             "platform::thread::yield_now()",
         ),
     ] {

@@ -3,14 +3,14 @@ use serde_json::{Value, json};
 
 use super::{decode_package_publication, encode_package_publication, record_digest};
 
-const UNIT: &str = "rift://source/pypi/pypi.org/demo/demo/__init__.py";
-const OTHER_UNIT: &str = "rift://source/pypi/pypi.org/demo/demo/other.py";
-const MODULE: &str = "rift://symbol/pypi/demo/python/demo";
-const LEAF: &str = "rift://symbol/pypi/demo/python/demo#leaf";
-const INNER: &str = "rift://symbol/pypi/demo/python/demo/inner";
-const INNER_ITEM: &str = "rift://symbol/pypi/demo/python/demo/inner#item";
-const OTHER: &str = "rift://symbol/pypi/demo/python/other#helper";
-const EXTERNAL: &str = "rift://symbol/stdlib/cpython/python/builtins#len";
+const UNIT: &str = "rift://source/pypi/demo/~/demo/__init__.py";
+const OTHER_UNIT: &str = "rift://source/pypi/demo/~/demo/other.py";
+const MODULE: &str = "rift://symbol/pypi/demo/~/python/demo";
+const LEAF: &str = "rift://symbol/pypi/demo/~/python/demo#leaf";
+const INNER: &str = "rift://symbol/pypi/demo/~/python/demo/inner";
+const INNER_ITEM: &str = "rift://symbol/pypi/demo/~/python/demo/inner#item";
+const OTHER: &str = "rift://symbol/pypi/demo/~/python/other#helper";
+const EXTERNAL: &str = "rift://symbol/stdlib/cpython/~/python/builtins#len";
 const SOURCE: &str = "def leaf():\n    return len(())\n";
 const OTHER_SOURCE: &str = "def helper():\n    return 0\n";
 
@@ -39,7 +39,7 @@ fn publication() -> PackagePublication {
         "format_revision": PACKAGE_PUBLICATION_FORMAT_REVISION,
         "identity_format": rift_protocol::identity::SYMBOL_FQDN_FORMAT_REVISION,
         "analyzer_revision": "00000000", "namespace": owner, "source_digest": "00000000",
-        "revision": "rift://revision/pypi/pypi.org/demo@1.0.0",
+        "revision": "rift://revision/pypi/demo@1.0.0",
         "units": [{
             "unit": UNIT, "path": "demo/__init__.py", "language": "python",
             "content_digest": "00000000", "source": SOURCE, "source_complete": true,
@@ -267,7 +267,7 @@ fn package_records_preserve_explicit_cuts_and_unit_origin() {
 #[test]
 fn package_records_preserve_a_foreign_or_custom_unit_identity() {
     for id in [
-        "rift://source/pypi/pypi.org/companion/demo/__init__.py",
+        "rift://source/pypi/companion/~/demo/__init__.py",
         "rift://source/external/demo/__init__.py",
     ] {
         let mut expected = publication();
@@ -379,7 +379,7 @@ fn package_records_refuse_rows_their_unit_cannot_restore() {
     let refused: [fn(&mut Value); 6] = [
         |unit| unit["declarations"][1]["symbol"] = json!(".x"),
         |unit| unit["base"] = json!(MODULE),
-        |unit| unit["base"] = json!("rift://symbol/pypi/other/python/other"),
+        |unit| unit["base"] = json!("rift://symbol/pypi/other/~/python/other"),
         |unit| unit["documents"][0]["file_content_from_unit"] = json!(false),
         |unit| unit["declarations"][0]["unit"] = json!(UNIT),
         |unit| unit["unit"] = json!(UNIT),
@@ -447,7 +447,7 @@ fn package_records_conform_to_the_publication_schema() {
         ("/records/units/0/declarations/0/symbol", json!(".x")),
         (
             "/records/units/0/base",
-            json!("rift://symbol/pypi/demo/python/demo"),
+            json!("rift://symbol/pypi/demo/~/python/demo"),
         ),
         (
             "/records/units/0/documents/0/file_content_from_unit",

@@ -11320,7 +11320,7 @@ pub(crate) mod tests {
             blob.iter()
                 .map(DocumentIdentity::as_str)
                 .collect::<Vec<_>>(),
-            ["rift://symbol/rust/blob.rs/BLOB"],
+            ["rift://declaration/rust/blob.rs/BLOB"],
             "the oversized file row is absent and its declaration's row stays"
         );
         let recorded = drain.queued_records();
@@ -11502,7 +11502,11 @@ pub(crate) mod tests {
     fn change_naming_lib() -> TestResult<LexicalWrite> {
         Ok(LexicalWrite::Change(LexicalChange::new(
             vec![rift_core::ProjectPath::new("lib.rs")?],
-            vec![unit_of("lib.rs", "rift://symbol/rust/lib.rs/beacon", 8)?],
+            vec![unit_of(
+                "lib.rs",
+                "rift://declaration/rust/lib.rs/beacon",
+                8,
+            )?],
         )))
     }
 

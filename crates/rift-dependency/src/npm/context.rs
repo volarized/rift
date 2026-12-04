@@ -72,7 +72,12 @@ pub(super) fn npm_context(
         );
         let observed = read_static_file(&directory, PACKAGE_MANIFEST_FILE_NAME, inputs);
         match observed.and_then(|bytes| parse_package_manifest(&bytes)) {
-            Ok(package) => parsed.push((manifest, package, registries)),
+            Ok(package) => {
+                if let Some(name) = package.name() {
+                    answer.declare_package_namespace(NPM_MANAGER, name);
+                }
+                parsed.push((manifest, package, registries));
+            }
             Err(failure) => report(&mut answer, manifest, &failure),
         }
     }

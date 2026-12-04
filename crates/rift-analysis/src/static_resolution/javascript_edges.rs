@@ -1008,14 +1008,11 @@ impl<'source> Index<'source> {
                     edge_kind: Some(EdgeKind::Contains),
                 }));
             }
-            let Ok(target) = rift_core::parse_symbol_identity(&alias.target_identity) else {
+            let Some(target_path) = alias.module_target.as_deref() else {
                 continue;
             };
-            if target.qualified_name() != "." {
-                continue;
-            }
             let imported = self.files.values().find(|candidate| {
-                work.charge() && candidate.document.placement.identity_path() == target.path()
+                work.charge() && candidate.document.placement.identity_path() == target_path
             });
             let Some(imported) = imported else {
                 continue;

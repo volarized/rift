@@ -74,5 +74,5 @@ fn a_name_bound_in_many_scopes_skips_a_later_binding_of_the_calling_scope() {
         .map(target)
         .collect::<Vec<_>>();
     // The `let` after the call is not yet bound there, so the module function answers.
-    assert_eq!(found, ["rift://symbol/local/rust/fixture#helper"]);
+    assert_eq!(found, ["rift://symbol/local/~/rust/fixture#helper"]);
 }

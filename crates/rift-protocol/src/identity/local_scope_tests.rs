@@ -6,14 +6,14 @@ use super::*;
 fn local_scope_matches_canonical_symbol_owner() {
     for scope in [
         "local",
-        "local@cloud",
+        "local@sdk",
         "local@tools_2",
-        "local@cloud-tools",
+        "local@sdk-tools",
         "local:docs",
         "local:docs_2",
         "local:docs-api",
-        "local@cloud:docs",
-        "local@cloud-tools:docs_2",
+        "local@sdk:docs",
+        "local@sdk-tools:docs_2",
     ] {
         let owner = parse_local_scope(scope).expect("accepted local scope");
         assert_eq!(owner.local_scope().expect("canonical local scope"), scope);
@@ -96,10 +96,10 @@ fn invalid_local_scope_cannot_select_primary_or_release_owner() {
         "local@global",
         "local@all",
         "local@Cloud",
-        "local@cloud/path",
+        "local@sdk/path",
         "local@%63loud",
-        "local@cloud ",
-        "local@cloud\n",
+        "local@sdk ",
+        "local@sdk\n",
         "local@a.b",
         "stdlib/rust@1.98.1",
         "npm/registry.npmjs.org/beacon@1.0.0",
@@ -132,7 +132,7 @@ fn profile_scope_and_extra_scope_keep_same_name_distinct() {
     .expect("profile identity");
     assert_eq!(
         identity.as_str().to_owned(),
-        "rift://symbol/local:docs/rust/app#load"
+        "rift://symbol/local:docs/~/rust/app#load"
     );
     assert_eq!(
         SymbolFqdn::parse(identity.as_str()).expect("profile identity parses"),
@@ -142,8 +142,8 @@ fn profile_scope_and_extra_scope_keep_same_name_distinct() {
         "rift://symbol/local#docs/rust/app#load",
         "rift://symbol/local%23docs/rust/app#load",
         "rift://symbol/local%3Adocs/rust/app#load",
-        "rift://symbol/local:Docs/rust/app#load",
-        "rift://symbol/local:all/rust/app#load",
+        "rift://symbol/local:Docs/~/rust/app#load",
+        "rift://symbol/local:all/~/rust/app#load",
     ] {
         assert!(SymbolFqdn::parse(invalid).is_err(), "{invalid}");
     }
@@ -189,7 +189,7 @@ fn profile_scope_refuses_reserved_names_and_accepts_exact_byte_bound() {
 
 #[test]
 fn profile_symbol_bound_counts_scope_separator() {
-    let fixed = format!("{SYMBOL_URI_PREFIX}local:/rust/beacon").len();
+    let fixed = format!("{SYMBOL_URI_PREFIX}local:/~/rust/beacon").len();
     let name = "x".repeat(SYMBOL_FQDN_BYTES_MAX - fixed);
     let language = Language::from_identity_segment("rust").expect("language");
     let identity = SymbolFqdn::new(
@@ -218,15 +218,15 @@ fn profile_symbol_bound_counts_scope_separator() {
 
 #[test]
 fn extra_profile_scope_keeps_extra_primary_and_root_profile_distinct() {
-    let extra_profile = parse_local_scope("local@cloud:docs").expect("extra profile scope");
+    let extra_profile = parse_local_scope("local@sdk:docs").expect("extra profile scope");
     assert_eq!(
         extra_profile,
         SymbolNamespace::NamedProfileLocal {
-            project: "cloud".to_owned(),
+            project: "sdk".to_owned(),
             name: "docs".to_owned(),
         }
     );
-    let extra = parse_local_scope("local@cloud").expect("extra scope");
+    let extra = parse_local_scope("local@sdk").expect("extra scope");
     let profile = parse_local_scope("local:docs").expect("profile scope");
     assert_ne!(extra_profile, extra);
     assert_ne!(extra_profile, profile);
@@ -238,7 +238,7 @@ fn extra_profile_scope_keeps_extra_primary_and_root_profile_distinct() {
     .expect("extra profile identity");
     assert_eq!(
         identity.as_str().to_owned(),
-        "rift://symbol/local@cloud:docs/rust/app#load"
+        "rift://symbol/local@sdk:docs/~/rust/app#load"
     );
     assert_eq!(
         SymbolFqdn::parse(identity.as_str()).expect("extra profile identity parses"),
@@ -248,15 +248,15 @@ fn extra_profile_scope_keeps_extra_primary_and_root_profile_distinct() {
     let validator = jsonschema::validator_for(&schema).expect("identity schema compiles");
     assert!(validator.is_valid(&serde_json::json!(identity.as_str().to_owned())));
     for invalid in [
-        "rift://symbol/local@cloud#docs/rust/app#load",
-        "rift://symbol/local@cloud%23docs/rust/app#load",
-        "rift://symbol/local@cloud%3Adocs/rust/app#load",
-        "rift://symbol/local@cloud:Docs/rust/app#load",
-        "rift://symbol/local@cloud:all/rust/app#load",
-        "rift://symbol/local@all:docs/rust/app#load",
-        "rift://symbol/local@cloud:/rust/app#load",
-        "rift://symbol/local@:docs/rust/app#load",
-        "rift://symbol/local@cloud:docs:api/rust/app#load",
+        "rift://symbol/local@sdk#docs/~/rust/app#load",
+        "rift://symbol/local@sdk%23docs/~/rust/app#load",
+        "rift://symbol/local@sdk%3Adocs/~/rust/app#load",
+        "rift://symbol/local@sdk:Docs/~/rust/app#load",
+        "rift://symbol/local@sdk:all/~/rust/app#load",
+        "rift://symbol/local@all:docs/~/rust/app#load",
+        "rift://symbol/local@sdk:/~/rust/app#load",
+        "rift://symbol/local@:docs/~/rust/app#load",
+        "rift://symbol/local@sdk:docs:api/~/rust/app#load",
     ] {
         assert!(SymbolFqdn::parse(invalid).is_err(), "{invalid}");
     }
@@ -266,17 +266,17 @@ fn extra_profile_scope_keeps_extra_primary_and_root_profile_distinct() {
 fn extra_profile_scope_refuses_reserved_and_noncanonical_spellings() {
     for scope in [
         "local@:docs",
-        "local@cloud:",
-        "local@cloud:all",
+        "local@sdk:",
+        "local@sdk:all",
         "local@global:docs",
-        "local@cloud:Docs",
-        "local@cloud:docs:api",
-        "local@cloud#docs",
-        "local@cloud%23docs",
-        "local:docs@cloud",
+        "local@sdk:Docs",
+        "local@sdk:docs:api",
+        "local@sdk#docs",
+        "local@sdk%23docs",
+        "local:docs@sdk",
         "local#docs",
         "local%23docs",
-        "local@cloud@docs",
+        "local@sdk@docs",
     ] {
         assert!(parse_local_scope(scope).is_err(), "{scope:?}");
     }
@@ -284,9 +284,9 @@ fn extra_profile_scope_refuses_reserved_and_noncanonical_spellings() {
 
 #[test]
 fn extra_profile_scope_accepts_exact_byte_bound() {
-    let fixed = "local@cloud:".len();
+    let fixed = "local@sdk:".len();
     let owner = SymbolNamespace::NamedProfileLocal {
-        project: "cloud".to_owned(),
+        project: "sdk".to_owned(),
         name: "x".repeat(SYMBOL_FQDN_BYTES_MAX - fixed),
     };
     let scope = owner.local_scope().expect("exact bound accepted");
@@ -301,7 +301,7 @@ fn extra_profile_scope_accepts_exact_byte_bound() {
         Err("Length".to_owned())
     );
     let overbound = SymbolNamespace::NamedProfileLocal {
-        project: "cloud".to_owned(),
+        project: "sdk".to_owned(),
         name: "x".repeat(SYMBOL_FQDN_BYTES_MAX - fixed + 1),
     };
     assert_eq!(
@@ -310,11 +310,11 @@ fn extra_profile_scope_accepts_exact_byte_bound() {
             .map_err(|error| super::tests::error_violation(&error)),
         Err("Length".to_owned())
     );
-    let fixed = format!("{SYMBOL_URI_PREFIX}local@cloud:/rust/beacon").len();
+    let fixed = format!("{SYMBOL_URI_PREFIX}local@sdk:/~/rust/beacon").len();
     let language = Language::from_identity_segment("rust").expect("language");
     let identity = SymbolFqdn::new(
         SymbolNamespace::NamedProfileLocal {
-            project: "cloud".to_owned(),
+            project: "sdk".to_owned(),
             name: "x".repeat(SYMBOL_FQDN_BYTES_MAX - fixed),
         },
         &language,
@@ -325,7 +325,7 @@ fn extra_profile_scope_accepts_exact_byte_bound() {
     assert!(
         SymbolFqdn::new(
             SymbolNamespace::NamedProfileLocal {
-                project: "cloud".to_owned(),
+                project: "sdk".to_owned(),
                 name: "x".repeat(SYMBOL_FQDN_BYTES_MAX - fixed + 1),
             },
             &language,

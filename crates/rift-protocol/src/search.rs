@@ -471,7 +471,7 @@ impl SearchInclude {
     {
         "target": "symbol",
         "traversal": {
-            "seed": "rift://symbol/local/rust/rift_server/read#ReadService",
+            "seed": "rift://symbol/local/~/rust/rift_server/read#ReadService",
             "direction": "in",
             "depth": 2,
             "kinds": [
@@ -483,7 +483,7 @@ impl SearchInclude {
     {
         "target": "symbol",
         "traversal": {
-            "seed": "rift://symbol/local/rust/rift_server/engine_read#resolve_symbol_callees",
+            "seed": "rift://symbol/local/~/rust/rift_server/engine_read#resolve_symbol_callees",
             "direction": "out",
             "kinds": [
                 "calls"
@@ -702,7 +702,7 @@ pub enum SearchParamsTarget {
                 "hit": {
                     "target": "symbol",
                     "symbol": {
-                        "fqdn": "rift://symbol/local/rust/app/config#load_config",
+                        "fqdn": "rift://symbol/local/~/rust/app/config#load_config",
                         "language": "rust",
                         "name": "load_config",
                         "kind": "function",
@@ -731,7 +731,7 @@ pub enum SearchParamsTarget {
                                             "start": 42,
                                             "end": 48
                                         },
-                                        "symbol": "rift://symbol/local/rust/app/config#Config"
+                                        "symbol": "rift://symbol/local/~/rust/app/config#Config"
                                     }
                                 ],
                                 "language": "rust",
@@ -884,7 +884,7 @@ pub const SEARCH_TRAVERSAL_KINDS_MAX: usize = EdgeKind::VARIANTS.len();
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
     {
-        "seed": "rift://symbol/local/rust/rift_server/read#ReadService",
+        "seed": "rift://symbol/local/~/rust/rift_server/read#ReadService",
         "direction": "in",
         "depth": 1
     }
@@ -1294,7 +1294,7 @@ mod tests {
     #[test]
     fn search_traversal_rejects_an_unknown_field() {
         let result: Result<SearchTraversal, _> = serde_json::from_value(json!({
-            "seed": "rift://symbol/local/rust/app#beacon",
+            "seed": "rift://symbol/local/~/rust/app#beacon",
             "intent": "trace"
         }));
         assert!(
@@ -1307,7 +1307,7 @@ mod tests {
     fn search_params_with_traversal_and_no_query_parses() {
         let params: SearchParams = serde_json::from_value(json!({
             "traversal": {
-                "seed": "rift://symbol/local/rust/app#beacon"
+                "seed": "rift://symbol/local/~/rust/app#beacon"
             }
         }))
         .expect("a traversal-only request must parse");

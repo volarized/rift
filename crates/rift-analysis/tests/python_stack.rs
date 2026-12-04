@@ -256,13 +256,13 @@ fn a_chain_of_container_elements_ends() {
         .partition(|edge| edge.kinds == [EdgeKind::Reads]);
     assert_edges(&edge_pairs(&original), 1005, &["module#C -> module#C/m"]);
 
-    let owner = "rift://symbol/pypi/beacon/python/module#f";
+    let owner = "rift://symbol/pypi/beacon/~/python/module#f";
     let mut actual = reads
         .iter()
         .map(|edge| {
             let site = edge.occurrence.as_ref().expect("written iterable");
             assert_eq!(edge.from.as_str(), owner);
-            assert_eq!(site.unit.0, "rift://source/pypi/pypi.org/beacon/module.py");
+            assert_eq!(site.unit.0, "rift://source/pypi/beacon/~/module.py");
             let name = edge
                 .to
                 .as_str()
@@ -311,7 +311,7 @@ fn a_chain_of_reexports_ends() {
         .iter()
         .map(|edge| {
             let site = edge.occurrence.as_ref().expect("written qualifier");
-            assert_eq!(site.unit.0, "rift://source/pypi/pypi.org/beacon/module.py");
+            assert_eq!(site.unit.0, "rift://source/pypi/beacon/~/module.py");
             site.range.start..site.range.end
         })
         .collect::<Vec<_>>();

@@ -8,14 +8,19 @@ use rift_protocol::{
 };
 use serde_json::{Value, json};
 
-const DECLARATION: &str = "rift://symbol/cargo/demo/rust/demo#demo";
-const UNIT: &str = "rift://source/cargo/crates.io/demo/src/first.rs";
-const RELEASE: &str = "rift://revision/cargo/crates.io/demo@1.0.0";
+const DECLARATION: &str = "rift://symbol/cargo/demo/~/rust/demo#demo";
+const UNIT: &str = "rift://source/cargo/demo/~/src/first.rs";
+const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
 
 fn position(line: u64) -> SourcePosition {
     SourcePosition {
         unit: CanonicalSourceUnitId::parse(UNIT).expect("canonical source"),
         revision: Some(rift_protocol::revision::Revision::parse(RELEASE).expect("release")),
+        origin: Some(
+            rift_protocol::identity::Registry::parse("crates.io")
+                .expect("origin")
+                .into(),
+        ),
         line,
         character: 4,
     }
@@ -35,7 +40,7 @@ fn position_json(line: u64) -> Value {
 /// One declaration and one definite absence, in request order.
 pub(super) fn declaration_response_json() -> Value {
     json!({"results":[
-        {"outcome":"found","position":position_json(3),"fqdn":DECLARATION,"kind":"function","revision":RELEASE},
+        {"outcome":"found","position":position_json(3),"fqdn":DECLARATION,"kind":"function","revision":RELEASE,"origin":{"kind":"registry","endpoint":"crates.io"}},
         {"outcome":"missing","position":position_json(0)}
     ]})
 }
@@ -52,7 +57,7 @@ async fn test_fixture_declarations_answer_each_position_once() {
         .await
         .unwrap_or_else(|error| panic!("declarations: {error:?}"));
     assert!(matches!(&answer.results[..], [
-        DeclarationPositionResult::Found { position, fqdn: id, kind, revision },
+        DeclarationPositionResult::Found { position, fqdn: id, kind, revision, .. },
         DeclarationPositionResult::Missing { position: missing }
     ] if position.line == 3 && id.as_str() == DECLARATION && kind.0 == "function"
         && revision.to_string() == RELEASE
@@ -159,7 +164,7 @@ async fn test_declaration_requests_refuse_positions_before_transport() {
     for unit in [
         "",
         "rift://source/cargo/demo@1.0.0/src/first.rs",
-        "rift://source/cargo/crates.io/demo/src/../first.rs",
+        "rift://source/cargo/demo/~/src/../first.rs",
     ] {
         assert!(CanonicalSourceUnitId::parse(unit).is_err(), "{unit}");
     }
@@ -190,9 +195,11 @@ async fn test_declaration_requests_stay_within_the_advertised_package_bound() {
         .bounds
         .packages_max = 1;
     let mut request = declaration_request();
-    request.positions[1].unit =
-        CanonicalSourceUnitId::parse("rift://source/cargo/registry.example/demo/src/first.rs")
-            .expect("distinct registry owner");
+    request.positions[1].origin = Some(
+        rift_protocol::identity::Registry::parse("mirror.example")
+            .expect("distinct registry origin")
+            .into(),
+    );
     assert_registered_field(
         &client
             .find_declarations(&request)

@@ -103,8 +103,8 @@ mod tests {
 
     #[test]
     fn dispatch_refuses_expressions_that_can_observe_backend_identity() {
-        let public = "rift://symbol/local:docs/rust/beacon";
-        let local = SymbolFqdn::parse("rift://symbol/local/rust/beacon").expect("local identity");
+        let public = "rift://symbol/local:docs/~/rust/beacon";
+        let local = SymbolFqdn::parse("rift://symbol/local/~/rust/beacon").expect("local identity");
         let statement = format!(
             "SELECT ?caller {{ ?caller :references <{public}> }} ORDER BY CONTAINS(STR(?caller), 'local:docs')"
         );
@@ -115,8 +115,8 @@ mod tests {
 
     #[test]
     fn dispatch_changes_only_the_anchor_iri() {
-        let public = "rift://symbol/local:docs/rust/beacon";
-        let local = SymbolFqdn::parse("rift://symbol/local/rust/beacon").expect("local identity");
+        let public = "rift://symbol/local:docs/~/rust/beacon";
+        let local = SymbolFqdn::parse("rift://symbol/local/~/rust/beacon").expect("local identity");
         let statement = format!("SELECT ?caller {{ ?caller :references <{public}> }}");
         let original = GraphQuery::parse(&statement, &GraphLimits::default()).expect("valid query");
         let dispatched = original

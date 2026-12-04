@@ -449,7 +449,7 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
             let result =
                 serde_json::from_value::<rift_protocol::symbol_read::ExactSymbolsResult>(value)?;
             let identity = rift_protocol::read::SymbolFqdn::parse(
-                "rift://symbol/cargo/itoa/rust/itoa#Buffer",
+                "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
             )?;
             assert!(
                 result
@@ -663,8 +663,8 @@ fn merged_edges_validate_with_optional_provider_sets() -> TestResult {
     let mut rows = Vec::new();
     for provider in ["static", "engine", "lsp"] {
         rows.push(serde_json::from_value::<StoredEdge>(json!({
-            "from":"rift://symbol/cargo/demo/rust/demo#caller",
-            "to":"rift://symbol/cargo/demo/rust/demo#callee",
+            "from":"rift://symbol/cargo/demo/~/rust/demo#caller",
+            "to":"rift://symbol/cargo/demo/~/rust/demo#callee",
             "kind":"calls", "kinds":["calls"], "provider":provider, "derivation":"resolution"
         }))?);
     }
@@ -722,7 +722,7 @@ fn traversal_search_accepts_typed_provider_projection() -> TestResult {
         ..Default::default()
     };
     request.traversal.get_or_insert_default().seed =
-        Some("rift://symbol/cargo/demo/rust/demo#caller".to_owned());
+        Some("rift://symbol/cargo/demo/~/rust/demo#caller".to_owned());
     let mut value = serde_json::to_value(request)?;
     assert!(validator.is_valid(&value), "{value}");
     assert_eq!(value["include"], json!({"providers":true}));

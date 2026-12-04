@@ -1129,9 +1129,8 @@ fn test_syntax_element_declare_module_members_join_the_runtime_module() {
     let unit = rift_core::SourceUnitId::parse(&companion.unit.0).expect("physical companion unit");
     assert_eq!(unit.key().as_str(), "fs.d.ts");
     assert!(unit.source_owner().is_some_and(|owner| matches!(owner,
-        rift_protocol::identity::SymbolNamespace::Package { manager, registry, name }
-            if manager == "npm" && registry == "registry.npmjs.org"
-                && name == "@types/node")));
+        rift_protocol::identity::SymbolNamespace::Package { manager, name, .. }
+            if manager == "npm" && name == "@types/node")));
     assert!(
         publication
             .files()
@@ -1186,10 +1185,7 @@ fn test_a_joined_declaration_records_its_stub_forms_and_ranges() {
         .iter()
         .find(|held| held.file().path().as_str() == "mod.pyi")
         .expect("the stub is analyzed");
-    assert_eq!(
-        stub_file.placement.identity_path(),
-        "pypi/pypi.org/beacon/mod.pyi"
-    );
+    assert_eq!(stub_file.placement.identity_path(), "pypi/beacon/~/mod.pyi");
 
     let identities: Vec<String> = forms
         .iter()
@@ -1405,7 +1401,7 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
     let start = symbol_at(&analysis, "beacon/__init__.py", "start").expect("start joins");
     assert_eq!(
         start.symbol.as_str().to_owned(),
-        "rift://symbol/pypi/beacon/python/beacon#start"
+        "rift://symbol/pypi/beacon/~/python/beacon#start"
     );
     assert_eq!(
         binding_signature_displays(

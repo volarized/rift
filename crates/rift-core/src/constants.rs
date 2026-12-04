@@ -6,8 +6,11 @@ pub const SOURCE_RESOLVER_ID_BYTES_MAX: usize = 128;
 pub const SOURCE_UNIT_ID_BYTES_MAX: usize = 8_192;
 /// Canonical prefix for resolver-owned source-unit identities.
 pub const SOURCE_UNIT_URI_PREFIX: &str = "rift://source/";
-/// Canonical prefix for declaration identities.
+/// Canonical prefix for symbol FQDNs.
 pub const SYMBOL_URI_PREFIX: &str = "rift://symbol/";
+/// Prefix of physical declaration keys.
+pub const DECLARATION_ADDRESS_PREFIX: &str = "rift://declaration/";
+
 /// Canonical source-unit address separator.
 pub const SOURCE_UNIT_SEPARATOR: char = '/';
 /// Encoded width of one source-unit address separator.

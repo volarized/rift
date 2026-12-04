@@ -36,10 +36,10 @@ pub(crate) const COLLECTED: (&str, &str, &str) = ("cargo", "demo", "1.0.0");
 
 /// The oldest release of [`COLLECTED`] whose history the fixture answers: the one that
 /// introduced each collected declaration.
-pub(crate) const INTRODUCING_RELEASE: &str = "rift://revision/cargo/crates.io/demo@0.9.0";
+pub(crate) const INTRODUCING_RELEASE: &str = "rift://revision/cargo/demo@0.9.0";
 
 /// The source unit every collected declaration lives in.
-pub(crate) const COLLECTED_UNIT: &str = "rift://source/cargo/crates.io/demo/src/lib.rs";
+pub(crate) const COLLECTED_UNIT: &str = "rift://source/cargo/demo/~/src/lib.rs";
 
 /// The collected package's `src/lib.rs`.
 const COLLECTED_SOURCE: &str = "pub fn helper_beacon() {}\npub fn beacon() {}\n";
@@ -712,13 +712,18 @@ fn declarations(request: &Value) -> Value {
             });
             match named {
                 Some(named) => {
-                    json!({
+                    let id = named_identity(named);
+                    let mut answer = json!({
                         "outcome": "found",
                         "position": position,
-                        "fqdn": named_identity(named),
+                        "fqdn": id,
                         "kind": named.kind,
                         "revision": named_release(named)
-                    })
+                    });
+                    if let Some(origin) = release_origin(&id) {
+                        answer["origin"] = origin;
+                    }
+                    answer
                 }
                 None => json!({"outcome": "missing", "position": position}),
             }
@@ -777,7 +782,11 @@ fn symbols(fixture: SymbolFixture, request: &Value) -> Value {
         return greeting_symbol();
     }
     let Some(declaration) = declaration else {
-        return json!({"outcome":"missing", "symbol_not_found":{"fqdn":id,"alternatives":[]},"revision":release_revision(id)});
+        let mut answer = json!({"outcome":"missing", "symbol_not_found":{"fqdn":id,"alternatives":[]},"revision":release_revision(id)});
+        if let Some(origin) = release_origin(id) {
+            answer["origin"] = origin;
+        }
+        return answer;
     };
     let hit = collected_hit(fixture, declaration, false);
     let binding = json!({"origin":hit["symbol"]["origin"],"unit":hit["unit"],"range":hit["range"],"line":hit["line"],"signature_indices":[],"type_indices":[],"documentation_indices":[]});
@@ -804,7 +813,7 @@ fn release_history(id: &str) -> Value {
         "edges": [
             {
                 "edge": "changed_in_release",
-                "revision": format!("rift://revision/{manager}/crates.io/{name}@{version}"),
+                "revision": format!("rift://revision/{manager}/{name}@{version}"),
                 "change": "body_changed"
             },
             {"edge": "introduced_in_release", "revision": INTRODUCING_RELEASE}
@@ -935,11 +944,24 @@ fn facet_answer(id: &str, revision: &Value, syntax: &[Value]) -> Value {
             element
         })
         .collect::<Vec<_>>();
-    json!({"fqdn":id,"revision":revision,"declarations":[{
+    let mut answer = json!({"fqdn":id,"revision":revision,"declarations":[{
         "span":span,"kind":root["kind"],
         "source":{"span":span,"text":root["source"]},
         "syntax":syntax
-    }]})
+    }]});
+    if let Some(origin) = release_origin(id) {
+        answer["origin"] = origin;
+    }
+    answer
+}
+
+fn release_origin(id: &str) -> Option<Value> {
+    use rift_protocol::identity::{Registry, SymbolFqdn, SymbolNamespace};
+    let SymbolNamespace::Package { manager, .. } = SymbolFqdn::parse(id).ok()?.namespace() else {
+        return None;
+    };
+    let endpoint = Registry::default_for(&manager)?;
+    Some(json!({"kind":"registry","endpoint":endpoint}))
 }
 
 /// The byte range of the runtime `len` declaration in the embedded standard library stub.

@@ -311,7 +311,7 @@ async fn require_profile_scope(
         hit(&scoped)?
             .id
             .as_str()
-            .starts_with("rift://symbol/local:docs/"),
+            .starts_with("rift://symbol/local:docs/~/"),
         "profile identities retain their owner: {scoped}"
     );
     require_profile_pattern(client).await?;

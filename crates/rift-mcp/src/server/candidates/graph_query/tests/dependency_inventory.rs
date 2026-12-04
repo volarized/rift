@@ -79,7 +79,7 @@ async fn python_inventory_names_dependency_calls_heritage_references_and_types()
         ("has_type", "Client"),
     ] {
         let ids = targets(&server, kind, "engine").await?;
-        let expected = format!("rift://symbol/pypi/greeting/python/greeting/core#{suffix}");
+        let expected = format!("rift://symbol/pypi/greeting/~/python/greeting/core#{suffix}");
         assert!(ids.contains(&expected), "{kind}: {ids:?}");
         assert!(
             ids.iter().all(|id| !id.contains("local/python/greeting")),
@@ -88,7 +88,7 @@ async fn python_inventory_names_dependency_calls_heritage_references_and_types()
     }
     let all = query(
         &server,
-        "SELECT DISTINCT ?target { <rift://symbol/local/python/app#Child> :extends ?target }"
+        "SELECT DISTINCT ?target { <rift://symbol/local/~/python/app#Child> :extends ?target }"
             .to_owned(),
     )
     .await?;
@@ -103,11 +103,11 @@ async fn python_inventory_names_dependency_calls_heritage_references_and_types()
         })
         .collect::<std::collections::BTreeSet<_>>();
     assert!(
-        ids.contains("rift://symbol/pypi/greeting/python/greeting/api#Base"),
+        ids.contains("rift://symbol/pypi/greeting/~/python/greeting/api#Base"),
         "{ids:?}"
     );
     assert!(
-        ids.contains("rift://symbol/pypi/greeting/python/greeting/core#Base"),
+        ids.contains("rift://symbol/pypi/greeting/~/python/greeting/core#Base"),
         "{ids:?}"
     );
     server.engine_pool().await.shutdown().await;
@@ -163,7 +163,7 @@ async fn python_inventory_names_observed_standard_library_targets() -> TestResul
         ("has_type", "list"),
     ] {
         let ids = targets(&server, kind, "engine").await?;
-        let expected = format!("rift://symbol/stdlib/cpython/python/builtins#{name}");
+        let expected = format!("rift://symbol/stdlib/cpython/~/python/builtins#{name}");
         assert!(ids.contains(&expected), "{kind}: {ids:?}");
     }
     server.engine_pool().await.shutdown().await;
@@ -242,16 +242,16 @@ async fn rust_inventory_uses_the_engines_accepted_cache_and_keeps_static_targets
     let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
     let named = targets(&server, "calls", "lsp").await?;
     assert!(
-        named.contains("rift://symbol/cargo/serde_json/rust/serde_json/ser#to_string"),
+        named.contains("rift://symbol/cargo/serde_json/~/rust/serde_json/ser#to_string"),
         "{named:?}"
     );
     assert!(
-        named.contains("rift://symbol/local/rust/fixture#local"),
+        named.contains("rift://symbol/local/~/rust/fixture#local"),
         "{named:?}"
     );
     let spelled = targets(&server, "calls", "static").await?;
     assert!(
-        spelled.contains("rift://symbol/cargo/serde_json/rust/serde_json#to_string"),
+        spelled.contains("rift://symbol/cargo/serde_json/~/rust/serde_json#to_string"),
         "{spelled:?}"
     );
     server.engine_pool().await.shutdown().await;
@@ -335,9 +335,9 @@ async fn inventory_names_engine_targets_at_sites_static_named_externally() -> Te
         "engine targets at statically named sites count as unnamed: {:?}",
         result.warnings
     );
-    let serve = "rift://symbol/local/python/service#serve";
-    let caller = "rift://symbol/local/python/service#caller";
-    let int = "rift://symbol/stdlib/cpython/python/builtins#int";
+    let serve = "rift://symbol/local/~/python/service#serve";
+    let caller = "rift://symbol/local/~/python/service#caller";
+    let int = "rift://symbol/stdlib/cpython/~/python/builtins#int";
     let expected = [(caller, serve), (caller, int), (serve, int)]
         .into_iter()
         .map(|(from, to)| (from.to_owned(), to.to_owned()))
@@ -400,7 +400,7 @@ async fn inventory_analyzes_each_captured_stub_once_per_read() -> TestResult {
     let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
     let ids = targets(&server, "references", "engine").await?;
     for name in ["list", "int", "len", "abs"] {
-        let expected = format!("rift://symbol/stdlib/cpython/python/builtins#{name}");
+        let expected = format!("rift://symbol/stdlib/cpython/~/python/builtins#{name}");
         assert!(ids.contains(&expected), "{name}: {ids:?}");
     }
     assert_eq!(

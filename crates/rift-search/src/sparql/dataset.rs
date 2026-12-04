@@ -5,11 +5,12 @@ use oxrdf::{
     BlankNode, Dataset, Graph, GraphNameRef, Literal, NamedNode, NamedOrBlankNode, Term, Triple,
 };
 use rift_error::{RiftError, errors};
+use rift_protocol::identity::{NAMESPACE_URI_PREFIX, SymbolAddressNamespace, SymbolNamespace};
 use rift_protocol::read::{Language, SourceUnitId, SymbolFqdn, TextRange};
 use sha2::{Digest as _, Sha256};
 
 use super::limits::GraphLimits;
-use super::vocabulary::{VocabularyClass, VocabularyProperty};
+use super::vocabulary::{VocabularyClass, VocabularyProperty as Property};
 
 mod flows;
 mod retrieval;
@@ -198,6 +199,8 @@ pub enum GraphFact<'a> {
         /// The syntax element using it.
         syntax_element: SyntaxAddress<'a>,
     },
+    /// A workspace manifest's declared package namespace.
+    PackageNamespace(&'a SymbolAddressNamespace),
     /// One physical usage, preserving the identity the provider gave this occurrence.
     Occurrence {
         /// The original record key within the selected provider and revision.
@@ -411,8 +414,6 @@ impl GraphDatasetBuilder {
         location: SyntaxLocation<'_>,
         source: Option<&str>,
     ) -> Result<(), RiftError> {
-        use VocabularyProperty as Property;
-
         let mut out = TripleWriter::default();
         let syntax_element = out.syntax_element(SyntaxAddress::Facet {
             symbol: id,
@@ -479,7 +480,6 @@ impl GraphDatasetBuilder {
 impl GraphFact<'_> {
     /// Writes this fact's triples.
     fn write_triples(&self, out: &mut TripleWriter) -> Result<(), RiftError> {
-        use VocabularyProperty as Property;
         match *self {
             Self::Symbol {
                 symbol,
@@ -516,6 +516,7 @@ impl GraphFact<'_> {
                 let revision = out.revision(revision);
                 out.link(&subject, Property::Revision, revision);
             }
+            Self::PackageNamespace(package) => out.package_namespace(package)?,
             Self::SyntaxElement(syntax_element) => syntax_element.write_triples(out)?,
             Self::Relation {
                 source,
@@ -585,7 +586,6 @@ impl GraphFact<'_> {
 impl SyntaxFact<'_> {
     /// Writes the syntax element's triples, its range as a blank node labeled by its syntax element and bytes.
     fn write_triples(&self, out: &mut TripleWriter) -> Result<(), RiftError> {
-        use VocabularyProperty as Property;
         let syntax_element = out.syntax_element(self.address)?;
         out.literal(&syntax_element, Property::Kind, self.kind);
         out.literal(
@@ -608,31 +608,31 @@ impl SyntaxFact<'_> {
 }
 
 impl SymbolRelation {
-    const fn property(self) -> VocabularyProperty {
+    const fn property(self) -> Property {
         match self {
-            Self::Calls => VocabularyProperty::Calls,
-            Self::References => VocabularyProperty::References,
-            Self::Imports => VocabularyProperty::Imports,
-            Self::Aliases => VocabularyProperty::Aliases,
-            Self::Extends => VocabularyProperty::Extends,
-            Self::Implements => VocabularyProperty::Implements,
-            Self::Contains => VocabularyProperty::Contains,
-            Self::Overrides => VocabularyProperty::Overrides,
-            Self::Declares => VocabularyProperty::Declares,
-            Self::Reads => VocabularyProperty::Reads,
-            Self::Writes => VocabularyProperty::Writes,
-            Self::HasType => VocabularyProperty::HasType,
-            Self::RenamedFrom => VocabularyProperty::RenamedFrom,
+            Self::Calls => Property::Calls,
+            Self::References => Property::References,
+            Self::Imports => Property::Imports,
+            Self::Aliases => Property::Aliases,
+            Self::Extends => Property::Extends,
+            Self::Implements => Property::Implements,
+            Self::Contains => Property::Contains,
+            Self::Overrides => Property::Overrides,
+            Self::Declares => Property::Declares,
+            Self::Reads => Property::Reads,
+            Self::Writes => Property::Writes,
+            Self::HasType => Property::HasType,
+            Self::RenamedFrom => Property::RenamedFrom,
         }
     }
 }
 
 impl HistoryEvent {
-    const fn property(self) -> VocabularyProperty {
+    const fn property(self) -> Property {
         match self {
-            Self::Introduced => VocabularyProperty::IntroducedIn,
-            Self::Changed => VocabularyProperty::ChangedIn,
-            Self::Removed => VocabularyProperty::RemovedIn,
+            Self::Introduced => Property::IntroducedIn,
+            Self::Changed => Property::ChangedIn,
+            Self::Removed => Property::RemovedIn,
         }
     }
 }
@@ -658,6 +658,24 @@ impl TripleWriter {
         Ok(self.typed(iri, VocabularyClass::SourceUnit))
     }
 
+    fn package_namespace(&mut self, package: &SymbolAddressNamespace) -> Result<(), RiftError> {
+        if !matches!(package, SymbolNamespace::Package { .. }) {
+            return errors::search::graph_identity_invalid()
+                .identity(package.namespace_iri()?)
+                .expected("rift://namespace/<authority>/<package>")
+                .fail();
+        }
+        let local = self.namespace(&SymbolNamespace::Local)?;
+        let package = self.namespace(package)?;
+        self.link(&local, Property::PackageNamespace, package);
+        Ok(())
+    }
+
+    fn namespace(&mut self, namespace: &SymbolAddressNamespace) -> Result<NamedNode, RiftError> {
+        let iri = identity_iri(&namespace.namespace_iri()?, NAMESPACE_URI_PREFIX)?;
+        Ok(self.typed(iri, VocabularyClass::Namespace))
+    }
+
     fn symbol(&mut self, symbol: &SymbolFqdn) -> Result<NamedNode, RiftError> {
         let iri = identity_iri(symbol.as_str(), SYMBOL_PREFIX)?;
         Ok(self.typed(iri, VocabularyClass::Symbol))
@@ -665,7 +683,6 @@ impl TripleWriter {
 
     /// Writes the syntax element at `address` with its parent facet or source unit and index.
     fn syntax_element(&mut self, address: SyntaxAddress<'_>) -> Result<BlankNode, RiftError> {
-        use VocabularyProperty as Property;
         let (element, index) = match address {
             SyntaxAddress::Facet {
                 symbol,
@@ -697,7 +714,6 @@ impl TripleWriter {
         span: SyntaxLocation<'_>,
         revision: &RevisionIri,
     ) -> Result<BlankNode, RiftError> {
-        use VocabularyProperty as Property;
         let unit = self.unit(span.unit)?;
         let revision = self.revision(revision);
         let label = content_blank_node(&[
@@ -722,7 +738,6 @@ impl TripleWriter {
         unit: &SourceUnitId,
         range: &TextRange,
     ) -> Result<(), RiftError> {
-        use VocabularyProperty as Property;
         let unit = self.unit(unit)?;
         let (start, end) = (range.start.to_string(), range.end.to_string());
         let location = content_blank_node(&[subject.as_str(), unit.as_str(), &start, &end]);
@@ -747,7 +762,7 @@ impl TripleWriter {
     fn link(
         &mut self,
         subject: &(impl Clone + Into<NamedOrBlankNode>),
-        property: VocabularyProperty,
+        property: Property,
         object: impl Into<Term>,
     ) {
         self.0
@@ -758,7 +773,7 @@ impl TripleWriter {
     fn literal(
         &mut self,
         subject: &(impl Clone + Into<NamedOrBlankNode>),
-        property: VocabularyProperty,
+        property: Property,
         value: &str,
     ) {
         self.link(
@@ -770,16 +785,16 @@ impl TripleWriter {
 
     /// Writes `a :coChanges b` and the `rdf:Statement` reifying it with its commit count.
     fn co_change(&mut self, symbol: NamedNode, other: NamedNode, commit_count: u64) {
-        let predicate = VocabularyProperty::CoChanges.iri();
+        let predicate = Property::CoChanges.iri();
         let statement = content_blank_node(&[predicate.as_str(), symbol.as_str(), other.as_str()]);
-        self.link(&symbol, VocabularyProperty::CoChanges, other.clone());
+        self.link(&symbol, Property::CoChanges, other.clone());
         let reified: [(NamedNode, Term); 5] = [
             (rdf::TYPE, rdf::STATEMENT.into()),
             (rdf::SUBJECT, symbol.into()),
             (rdf::PREDICATE, predicate.into()),
             (rdf::OBJECT, other.into()),
             (
-                VocabularyProperty::CommitCount.iri(),
+                Property::CommitCount.iri(),
                 Literal::from(commit_count).into(),
             ),
         ];

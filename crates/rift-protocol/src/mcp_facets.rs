@@ -34,6 +34,9 @@ pub struct SymbolFacets {
     pub pagination: Pagination,
     /// The revision read.
     pub revision: Revision,
+    /// The origin selected for a package release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::identity::ReleaseOrigin>,
     /// Read conditions recorded in the server log.
     #[serde(skip)]
     pub warnings: Vec<ReadWarning>,
@@ -109,6 +112,7 @@ impl From<crate::read::SymbolFacets> for SymbolFacets {
                 .collect(),
             pagination: result.pagination,
             revision: result.revision,
+            origin: result.origin,
             warnings: result.warnings,
         }
     }

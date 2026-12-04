@@ -3,9 +3,9 @@
 use super::*;
 use rift_protocol::read::{EdgeDerivation, EdgeProvider};
 
-const ROOT: &str = "rift://symbol/cargo/beacon/rust/beacon";
-const DEBUG: &str = "rift://symbol/stdlib/rust/rust/std/fmt#Debug";
-const VEC_NEW: &str = "rift://symbol/stdlib/rust/rust/alloc/vec#Vec/new";
+const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
+const DEBUG: &str = "rift://symbol/stdlib/rust/~/rust/std/fmt#Debug";
+const VEC_NEW: &str = "rift://symbol/stdlib/rust/~/rust/alloc/vec#Vec/new";
 const MANIFEST: &str = "[package]\nname='beacon'\nversion='1.0.0'\nedition='2024'\n";
 const SOURCE: &str = "// é\nuse std::fmt::Debug;\nuse untracked::Thing;\n\
     pub mod sibling;\nuse crate::sibling::Local;\n\
@@ -188,7 +188,7 @@ pub fn caller() -> u8 { platform::hint::black_box(1u8) }
 fn package_publishes_stdlib_imports_and_calls_through_rust_extern_crate_aliases() {
     use rift_protocol::read::EdgeKind;
 
-    const RUNTIME: &str = "rift://symbol/stdlib/rust/rust";
+    const RUNTIME: &str = "rift://symbol/stdlib/rust/~/rust";
     for (source, runtime, written_call, target) in [
         (
             RUST_RUNTIME_ALIAS_SOURCE,
@@ -333,7 +333,7 @@ pub mod outer {
     pub mod child { pub fn caller() -> u8 { core::beacon::run() } }
 }
 ";
-    const RUNTIME: &str = "rift://symbol/stdlib/rust/rust/core/hint#spin_loop";
+    const RUNTIME: &str = "rift://symbol/stdlib/rust/~/rust/core/hint#spin_loop";
     let package_target = format!("{ROOT}/beacon#run");
     let shadow_target = format!("{ROOT}/core/beacon#run");
     for (source, caller, target, invocation) in [
@@ -450,7 +450,7 @@ fn disjoint_same_name_extern_bindings_keep_the_ordinary_runtime_call() {
     };
     assert_eq!(
         call.to.as_str(),
-        "rift://symbol/stdlib/rust/rust/core/hint#spin_loop"
+        "rift://symbol/stdlib/rust/~/rust/core/hint#spin_loop"
     );
     let site = call.occurrence.as_ref().expect("physical call range");
     let start = caller_start + CALLER.find("core::").expect("written path");
@@ -704,7 +704,7 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
     assert!(sibling.placement().logical_identity(".").is_none());
     assert!(publication.edges.iter().any(|edge| {
         edge.from.as_str() == format!("{ROOT}/sibling")
-            && edge.to.as_str() == "rift://symbol/stdlib/rust/rust/std/fmt#Write"
+            && edge.to.as_str() == "rift://symbol/stdlib/rust/~/rust/std/fmt#Write"
             && edge.kinds == [EdgeKind::Imports]
             && edge.occurrence.as_ref().is_some_and(|span| {
                 span.unit.0 == sibling.placement().unit().to_string()

@@ -547,8 +547,8 @@ mod tests {
             unit,
             range: super::TextRange { start, end },
         };
-        let target =
-            SymbolFqdn::parse("rift://symbol/local/rust/app#leaf").expect("canonical symbol FQDN");
+        let target = SymbolFqdn::parse("rift://symbol/local/~/rust/app#leaf")
+            .expect("canonical symbol FQDN");
         let record = super::CallCorroboration {
             authored: span(unit.clone(), 0, text.len() as u64),
             callee: super::TextRange { start: 0, end: 4 },
@@ -602,7 +602,7 @@ mod tests {
             ("leaf", super::TraversalDirection::Out, 0),
         ] {
             let seed = super::SymbolFqdn::parse(&format!(
-                "rift://symbol/local/javascript/@file/entry.mjs#{name}"
+                "rift://symbol/local/~/javascript/@file/entry.mjs#{name}"
             ))
             .expect("identity");
             let answer = super::CapturedCalls::read(&reads, &seed, direction)
@@ -627,7 +627,7 @@ mod tests {
         .expect("captured workspace");
         let identity = |name| {
             super::SymbolFqdn::parse(&format!(
-                "rift://symbol/local/javascript/@file/entry.mjs#{name}"
+                "rift://symbol/local/~/javascript/@file/entry.mjs#{name}"
             ))
             .expect("identity")
         };
@@ -673,8 +673,9 @@ mod tests {
             rift_protocol::configuration::HistoryConfiguration::default(),
         )
         .expect("captured workspace");
-        let leaf = super::SymbolFqdn::parse("rift://symbol/local/javascript/@file/entry.mjs#leaf")
-            .expect("identity");
+        let leaf =
+            super::SymbolFqdn::parse("rift://symbol/local/~/javascript/@file/entry.mjs#leaf")
+                .expect("identity");
         let answer = super::CapturedCalls::read(&reads, &leaf, super::TraversalDirection::In)
             .answer()
             .expect("captured edge");
@@ -716,7 +717,7 @@ mod tests {
         .expect("captured workspace");
         let identity = |name| {
             super::SymbolFqdn::parse(&format!(
-                "rift://symbol/local/javascript/@file/entry.mjs#{name}"
+                "rift://symbol/local/~/javascript/@file/entry.mjs#{name}"
             ))
             .expect("canonical identity")
         };
@@ -785,12 +786,12 @@ mod tests {
         let engine = super::GraphCalls {
             local: vec![
                 (
-                    SymbolFqdn::parse("rift://symbol/local/rust/fixture#target")
+                    SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#target")
                         .expect("canonical symbol FQDN"),
                     vec![call.clone(), identifier.clone()],
                 ),
                 (
-                    SymbolFqdn::parse("rift://symbol/local/rust/fixture#nested")
+                    SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#nested")
                         .expect("canonical symbol FQDN"),
                     vec![nested, other],
                 ),
@@ -835,7 +836,7 @@ mod tests {
             rift_protocol::configuration::HistoryConfiguration::default(),
         )
         .expect("captured workspace");
-        let caller = SymbolFqdn::parse("rift://symbol/local/rust/fixture#make")
+        let caller = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#make")
             .expect("canonical symbol FQDN");
         let caller_id = super::SymbolFqdn::parse(caller.as_str()).expect("caller identity");
         let capture = || super::CapturedCalls::read(&reads, &caller_id, TraversalDirection::Out);
@@ -845,9 +846,9 @@ mod tests {
         };
         let authored = authored.to_protocol();
         let occurrence = authored.occurrence.clone().expect("call site");
-        let shape = SymbolFqdn::parse("rift://symbol/local/rust/fixture#Shape/default")
+        let shape = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#Shape/default")
             .expect("canonical symbol FQDN");
-        let other = SymbolFqdn::parse("rift://symbol/local/rust/fixture#Other/default")
+        let other = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#Other/default")
             .expect("canonical symbol FQDN");
         for (targets, complete) in [
             (vec![shape.clone()], true),
@@ -892,9 +893,9 @@ mod tests {
             unit: SourceUnitId("rift://source/project/src/lib.rs".to_owned()),
             range: TextRange { start, end },
         };
-        let static_target = SymbolFqdn::parse("rift://symbol/local/rust/fixture#target")
+        let static_target = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#target")
             .expect("canonical symbol FQDN");
-        let other_target = SymbolFqdn::parse("rift://symbol/local/rust/fixture#other")
+        let other_target = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#other")
             .expect("canonical symbol FQDN");
         let authored = span(20, 31);
         let name = span(20, 24);

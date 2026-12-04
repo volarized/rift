@@ -473,7 +473,7 @@ mod tests {
 
     /// The identity a fact-less declaration anchors, so a reference resolves to a record the
     /// hub ranking cannot assemble.
-    const GHOST_IDENTITY: &str = "rift://symbol/rust/src/lib.rs/ghost";
+    const GHOST_IDENTITY: &str = "rift://declaration/rust/src/lib.rs/ghost";
 
     /// The two units a crossing reference joins: `src/lib.rs` declares `beacon`, and
     /// `src/inner/mod.rs` declares the `helper` it names, so the two fold to different modules.
@@ -700,13 +700,13 @@ mod tests {
             &[
                 (
                     "beacon",
-                    "rift://symbol/rust/src/lib.rs/beacon",
+                    "rift://declaration/rust/src/lib.rs/beacon",
                     "src/lib.rs",
                     (0, 30),
                 ),
                 (
                     "helper",
-                    "rift://symbol/rust/src/inner/mod.rs/helper",
+                    "rift://declaration/rust/src/inner/mod.rs/helper",
                     "src/inner/mod.rs",
                     (0, 20),
                 ),
@@ -721,7 +721,7 @@ mod tests {
         published_graph(
             &[(
                 "holder",
-                "rift://symbol/rust/src/lib.rs/holder",
+                "rift://declaration/rust/src/lib.rs/holder",
                 "src/lib.rs",
                 (0, 40),
             )],
@@ -852,19 +852,19 @@ mod tests {
             &[
                 (
                     "alpha",
-                    "rift://symbol/rust/src/lib.rs/alpha",
+                    "rift://declaration/rust/src/lib.rs/alpha",
                     "src/lib.rs",
                     (0, 10),
                 ),
                 (
                     "beta",
-                    "rift://symbol/rust/src/lib.rs/beta",
+                    "rift://declaration/rust/src/lib.rs/beta",
                     "src/lib.rs",
                     (10, 20),
                 ),
                 (
                     "use_alpha",
-                    "rift://symbol/rust/src/lib.rs/use_alpha",
+                    "rift://declaration/rust/src/lib.rs/use_alpha",
                     "src/lib.rs",
                     (20, 40),
                 ),
@@ -913,7 +913,7 @@ mod tests {
             .map(|index| {
                 (
                     format!("callee_{index:02}"),
-                    format!("rift://symbol/rust/src/lib.rs/callee_{index:02}"),
+                    format!("rift://declaration/rust/src/lib.rs/callee_{index:02}"),
                     format!("call_callee_{index:02}"),
                     (index * 10, index * 10 + 10),
                 )
@@ -1202,13 +1202,13 @@ mod tests {
             &[
                 (
                     "helper",
-                    "rift://symbol/rust/src/lib.rs/helper",
+                    "rift://declaration/rust/src/lib.rs/helper",
                     "src/lib.rs",
                     (0, 20),
                 ),
                 (
                     "beacon",
-                    "rift://symbol/rust/src/lib.rs/beacon",
+                    "rift://declaration/rust/src/lib.rs/beacon",
                     "src/lib.rs",
                     (20, 50),
                 ),
@@ -1234,13 +1234,13 @@ mod tests {
             &[
                 (
                     "beacon",
-                    "rift://symbol/rust/lib.rs/beacon",
+                    "rift://declaration/rust/lib.rs/beacon",
                     "lib.rs",
                     (0, 30),
                 ),
                 (
                     "helper",
-                    "rift://symbol/rust/inner/mod.rs/helper",
+                    "rift://declaration/rust/inner/mod.rs/helper",
                     "inner/mod.rs",
                     (0, 20),
                 ),

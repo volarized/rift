@@ -832,7 +832,7 @@ mod tests {
             1,
             "syntax-beacon",
             "Beacon",
-            Some("rift://symbol/local/rust/app#Beacon"),
+            Some("rift://symbol/local/~/rust/app#Beacon"),
             None,
         );
         let lsp = contribution(
@@ -955,7 +955,7 @@ mod tests {
                 1,
                 symbol,
                 name,
-                Some(&format!("rift://symbol/local/rust/app#{name}")),
+                Some(&format!("rift://symbol/local/~/rust/app#{name}")),
                 None,
             );
             let references = targets
@@ -1099,7 +1099,7 @@ mod tests {
 
     #[test]
     fn distinct_facets_allow_different_declaration_fields_but_one_facet_does_not() {
-        let identity = "rift://symbol/local/rust/app#Beacon";
+        let identity = "rift://symbol/local/~/rust/app#Beacon";
         let primary = contribution("syntax", 1, "declaration", "Beacon", Some(identity), None);
         let selected = primary.facts().expect("primary facts");
         let unit = primary.source().expect("source binding").unit().clone();
@@ -1193,11 +1193,11 @@ mod tests {
     /// leaves out. A type without a definition keeps the order of the keys.
     #[test]
     fn a_definition_gives_the_fields_whatever_its_key_sorts_after() {
-        let task = "rift://symbol/local/rust/app#Task";
-        let size = "rift://symbol/local/rust/app#Task/size";
-        let go = "rift://symbol/local/rust/app#Task/go";
-        let module = "rift://symbol/local/rust/app/inner";
-        let other = "rift://symbol/local/rust/app#Other";
+        let task = "rift://symbol/local/~/rust/app#Task";
+        let size = "rift://symbol/local/~/rust/app#Task/size";
+        let go = "rift://symbol/local/~/rust/app#Task/go";
+        let module = "rift://symbol/local/~/rust/app/inner";
+        let other = "rift://symbol/local/~/rust/app#Other";
         let publication = ProviderPublication::new(
             provider("syntax"),
             ProviderRevision::new(1).expect("revision"),
@@ -1301,7 +1301,7 @@ mod tests {
             .expect("assembled symbol");
         assert_eq!(
             lsp_first.identity().map(SymbolFqdn::as_str),
-            Some("rift://symbol/local/rust/app#Beacon")
+            Some("rift://symbol/local/~/rust/app#Beacon")
         );
         assert_eq!(lsp_first.facts().expect("portable facts").name(), "beacon");
         assert_eq!(
@@ -1460,7 +1460,7 @@ mod tests {
         let graph = graph();
         let record = rift_core::SymbolRecord::new(
             IndexRevision::new(2).expect("index"),
-            Some(SymbolFqdn::parse("rift://symbol/local/rust/fixture#other").expect("identity")),
+            Some(SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#other").expect("identity")),
             rift_core::SymbolResolution::Established,
             vec![graph.records()[0].contributions()[0].clone()],
         )

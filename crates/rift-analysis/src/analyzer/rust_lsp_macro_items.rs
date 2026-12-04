@@ -877,7 +877,7 @@ fn same_source(
     };
     unit.source_complete
         && unit.language.name == "rust"
-        && identity.source_owner() == Some(&publication.namespace)
+        && identity.source_owner() == Some(&publication.namespace.address_namespace())
         && identity.key().as_str() == path.as_str()
         && digest == FileDigest::of(unit.source.as_bytes())
         && file_digest(digest) == unit.content_digest
@@ -890,6 +890,7 @@ struct Definition<'publication> {
     digest: FileDigest,
     identity: SymbolFqdn,
     revision: &'publication Revision,
+    namespace: &'publication SymbolNamespace,
 }
 
 type Definitions<'publication> =
@@ -964,6 +965,7 @@ fn dependency_definitions<'publication>(
         if publication.namespace == primary.namespace
             || local_paths.contains(locator)
             || !matches!(&publication.namespace, SymbolNamespace::Package { manager, .. } if manager == "cargo")
+            || publication.namespace.registry().is_none()
             || !publication.revision.answers_for(&publication.namespace)
             || publication.revision.release_version().is_none()
         {
@@ -1043,6 +1045,7 @@ fn unit_definitions<'publication>(
                 digest,
                 identity,
                 revision: &publication.revision,
+                namespace: &publication.namespace,
             }));
     }
     found
@@ -1060,7 +1063,7 @@ struct Observed<'a> {
     invocation: SourceRange,
     definition: SourceRange,
     definition_unit: &'a PackageSourceUnit,
-    dependency_definition: Option<(&'a Revision, FileDigest)>,
+    dependency_definition: Option<(&'a Revision, &'a SymbolNamespace, FileDigest)>,
     expansion_digest: FileDigest,
     parent: SymbolFqdn,
     symbol: SymbolFqdn,
@@ -1125,7 +1128,7 @@ fn collect_file<'a>(
         let scope = ObservedScope {
             unit,
             owner,
-            dependency: !definition.revision.answers_for(&publication.namespace),
+            dependency: definition.namespace != &publication.namespace,
             definition,
             expansion_digest,
             starts: &starts,
@@ -1473,8 +1476,11 @@ fn collect_names<'a>(
                 invocation: observation.site.invocation,
                 definition: observation.definition.range,
                 definition_unit: definition.unit,
-                dependency_definition: dependency
-                    .then_some((definition.revision, definition.digest)),
+                dependency_definition: dependency.then_some((
+                    definition.revision,
+                    definition.namespace,
+                    definition.digest,
+                )),
                 expansion_digest,
                 parent,
                 symbol,
@@ -1781,9 +1787,10 @@ fn append(
         "definition_unit": row.definition_unit.unit,
         "expansion_digest": row.expansion_digest.as_bytes(),
     });
-    if let Some((revision, digest)) = row.dependency_definition {
+    if let Some((revision, namespace, digest)) = row.dependency_definition {
         provenance["dependency_definition"] = serde_json::json!({
             "revision": revision,
+            "origin": namespace.registry().map(rift_protocol::identity::ReleaseOrigin::from),
             "source_digest": digest.as_bytes(),
         });
     }
@@ -2368,7 +2375,7 @@ pub mod shadow {
                 .iter()
                 .find(|row| row.source == name)
                 .expect("authored macro name");
-            assert!(declaration.unit.as_str().contains("/beacon/src/lib.rs"));
+            assert!(declaration.unit.as_str().contains("/beacon/~/src/lib.rs"));
             let object = accepted
                 .objects
                 .iter()
@@ -2385,7 +2392,7 @@ pub mod shadow {
                 provenance["definition_unit"]
                     .as_str()
                     .expect("definition provenance")
-                    .ends_with(&format!("/{expected_owner}/src/lib.rs"))
+                    .ends_with(&format!("/{expected_owner}/~/src/lib.rs"))
             );
             if name == "Shadowed" {
                 assert!(provenance.get("dependency_definition").is_none());
@@ -2394,6 +2401,7 @@ pub mod shadow {
                     provenance["dependency_definition"],
                     serde_json::json!({
                         "revision": fixture.dependency.revision,
+                        "origin": fixture.dependency.namespace.registry().map(rift_protocol::identity::ReleaseOrigin::from),
                         "source_digest": digest.as_bytes(),
                     })
                 );

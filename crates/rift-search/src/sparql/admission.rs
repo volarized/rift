@@ -3,9 +3,13 @@
 use std::collections::HashSet;
 
 use oxrdf::NamedNode;
+use oxrdf::vocab::rdf;
 use rift_error::{RiftError, errors};
+use rift_protocol::identity::NAMESPACE_URI_PREFIX;
 use spargebra::Query;
-use spargebra::algebra::{AggregateExpression, Expression, OrderExpression, QueryExpression};
+use spargebra::algebra::{
+    AggregateExpression, Expression, OrderExpression, PropertyPathExpression, QueryExpression,
+};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::vocab::sparql;
 
@@ -28,12 +32,18 @@ enum Visit<'a> {
 pub(super) struct Admission {
     pub(super) separators: Vec<String>,
     pub(super) retrieval: Vec<RetrievalSelection>,
-    pub(super) reads_base: bool,
+    pub(super) base: BaseReads,
     pub(super) symbol_only: bool,
     pub(super) history: super::requirements::HistoryRequirements,
     pub(super) named_local: bool,
     pub(super) embedded_patterns: usize,
     pub(super) semantics: Option<SemanticInventory>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct BaseReads {
+    pub(super) any: bool,
+    pub(super) package_namespaces: bool,
 }
 
 /// Refuses what the graph does not serve, renames each `GROUP_CONCAT` to its bounded form,
@@ -58,6 +68,11 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         return refused("a FROM or FROM NAMED clause outside the selected local dataset");
     }
     let describes = matches!(query, Query::Describe(_));
+    let describes_namespace = matches!(query, Query::Describe(describe) if matches!(
+        &describe.pattern,
+        QueryExpression::Extend { expression: Expression::NamedNode(iri), .. }
+            if iri.as_str().starts_with(NAMESPACE_URI_PREFIX)
+    ));
     let mut joined = Joined::default();
     let root = match query {
         Query::Select(select) => &mut select.expression,
@@ -69,7 +84,10 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         Query::Describe(describe) => &mut describe.pattern,
     };
     let mut admission = Admission {
-        reads_base: describes,
+        base: BaseReads {
+            any: describes,
+            package_namespaces: describes_namespace,
+        },
         symbol_only: !describes,
         history: super::requirements::HistoryRequirements {
             supported: !describes,
@@ -223,7 +241,7 @@ fn admit_pattern<'a>(
             return refused("GRAPH inside a retrieval service");
         }
         QueryExpression::Graph { name, .. } if !pending.in_retrieval => {
-            admission.reads_base = true;
+            admission.base.any = true;
             if matches!(name, NamedNodePattern::NamedNode(name) if name.as_str() == super::LOCAL_GRAPH)
             {
                 admission.named_local = true;
@@ -234,7 +252,8 @@ fn admit_pattern<'a>(
             }
         }
         QueryExpression::Path { path, .. } if !pending.in_retrieval => {
-            admission.reads_base = true;
+            admission.base.any = true;
+            admission.base.package_namespaces |= reads_namespace_path(path);
             admission.symbol_only = false;
             admission.history.supported = false;
             admission.semantics = admission.semantics.and_then(|mut requirements| {
@@ -243,7 +262,8 @@ fn admit_pattern<'a>(
             });
         }
         QueryExpression::Bgp { patterns } if !pending.in_retrieval && !patterns.is_empty() => {
-            admission.reads_base = true;
+            admission.base.any = true;
+            admission.base.package_namespaces |= patterns.iter().any(reads_namespace_pattern);
             admission.history.include_patterns(patterns);
             admission.semantics = admission.semantics.and_then(|mut requirements| {
                 requirements.include_patterns(patterns)?;
@@ -279,6 +299,64 @@ fn admit_pattern<'a>(
     }
     push_pattern_children(pattern, pending);
     Ok(())
+}
+
+fn reads_namespace_pattern(pattern: &TriplePattern) -> bool {
+    let namespace = |value: &TermPattern| match value {
+        TermPattern::NamedNode(iri) => iri.as_str().starts_with(NAMESPACE_URI_PREFIX),
+        TermPattern::Literal(_) => false,
+        TermPattern::Variable(_) => true,
+    };
+    let class = match &pattern.object {
+        TermPattern::NamedNode(iri) => {
+            iri.as_str().strip_prefix(super::VOCABULARY_NAMESPACE) == Some("Namespace")
+        }
+        TermPattern::Literal(_) => false,
+        TermPattern::Variable(_) => true,
+    };
+    namespace(&pattern.subject)
+        && match &pattern.predicate {
+            NamedNodePattern::NamedNode(predicate) if predicate.as_ref() == rdf::TYPE => class,
+            NamedNodePattern::NamedNode(predicate) => {
+                package_namespace_predicate(predicate) && namespace(&pattern.object)
+            }
+            NamedNodePattern::Variable(_) => class || namespace(&pattern.object),
+        }
+}
+
+fn package_namespace_predicate(predicate: &NamedNode) -> bool {
+    predicate.as_str().strip_prefix(super::VOCABULARY_NAMESPACE) == Some("packageNamespace")
+}
+
+fn reads_namespace_path(path: &PropertyPathExpression) -> bool {
+    use PropertyPathExpression::{
+        Alt, Inv, Link, Nps, OneOrMorePath, Seq, ZeroOrMorePath, ZeroOrOnePath,
+    };
+
+    let mut pending = vec![path];
+    while let Some(path) = pending.pop() {
+        match path {
+            Link(predicate) => {
+                if predicate.as_ref() == rdf::TYPE || package_namespace_predicate(predicate) {
+                    return true;
+                }
+            }
+            Inv(path) | OneOrMorePath(path) | ZeroOrMorePath(path) | ZeroOrOnePath(path) => {
+                pending.push(path);
+            }
+            Alt(left, right) | Seq(left, right) => pending.extend([left.as_ref(), right.as_ref()]),
+            Nps(predicates) => {
+                if !predicates
+                    .iter()
+                    .any(|predicate| predicate.as_ref() == rdf::TYPE)
+                    || !predicates.iter().any(package_namespace_predicate)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Renames a `GROUP_CONCAT` to the bounded aggregate taking its separator.

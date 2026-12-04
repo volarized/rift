@@ -531,7 +531,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .expect("root object")
             .as_str()
             .to_owned(),
-        "rift://symbol/cargo/beacon/rust/beacon#open"
+        "rift://symbol/cargo/beacon/~/rust/beacon#open"
     );
     assert_eq!(
         object_at(&reused, "src/changed.rs", "close")
@@ -540,11 +540,11 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .expect("module object")
             .as_str()
             .to_owned(),
-        "rift://symbol/cargo/beacon/rust/beacon/changed#close"
+        "rift://symbol/cargo/beacon/~/rust/beacon/changed#close"
     );
     assert_eq!(
         reused.publication().revision.to_string(),
-        "rift://revision/cargo/crates.io/beacon@2.0.0"
+        "rift://revision/cargo/beacon@2.0.0"
     );
     for symbol in &reused.publication().declarations {
         assert!(

@@ -333,8 +333,7 @@ impl<'source> PackageSource<'source> {
         let namespace = unit
             .source_owner()
             .ok_or_else(|| errors::analysis::package_input_origin_invalid().error())?;
-        validate_owner(namespace)?;
-        validate_physical_origin(namespace, origin)?;
+        validate_unit_origin(namespace, origin)?;
         self.physical = Some((unit, origin));
         Ok(self)
     }
@@ -752,7 +751,27 @@ fn validate_physical_origin<'origin>(
     namespace: &SymbolNamespace,
     origin: &'origin ContributionOrigin,
 ) -> Result<&'origin str, RiftError> {
-    let observed = match origin.location() {
+    match observed_origin(origin) {
+        Some((observed, version)) if &observed == namespace => Ok(version),
+        _ => errors::analysis::package_input_origin_invalid().fail(),
+    }
+}
+
+fn validate_unit_origin(
+    namespace: &rift_protocol::identity::SymbolAddressNamespace,
+    origin: &ContributionOrigin,
+) -> Result<(), RiftError> {
+    match observed_origin(origin) {
+        Some((observed, _)) if &observed.address_namespace() == namespace => Ok(()),
+        _ => errors::analysis::package_input_origin_invalid().fail(),
+    }
+}
+
+pub(crate) fn observed_origin(origin: &ContributionOrigin) -> Option<(SymbolNamespace, &str)> {
+    if origin.source_kind() == SourceKind::Synthetic {
+        return None;
+    }
+    match origin.location() {
         Some(SourceLocation::Dependency { package }) => package
             .namespace()
             .ok()
@@ -764,14 +783,6 @@ fn validate_physical_origin<'origin>(
             .ok()
             .map(|observed| (observed, runtime.version.as_str())),
         _ => None,
-    };
-    match observed {
-        Some((observed, version))
-            if &observed == namespace && origin.source_kind() != SourceKind::Synthetic =>
-        {
-            Ok(version)
-        }
-        _ => errors::analysis::package_input_origin_invalid().fail(),
     }
 }
 
@@ -849,7 +860,7 @@ fn released_source_unit(
         Some((unit, physical_origin)) => {
             match unit.source_owner() {
                 Some(physical_owner) => {
-                    validate_physical_origin(physical_owner, physical_origin)?;
+                    validate_unit_origin(physical_owner, physical_origin)?;
                 }
                 None => validate_captured_origin(unit, physical_origin)?,
             }
@@ -1474,17 +1485,21 @@ mod tests {
         let long_files = [PackageSource::new(&long_path, "source")];
         let long_origin = origin(&long_package);
         let long_owner = long_package.namespace().expect("bounded package namespace");
-        let error = ExactPackageInput::new(
+        ExactPackageInput::new(
             &long_owner,
             &language,
             &long_origin,
             &long_files,
             ExactPackageLimits::new(1, 64),
         )
-        .expect_err("combined package and path exceed source path bound");
-        assert_eq!(
-            error.slug().as_str(),
-            "rift.analysis.package_input_identity_invalid"
-        );
+        .expect("registry selection is independent of the source address length");
+
+        let encoded_path = "é".repeat(1_000);
+        let error = rift_protocol::identity::released_source_identity(
+            &long_owner.address_namespace(),
+            &encoded_path,
+        )
+        .expect_err("the package name and percent-encoded path exceed the source address bound");
+        assert_eq!(error.slug().as_str(), "rift.core.source_unit_id_too_long");
     }
 }

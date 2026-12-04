@@ -7,7 +7,7 @@ use rift_protocol::read::EdgeKind;
 fn accesses(sources: &[(&str, &str)]) -> (Vec<String>, StaticResolution) {
     let result = resolution("python", sources, &[], WORK_MAX);
     assert!(!result.exhausted);
-    let prefix = "rift://symbol/local/python/";
+    let prefix = "rift://symbol/local/~/python/";
     let short = |identity: &str| identity.trim_start_matches(prefix).to_owned();
     let source = sources[0].1;
     let mut found = result

@@ -756,7 +756,7 @@ mod tests {
                 {
                     "hit": {
                         "target": "symbol",
-                        "symbol": { "fqdn": "rift://symbol/rust/src/a.rs/a", "name": "a" }
+                        "symbol": { "fqdn": "rift://symbol/local/~/rust/@file/src/a.rs#a", "name": "a" }
                     },
                     "score": 2.0,
                     "matched_by": ["name", "documentation"],
@@ -783,7 +783,7 @@ mod tests {
                 {
                     "hit": {
                         "target": "symbol",
-                        "symbol": { "fqdn": "rift://symbol/rust/src/d.rs/d", "name": "d" }
+                        "symbol": { "fqdn": "rift://symbol/local/~/rust/@file/src/d.rs#d", "name": "d" }
                     },
                     "score": 1.5,
                     "matched_by": ["edge", "name"],
@@ -795,8 +795,8 @@ mod tests {
                         {
                             "direction": "out",
                             "edge": {
-                                "from": "rift://symbol/rust/src/m.rs/main",
-                                "to": "rift://symbol/rust/src/b.rs/b",
+                                "from": "rift://symbol/local/~/rust/@file/src/m.rs#main",
+                                "to": "rift://symbol/local/~/rust/@file/src/b.rs#b",
                                 "kinds": ["calls"],
                                 "providers": ["static"], "derivation": "resolution"
                             }
@@ -804,8 +804,8 @@ mod tests {
                         {
                             "direction": "out",
                             "edge": {
-                                "from": "rift://symbol/rust/src/b.rs/b",
-                                "to": "rift://symbol/rust/src/d.rs/d",
+                                "from": "rift://symbol/local/~/rust/@file/src/b.rs#b",
+                                "to": "rift://symbol/local/~/rust/@file/src/d.rs#d",
                                 "kinds": ["calls", "has_type"],
                                 "providers": ["static"], "derivation": "heuristic"
                             }
@@ -822,7 +822,7 @@ mod tests {
 3 results | page 2/3
 \t[1] pub fn a()
 \t\tsrc/a.rs:10 | name, documentation | score 2
-\t\trift://symbol/rust/src/a.rs/a
+\t\trift://symbol/local/~/rust/@file/src/a.rs#a
 
 \t\tpub fn a() {
 \t\t    1
@@ -838,15 +838,15 @@ mod tests {
 \t\t\tb.rs
 \t\t\t...
 
-\tat rift://symbol/rust/src/m.rs/main
+\tat rift://symbol/local/~/rust/@file/src/m.rs#main
 
 \t\t↳ calls (providers: static)
-\t\t\tat rift://symbol/rust/src/b.rs/b
+\t\t\tat rift://symbol/local/~/rust/@file/src/b.rs#b
 
 \t\t\t↳ probably calls, has type (providers: static)
 \t\t\t\tpub fn d()
 \t\t\t\tin src/d.rs:30 | name | score 1.5
-\t\t\t\tat rift://symbol/rust/src/d.rs/d
+\t\t\t\tat rift://symbol/local/~/rust/@file/src/d.rs#d
 
 \t\t\t\tpub fn d() {
 \t\t\t\t    2
@@ -857,13 +857,13 @@ mod tests {
     fn symbol_answer() -> Value {
         json!({
             "hits": [{
-                "symbol": { "fqdn": "rift://symbol/rust/src/a.rs/a", "name": "a" },
+                "symbol": { "fqdn": "rift://symbol/local/~/rust/@file/src/a.rs#a", "name": "a" },
                 "path": "src/a.rs",
                 "range": { "start": 0, "end": 12 },
                 "line": 3,
                 "source": "pub fn a() {}",
                 "history": {
-                    "symbol": "rift://symbol/rust/src/a.rs/a",
+                    "symbol": "rift://symbol/local/~/rust/@file/src/a.rs#a",
                     "complete": false,
                     "edges": [
                         {
@@ -888,7 +888,7 @@ mod tests {
                         },
                         {
                             "edge": "co_changes",
-                            "symbol": "rift://symbol/rust/src/b.rs/b",
+                            "symbol": "rift://symbol/local/~/rust/@file/src/b.rs#b",
                             "commits": 2
                         }
                     ]
@@ -903,13 +903,13 @@ mod tests {
 1 result
 \tpub fn a()
 \tsrc/a.rs:3
-\trift://symbol/rust/src/a.rs/a
+\trift://symbol/local/~/rust/@file/src/a.rs#a
 
 \thistory (incomplete):
 \t\t2026-08-21 | 1f2080e5 | changed in | signature changed | Alice <alice@example.com>
 \t\t\tReturn an error
 \t\t2026-08-17 | 2b000000 | introduced in | Alice <alice@example.com>
-\t\tco changes | rift://symbol/rust/src/b.rs/b | 2 commits
+\t\tco changes | rift://symbol/local/~/rust/@file/src/b.rs#b | 2 commits
 
 \tpub fn a() {}
 ";
@@ -1016,8 +1016,8 @@ mod tests {
     #[test]
     fn an_item_line_at_a_wrong_indent_is_refused() -> Result<(), String> {
         search_refusal(
-            "\t\trift://symbol/rust/src/a.rs/a\n",
-            "\trift://symbol/rust/src/a.rs/a\n",
+            "\t\trift://symbol/local/~/rust/@file/src/a.rs#a\n",
+            "\trift://symbol/local/~/rust/@file/src/a.rs#a\n",
             "$.results[0]",
         )?;
         search_refusal("\t\tb.rs\n", "\tb.rs\n", "$.results[1]")?;
@@ -1059,11 +1059,15 @@ mod tests {
     #[test]
     fn a_missing_symbol_fqdn_is_refused() -> Result<(), String> {
         search_refusal(
-            "\t\trift://symbol/rust/src/a.rs/a\n",
+            "\t\trift://symbol/local/~/rust/@file/src/a.rs#a\n",
             "",
             "$.results[0].hit",
         )?;
-        let text = edited(SYMBOL_TEXT, "\trift://symbol/rust/src/a.rs/a\n", "")?;
+        let text = edited(
+            SYMBOL_TEXT,
+            "\trift://symbol/local/~/rust/@file/src/a.rs#a\n",
+            "",
+        )?;
         let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("$.hits[0].symbol.fqdn"), "{failure}");
         Ok(())
@@ -1087,7 +1091,7 @@ mod tests {
 
     /// The identity of the symbol `name`.
     fn id_of(name: &str) -> String {
-        format!("rift://symbol/rust/src/{name}.rs/{name}")
+        format!("rift://symbol/local/~/rust/@file/src/{name}.rs#{name}")
     }
 
     /// A hop over the edge `from` to `to`, followed in `direction`.
@@ -1190,36 +1194,36 @@ mod tests {
 
 \tpub fn load_config()
 \tin src/load_config.rs:10 | name
-\tat rift://symbol/rust/src/load_config.rs/load_config
+\tat rift://symbol/local/~/rust/@file/src/load_config.rs#load_config
 
 \t\t↳ referenced (providers: static)
 \t\t\tby fn run()
 \t\t\tin src/run.rs:20
-\t\t\tat rift://symbol/rust/src/run.rs/run
+\t\t\tat rift://symbol/local/~/rust/@file/src/run.rs#run
 
 \t\t\t↳ called (providers: static)
 \t\t\t\tby fn main()
 \t\t\t\tin src/main.rs:9 | name | score 0.5
-\t\t\t\tat rift://symbol/rust/src/main.rs/main
+\t\t\t\tat rift://symbol/local/~/rust/@file/src/main.rs#main
 
 \t\t↳ called (providers: static)
 \t\t\tby fn reload_config()
 \t\t\tin src/reload_config.rs:41
-\t\t\tat rift://symbol/rust/src/reload_config.rs/reload_config
+\t\t\tat rift://symbol/local/~/rust/@file/src/reload_config.rs#reload_config
 
-\tat rift://symbol/rust/src/serve.rs/serve
+\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve
 
 \t\t↳ calls (providers: static)
-\t\t\tat rift://symbol/rust/src/handler.rs/handler
+\t\t\tat rift://symbol/local/~/rust/@file/src/handler.rs#handler
 
 \t\t\t↳ probably calls, reads (providers: static)
 \t\t\t\tfn parse()
 \t\t\t\tin src/parse.rs:4
-\t\t\t\tat rift://symbol/rust/src/parse.rs/parse
+\t\t\t\tat rift://symbol/local/~/rust/@file/src/parse.rs#parse
 ";
 
     /// The block of the symbol `reload_config` of [`WALK_TEXT`], with the blank line before it.
-    const RELOAD_BLOCK: &str = "\n\t\t↳ called (providers: static)\n\t\t\tby fn reload_config()\n\t\t\tin src/reload_config.rs:41\n\t\t\tat rift://symbol/rust/src/reload_config.rs/reload_config\n";
+    const RELOAD_BLOCK: &str = "\n\t\t↳ called (providers: static)\n\t\t\tby fn reload_config()\n\t\t\tin src/reload_config.rs:41\n\t\t\tat rift://symbol/local/~/rust/@file/src/reload_config.rs#reload_config\n";
 
     /// Asserts the failure of the walk text edited by `from` to `to` names `path`.
     fn walk_refusal(from: &str, to: &str, path: &str) -> Result<(), String> {
@@ -1359,13 +1363,13 @@ mod tests {
     #[test]
     fn the_identity_line_of_a_symbol_starts_with_at() -> Result<(), String> {
         walk_refusal(
-            "\t\t\tat rift://symbol/rust/src/run.rs/run\n",
-            "\t\t\trift://symbol/rust/src/run.rs/run\n",
+            "\t\t\tat rift://symbol/local/~/rust/@file/src/run.rs#run\n",
+            "\t\t\trift://symbol/local/~/rust/@file/src/run.rs#run\n",
             "$.results[2].traversal_path[0]",
         )?;
         walk_refusal(
-            "\t\t\tat rift://symbol/rust/src/handler.rs/handler\n",
-            "\t\t\trift://symbol/rust/src/handler.rs/handler\n",
+            "\t\t\tat rift://symbol/local/~/rust/@file/src/handler.rs#handler\n",
+            "\t\t\trift://symbol/local/~/rust/@file/src/handler.rs#handler\n",
             "$.results[5].traversal_path[0]",
         )
     }
@@ -1379,13 +1383,13 @@ mod tests {
             "$.results[1]",
         )?;
         walk_refusal(
-            "\tat rift://symbol/rust/src/load_config.rs/load_config\n",
-            "\trift://symbol/rust/src/load_config.rs/load_config\n",
+            "\tat rift://symbol/local/~/rust/@file/src/load_config.rs#load_config\n",
+            "\trift://symbol/local/~/rust/@file/src/load_config.rs#load_config\n",
             "$.results[2].traversal_path[0]",
         )?;
         walk_refusal(
-            "\tat rift://symbol/rust/src/serve.rs/serve\n",
-            "\trift://symbol/rust/src/serve.rs/serve\n",
+            "\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve\n",
+            "\trift://symbol/local/~/rust/@file/src/serve.rs#serve\n",
             "$.results[5].traversal_path[0]",
         )
     }
@@ -1400,15 +1404,15 @@ mod tests {
         let text = edited(
             WALK_TEXT,
             "6 results\n\tREADME.md:3 | content\n\tReadme line\n",
-            "7 results\n\t[1] README.md:3 | content\n\t\tReadme line\n\t[2] fn lone()\n\t\tsrc/lone.rs:7 | name\n\t\trift://symbol/rust/src/lone.rs/lone\n",
+            "7 results\n\t[1] README.md:3 | content\n\t\tReadme line\n\t[2] fn lone()\n\t\tsrc/lone.rs:7 | name\n\t\trift://symbol/local/~/rust/@file/src/lone.rs#lone\n",
         )?;
         assert_eq!(text_states(Tool::Search, &text, &answer), Ok(()));
         let worded = edited(&text, "\t\tsrc/lone.rs:7", "\t\tin src/lone.rs:7")?;
         assert!(text_states(Tool::Search, &worded, &answer).is_err());
         let at = edited(
             &text,
-            "\t\trift://symbol/rust/src/lone.rs/lone",
-            "\t\tat rift://symbol/rust/src/lone.rs/lone",
+            "\t\trift://symbol/local/~/rust/@file/src/lone.rs#lone",
+            "\t\tat rift://symbol/local/~/rust/@file/src/lone.rs#lone",
         )?;
         assert!(text_states(Tool::Search, &at, &answer).is_err());
         Ok(())
@@ -1432,8 +1436,8 @@ mod tests {
             "$.results[4]",
         )?;
         walk_refusal(
-            "\tat rift://symbol/rust/src/serve.rs/serve",
-            "\t\tat rift://symbol/rust/src/serve.rs/serve",
+            "\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve",
+            "\t\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve",
             "$.results[5].traversal_path[0]",
         )?;
         walk_refusal(
@@ -1447,17 +1451,17 @@ mod tests {
     fn a_missing_symbol_is_refused() -> Result<(), String> {
         walk_refusal(RELOAD_BLOCK, "", "$.results[4].traversal_path[0]")?;
         walk_refusal(
-            "\n\t\t↳ calls (providers: static)\n\t\t\tat rift://symbol/rust/src/handler.rs/handler\n",
+            "\n\t\t↳ calls (providers: static)\n\t\t\tat rift://symbol/local/~/rust/@file/src/handler.rs#handler\n",
             "",
             "$.results[5].traversal_path[0]",
         )?;
         walk_refusal(
-            "\tat rift://symbol/rust/src/serve.rs/serve\n\n",
+            "\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve\n\n",
             "",
             "$.results[5].traversal_path[0]",
         )?;
         walk_refusal(
-            "\n\t\t\t↳ called (providers: static)\n\t\t\t\tby fn main()\n\t\t\t\tin src/main.rs:9 | name | score 0.5\n\t\t\t\tat rift://symbol/rust/src/main.rs/main\n",
+            "\n\t\t\t↳ called (providers: static)\n\t\t\t\tby fn main()\n\t\t\t\tin src/main.rs:9 | name | score 0.5\n\t\t\t\tat rift://symbol/local/~/rust/@file/src/main.rs#main\n",
             "",
             "$.results[3].traversal_path[1]",
         )
@@ -1489,8 +1493,8 @@ mod tests {
             "$.results[4].traversal_path[0]",
         )?;
         walk_refusal(
-            "\n\n\tat rift://symbol/rust/src/serve.rs/serve",
-            "\n\tat rift://symbol/rust/src/serve.rs/serve",
+            "\n\n\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve",
+            "\n\tat rift://symbol/local/~/rust/@file/src/serve.rs#serve",
             "$.results[5].traversal_path[0]",
         )?;
         walk_refusal(
@@ -1524,7 +1528,7 @@ mod tests {
         let text = edited(
             WALK_TEXT,
             "6 results\n\tREADME.md:3 | content\n\tReadme line\n",
-            "7 results\n\t[1] README.md:3 | content\n\t\tReadme line\n\t[2] fn lone()\n\t\tsrc/lone.rs:7 | name\n\t\trift://symbol/rust/src/lone.rs/lone\n",
+            "7 results\n\t[1] README.md:3 | content\n\t\tReadme line\n\t[2] fn lone()\n\t\tsrc/lone.rs:7 | name\n\t\trift://symbol/local/~/rust/@file/src/lone.rs#lone\n",
         )?;
         assert_eq!(text_states(Tool::Search, &text, &answer), Ok(()));
         let unmarked = edited(&text, "\t[2] fn lone()", "\tfn lone()")?;
@@ -1547,22 +1551,22 @@ mod tests {
         let answer = page_of(&[reach(1), reach(2)]);
         let text = "\
 2 results
-\tat rift://symbol/rust/src/root.rs/root
+\tat rift://symbol/local/~/rust/@file/src/root.rs#root
 
 \t\t↳ called (providers: static)
 \t\t\tby fn x()
 \t\t\tin src/x.rs:1
-\t\t\tat rift://symbol/rust/src/x.rs/x
+\t\t\tat rift://symbol/local/~/rust/@file/src/x.rs#x
 
 \t\t↳ called (providers: static)
 \t\t\tby fn x()
 \t\t\tin src/x.rs:2
-\t\t\tat rift://symbol/rust/src/x.rs/x
+\t\t\tat rift://symbol/local/~/rust/@file/src/x.rs#x
 ";
         assert_eq!(text_states(Tool::Search, text, &answer), Ok(()));
         let one = edited(
             text,
-            "\n\t\t↳ called (providers: static)\n\t\t\tby fn x()\n\t\t\tin src/x.rs:2\n\t\t\tat rift://symbol/rust/src/x.rs/x\n",
+            "\n\t\t↳ called (providers: static)\n\t\t\tby fn x()\n\t\t\tin src/x.rs:2\n\t\t\tat rift://symbol/local/~/rust/@file/src/x.rs#x\n",
             "",
         )?;
         assert!(text_states(Tool::Search, &one, &answer).is_err());
@@ -1592,7 +1596,7 @@ mod tests {
             "$.results[2]",
         )?;
         walk_refusal(
-            "\t\t\tat rift://symbol/rust/src/run.rs/run\n",
+            "\t\t\tat rift://symbol/local/~/rust/@file/src/run.rs#run\n",
             "",
             "$.results[2].traversal_path[0]",
         )
@@ -1601,13 +1605,13 @@ mod tests {
     #[test]
     fn a_symbol_without_a_hit_writes_its_identity_alone() -> Result<(), String> {
         walk_refusal(
-            "handler.rs/handler\n",
-            "handler.rs/handler\n\t\t\tsrc/x.rs:1\n",
+            "handler.rs#handler\n",
+            "handler.rs#handler\n\t\t\tsrc/x.rs:1\n",
             "$.results[5].traversal_path[0]",
         )?;
         walk_refusal(
-            "\t\t\tat rift://symbol/rust/src/handler.rs/handler",
-            "\t\t\tat rift://symbol/rust/src/other.rs/other",
+            "\t\t\tat rift://symbol/local/~/rust/@file/src/handler.rs#handler",
+            "\t\t\tat rift://symbol/local/~/rust/@file/src/other.rs#other",
             "$.results[5].traversal_path[0]",
         )
     }
@@ -1619,11 +1623,11 @@ mod tests {
         answer["results"][5]["source"] = json!("fn parse() {\n    1\n}");
         let text = edited(
             WALK_TEXT,
-            "parse.rs/parse\n",
-            "parse.rs/parse\n\n\t\t\t\tfn parse() {\n\t\t\t\t    1\n\t\t\t\t}\n",
+            "parse.rs#parse\n",
+            "parse.rs#parse\n\n\t\t\t\tfn parse() {\n\t\t\t\t    1\n\t\t\t\t}\n",
         )?;
         assert_eq!(text_states(Tool::Search, &text, &answer), Ok(()));
-        let joined = edited(&text, "parse.rs/parse\n\n", "parse.rs/parse\n")?;
+        let joined = edited(&text, "parse.rs#parse\n\n", "parse.rs#parse\n")?;
         let failure = refused(Tool::Search, &joined, &answer)?;
         assert!(failure.contains("$.results[5].source"), "{failure}");
         let shallow = edited(&text, "\t\t\t\tfn parse() {", "\t\t\tfn parse() {")?;
@@ -1640,8 +1644,8 @@ mod tests {
         let mut answer = walk_answer();
         answer["results"][5]["source"] = json!("  a\n\n\tb");
         let text = WALK_TEXT.replace(
-            "parse.rs/parse\n",
-            "parse.rs/parse\n\n\t\t\t\t  a\n\n\t\t\t\t\tb\n",
+            "parse.rs#parse\n",
+            "parse.rs#parse\n\n\t\t\t\t  a\n\n\t\t\t\t\tb\n",
         );
         assert_eq!(text_states(Tool::Search, &text, &answer), Ok(()));
         let reindented = text.replace("\t\t\t\t  a", "\t\t\t\t\t\ta");
@@ -1662,7 +1666,7 @@ mod tests {
             text_states(Tool::Search, "1 result\n\ta.rs:2 | content\n", &answer),
             Ok(())
         );
-        let tree = "1 result\n\trift://symbol/rust/src/a.rs/a\n";
+        let tree = "1 result\n\trift://symbol/local/~/rust/@file/src/a.rs#a\n";
         assert!(text_states(Tool::Search, tree, &answer).is_err());
     }
 
@@ -1677,7 +1681,7 @@ mod tests {
     fn the_tree_of_the_search_text_is_checked_through_its_hops() -> Result<(), String> {
         let path = "$.results[2].traversal_path";
         search_refusal(
-            "\t\t↳ calls (providers: static)\n\t\t\tat rift://symbol/rust/src/b.rs/b\n\n",
+            "\t\t↳ calls (providers: static)\n\t\t\tat rift://symbol/local/~/rust/@file/src/b.rs#b\n\n",
             "",
             &format!("{path}[0]"),
         )?;
@@ -1692,8 +1696,8 @@ mod tests {
             &format!("{path}[1]"),
         )?;
         search_refusal(
-            "\tat rift://symbol/rust/src/m.rs/main\n",
-            "\tat rift://symbol/rust/src/n.rs/n\n",
+            "\tat rift://symbol/local/~/rust/@file/src/m.rs#main\n",
+            "\tat rift://symbol/local/~/rust/@file/src/n.rs#n\n",
             &format!("{path}[0]"),
         )?;
         search_refusal(
@@ -1731,7 +1735,7 @@ mod tests {
             )]);
             let word = if by { "by " } else { "" };
             let text = format!(
-                "1 result\n\tat rift://symbol/rust/src/x.rs/x\n\n\t\t↳ {words} (providers: static)\n\t\t\t{word}fn x()\n\t\t\tin src/x.rs:1\n\t\t\tat rift://symbol/rust/src/x.rs/x\n"
+                "1 result\n\tat rift://symbol/local/~/rust/@file/src/x.rs#x\n\n\t\t↳ {words} (providers: static)\n\t\t\t{word}fn x()\n\t\t\tin src/x.rs:1\n\t\t\tat rift://symbol/local/~/rust/@file/src/x.rs#x\n"
             );
             assert_eq!(text_states(Tool::Search, &text, &answer), Ok(()), "{kind}");
             let wrong = text.replace(words, "touches");
@@ -1752,12 +1756,12 @@ mod tests {
                 vec![hop("in", ("x", "root"), kinds, "resolution")],
             )])
         };
-        let all = "1 result\n\tat rift://symbol/rust/src/root.rs/root\n\n\t\t↳ called, referenced (providers: static)\n\t\t\tby fn x()\n\t\t\tin src/x.rs:1\n\t\t\tat rift://symbol/rust/src/x.rs/x\n";
+        let all = "1 result\n\tat rift://symbol/local/~/rust/@file/src/root.rs#root\n\n\t\t↳ called, referenced (providers: static)\n\t\t\tby fn x()\n\t\t\tin src/x.rs:1\n\t\t\tat rift://symbol/local/~/rust/@file/src/x.rs#x\n";
         assert_eq!(
             text_states(Tool::Search, all, &hit(&["calls", "references"])),
             Ok(())
         );
-        let one = "1 result\n\tat rift://symbol/rust/src/root.rs/root\n\n\t\t↳ called by, type of (providers: static)\n\t\t\tfn x()\n\t\t\tin src/x.rs:1\n\t\t\tat rift://symbol/rust/src/x.rs/x\n";
+        let one = "1 result\n\tat rift://symbol/local/~/rust/@file/src/root.rs#root\n\n\t\t↳ called by, type of (providers: static)\n\t\t\tfn x()\n\t\t\tin src/x.rs:1\n\t\t\tat rift://symbol/local/~/rust/@file/src/x.rs#x\n";
         assert_eq!(
             text_states(Tool::Search, one, &hit(&["calls", "has_type"])),
             Ok(())
@@ -1787,10 +1791,10 @@ mod tests {
         let text = edited(SYMBOL_TEXT, "\tpub fn a() {}\n", "\t\tpub fn a() {}\n")?;
         let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("$.hits[0].source"), "{failure}");
-        let trailing = format!("{SYMBOL_TEXT}\trift://symbol/rust/src/a.rs/a\n");
+        let trailing = format!("{SYMBOL_TEXT}\trift://symbol/local/~/rust/@file/src/a.rs#a\n");
         let failure = refused(Tool::SymbolLookup, &trailing, &symbol_answer())?;
         assert!(failure.contains("must end with the source"), "{failure}");
-        let after = format!("{SYMBOL_TEXT}rift://symbol/rust/src/a.rs/a\n");
+        let after = format!("{SYMBOL_TEXT}rift://symbol/local/~/rust/@file/src/a.rs#a\n");
         let failure = refused(Tool::SymbolLookup, &after, &symbol_answer())?;
         assert!(failure.contains("$.layout"), "{failure}");
         Ok(())
@@ -1860,7 +1864,7 @@ mod tests {
         assert!(failure.contains("edges[1].edge"), "{failure}");
         let text = edited(
             SYMBOL_TEXT,
-            "\t\tco changes | rift://symbol/rust/src/b.rs/b | 2 commits\n",
+            "\t\tco changes | rift://symbol/local/~/rust/@file/src/b.rs#b | 2 commits\n",
             "",
         )?;
         let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
@@ -1891,7 +1895,7 @@ mod tests {
                             "block": {
                                 "source": { "source": { "kind": "project", "path": "docs/g.md" } },
                                 "line": 7,
-                                "symbol": "rift://symbol/rust/a.rs/a"
+                                "symbol": "rift://symbol/local/~/rust/@file/a.rs#a"
                             }
                         }
                     },
@@ -1906,7 +1910,7 @@ mod tests {
 2 results
 \t[1] Guide
 \t\tdocs/g.md:7 | documentation
-\t\trift://symbol/rust/a.rs/a
+\t\trift://symbol/local/~/rust/@file/a.rs#a
 \t\t# Guide
 \t[2] rift://source/p/a.rs
 ";

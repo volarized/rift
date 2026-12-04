@@ -9,10 +9,10 @@ const REVISION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef01234567
 #[test]
 fn test_released_source_owner_and_path_round_trip() {
     for value in [
-        "rift://source/cargo/crates.io/example/src/lib.rs",
-        "rift://source/npm/npmjs.org/@types/node/fs.d.ts",
-        "rift://source/npm/registry.example:8443%2Fteam%2Fapi/example/src/file%7E2.ts",
-        "rift://source/stdlib/cpython/Lib/sys.py",
+        "rift://source/cargo/example/~/src/lib.rs",
+        "rift://source/npm/@types/node/~/fs.d.ts",
+        "rift://source/npm/example/~/src/file~2.ts",
+        "rift://source/stdlib/cpython/~/Lib/sys.py",
     ] {
         let (owner, path) =
             super::parse_released_source_identity(value).expect("canonical source owner");
@@ -22,13 +22,14 @@ fn test_released_source_owner_and_path_round_trip() {
         );
     }
     for invalid in [
-        "rift://source/cargo/crates.io/example@1.0.0/src/lib.rs",
-        "rift://source/stdlib/cpython@3.12.9/Lib/sys.py",
+        "rift://source/cargo/example@1.0.0/~/src/lib.rs",
+        "rift://source/stdlib/cpython@3.12.9/~/Lib/sys.py",
         "rift://source/stdlib/cpython",
-        "rift://source/cargo/crates.io/example/../lib.rs",
-        "rift://source/cargo/crates.io/example/%2Flib.rs",
-        "rift://source/cargo/crates.io/example/%6Cib.rs",
-        "rift://source/cargo/crates.io/example/lib.rs?rev=x",
+        "rift://source/cargo/crates.io/example/src/lib.rs",
+        "rift://source/cargo/example/~/../lib.rs",
+        "rift://source/cargo/example/~/%2Flib.rs",
+        "rift://source/cargo/example/~/%6Cib.rs",
+        "rift://source/cargo/example/~/lib.rs?rev=x",
         "rift://source/local/rust/lib.rs",
     ] {
         assert!(
@@ -54,16 +55,10 @@ fn test_source_unit_boundary_keeps_resolvers_paths_and_released_owners_distinct(
         ),
         ("rift://source/project/src/caf%C3%A9%20file.rs", false),
         ("rift://source/project/src/cafe%CC%81.rs", false),
-        ("rift://source/cargo/crates.io/demo/src/lib.rs", true),
-        (
-            "rift://source/npm/registry.example:8443%2Fnpm/@types/node/fs%7E2.d.ts",
-            true,
-        ),
-        ("rift://source/stdlib/cpython/Lib/sys.py", true),
-        (
-            "rift://source/pypi/pypi.org/demo/notebook.ipynb/cell:2",
-            true,
-        ),
+        ("rift://source/cargo/demo/~/src/lib.rs", true),
+        ("rift://source/npm/@types/node/~/fs~2.d.ts", true),
+        ("rift://source/stdlib/cpython/~/Lib/sys.py", true),
+        ("rift://source/pypi/demo/~/notebook.ipynb/cell:2", true),
     ] {
         let (owner, _) = super::parse_source_unit_identity(value).expect("canonical source unit");
         assert_eq!(owner.is_some(), released, "{value}");
@@ -89,9 +84,9 @@ fn test_source_unit_boundary_keeps_resolvers_paths_and_released_owners_distinct(
         "rift://source/project/C:/file.rs",
         "rift://source/project/src%5Clib.rs",
         "rift://source/Project/file.rs",
-        "rift://source/cargo/crates.io/demo@1.0.0/lib.rs",
-        "rift://source/stdlib/cpython@3.12.9/Lib/sys.py",
-        "rift://source/npm/npmjs.org/demo/file~2.ts",
+        "rift://source/cargo/demo@1.0.0/~/lib.rs",
+        "rift://source/stdlib/cpython@3.12.9/~/Lib/sys.py",
+        "rift://source/npm/demo/~/file%7E2.ts",
     ] {
         assert!(SourceUnitId::parse(value).is_err(), "{value}");
         assert!(
@@ -99,7 +94,7 @@ fn test_source_unit_boundary_keeps_resolvers_paths_and_released_owners_distinct(
             "{value}"
         );
     }
-    let custom = SymbolNamespace::Package {
+    let custom: SymbolNamespace = SymbolNamespace::Package {
         manager: "custom".into(),
         registry: "registry.example".into(),
         name: "demo".into(),
@@ -144,14 +139,11 @@ fn test_source_unit_schema_preserves_owner_boundaries_and_relative_paths() {
             "rift://source/custom/registry.example/demo@1.0.0/file.rs",
             true,
         ),
-        (
-            "rift://source/npm/registry.example:8443%2Fnpm/@types/node/fs%7E2.d.ts",
-            true,
-        ),
-        ("rift://source/stdlib/cpython/Lib/sys.py", true),
+        ("rift://source/npm/@types/node/~/fs~2.d.ts", true),
+        ("rift://source/stdlib/cpython/~/Lib/sys.py", true),
         ("rift://source/project/src/cafe%CC%81.rs", true),
-        ("rift://source/cargo/crates.io/demo@1.0.0/src/lib.rs", false),
-        ("rift://source/stdlib/cpython@3.12.9/Lib/sys.py", false),
+        ("rift://source/cargo/demo@1.0.0/~/src/lib.rs", false),
+        ("rift://source/stdlib/cpython@3.12.9/~/Lib/sys.py", false),
         ("rift://source/project/src//lib.rs", false),
         ("rift://source/project/src/../lib.rs", false),
         ("rift://source/project/src%2Flib.rs", false),
@@ -160,9 +152,9 @@ fn test_source_unit_schema_preserves_owner_boundaries_and_relative_paths() {
         ("rift://source/project/src/%0A.rs", false),
         ("rift://source/project/src/%7F.rs", false),
         ("rift://source/project/.", false),
-        ("rift://source/stdlib/cpython/C:/sys.py", false),
+        ("rift://source/stdlib/cpython/~/C:/sys.py", false),
         ("rift://source/project/C:/file.rs", false),
-        ("rift://source/npm/npmjs.org/demo/file~2.ts", false),
+        ("rift://source/npm/demo/~/file%7E2.ts", false),
     ] {
         assert_eq!(
             validator.is_valid(&serde_json::json!(value)),
@@ -183,12 +175,9 @@ fn source_unit_project_scope_uses_the_canonical_resolver() {
         ("rift://source/project/src/lib.rs", true),
         ("rift://source/project2/src/lib.rs", false),
         ("rift://source/cargo2/src/lib.rs", false),
-        ("rift://source/cargo/crates.io/beacon/src/lib.rs", false),
-        (
-            "rift://source/npm/registry.npmjs.org/@types/node/index.d.ts",
-            false,
-        ),
-        ("rift://source/stdlib/python/sys/__init__.pyi", false),
+        ("rift://source/cargo/beacon/~/src/lib.rs", false),
+        ("rift://source/npm/@types/node/~/index.d.ts", false),
+        ("rift://source/stdlib/python/~/sys/__init__.pyi", false),
     ] {
         assert_eq!(
             source_unit_is_project(address).expect("canonical source scope"),
@@ -205,7 +194,7 @@ fn source_unit_project_scope_uses_the_canonical_resolver() {
         "rift://source/project/../secret.rs",
         "rift://source/%70roject/src/lib.rs",
         "rift://source/project/src%2Flib.rs",
-        "rift://source/cargo/crates.io/beacon@1.0.0/src/lib.rs",
+        "rift://source/cargo/beacon@1.0.0/~/src/lib.rs",
     ] {
         assert!(source_unit_is_project(address).is_err());
         assert!(!crate::read::SourceUnitId(address.to_owned()).is_project());
@@ -230,7 +219,7 @@ fn source_unit_refusals_name_the_physical_address() {
             "rift.core.source_unit_id_non_canonical",
         ),
         (
-            "rift://source/cargo/crates.io/demo@1.0.0/lib.rs",
+            "rift://source/cargo/demo@1.0.0/~/lib.rs",
             "rift.core.source_unit_id_invalid_address",
         ),
     ] {
@@ -276,7 +265,7 @@ fn test_source_digest_requires_full_lowercase_sha256() {
 #[test]
 fn test_typed_symbol_fqdn_conversion_preserves_wire_and_rejects_incomplete_owners() {
     let identity =
-        SymbolFqdn::parse("rift://symbol/local/rust/app#parse").expect("logical identity");
+        SymbolFqdn::parse("rift://symbol/local/~/rust/app#parse").expect("logical identity");
     let wire = identity.clone();
     assert_eq!(
         SymbolFqdn::parse(wire.as_str()).expect("validated identity"),
@@ -307,8 +296,9 @@ fn test_released_source_full_encoded_bound() {
         registry: "registry.example".to_owned(),
         name: "example".to_owned(),
     };
-    let prefix = "rift://source/npm/registry.example/example/";
-    let path = "x".repeat(SYMBOL_FQDN_BYTES_MAX - prefix.len());
+    let prefix = "rift://source/npm/example/~/";
+    let budget = SYMBOL_FQDN_BYTES_MAX - prefix.len();
+    let path = format!("{}{}", "%".repeat(budget / 3), "x".repeat(budget % 3));
     let value = super::released_source_identity(&owner, &path).expect("encoded ceiling");
     assert_eq!(value.len(), SYMBOL_FQDN_BYTES_MAX);
     assert!(super::parse_released_source_identity(&value).is_ok());
@@ -323,17 +313,17 @@ fn language() -> Language {
 #[test]
 fn test_canonical_owners_round_trip_without_losing_hierarchy() {
     for value in [
-        "rift://symbol/local/rust/app/parser#parse",
-        "rift://symbol/local@service/rust/app/parser#parse",
-        "rift://symbol/cargo/tokio/rust/tokio/sync/mpsc#Sender",
-        "rift://symbol/npm/@types/node/typescript/node/buffer#Buffer",
-        "rift://symbol/pypi/click/python/click/core#Command",
-        "rift://symbol/stdlib/cpython/python/builtins#len",
-        "rift://symbol/npm/demo/javascript/demo#export",
-        "rift://symbol/custom/demo/rust/demo#export",
-        "rift://symbol/local/typescript:tsx/@file/src/Button.tsx#Button",
-        "rift://symbol/local/java/@file/src/main/java/example/Parser.java#Parser/parse",
-        "rift://symbol/local@service/kotlin/org/example#Parser/parse",
+        "rift://symbol/local/~/rust/app/parser#parse",
+        "rift://symbol/local@service/~/rust/app/parser#parse",
+        "rift://symbol/cargo/tokio/~/rust/tokio/sync/mpsc#Sender",
+        "rift://symbol/npm/@types/node/~/typescript/node/buffer#Buffer",
+        "rift://symbol/pypi/click/~/python/click/core#Command",
+        "rift://symbol/stdlib/cpython/~/python/builtins#len",
+        "rift://symbol/npm/demo/~/javascript/demo#export",
+        "rift://symbol/custom/demo/~/rust/demo#export",
+        "rift://symbol/local/~/typescript:tsx/@file/src/Button.tsx#Button",
+        "rift://symbol/local/~/java/@file/src/main/java/example/Parser.java#Parser/parse",
+        "rift://symbol/local@service/~/kotlin/org/example#Parser/parse",
     ] {
         let identity =
             SymbolFqdn::parse(value).unwrap_or_else(|error| panic!("{value}: {error:?}"));
@@ -346,9 +336,156 @@ fn test_canonical_owners_round_trip_without_losing_hierarchy() {
     }
 }
 
+const PACKAGE_COORDINATE_CASES: [(&str, &str, &str, &str, &str, &str); 10] = [
+    (
+        "go",
+        "github.com/Azure/azure-sdk-for-go/sdk/azcore",
+        "github.com/Azure/azure-sdk-for-go/sdk/azcore",
+        "go",
+        "azcore",
+        "Client/Do",
+    ),
+    (
+        "go",
+        "example.com/~/x",
+        "example.com/~~/x",
+        "go",
+        "x/~/y",
+        "Thing/~",
+    ),
+    (
+        "go",
+        "example.com/~~/x",
+        "example.com/~~~/x",
+        "go",
+        "x",
+        "Thing",
+    ),
+    (
+        "go",
+        "example.com/~user/x",
+        "example.com/~user/x",
+        "go",
+        "x",
+        "Thing",
+    ),
+    (
+        "maven",
+        "org.typelevel:cats-core_2.13",
+        "org.typelevel:cats-core_2.13",
+        "scala",
+        "cats",
+        "Functor",
+    ),
+    (
+        "npm",
+        "@Types/Node",
+        "@Types/Node",
+        "typescript:tsx",
+        "node:buffer",
+        "Buffer",
+    ),
+    ("npm", "~", "~~", "javascript", "sample", "Thing"),
+    (
+        "cargo",
+        "Inflector",
+        "Inflector",
+        "rust",
+        "inflector",
+        "cases",
+    ),
+    (
+        "composer",
+        "symfony/console",
+        "symfony/console",
+        "php",
+        "Symfony/Component/Console",
+        "Application",
+    ),
+    (
+        "hackage",
+        "QuickCheck",
+        "QuickCheck",
+        "haskell",
+        "Test/QuickCheck",
+        "Arbitrary",
+    ),
+];
+
+#[test]
+fn package_coordinates_end_at_the_first_boundary() {
+    let schema = schemars::schema_for!(SymbolFqdn);
+    let schema = serde_json::to_value(schema).expect("FQDN schema");
+    let validator = jsonschema::validator_for(&schema).expect("FQDN pattern");
+    for (manager, name, spelling, language, module, fragment) in PACKAGE_COORDINATE_CASES {
+        let namespace = SymbolNamespace::Package {
+            manager: manager.into(),
+            registry: "registry.example".into(),
+            name: name.into(),
+        };
+        let prefix = format!("rift://symbol/{manager}/{spelling}/~/");
+        let value = format!("{prefix}{language}/{module}#{fragment}");
+        let expected_language = Language::from_identity_segment(language).expect("language");
+        let expected_path = SymbolPath::declaration(
+            module.split('/').map(str::to_owned).collect(),
+            fragment.split('/').map(str::to_owned).collect(),
+        );
+        assert!(validator.is_valid(&serde_json::json!(&value)), "{value}");
+        assert_eq!(namespace.symbol_prefix(), prefix);
+        assert_eq!(
+            SymbolFqdn::new(namespace.clone(), &expected_language, &expected_path)
+                .unwrap_or_else(|error| panic!("{value}: {error}"))
+                .as_str(),
+            value
+        );
+        let parsed = SymbolFqdn::parse(&value).expect("canonical FQDN");
+        assert_eq!(parsed.namespace(), namespace.address_namespace());
+        assert_eq!(parsed.language(), expected_language);
+        assert_eq!(parsed.path(), expected_path);
+    }
+}
+
+#[test]
+fn local_profile_dialect_and_module_keep_their_own_colons() {
+    let value = "rift://symbol/local@sdk:docs/~/typescript:tsx/node:buffer#Buffer";
+    let parsed = SymbolFqdn::parse(value).expect("canonical FQDN");
+    assert_eq!(
+        parsed.namespace(),
+        SymbolNamespace::NamedProfileLocal {
+            project: "sdk".into(),
+            name: "docs".into(),
+        }
+    );
+    assert_eq!(parsed.language().dialect.as_deref(), Some("tsx"));
+    assert_eq!(parsed.path().module(), ["node:buffer"]);
+    assert_eq!(parsed.path().declarations(), ["Buffer"]);
+}
+
+#[test]
+fn namespace_iris_use_the_same_package_coordinates_as_fqdns() {
+    let namespace = SymbolNamespace::Package {
+        manager: "go".into(),
+        registry: (),
+        name: "example.com/~/x".into(),
+    };
+    let iri = namespace.namespace_iri().expect("canonical namespace");
+    let spelling = "go/example.com/~~/x";
+    assert_eq!(iri, format!("rift://namespace/{spelling}"));
+    assert_eq!(
+        namespace.symbol_prefix(),
+        format!("rift://symbol/{spelling}/~/")
+    );
+    assert_eq!(
+        SymbolNamespace::<()>::Local
+            .namespace_iri()
+            .expect("local namespace"),
+        "rift://namespace/local"
+    );
+}
+
 #[test]
 fn scoped_package_symbol_binds_distinct_registries() {
-    let address = "rift://symbol/npm/@scope/parser/typescript/@scope/parser/sub#default";
+    let address = "rift://symbol/npm/@scope/parser/~/typescript/@scope/parser/sub#default";
     let symbol = SymbolFqdn::parse(address).expect("scoped package symbol");
     assert_eq!(symbol.path().module(), ["@scope", "parser", "sub"]);
     assert_eq!(symbol.path().declarations(), ["default"]);
@@ -366,32 +503,37 @@ fn scoped_package_symbol_binds_distinct_registries() {
         .with_registry(Some(&registry))
         .expect("other owner");
     assert_ne!(public, other);
-    for owner in [public, other.clone()] {
+    for owner in [public.clone(), other.clone()] {
         assert!(symbol.matches_namespace(&owner));
         let constructed =
             SymbolFqdn::new(owner, &symbol.language(), &symbol.path()).expect("canonical symbol");
         assert_eq!(constructed.as_str().to_owned(), address);
     }
     let source = super::released_source_identity(&other, "src/sub.ts").expect("source identity");
-    assert_eq!(
-        source,
-        "rift://source/npm/registry.example%2Fnpm/@scope/parser/src/sub.ts"
-    );
+    assert_eq!(source, "rift://source/npm/@scope/parser/~/src/sub.ts");
     assert_eq!(
         super::parse_released_source_identity(&source)
             .expect("source owner")
             .0,
-        other
+        other.address_namespace()
+    );
+    assert_eq!(
+        super::released_source_identity(&public, "src/sub.ts").expect("source identity"),
+        source
     );
     let release = crate::revision::Revision::release(&other, "1.0.0").expect("release identity");
     assert_eq!(
         release.to_string(),
-        "rift://revision/npm/registry.example%2Fnpm/@scope/parser@1.0.0"
+        "rift://revision/npm/@scope/parser@1.0.0"
     );
     assert!(release.answers_for(&other));
+    assert_eq!(
+        release,
+        crate::revision::Revision::release(&public, "1.0.0").expect("release identity")
+    );
     assert!(
         SymbolFqdn::parse(
-            "rift://symbol/npm/npmjs.org/@scope/parser/typescript/@scope%2Fparser%2Fsub/default"
+            "rift://symbol/npm/npmjs.org/~/@scope/parser/typescript/@scope%2Fparser%2Fsub/default"
         )
         .is_err()
     );
@@ -440,7 +582,7 @@ fn test_package_owner_requires_registry_and_runtime_has_no_registry() {
     );
     assert_eq!(
         package.release().expect("release").to_string(),
-        "rift://revision/cargo/crates.io/demo@1.0.0"
+        "rift://revision/cargo/demo@1.0.0"
     );
     let mut ranged = json.clone();
     ranged["version"] = serde_json::json!("^1.0");
@@ -497,7 +639,7 @@ fn test_full_endpoint_width_obeys_final_encoded_identity_bound() {
     .expect("short path");
     assert_eq!(
         base.as_str().to_owned(),
-        "rift://symbol/cargo/demo/rust/demo"
+        "rift://symbol/cargo/demo/~/rust/demo"
     );
     let remaining = super::SYMBOL_FQDN_BYTES_MAX - base.as_str().to_owned().len();
     let at = SymbolFqdn::new(
@@ -525,7 +667,7 @@ fn test_component_escaping_preserves_data_and_rejects_alternate_spellings() {
         &SymbolPath::declaration(vec!["app".into()], vec!["café/part%~2#1".into()]),
     )
     .expect("escaped names");
-    let expected = "rift://symbol/local/rust/app#caf%C3%A9%2Fpart%25%7E2%231";
+    let expected = "rift://symbol/local/~/rust/app#caf%C3%A9%2Fpart%25~2%231";
     assert_eq!(identity.as_str().to_owned(), expected);
     assert_eq!(
         SymbolFqdn::parse(expected).expect("canonical names"),
@@ -537,11 +679,11 @@ fn test_component_escaping_preserves_data_and_rejects_alternate_spellings() {
         "café",
         "name%",
         "name%GG",
-        "name~2",
+        "name%7E2",
         "name?view=latest",
         "name#1234",
     ] {
-        let value = format!("rift://symbol/local/rust/app#{value}");
+        let value = format!("rift://symbol/local/~/rust/app#{value}");
         assert_eq!(
             SymbolFqdn::parse(&value)
                 .err()
@@ -551,7 +693,7 @@ fn test_component_escaping_preserves_data_and_rejects_alternate_spellings() {
         );
     }
     assert_eq!(
-        SymbolFqdn::parse("rift://symbol/local/rust/app#%FF")
+        SymbolFqdn::parse("rift://symbol/local/~/rust/app#%FF")
             .err()
             .map(|error| error_violation(&error)),
         Some("Encoding".to_owned())
@@ -568,10 +710,10 @@ fn test_occurrence_suffixes_are_refused_as_noncanonical_names() {
     .expect("literal tilde");
     assert_eq!(
         literal.as_str().to_owned(),
-        "rift://symbol/local/rust/app#anonymous%7E2"
+        "rift://symbol/local/~/rust/app#anonymous~2"
     );
     assert_eq!(
-        SymbolFqdn::parse(literal.as_str()).expect("encoded tilde"),
+        SymbolFqdn::parse(literal.as_str()).expect("literal tilde"),
         literal
     );
     for suffix in [
@@ -579,9 +721,9 @@ fn test_occurrence_suffixes_are_refused_as_noncanonical_names() {
         format!("~1?rev={REVISION}&rev={REVISION}"),
         "~0?rev=1234".to_owned(),
         "?rev=1234".to_owned(),
-        "~2".to_owned(),
+        "%7E2".to_owned(),
     ] {
-        let value = format!("rift://symbol/local/rust/app#anonymous{suffix}");
+        let value = format!("rift://symbol/local/~/rust/app#anonymous{suffix}");
         assert_eq!(
             SymbolFqdn::parse(&value)
                 .err()
@@ -599,31 +741,36 @@ fn test_occurrence_suffixes_are_refused_as_noncanonical_names() {
 #[test]
 fn test_invalid_structure_names_owners_and_versions_are_refused() {
     for value in [
-        "rift://symbol/rust/src/lib.rs",
-        "rift://symbol/local/rust",
-        "rift://symbol/local//Name",
+        "rift://symbol/rust/src/lib.rs/Beacon",
+        "rift://symbol/local/rust/app#Name",
+        "rift://symbol/stdlib/cpython/python/builtins#len",
+        "rift://symbol/cargo/demo/rust/demo#Name",
+        "rift://symbol/go/github.com/%7E/~/go/repo#Name",
+        "rift://symbol/go/github.com/%2Fname/~/go/repo#Name",
+        "rift://symbol/local/~/rust",
+        "rift://symbol/local/~//Name",
         "rift://source/project/README.md",
-        "rift://symbol/local@/rust/app#Name",
-        "rift://symbol/local@all/rust/app#Name",
-        "rift://symbol/local@Upper/rust/app#Name",
-        "rift://symbol/global/demo/rust/app#Name",
-        "rift://symbol/stdlib/registry.example/rust/app#Name",
-        "rift://symbol/local/rust/",
-        "rift://symbol/local/rust/app//module#Name",
-        "rift://symbol/local/rust/app/..#Name",
-        "rift://symbol/local/rust/app/%2E#Name",
-        "rift://symbol/local/rust/app#%00",
-        "rift://symbol/local/rust/app#%0A",
-        "rift://symbol/local/Rust/app#Name",
-        "rift://symbol/local/typescript::tsx/app#Name",
-        "rift://symbol/cargo/demo@1.0.0/rust/demo#Name",
-        "rift://symbol/npm/@types/node@26.6.4/typescript/node#Buffer",
-        "rift://symbol/pypi/Demo/python/demo#Name",
-        "rift://symbol/pypi/demo_name/python/demo#Name",
-        "rift://symbol/npm/@scope/demo/Name",
-        "rift://symbol/npm/@Scope/name/javascript/name#Name",
-        "rift://symbol/npm/scope%2Fname/javascript/name#Name",
-        "rift://symbol/stdlib/cpython@3.12.9/python/builtins#Name",
+        "rift://symbol/local@/~/rust/app#Name",
+        "rift://symbol/local@all/~/rust/app#Name",
+        "rift://symbol/local@Upper/~/rust/app#Name",
+        "rift://symbol/global/demo/~/rust/app#Name",
+        "rift://symbol/stdlib/registry.example/~/rust/app#Name",
+        "rift://symbol/local/~/rust/",
+        "rift://symbol/local/~/rust/app//module#Name",
+        "rift://symbol/local/~/rust/app/..#Name",
+        "rift://symbol/local/~/rust/app/%2E#Name",
+        "rift://symbol/local/~/rust/app#%00",
+        "rift://symbol/local/~/rust/app#%0A",
+        "rift://symbol/local/~/Rust/app#Name",
+        "rift://symbol/local/~/typescript::tsx/app#Name",
+        "rift://symbol/cargo/demo@1.0.0/~/rust/demo#Name",
+        "rift://symbol/npm/@types/node@26.6.4/~/typescript/node#Buffer",
+        "rift://symbol/pypi/Demo/~/python/demo#Name",
+        "rift://symbol/pypi/demo_name/~/python/demo#Name",
+        "rift://symbol/npm/@scope/demo/~/Name",
+        "rift://symbol/npm/@Scope//name/~/javascript/name#Name",
+        "rift://symbol/npm/scope%2Fname/~/javascript/name#Name",
+        "rift://symbol/stdlib/cpython@3.12.9/~/python/builtins#Name",
     ] {
         assert!(SymbolFqdn::parse(value).is_err(), "{value}");
         assert!(
@@ -635,7 +782,7 @@ fn test_invalid_structure_names_owners_and_versions_are_refused() {
 
 #[test]
 fn test_length_bound_applies_before_decode_and_after_encoding() {
-    let prefix = "rift://symbol/local/rust/";
+    let prefix = "rift://symbol/local/~/rust/";
     let exact = format!(
         "{prefix}{}",
         "a".repeat(SYMBOL_FQDN_BYTES_MAX - prefix.len())
@@ -671,7 +818,7 @@ fn test_length_bound_applies_before_decode_and_after_encoding() {
 
 #[test]
 fn test_parsing_checks_encoded_length_before_canonical_spelling() {
-    let prefix = "rift://symbol/local/rust/";
+    let prefix = "rift://symbol/local/~/rust/";
     let raw = format!("{prefix}é");
     assert_eq!(
         SymbolFqdn::parse(&raw)
@@ -709,7 +856,7 @@ fn test_construction_and_registration_use_same_acceptance() {
     .expect("named identity");
     assert_eq!(
         named.as_str().to_owned(),
-        "rift://symbol/local@service/rust/app"
+        "rift://symbol/local@service/~/rust/app"
     );
     assert_eq!(
         SymbolFqdn::new(

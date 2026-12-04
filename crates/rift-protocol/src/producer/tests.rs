@@ -171,10 +171,10 @@ fn test_producer_schema_agrees_with_the_classifier() {
 #[test]
 fn producer_edge_without_extensions_serializes_without_the_field() {
     let wire = json!({
-        "from": "rift://symbol/pypi/click/python/click/core#shout",
+        "from": "rift://symbol/pypi/click/~/python/click/core#shout",
         "kind": "call",
         "kinds": ["calls"],
-        "to": "rift://symbol/pypi/click/python/click/core#echo",
+        "to": "rift://symbol/pypi/click/~/python/click/core#echo",
         "provider": "static", "derivation": "resolution",
     });
     let edge: ProducerEdge = serde_json::from_value(wire.clone()).expect("deserialize");

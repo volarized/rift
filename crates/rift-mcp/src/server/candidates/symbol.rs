@@ -2,7 +2,7 @@ use super::RiftMcp;
 use super::read_failure;
 use crate::output::Json;
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolFqdn, SymbolNamespace};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult, SymbolEdges};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsParams, FlowsResult};
 use rift_protocol::mcp_symbol::{SymbolResult, SymbolSections, SymbolsParams, SymbolsResult};
@@ -408,19 +408,30 @@ async fn release_group_edges(
     };
     let answer = within_deadline(lists.deadline, "edges", lists.client.symbols(&exact)).await?;
     let mut entries: Vec<Option<SymbolEdges>> = vec![None; group.ids.len()];
-    let mut found: Vec<(rift_protocol::revision::Revision, Vec<usize>)> = Vec::new();
+    let mut found: Vec<(
+        rift_protocol::revision::Revision,
+        Option<Registry>,
+        Vec<usize>,
+    )> = Vec::new();
     for (index, ((_, id), exact)) in group.ids.iter().zip(answer.symbols).enumerate() {
         match exact {
-            ExactSymbolResult::Found { revision, .. } => {
-                match found.iter_mut().find(|(release, _)| *release == revision) {
-                    Some((_, members)) => members.push(index),
-                    None => found.push((revision, vec![index])),
+            ExactSymbolResult::Found {
+                revision, symbol, ..
+            } => {
+                match found.iter_mut().find(|(release, registry, _)| {
+                    *release == revision && *registry == symbol.registry
+                }) {
+                    Some((_, _, members)) => members.push(index),
+                    None => found.push((revision, symbol.registry, vec![index])),
                 }
             }
-            ExactSymbolResult::Missing { revision, .. } => {
+            ExactSymbolResult::Missing {
+                revision, origin, ..
+            } => {
                 entries[index] = Some(SymbolEdges::Missing {
                     fqdn: id.clone(),
                     revision,
+                    origin,
                     warnings: Vec::new(),
                 });
             }
@@ -436,7 +447,7 @@ async fn release_group_edges(
             }
         }
     }
-    for (revision, members) in found {
+    for (revision, registry, members) in found {
         let ids = rift_protocol::symbol_read::SymbolFqdns::new(
             members
                 .iter()
@@ -456,6 +467,7 @@ async fn release_group_edges(
             lists.deadline,
             &ids,
             &revision,
+            registry.as_ref(),
         ))
         .await;
         for (position, index) in members.into_iter().enumerate() {
@@ -464,6 +476,7 @@ async fn release_group_edges(
                 Some(edges) => SymbolEdges::Found {
                     fqdn: id,
                     revision: revision.clone(),
+                    origin: registry.clone().map(ReleaseOrigin::from),
                     edges: edges[position].clone(),
                     warnings: Vec::new(),
                 },
@@ -514,13 +527,13 @@ fn select_package_release(
     registry: &mut Option<rift_protocol::identity::Registry>,
     revision: &mut Option<rift_protocol::revision::Revision>,
 ) {
-    if revision.is_none()
-        && let SymbolNamespace::Package { manager, .. } = owner
-    {
+    if let SymbolNamespace::Package { manager, .. } = owner {
         if registry.is_none() {
             *registry = defaults.for_manager(manager);
         }
-        *revision = crate::global::workspace_release(context, owner, registry.as_ref());
+        if revision.is_none() {
+            *revision = crate::global::workspace_release(context, owner, registry.as_ref());
+        }
     }
 }
 
@@ -584,7 +597,7 @@ mod tests {
         use rift_protocol::configuration::RegistryConfiguration;
         use rift_protocol::identity::Registry;
 
-        let package = SymbolFqdn::parse("rift://symbol/npm/example/typescript/example#parse")?;
+        let package = SymbolFqdn::parse("rift://symbol/npm/example/~/typescript/example#parse")?;
         let context = rift_dependency::DependencyContext::default();
         let configured = Registry::parse("registry.example/team")?;
         let explicit = Registry::parse("npmjs.org")?;
@@ -623,7 +636,7 @@ mod tests {
 
     fn request() -> TestResult<SymbolsParams> {
         Ok(serde_json::from_value(json!({
-            "fqdn": "rift://symbol/local/typescript/@file/index.ts#known",
+            "fqdn": "rift://symbol/local/~/typescript/@file/index.ts#known",
             "exclude": ["documentation"]
         }))?)
     }
@@ -788,7 +801,7 @@ mod tests {
         )?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        let id = |name: &str| format!("rift://symbol/local/typescript/@file/index.ts#{name}");
+        let id = |name: &str| format!("rift://symbol/local/~/typescript/@file/index.ts#{name}");
         let one: rift_protocol::read::FacetsParams =
             serde_json::from_value(json!({"fqdn": id("load")}))?;
         let listed: rift_protocol::read::FacetsParams =
@@ -825,7 +838,7 @@ mod tests {
         )?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        let id = |name: &str| format!("rift://symbol/local/typescript/@file/index.ts#{name}");
+        let id = |name: &str| format!("rift://symbol/local/~/typescript/@file/index.ts#{name}");
         let params: FlowsParams =
             serde_json::from_value(json!({"from": id("main"), "to": id("parse")}))?;
         let Json(answer) = server.read_flows(params.clone()).await?;

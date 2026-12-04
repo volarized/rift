@@ -76,7 +76,7 @@ fn current_singleton_reads_its_revision_without_initializing_the_directory() -> 
     let path = directory.path().join("index.ts");
     std::fs::write(&path, "export function known(x: number) { return x; }\n")?;
     let held = build(directory.path())?;
-    let id = SymbolFqdn::parse("rift://symbol/local/typescript/@file/index.ts#known")?;
+    let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
     let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
     let mut params = request(id);
     params.include = SymbolInclude::default();
@@ -131,10 +131,10 @@ fn singleton_facets_match_the_full_declaration_directory() -> TestResult {
     "#;
     std::fs::write(&path, source)?;
     let reads = build(directory.path())?;
-    let id = SymbolFqdn::parse("rift://symbol/local/typescript/@file/index.ts#known")?;
+    let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
     let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
     let property = rift_protocol::identity::SymbolFqdn::parse(
-        "rift://symbol/local/typescript/@file/index.ts#recursive",
+        "rift://symbol/local/~/typescript/@file/index.ts#recursive",
     )?;
     assert!(
         reads
@@ -185,9 +185,9 @@ fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identi
     std::fs::write(directory.path().join("unavailable.ts"), b"\0binary")?;
     std::fs::write(
         directory.path().join("guide.md"),
-        "Use [known](rift://symbol/local/typescript/@file/index.ts#known).\n",
+        "Use [known](rift://symbol/local/~/typescript/@file/index.ts#known).\n",
     )?;
-    let id = SymbolFqdn::parse("rift://symbol/local/typescript/@file/index.ts#known")?;
+    let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
     let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
 
     let with_docs = build(directory.path())?;
@@ -223,7 +223,8 @@ fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identi
     assert!(continued.index.exact_relative_singleton(&key).is_none());
 
     let unavailable = build(directory.path())?;
-    params.fqdn = SymbolFqdn::parse("rift://symbol/local/typescript/@file/unavailable.ts#unknown")?;
+    params.fqdn =
+        SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/unavailable.ts#unknown")?;
     params.page = 1;
     assert!(matches!(
         unavailable.exact_current_symbol(&params)?,
@@ -357,7 +358,7 @@ fn a_miss_needs_complete_identity_coverage() -> TestResult {
         let directory = tempfile::tempdir()?;
         let service = service(directory.path(), metadata)?;
         let params = request(SymbolFqdn::parse(
-            "rift://symbol/local/javascript/beacon#missing",
+            "rift://symbol/local/~/javascript/beacon#missing",
         )?);
         let result = service.exact_symbol(&params, true)?;
         if metadata {
@@ -461,7 +462,7 @@ fn rust_package(directory: &std::path::Path, library: &str) -> TestResult {
 
 fn rust_miss(service: &ReadService) -> TestResult<ExactSymbolResult> {
     let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/rust/beacon/config#load_confg",
+        "rift://symbol/local/~/rust/beacon/config#load_confg",
     )?);
     Ok(service.exact_symbol(&params, true)?)
 }
@@ -484,7 +485,7 @@ fn a_rust_miss_beside_binary_targets_answers_missing_with_alternatives() -> Test
             .alternatives
             .iter()
             .any(|alternative| alternative.fqdn.as_str()
-                == "rift://symbol/local/rust/beacon/config#load_config"),
+                == "rift://symbol/local/~/rust/beacon/config#load_config"),
         "{symbol_not_found:?}"
     );
     Ok(())
@@ -567,7 +568,7 @@ fn a_module_a_library_and_a_binary_share_keeps_its_library_identity() -> TestRes
     )?;
     let service = build(directory.path())?;
     let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/rust/beacon/config#load_config",
+        "rift://symbol/local/~/rust/beacon/config#load_config",
     )?);
     assert!(matches!(
         service.exact_symbol(&params, true)?,

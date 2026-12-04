@@ -562,11 +562,11 @@ async fn test_lexical_search_index_replace_all_refuses_a_document_addressed_by_a
     // This store holds project documents. A document addressed by a source unit belongs
     // to the global index, and filing its unit URI in the path column would make the
     // stored row unreadable as a project path.
-    let unit = SourceUnitId::parse("rift://source/cargo/registry.example/helper/src/lib.rs")?;
+    let unit = SourceUnitId::parse("rift://source/cargo/helper/~/src/lib.rs")?;
     let fields = DocumentFields::empty().with(SearchableField::Name, "helper");
     let digest = fields.digest();
     let packaged = IndexDocument::new(
-        identity("rift://source/cargo/registry.example/helper/src/lib.rs")?,
+        identity("rift://source/cargo/helper/~/src/lib.rs")?,
         DocumentLocation::Unit(unit),
         DocumentKind::Symbol,
         digest,
@@ -1179,13 +1179,13 @@ async fn test_lexical_search_index_apply_replaces_one_path_and_keeps_the_rest() 
     );
     let documents = [
         symbol_document(
-            "rift://symbol/rust/kept.rs/keptalpha",
+            "rift://declaration/rust/kept.rs/keptalpha",
             "kept.rs",
             "keptalpha",
             "pub fn keptalpha() {}",
         )?,
         symbol_document(
-            "rift://symbol/rust/moved.rs/firstbeta",
+            "rift://declaration/rust/moved.rs/firstbeta",
             "moved.rs",
             "firstbeta",
             "pub fn firstbeta() {}",
@@ -1194,7 +1194,7 @@ async fn test_lexical_search_index_apply_replaces_one_path_and_keeps_the_rest() 
     index.replace_all(&documents, "revision-one").await?;
 
     let replacement = symbol_document(
-        "rift://symbol/rust/moved.rs/secondgamma",
+        "rift://declaration/rust/moved.rs/secondgamma",
         "moved.rs",
         "secondgamma",
         "pub fn secondgamma() {}",
@@ -1782,13 +1782,13 @@ async fn test_lexical_search_index_recorded_files_answer_what_one_derivation_rec
         vec![alpha.0.clone(), beta.0.clone()],
         vec![
             symbol_document(
-                "rift://symbol/rust/alpha.rs/alpha",
+                "rift://declaration/rust/alpha.rs/alpha",
                 "alpha.rs",
                 "alpha",
                 "pub fn alpha() {}",
             )?,
             symbol_document(
-                "rift://symbol/rust/beta.rs/beta",
+                "rift://declaration/rust/beta.rs/beta",
                 "beta.rs",
                 "beta",
                 "pub fn beta() {}",
@@ -2025,7 +2025,7 @@ async fn test_lexical_search_index_keeps_the_full_text_index_in_step_with_the_ro
         text_chunk("notes.md#1", "notes.md", "first eta chunk")?,
         text_chunk("notes.md#2", "notes.md", "second eta chunk")?,
         symbol_document(
-            "rift://symbol/rust/theta.rs/theta",
+            "rift://declaration/rust/theta.rs/theta",
             "theta.rs",
             "theta",
             "pub fn theta() {}",
@@ -2170,7 +2170,7 @@ async fn test_a_ranked_file_row_states_the_bytes_of_its_file_it_holds() -> TestR
     );
     let mut documents = workspace.index_documents();
     documents.push(symbol_document(
-        "rift://symbol/rust/marker.rs/marker",
+        "rift://declaration/rust/marker.rs/marker",
         "marker.rs",
         "marker",
         "fn marker()",
@@ -2233,7 +2233,7 @@ async fn test_file_row_frequencies_count_file_rows_holding_each_term() -> TestRe
         text_chunk("docs/b.md#0", "docs/b.md", "one beacon")?,
         text_chunk("docs/b.md#1", "docs/b.md", "two harbor")?,
         symbol_document(
-            "rift://symbol/rust/beacon.rs/beacon",
+            "rift://declaration/rust/beacon.rs/beacon",
             "beacon.rs",
             "beacon",
             "fn beacon()",

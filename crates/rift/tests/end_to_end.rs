@@ -278,7 +278,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         "the server probed this machine's own toolchain: {map:#}"
     );
     for &(path, kind, container) in DECLARATION_READS {
-        let id = format!("rift://symbol/local/{path}");
+        let id = format!("rift://symbol/local/~/{path}");
         let answer = proxied_call(
             &client,
             "symbols",
@@ -287,7 +287,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         .await?;
         assert_eq!(answer["symbol"]["fqdn"], id, "{answer}");
         assert_eq!(answer["symbol"]["kind"], kind, "{answer}");
-        let expected = container.map(|path| format!("rift://symbol/local/{path}"));
+        let expected = container.map(|path| format!("rift://symbol/local/~/{path}"));
         assert_eq!(
             answer["symbol"]["container"].as_str(),
             expected.as_deref(),
@@ -313,7 +313,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
 async fn declaration_pages(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
-    let id = "rift://symbol/local/rust/rift_live_fixture#Point/x";
+    let id = "rift://symbol/local/~/rust/rift_live_fixture#Point/x";
     let request = json!({"fqdn":id, "page":1, "max_results":1});
     let symbol = proxied_call(client, "symbols", &request).await?;
     let revision = symbol["revision"].as_str().ok_or("symbol revision")?;

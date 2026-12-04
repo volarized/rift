@@ -690,7 +690,7 @@ fn qualify_answer(answer: &mut QueryAnswer, backend: &str) -> Result<(), RiftErr
 
 fn qualify_term(term: &mut RdfTerm, backend: &str) -> Result<(), RiftError> {
     if let RdfTerm::Iri { value } = term
-        && value.starts_with("rift://symbol/local/")
+        && value.starts_with("rift://symbol/local/~/")
         && let Ok(mut id) = SymbolFqdn::parse(value)
     {
         identity::qualify_id(&mut id, backend)?;
