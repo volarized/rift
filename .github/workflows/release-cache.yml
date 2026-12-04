@@ -8,10 +8,10 @@ name: release-cache
 # `jsonschema` moved, missed 211 to 298 and built in 843 to over 1800 s.
 #
 # This workflow runs the same build on the same runners, so the next tag misses
-# only the workspace crates. It packages and publishes nothing. It runs on
-# dispatch alone (`just release-cache`): `just release` refuses a tag whose
-# dependencies or toolchain differ from the last tag's until this workflow
-# passed on the commit to tag.
+# only the workspace crates. It checks Windows archive bounds on each runner
+# and publishes nothing. It runs on dispatch alone (`just release-cache`).
+# `just release` requires it to pass on the commit to tag if the dependencies or
+# toolchain changed since the previous tag.
 on:
   workflow_dispatch:
 
@@ -30,8 +30,8 @@ jobs:
   # `rift-release`'s `build` job: the cache key of a crate holds its compiler
   # flags and paths, so a difference here fills entries no tag reads.
   # The job writes the cache every later build reads, so it holds the R2 pair in
-  # one step, which hands it to the cache server alone, and runs nothing after
-  # the build but the cache's own report: no test, no engine, no package install.
+  # one step, which hands it to the cache server alone. The Windows archive
+  # check reads the binary's version and packages it.
   build:
     strategy:
       fail-fast: false
@@ -86,6 +86,10 @@ jobs:
           R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
         run: uv run --locked --project dev rift-dev build-cache
+      - name: Enable ThinLTO for Windows release binaries
+        if: ${{ runner.os == 'Windows' }}
+        shell: bash
+        run: echo 'CARGO_PROFILE_RELEASE_LTO=thin' >> "$GITHUB_ENV"
       - name: Build release binary
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
@@ -93,3 +97,15 @@ jobs:
       - name: Report the build cache
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --show-stats
+      - name: Verify Windows release archive bounds
+        if: ${{ runner.os == 'Windows' }}
+        env:
+          RIFT_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          binary=target/release/rift.exe
+          version="$("$binary" --version)"
+          wc -c "$binary"
+          uv run --locked --project tools/rift-release rift-release package \
+            --tag "v${version#rift }" --binary "$binary" \
+            --output "$RUNNER_TEMP/rift-release-package"
