@@ -240,8 +240,8 @@ async def declaration_facet(client: Client, name: str) -> str:
         )
     ]
     require(
-        listing.get("symbol") == identity,
-        f"elements did not answer the declaration's symbol: {listing}",
+        listing.get("fqdn") == identity,
+        f"facets changed the declaration's symbol FQDN: {listing}",
     )
     require(bool(elements), f"elements listed nothing: {listing}")
     element = elements[0]

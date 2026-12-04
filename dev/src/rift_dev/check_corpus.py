@@ -1250,11 +1250,11 @@ class Corpus:
         path: Path,
     ) -> None:
         """Require the symbol read of `identity` to list the sampled declaration's item."""
-        arguments: JsonObject = {"symbol": identity}
+        arguments: JsonObject = {"fqdn": identity}
         for _ in range(FACET_PAGES_MAX):
             answer = only_symbol(await client.call("facets", arguments))
             require(
-                answer.get("symbol") == identity,
+                answer.get("fqdn") == identity,
                 f"a symbol read named another symbol: {identity}",
             )
             elements = facet_syntax(answer)

@@ -713,7 +713,7 @@ def churn_answer(
             if element.get("index") == 0 and element.get("declaration") is not None
         ]
         require(
-            answer.get("symbol") is not None and len(matches) == 1,
+            answer.get("fqdn") is not None and len(matches) == 1,
             "elements lost probe declaration",
         )
         hit = matches[0]
@@ -722,7 +722,7 @@ def churn_answer(
             f"{tool} returned another probe path",
         )
         excerpt = hit.get("source")
-        found = string_value(answer.get("symbol"), "probe identity")
+        found = string_value(answer.get("fqdn"), "probe identity")
     else:
         rows = bindings(answer)
         require(len(rows) == 1, f"{tool} lost probe declaration")
