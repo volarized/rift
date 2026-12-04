@@ -836,15 +836,15 @@ fn test_typescript_declared_receiver_types_resolve_imported_members() {
     );
 }
 
-use rift_protocol::{identity::SymbolOwner, read::Language};
+use rift_protocol::{identity::SymbolNamespace, read::Language};
 use rift_syntax::{SyntaxDocument, SyntaxLimits, SyntaxSource, registry};
 
 use std::fmt::Write as _;
 
 use super::{ReferenceRole, StaticOccurrence, StaticResolution, StaticSource, resolve};
-use crate::analyzer::namespace::{SelectedFile, prepare_context};
+use crate::analyzer::module::{SelectedFile, prepare_context};
 use crate::semantic::PlacedFacts;
-use crate::{ExactPackageLimits, NamespaceInput, PackageSource, WorkspaceSemantics};
+use crate::{ExactPackageLimits, ModulePlacementInput, PackageSource, WorkspaceSemantics};
 use rift_core::ProjectPath;
 use rift_provider::NormalizedTarget;
 use rift_syntax::DocumentPlacement;
@@ -1667,7 +1667,7 @@ fn syntax(path: &str, text: &str) -> SyntaxDocument {
 fn resolve_unshared(
     graph: &rift_provider::NormalizedGraph,
     documents: &[StaticSource<'_>],
-    namespace: &NamespaceInput<'_>,
+    namespace: &ModulePlacementInput<'_>,
     work_max: usize,
 ) -> StaticResolution {
     resolve(graph, documents, &[], namespace, work_max)
@@ -1686,7 +1686,7 @@ fn resolution(
 type Pass<'pass> = &'pass dyn Fn(
     &rift_provider::NormalizedGraph,
     &[StaticSource<'_>],
-    &NamespaceInput<'_>,
+    &ModulePlacementInput<'_>,
     usize,
 ) -> StaticResolution;
 
@@ -1745,8 +1745,8 @@ fn resolution_from_parsed(
         .iter()
         .map(|source| PackageSource::new(source.path, source.source))
         .collect::<Vec<_>>();
-    let input = NamespaceInput::project(
-        &SymbolOwner::Local,
+    let input = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
         &language,
         &package_sources,
         &context,
@@ -1777,7 +1777,7 @@ fn resolution_from_parsed(
             .iter()
             .map(|placed| &placed.placement)
             .collect::<Vec<_>>();
-        let mut aliases = crate::analyzer::namespace::placed_aliases(
+        let mut aliases = crate::analyzer::module::placed_aliases(
             &input,
             &mut namespaces,
             &selected,
@@ -2168,7 +2168,7 @@ fn resolved_in_one_pass(
     file_work: super::FileWork,
     graph: &rift_provider::NormalizedGraph,
     documents: &[StaticSource<'_>],
-    input: &NamespaceInput<'_>,
+    input: &ModulePlacementInput<'_>,
     work_max: usize,
 ) -> StaticResolution {
     super::resolve_by(
@@ -2201,7 +2201,7 @@ fn resolved_apart(
     file_work: super::FileWork,
     graph: &rift_provider::NormalizedGraph,
     documents: &[StaticSource<'_>],
-    input: &NamespaceInput<'_>,
+    input: &ModulePlacementInput<'_>,
     work_max: usize,
 ) -> StaticResolution {
     super::resolve_by(
@@ -6058,8 +6058,8 @@ fn assert_captured_probes(
 ) {
     let files = [PackageSource::new(source.path, source.source)];
     let language = source.facts.language().clone();
-    let namespace = NamespaceInput::project(
-        &SymbolOwner::Local,
+    let namespace = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
         &language,
         &files,
         &[],

@@ -400,7 +400,7 @@ impl<'a> ImportedOwners<'a> {
         {
             return false;
         }
-        if definition.identity.path().namespace().len() < 2 {
+        if definition.identity.path().module().len() < 2 {
             return false;
         }
         let namespace = definition.identity.path().with_declarations(Vec::new());

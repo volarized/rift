@@ -74,7 +74,7 @@ fn validate_request(request: &FlowsParams) -> Result<(), RiftError> {
         request.registry.as_ref(),
         request.revision.as_ref(),
     )?;
-    if from.owner() != to.owner() {
+    if from.namespace() != to.namespace() {
         return Err(failure::request_invalid(
             "validate_request",
             "to",

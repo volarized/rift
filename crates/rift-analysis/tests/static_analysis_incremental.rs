@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use rift_analysis::{
-    ExactPackageInput, ExactPackageLimits, IndexedFile, NamespaceInput, PackageAnalysis,
+    ExactPackageInput, ExactPackageLimits, IndexedFile, ModulePlacementInput, PackageAnalysis,
     PackageAnalyzer, PackageDependency, PackageSource, PackageSyntax, WorkspaceSemantics,
 };
 use rift_core::{
@@ -14,7 +14,7 @@ use rift_core::{
 };
 use rift_protocol::canonical::canonical_json;
 use rift_protocol::identity::SymbolFqdn;
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::{EdgeKind, Language, PackageIdentity};
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
@@ -54,8 +54,8 @@ fn workspace(
     let manifest_path = ProjectPath::new("package.json").expect("manifest");
     let manifest = format!(r#"{{"type":"{mode}"}}"#);
     let context = [PackageSource::new(&manifest_path, &manifest)];
-    let input = NamespaceInput::project(
-        &SymbolOwner::Local,
+    let input = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
         &language,
         &sources,
         &context,
@@ -188,7 +188,7 @@ fn dependency_reselection_rebuilds_export_evidence_over_retained_syntax() {
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest");
     let root = ProjectPath::new("src/lib.rs").expect("library");
     let app = package("app");
-    let owner = app.owner().expect("app owner");
+    let owner = app.namespace().expect("app owner");
     let app_origin = origin(app);
     let app_sources = [PackageSource::new(
         &root,
@@ -198,7 +198,7 @@ fn dependency_reselection_rebuilds_export_evidence_over_retained_syntax() {
     let mut old = None;
     for (revision, name) in [(1, "jobs"), (2, "tasks")] {
         let dependency = package(name);
-        let dependency_owner = dependency.owner().expect("dependency owner");
+        let dependency_owner = dependency.namespace().expect("dependency owner");
         let unit = SourceUnitId::for_owner(dependency_owner.clone(), root.as_str())
             .expect("dependency source unit");
         let dependency_origin = origin(dependency);

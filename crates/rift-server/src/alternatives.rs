@@ -162,7 +162,7 @@ impl RankingSource<'_> {
                     return Ok(None);
                 };
                 let identity = rift_protocol::identity::SymbolFqdn::parse(key.as_str())?;
-                Ok((identity.owner() == requested.owner()
+                Ok((identity.namespace() == requested.namespace()
                     && identity.language() == requested.language())
                 .then_some(identity))
             }

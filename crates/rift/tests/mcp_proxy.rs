@@ -1297,7 +1297,7 @@ async fn stale_lock_document_yields_a_fresh_election() -> TestResult {
         identity: rift_binary_identity()?,
         server: None,
         root: None,
-        owner: None,
+        namespace: None,
     };
     fs::write(document_path(root), serde_json::to_vec(&stale)?)?;
     assert!(
@@ -1700,7 +1700,7 @@ async fn held_election_without_a_server_refuses_with_operator_guidance() -> Test
         identity: rift_binary_identity()?,
         server: None,
         root: None,
-        owner: None,
+        namespace: None,
     })?;
 
     let (client, stderr) = relayed_proxy_client(root).await?;

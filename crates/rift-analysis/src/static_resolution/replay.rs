@@ -24,7 +24,7 @@ use rift_protocol::read::EdgeKind;
 use rift_provider::{NormalizedGraph, NormalizedTarget, PublicationSet};
 use rift_syntax::{ByteRange, DocumentPlacement, StaticCall, SyntaxFacts, SyntaxLimits};
 
-use crate::{NamespaceInput, RustTarget};
+use crate::{ModulePlacementInput, RustTarget};
 
 use super::javascript::{AssignedMemberSite, ModuleContext};
 use super::javascript_parameters::ParameterReads;
@@ -325,8 +325,8 @@ struct RustContext {
 }
 
 impl RustContext {
-    fn captured(namespace: &NamespaceInput<'_>) -> Option<Self> {
-        let owner = namespace.owner().local_scope().ok()?;
+    fn captured(namespace: &ModulePlacementInput<'_>) -> Option<Self> {
+        let owner = namespace.namespace().local_scope().ok()?;
         let manifests = namespace
             .files()
             .iter()
@@ -978,7 +978,7 @@ impl<'index, 'source> Replay<'index, 'source> {
     #[rift_tracing::timed("analysis.static_replay_setup", component = "analysis")]
     pub(super) fn new(
         index: &'index Index<'source>,
-        namespace: &NamespaceInput<'_>,
+        namespace: &ModulePlacementInput<'_>,
         no_shared_sources: bool,
         previous: Option<&'index StaticReplay>,
         artifacts: Option<&'index StaticReplaySource<'index>>,
@@ -1741,7 +1741,7 @@ impl StaticReplay {
     pub(super) fn rust_tables_for(
         &self,
         files: &BTreeMap<&str, File<'_>>,
-        namespace: &NamespaceInput<'_>,
+        namespace: &ModulePlacementInput<'_>,
     ) -> Option<PreparedRust<'_>> {
         let imports = self.rust_tables.imports.as_ref();
         let member_types = self.rust_tables.member_types.as_ref();
@@ -1792,7 +1792,7 @@ impl StaticReplay {
         &self,
         graph: &NormalizedGraph,
         files: &BTreeMap<&str, File<'_>>,
-        namespace: &NamespaceInput<'_>,
+        namespace: &ModulePlacementInput<'_>,
     ) -> Option<usize> {
         let used = self.rust_namespace_used?;
         self.rust_late.as_ref()?;

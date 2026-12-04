@@ -1196,7 +1196,7 @@ mod tests {
             identity: server.identity.clone(),
             server: None,
             root: None,
-            owner: None,
+            namespace: None,
         };
         crate::http::request_stop(&lock)
             .await

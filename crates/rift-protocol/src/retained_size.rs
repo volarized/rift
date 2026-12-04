@@ -1,6 +1,6 @@
 use get_size2::{GetSize, GetSizeTracker};
 
-impl GetSize for crate::identity::SymbolOwner {
+impl GetSize for crate::identity::SymbolNamespace {
     fn get_size(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(get_size2::GetSize::get_heap_size(self))
     }
@@ -529,9 +529,9 @@ mod tests {
             name.push_str("docs");
             let capacity = name.capacity();
             let owner = if profile {
-                crate::identity::SymbolOwner::ProfileLocal { name }
+                crate::identity::SymbolNamespace::ProfileLocal { name }
             } else {
-                crate::identity::SymbolOwner::NamedLocal { name }
+                crate::identity::SymbolNamespace::NamedLocal { name }
             };
             assert_eq!(owner.get_heap_size(), capacity);
             assert_eq!(owner.get_size(), std::mem::size_of_val(&owner) + capacity);
@@ -551,7 +551,7 @@ mod tests {
         let mut name = String::with_capacity(512);
         name.push_str("docs");
         let capacity = project.capacity() + name.capacity();
-        let owner = crate::identity::SymbolOwner::NamedProfileLocal { project, name };
+        let owner = crate::identity::SymbolNamespace::NamedProfileLocal { project, name };
         assert_eq!(owner.get_heap_size(), capacity);
         assert_eq!(owner.get_size(), std::mem::size_of_val(&owner) + capacity);
     }
@@ -565,7 +565,7 @@ mod tests {
         };
         let (manager, registry, name) = (held("cargo"), held("crates.io"), held("demo"));
         let capacity = manager.capacity() + registry.capacity() + name.capacity();
-        let package = crate::identity::SymbolOwner::Package {
+        let package = crate::identity::SymbolNamespace::Package {
             manager,
             registry,
             name,
@@ -573,7 +573,7 @@ mod tests {
         assert_eq!(package.get_heap_size(), capacity);
         let runtime = held("cpython");
         let capacity = runtime.capacity();
-        let runtime = crate::identity::SymbolOwner::Runtime { runtime };
+        let runtime = crate::identity::SymbolNamespace::Runtime { runtime };
         assert_eq!(runtime.get_heap_size(), capacity);
     }
 

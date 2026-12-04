@@ -313,7 +313,7 @@ pub(super) fn checked_units<'a>(
             let identity = SymbolFqdn::parse(id.as_str()).ok()?;
             (object.language.name == "rust"
                 && object.kinds.contains(&SymbolKind::Callable)
-                && identity.matches_owner(&publication.owner))
+                && identity.matches_namespace(&publication.namespace))
             .then_some((id, object))
         })
         .collect::<BTreeMap<_, _>>();

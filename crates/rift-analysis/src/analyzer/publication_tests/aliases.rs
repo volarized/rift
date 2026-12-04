@@ -12,7 +12,7 @@ fn analysis(javascript: &str, captured_metadata: bool) -> PackageAnalysis {
         name: "prettier".to_owned(),
         version: "3.8.5".to_owned(),
     };
-    let owner = package.owner().expect("defining package owner");
+    let owner = package.namespace().expect("defining package owner");
     let origin = ContributionOrigin::new(
         Some(rift_core::SourceLocation::Dependency { package }),
         rift_core::SourceKind::Authored,
@@ -48,7 +48,7 @@ fn analysis(javascript: &str, captured_metadata: bool) -> PackageAnalysis {
     PackageAnalyzer::analyze(input, 1).expect("normalized entry declarations")
 }
 
-fn identity(owner: &SymbolOwner, names: &[&str]) -> SymbolFqdn {
+fn identity(owner: &SymbolNamespace, names: &[&str]) -> SymbolFqdn {
     let identity = rift_protocol::identity::SymbolFqdn::new(
         owner.clone(),
         &Language::from_identity_segment("javascript").expect("language"),
@@ -65,9 +65,9 @@ fn identity(owner: &SymbolOwner, names: &[&str]) -> SymbolFqdn {
 fn explicit_alias_keeps_defining_object_and_original_export_span() {
     let analysis = analysis(JAVASCRIPT, true);
     let publication = analysis.publication();
-    let definition = identity(&publication.owner, &["prettier", "format2"]);
-    let alias = identity(&publication.owner, &["prettier", "format"]);
-    let nested = identity(&publication.owner, &["prettier", "SemVer", "format"]);
+    let definition = identity(&publication.namespace, &["prettier", "format2"]);
+    let alias = identity(&publication.namespace, &["prettier", "format"]);
+    let nested = identity(&publication.namespace, &["prettier", "SemVer", "format"]);
     let object = publication
         .objects
         .iter()
@@ -188,8 +188,8 @@ fn alias_collision_retains_definitions_without_arbitrary_target() {
         true,
     );
     let publication = analysis.publication();
-    let lexical = identity(&publication.owner, &["prettier", "format"]);
-    let other = identity(&publication.owner, &["prettier", "format2"]);
+    let lexical = identity(&publication.namespace, &["prettier", "format"]);
+    let other = identity(&publication.namespace, &["prettier", "format2"]);
     assert!(
         publication
             .objects
@@ -220,8 +220,8 @@ fn alias_collision_retains_definitions_without_arbitrary_target() {
 fn public_alias_keeps_original_export_binding_and_incoming_target() {
     let analysis = analysis(JAVASCRIPT, true);
     let publication = analysis.publication();
-    let definition = identity(&publication.owner, &["prettier", "format2"]);
-    let alias = identity(&publication.owner, &["prettier", "format"]);
+    let definition = identity(&publication.namespace, &["prettier", "format2"]);
+    let alias = identity(&publication.namespace, &["prettier", "format"]);
     let edge = publication
         .edges
         .iter()

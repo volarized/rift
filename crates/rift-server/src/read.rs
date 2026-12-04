@@ -159,7 +159,7 @@ impl ReadService {
     pub fn build_with_languages_cancellable(
         build: ReadServiceBuild<'_>,
     ) -> Result<Self, RiftError> {
-        Self::build_with_owner(build, rift_protocol::identity::SymbolOwner::Local)
+        Self::build_with_owner(build, rift_protocol::identity::SymbolNamespace::Local)
     }
 
     /// Builds a current-tree snapshot under one fixed local owner.
@@ -168,7 +168,7 @@ impl ReadService {
     /// Returns [`RiftError`] for invalid owner, configuration, root, bounds, or cancellation.
     pub fn build_with_owner(
         build: ReadServiceBuild<'_>,
-        owner: rift_protocol::identity::SymbolOwner,
+        owner: rift_protocol::identity::SymbolNamespace,
     ) -> Result<Self, RiftError> {
         let ReadServiceBuild {
             root,
@@ -804,7 +804,7 @@ impl ReadService {
         history: HistoryConfiguration,
     ) -> Result<Self, RiftError> {
         Self::at_revision_with_owner(
-            (root, rift_protocol::identity::SymbolOwner::Local),
+            (root, rift_protocol::identity::SymbolNamespace::Local),
             rev,
             limits,
             visibility,
@@ -819,7 +819,7 @@ impl ReadService {
     /// # Errors
     /// Returns [`RiftError`] for an invalid owner, revision, or configuration.
     pub fn at_revision_with_owner(
-        (root, owner): (&Path, rift_protocol::identity::SymbolOwner),
+        (root, owner): (&Path, rift_protocol::identity::SymbolNamespace),
         rev: &RevisionId,
         limits: WorkspaceIndexLimits,
         visibility: &SourceVisibility,
@@ -843,7 +843,7 @@ impl ReadService {
     /// # Errors
     /// Returns an error for an invalid owner, revision, or configuration.
     pub fn at_revision_with_owner_and_cache(
-        (root, owner): (&Path, rift_protocol::identity::SymbolOwner),
+        (root, owner): (&Path, rift_protocol::identity::SymbolNamespace),
         rev: &RevisionId,
         limits: WorkspaceIndexLimits,
         visibility: &SourceVisibility,
@@ -984,7 +984,7 @@ impl ReadService {
         cache: &WorkspaceContentCache,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), RiftError> {
-        if let Some(view) = cache.repository_view(self.index.owner(), policy)? {
+        if let Some(view) = cache.repository_view(self.index.namespace(), policy)? {
             self.index
                 .seed_repository_generations(visibility, commits_max, &view, cancelled)?;
         }
@@ -2111,7 +2111,7 @@ pub(crate) mod tests {
             _ => SymbolPath::declaration(vec![namespace.into()], declarations),
         };
         rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolOwner::Local,
+            rift_protocol::identity::SymbolNamespace::Local,
             &Language::from_identity_segment(language).expect("fixture language"),
             &path,
         )
@@ -3250,7 +3250,7 @@ pub(crate) mod tests {
             rift_core::encode_path(&retained),
         );
         let refused = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolOwner::Local,
+            rift_protocol::identity::SymbolNamespace::Local,
             &Language::from_identity_segment("rust")?,
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["beacon".into()],

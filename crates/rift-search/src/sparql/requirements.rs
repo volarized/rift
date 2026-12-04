@@ -29,9 +29,8 @@ impl HistoryRequirements {
     pub(super) fn include_patterns(&mut self, patterns: &[TriplePattern]) {
         self.required |= patterns.iter().any(history_property);
         self.supported &= history_patterns(patterns).is_some_and(|selection| match selection {
-            SymbolSelection::Identified(id) => {
-                rift_protocol::identity::SymbolFqdn::parse(id).is_ok_and(|id| id.owner().is_local())
-            }
+            SymbolSelection::Identified(id) => rift_protocol::identity::SymbolFqdn::parse(id)
+                .is_ok_and(|id| id.namespace().is_local()),
             _ => true,
         });
     }
@@ -690,7 +689,7 @@ fn usage_selection(
     let kind = if call_kind
         && !other_kind
         && rift_protocol::identity::SymbolFqdn::parse(seed.as_str())
-            .is_ok_and(|identity| identity.owner().is_local())
+            .is_ok_and(|identity| identity.namespace().is_local())
     {
         EdgeKind::Calls
     } else {
@@ -785,7 +784,7 @@ pub(super) fn symbol_patterns(patterns: &[TriplePattern]) -> Option<SymbolSelect
         if let TermPattern::NamedNode(subject) = &pattern.subject
             && let Ok(parsed) = rift_protocol::identity::SymbolFqdn::parse(subject.as_str())
         {
-            released |= !parsed.owner().is_local();
+            released |= !parsed.namespace().is_local();
             identity = Some(subject.as_str());
         }
         let NamedNodePattern::NamedNode(predicate) = &pattern.predicate else {
@@ -867,7 +866,7 @@ pub(super) fn history_patterns(patterns: &[TriplePattern]) -> Option<SymbolSelec
             continue;
         };
         let parsed = rift_protocol::identity::SymbolFqdn::parse(subject.as_str()).ok()?;
-        if !single_subject && !parsed.owner().is_local() {
+        if !single_subject && !parsed.namespace().is_local() {
             return None;
         }
         identity = Some(subject.as_str());

@@ -1282,7 +1282,7 @@ impl<'source> Index<'source> {
     pub(super) fn javascript_has_file_module(&self, file: &File<'source>) -> bool {
         matches!(
             &self.javascript.owner,
-            rift_protocol::identity::SymbolOwner::Package { manager, .. } if manager == "npm"
+            rift_protocol::identity::SymbolNamespace::Package { manager, .. } if manager == "npm"
         ) && file.document.placement.logical_identity(".").is_some()
             && !file.document.facts.has_errors()
     }

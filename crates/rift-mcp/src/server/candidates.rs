@@ -58,7 +58,7 @@ pub(crate) struct SearchCandidateRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchCandidateResponse {
     pub(crate) root: String,
-    pub(crate) owner: rift_protocol::identity::SymbolOwner,
+    pub(crate) namespace: rift_protocol::identity::SymbolNamespace,
     pub(crate) view: CapturedView,
     /// The revision the captured candidates read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,7 +232,7 @@ impl RiftMcp {
         let mut pools = vec![crate::global::candidates::SearchCandidatePool {
             backend: "local".to_owned(),
             root: captured.root,
-            owner: Some(captured.owner),
+            namespace: Some(captured.namespace),
             view: captured.view.clone(),
             revision: captured.revision,
             inputs: captured.inputs,
@@ -431,7 +431,7 @@ impl RiftMcp {
             .to_str()
             .ok_or_else(|| unavailable("project root is not UTF-8"))?
             .to_owned();
-        let owner = material.owner().clone();
+        let namespace = material.namespace().clone();
         let revision = resolved
             .published
             .reads
@@ -443,7 +443,7 @@ impl RiftMcp {
             .capture_with(material, limits, |view| {
                 let answer = SearchCandidateResponse {
                     root,
-                    owner,
+                    namespace,
                     view: view.clone(),
                     revision: Some(revision.clone()),
                     inputs,
@@ -554,7 +554,7 @@ impl RiftMcp {
         let accepted = views.captured_view_at(
             &view.id,
             std::path::Path::new(&response.root),
-            &response.owner,
+            &response.namespace,
             now,
         );
         match accepted {
@@ -744,7 +744,7 @@ mod captured_search_startup_tests {
             .get()
             .ok_or("startup must initialize local views")?;
         let selected = authority
-            .captured_view(captured.view.id.as_str(), &server.root, &captured.owner)?
+            .captured_view(captured.view.id.as_str(), &server.root, &captured.namespace)?
             .map_err(|reason| format!("{reason:?}"))?;
         assert_eq!(selected, captured.view);
         let now = std::time::SystemTime::now();
@@ -830,12 +830,12 @@ mod captured_search_startup_tests {
         };
         assert_eq!(continued.view, captured.view);
         assert_eq!(continued.root, captured.root);
-        assert_eq!(continued.owner, captured.owner);
+        assert_eq!(continued.namespace, captured.namespace);
         let authority = server.local_views.get().ok_or("captured authority")?;
         let foreign = authority.captured_view(
             captured.view.id.as_str(),
             &second.canonicalize()?,
-            &captured.owner,
+            &captured.namespace,
         )?;
         assert_eq!(
             foreign,
@@ -1103,13 +1103,17 @@ mod tests {
         let views = assembled.server.local_views.get().ok_or("local views")?;
         let foreign_root = tempfile::tempdir()?;
         assert_eq!(
-            views.captured_view(answer.view.id.as_str(), foreign_root.path(), &answer.owner)?,
+            views.captured_view(
+                answer.view.id.as_str(),
+                foreign_root.path(),
+                &answer.namespace
+            )?,
             Err(rift_protocol::symbol_read::SymbolUnavailableReason::ViewContext)
         );
         let accepted = views.captured_view(
             answer.view.id.as_str(),
             std::path::Path::new(&answer.root),
-            &answer.owner,
+            &answer.namespace,
         )?;
         assert_eq!(accepted, Ok(answer.view));
         Ok(())

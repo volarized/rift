@@ -222,7 +222,7 @@ impl<'read> CapturedCalls<'read> {
                 TraversalDirection::Out => edge.to(),
             };
             rift_protocol::identity::SymbolFqdn::parse(neighbor.as_str())
-                .is_ok_and(|identity| !identity.owner().is_local())
+                .is_ok_and(|identity| !identity.namespace().is_local())
         });
         self.combine(engine)
     }
@@ -261,7 +261,7 @@ impl<'read> CapturedCalls<'read> {
             // supplies the defining identity. A Rust trait call can name the interface
             // at the site while the engine names the method in a local implementation.
             let external = rift_protocol::identity::SymbolFqdn::parse(neighbor.as_str())
-                .is_ok_and(|identity| !identity.owner().is_local());
+                .is_ok_and(|identity| !identity.namespace().is_local());
             if external
                 && (comparison.at(&span, callee).any(|(_, destinations)| {
                     destinations.iter().any(|(_, destination)| {
@@ -324,7 +324,7 @@ fn rust_trait_method(
     method: &SymbolFqdn,
 ) -> Option<bool> {
     let identity = SymbolFqdn::parse(method.as_str()).ok()?;
-    if !identity.owner().is_local() || identity.language().name != "rust" {
+    if !identity.namespace().is_local() || identity.language().name != "rust" {
         return None;
     }
     let target = SymbolFqdn::parse(target.as_str()).ok()?;

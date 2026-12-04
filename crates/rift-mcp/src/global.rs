@@ -483,10 +483,10 @@ impl GlobalState {
 /// several versions; the global API then answers the newest release it collected.
 pub(crate) fn workspace_release(
     context: &DependencyContext,
-    owner: &rift_protocol::identity::SymbolAddressOwner,
+    owner: &rift_protocol::identity::SymbolAddressNamespace,
     registry: Option<&rift_protocol::identity::Registry>,
 ) -> Option<rift_protocol::revision::Revision> {
-    let rift_protocol::identity::SymbolOwner::Package { manager, name, .. } = owner else {
+    let rift_protocol::identity::SymbolNamespace::Package { manager, name, .. } = owner else {
         return None;
     };
     let mut releases = context.entries().iter().filter_map(|entry| {
@@ -618,8 +618,8 @@ async fn captured_callee_source(
         if position.revision.as_ref() != Some(&release)
             || parsed.ok().is_none_or(|identity| {
                 runtime
-                    .owner()
-                    .map_or(true, |owner| !identity.matches_owner(&owner))
+                    .namespace()
+                    .map_or(true, |owner| !identity.matches_namespace(&owner))
             })
         {
             return Ok(false);
@@ -2643,7 +2643,7 @@ mod tests {
     #[test]
     fn a_package_read_without_a_revision_selects_the_one_pinned_release() {
         use rift_protocol::dependencies::RequestedPackage;
-        use rift_protocol::identity::SymbolOwner;
+        use rift_protocol::identity::SymbolNamespace;
         let pinned = |packages: &[(&str, Option<&str>)]| {
             let requested = packages
                 .iter()
@@ -2656,13 +2656,13 @@ mod tests {
                 .collect::<Vec<_>>();
             DependencyContext::default().with_requested(&requested, rift_dependency::PACKAGES_MAX)
         };
-        let owner = SymbolOwner::Package {
+        let owner = SymbolNamespace::Package {
             manager: "cargo".to_owned(),
             registry: "crates.io".to_owned(),
             name: "demo".to_owned(),
         };
-        let release = |context: &DependencyContext, owner: &SymbolOwner| {
-            super::workspace_release(context, &owner.address_owner(), None)
+        let release = |context: &DependencyContext, owner: &SymbolNamespace| {
+            super::workspace_release(context, &owner.address_namespace(), None)
                 .map(|revision| revision.to_string())
         };
         assert_eq!(
@@ -2678,7 +2678,7 @@ mod tests {
         ] {
             assert_eq!(release(&context, &owner), None, "{:?}", context.entries());
         }
-        let runtime = SymbolOwner::Runtime {
+        let runtime = SymbolNamespace::Runtime {
             runtime: "cpython".to_owned(),
         };
         assert_eq!(release(&pinned(&[("demo", Some("1.0.0"))]), &runtime), None);

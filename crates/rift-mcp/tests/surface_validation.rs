@@ -142,13 +142,13 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
 
 /// Exact retrieval reaches the released owner its canonical identity names.
 fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
-    use rift_protocol::{identity::SymbolOwner, symbol_read::SymbolFqdns};
+    use rift_protocol::{identity::SymbolNamespace, symbol_read::SymbolFqdns};
     if matches!(name, "symbols" | "edges" | "facets") {
         let names = serde_json::from_value::<SymbolFqdns>(request["fqdn"].clone()).ok()?;
         return Some(names.iter().any(|name| {
             matches!(
-                name.owner(),
-                SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+                name.namespace(),
+                SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
             )
         }));
     }
@@ -187,13 +187,13 @@ fn exact_reads_require_the_fqdn_field() {
 
 #[test]
 fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity() -> TestResult {
-    use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
     let package = global_api::collected_identity(global_api::SymbolFixture::Valid, "beacon");
     let runtime = global_api::named_identity(&global_api::NAMED_POSITIONS[0]);
     let local = SymbolFqdn::new(
-        SymbolOwner::Local,
+        SymbolNamespace::Local,
         &rift_protocol::read::Language::from_identity_segment("rust")?,
-        &rift_protocol::identity::SymbolPath::module(vec!["beacon".into()]),
+        &rift_protocol::identity::SymbolPath::from_module(vec!["beacon".into()]),
     )?
     .as_str()
     .to_owned();
@@ -413,7 +413,7 @@ async fn absent_request(
     let mut declarations = anchor.path().declarations().to_vec();
     name.clone_into(declarations.last_mut().ok_or("observed declaration name")?);
     let missing = SymbolFqdn::new(
-        anchor.owner().with_registry(None)?,
+        anchor.namespace().with_registry(None)?,
         &rift_protocol::read::Language::from_identity_segment(language)?,
         &anchor.path().with_declarations(declarations),
     )?;
@@ -962,7 +962,7 @@ async fn assert_complete_remote_binding(
         let unit = workspace_client::query::iri(row, "unit")?;
         let (owner, _) = rift_protocol::identity::parse_source_unit_identity(unit)?;
         assert!(
-            matches!(owner, Some(rift_protocol::identity::SymbolOwner::Package { name, .. })
+            matches!(owner, Some(rift_protocol::identity::SymbolNamespace::Package { name, .. })
             if name == "demo"),
             "original collected source owner: {unit}"
         );

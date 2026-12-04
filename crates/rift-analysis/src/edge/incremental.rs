@@ -631,7 +631,7 @@ mod tests {
 
     fn callee() -> SymbolFqdn {
         let identity = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolOwner::Local,
+            rift_protocol::identity::SymbolNamespace::Local,
             &rift_core::Language {
                 name: "rust".to_owned(),
                 dialect: None,

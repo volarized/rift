@@ -13,8 +13,8 @@ use rift_syntax::{
 use super::javascript_scopes::Scopes;
 use super::javascript_workspaces::WorkspacePackages;
 use super::{Binding, File, Index, StaticOccurrence, StaticReplay, StaticResolution, Target, Work};
-use crate::NamespaceInput;
-use crate::analyzer::namespace::typescript::{
+use crate::ModulePlacementInput;
+use crate::analyzer::module::typescript::{
     PackageFiles, PackageImports, nested_runtime_candidates,
 };
 
@@ -43,7 +43,7 @@ pub(super) struct PackageModes<'source> {
     module_syntax: std::collections::BTreeSet<&'source str>,
     imports: Option<PackageImports>,
     workspace: WorkspacePackages,
-    pub(super) owner: rift_protocol::identity::SymbolOwner,
+    pub(super) owner: rift_protocol::identity::SymbolNamespace,
     pub(super) scopes: BTreeMap<&'source str, Arc<Scopes>>,
     pub(super) reused_scopes: usize,
 }
@@ -139,7 +139,7 @@ impl ModuleContext {
 
 impl<'source> PackageModes<'source> {
     pub(super) fn new(
-        namespace: &NamespaceInput<'_>,
+        namespace: &ModulePlacementInput<'_>,
         files: &BTreeMap<&'source str, File<'source>>,
         work: &mut Work,
         previous: Option<&StaticReplay>,
@@ -218,7 +218,7 @@ impl<'source> PackageModes<'source> {
             module_syntax,
             imports: PackageImports::captured(namespace),
             workspace,
-            owner: namespace.owner().clone(),
+            owner: namespace.namespace().clone(),
             scopes,
             reused_scopes,
         })

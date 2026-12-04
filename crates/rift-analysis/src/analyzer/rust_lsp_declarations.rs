@@ -181,7 +181,7 @@ fn matches_source(
     let Ok(identity) = SourceUnitId::parse(unit.unit.as_str()) else {
         return false;
     };
-    identity.source_owner() == Some(&publication.owner)
+    identity.source_owner() == Some(&publication.namespace)
         && identity.key().as_str() == file.path.as_str()
         && file.digest == FileDigest::of(unit.source.as_bytes())
         && file_digest(file.digest) == unit.content_digest
@@ -292,7 +292,9 @@ impl<'a> Supplement<'a> {
             let Ok(callable) = SymbolFqdn::parse(owner.symbol.as_str()) else {
                 continue;
             };
-            if !callable.matches_owner(&publication.owner) || callable.language() != unit.language {
+            if !callable.matches_namespace(&publication.namespace)
+                || callable.language() != unit.language
+            {
                 continue;
             }
             let start = usize::try_from(range.start()).unwrap_or(usize::MAX);
@@ -373,7 +375,7 @@ impl<'a> Supplement<'a> {
             public: false,
             digest: Digest(String::new()),
         };
-        declaration.digest = digest_of(&declaration, &publication.owner)?;
+        declaration.digest = digest_of(&declaration, &publication.namespace)?;
         let (kind, portable) = match (self.proof, observation.parameter) {
             (BindingProof::ShorthandDefinition, _) => ("shorthand_binding", SymbolKind::Value),
             (_, true) => ("parameter_binding", SymbolKind::Parameter),
@@ -388,7 +390,7 @@ impl<'a> Supplement<'a> {
             },
         );
         self.objects.push(Symbol {
-            registry: publication.owner.registry(),
+            registry: publication.namespace.registry(),
             fqdn: Some(symbol),
             language: unit.language.clone(),
             name: name.to_owned(),

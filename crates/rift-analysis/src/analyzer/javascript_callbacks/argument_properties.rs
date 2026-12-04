@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::PortableSymbolFacts;
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::{PackageAnalysisWarning, PackageSymbol, StoredEdge};
 use rift_protocol::read::{
     Digest, EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitSpan,
@@ -30,12 +30,12 @@ impl Records {
     /// Places argument properties after the earlier declarations and their edges.
     pub(in crate::analyzer) fn retain_javascript_callback_argument_properties(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
         if self.symbols_truncated
-            || !matches!(owner, SymbolOwner::Package { manager, .. } if manager == "npm")
+            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
         {
             return Ok(());
         }
@@ -134,12 +134,12 @@ impl Records {
     /// Retains written literal properties under an exact anonymous function argument.
     pub(in crate::analyzer) fn retain_written_callback_argument_properties(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
         if self.symbols_truncated
-            || !matches!(owner, SymbolOwner::Package { manager, .. } if manager == "npm")
+            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
         {
             return Ok(());
         }
@@ -227,7 +227,7 @@ impl Records {
 
     fn publish_callback_argument_properties<'file, 'source: 'file>(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         limits: ExactPackageLimits,
         candidates: impl IntoIterator<Item = ArgumentProperty<'file, 'source>>,
         occupied: &mut BTreeSet<SymbolFqdn>,
@@ -327,7 +327,7 @@ impl Records {
 }
 
 fn argument_property_identity(
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
     property: &SyntaxSymbol,
     container: &SymbolFqdn,
 ) -> Result<Option<SymbolFqdn>, RiftError> {
@@ -337,7 +337,7 @@ fn argument_property_identity(
         property.name, property.declaration_ordinal
     ));
     Ok(parent
-        .matches_owner(owner)
+        .matches_namespace(owner)
         .then(|| parent.with_path(&path).ok())
         .flatten())
 }

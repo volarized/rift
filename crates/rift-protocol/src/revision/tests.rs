@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::{REVISION_BYTES_MAX, Revision, RevisionPoint, RevisionViolation};
-use crate::identity::SymbolOwner;
+use crate::identity::SymbolNamespace;
 
 const COMMIT: &str = "1f2080e49da12fee4431e6872630509355cd62d1";
 const TREE: &str = "4e1b6c1ab5d6ddbd.1764460800000123";
@@ -52,7 +52,7 @@ fn a_git_revision_names_a_commit_only_with_a_complete_lowercase_id() {
 #[test]
 fn release_and_tree_forms_carry_their_coordinates_and_no_git_spelling() {
     let release = Revision::parse("rift://revision/cargo/crates.io/serde@1.0.228").expect("ok");
-    let owner = SymbolOwner::Package {
+    let owner = SymbolNamespace::Package {
         manager: "cargo".to_owned(),
         registry: "crates.io".to_owned(),
         name: "serde".to_owned(),
@@ -71,7 +71,7 @@ fn release_and_tree_forms_carry_their_coordinates_and_no_git_spelling() {
     assert_eq!(tree.point(), RevisionPoint::Tree(TREE));
     assert_eq!(tree.git_revision(), None);
     assert_eq!(tree.release_version(), None);
-    assert!(Revision::release(&SymbolOwner::Local, "1.0.0").is_err());
+    assert!(Revision::release(&SymbolNamespace::Local, "1.0.0").is_err());
     assert!(Revision::tree(COMMIT).is_err());
     for serial in ["0", "18446744073709551615"] {
         assert!(Revision::tree(&format!("4e1b6c1ab5d6ddbd.{serial}")).is_ok());

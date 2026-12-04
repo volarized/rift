@@ -165,7 +165,7 @@ impl VocabularyClass {
         match self {
             Self::Edge => "One directed edge between symbols, with its provider and derivation.",
             Self::Symbol => {
-                "A logical, timeless unit of code: `rift://symbol/<owner>/<language>/<qualified path>`. Several declarations of one path are several facets of one symbol."
+                "A logical, timeless unit of code with an FQDN such as `rift://symbol/<namespace>/<language>/<qualified path>`. Several declarations of one path are several facets of one symbol."
             }
             Self::SyntaxElement => {
                 "A syntax element, written as a blank node: inside a declaration it carries `of`, `declaration` and `index`, outside every declaration `unit` and `index`. It has one `range` at the read's revision."

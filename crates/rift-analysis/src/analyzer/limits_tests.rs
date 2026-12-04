@@ -148,7 +148,7 @@ fn test_package_publication_limits_validate_supported_capacity_and_ordering() {
 #[test]
 fn test_edge_configuration_preserves_declaration_only_package_analysis() {
     let package = identity();
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = language(ShippedLanguage::Rust);
     let origin = origin(&package);
     let path = ProjectPath::new("src/lib.rs").expect("source path");
@@ -280,7 +280,7 @@ fn analyze(
     second: &str,
 ) -> Result<PackageAnalysis, RiftError> {
     let package = identity();
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = language(ShippedLanguage::Python);
     let origin = origin(&package);
     let first_path = ProjectPath::new("pkg/a.py").expect("path");
@@ -471,7 +471,7 @@ fn test_retained_total_counts_only_published_document_copies() {
 fn test_notebook_document_bound_keeps_cells_and_counts_only_published_source() {
     let notebook = r#"{"cells":[{"cell_type":"markdown","id":"first","source":"First."},{"cell_type":"markdown","id":"second","source":"Second."}],"metadata":{}}"#;
     let package = identity();
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = language(ShippedLanguage::Python);
     let origin = origin(&package);
     let path = ProjectPath::new("notebooks/guide.ipynb").expect("notebook path");
@@ -571,7 +571,7 @@ fn supplemental_rust_macro_import_keeps_prior_edges_at_the_cap() {
         "callee(); ".repeat(128),
     );
     let package = identity();
-    let owner = package.owner().expect("package owner");
+    let owner = package.namespace().expect("package owner");
     let language = language(ShippedLanguage::Rust);
     let origin = origin(&package);
     let root = ProjectPath::new("src/lib.rs").expect("library path");
@@ -759,7 +759,7 @@ fn rust_extern_capacity_sources(body: &str) -> (String, String) {
 
 fn collect_rust_extern_capacity(source: &str, capacity: Option<usize>) -> PackageAnalysis {
     let package = identity();
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = language(ShippedLanguage::Rust);
     let origin = origin(&package);
     let root = ProjectPath::new("src/lib.rs").expect("library path");

@@ -17,7 +17,7 @@ fn test_rust_captured_configuration_selects_stored_facts_without_guessing() {
         name: "fixture".into(),
         version: "0.1.0".into(),
     };
-    let owner = package.owner().expect("owner");
+    let owner = package.namespace().expect("owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,
@@ -121,7 +121,7 @@ fn test_rust_captured_configuration_refuses_invalid_flags_and_moved_metadata() {
         name: "fixture".into(),
         version: "0.1.0".into(),
     };
-    let owner = package.owner().expect("owner");
+    let owner = package.namespace().expect("owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,
@@ -211,7 +211,7 @@ fn test_rust_target_conditions_follow_the_selected_target() {
         name: "fixture".into(),
         version: "0.1.0".into(),
     };
-    let owner = package.owner().expect("owner");
+    let owner = package.namespace().expect("owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,

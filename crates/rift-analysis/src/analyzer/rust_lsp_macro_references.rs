@@ -193,7 +193,7 @@ fn macro_targets<'a>(
         .filter_map(|object| {
             let identity = object.fqdn.as_ref()?;
             let owner = SymbolFqdn::parse(identity.as_str()).ok()?;
-            (owner.matches_owner(&publication.owner)
+            (owner.matches_namespace(&publication.namespace)
                 && object.language.name == "rust"
                 && matches!(
                     object.kind.0.as_str(),

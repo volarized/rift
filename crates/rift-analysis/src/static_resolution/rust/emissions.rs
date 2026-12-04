@@ -9,7 +9,7 @@ use rift_core::{LoopBudget, ProjectPath};
 use rift_protocol::read::SymbolKind;
 
 use super::{
-    File, FileNamespace, Method, Namespaces, Target, Work, inherent_member, insert,
+    File, FileModulePaths, Method, Namespaces, Target, Work, inherent_member, insert,
     structural_owner,
 };
 use crate::static_resolution::replay::StaticReplay;
@@ -189,7 +189,7 @@ impl<'source> Namespaces<'source> {
         capture: bool,
         saved: &mut Emissions,
     ) -> Option<()> {
-        let mut ns = FileNamespace {
+        let mut ns = FileModulePaths {
             base: file.document.placement.module_path().to_vec(),
             inline: vec![],
         };
@@ -337,7 +337,7 @@ impl<'source> Namespaces<'source> {
         target: Target<'source>,
         path: Vec<String>,
         emission: Emission,
-        ns: &mut FileNamespace<'source>,
+        ns: &mut FileModulePaths<'source>,
     ) {
         let symbol = target.symbol;
         if emission.conditional {

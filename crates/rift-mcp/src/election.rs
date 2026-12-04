@@ -106,7 +106,7 @@ pub fn claim(root: &Path) -> Result<ElectionGuard, RiftError> {
 /// Returns the existing election error for an invalid root or owner, or a held election.
 pub fn claim_with_owner(
     root: &Path,
-    owner: &rift_protocol::identity::SymbolOwner,
+    owner: &rift_protocol::identity::SymbolNamespace,
 ) -> Result<ElectionGuard, RiftError> {
     let canonical = crate::storage::owner::validated_root(root, owner)?;
     let mut guard = claim_state_directory(&crate::storage::workspace_state_directory(
@@ -213,19 +213,19 @@ pub struct ElectionGuard {
     election_file: rift_tracing::Held<std::fs::File>,
     state_directory: PathBuf,
     document_path: PathBuf,
-    workspace: Option<(PathBuf, rift_protocol::identity::SymbolOwner)>,
+    workspace: Option<(PathBuf, rift_protocol::identity::SymbolNamespace)>,
 }
 
 impl ElectionGuard {
     /// Checks that this guard holds the requested workspace's election.
     pub(crate) fn validate_workspace(&self, root: &Path) -> Result<(), RiftError> {
-        self.validate_workspace_owner(root, &rift_protocol::identity::SymbolOwner::Local)
+        self.validate_workspace_owner(root, &rift_protocol::identity::SymbolNamespace::Local)
     }
 
     pub(crate) fn validate_workspace_owner(
         &self,
         root: &Path,
-        owner: &rift_protocol::identity::SymbolOwner,
+        owner: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<(), RiftError> {
         let state = crate::storage::workspace_state_directory(root, owner)?;
         let requested = std::fs::canonicalize(&state).map_err(|source| {
@@ -480,14 +480,18 @@ enum ElectionState {
 pub fn probe(root: &Path) -> ServerPresence {
     let state = root.join(RIFT_STATE_DIRECTORY);
     if let Ok(lock) = published_document_in(&state)
-        && validate_workspace_lock(root, &rift_protocol::identity::SymbolOwner::Local, &lock)
-            .is_err()
+        && validate_workspace_lock(
+            root,
+            &rift_protocol::identity::SymbolNamespace::Local,
+            &lock,
+        )
+        .is_err()
     {
         return ServerPresence::Stale(StaleReason::DocumentMalformed);
     }
     let presence = probe_state_directory(&state);
     if let ServerPresence::Serving(lock) = &presence
-        && validate_workspace_lock(root, &rift_protocol::identity::SymbolOwner::Local, lock)
+        && validate_workspace_lock(root, &rift_protocol::identity::SymbolNamespace::Local, lock)
             .is_err()
     {
         return ServerPresence::Stale(StaleReason::DocumentMalformed);
@@ -501,12 +505,12 @@ pub fn probe(root: &Path) -> ServerPresence {
 /// Returns the existing election storage error for a different root or owner.
 pub fn validate_workspace_lock(
     root: &Path,
-    owner: &rift_protocol::identity::SymbolOwner,
+    owner: &rift_protocol::identity::SymbolNamespace,
     lock: &ServerLock,
 ) -> Result<(), RiftError> {
     let canonical = crate::storage::owner::validated_root(root, owner)?;
-    let accepted = match (&lock.root, &lock.owner) {
-        (None, None) => matches!(owner, rift_protocol::identity::SymbolOwner::Local),
+    let accepted = match (&lock.root, &lock.namespace) {
+        (None, None) => matches!(owner, rift_protocol::identity::SymbolNamespace::Local),
         (Some(recorded_root), Some(recorded_owner)) => {
             lock.workspace_context_is_valid()
                 && recorded_root == &canonical
@@ -533,7 +537,7 @@ pub fn validate_workspace_lock(
 /// Returns the existing election storage error for an invalid or different context.
 pub fn probe_with_owner(
     root: &Path,
-    owner: &rift_protocol::identity::SymbolOwner,
+    owner: &rift_protocol::identity::SymbolNamespace,
 ) -> Result<ServerPresence, RiftError> {
     Ok(observe_with_owner(root, owner)?.presence)
 }
@@ -541,7 +545,7 @@ pub fn probe_with_owner(
 /// One owner-bound probe with the reads that decided its presence.
 pub(crate) fn observe_with_owner(
     root: &Path,
-    owner: &rift_protocol::identity::SymbolOwner,
+    owner: &rift_protocol::identity::SymbolNamespace,
 ) -> Result<ElectionObservation, RiftError> {
     let state = crate::storage::workspace_state_directory(root, owner)?;
     if let Ok(lock) = published_document_in(&state) {
@@ -985,7 +989,7 @@ fn served_document(
         identity,
         server,
         root: None,
-        owner: None,
+        namespace: None,
     }
 }
 
@@ -1065,7 +1069,7 @@ pub async fn serve_elected_with_storage(
 /// # Errors
 /// Returns the existing election error for a different root, owner, or storage guard.
 pub async fn serve_elected_with_storage_for_owner(
-    workspace: (&Path, rift_protocol::identity::SymbolOwner),
+    workspace: (&Path, rift_protocol::identity::SymbolNamespace),
     guard: Arc<ElectionGuard>,
     shutdown: CancellationToken,
     storage: WorkspaceStorage,
@@ -1199,7 +1203,7 @@ async fn elect_and_serve(
     checkout: BuildCheckout,
 ) -> Result<ElectedServer, RiftError> {
     elect_and_serve_with_owner(
-        (root, rift_protocol::identity::SymbolOwner::Local),
+        (root, rift_protocol::identity::SymbolNamespace::Local),
         guard,
         shutdown,
         storage,
@@ -1211,7 +1215,7 @@ async fn elect_and_serve(
 }
 
 async fn elect_and_serve_with_owner(
-    (root, owner): (&Path, rift_protocol::identity::SymbolOwner),
+    (root, owner): (&Path, rift_protocol::identity::SymbolNamespace),
     guard: Arc<ElectionGuard>,
     shutdown: CancellationToken,
     storage: WorkspaceStorage,
@@ -1249,7 +1253,7 @@ async fn elect_and_serve_with_owner(
         Some(server.server_configuration().clone()),
     );
     document.root = Some(canonical_root);
-    document.owner = Some(owner);
+    document.namespace = Some(owner);
     match guard.publish(&document) {
         Ok(()) => Ok(ElectedServer { server, guard }),
         Err(error) => shut_down_unpublished(server, &serving_stop, error)
@@ -1397,7 +1401,7 @@ mod tests {
             },
             server: None,
             root: None,
-            owner: None,
+            namespace: None,
         }
     }
 
@@ -1460,24 +1464,26 @@ mod tests {
 
     #[test]
     fn lock_context_refuses_wrong_root_and_owner_without_allocation() -> TestResult {
-        use rift_protocol::identity::SymbolOwner;
+        use rift_protocol::identity::SymbolNamespace;
 
         let first = tempfile::tempdir()?;
         let second = tempfile::tempdir()?;
-        let owner = SymbolOwner::NamedLocal {
+        let owner = SymbolNamespace::NamedLocal {
             name: "cloud".to_owned(),
         };
         let mut lock = valid_document();
-        assert!(super::validate_workspace_lock(first.path(), &SymbolOwner::Local, &lock).is_ok());
+        assert!(
+            super::validate_workspace_lock(first.path(), &SymbolNamespace::Local, &lock).is_ok()
+        );
         assert!(super::validate_workspace_lock(first.path(), &owner, &lock).is_err());
         lock.root = Some(fs::canonicalize(first.path())?);
-        lock.owner = Some(owner.clone());
+        lock.namespace = Some(owner.clone());
         assert!(super::validate_workspace_lock(first.path(), &owner, &lock).is_ok());
         for (root, candidate) in [
-            (first.path(), SymbolOwner::Local),
+            (first.path(), SymbolNamespace::Local),
             (
                 first.path(),
-                SymbolOwner::NamedLocal {
+                SymbolNamespace::NamedLocal {
                     name: "other".to_owned(),
                 },
             ),
@@ -1494,11 +1500,11 @@ mod tests {
 
     #[test]
     fn named_election_publishes_only_its_fixed_context() -> TestResult {
-        use rift_protocol::identity::SymbolOwner;
+        use rift_protocol::identity::SymbolNamespace;
 
         let directory = tempfile::tempdir()?;
         let other_root = tempfile::tempdir()?;
-        let owner = SymbolOwner::NamedLocal {
+        let owner = SymbolNamespace::NamedLocal {
             name: "cloud".to_owned(),
         };
         let guard = super::claim_with_owner(directory.path(), &owner)?;
@@ -1506,9 +1512,9 @@ mod tests {
         assert!(guard.publish(&document).is_err());
         assert!(!guard.document_path.exists());
         document.root = Some(fs::canonicalize(directory.path())?);
-        document.owner = Some(SymbolOwner::Local);
+        document.namespace = Some(SymbolNamespace::Local);
         assert!(guard.publish(&document).is_err());
-        document.owner = Some(owner.clone());
+        document.namespace = Some(owner.clone());
         document.root = Some(fs::canonicalize(other_root.path())?);
         assert!(guard.publish(&document).is_err());
         assert!(!guard.document_path.exists());
@@ -1518,7 +1524,7 @@ mod tests {
             serde_json::from_slice::<ServerLock>(&fs::read(&guard.document_path)?)?,
             document
         );
-        document.owner = Some(SymbolOwner::NamedLocal {
+        document.namespace = Some(SymbolNamespace::NamedLocal {
             name: "other".to_owned(),
         });
         fs::write(&guard.document_path, serde_json::to_vec(&document)?)?;
@@ -1529,7 +1535,7 @@ mod tests {
 
     #[test]
     fn named_observation_never_adopts_the_primary_election() -> TestResult {
-        use rift_protocol::identity::SymbolOwner;
+        use rift_protocol::identity::SymbolNamespace;
 
         let directory = tempfile::tempdir()?;
         let (_listener, port) = answering_port()?;
@@ -1541,7 +1547,7 @@ mod tests {
             super::observe(directory.path()).presence,
             ServerPresence::Serving(_)
         ));
-        let owner = SymbolOwner::NamedLocal {
+        let owner = SymbolNamespace::NamedLocal {
             name: "cloud".to_owned(),
         };
         let state = crate::storage::workspace_state_directory(directory.path(), &owner)?;

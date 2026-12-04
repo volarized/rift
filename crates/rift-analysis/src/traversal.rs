@@ -129,7 +129,7 @@ mod tests {
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
 
-    use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
     use rift_protocol::read::{
         Edge, EdgeDerivation, EdgeKind, ExactKind, Extensions, HopDirection, Language,
     };
@@ -138,7 +138,7 @@ mod tests {
 
     fn identity(name: &str) -> SymbolFqdn {
         let identity = SymbolFqdn::new(
-            SymbolOwner::Local,
+            SymbolNamespace::Local,
             &Language::from_identity_segment("rust").expect("fixture language"),
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["beacon".to_owned()],

@@ -41,7 +41,7 @@ fn analyzed(modules: &[(String, String)], syntax_depth_max: usize) -> Vec<Stored
         name: "beacon".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = ShippedLanguage::Python.language();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),

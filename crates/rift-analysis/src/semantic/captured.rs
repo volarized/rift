@@ -6,14 +6,14 @@ use rift_error::{RiftError, errors};
 use rift_provider::NormalizedGraph;
 use rift_syntax::DocumentPlacement;
 
-use crate::analyzer::namespace::{
-    CapturedNamespaces, RustNamespaceCache, SelectedFile, TypeScriptNamespaceCache, placed_aliases,
+use crate::analyzer::module::{
+    CapturedModules, RustModuleCache, SelectedFile, TypeScriptModuleCache, placed_aliases,
     prepare_captured_context,
 };
 use crate::static_resolution::{
     CapturedRows, ProjectSymbolOrdinals, StaticReplaySource, StaticSource,
 };
-use crate::{IndexedFile, NamespaceInput};
+use crate::{IndexedFile, ModulePlacementInput};
 
 use super::{BuiltSemantics, PlacedFacts, PreparedSemantics, WorkspaceSemantics};
 
@@ -29,7 +29,7 @@ struct AdmittedSource {
 
 #[derive(Debug, Default)]
 pub(super) struct AdmittedSources {
-    owner: Option<rift_protocol::identity::SymbolOwner>,
+    owner: Option<rift_protocol::identity::SymbolNamespace>,
     files: BTreeMap<rift_core::ProjectPath, AdmittedSource>,
 }
 
@@ -65,7 +65,7 @@ impl AdmittedSources {
 
     fn document_anchors(
         &self,
-        owner: &rift_protocol::identity::SymbolOwner,
+        owner: &rift_protocol::identity::SymbolNamespace,
         file: &SelectedFile<'_>,
     ) -> Option<Arc<BTreeMap<String, rift_protocol::identity::SymbolFqdn>>> {
         // An errorful document may need validation under the current syntax limits.
@@ -178,13 +178,13 @@ impl SourceAdmission {
 #[derive(Debug)]
 pub struct PreparedProjectSemantics<'source> {
     prepared: PreparedSemantics,
-    input: NamespaceInput<'source>,
+    input: ModulePlacementInput<'source>,
     documents: Vec<&'source IndexedFile>,
     placements: Vec<PlacedFacts<'source>>,
     admitted: Vec<SourceAdmission>,
-    outside_namespaces: BTreeSet<rift_core::SourceUnitId>,
-    rust_namespace: Option<Arc<RustNamespaceCache>>,
-    typescript_namespace: Option<Arc<TypeScriptNamespaceCache>>,
+    outside_modules: BTreeSet<rift_core::SourceUnitId>,
+    rust_module_cache: Option<Arc<RustModuleCache>>,
+    typescript_module_cache: Option<Arc<TypeScriptModuleCache>>,
     held_definitions: Option<(
         Weak<rift_provider::PublicationSet>,
         Arc<crate::edge::UnitDefinitions>,
@@ -311,9 +311,9 @@ impl PreparedProjectSemantics<'_> {
         }
         let mut built =
             prepared.build_with_external(edges_max, previous, None, static_inputs, artifacts)?;
-        built.semantics.outside_namespaces = self.outside_namespaces;
-        built.semantics.rust_namespace = self.rust_namespace;
-        built.semantics.typescript_namespace = self.typescript_namespace;
+        built.semantics.outside_modules = self.outside_modules;
+        built.semantics.rust_module_cache = self.rust_module_cache;
+        built.semantics.typescript_module_cache = self.typescript_module_cache;
         if !resolve_static && admitted_all {
             built.semantics.defer_static_resolution(&sources);
         }
@@ -323,7 +323,7 @@ impl PreparedProjectSemantics<'_> {
             .and_then(|held| graph.carried_units_from(held));
         trace_admission(graph, &self.admitted, moved.map_or(0, BTreeSet::len));
         if resolve_static && admitted_all {
-            built.semantics.captured_sources.owner = Some(self.input.owner().clone());
+            built.semantics.captured_sources.owner = Some(self.input.namespace().clone());
             for ((document, placement), admission) in
                 self.documents.iter().zip(placements).zip(self.admitted)
             {
@@ -389,15 +389,15 @@ impl WorkspaceSemantics {
             .is_some_and(|source| source.carried)
     }
 
-    /// Builds project semantics from one captured owner, source set, and metadata set.
+    /// Builds project semantics from one captured namespace, source set, and metadata set.
     ///
-    /// Namespace placement uses the supplied retained facts and captured source bytes.
-    /// Physical units remain project units for both local and named local owners.
+    /// Module placement uses the supplied retained facts and captured source bytes.
+    /// Physical units remain project units for both local and named local namespaces.
     ///
     /// # Errors
-    /// Returns the existing input refusal for an owner or source outside the captured context.
+    /// Returns the existing input refusal for a namespace or source outside the captured context.
     pub fn build_captured_project_facts(
-        input: NamespaceInput<'_>,
+        input: ModulePlacementInput<'_>,
         documents: &[&IndexedFile],
         declarations_max: usize,
         edges_max: usize,
@@ -411,9 +411,9 @@ impl WorkspaceSemantics {
     /// Admits captured project declarations, including namespace aliases, before graph construction.
     ///
     /// # Errors
-    /// Returns the existing input refusal for an owner or source outside the captured context.
+    /// Returns the existing input refusal for a namespace or source outside the captured context.
     pub fn prepare_captured_project_facts<'source>(
-        input: NamespaceInput<'source>,
+        input: ModulePlacementInput<'source>,
         documents: &[&'source IndexedFile],
         declarations_max: usize,
         revision: u64,
@@ -433,38 +433,38 @@ impl WorkspaceSemantics {
     /// # Errors
     /// Returns the same context, placement and publication errors as fresh admission.
     pub fn prepare_captured_project_facts_after<'source>(
-        input: NamespaceInput<'source>,
+        input: ModulePlacementInput<'source>,
         documents: &[&'source IndexedFile],
         declarations_max: usize,
         revision: u64,
         previous: Option<&Self>,
     ) -> Result<PreparedProjectSemantics<'source>, RiftError> {
-        if !input.owner().is_local() {
+        if !input.namespace().is_local() {
             return errors::analysis::package_input_identity_invalid().fail();
         }
         let selected = selected_sources(&input, documents)?;
-        let CapturedNamespaces {
+        let CapturedModules {
             prepared: mut namespace,
-            rust: rust_namespace,
-            typescript: typescript_namespace,
+            rust: rust_module_cache,
+            typescript: typescript_module_cache,
         } = rift_tracing::traced!(component = "analysis", operation = "analysis.namespace", {
             prepare_captured_context(
                 &input,
                 &selected,
                 documents,
-                previous.and_then(|prior| prior.rust_namespace.as_ref()),
-                previous.and_then(|prior| prior.typescript_namespace.as_deref()),
+                previous.and_then(|prior| prior.rust_module_cache.as_ref()),
+                previous.and_then(|prior| prior.typescript_module_cache.as_deref()),
                 &|file| {
                     previous?
                         .captured_sources
-                        .document_anchors(input.owner(), file)
+                        .document_anchors(input.namespace(), file)
                 },
             )
         });
         let prior_sources = previous
             .map(|previous| &previous.captured_sources)
-            .filter(|sources| sources.owner.as_ref() == Some(input.owner()));
-        let (placed, outside_namespaces) = rift_tracing::traced!(
+            .filter(|sources| sources.owner.as_ref() == Some(input.namespace()));
+        let (placed, outside_modules) = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.project_placements",
             {
@@ -478,7 +478,7 @@ impl WorkspaceSemantics {
                         documents,
                         previous: previous
                             .and_then(|prior| prior.static_resolution.replay.as_deref()),
-                        namespace: typescript_namespace.as_deref(),
+                        namespace: typescript_module_cache.as_deref(),
                     },
                     prior_sources,
                 )
@@ -527,9 +527,9 @@ impl WorkspaceSemantics {
             documents: documents.to_vec(),
             placements: placed,
             admitted,
-            outside_namespaces,
-            rust_namespace,
-            typescript_namespace,
+            outside_modules,
+            rust_module_cache,
+            typescript_module_cache,
             held_definitions: previous.and_then(|prior| {
                 Some((
                     Arc::downgrade(prior.graph.publications()),
@@ -541,10 +541,10 @@ impl WorkspaceSemantics {
 }
 
 fn project_placements<'source>(
-    input: &NamespaceInput<'_>,
+    input: &ModulePlacementInput<'_>,
     documents: &[&'source IndexedFile],
     selected: &[SelectedFile<'_>],
-    namespace: &mut crate::analyzer::namespace::PreparedNamespace,
+    namespace: &mut crate::analyzer::module::PreparedModule,
     declarations_max: usize,
     capture: crate::static_resolution::ReexportCapture<'_>,
     previous: Option<&AdmittedSources>,
@@ -575,13 +575,13 @@ fn project_placements<'source>(
         Some(capture),
         || errors::analysis::package_input_identity_invalid().error(),
     )?;
-    let mut outside_namespaces = BTreeSet::new();
+    let mut outside_modules = BTreeSet::new();
     let placed = placed
         .into_iter()
         .map(|document| {
             let path = document.path.as_str();
-            if namespace.outside_namespaces.contains(path) {
-                outside_namespaces.insert(document.placement.unit().clone());
+            if namespace.outside_modules.contains(path) {
+                outside_modules.insert(document.placement.unit().clone());
             }
             let placement = document
                 .placement
@@ -598,12 +598,12 @@ fn project_placements<'source>(
             }
         })
         .collect();
-    Ok((placed, outside_namespaces))
+    Ok((placed, outside_modules))
 }
 
 /// The selected documents, each one an admitted source of the input named once.
 fn selected_sources<'source>(
-    input: &NamespaceInput<'source>,
+    input: &ModulePlacementInput<'source>,
     documents: &[&'source IndexedFile],
 ) -> Result<Vec<SelectedFile<'source>>, RiftError> {
     let select = |document: &'source IndexedFile| SelectedFile {

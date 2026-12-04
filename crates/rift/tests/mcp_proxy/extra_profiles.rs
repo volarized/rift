@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::mcp_symbol::SymbolResult;
 use serde_json::json;
 
@@ -34,7 +34,7 @@ async fn beacons(
     for hit in query::rows(&answer)? {
         let id = query::iri(hit, "symbol")?;
         let owner = SymbolFqdn::parse(id)?
-            .owner()
+            .namespace()
             .with_registry(None)?
             .local_scope()?;
         let source = query::literal(hit, "source").ok().map(str::to_owned);
@@ -196,8 +196,8 @@ async fn assert_exact_profile_reads(
         Some(profile_id)
     );
     assert_eq!(
-        SymbolFqdn::parse(profile_id)?.owner(),
-        SymbolOwner::NamedProfileLocal {
+        SymbolFqdn::parse(profile_id)?.namespace(),
+        SymbolNamespace::NamedProfileLocal {
             project: "other".to_owned(),
             name: "docs".to_owned(),
         }

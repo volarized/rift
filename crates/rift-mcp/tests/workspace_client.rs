@@ -544,8 +544,8 @@ pub(crate) async fn captured_seed(
     let identity = query::iri(row, "symbol")?;
     let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
     assert_eq!(
-        parsed.owner(),
-        rift_protocol::identity::SymbolOwner::Local,
+        parsed.namespace(),
+        rift_protocol::identity::SymbolNamespace::Local,
         "original owner: {row}"
     );
     assert!(

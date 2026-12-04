@@ -843,7 +843,7 @@ pub enum SearchParamsTarget {
 ]))]
 pub struct SearchResult {
     /// The captured serving context for this result, including an empty page. Each hit
-    /// carries the original view of its selected project or released owner.
+    /// carries the original view of its selected project, package, or runtime.
     /// Absent when the caller selected latest facts without retained serving context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<crate::symbol_read::CapturedView>,

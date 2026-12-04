@@ -2,7 +2,7 @@
 
 use super::javascript::{ModuleMode, PackageModes, js_binding};
 use super::{File, Target, Work};
-use crate::analyzer::namespace::typescript::folder_path;
+use crate::analyzer::module::typescript::folder_path;
 use rift_syntax::{
     ByteRange, JavaScriptSyntaxProvider, StaticBindingKind, SyntaxExportBinding, SyntaxExportKind,
 };

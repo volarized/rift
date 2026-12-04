@@ -16,7 +16,7 @@ pub(super) fn canonical_symbol(
 ) -> SymbolFqdn {
     let language = Language::from_identity_segment(language).expect("fixture language");
     let identity = rift_protocol::identity::SymbolFqdn::new(
-        rift_protocol::identity::SymbolOwner::Local,
+        rift_protocol::identity::SymbolNamespace::Local,
         &language,
         &rift_protocol::identity::SymbolPath::declaration(
             vec![namespace.to_owned()],

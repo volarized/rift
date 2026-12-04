@@ -175,7 +175,7 @@ impl Imports {
                     .iter()
                     .find(|(_, path)| path.as_slice() == module.as_slice())
                     .and_then(|(symbol, _)| symbol.body_range)
-                    .unwrap_or(crate::analyzer::namespace::rust_file_scope(
+                    .unwrap_or(crate::analyzer::module::rust_file_scope(
                         file.document.source,
                     )?);
                 if imported.scope != scope {

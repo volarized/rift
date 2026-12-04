@@ -352,7 +352,7 @@ pub struct SourceUnitId {
     key: SourcePath,
     // Local units make up most declaration and occurrence bindings. Keep the optional
     // released owner out of the common value and share it when a released unit is cloned.
-    owner: Option<Arc<rift_protocol::identity::SymbolOwner>>,
+    owner: Option<Arc<rift_protocol::identity::SymbolNamespace>>,
 }
 
 impl SourceUnitId {
@@ -416,7 +416,7 @@ impl SourceUnitId {
     /// Returns an identity error for an invalid owner, path or encoded length.
     pub fn for_package(package: &PackageIdentity, path: &ProjectPath) -> Result<Self, RiftError> {
         let owner = package
-            .owner()
+            .namespace()
             .map_err(|_| errors::core::identity_invalid().error())?;
         Self::for_owner(owner, path.as_str())
     }
@@ -430,7 +430,7 @@ impl SourceUnitId {
         path: &ProjectPath,
     ) -> Result<Self, RiftError> {
         let owner = runtime
-            .owner()
+            .namespace()
             .map_err(|_| errors::core::identity_invalid().error())?;
         Self::for_owner(owner, path.as_str())
     }
@@ -456,7 +456,7 @@ impl SourceUnitId {
 
     /// Defining released owner, absent for a generic resolver unit.
     #[must_use]
-    pub fn source_owner(&self) -> Option<&rift_protocol::identity::SymbolOwner> {
+    pub fn source_owner(&self) -> Option<&rift_protocol::identity::SymbolNamespace> {
         self.owner.as_deref()
     }
 
@@ -466,16 +466,16 @@ impl SourceUnitId {
     ///
     /// Returns an identity error for a local owner or an invalid released owner or path.
     pub fn for_owner(
-        owner: rift_protocol::identity::SymbolOwner,
+        owner: rift_protocol::identity::SymbolNamespace,
         path: &str,
     ) -> Result<Self, RiftError> {
         rift_protocol::identity::released_source_identity(&owner, path)
             .map_err(|_| errors::core::identity_invalid().error())?;
         let resolver = match &owner {
-            rift_protocol::identity::SymbolOwner::Package { manager, .. } => {
+            rift_protocol::identity::SymbolNamespace::Package { manager, .. } => {
                 SourceResolverId::new(manager.clone())?
             }
-            rift_protocol::identity::SymbolOwner::Runtime { .. } => {
+            rift_protocol::identity::SymbolNamespace::Runtime { .. } => {
                 SourceResolverId::new("stdlib")?
             }
             _ => return errors::core::identity_invalid().fail(),
@@ -1036,7 +1036,7 @@ mod tests {
         let id = SourceUnitId::parse(runtime).expect("runtime source owner");
         assert!(matches!(
             id.source_owner(),
-            Some(rift_protocol::identity::SymbolOwner::Runtime { .. })
+            Some(rift_protocol::identity::SymbolNamespace::Runtime { .. })
         ));
         assert_eq!(id.to_string(), runtime);
         for value in [

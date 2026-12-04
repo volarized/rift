@@ -35,7 +35,7 @@ fn python_packages_keep_modules_without_tokens() {
         name: "pkg".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("package owner");
+    let owner = package.namespace().expect("package owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,

@@ -226,7 +226,7 @@ fn analyze(
     limits: ExactPackageLimits,
 ) -> Result<rift_protocol::index::PackagePublication, rift_error::RiftError> {
     let package = super::fixture::identity();
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = Language {
         name: "rust".to_owned(),
         dialect: None,

@@ -194,7 +194,7 @@ pub struct PackageIdentity {
     #[validate(length(max = 128u64))]
     pub manager: String,
     /// Canonical registry endpoint, including its path when that path identifies the registry.
-    /// Credentials, query and fragment are never part of this owner.
+    /// Credentials, query and fragment are never part of the registry endpoint.
     #[validate(length(min = 1u64, max = 4_096u64))]
     pub registry: String,
     /// Package name in that ecosystem.
@@ -220,7 +220,7 @@ pub type SourceUnitId = String;
 )]
 #[serde(default)]
 pub struct Symbol {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub fqdn: Option<String>,
     /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
@@ -246,7 +246,7 @@ pub struct Symbol {
     /// package.
     #[validate(nested)]
     pub origin: Option<SymbolOrigin>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub container: Option<String>,
     /// Language keywords qualifying the declaration: `export`, `async`, `const`. Absent
@@ -282,7 +282,7 @@ pub struct Symbol {
     #[default(Some(false))]
     pub document_local: Option<bool>,
 }
-/// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+/// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
 pub type SymbolFqdn = String;
 /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
 pub type Registry = String;
@@ -835,7 +835,7 @@ pub struct TypeExpression {
     /// The type as it is written: `Optional[Config]`, `&mut [u8]`, `string | null`.
     #[validate(length(min = 1u64))]
     pub source: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub resolved: Option<String>,
     /// Facts a provider carries that the model has no field for, under a reverse-domain key.
@@ -926,7 +926,7 @@ pub struct SignatureLink {
     /// validation tests instead.
     #[validate(nested)]
     pub range: TextRange,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub symbol: String,
 }
@@ -1113,7 +1113,7 @@ pub struct DocumentationBlock {
     /// Existing ranked documents intersecting this block, in source order.
     #[validate(nested)]
     pub chunks: Option<Vec<DocumentationChunk>>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub symbol: Option<String>,
 }
@@ -1562,7 +1562,7 @@ pub struct DocumentationReference {
     pub identity: String,
     /// Full lowercase SHA-256 digest for documentation content and identity.
     pub block: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub target: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -2033,7 +2033,7 @@ pub struct GraphHop {
 )]
 #[serde(deny_unknown_fields)]
 pub struct Edge {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub from: String,
     /// A provider-local kind preserving the construct name used by that language implementation.
@@ -2043,7 +2043,7 @@ pub struct Edge {
     /// and `use` alike.
     #[validate(length(min = 1u64))]
     pub kinds: Vec<EdgeKind>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub to: String,
     /// One byte range in a source-catalog unit.
@@ -2565,7 +2565,7 @@ impl<'de> serde::Deserialize<'de> for SymbolVersionKind {
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchTraversal {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub seed: Option<String>,
     /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
@@ -2581,7 +2581,7 @@ pub struct SearchTraversal {
     #[validate(range(min = 1, max = 2))]
     #[default(Some(1u64))]
     pub depth: Option<u64>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub to: Option<String>,
 }
@@ -2738,18 +2738,18 @@ pub struct Pagination {
 /// commits the history store holds, and follows the declaration's file across a rename that
 /// kept its bytes. It is bounded by `[providers.history] max_revisions` and by a shallow
 /// clone's boundary. A package or runtime symbol's history names the collected releases of
-/// its owner that introduced, changed, or removed its declaration, and carries only release
+/// its namespace that introduced, changed, or removed its declaration, and carries only release
 /// edges.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolHistory {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub symbol: String,
     /// The commit edges newest first, then the `co_changes` edges, most shared commits
     /// first. A package or runtime symbol's release edges come newest release first.
     pub edges: Vec<HistoryEdge>,
     /// Whether the history reached the repository's first commit, or for a package or
-    /// runtime symbol the oldest collected release of its owner. `false` when the
+    /// runtime symbol the oldest collected release of its namespace. `false` when the
     /// `max_revisions` bound, a shallow clone's boundary, or the oldest selected release
     /// ended it first, or while the history store has not yet analyzed the served
     /// revision, so commits older than the listed ones may have touched the symbol.
@@ -2760,7 +2760,7 @@ pub struct SymbolHistory {
 /// One edge from a symbol in its history. Every commit edge names the commit as a
 /// `rift://revision/git/<commit>` revision. Every release edge names the release as a
 /// `rift://revision/<manager>/<registry>/<name>@<version>` or
-/// `rift://revision/stdlib/<runtime>@<version>` revision of the symbol's owner.
+/// `rift://revision/stdlib/<runtime>@<version>` revision of the symbol's namespace.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum HistoryEdge {
@@ -2780,7 +2780,7 @@ pub enum HistoryEdge {
     /// history lists.
     SymbolFqdn(HistoryEdgeSymbolFqdn),
     /// The release brought the symbol into existence: it is the oldest collected release of
-    /// the symbol's owner that declares the symbol.
+    /// the symbol's namespace that declares the symbol.
     Revision(HistoryEdgeRevision),
     /// The release changed the symbol's declaration from the collected release before it.
     Object3(HistoryEdgeObject3),
@@ -2804,7 +2804,7 @@ impl HistoryEdge {
         })
     }
     /// The release brought the symbol into existence: it is the oldest collected release of
-    /// the symbol's owner that declares the symbol.
+    /// the symbol's namespace that declares the symbol.
     pub fn revision(revision: String) -> Self {
         Self::Revision(HistoryEdgeRevision {
             revision,
@@ -2951,7 +2951,7 @@ pub struct ReadWarning {
     pub files: Option<Vec<String>>,
     /// The files past `max_chunk` the request's `paths` reach.
     pub skipped: Option<u64>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub symbol: Option<String>,
     /// Providers whose Contribution carries a differing value for at least one
     /// presentation field, sorted and deduplicated.
@@ -3161,7 +3161,7 @@ impl<'de> serde::Deserialize<'de> for GlobalPageWarningCode {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolNotFound {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub fqdn: String,
     /// Actual structural candidates, never substitutions for the requested object.
     pub alternatives: Vec<SymbolAlternative>,
@@ -3172,7 +3172,7 @@ pub struct SymbolNotFound {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolAlternative {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub fqdn: String,
     /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
     pub registry: Option<String>,
@@ -3186,7 +3186,7 @@ pub struct SymbolAlternative {
 pub enum SymbolMatchContext {
     /// Defining package, runtime or local scope.
     #[default]
-    Owner,
+    Namespace,
     /// Language and dialect.
     Language,
     /// Semantic module path.
@@ -3197,13 +3197,13 @@ pub enum SymbolMatchContext {
     Form,
     /// Terminal declared name.
     Name,
-    /// Exact release of the same defining owner.
+    /// Exact release of the same namespace.
     Version,
 }
 impl core::fmt::Display for SymbolMatchContext {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Owner => write!(f, "owner"),
+            Self::Namespace => write!(f, "namespace"),
             Self::Language => write!(f, "language"),
             Self::Module => write!(f, "module"),
             Self::Container => write!(f, "container"),
@@ -3220,7 +3220,7 @@ impl<'de> serde::Deserialize<'de> for SymbolMatchContext {
     {
         let s = String::deserialize(deserializer)?;
         match s.to_ascii_lowercase().as_str() {
-            "owner" => Ok(SymbolMatchContext::Owner),
+            "namespace" => Ok(SymbolMatchContext::Namespace),
             "language" => Ok(SymbolMatchContext::Language),
             "module" => Ok(SymbolMatchContext::Module),
             "container" => Ok(SymbolMatchContext::Container),
@@ -3232,7 +3232,7 @@ impl<'de> serde::Deserialize<'de> for SymbolMatchContext {
                     serde::de::Error::unknown_variant(
                         &s,
                         &[
-                            "owner",
+                            "namespace",
                             "language",
                             "module",
                             "container",
@@ -3366,7 +3366,7 @@ pub enum FacetsEntry {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct SymbolFacets {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub fqdn: String,
     /// Declarations in symbol order, with each declaration's syntax elements in pre-order.
     pub declarations: Vec<FacetDeclaration>,
@@ -3663,7 +3663,7 @@ impl<'de> serde::Deserialize<'de> for SyntaxKind {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct UnavailableFacets {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub fqdn: String,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
@@ -3791,10 +3791,10 @@ impl DeclarationPositionResult {
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct FlowsParams {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub from: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub to: String,
     /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
@@ -3815,9 +3815,9 @@ pub struct FlowsParams {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct FlowsResult {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub from: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub to: String,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
@@ -3903,14 +3903,14 @@ pub struct EdgeSearchPage {
     pub analyzer_revision: String,
     /// Corpus revision shared by every page and exact read.
     pub corpus_revision: String,
-    /// The immutable serving view and the expiry promised by its owner.
+    /// The immutable serving view and the expiry promised by its namespace.
     pub view: CapturedView,
 }
 /// Merged edge records for one requested subject on this page.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeGroup {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub seed: String,
     /// Merged records, preserving distinct kinds and physical occurrences. Producer rows of the same edge consume one slot.
     pub edges: Vec<EdgeRecord>,
@@ -3950,9 +3950,9 @@ pub struct EdgeOccurrence {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct QueryOccurrence {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub target: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub enclosing: Option<String>,
     /// One byte range in a source-catalog unit.
     pub source: SourceUnitSpan,
@@ -3983,7 +3983,7 @@ pub struct QuerySource {
 }
 /// Complete lowercase SHA-256 digest of immutable source bytes.
 pub type SourceDigest = String;
-/// The immutable serving view and the expiry promised by its owner.
+/// The immutable serving view and the expiry promised by its namespace.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct CapturedView {
@@ -4369,7 +4369,7 @@ pub struct PackageSearchPage {
     pub corpus_revision: String,
     /// Documentation revision used for this page.
     pub documentation_revision: Option<String>,
-    /// The immutable serving view and the expiry promised by its owner.
+    /// The immutable serving view and the expiry promised by its namespace.
     pub view: CapturedView,
     /// The requested page and the size of its complete result set.
     pub pagination: Pagination,
@@ -4511,7 +4511,7 @@ pub struct PackagePatternPage {
     pub analyzer_revision: String,
     /// Corpus revision used for this page.
     pub corpus_revision: String,
-    /// The immutable serving view and the expiry promised by its owner.
+    /// The immutable serving view and the expiry promised by its namespace.
     pub view: Option<CapturedView>,
     /// The `pattern` of the request this page answers, unchanged. A ranked declaration page never carries it.
     pub pattern: String,
@@ -5720,7 +5720,7 @@ pub struct SearchHitTargetCommitHit {
 #[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum ExactSymbolsParamsFqdn {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[default]
     SymbolFqdn(SymbolFqdn),
     Array(Vec<String>),
@@ -5746,7 +5746,7 @@ pub struct ExactSymbolResultObject {
     /// commits the history store holds, and follows the declaration's file across a rename that
     /// kept its bytes. It is bounded by `[providers.history] max_revisions` and by a shallow
     /// clone's boundary. A package or runtime symbol's history names the collected releases of
-    /// its owner that introduced, changed, or removed its declaration, and carries only release
+    /// its namespace that introduced, changed, or removed its declaration, and carries only release
     /// edges.
     pub history: Option<SymbolHistory>,
     /// Bounded documentation context requested for one exact declaration.
@@ -5773,7 +5773,7 @@ pub struct ExactSymbolResultObject2 {
 pub struct ExactSymbolResultObject3 {
     #[default("unavailable".to_string())]
     pub outcome: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub fqdn: String,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: Option<String>,
@@ -5838,13 +5838,13 @@ pub struct HistoryEdgeObject2 {
 pub struct HistoryEdgeSymbolFqdn {
     #[default("co_changes".to_string())]
     pub edge: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub symbol: String,
     /// How many listed commits changed both symbols.
     pub commits: u64,
 }
 /// The release brought the symbol into existence: it is the oldest collected release of
-/// the symbol's owner that declares the symbol.
+/// the symbol's namespace that declares the symbol.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct HistoryEdgeRevision {
@@ -5881,7 +5881,7 @@ pub struct HistoryEdgeRevision2 {
 #[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum FacetsParamsFqdn {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[default]
     SymbolFqdn(SymbolFqdn),
     Array(Vec<String>),
@@ -5894,7 +5894,7 @@ pub struct DeclarationPositionResultObject {
     pub outcome: String,
     /// One exact position in a source unit, at the release of a package or runtime unit.
     pub position: SourcePosition,
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub fqdn: String,
     /// A provider-local kind preserving the construct name used by that language implementation.
     pub kind: String,
@@ -5926,7 +5926,7 @@ pub struct DeclarationPositionResultObject2 {
 #[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum EdgeSelectionFqdn {
-    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's namespace and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
+    /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     #[default]
     SymbolFqdn(SymbolFqdn),
     Array(Vec<String>),
@@ -5939,7 +5939,7 @@ pub struct SearchUnavailableObject {
     pub outcome: String,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
-    /// The immutable serving view and the expiry promised by its owner.
+    /// The immutable serving view and the expiry promised by its namespace.
     pub view: Option<CapturedView>,
     /// Details and partial-read warnings.
     pub warnings: Option<Vec<ReadWarning>>,

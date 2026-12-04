@@ -1136,7 +1136,7 @@ pub struct PackageIdentity {
     #[schemars(length(max = 128))]
     pub manager: String,
     /// Canonical registry endpoint, including its path when that path identifies the registry.
-    /// Credentials, query and fragment are never part of this owner.
+    /// Credentials, query and fragment are never part of the registry endpoint.
     #[schemars(length(min = 1, max = 4096))]
     pub registry: String,
     /// Package name in that ecosystem.
@@ -1160,13 +1160,13 @@ pub struct RuntimeIdentity {
 }
 
 impl PackageIdentity {
-    /// Validated defining registry owner of this package; [`Self::release`] names its
+    /// Validated package namespace of this package; [`Self::release`] names its
     /// version.
     ///
     /// # Errors
-    /// Returns the violated owner or length bound, or an owner violation when `version` is
+    /// Returns the violated namespace or length bound, or a namespace violation when `version` is
     /// not a canonical release of this package.
-    pub fn owner(&self) -> Result<crate::identity::SymbolOwner, rift_error::RiftError> {
+    pub fn namespace(&self) -> Result<crate::identity::SymbolNamespace, rift_error::RiftError> {
         if self.manager.len() > 128
             || self.registry.len() > 4096
             || self.name.len() > 4096
@@ -1174,14 +1174,14 @@ impl PackageIdentity {
         {
             return Err(crate::identity::SymbolFqdnViolation::Length.into());
         }
-        let owner = crate::identity::SymbolOwner::Package {
+        let owner = crate::identity::SymbolNamespace::Package {
             manager: self.manager.clone(),
             registry: self.registry.clone(),
             name: self.name.clone(),
         };
         owner.validate()?;
         if !owner.accepts_release(&self.version) {
-            return Err(crate::identity::SymbolFqdnViolation::Owner.into());
+            return Err(crate::identity::SymbolFqdnViolation::Namespace.into());
         }
         Ok(owner)
     }
@@ -1189,9 +1189,9 @@ impl PackageIdentity {
     /// The release revision of this exact package version.
     ///
     /// # Errors
-    /// Returns the refusal [`Self::owner`] names for invalid coordinates.
+    /// Returns the refusal [`Self::namespace`] names for invalid coordinates.
     pub fn release(&self) -> Result<crate::revision::Revision, rift_error::RiftError> {
-        crate::revision::Revision::release(&self.owner()?, &self.version)
+        crate::revision::Revision::release(&self.namespace()?, &self.version)
     }
 }
 
@@ -1213,28 +1213,28 @@ impl<'de> Deserialize<'de> for PackageIdentity {
             version: fields.version,
         };
         package
-            .owner()
-            .map_err(|_| serde::de::Error::custom("package owner is invalid"))?;
+            .namespace()
+            .map_err(|_| serde::de::Error::custom("package namespace is invalid"))?;
         Ok(package)
     }
 }
 
 impl RuntimeIdentity {
-    /// Validated defining runtime or compiler owner; [`Self::release`] names its version.
+    /// Validated defining runtime or compiler namespace; [`Self::release`] names its version.
     ///
     /// # Errors
-    /// Returns the violated owner or length bound, or an owner violation when `version` is
+    /// Returns the violated namespace or length bound, or a namespace violation when `version` is
     /// not a canonical release of this runtime.
-    pub fn owner(&self) -> Result<crate::identity::SymbolOwner, rift_error::RiftError> {
+    pub fn namespace(&self) -> Result<crate::identity::SymbolNamespace, rift_error::RiftError> {
         if self.runtime.len() > 128 || self.version.len() > 4096 {
             return Err(crate::identity::SymbolFqdnViolation::Length.into());
         }
-        let owner = crate::identity::SymbolOwner::Runtime {
+        let owner = crate::identity::SymbolNamespace::Runtime {
             runtime: self.runtime.clone(),
         };
         owner.validate()?;
         if !owner.accepts_release(&self.version) {
-            return Err(crate::identity::SymbolFqdnViolation::Owner.into());
+            return Err(crate::identity::SymbolFqdnViolation::Namespace.into());
         }
         Ok(owner)
     }
@@ -1242,9 +1242,9 @@ impl RuntimeIdentity {
     /// The release revision of this exact runtime version.
     ///
     /// # Errors
-    /// Returns the refusal [`Self::owner`] names for invalid coordinates.
+    /// Returns the refusal [`Self::namespace`] names for invalid coordinates.
     pub fn release(&self) -> Result<crate::revision::Revision, rift_error::RiftError> {
-        crate::revision::Revision::release(&self.owner()?, &self.version)
+        crate::revision::Revision::release(&self.namespace()?, &self.version)
     }
 }
 
@@ -1699,7 +1699,7 @@ pub enum ReadWarning {
     /// Part of the edge coverage the read asked for is missing: no lane populates it, so
     /// the walk had nothing to follow there whatever the graph holds, or static analysis
     /// left sites whose targets it could not name, such as a dependency or standard-library
-    /// owner it did not find. The warning states that coverage is absent; it never states
+    /// namespace it did not find. The warning states that coverage is absent; it never states
     /// that the seed has no such neighbor. An empty answer carrying it means the read could
     /// not see those edges; an empty answer without it means the read ran and the seed has
     /// no neighbor under the request.
@@ -2231,18 +2231,18 @@ pub enum SearchScope {
 }
 
 impl SearchScope {
-    /// The project owner this scope selects, absent for the primary project, `global`, and `all`.
+    /// The project namespace this scope selects, absent for the primary project, `global`, and `all`.
     #[must_use]
-    pub fn project_owner(&self) -> Option<crate::identity::SymbolOwner> {
+    pub fn project_namespace(&self) -> Option<crate::identity::SymbolNamespace> {
         match self {
             Self::NamedLocal { name } => {
-                Some(crate::identity::SymbolOwner::NamedLocal { name: name.clone() })
+                Some(crate::identity::SymbolNamespace::NamedLocal { name: name.clone() })
             }
             Self::ProfileLocal { name } => {
-                Some(crate::identity::SymbolOwner::ProfileLocal { name: name.clone() })
+                Some(crate::identity::SymbolNamespace::ProfileLocal { name: name.clone() })
             }
             Self::NamedProfileLocal { project, name } => {
-                Some(crate::identity::SymbolOwner::NamedProfileLocal {
+                Some(crate::identity::SymbolNamespace::NamedProfileLocal {
                     project: project.clone(),
                     name: name.clone(),
                 })
@@ -2266,7 +2266,7 @@ impl SearchScope {
 
 impl Serialize for SearchScope {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let scope = match (self, self.project_owner()) {
+        let scope = match (self, self.project_namespace()) {
             (_, Some(owner)) => owner.local_scope().map_err(serde::ser::Error::custom)?,
             (Self::Global, None) => "global".to_owned(),
             (Self::All, None) => "all".to_owned(),
@@ -2286,11 +2286,13 @@ impl<'de> Deserialize<'de> for SearchScope {
                 let owner =
                     crate::identity::parse_local_scope(&value).map_err(serde::de::Error::custom)?;
                 Ok(match owner {
-                    crate::identity::SymbolOwner::NamedLocal { name } => Self::NamedLocal { name },
-                    crate::identity::SymbolOwner::ProfileLocal { name } => {
+                    crate::identity::SymbolNamespace::NamedLocal { name } => {
+                        Self::NamedLocal { name }
+                    }
+                    crate::identity::SymbolNamespace::ProfileLocal { name } => {
                         Self::ProfileLocal { name }
                     }
-                    crate::identity::SymbolOwner::NamedProfileLocal { project, name } => {
+                    crate::identity::SymbolNamespace::NamedProfileLocal { project, name } => {
                         Self::NamedProfileLocal { project, name }
                     }
                     _ => Self::Local,
@@ -2772,7 +2774,7 @@ pub const CO_CHANGE_SYMBOLS_MAX: usize = 32;
 /// commits the history store holds, and follows the declaration's file across a rename that
 /// kept its bytes. It is bounded by `[providers.history] max_revisions` and by a shallow
 /// clone's boundary. A package or runtime symbol's history names the collected releases of
-/// its owner that introduced, changed, or removed its declaration, and carries only release
+/// its namespace that introduced, changed, or removed its declaration, and carries only release
 /// edges.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -2783,7 +2785,7 @@ pub struct SymbolHistory {
     /// first. A package or runtime symbol's release edges come newest release first.
     pub edges: Vec<HistoryEdge>,
     /// Whether the history reached the repository's first commit, or for a package or
-    /// runtime symbol the oldest collected release of its owner. `false` when the
+    /// runtime symbol the oldest collected release of its namespace. `false` when the
     /// `max_revisions` bound, a shallow clone's boundary, or the oldest selected release
     /// ended it first, or while the history store has not yet analyzed the served
     /// revision, so commits older than the listed ones may have touched the symbol.
@@ -2796,7 +2798,7 @@ pub struct SymbolHistory {
 /// One edge from a symbol in its history. Every commit edge names the commit as a
 /// `rift://revision/git/<commit>` revision. Every release edge names the release as a
 /// `rift://revision/<manager>/<registry>/<name>@<version>` or
-/// `rift://revision/stdlib/<runtime>@<version>` revision of the symbol's owner.
+/// `rift://revision/stdlib/<runtime>@<version>` revision of the symbol's namespace.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "edge", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HistoryEdge {
@@ -2836,14 +2838,14 @@ pub enum HistoryEdge {
         commits: u64,
     },
     /// The release brought the symbol into existence: it is the oldest collected release of
-    /// the symbol's owner that declares the symbol.
+    /// the symbol's namespace that declares the symbol.
     IntroducedInRelease {
-        /// The release, as a release revision of the symbol's owner.
+        /// The release, as a release revision of the symbol's namespace.
         revision: crate::revision::Revision,
     },
     /// The release changed the symbol's declaration from the collected release before it.
     ChangedInRelease {
-        /// The release, as a release revision of the symbol's owner.
+        /// The release, as a release revision of the symbol's namespace.
         revision: crate::revision::Revision,
         /// Which part of the declaration the release changed.
         change: HistoryChange,
@@ -2851,7 +2853,7 @@ pub enum HistoryEdge {
     /// The release deleted the symbol's declaration: the collected release before it
     /// declares the symbol, and this release does not.
     RemovedInRelease {
-        /// The release, as a release revision of the symbol's owner.
+        /// The release, as a release revision of the symbol's namespace.
         revision: crate::revision::Revision,
     },
 }
@@ -2876,11 +2878,11 @@ impl HistoryEdge {
 impl SymbolHistory {
     /// Whether this history may answer for `requested`: it names that symbol, a project
     /// symbol's history carries no release edge, and a package or runtime symbol's history
-    /// carries only release edges naming releases of the symbol's owner and no
+    /// carries only release edges naming releases of the symbol's namespace and no
     /// `co_changes_truncated`.
     #[must_use]
     pub fn is_valid_for(&self, requested: &SymbolFqdn) -> bool {
-        let owner = requested.owner();
+        let owner = requested.namespace();
         if self.symbol != *requested {
             return false;
         }
@@ -3396,15 +3398,15 @@ mod tests {
         assert!(!validator.is_valid(&overbound));
         assert!(serde_json::from_value::<SearchScope>(overbound).is_err());
         assert_eq!(
-            scope.project_owner(),
-            Some(crate::identity::SymbolOwner::NamedProfileLocal {
+            scope.project_namespace(),
+            Some(crate::identity::SymbolNamespace::NamedProfileLocal {
                 project: "sample".to_owned(),
                 name,
             })
         );
         assert!(scope.is_project());
         assert!(!SearchScope::All.is_project());
-        assert_eq!(SearchScope::Global.project_owner(), None);
+        assert_eq!(SearchScope::Global.project_namespace(), None);
     }
 
     #[test]

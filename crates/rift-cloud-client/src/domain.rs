@@ -259,7 +259,7 @@ fn documentation_candidate(
 fn canonical_candidate(
     hit: rift_protocol::read::SearchHit,
 ) -> Result<PackageSearchCandidate, RiftError> {
-    use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
     let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &hit.hit else {
         return Err(invalid("target"));
     };
@@ -269,11 +269,11 @@ fn canonical_candidate(
     if !symbol.name_is_public() || parsed.language() != symbol.language {
         return Err(invalid("symbol"));
     }
-    let package = match parsed.owner() {
-        SymbolOwner::Package { .. } => {
+    let package = match parsed.namespace() {
+        SymbolNamespace::Package { .. } => {
             let package = symbol.origin.package.as_ref().filter(|package| {
-                package.owner().is_ok_and(|owner| {
-                    parsed.matches_owner(&owner)
+                package.namespace().is_ok_and(|owner| {
+                    parsed.matches_namespace(&owner)
                         && owner.registry().as_ref() == symbol.registry.as_ref()
                 })
             });
@@ -282,23 +282,23 @@ fn canonical_candidate(
             }
             package.cloned()
         }
-        SymbolOwner::Runtime { .. } => {
+        SymbolNamespace::Runtime { .. } => {
             if symbol.registry.is_some()
                 || symbol.origin.package.is_some()
                 || symbol.origin.runtime.as_ref().is_none_or(|runtime| {
                     runtime
-                        .owner()
-                        .map_or(true, |owner| !parsed.matches_owner(&owner))
+                        .namespace()
+                        .map_or(true, |owner| !parsed.matches_namespace(&owner))
                 })
             {
                 return Err(invalid("symbol.origin"));
             }
             None
         }
-        SymbolOwner::Local
-        | SymbolOwner::NamedLocal { .. }
-        | SymbolOwner::ProfileLocal { .. }
-        | SymbolOwner::NamedProfileLocal { .. } => {
+        SymbolNamespace::Local
+        | SymbolNamespace::NamedLocal { .. }
+        | SymbolNamespace::ProfileLocal { .. }
+        | SymbolNamespace::NamedProfileLocal { .. } => {
             return Err(invalid("symbol.fqdn"));
         }
     };
@@ -323,7 +323,7 @@ fn package_source_unit_prefix(
     let parsed = rift_core::SourceUnitId::parse(&unit.0)
         .map_err(|source| invalid_source("source_identity", source))?;
     let owner = package
-        .owner()
+        .namespace()
         .map_err(|source| invalid_source("source_identity", source))?;
     if parsed.source_owner() != Some(&owner) {
         return Err(invalid("source_identity"));

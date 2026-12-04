@@ -320,7 +320,7 @@ fn analyze_package(
         name: "beacon".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = ShippedLanguage::TypeScript.language();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
@@ -508,7 +508,7 @@ fn package_context_metadata_shares_source_count_bytes_and_distinct_path_bounds()
         name: "beacon".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = ShippedLanguage::TypeScript.language();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {

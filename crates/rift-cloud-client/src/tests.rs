@@ -3053,7 +3053,9 @@ fn test_released_source_preserves_registry_owner_and_relative_path() {
     let mut package: PackageIdentity =
         serde_json::from_value(package_json("demo")).expect("package");
     package.registry = "registry.example/releases".to_owned();
-    let owner = domain::package_identity(&package).owner().expect("owner");
+    let owner = domain::package_identity(&package)
+        .namespace()
+        .expect("owner");
     let unit = rift_protocol::identity::released_source_identity(&owner, "src/first.rs")
         .expect("source unit");
     assert!(unit.contains("registry.example%2Freleases/"));

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::symbol_read::{CapturedView, CapturedViewId, SymbolUnavailableReason};
 use sha2::{Digest as _, Sha256};
 
@@ -344,7 +344,7 @@ impl LocalSymbolViewInput {
 
         if let SymbolSelection::Identified(selected) = selection {
             let identity = rift_protocol::identity::SymbolFqdn::parse(selected)?;
-            if !identity.matches_owner(self.owner()) {
+            if !identity.matches_namespace(self.namespace()) {
                 return errors::server::search_coverage_unavailable()
                     .operation("graph symbol acquisition")
                     .fail();
@@ -444,8 +444,8 @@ impl LocalSymbolViewInput {
 
     /// Fixed owner of the immutable publication admitted by this input.
     #[must_use]
-    pub fn owner(&self) -> &SymbolOwner {
-        self.material.index.owner()
+    pub fn namespace(&self) -> &SymbolNamespace {
+        self.material.index.namespace()
     }
 }
 
@@ -988,7 +988,7 @@ impl LocalSymbolViews {
         &self,
         id: &str,
         root: &Path,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
     ) -> Result<Result<CapturedView, SymbolUnavailableReason>, RiftError> {
         let id = CapturedViewId::parse(id)?;
         Ok(self.captured_view_at(&id, root, owner, SystemTime::now()))
@@ -1004,7 +1004,7 @@ impl LocalSymbolViews {
         &self,
         id: &CapturedViewId,
         root: &Path,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         now: SystemTime,
     ) -> Result<CapturedView, SymbolUnavailableReason> {
         self.held_view_at(id, root, owner, now)
@@ -1015,7 +1015,7 @@ impl LocalSymbolViews {
         &self,
         id: &CapturedViewId,
         root: &Path,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         now: SystemTime,
     ) -> Result<HeldView, SymbolUnavailableReason> {
         let mut state = self
@@ -1031,7 +1031,7 @@ impl LocalSymbolViews {
                 SymbolUnavailableReason::ViewContext
             });
         };
-        if held.material.index.root() != root || held.material.index.owner() != owner {
+        if held.material.index.root() != root || held.material.index.namespace() != owner {
             return Err(SymbolUnavailableReason::ViewContext);
         }
         if !held.ready {

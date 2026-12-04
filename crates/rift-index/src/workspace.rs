@@ -34,7 +34,7 @@ use rift_error::{ErrorSlug, RiftError, ctx, errors};
 use rift_protocol::configuration::{LargeFileStrategy, SyntaxConfiguration};
 use rift_protocol::documentation::{DocumentationContentIdentity, DocumentationSourceIdentity};
 use rift_protocol::identity::SymbolFqdn;
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::Language;
 use rift_protocol::search::FORCE_INCLUDE_FIELD;
 use rift_protocol::source::{
@@ -1574,7 +1574,7 @@ impl IndexContents {
 
     fn build_with_frameworks(
         mut self,
-        (root, owner): (&Path, &SymbolOwner),
+        (root, owner): (&Path, &SymbolNamespace),
         language: &WorkspaceLanguagePolicy,
         (limits, revision): (WorkspaceIndexLimits, WorkspaceRevision),
         previous: Option<&WorkspaceIndex>,
@@ -1818,7 +1818,7 @@ pub struct WorkspaceMapPaths {
 /// immutable snapshots.
 pub struct WorkspaceIndexPreparation {
     root: PathBuf,
-    owner: SymbolOwner,
+    owner: SymbolNamespace,
     limits: WorkspaceIndexLimits,
     composition: ProviderComposition,
     language: Arc<WorkspaceLanguagePolicy>,
@@ -1859,7 +1859,13 @@ impl WorkspaceIndexPreparation {
         text_inclusion: &TextFileInclusion,
         languages: &LanguageFileSelections,
     ) -> Result<Self, RiftError> {
-        Self::new_with_owner(root, SymbolOwner::Local, limits, text_inclusion, languages)
+        Self::new_with_owner(
+            root,
+            SymbolNamespace::Local,
+            limits,
+            text_inclusion,
+            languages,
+        )
     }
 
     /// Creates immutable views under one fixed local owner.
@@ -1868,7 +1874,7 @@ impl WorkspaceIndexPreparation {
     /// Returns [`RiftError`] for an invalid local owner, root, configuration, or composition.
     pub fn new_with_owner(
         root: &Path,
-        owner: SymbolOwner,
+        owner: SymbolNamespace,
         limits: WorkspaceIndexLimits,
         text_inclusion: &TextFileInclusion,
         languages: &LanguageFileSelections,
@@ -2499,9 +2505,9 @@ impl IndexContents {
         self.text_files.len()
     }
 
-    pub(crate) fn namespace_paths(
+    pub(crate) fn module_source_paths(
         &self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         limits: WorkspaceIndexLimits,
         contains: &dyn Fn(&str) -> bool,
         selected: &BTreeSet<ProjectPath>,
@@ -2521,7 +2527,7 @@ impl IndexContents {
             .filter(|(path, _)| !self.files.contains_key(*path))
             .map(|(_, file)| rift_analysis::PackageSource::new(file.path(), file.content()))
             .collect::<Vec<_>>();
-        rift_analysis::NamespaceInput::workspace(
+        rift_analysis::ModulePlacementInput::workspace(
             owner,
             first.syntax().language(),
             &files,
@@ -2533,7 +2539,7 @@ impl IndexContents {
                 limits.syntax(),
             ),
         )?
-        .namespace_paths(&documents, contains, selected)
+        .module_source_paths(&documents, contains, selected)
     }
 
     /// Holds one cataloged file a provider claims: in both maps when its syntax facts fit
@@ -2948,7 +2954,7 @@ impl WorkspaceIndexWarning {
 #[derive(Debug)]
 pub struct WorkspaceIndex {
     root: PathBuf,
-    owner: SymbolOwner,
+    owner: SymbolNamespace,
     files: BTreeMap<ProjectPath, Arc<IndexedFile>>,
     text_files: BTreeMap<ProjectPath, Arc<TextSourceFile>>,
     framework_sources: BTreeMap<ProjectPath, Arc<TextSourceFile>>,
@@ -3146,7 +3152,7 @@ impl WorkspaceIndex {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         Self::build_with_owner(
-            (root, SymbolOwner::Local),
+            (root, SymbolNamespace::Local),
             limits,
             visibility,
             text_inclusion,
@@ -3161,7 +3167,7 @@ impl WorkspaceIndex {
     /// # Errors
     /// Returns [`RiftError`] for invalid owner, root, configuration, bounds, or cancellation.
     pub fn build_with_owner(
-        (root, owner): (&Path, SymbolOwner),
+        (root, owner): (&Path, SymbolNamespace),
         limits: WorkspaceIndexLimits,
         visibility: &SourceVisibility,
         text_inclusion: &TextFileInclusion,
@@ -3237,7 +3243,7 @@ impl WorkspaceIndex {
         reason = "Inputs define one workspace scan and its cancellation boundary."
     )]
     fn scanned(
-        (root, owner): (PathBuf, SymbolOwner),
+        (root, owner): (PathBuf, SymbolNamespace),
         limits: WorkspaceIndexLimits,
         visibility: &SourceVisibility,
         language: Arc<WorkspaceLanguagePolicy>,
@@ -3339,7 +3345,7 @@ impl WorkspaceIndex {
     }
 
     fn scan_contents(
-        (root, owner): (&Path, &SymbolOwner),
+        (root, owner): (&Path, &SymbolNamespace),
         classified: &DiscoveredPaths,
         limits: WorkspaceIndexLimits,
         language: &WorkspaceLanguagePolicy,
@@ -3742,7 +3748,7 @@ impl WorkspaceIndex {
         reason = "Inputs define one index publication over already accepted files."
     )]
     pub(crate) fn from_parts_with_owner(
-        (root, owner): (PathBuf, SymbolOwner),
+        (root, owner): (PathBuf, SymbolNamespace),
         mut contents: IndexContents,
         composition: ProviderComposition,
         limits: WorkspaceIndexLimits,
@@ -3892,7 +3898,7 @@ impl WorkspaceIndex {
 
     /// Fixed local owner used before this index normalizes declarations.
     #[must_use]
-    pub const fn owner(&self) -> &SymbolOwner {
+    pub const fn namespace(&self) -> &SymbolNamespace {
         &self.owner
     }
 
@@ -5083,8 +5089,8 @@ impl WorkspaceIndex {
         if self.symbol_declarations.get().is_some() {
             return None;
         }
-        if !key.matches_owner(&self.owner)
-            || !key.owner().is_local()
+        if !key.matches_namespace(&self.owner)
+            || !key.namespace().is_local()
             || !matches!(key.language().name.as_str(), "javascript" | "typescript")
         {
             return None;
@@ -5093,7 +5099,7 @@ impl WorkspaceIndex {
         if !namespace.is_file() || namespace.declarations().len() != 1 {
             return None;
         }
-        let path = ProjectPath::new(namespace.namespace().join("/")).ok()?;
+        let path = ProjectPath::new(namespace.module().join("/")).ok()?;
         let file = self.file(&path)?;
         let syntax = file.syntax();
         if !syntax.left_out_symbols().is_empty()
@@ -5161,8 +5167,8 @@ impl WorkspaceIndex {
         if self.symbol_declarations.get().is_some() {
             return None;
         }
-        if !key.matches_owner(&self.owner)
-            || !key.owner().is_local()
+        if !key.matches_namespace(&self.owner)
+            || !key.namespace().is_local()
             || key.language().name != "rust"
         {
             return None;
@@ -5526,9 +5532,7 @@ impl WorkspaceIndex {
                 for (binding, facts) in graph.record_member_facts(position) {
                     // A declaration no namespace reaches has no identity to establish, so
                     // it leaves exact absence decidable.
-                    if binding
-                        .is_some_and(|source| self.semantics.outside_namespaces(source.unit()))
-                    {
+                    if binding.is_some_and(|source| self.semantics.outside_modules(source.unit())) {
                         continue;
                     }
                     if let Some(facts) = facts {
@@ -6231,7 +6235,7 @@ enum ProjectSemanticsAdmission {
 }
 
 fn captured_project_semantics(
-    (root, owner): (&Path, &SymbolOwner),
+    (root, owner): (&Path, &SymbolNamespace),
     contents: &IndexContents,
     limits: WorkspaceIndexLimits,
     revision: (WorkspaceRevision, usize),
@@ -6277,7 +6281,7 @@ fn captured_project_semantics(
         .values()
         .map(|file| rift_analysis::PackageSource::new(file.path(), file.content()))
         .collect::<Vec<_>>();
-    let input = rift_analysis::NamespaceInput::workspace(
+    let input = rift_analysis::ModulePlacementInput::workspace(
         owner,
         first.syntax().language(),
         &files,
@@ -6360,16 +6364,16 @@ fn validate_captured_source_bytes(contents: &IndexContents) -> Result<(), RiftEr
 ///
 /// # Errors
 /// Returns [`RiftError`] for a released owner or invalid named registration.
-pub fn validate_project_owner(owner: &SymbolOwner) -> Result<(), RiftError> {
+pub fn validate_project_owner(owner: &SymbolNamespace) -> Result<(), RiftError> {
     let scope = match owner {
-        SymbolOwner::Local => "local".to_owned(),
-        SymbolOwner::NamedLocal { name } => {
+        SymbolNamespace::Local => "local".to_owned(),
+        SymbolNamespace::NamedLocal { name } => {
             owner
                 .validate()
                 .map_err(|_| errors::analysis::package_input_identity_invalid().error())?;
             format!("local@{name}")
         }
-        SymbolOwner::ProfileLocal { .. } | SymbolOwner::NamedProfileLocal { .. } => owner
+        SymbolNamespace::ProfileLocal { .. } | SymbolNamespace::NamedProfileLocal { .. } => owner
             .local_scope()
             .map_err(|_| errors::analysis::package_input_identity_invalid().error())?,
         _ => return errors::analysis::package_input_identity_invalid().fail(),
@@ -6388,7 +6392,7 @@ pub fn validate_project_owner(owner: &SymbolOwner) -> Result<(), RiftError> {
 fn captured_semantic_revision(
     (revision, pass): (WorkspaceRevision, usize),
     root: &Path,
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
 ) -> Result<u64, RiftError> {
     let mut hasher = Sha256::new();
     hasher.update(revision.to_bytes());
@@ -6396,16 +6400,16 @@ fn captured_semantic_revision(
     hasher.update(root.as_os_str().as_encoded_bytes());
     hasher.update([REVISION_SEPARATOR]);
     match owner {
-        SymbolOwner::Local => hasher.update(b"local"),
-        SymbolOwner::NamedLocal { name } => {
+        SymbolNamespace::Local => hasher.update(b"local"),
+        SymbolNamespace::NamedLocal { name } => {
             hasher.update(b"local@");
             hasher.update(name.as_bytes());
         }
-        SymbolOwner::ProfileLocal { name } => {
+        SymbolNamespace::ProfileLocal { name } => {
             hasher.update(b"local#");
             hasher.update(name.as_bytes());
         }
-        SymbolOwner::NamedProfileLocal { project, name } => {
+        SymbolNamespace::NamedProfileLocal { project, name } => {
             hasher.update(b"local@");
             hasher.update(project.as_bytes());
             hasher.update(b":");
@@ -6464,7 +6468,7 @@ fn built_contents(
     previous: Option<&WorkspaceSemantics>,
 ) -> Result<BuiltContents, RiftError> {
     built_contents_with_owner(
-        (root, &SymbolOwner::Local),
+        (root, &SymbolNamespace::Local),
         contents,
         (limits, IndexLineage::detached().next()?),
         previous,
@@ -6473,7 +6477,7 @@ fn built_contents(
 }
 
 fn built_contents_with_owner(
-    (root, owner): (&Path, &SymbolOwner),
+    (root, owner): (&Path, &SymbolNamespace),
     mut contents: IndexContents,
     (limits, revision): (WorkspaceIndexLimits, WorkspaceRevision),
     previous: Option<&WorkspaceSemantics>,
@@ -6560,7 +6564,7 @@ fn built_contents_with_owner(
 fn accepted_declarations<'source>(
     files: &'source BTreeMap<ProjectPath, Arc<IndexedFile>>,
     semantics: &WorkspaceSemantics,
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
     attachments: AttachmentSelection,
     previous: Option<&DeclarationFiles>,
 ) -> (AcceptedDeclarations<'source>, Vec<SymbolFqdn>) {
@@ -12640,7 +12644,7 @@ mod tests {
         assert!(!readable.assembled().contributions().is_empty());
 
         let identity = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolOwner::Local,
+            rift_protocol::identity::SymbolNamespace::Local,
             &rift_protocol::read::Language::from_identity_segment("rust").expect("Rust language"),
             &SymbolPath::declaration(vec!["fixture".into()], vec!["Rift".into(), "update".into()]),
         )
@@ -15126,19 +15130,21 @@ mod tests {
 
     #[test]
     fn fixed_named_owner_survives_capture_rescan_and_incremental_rebuild() {
-        fixed_owner_survives_capture_rescan_and_incremental_rebuild(&SymbolOwner::NamedLocal {
+        fixed_owner_survives_capture_rescan_and_incremental_rebuild(&SymbolNamespace::NamedLocal {
             name: "cloud".to_owned(),
         });
     }
 
     #[test]
     fn fixed_profile_owner_survives_capture_rescan_and_incremental_rebuild() {
-        fixed_owner_survives_capture_rescan_and_incremental_rebuild(&SymbolOwner::ProfileLocal {
-            name: "cloud".to_owned(),
-        });
+        fixed_owner_survives_capture_rescan_and_incremental_rebuild(
+            &SymbolNamespace::ProfileLocal {
+                name: "cloud".to_owned(),
+            },
+        );
     }
 
-    fn fixed_owner_survives_capture_rescan_and_incremental_rebuild(owner: &SymbolOwner) {
+    fn fixed_owner_survives_capture_rescan_and_incremental_rebuild(owner: &SymbolNamespace) {
         let root = tempfile::tempdir().expect("workspace");
         fs::create_dir(root.path().join("src")).expect("source directory");
         fs::write(root.path().join("src/lib.rs"), "pub fn beacon_0() {}").expect("source bytes");
@@ -15173,8 +15179,8 @@ mod tests {
             .clone();
         let parsed = rift_protocol::identity::SymbolFqdn::parse(identity.as_str())
             .expect("canonical named identity");
-        assert!(parsed.matches_owner(owner));
-        assert_eq!(named.owner(), owner);
+        assert!(parsed.matches_namespace(owner));
+        assert_eq!(named.namespace(), owner);
         assert_ne!(
             primary
                 .semantics
@@ -15191,7 +15197,7 @@ mod tests {
             .rescanned_cancellable(&visibility, &|| false)
             .expect("rescan");
         for held in [&named, &rebuilt, &rescanned] {
-            assert_eq!(held.owner(), owner);
+            assert_eq!(held.namespace(), owner);
             assert_eq!(
                 held.semantics
                     .assembled(&provider)
@@ -15219,7 +15225,7 @@ mod tests {
             preparation
                 .empty_snapshot()
                 .expect("empty captured view")
-                .owner(),
+                .namespace(),
             owner
         );
         assert!(!preparation.accepts_previous(&primary));
@@ -15232,13 +15238,13 @@ mod tests {
         let text = TextFileInclusion::default();
         let languages = LanguageFileSelections::default();
         for owner in [
-            SymbolOwner::NamedLocal {
+            SymbolNamespace::NamedLocal {
                 name: "Invalid".to_owned(),
             },
-            SymbolOwner::ProfileLocal {
+            SymbolNamespace::ProfileLocal {
                 name: "Invalid".to_owned(),
             },
-            SymbolOwner::Runtime {
+            SymbolNamespace::Runtime {
                 runtime: "rust".to_owned(),
             },
         ] {
@@ -15923,7 +15929,7 @@ mod tests {
             .expect("current symbol");
         let expected = |name: &str| {
             rift_protocol::identity::SymbolFqdn::new(
-                SymbolOwner::Local,
+                SymbolNamespace::Local,
                 &rift_protocol::read::Language::from_identity_segment("rust")
                     .expect("Rust language"),
                 &SymbolPath::declaration(vec![name.to_owned()], vec!["beacon_0".into()]),
@@ -16026,8 +16032,8 @@ mod tests {
             )
             .expect("captured index")
         };
-        let primary = build(SymbolOwner::Local);
-        let named = build(SymbolOwner::NamedLocal {
+        let primary = build(SymbolNamespace::Local);
+        let named = build(SymbolNamespace::NamedLocal {
             name: "cloud".to_owned(),
         });
         let identity = |index: &WorkspaceIndex| {
@@ -16044,7 +16050,7 @@ mod tests {
         let package_name = |id: &SymbolFqdn| {
             let owner = rift_protocol::identity::SymbolFqdn::parse(id.as_str())
                 .expect("owner")
-                .owner()
+                .namespace()
                 .with_registry(None)
                 .expect("local owner");
             let language = rift_protocol::read::Language::from_identity_segment("json")
@@ -16208,7 +16214,7 @@ mod tests {
         for identity in &examples {
             let parsed = rift_protocol::identity::SymbolFqdn::parse(identity.as_str())
                 .expect("canonical sample");
-            assert!(parsed.matches_owner(index.owner()));
+            assert!(parsed.matches_namespace(index.namespace()));
             assert_eq!(
                 index
                     .symbols_by_identity(identity, 1)
@@ -16226,7 +16232,7 @@ mod tests {
         let (_, foreign) = crate::documentation::declarations(
             &index.files,
             &index.semantics,
-            &SymbolOwner::NamedLocal {
+            &SymbolNamespace::NamedLocal {
                 name: "cloud".to_owned(),
             },
             crate::documentation::AttachmentSelection::Scan,
@@ -16264,7 +16270,7 @@ mod tests {
         let examples = index.canonical_examples(2).expect("cold first request");
         assert_eq!(examples.len(), 2, "one code symbol and one document symbol");
         let document = rift_protocol::identity::SymbolFqdn::new(
-            index.owner().clone(),
+            index.namespace().clone(),
             &rift_protocol::read::Language::from_identity_segment("json").expect("language"),
             &SymbolPath::file("package.json", vec!["name".into()]),
         )
@@ -16418,7 +16424,7 @@ mod tests {
         use rift_protocol::read::Language;
 
         let identity = rift_protocol::identity::SymbolFqdn::new(
-            SymbolOwner::Local,
+            SymbolNamespace::Local,
             &Language::from_identity_segment("rust").expect("language"),
             &SymbolPath::declaration(vec!["beacon".into()], vec!["kept".into()]),
         )
@@ -16488,7 +16494,7 @@ mod tests {
             assert_eq!(bindings[0].symbol.item_range, matched[0].symbol.item_range);
         }
         let missing = rift_protocol::identity::SymbolFqdn::new(
-            SymbolOwner::Local,
+            SymbolNamespace::Local,
             &Language::from_identity_segment("rust").expect("language"),
             &SymbolPath::declaration(vec!["beacon".into()], vec!["missing".into()]),
         )
@@ -16506,12 +16512,12 @@ mod tests {
     fn captured_semantic_revision_keeps_the_owner_root_and_revision_apart() {
         let root = tempfile::tempdir().expect("workspace");
         let revision = (IndexLineage::detached().next().expect("serial"), 0);
-        let primary = captured_semantic_revision(revision, root.path(), &SymbolOwner::Local)
+        let primary = captured_semantic_revision(revision, root.path(), &SymbolNamespace::Local)
             .expect("primary context");
         let named = captured_semantic_revision(
             revision,
             root.path(),
-            &SymbolOwner::NamedLocal {
+            &SymbolNamespace::NamedLocal {
                 name: "cloud".to_owned(),
             },
         )
@@ -16519,7 +16525,7 @@ mod tests {
         let profile = captured_semantic_revision(
             revision,
             root.path(),
-            &SymbolOwner::ProfileLocal {
+            &SymbolNamespace::ProfileLocal {
                 name: "cloud".to_owned(),
             },
         )
@@ -16527,7 +16533,7 @@ mod tests {
         let named_profile = captured_semantic_revision(
             revision,
             root.path(),
-            &SymbolOwner::NamedProfileLocal {
+            &SymbolNamespace::NamedProfileLocal {
                 project: "cloud".to_owned(),
                 name: "cloud".to_owned(),
             },
@@ -16541,12 +16547,16 @@ mod tests {
         }
         assert_ne!(
             primary,
-            captured_semantic_revision(revision, &root.path().join("other"), &SymbolOwner::Local,)
-                .expect("different fixed root")
+            captured_semantic_revision(
+                revision,
+                &root.path().join("other"),
+                &SymbolNamespace::Local,
+            )
+            .expect("different fixed root")
         );
         assert_ne!(
             primary,
-            captured_semantic_revision((revision.0, 1), root.path(), &SymbolOwner::Local)
+            captured_semantic_revision((revision.0, 1), root.path(), &SymbolNamespace::Local)
                 .expect("next admission pass"),
             "each admission pass derives its own revision"
         );
@@ -16555,7 +16565,7 @@ mod tests {
             captured_semantic_revision(
                 (revision.0.successor(), 0),
                 root.path(),
-                &SymbolOwner::Local,
+                &SymbolNamespace::Local,
             )
             .expect("next tree revision"),
         );

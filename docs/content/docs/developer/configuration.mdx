@@ -838,8 +838,8 @@ each source once.
 <VersionBadge version="v0.0.72" />
 
 Search selects the profile with `scope: "local:docs"`. Its symbol FQDNs carry the
-`local:docs` owner, for example `rift://symbol/local:docs/typescript/@file/page.ts#beacon`.
-The primary project's symbols keep the `local` owner. A ranked search with `:scope "all"` in `SERVICE :search`
+`local:docs` namespace, for example `rift://symbol/local:docs/typescript/@file/page.ts#beacon`.
+The primary project's symbols keep the `local` namespace. A ranked search with `:scope "all"` in `SERVICE :search`
 includes the primary project, profiles, registered [extra projects](#extra-projects) with their
 profiles, and global facts.
 
@@ -902,7 +902,7 @@ The connection then accepts these scopes:
 | `local@web:docs` | `../web/docs`, with the `docs` profile's settings |
 | `all` | Every scope above and global facts |
 
-Symbols carry the same owner as the scope that serves them, for example
+Symbols carry the same namespace as the scope that serves them, for example
 `rift://symbol/local@web:docs/typescript/@file/page.ts#beacon`. A scope naming a project or profile the
 connection did not register, such as `local@web:api`, fails with `parameter_invalid` listing the
 accepted scopes.

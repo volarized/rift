@@ -238,7 +238,7 @@ fn captured_source_selection_refuses_different_root_owner_and_changed_file_ident
     let named = rift_index::WorkspaceIndex::build_with_owner(
         (
             directory.path(),
-            SymbolOwner::NamedLocal {
+            SymbolNamespace::NamedLocal {
                 name: "cloud".to_owned(),
             },
         ),
@@ -364,13 +364,13 @@ fn captured_view_keeps_original_expiry_and_refuses_changed_context() {
             store.captured_view_at(
                 &view.id,
                 reads.index.root(),
-                reads.index.owner(),
+                reads.index.namespace(),
                 now + Duration::from_secs(elapsed),
             ),
             Ok(view.clone()),
         );
     }
-    let foreign = SymbolOwner::NamedLocal {
+    let foreign = SymbolNamespace::NamedLocal {
         name: "cloud".to_owned(),
     };
     assert_eq!(
@@ -379,21 +379,21 @@ fn captured_view_keeps_original_expiry_and_refuses_changed_context() {
     );
     let other_root = tempfile::tempdir().expect("foreign root");
     assert_eq!(
-        store.captured_view_at(&view.id, other_root.path(), reads.index.owner(), now),
+        store.captured_view_at(&view.id, other_root.path(), reads.index.namespace(), now),
         Err(SymbolUnavailableReason::ViewContext),
     );
     assert_eq!(
         store.captured_view_at(
             &view.id,
             reads.index.root(),
-            reads.index.owner(),
+            reads.index.namespace(),
             now + VIEW_LIFETIME,
         ),
         Err(SymbolUnavailableReason::ViewExpired),
     );
     assert!(
         store
-            .captured_view("bad", reads.index.root(), reads.index.owner())
+            .captured_view("bad", reads.index.root(), reads.index.namespace())
             .is_err()
     );
 }
@@ -406,7 +406,7 @@ fn captured_view_refuses_unknown_keys_and_preparing_indices() {
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
     let other = capture(&foreign_store, &reads, now);
     assert_eq!(
-        store.captured_view_at(&other.id, reads.index.root(), reads.index.owner(), now),
+        store.captured_view_at(&other.id, reads.index.root(), reads.index.namespace(), now),
         Err(SymbolUnavailableReason::ViewContext),
     );
     let input = reads
@@ -417,7 +417,7 @@ fn captured_view_refuses_unknown_keys_and_preparing_indices() {
         .expect("admission")
         .expect("view");
     assert_eq!(
-        store.captured_view_at(&view.id, reads.index.root(), reads.index.owner(), now),
+        store.captured_view_at(&view.id, reads.index.root(), reads.index.namespace(), now),
         Err(SymbolUnavailableReason::IndexPreparing),
     );
 }
@@ -725,7 +725,12 @@ fn assert_current_and_retired_charges(
     );
     store.publish_current_at(&next, Some(store.limits), now);
     assert_eq!(
-        store.captured_view_at(&view.id, current.index.root(), current.index.owner(), now),
+        store.captured_view_at(
+            &view.id,
+            current.index.root(),
+            current.index.namespace(),
+            now
+        ),
         Err(SymbolUnavailableReason::ViewExpired),
     );
     assert!(!store.state.lock().expect("state").exceeds(budget));
@@ -1120,7 +1125,7 @@ fn assert_measured_held_source(
     assert_eq!(held.view, *view);
     assert!(held.expires > SystemTime::now());
     assert_eq!(held.material.index.root(), reads.index.root());
-    assert_eq!(held.material.index.owner(), reads.index.owner());
+    assert_eq!(held.material.index.namespace(), reads.index.namespace());
     assert!(Arc::ptr_eq(&held.material, material));
     assert_eq!(
         held.material
@@ -1171,7 +1176,7 @@ fn graph_query_pages_keep_their_original_view_after_publication() {
     let input = captured_input(&reads);
     let index = Arc::downgrade(&input.material.index);
     let root = input.root().to_owned();
-    let owner = input.owner().clone();
+    let owner = input.namespace().clone();
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
     let expires = now + Duration::from_secs(60);
     let store = LocalSymbolViews::new([59; 32]);
@@ -1296,7 +1301,7 @@ fn full_store_releases_least_recently_used_view_and_admits_the_next() {
                 .expect("view below the bound")
         })
         .collect();
-    let (root, owner) = (reads.index.root(), reads.index.owner());
+    let (root, owner) = (reads.index.root(), reads.index.namespace());
     assert_eq!(
         store.captured_view_at(&views[0].id, root, owner, now),
         Ok(views[0].clone()),

@@ -1,0 +1,323 @@
+use super::*;
+use crate::{ExactPackageLimits, PackageSource};
+use rift_core::FileDigest;
+use rift_protocol::read::Language;
+use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
+
+fn file(path: &str, text: &str) -> IndexedFile {
+    let path = ProjectPath::new(path).expect("source path");
+    let extension = path.as_str().rsplit_once('.').expect("extension").1;
+    let facts = registry::provider_for_extension(extension)
+        .expect("language provider")
+        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .expect("source syntax");
+    IndexedFile::new(
+        path,
+        Arc::new(text.to_owned()),
+        FileDigest::of(text.as_bytes()),
+        false,
+        facts,
+    )
+}
+
+fn run(
+    owner: &SymbolNamespace,
+    files: &[&IndexedFile],
+    manifest: Option<&str>,
+    prior: Option<&TypeScriptModuleCache>,
+) -> (PreparedModule, Arc<TypeScriptModuleCache>) {
+    let language = Language::from_identity_segment("typescript").expect("TypeScript language");
+    let sources = files
+        .iter()
+        .map(|file| PackageSource::new(file.path(), file.source()))
+        .collect::<Vec<_>>();
+    let manifest_path = ProjectPath::new("package.json").expect("manifest path");
+    let metadata = manifest.map(|text| PackageSource::new(&manifest_path, text));
+    let input = ModulePlacementInput::project(
+        owner,
+        &language,
+        &sources,
+        metadata.as_slice(),
+        &[],
+        ExactPackageLimits::new(32, 65536),
+    )
+    .expect("namespace input");
+    let selected = files
+        .iter()
+        .map(|file| SelectedFile {
+            path: file.path(),
+            source: file.source(),
+            syntax: file.syntax(),
+        })
+        .collect::<Vec<_>>();
+    let ordinary = super::super::prepare(&input, &selected);
+    let (warm, cache) = prepare_captured(&input, &selected, files, prior);
+    assert_eq!(ordinary.anchors, warm.anchors);
+    assert_eq!(ordinary.scoped_anchors, warm.scoped_anchors);
+    assert_eq!(ordinary.exports, warm.exports);
+    assert_eq!(ordinary.unresolved_exports, warm.unresolved_exports);
+    assert_eq!(ordinary.mappings, warm.mappings);
+    assert_eq!(ordinary.commonjs_modules, warm.commonjs_modules);
+    (warm, cache.expect("relative local module"))
+}
+
+#[test]
+fn cached_scope_prefix_requires_the_exact_anchor_map() {
+    let file = file(
+        "src/nested/a.ts",
+        "export function a() {} export function b() {}",
+    );
+    let (prepared, cache) = run(&SymbolNamespace::Local, &[&file], None, None);
+    let path = file.path();
+    let current = &prepared.anchors[path.as_str()];
+    let namespace = &cache.files[path].module;
+    let first = current.values().next().expect("first symbol");
+    let scope = namespace.common_scope(current).expect("relative namespace");
+    assert_eq!(Some(scope), scope_prefix(first));
+    assert!(scope.ends_with("/@file/src/nested/a.ts"));
+
+    let replacement = Arc::new(current.as_ref().clone());
+    assert!(namespace.common_scope(&replacement).is_none());
+}
+
+#[test]
+fn local_files_follow_exact_source_facts_path_and_owner_across_edits() {
+    let owner = SymbolNamespace::Local;
+    let text = "export const value = 1; export { value as beacon };";
+    let a = file("src/a.ts", text);
+    let b = file("src/b.js", "export function untouched() {}");
+    let (before, first) = run(&owner, &[&a, &b], None, None);
+    assert_eq!(before.exports.len(), 1);
+    let moved = file("src/moved.ts", text);
+    let formatted = file("src/a.ts", &format!("\n{text}"));
+    let (after, next) = run(&owner, &[&b, &formatted, &moved], None, Some(&first));
+    assert!(Arc::ptr_eq(
+        &first.files[b.path()].module,
+        &next.files[b.path()].module
+    ));
+    assert!(Arc::ptr_eq(
+        &before.anchors[b.path().as_str()],
+        &after.anchors[b.path().as_str()]
+    ));
+    assert!(Arc::ptr_eq(
+        &after.anchors[b.path().as_str()],
+        &next.files[b.path()].module.anchors
+    ));
+    assert!(!Arc::ptr_eq(
+        &first.files[a.path()].module,
+        &next.files[a.path()].module
+    ));
+    assert_ne!(
+        before.exports[0].binding.range,
+        after.exports[0].binding.range
+    );
+    let named = SymbolNamespace::NamedLocal {
+        name: "tools".into(),
+    };
+    let (_, different) = run(&named, &[&b, &formatted], None, Some(&next));
+    assert!(!Arc::ptr_eq(
+        &next.files[b.path()].module,
+        &different.files[b.path()].module
+    ));
+
+    // A caller can supply a distinct source allocation and the same provider facts.
+    let replace_source = |text: &str| {
+        IndexedFile::new_with_shared_syntax(
+            a.path().clone(),
+            Arc::new(text.to_owned()),
+            a.digest(),
+            false,
+            Arc::clone(a.syntax_facts()),
+        )
+    };
+    let equal = replace_source(text);
+    let (_, equal_cache) = run(&owner, &[&equal], None, Some(&first));
+    assert!(Arc::ptr_eq(
+        &first.files[a.path()].module,
+        &equal_cache.files[a.path()].module
+    ));
+    let other = replace_source(&text.replace("beacon", "latest"));
+    let (_, changed) = run(&owner, &[&other], None, Some(&first));
+    assert!(!Arc::ptr_eq(
+        &first.files[a.path()].module,
+        &changed.files[a.path()].module
+    ));
+    let equal_again = replace_source(text);
+    drop(a);
+    let (_, carried) = run(&owner, &[&equal_again], None, Some(&equal_cache));
+    assert!(Arc::ptr_eq(
+        &equal_cache.files[equal.path()].module,
+        &carried.files[equal_again.path()].module,
+    ));
+}
+
+#[test]
+fn newly_present_or_absent_entry_rechecks_which_files_can_use_relative_identity() {
+    let owner = SymbolNamespace::Local;
+    let manifest = r#"{"name":"example","version":"1.0.0","types":"./index.d.ts"}"#;
+    let a = file("index.d.ts", "export declare function entry(): void;");
+    let b = file("src/b.ts", "export function other() {}");
+    let (relative, initial) = run(&owner, &[&b, &a], None, None);
+    let (entry, configured) = run(&owner, &[&a, &b], Some(manifest), Some(&initial));
+    assert_ne!(
+        relative.anchors[a.path().as_str()],
+        entry.anchors[a.path().as_str()]
+    );
+    assert!(!configured.files.contains_key(a.path()));
+    assert!(Arc::ptr_eq(
+        &initial.files[b.path()].module,
+        &configured.files[b.path()].module
+    ));
+    let (_, removed) = run(&owner, &[&b], Some(manifest), Some(&configured));
+    assert_eq!(removed.files.len(), 1);
+    let (_, back) = run(&owner, &[&a, &b], None, Some(&removed));
+    assert!(back.files.contains_key(a.path()));
+    assert!(Arc::ptr_eq(
+        &removed.files[b.path()].module,
+        &back.files[b.path()].module
+    ));
+}
+
+#[test]
+fn files_without_local_named_exports_keep_unresolved_external_bindings() {
+    let owner = SymbolNamespace::Local;
+    let plain = file("src/plain.ts", "function internal() {}");
+    let external = file("src/forward.ts", "export * from './plain';");
+    let (empty, first) = run(&owner, &[&plain], None, None);
+    assert!(!empty.unresolved_exports);
+    assert!(empty.exports.is_empty());
+    let (unknown, next) = run(&owner, &[&external], None, Some(&first));
+    assert!(unknown.unresolved_exports);
+    assert!(unknown.exports.is_empty());
+    let (present, reused) = run(&owner, &[&plain, &external], None, Some(&next));
+    assert!(present.unresolved_exports);
+    assert!(Arc::ptr_eq(
+        &next.files[external.path()].module,
+        &reused.files[external.path()].module
+    ));
+}
+
+#[test]
+fn scoped_owners_recheck_collisions_outside_the_candidate_path() {
+    let id = |name| {
+        SymbolFqdn::parse(&format!(
+            "rift://symbol/local/typescript/@file/file.ts#{name}"
+        ))
+        .expect("FQDN")
+    };
+    let anchor = id("original");
+    let private = id("physical");
+    let mut base = PreparedModule::default();
+    base.anchors.insert(
+        "file.ts".into(),
+        BTreeMap::from([("name".into(), anchor.clone())]).into(),
+    );
+    base.scoped_anchors.insert(
+        "file.ts".into(),
+        BTreeMap::from([("name".into(), BTreeMap::from([(0, private.clone())]))]).into(),
+    );
+    let mut unique = base.clone();
+    super::super::retain_unique_scoped_identities(&mut unique, |_, _, _| true);
+    assert_eq!(unique.scoped_anchors, base.scoped_anchors);
+    assert!(Arc::ptr_eq(
+        &unique.scoped_anchors["file.ts"],
+        &base.scoped_anchors["file.ts"]
+    ));
+    let mut partial = base.clone();
+    Arc::make_mut(partial.scoped_anchors.get_mut("file.ts").expect("raw"))
+        .insert("other".into(), BTreeMap::from([(1, id("unique-physical"))]));
+    let raw = Arc::clone(&partial.scoped_anchors["file.ts"]);
+    partial.anchors.insert(
+        "outside.ts".into(),
+        BTreeMap::from([("outside".into(), private.clone())]).into(),
+    );
+    super::super::retain_unique_scoped_identities(&mut partial, |_, _, _| true);
+    let filtered = &partial.scoped_anchors["file.ts"];
+    assert!(!Arc::ptr_eq(&raw, filtered));
+    assert!(raw.contains_key("name") && raw.contains_key("other"));
+    assert!(!filtered.contains_key("name") && filtered.contains_key("other"));
+    for conflicting in [anchor, private] {
+        let mut changed = base.clone();
+        changed.anchors.insert(
+            "elsewhere.ts".into(),
+            BTreeMap::from([("outside".into(), conflicting)]).into(),
+        );
+        super::super::retain_unique_scoped_identities(&mut changed, |_, _, _| true);
+        assert!(changed.scoped_anchors.is_empty());
+    }
+}
+
+/// Names declared in several scopes of one file: a second function body and a static
+/// member beside an instance member of the same name. A name declared twice in one
+/// function scope stays one identity.
+const SCOPED: &str = "it(function () { function helper() {} });
+it(function () { var helper = 1; });
+it(function () { var again = 1; var again = 2; });
+export class A { static x() {} x() {} }
+export { A as Kept };
+";
+
+#[test]
+fn scoped_identities_are_carried_with_their_file_and_counted_once() {
+    let owner = SymbolNamespace::Local;
+    let source = file("src/k.ts", SCOPED);
+    let (prepared, cache) = run(&owner, &[&source], None, None);
+    let scoped = &prepared.scoped_anchors[source.path().as_str()];
+    let namespace = &cache.files[source.path()].module;
+    assert!(Arc::ptr_eq(
+        namespace.scoped.as_ref().expect("captured scopes"),
+        scoped
+    ));
+    assert!(
+        scoped
+            .values()
+            .flat_map(BTreeMap::values)
+            .any(|identity| identity.as_str().ends_with("%231")),
+        "{scoped:?}"
+    );
+    assert!(!scoped.contains_key("again"), "{scoped:?}");
+    let (again, reused) = run(&owner, &[&source], None, Some(&cache));
+    assert!(Arc::ptr_eq(
+        &again.scoped_anchors[source.path().as_str()],
+        scoped
+    ));
+    assert!(Arc::ptr_eq(namespace, &reused.files[source.path()].module));
+
+    let identities = scoped
+        .values()
+        .flat_map(BTreeMap::values)
+        .chain(namespace.anchors.values())
+        .map(SymbolFqdn::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    let text = identities
+        .iter()
+        .map(|identity| identity.len())
+        .sum::<usize>();
+    let (bytes, tracker) = cache.retained_size(get_size2::StandardTracker::new());
+    assert!(bytes >= text, "{bytes} < {text}");
+    // The second cache shares the first one's namespace, so the same tracker counts it once.
+    let (shared, _) = reused.retained_size(tracker);
+    assert!(shared < bytes, "{shared} >= {bytes}");
+}
+
+#[test]
+fn an_export_name_that_cannot_be_read_leaves_the_exports_unresolved() {
+    let owner = SymbolNamespace::Local;
+    let readable = file("src/a.ts", "const value = 1; export { value as beacon };");
+    let (complete, _) = run(&owner, &[&readable], None, None);
+    assert!(!complete.unresolved_exports);
+    let escaped = file(
+        "src/a.ts",
+        "const value = 1; export { value as beacon }; export { value as 'od\\x64' };",
+    );
+    let (unreadable, _) = run(&owner, &[&escaped], None, None);
+    assert!(unreadable.unresolved_exports);
+    assert_eq!(
+        unreadable
+            .exports
+            .iter()
+            .map(|export| export.name.as_str())
+            .collect::<Vec<_>>(),
+        ["beacon"]
+    );
+}

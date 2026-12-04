@@ -922,17 +922,20 @@ fn deprecated_test_and_document_local_are_written_only_when_they_hold() {
 }
 
 fn fixture_symbol_fqdn(at: &str) -> String {
-    use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 
     let (owner, path) = match at {
-        LOAD_CONFIG => (SymbolOwner::Local, vec!["app", "config", "load_config"]),
-        RUN => (SymbolOwner::Local, vec!["app", "app", "run"]),
-        MAIN => (SymbolOwner::Local, vec!["app", "main", "main"]),
-        RELOAD_CONFIG => (SymbolOwner::Local, vec!["app", "watch", "reload_config"]),
-        "src/serve.rs/serve" => (SymbolOwner::Local, vec!["app", "serve", "serve"]),
-        "src/serve.rs/handle" => (SymbolOwner::Local, vec!["app", "serve", "handle"]),
+        LOAD_CONFIG => (SymbolNamespace::Local, vec!["app", "config", "load_config"]),
+        RUN => (SymbolNamespace::Local, vec!["app", "app", "run"]),
+        MAIN => (SymbolNamespace::Local, vec!["app", "main", "main"]),
+        RELOAD_CONFIG => (
+            SymbolNamespace::Local,
+            vec!["app", "watch", "reload_config"],
+        ),
+        "src/serve.rs/serve" => (SymbolNamespace::Local, vec!["app", "serve", "serve"]),
+        "src/serve.rs/handle" => (SymbolNamespace::Local, vec!["app", "serve", "handle"]),
         "src/lib.rs/Config" => (
-            SymbolOwner::Package {
+            SymbolNamespace::Package {
                 manager: "cargo".to_owned(),
                 registry: "crates.io".to_owned(),
                 name: "serde".to_owned(),

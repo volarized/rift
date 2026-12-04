@@ -433,9 +433,9 @@ impl Mapping<'_> {
                             || edge
                                 .target
                                 .package()
-                                .owner()
+                                .namespace()
                                 .as_ref()
-                                .is_none_or(|owner| !identity.matches_owner(owner))
+                                .is_none_or(|owner| !identity.matches_namespace(owner))
                         {
                             continue;
                         }

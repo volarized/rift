@@ -22,7 +22,7 @@ use rift_core::constants::{
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::ServerConfiguration;
 use rift_protocol::error as wire;
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::lock::{ProductIdentity, ServerLock};
 use rmcp::model::CallToolRequest;
 use rmcp::model::{
@@ -205,7 +205,7 @@ async fn warm_up(proxy: RiftProxy) {
 struct RiftProxy {
     root: Arc<Path>,
     accepted_root: Option<Arc<Path>>,
-    owner: SymbolOwner,
+    owner: SymbolNamespace,
     identity: Arc<ProductIdentity>,
     upstream: Arc<tokio::sync::Mutex<UpstreamSlot>>,
     advertised: Arc<std::sync::Mutex<Option<ServerConfig>>>,
@@ -339,7 +339,7 @@ impl RiftProxy {
             .map(|(name, root)| {
                 let mut backend = Self::for_owner(
                     root,
-                    SymbolOwner::Local,
+                    SymbolNamespace::Local,
                     identity.clone(),
                     output,
                     forward_budget(server),
@@ -350,7 +350,7 @@ impl RiftProxy {
             .collect();
         let mut proxy = Self::for_owner(
             root,
-            SymbolOwner::Local,
+            SymbolNamespace::Local,
             identity,
             output,
             forward_budget(server),
@@ -363,7 +363,7 @@ impl RiftProxy {
 
     fn for_owner(
         root: &Path,
-        owner: SymbolOwner,
+        owner: SymbolNamespace,
         identity: ProductIdentity,
         output: OutputPolicy,
         forward_budget: Duration,
@@ -416,9 +416,9 @@ impl RiftProxy {
             .transpose()?
             .and_then(|identity| {
                 identity
-                    .owner()
+                    .namespace()
                     .is_local()
-                    .then(|| identity.owner().with_registry(None).ok())
+                    .then(|| identity.namespace().with_registry(None).ok())
                     .flatten()
             });
         let scope = arguments
@@ -427,8 +427,8 @@ impl RiftProxy {
             .transpose()
             .map_err(|_| Self::scope_refusal(request, "scope"))?;
         let scope_owner = match &scope {
-            Some(rift_protocol::read::SearchScope::Local) => Some(SymbolOwner::Local),
-            Some(scope) => scope.project_owner(),
+            Some(rift_protocol::read::SearchScope::Local) => Some(SymbolNamespace::Local),
+            Some(scope) => scope.project_namespace(),
             None => None,
         };
         if let (Some(identity), Some(scope)) = (&identity_owner, &scope_owner)
@@ -448,7 +448,7 @@ impl RiftProxy {
         let selected = scope_owner.or(identity_owner);
         match selected
             .as_ref()
-            .and_then(|owner| identity::backend_key(&owner.address_owner()))
+            .and_then(|owner| identity::backend_key(&owner.address_namespace()))
         {
             Some(name) => {
                 if matches!(scope, Some(rift_protocol::read::SearchScope::Global))
@@ -806,10 +806,10 @@ async fn connect_upstream(
 
 async fn connect_upstream_for_owner(
     root: &Path,
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
     identity: &ProductIdentity,
 ) -> Result<RunningService<RoleClient, ()>, RiftError> {
-    if matches!(owner, SymbolOwner::Local) {
+    if matches!(owner, SymbolNamespace::Local) {
         return connect_upstream(root, identity).await;
     }
     crate::storage::workspace_state_directory(root, owner)?;
@@ -826,12 +826,12 @@ async fn connect_upstream_with<Asking: Future<Output = RepositoryAsk>>(
     identity: &ProductIdentity,
     ask_repository: impl FnMut() -> Asking,
 ) -> Result<RunningService<RoleClient, ()>, RiftError> {
-    connect_upstream_for_owner_with(root, &SymbolOwner::Local, identity, ask_repository).await
+    connect_upstream_for_owner_with(root, &SymbolNamespace::Local, identity, ask_repository).await
 }
 
 async fn connect_upstream_for_owner_with<Asking: Future<Output = RepositoryAsk>>(
     root: &Path,
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
     identity: &ProductIdentity,
     mut ask_repository: impl FnMut() -> Asking,
 ) -> Result<RunningService<RoleClient, ()>, RiftError> {
@@ -945,16 +945,19 @@ async fn connect_upstream_for_owner_with<Asking: Future<Output = RepositoryAsk>>
 fn spawn_for_owner(
     spawns: &mut StartSpawns<StartupCapture>,
     root: &Path,
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
 ) -> Result<(), RiftError> {
-    if matches!(owner, SymbolOwner::Local) {
+    if matches!(owner, SymbolNamespace::Local) {
         spawns.spawn_captured(root);
         return Ok(());
     }
     spawns.spawn_captured_with_owner(root, owner)
 }
 
-async fn replacement_claim_blocked(root: &Path, owner: &SymbolOwner) -> Result<bool, RiftError> {
+async fn replacement_claim_blocked(
+    root: &Path,
+    owner: &SymbolNamespace,
+) -> Result<bool, RiftError> {
     let root = root.to_path_buf();
     let owner = owner.clone();
     tokio::task::spawn_blocking(move || {
@@ -967,9 +970,9 @@ async fn replacement_claim_blocked(root: &Path, owner: &SymbolOwner) -> Result<b
 
 async fn observed_for_owner(
     root: &Path,
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
 ) -> Result<ElectionObservation, RiftError> {
-    if matches!(owner, SymbolOwner::Local) {
+    if matches!(owner, SymbolNamespace::Local) {
         return Ok(observed(root).await);
     }
     let root = root.to_path_buf();
@@ -981,7 +984,7 @@ async fn observed_for_owner(
 
 async fn adopt_presence_for_owner(
     root: &Path,
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
     presence: ServerPresence,
     identity: &ProductIdentity,
     replacement: &mut Replacement,
@@ -1051,8 +1054,8 @@ struct DatabaseActivity {
 }
 
 impl DatabaseActivity {
-    async fn observed_for_owner(root: &Path, owner: &SymbolOwner) -> Result<Self, RiftError> {
-        if matches!(owner, SymbolOwner::Local) {
+    async fn observed_for_owner(root: &Path, owner: &SymbolNamespace) -> Result<Self, RiftError> {
+        if matches!(owner, SymbolNamespace::Local) {
             return Ok(Self::observed(root).await);
         }
         let state = crate::storage::workspace_state_directory(root, owner)?;
@@ -1983,7 +1986,7 @@ mod tests {
             identity: identity(BUILD_A, SCHEMA_DIGEST_A),
             server: None,
             root: None,
-            owner: None,
+            namespace: None,
         }
     }
 
@@ -3415,7 +3418,7 @@ mod tests {
                 "search_candidates" => {
                     let response = crate::server::candidates::SearchCandidateResponse {
                         root: self.root.clone(),
-                        owner: rift_protocol::identity::SymbolOwner::Local,
+                        namespace: rift_protocol::identity::SymbolNamespace::Local,
                         view: rift_protocol::symbol_read::CapturedView {
                             id: rift_protocol::symbol_read::CapturedViewId::parse("claims.primary")
                                 .expect("a captured fixture view"),
@@ -3749,12 +3752,12 @@ mod tests {
             .install()?;
         let proxied = proxied_client(OutputPolicy::All).await?;
         let identity = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolOwner::NamedLocal {
+            rift_protocol::identity::SymbolNamespace::NamedLocal {
                 name: "sample".to_owned(),
             },
             &rift_protocol::read::Language::from_identity_segment("rust")
                 .expect("a canonical fixture language"),
-            &rift_protocol::identity::SymbolPath::module(vec!["beacon".into()]),
+            &rift_protocol::identity::SymbolPath::from_module(vec!["beacon".into()]),
         )
         .expect("a canonical named fixture identity")
         .as_str()
@@ -4147,14 +4150,17 @@ mod tests {
             backend.root.as_ref(),
             extra.path().join("docs").canonicalize()?.as_path()
         );
-        assert_eq!(backend.owner, rift_protocol::identity::SymbolOwner::Local);
+        assert_eq!(
+            backend.owner,
+            rift_protocol::identity::SymbolNamespace::Local
+        );
         let primary_scope = CallToolRequestParams::new("search")
             .with_arguments(serde_json::from_value(json!({"scope": "local@sample"}))?);
         assert_eq!(
             proxy.call_backend(&primary_scope)?.root.as_ref(),
             extra.path().canonicalize()?.as_path()
         );
-        let owner = rift_protocol::identity::SymbolOwner::NamedProfileLocal {
+        let owner = rift_protocol::identity::SymbolNamespace::NamedProfileLocal {
             project: "sample".to_owned(),
             name: "docs".to_owned(),
         };
@@ -4187,7 +4193,7 @@ mod tests {
         );
         assert_eq!(
             super::identity::public_owner(
-                &rift_protocol::identity::SymbolOwner::Local,
+                &rift_protocol::identity::SymbolNamespace::Local,
                 "sample:docs"
             )?,
             owner
@@ -4315,7 +4321,10 @@ mod tests {
             backend.root.as_ref(),
             extra.path().canonicalize()?.as_path()
         );
-        assert_eq!(backend.owner, rift_protocol::identity::SymbolOwner::Local);
+        assert_eq!(
+            backend.owner,
+            rift_protocol::identity::SymbolNamespace::Local
+        );
         assert!(!Arc::ptr_eq(&proxy.upstream, &backend.upstream));
         assert!(!Arc::ptr_eq(&proxy.advertised, &backend.advertised));
         assert_eq!(proxy.forward_budget, backend.forward_budget);
@@ -4343,7 +4352,7 @@ mod tests {
         assert_eq!(first_value["declarations"][0]["path"], "lib.rs");
         assert_eq!(
             proxy.backends["sample"].owner,
-            rift_protocol::identity::SymbolOwner::Local
+            rift_protocol::identity::SymbolNamespace::Local
         );
     }
 
@@ -4560,10 +4569,10 @@ mod tests {
         let extra = tempfile::tempdir()?;
         let proxy = named_proxy(primary.path(), extra.path())?;
         let id = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolOwner::Local,
+            rift_protocol::identity::SymbolNamespace::Local,
             &rift_protocol::read::Language::from_identity_segment("rust")
                 .expect("fixture language"),
-            &rift_protocol::identity::SymbolPath::module(vec!["beacon".into()]),
+            &rift_protocol::identity::SymbolPath::from_module(vec!["beacon".into()]),
         )?
         .as_str()
         .to_owned();
@@ -4597,19 +4606,19 @@ mod tests {
     async fn named_adoption_refuses_wrong_root_or_owner_before_connection() -> TestResult {
         let root = tempfile::tempdir()?;
         let other = tempfile::tempdir()?;
-        let owner = rift_protocol::identity::SymbolOwner::NamedLocal {
+        let owner = rift_protocol::identity::SymbolNamespace::NamedLocal {
             name: "sample".to_owned(),
         };
         for (recorded_root, recorded_owner) in [
             (
                 root.path().canonicalize()?,
-                rift_protocol::identity::SymbolOwner::Local,
+                rift_protocol::identity::SymbolNamespace::Local,
             ),
             (other.path().canonicalize()?, owner.clone()),
         ] {
             let mut lock = recorded_lock(1);
             lock.root = Some(recorded_root);
-            lock.owner = Some(recorded_owner);
+            lock.namespace = Some(recorded_owner);
             let refusal = super::adopt_presence_for_owner(
                 root.path(),
                 &owner,

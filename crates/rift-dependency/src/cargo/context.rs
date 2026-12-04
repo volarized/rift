@@ -208,7 +208,7 @@ fn registry_package(
                 name: package.name.clone(),
                 version: package.version.clone(),
             };
-            identity.owner().ok()?;
+            identity.namespace().ok()?;
             Some((identity, format!("{}-{}", package.name, package.version)))
         })
         .flatten()

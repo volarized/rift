@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::RiftError;
 use rift_protocol::{
-    identity::{SymbolFqdn, SymbolOwner},
+    identity::{SymbolFqdn, SymbolNamespace},
     read::{EdgeKind, SymbolKind},
 };
 use rift_syntax::{ByteRange, SyntaxSymbol};
@@ -18,12 +18,12 @@ use crate::analyzer::{AnalyzedFile, ExactPackageLimits, Records};
 impl Records {
     pub(in crate::analyzer) fn retain_quoted_callback_argument_properties(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
         if self.symbols_truncated
-            || !matches!(owner, SymbolOwner::Package { manager, .. } if manager == "npm")
+            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
         {
             return Ok(());
         }
@@ -124,7 +124,7 @@ impl Records {
 
     fn publish_quoted_argument_children(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         limits: ExactPackageLimits,
         file: &CallbackFile<'_>,
         roots: &[(&SyntaxSymbol, SymbolFqdn)],

@@ -254,7 +254,7 @@ fn symbol_page_validation_rejects_incomplete_or_invalid_misses() -> TestResult {
     let mut unknown = wire["warnings"].clone();
     unknown[0]["alternatives"][0] = serde_json::json!(
         rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolOwner::Local,
+            rift_protocol::identity::SymbolNamespace::Local,
             &rift_protocol::read::Language {
                 name: "rust".to_owned(),
                 dialect: None

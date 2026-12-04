@@ -41,8 +41,8 @@ pub(super) enum ExternCallee<'source> {
 /// Qualified Rust declarations grouped by their admitted crate and module path.
 #[derive(Default)]
 pub(super) struct Namespaces<'source> {
-    files: BTreeMap<&'source str, FileNamespace<'source>>,
-    shared_files: BTreeMap<(&'source str, &'source SymbolFqdn), FileNamespace<'source>>,
+    files: BTreeMap<&'source str, FileModulePaths<'source>>,
+    shared_files: BTreeMap<(&'source str, &'source SymbolFqdn), FileModulePaths<'source>>,
     /// The file scopes where type aliases declare their right-hand types.
     source_files: super::replay::Files<'source>,
     values: BTreeMap<Vec<String>, Option<Target<'source>>>,
@@ -85,7 +85,7 @@ pub(super) struct PreparedRust<'previous> {
     pub(super) returns: Option<&'previous Arc<PreparedReturns>>,
 }
 
-struct FileNamespace<'source> {
+struct FileModulePaths<'source> {
     base: Vec<String>,
     inline: Vec<(&'source SyntaxSymbol, Vec<String>)>,
 }
@@ -313,7 +313,7 @@ impl<'source> Namespaces<'source> {
     pub(super) fn new(
         files: &Arc<BTreeMap<&'source str, File<'source>>>,
         shared: &'source [StaticSource<'source>],
-        input: &crate::NamespaceInput<'_>,
+        input: &crate::ModulePlacementInput<'_>,
         admitted_binding: &impl Fn(Target<'source>) -> bool,
         work: &mut Work,
         previous: PreparedRust<'_>,
@@ -349,7 +349,7 @@ impl<'source> Namespaces<'source> {
                         admitted_binding,
                         work,
                         previous.emissions,
-                        shared.is_empty() && input.owner().is_local(),
+                        shared.is_empty() && input.namespace().is_local(),
                         &mut emissions,
                     )?;
                 }
@@ -381,7 +381,7 @@ impl<'source> Namespaces<'source> {
             files,
             work,
             previous,
-            shared.is_empty() && input.owner().is_local(),
+            shared.is_empty() && input.namespace().is_local(),
         )?;
         Some(namespaces)
     }
@@ -748,7 +748,7 @@ impl<'source> Namespaces<'source> {
         if let Some(module) = document.placement.module() {
             self.shared_files.insert(
                 (document.path.as_str(), module),
-                FileNamespace {
+                FileModulePaths {
                     base: base.to_vec(),
                     inline: Vec::new(),
                 },
@@ -860,7 +860,7 @@ impl<'source> Namespaces<'source> {
             .iter()
             .find(|(_, inline)| inline.as_slice() == path)
             .and_then(|(symbol, _)| symbol.body_range)
-            .unwrap_or(crate::analyzer::namespace::rust_file_scope(
+            .unwrap_or(crate::analyzer::module::rust_file_scope(
                 file.document.source,
             )?);
         let imported = file
@@ -1071,7 +1071,7 @@ impl<'source> Namespaces<'source> {
                     Self::local_callable(file, binding.name, work).filter(|target| {
                         !file.is_module_item(target.symbol)
                             || inline_scope.or_else(|| {
-                                crate::analyzer::namespace::rust_file_scope(file.document.source)
+                                crate::analyzer::module::rust_file_scope(file.document.source)
                             }) == Some(binding.scope)
                     })
                 }
@@ -1502,7 +1502,7 @@ impl<'source> Namespaces<'source> {
                 .iter()
                 .find(|(_, path)| path.as_slice() == module)
                 .and_then(|(symbol, _)| symbol.body_range)
-                .unwrap_or(crate::analyzer::namespace::rust_file_scope(
+                .unwrap_or(crate::analyzer::module::rust_file_scope(
                     file.document.source,
                 )?);
             if imported.scope == scope {
@@ -1652,7 +1652,10 @@ impl<'source> Namespaces<'source> {
         self.module_in(scope, position, work).map(|(path, _)| path)
     }
 
-    fn file_namespace(&self, document: &StaticSource<'source>) -> Option<&FileNamespace<'source>> {
+    fn file_module_paths(
+        &self,
+        document: &StaticSource<'source>,
+    ) -> Option<&FileModulePaths<'source>> {
         let path = document.path.as_str();
         document
             .placement
@@ -1668,7 +1671,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<ByteRange> {
         let (_, inline) = self.module_with_scope(file, position, work)?;
-        inline.or_else(|| crate::analyzer::namespace::rust_file_scope(file.document.source))
+        inline.or_else(|| crate::analyzer::module::rust_file_scope(file.document.source))
     }
 
     fn module_with_scope(
@@ -1677,12 +1680,12 @@ impl<'source> Namespaces<'source> {
         position: u64,
         work: &mut Work,
     ) -> Option<(&[String], Option<ByteRange>)> {
-        self.module_in(self.file_namespace(file.document)?, position, work)
+        self.module_in(self.file_module_paths(file.document)?, position, work)
     }
 
     fn module_in<'scope>(
         &self,
-        namespace: &'scope FileNamespace<'source>,
+        namespace: &'scope FileModulePaths<'source>,
         position: u64,
         work: &mut Work,
     ) -> Option<(&'scope [String], Option<ByteRange>)> {

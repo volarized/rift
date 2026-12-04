@@ -1057,8 +1057,8 @@ mod tests {
             .map(|hub| {
                 let identity = rift_protocol::identity::SymbolFqdn::parse(hub.symbol.as_str())?;
                 assert_eq!(
-                    identity.owner(),
-                    rift_protocol::identity::SymbolOwner::Local
+                    identity.namespace(),
+                    rift_protocol::identity::SymbolNamespace::Local
                 );
                 Ok(identity.qualified_path().last().cloned())
             })

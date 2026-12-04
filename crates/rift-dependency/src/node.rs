@@ -42,7 +42,7 @@ pub(crate) fn installed_folder(
     package: PackageIdentity,
     inputs: &mut dyn StaticInputs,
 ) -> Option<InstallFolder> {
-    package.owner().ok()?;
+    package.namespace().ok()?;
     let folder: PathBuf = install_path
         .split('/')
         .fold(directory.to_path_buf(), |folder, segment| {

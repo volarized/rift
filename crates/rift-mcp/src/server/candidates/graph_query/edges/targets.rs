@@ -287,13 +287,13 @@ fn release_matches(
 ) -> Result<bool, RiftError> {
     let identity = SymbolFqdn::parse(identity.as_str())?;
     let observed = match callee.package() {
-        CalleePackage::Installed(package) if identity.matches_owner(&package.owner()?) => {
+        CalleePackage::Installed(package) if identity.matches_namespace(&package.namespace()?) => {
             Some(package.release()?)
         }
-        CalleePackage::Runtime(runtime) if identity.matches_owner(&runtime.owner()?) => {
+        CalleePackage::Runtime(runtime) if identity.matches_namespace(&runtime.namespace()?) => {
             Some(runtime.release()?)
         }
-        _ => selected_release(context, &identity.owner()),
+        _ => selected_release(context, &identity.namespace()),
     };
     Ok(observed.as_ref() == Some(revision))
 }

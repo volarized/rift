@@ -64,7 +64,7 @@ fn test_package_source_extensions_accept_ascii_case_without_changing_source() {
                 name: "beacon".to_owned(),
                 version: "1.0.0".to_owned(),
             };
-            let owner = package.owner().expect("fixture owner");
+            let owner = package.namespace().expect("fixture owner");
             let origin = ContributionOrigin::new(
                 Some(SourceLocation::Dependency {
                     package: package.clone(),
@@ -100,7 +100,7 @@ fn test_unknown_package_extension_is_unselected_and_refused() {
         name: "beacon".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = ShippedLanguage::TypeScript.language();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {

@@ -4256,7 +4256,7 @@ pub fn unlocated() {}
         let language = rift_protocol::read::Language::from_identity_segment("toml")?;
         let identity = |name: &str| {
             rift_protocol::identity::SymbolFqdn::new(
-                rift_protocol::identity::SymbolOwner::Local,
+                rift_protocol::identity::SymbolNamespace::Local,
                 &language,
                 &rift_protocol::identity::SymbolPath::file("settings.toml", vec![name.to_owned()]),
             )

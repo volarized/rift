@@ -1583,7 +1583,7 @@ fn package_rust_module_source_facet_keeps_written_declaration_and_existing_caps(
     let child_path = ProjectPath::new("src/child.rs").expect("authored module file");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
     let package = fixture::identity();
-    let owner = package.owner().expect("cargo owner");
+    let owner = package.namespace().expect("cargo owner");
     let language = fixture::language(ShippedLanguage::Rust);
     let origin = fixture::origin(&package);
     let sources = [
@@ -1788,7 +1788,7 @@ fn package_with_rust_alias_routes(
     flags: &[&str],
 ) -> rift_protocol::index::PackagePublication {
     let package = fixture::identity();
-    let owner = package.owner().expect("Cargo owner");
+    let owner = package.namespace().expect("Cargo owner");
     let language = fixture::language(ShippedLanguage::Rust);
     let origin = fixture::origin(&package);
     let root = ProjectPath::new("src/lib.rs").expect("library root");
@@ -2690,7 +2690,7 @@ export function reassigned(next) { Former.make = next; return Unchanged.make(); 
 
 struct GraphFixture {
     analysis: PackageAnalysis,
-    owner: SymbolOwner,
+    namespace: SymbolNamespace,
     origin: ContributionOrigin,
     language: Language,
     anchor_language: Option<Language>,
@@ -2706,7 +2706,7 @@ impl GraphFixture {
                 None,
             )
             .expect("captured physical source"),
-            owner: package.owner().expect("canonical package owner"),
+            namespace: package.namespace().expect("canonical package owner"),
             origin: fixture::origin(&package),
             language: Language::from_identity_segment("rust").expect("language"),
             anchor_language: None,
@@ -2715,7 +2715,7 @@ impl GraphFixture {
 
     fn identity(&self, name: &str) -> rift_protocol::identity::SymbolFqdn {
         let identity = rift_protocol::identity::SymbolFqdn::new(
-            self.owner.clone(),
+            self.namespace.clone(),
             &self
                 .anchor_language
                 .as_ref()
@@ -2877,8 +2877,13 @@ impl GraphFixture {
                     .with_source_unit(held.placement.unit(), held.placement.origin())
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let input =
-            ExactPackageInput::new(&self.owner, &self.language, &self.origin, &sources, limits)?;
+        let input = ExactPackageInput::new(
+            &self.namespace,
+            &self.language,
+            &self.origin,
+            &sources,
+            limits,
+        )?;
         publish(&input, self.analysis.files(), semantics, false, None)
             .map(|(publication, _)| publication)
     }
@@ -3088,7 +3093,7 @@ fn source_less_objects_keep_logical_runtime_origin() {
         runtime: "rust".to_owned(),
         version: "1.98.1".to_owned(),
     };
-    fixture.owner = runtime.owner().expect("logical runtime owner");
+    fixture.namespace = runtime.namespace().expect("logical runtime owner");
     fixture.origin = ContributionOrigin::new(
         Some(rift_core::SourceLocation::Stdlib {
             runtime: Some(runtime.clone()),
@@ -3107,7 +3112,7 @@ fn source_less_objects_keep_logical_runtime_origin() {
             object.fqdn.as_ref().expect("established identity").as_str(),
         )
         .expect("canonical runtime identity");
-        assert!(identity.matches_owner(&fixture.owner));
+        assert!(identity.matches_namespace(&fixture.namespace));
         assert_eq!(object.origin.runtime.as_ref(), Some(&runtime));
         assert!(object.origin.package.is_none());
     }
@@ -3158,7 +3163,7 @@ fn captured_records_assemble_source_less_facts_without_assigning_unknown_identit
 fn foreign_logical_owner_cannot_receive_publication_origin() {
     let fixture = GraphFixture::new();
     let mut foreign = GraphFixture::new();
-    foreign.owner = SymbolOwner::Local;
+    foreign.namespace = SymbolNamespace::Local;
     let local = foreign.graph(Vec::new());
     let publication = fixture
         .publication(&local, ExactPackageLimits::new(1, 1024))
@@ -3167,7 +3172,9 @@ fn foreign_logical_owner_cannot_receive_publication_origin() {
     assert_eq!(local.graph().records().len(), 2);
     let mut other_package = fixture::identity();
     other_package.registry = "registry.example".to_owned();
-    foreign.owner = other_package.owner().expect("canonical foreign registry");
+    foreign.namespace = other_package
+        .namespace()
+        .expect("canonical foreign registry");
     foreign.origin = fixture::origin(&other_package);
     assert_eq!(foreign.identity("start"), fixture.identity("start"));
     let private = foreign.graph(Vec::new());
@@ -3176,7 +3183,7 @@ fn foreign_logical_owner_cannot_receive_publication_origin() {
         .expect("unresolved foreign registry retained");
     assert_foreign_facts_retained(&publication);
     assert_eq!(private.graph().records().len(), 2);
-    foreign.owner = fixture.owner.clone();
+    foreign.namespace = fixture.namespace.clone();
     foreign.origin = fixture.origin.clone();
     foreign.anchor_language = Some(Language::from_identity_segment("python").expect("language"));
     let invalid = Contribution::builder(
@@ -3329,7 +3336,7 @@ fn invalid_occurrence_refuses_original_byte_range_and_unknown_unit() {
         );
         assert_eq!(semantics.graph().edges().len(), 1);
     }
-    let unit = rift_core::SourceUnitId::for_owner(fixture.owner.clone(), "missing.rs")
+    let unit = rift_core::SourceUnitId::for_owner(fixture.namespace.clone(), "missing.rs")
         .expect("canonical unit outside selected inventory");
     let occurrence =
         DeclarationBinding::new(unit, SourceRange::new(0, 1).expect("nonempty source range"));
@@ -3458,7 +3465,7 @@ fn package_python_local_reads_keep_earlier_supplemental_reads_at_the_cap() {
         name: "click".to_owned(),
         version: "8.3.3".to_owned(),
     };
-    let owner = package.owner().expect("package owner");
+    let owner = package.namespace().expect("package owner");
     let origin = ContributionOrigin::new(
         Some(rift_core::SourceLocation::Dependency { package }),
         rift_core::SourceKind::Authored,
@@ -3562,7 +3569,7 @@ fn parameter_provider_bound(shipped: rift_syntax::ShippedLanguage, prior: u32) {
         )
     };
     let language = fixture::language(shipped);
-    let owner = package.owner().expect("package identity");
+    let owner = package.namespace().expect("package identity");
     let origin = fixture::origin(&package);
     let path = ProjectPath::new(file).expect("source path");
     let metadata = ProjectPath::new("package.json").expect("metadata path");
@@ -3689,7 +3696,7 @@ unknown('w', function () {
     assert_ne!(second.symbol, other.symbol);
     for (row, scopes) in [(second, "helper#1"), (other, "helper#3")] {
         let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("scoped identity");
-        assert_eq!(identity.path().namespace(), ["beacon"]);
+        assert_eq!(identity.path().module(), ["beacon"]);
         assert_eq!(identity.path().declarations(), [scopes]);
     }
     for (row, callable) in [(first, true), (second, false), (other, false)] {
@@ -3777,7 +3784,7 @@ fn package_javascript_parameters_follow_typescript_parameters_under_provider_bou
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("package identity");
+    let owner = package.namespace().expect("package identity");
     let origin = fixture::origin(&package);
     let language = fixture::language(ShippedLanguage::TypeScript);
     let javascript = ProjectPath::new("a.mjs").expect("JavaScript path");
@@ -3893,7 +3900,7 @@ fn package_retains_typescript_method_parameters_and_body_reads() {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("package identity");
+    let owner = package.namespace().expect("package identity");
     let origin = fixture::origin(&package);
     let language = fixture::language(ShippedLanguage::TypeScript);
     let path = ProjectPath::new("index.ts").expect("source path");

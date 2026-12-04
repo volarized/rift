@@ -694,7 +694,7 @@ pub(crate) mod tests {
 
     pub(crate) fn graph_identity(name: &str) -> String {
         rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolOwner::Local,
+            rift_protocol::identity::SymbolNamespace::Local,
             &rift_protocol::read::Language::from_identity_segment("rust")
                 .expect("fixture language"),
             &rift_protocol::identity::SymbolPath::declaration(

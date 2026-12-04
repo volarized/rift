@@ -1583,7 +1583,7 @@ fn test_rust_inactive_alternative_modules_are_never_endpoints() {
         SymbolFqdn::parse(id.as_str())
             .expect("identity")
             .path()
-            .namespace()
+            .module()
             .iter()
             .any(|part| part == "imp")
     };
@@ -1873,10 +1873,10 @@ fn test_rust_modules_declared_by_a_conditional_chain_keep_identities() {
         let target = SymbolFqdn::parse(edge.to().as_str()).expect("identity");
         assert!(
             !matches!(
-                target.path().namespace(),
+                target.path().module(),
                 [root, group, alt, ..] if root == "fixture" && group == "group" && alt == "alt"
             ) && !matches!(
-                target.path().namespace(),
+                target.path().module(),
                 [root, chain, ..] if root == "fixture" && chain == "chain"
             ),
             "endpoint in a branch the configuration does not select: {edge:?}"

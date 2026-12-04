@@ -16,8 +16,8 @@ fn readers(body: &str) -> Vec<String> {
         .filter_map(|edge| edge.edge_from.as_ref())
         .map(|from| {
             let identity = SymbolFqdn::parse(from.as_str()).expect("canonical caller");
-            assert!(identity.owner().is_local());
-            assert_eq!(identity.path().namespace(), ["main"]);
+            assert!(identity.namespace().is_local());
+            assert_eq!(identity.path().module(), ["main"]);
             identity.path().declarations().join("/")
         })
         .collect()

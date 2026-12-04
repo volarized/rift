@@ -147,7 +147,7 @@ pub(crate) async fn serve_http_with_storage(
     checkout: BuildCheckout,
 ) -> Result<HttpServer, RiftError> {
     serve_http_with_storage_for_owner(
-        (root, rift_protocol::identity::SymbolOwner::Local),
+        (root, rift_protocol::identity::SymbolNamespace::Local),
         shutdown,
         storage,
         limits,
@@ -158,7 +158,7 @@ pub(crate) async fn serve_http_with_storage(
 }
 
 pub(crate) async fn serve_http_with_storage_for_owner(
-    (root, owner): (&Path, rift_protocol::identity::SymbolOwner),
+    (root, owner): (&Path, rift_protocol::identity::SymbolNamespace),
     shutdown: CancellationToken,
     storage: WorkspaceStorage,
     limits: WorkspaceIndexLimits,
@@ -1371,7 +1371,7 @@ mod tests {
             },
             server: None,
             root: None,
-            owner: None,
+            namespace: None,
         };
         assert_eq!(lock.validate(), Ok(()));
     }
@@ -2225,7 +2225,7 @@ mod tests {
                 },
                 server: None,
                 root: None,
-                owner: None,
+                namespace: None,
             };
             assert_eq!(super::request_status(&lock).await, None);
             serving.abort();

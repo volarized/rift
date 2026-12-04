@@ -19,14 +19,14 @@ use rift_error::{RiftError, errors};
 #[derive(Debug)]
 pub struct DocumentationSymbol {
     wire: SymbolFqdn,
-    scope: (rift_protocol::identity::SymbolAddressOwner, Language),
+    scope: (rift_protocol::identity::SymbolAddressNamespace, Language),
 }
 
 impl DocumentationSymbol {
     /// Reads the canonical scope once.
     #[must_use]
     pub fn new(wire: SymbolFqdn) -> Self {
-        let scope = (wire.owner(), wire.language());
+        let scope = (wire.namespace(), wire.language());
         Self { wire, scope }
     }
 
@@ -36,9 +36,9 @@ impl DocumentationSymbol {
         &self.wire
     }
 
-    /// Returns the canonical owner and language.
+    /// Returns the canonical namespace and language.
     #[must_use]
-    pub const fn scope(&self) -> (&rift_protocol::identity::SymbolAddressOwner, &Language) {
+    pub const fn scope(&self) -> (&rift_protocol::identity::SymbolAddressNamespace, &Language) {
         (&self.scope.0, &self.scope.1)
     }
 
@@ -489,7 +489,7 @@ mod tests {
             qualified_name.split("::").map(str::to_owned).collect(),
         );
         let identity = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolOwner::Local,
+            rift_protocol::identity::SymbolNamespace::Local,
             &Language {
                 name: language.to_owned(),
                 dialect: None,
@@ -552,20 +552,20 @@ mod tests {
 
     #[test]
     fn test_released_declaration_path_keeps_registry_and_runtime_owners() {
-        use rift_protocol::identity::SymbolOwner;
+        use rift_protocol::identity::SymbolNamespace;
 
         let owners = [
-            SymbolOwner::Package {
+            SymbolNamespace::Package {
                 manager: "cargo".to_owned(),
                 registry: "crates.io".to_owned(),
                 name: "beacon".to_owned(),
             },
-            SymbolOwner::Package {
+            SymbolNamespace::Package {
                 manager: "cargo".to_owned(),
                 registry: "registry.example:8443/cargo".to_owned(),
                 name: "beacon".to_owned(),
             },
-            SymbolOwner::Runtime {
+            SymbolNamespace::Runtime {
                 runtime: "rustc".to_owned(),
             },
         ];
@@ -589,13 +589,13 @@ mod tests {
                     vec!["open".to_owned()],
                 ),
             )
-            .expect("released symbol owner");
+            .expect("released symbol FQDN");
             let identity = SymbolFqdn::parse(identity.as_str()).expect("canonical symbol");
             assert_eq!(
                 rift_protocol::identity::SymbolFqdn::parse(identity.as_str())
-                    .expect("canonical owner")
-                    .owner(),
-                owner.address_owner(),
+                    .expect("canonical FQDN")
+                    .namespace(),
+                owner.address_namespace(),
             );
             DocumentationDeclaration::new(
                 &identity,

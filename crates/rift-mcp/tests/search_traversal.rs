@@ -859,8 +859,8 @@ async fn live_seed(
         .ok_or("captured seed has an established identity")?;
     let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
     assert_eq!(
-        parsed.owner(),
-        rift_protocol::identity::SymbolOwner::Local,
+        parsed.namespace(),
+        rift_protocol::identity::SymbolNamespace::Local,
         "fixture owner: {answer}"
     );
     assert_eq!(parsed.as_str(), identity);

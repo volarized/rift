@@ -2,7 +2,7 @@ use rift_analysis::{
     ExactPackageInput, ExactPackageLimits, PackageAnalyzer, PackageImportRoot, PackageSource,
 };
 use rift_core::{ContributionOrigin, PackageIdentity, ProjectPath, SourceKind, SourceLocation};
-use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::RuntimeIdentity;
 
 use super::declaration_at;
@@ -53,7 +53,7 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
             name: name.to_owned(),
             version: "1.0.0".to_owned(),
         };
-        let owner = package.owner()?;
+        let owner = package.namespace()?;
         let origin = ContributionOrigin::new(
             Some(SourceLocation::Dependency { package }),
             SourceKind::Authored,
@@ -91,7 +91,7 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
         let analysis = PackageAnalyzer::analyze(input, 1)?;
         let offset = u64::try_from(text.find(target).ok_or("target position")?)?;
         let selected = declaration_at(&analysis, &path, offset)?;
-        assert_eq!(analysis.publication().owner, owner);
+        assert_eq!(analysis.publication().namespace, owner);
         assert_eq!(
             selected.symbol.as_str(),
             format!("rift://symbol/{manager}/{name}/{}/{suffix}", language.name)
@@ -107,7 +107,7 @@ fn captured_runtime_stub_uses_exact_runtime_owner() -> TestResult {
         runtime: "cpython".to_owned(),
         version: "3.14.7".to_owned(),
     };
-    let owner = runtime.owner()?;
+    let owner = runtime.namespace()?;
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Stdlib {
             runtime: Some(runtime),
@@ -141,8 +141,8 @@ fn captured_runtime_stub_uses_exact_runtime_owner() -> TestResult {
         "rift://symbol/stdlib/cpython/python/builtins#list/append"
     );
     assert_eq!(
-        analysis.publication().owner,
-        SymbolOwner::Runtime {
+        analysis.publication().namespace,
+        SymbolNamespace::Runtime {
             runtime: "cpython".to_owned()
         }
     );
@@ -157,7 +157,7 @@ fn an_unnamed_declaration_never_selects_the_named_enclosing_module() -> TestResu
         name: "greeting".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner()?;
+    let owner = package.namespace()?;
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,
@@ -240,7 +240,7 @@ fn an_unknown_position_inside_a_named_module_names_no_target() -> TestResult {
         name: "greeting".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner()?;
+    let owner = package.namespace()?;
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,

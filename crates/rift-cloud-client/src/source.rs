@@ -3,7 +3,7 @@ use rift_error::RiftError;
 use std::collections::HashSet;
 
 use rift_protocol::{
-    identity::{SymbolFqdn, SymbolOwner, parse_source_unit_identity},
+    identity::{SymbolFqdn, SymbolNamespace, parse_source_unit_identity},
     source_read::{DeclarationPositionResult, FindDeclarationsParams, FindDeclarationsResult},
 };
 
@@ -76,8 +76,9 @@ impl GlobalClient {
                         DeclarationPositionResult::Found { fqdn: id, .. } => {
                             SymbolFqdn::parse(id.as_str()).is_ok_and(|identity| {
                                 matches!(
-                                    identity.owner(),
-                                    SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+                                    identity.namespace(),
+                                    SymbolNamespace::Package { .. }
+                                        | SymbolNamespace::Runtime { .. }
                                 )
                             })
                         }
@@ -100,10 +101,12 @@ impl GlobalClient {
     }
 }
 
-fn global_source_owner(unit: &str) -> Result<SymbolOwner, RiftError> {
+fn global_source_owner(unit: &str) -> Result<SymbolNamespace, RiftError> {
     let (owner, _) = parse_source_unit_identity(unit)?;
     match owner {
-        Some(owner @ (SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. })) => Ok(owner),
+        Some(owner @ (SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. })) => {
+            Ok(owner)
+        }
         _ => Err(failure::request_invalid(
             "global_source_owner",
             "unit",

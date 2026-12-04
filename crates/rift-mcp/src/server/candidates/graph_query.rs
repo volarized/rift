@@ -496,7 +496,7 @@ fn project_local_endpoints(
         return Ok(());
     }
     for endpoint in acquired.local_endpoints() {
-        if endpoint.owner().is_local() {
+        if endpoint.namespace().is_local() {
             let symbols = rift_search::sparql::SymbolSelection::Identified(endpoint.as_str());
             if let Some(syntax_elements) = selected.syntax_elements {
                 input.project_syntax_elements(
@@ -1953,7 +1953,7 @@ mod tests {
         assert!(
             crate::global::workspace_release(
                 published.reads.dependency_context(),
-                &identity.owner(),
+                &identity.namespace(),
                 None
             )
             .is_some(),

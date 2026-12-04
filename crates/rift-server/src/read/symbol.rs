@@ -237,7 +237,7 @@ fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolFqdn) -> 
     if !index.identity_coverage_complete(&identity.language()) {
         return false;
     }
-    if identity.language().name != "javascript" || !identity.owner().is_local() {
+    if identity.language().name != "javascript" || !identity.namespace().is_local() {
         return true;
     }
     if identity.path().is_file() {
@@ -296,7 +296,7 @@ fn symbol_alternatives(
             fqdn: key,
             name: name.to_owned(),
             match_context: vec![
-                SymbolMatchContext::Owner,
+                SymbolMatchContext::Namespace,
                 SymbolMatchContext::Language,
                 SymbolMatchContext::Name,
             ],

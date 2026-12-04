@@ -634,7 +634,7 @@ fn mapped_type_parameters_use_only_remaining_declaration_capacity() {
     let mut identity = fixture::identity();
     identity.manager = "npm".to_owned();
     identity.registry = "registry.npmjs.org".to_owned();
-    let owner = identity.owner().expect("package owner");
+    let owner = identity.namespace().expect("package owner");
     let origin = fixture::origin(&identity);
     let language = ShippedLanguage::TypeScript.language();
     let path = ProjectPath::new("index.d.ts").expect("entry path");

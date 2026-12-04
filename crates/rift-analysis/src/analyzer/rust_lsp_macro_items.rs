@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, SourceRange, SourceUnitId};
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolFqdn, SymbolOwner, SymbolPath};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol};
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{
@@ -877,7 +877,7 @@ fn same_source(
     };
     unit.source_complete
         && unit.language.name == "rust"
-        && identity.source_owner() == Some(&publication.owner)
+        && identity.source_owner() == Some(&publication.namespace)
         && identity.key().as_str() == path.as_str()
         && digest == FileDigest::of(unit.source.as_bytes())
         && file_digest(digest) == unit.content_digest
@@ -961,10 +961,10 @@ fn dependency_definitions<'publication>(
             continue;
         };
         let publication = dependency.publication;
-        if publication.owner == primary.owner
+        if publication.namespace == primary.namespace
             || local_paths.contains(locator)
-            || !matches!(&publication.owner, SymbolOwner::Package { manager, .. } if manager == "cargo")
-            || !publication.revision.answers_for(&publication.owner)
+            || !matches!(&publication.namespace, SymbolNamespace::Package { manager, .. } if manager == "cargo")
+            || !publication.revision.answers_for(&publication.namespace)
             || publication.revision.release_version().is_none()
         {
             continue;
@@ -1027,7 +1027,7 @@ fn unit_definitions<'publication>(
         let Ok(identity) = SymbolFqdn::parse(retained.symbol.as_str()) else {
             continue;
         };
-        if !identity.matches_owner(&publication.owner)
+        if !identity.matches_namespace(&publication.namespace)
             || identity.language() != unit.language
             || identity.qualified_path().last() != Some(&symbol.name)
         {
@@ -1119,13 +1119,13 @@ fn collect_file<'a>(
         let Ok(module) = SymbolFqdn::parse(owner.symbol.as_str()) else {
             continue;
         };
-        if !module.matches_owner(&publication.owner) || module.language() != unit.language {
+        if !module.matches_namespace(&publication.namespace) || module.language() != unit.language {
             continue;
         }
         let scope = ObservedScope {
             unit,
             owner,
-            dependency: !definition.revision.answers_for(&publication.owner),
+            dependency: !definition.revision.answers_for(&publication.namespace),
             definition,
             expansion_digest,
             starts: &starts,
@@ -1768,7 +1768,7 @@ fn append(
         public: row.name.visibility.as_deref() == Some("pub"),
         digest: Digest(String::new()),
     };
-    declaration.digest = digest_of(&declaration, &publication.owner)?;
+    declaration.digest = digest_of(&declaration, &publication.namespace)?;
     known.insert(row.symbol.clone());
     let mut kinds = row.name.kind.kinds.to_vec();
     if declaration.public {
@@ -1788,7 +1788,7 @@ fn append(
         });
     }
     objects.push(Symbol {
-        registry: publication.owner.registry(),
+        registry: publication.namespace.registry(),
         fqdn: Some(row.symbol),
         language: row.unit.language.clone(),
         name: row.name.name,
@@ -2233,7 +2233,7 @@ pub mod shadow {
             let mut package = fixture::identity();
             package.name = name.to_owned();
             package.registry = registry.to_owned();
-            let owner = package.owner().expect("fixture owner");
+            let owner = package.namespace().expect("fixture owner");
             let origin = fixture::origin(&package);
             let language = fixture::language(ShippedLanguage::Rust);
             let unit = ProjectPath::new("src/lib.rs").expect("fixture unit");
@@ -2441,7 +2441,7 @@ pub mod shadow {
             proof["dependency_definition"]["revision"],
             serde_json::json!(fixture.dependency.revision)
         );
-        assert_eq!(qualified.registry, fixture.base.owner.registry());
+        assert_eq!(qualified.registry, fixture.base.namespace.registry());
     }
 
     #[test]

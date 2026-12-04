@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::RiftError;
 use rift_protocol::dependencies::PackageContextEntry;
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::{
     CO_CHANGE_COMMIT_DECLARATIONS_MAX, CO_CHANGE_SYMBOLS_MAX, CoChangeTruncation, HistoryChange,
     HistoryCommit, HistoryEdge, ProjectPath, SymbolFqdn, SymbolVersionKind,
@@ -176,7 +176,7 @@ pub fn revision_uses(workspace: &Revision, packages: &[PackageContextEntry]) -> 
 
 /// The release one dependency context entry pins, when it pins one exactly.
 fn pinned_release(entry: &PackageContextEntry) -> Option<Revision> {
-    let owner = SymbolOwner::Package {
+    let owner = SymbolNamespace::Package {
         manager: entry.manager.clone(),
         registry: entry.registry.clone()?,
         name: entry.name.clone(),

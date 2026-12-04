@@ -100,11 +100,11 @@ impl From<CapturedViewId> for String {
     }
 }
 
-/// The immutable serving view and the expiry promised by its owner.
+/// The immutable serving view and the expiry promised by its namespace.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapturedView {
-    /// Selects the same workspace, owner, applicability and accepted index revision.
+    /// Selects the same workspace, namespace, applicability and accepted index revision.
     pub id: CapturedViewId,
     /// RFC 3339 expiry. The service retains the view's required facts until this time.
     #[schemars(extend("format" = "date-time"))]
@@ -135,7 +135,7 @@ pub struct ExactSymbolParams {
     pub include: SymbolInclude,
     /// The revision to read. A git revision reads that commit of a project, a tree
     /// revision reads the served working tree, and a release revision selects the release
-    /// of a package or runtime `fqdn`'s owner. Omitted reads the served working tree, or for
+    /// of a package or runtime `fqdn`'s namespace. Omitted reads the served working tree, or for
     /// a package the version the workspace's dependencies pin, else the newest collected
     /// release. The server refuses a tree revision once the index serves another tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,8 +180,8 @@ pub struct ExactSymbolsParams {
     /// Requested projections. Omitted requests none.
     #[serde(default, skip_serializing_if = "SymbolInclude::is_empty")]
     pub include: SymbolInclude,
-    /// The release to read, of the owner of every `fqdn`. Omitted reads each symbol at the newest
-    /// collected release of its owner.
+    /// The release to read, of the namespace of every `fqdn`. Omitted reads each symbol at the newest
+    /// collected release of its namespace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
     /// Declarations per page of each entry, at most 10,000.
@@ -463,7 +463,7 @@ fn indices_fit(indices: &[u64], length: usize) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum SymbolMatchContext {
     /// Defining package, runtime or local scope.
-    Owner,
+    Namespace,
     /// Language and dialect.
     Language,
     /// Semantic module path.
@@ -474,7 +474,7 @@ pub enum SymbolMatchContext {
     Form,
     /// Terminal declared name.
     Name,
-    /// Exact release of the same defining owner.
+    /// Exact release of the same namespace.
     Version,
 }
 
@@ -482,7 +482,7 @@ pub enum SymbolMatchContext {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolAlternative {
-    /// The candidate's actual canonical identity, including its exact owner and version.
+    /// The candidate's actual canonical identity, including its namespace and version.
     pub fqdn: SymbolFqdn,
     /// Defining registry of a package alternative.
     #[serde(default, skip_serializing_if = "Option::is_none")]

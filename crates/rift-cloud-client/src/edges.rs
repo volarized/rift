@@ -364,9 +364,9 @@ fn validate_request(request: &EdgeSearchRequest, config: &crate::Config) -> Resu
     }
     for seed in &selection.fqdn {
         if !matches!(
-            seed.owner(),
-            rift_protocol::identity::SymbolOwner::Package { .. }
-                | rift_protocol::identity::SymbolOwner::Runtime { .. }
+            seed.namespace(),
+            rift_protocol::identity::SymbolNamespace::Package { .. }
+                | rift_protocol::identity::SymbolNamespace::Runtime { .. }
         ) {
             return Err(failure::request_invalid(
                 "edge_page",
@@ -381,7 +381,7 @@ fn validate_request(request: &EdgeSearchRequest, config: &crate::Config) -> Resu
 fn validate_runtimes(request: &EdgeSearchRequest) -> Result<(), RiftError> {
     let mut runtimes = HashSet::new();
     for runtime in &request.runtimes {
-        runtime.owner()?;
+        runtime.namespace()?;
         if !runtimes.insert(&runtime.runtime) {
             return Err(failure::request_invalid(
                 "edge_page",
@@ -396,7 +396,7 @@ fn validate_runtimes(request: &EdgeSearchRequest) -> Result<(), RiftError> {
 fn validate_packages(request: &EdgeSearchRequest) -> Result<(), RiftError> {
     let mut packages = HashSet::new();
     for package in &request.packages {
-        let owner = package.owner()?;
+        let owner = package.namespace()?;
         for (value, maximum) in [
             (&package.manager, crate::PACKAGE_MANAGER_CHARS_MAX),
             (&package.registry, crate::PACKAGE_REGISTRY_CHARS_MAX),

@@ -62,10 +62,10 @@ pub struct WorkspaceSemantics {
     syntax_provider: ProviderId,
     static_resolution: StaticResolution,
     static_occurrence_order: Arc<crate::static_resolution::UsageOrder>,
-    outside_namespaces: std::collections::BTreeSet<rift_core::SourceUnitId>,
+    outside_modules: std::collections::BTreeSet<rift_core::SourceUnitId>,
     captured_sources: captured::AdmittedSources,
-    rust_namespace: Option<Arc<crate::analyzer::namespace::RustNamespaceCache>>,
-    typescript_namespace: Option<Arc<crate::analyzer::namespace::TypeScriptNamespaceCache>>,
+    rust_module_cache: Option<Arc<crate::analyzer::module::RustModuleCache>>,
+    typescript_module_cache: Option<Arc<crate::analyzer::module::TypeScriptModuleCache>>,
     definitions: Option<Arc<crate::edge::UnitDefinitions>>,
 }
 
@@ -195,10 +195,10 @@ impl PreparedSemantics {
             syntax_provider,
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
-            outside_namespaces: std::collections::BTreeSet::new(),
+            outside_modules: std::collections::BTreeSet::new(),
             captured_sources: captured::AdmittedSources::default(),
-            rust_namespace: None,
-            typescript_namespace: None,
+            rust_module_cache: None,
+            typescript_module_cache: None,
             definitions,
         };
         semantics.hold_static_resolution(static_resolution, self.previous_usages.as_ref());
@@ -215,7 +215,7 @@ type ExternalTarget<'input> = dyn Fn(&rift_core::ContributionReference) -> Optio
 type StaticInputs<'call, 'source> = (
     &'call [StaticSource<'source>],
     &'call [StaticSource<'source>],
-    &'call crate::NamespaceInput<'source>,
+    &'call crate::ModulePlacementInput<'source>,
 );
 
 impl StaticResolution {
@@ -617,8 +617,8 @@ impl WorkspaceSemantics {
     /// A Rust binary, example, integration test, benchmark, or build script, and the
     /// modules it declares, sits outside every library namespace.
     #[must_use]
-    pub fn outside_namespaces(&self, unit: &rift_core::SourceUnitId) -> bool {
-        self.outside_namespaces.contains(unit)
+    pub fn outside_modules(&self, unit: &rift_core::SourceUnitId) -> bool {
+        self.outside_modules.contains(unit)
     }
 
     /// Returns the symbol reference adjacency built from this revision's graph.
@@ -717,10 +717,10 @@ impl WorkspaceSemantics {
             syntax_provider,
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
-            outside_namespaces: std::collections::BTreeSet::new(),
+            outside_modules: std::collections::BTreeSet::new(),
             captured_sources: captured::AdmittedSources::default(),
-            rust_namespace: None,
-            typescript_namespace: None,
+            rust_module_cache: None,
+            typescript_module_cache: None,
             definitions: None,
         }
     }
@@ -857,25 +857,25 @@ impl get_size2::GetSize for WorkspaceSemantics {
         bytes = bytes.saturating_add(field);
         tracker = next;
         let (field, next) =
-            get_size2::GetSize::get_heap_size_with_tracker(&self.outside_namespaces, tracker);
+            get_size2::GetSize::get_heap_size_with_tracker(&self.outside_modules, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
         let (captured, tracker) = self.captured_sources.retained_size(tracker);
         bytes = bytes.saturating_add(captured);
-        let (namespace, tracker) = match &self.rust_namespace {
+        let (namespace, tracker) = match &self.rust_module_cache {
             Some(namespace) => rift_protocol::retained_arc_material(
                 namespace,
                 tracker,
-                crate::analyzer::namespace::RustNamespaceCache::retained_size,
+                crate::analyzer::module::RustModuleCache::retained_size,
             ),
             None => (0, tracker),
         };
         bytes = bytes.saturating_add(namespace);
-        let (typescript, tracker) = match &self.typescript_namespace {
+        let (typescript, tracker) = match &self.typescript_module_cache {
             Some(namespace) => rift_protocol::retained_arc_material(
                 namespace,
                 tracker,
-                crate::analyzer::namespace::TypeScriptNamespaceCache::retained_size,
+                crate::analyzer::module::TypeScriptModuleCache::retained_size,
             ),
             None => (0, tracker),
         };
@@ -950,7 +950,7 @@ mod tests {
     fn syntax_graph_assembles_existing_symbol_fqdn() {
         let document = document();
         let identity = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolOwner::Local,
+            rift_protocol::identity::SymbolNamespace::Local,
             document.language(),
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".to_owned()],

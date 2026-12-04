@@ -9,7 +9,7 @@ use rift_protocol::edge_read::{
     EdgeInclude, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult, EdgeSelection,
     QueryOccurrence,
 };
-use rift_protocol::identity::{Registry, SymbolAddressOwner, SymbolFqdn, SymbolOwner};
+use rift_protocol::identity::{Registry, SymbolAddressNamespace, SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::{
     EdgeKind, PackageIdentity, ReadWarning, RuntimeIdentity, Symbol, TraversalDirection,
 };
@@ -40,7 +40,7 @@ struct RemoteRevision {
     iri: RevisionIri,
 }
 
-type RemoteRevisions = BTreeMap<SymbolAddressOwner, Option<RemoteRevision>>;
+type RemoteRevisions = BTreeMap<SymbolAddressNamespace, Option<RemoteRevision>>;
 
 #[derive(Default)]
 pub(super) struct AcquiredAdjacency {
@@ -260,7 +260,7 @@ impl AcquiredAdjacency {
         if let Some(syntax_elements) = selected.syntax_elements {
             captured = self.project_captured_declarations(dataset, syntax_elements)?;
             for endpoint in self.local_endpoints() {
-                if !SymbolFqdn::parse(endpoint.as_str())?.owner().is_local()
+                if !SymbolFqdn::parse(endpoint.as_str())?.namespace().is_local()
                     && !captured.contains(endpoint)
                     && !self.installed.contains_key(endpoint)
                 {
@@ -488,7 +488,7 @@ impl AcquiredAdjacency {
 
     fn remote_revision(&self, identity: &SymbolFqdn) -> Result<&RemoteRevision, RiftError> {
         self.revisions
-            .get(&identity.owner())
+            .get(&identity.namespace())
             .and_then(Option::as_ref)
             .ok_or_else(coverage_failure)
     }
@@ -531,7 +531,7 @@ impl AcquiredAdjacency {
             for endpoint in endpoints {
                 if self
                     .revisions
-                    .get(&endpoint.owner())
+                    .get(&endpoint.namespace())
                     .is_some_and(Option::is_none)
                 {
                     return Err(coverage_failure());
@@ -587,7 +587,7 @@ impl RiftMcp {
                     frontier.extend(cached.iter().cloned());
                     continue;
                 }
-                if SymbolFqdn::parse(seed.as_str())?.owner().is_local()
+                if SymbolFqdn::parse(seed.as_str())?.namespace().is_local()
                     || (walk.step.direction == TraversalDirection::Out
                         && walk.acquired.installed.contains_key(&seed))
                 {
@@ -1183,7 +1183,7 @@ impl<'request> AdjacencyWalk<'request> {
             for (target, occurrences) in calls.local {
                 charge_records(&mut self.remaining, &mut self.reached, occurrences.len())?;
                 let owner = SymbolFqdn::parse(target.as_str())?;
-                if !owner.owner().is_local() {
+                if !owner.namespace().is_local() {
                     callers.entry(target).or_default().insert(seed.clone());
                 }
             }
@@ -1460,7 +1460,7 @@ struct ExactDomain {
 
 fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDomain, RiftError> {
     let mut entries =
-        BTreeMap::<SymbolAddressOwner, Option<(Revision, Option<PackageIdentity>)>>::new();
+        BTreeMap::<SymbolAddressNamespace, Option<(Revision, Option<PackageIdentity>)>>::new();
     let mut complete = !context.is_degraded();
     for entry in context.entries() {
         if entry.availability != rift_protocol::dependencies::PackageAvailability::Canonical {
@@ -1476,7 +1476,7 @@ fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDom
                 complete = false;
                 continue;
             };
-            let owner = SymbolOwner::Runtime {
+            let owner = SymbolNamespace::Runtime {
                 runtime: if library == rift_dependency::StandardLibrary::Rust {
                     "rust"
                 } else {
@@ -1496,10 +1496,10 @@ fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDom
                 name: entry.name.clone(),
                 version: version.clone(),
             };
-            (package.owner()?, Some(package))
+            (package.namespace()?, Some(package))
         };
         let revision = Revision::release(&owner, version)?;
-        match entries.entry(owner.address_owner()) {
+        match entries.entry(owner.address_namespace()) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(Some((revision, package)));
             }
@@ -1526,7 +1526,7 @@ fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDom
         };
         if let Some(package) = package {
             domain.packages.push(package);
-        } else if let SymbolOwner::Runtime { runtime } = owner {
+        } else if let SymbolNamespace::Runtime { runtime } = owner {
             domain.runtimes.push(RuntimeIdentity {
                 runtime: runtime.clone(),
                 version: version.to_owned(),

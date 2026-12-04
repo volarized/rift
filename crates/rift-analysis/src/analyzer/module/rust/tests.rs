@@ -1,0 +1,5195 @@
+use std::collections::BTreeMap;
+
+use rift_core::{ContributionOrigin, ProjectPath};
+use rift_protocol::{
+    identity::{SymbolFqdn, SymbolNamespace},
+    read::{PackageIdentity, SourceKind, SourceLocation},
+};
+use rift_syntax::{RustSyntaxProvider, SyntaxProvider, SyntaxSource};
+
+use crate::{ExactPackageInput, ExactPackageLimits, ModulePlacementInput, PackageSource};
+
+const MANIFEST: &str = "[package]\nname='crate-root'\nversion='1.0.0'\n";
+
+fn crate_owner() -> SymbolNamespace {
+    SymbolNamespace::Package {
+        manager: "cargo".to_owned(),
+        registry: "crates.io".to_owned(),
+        name: "crate-root".to_owned(),
+    }
+}
+
+fn anchors(
+    metadata: &[(&str, &str)],
+    path: &str,
+    source: &str,
+) -> BTreeMap<String, rift_protocol::identity::SymbolFqdn> {
+    anchors_with_qualified_name(metadata, path, source, None)
+}
+
+fn anchors_with_qualified_name(
+    metadata: &[(&str, &str)],
+    path: &str,
+    source: &str,
+    qualified_name: Option<&str>,
+) -> BTreeMap<String, rift_protocol::identity::SymbolFqdn> {
+    selected_anchors(metadata, &[(path, source)], qualified_name, false)
+        .remove(path)
+        .map(std::sync::Arc::unwrap_or_clone)
+        .unwrap_or_default()
+}
+
+fn selected_anchors(
+    metadata: &[(&str, &str)],
+    selected: &[(&str, &str)],
+    qualified_name: Option<&str>,
+    restored_paths: bool,
+) -> super::super::Anchors {
+    let owner = crate_owner();
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "crate-root".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("actual owner origin");
+    selected_anchors_for_owner(
+        metadata,
+        selected,
+        qualified_name,
+        restored_paths,
+        &owner,
+        &origin,
+    )
+}
+
+fn selected_anchors_for_owner(
+    metadata: &[(&str, &str)],
+    selected: &[(&str, &str)],
+    qualified_name: Option<&str>,
+    restored_paths: bool,
+    owner: &rift_protocol::identity::SymbolNamespace,
+    origin: &ContributionOrigin,
+) -> super::super::Anchors {
+    selected_anchors_for_context(
+        metadata,
+        selected,
+        qualified_name,
+        restored_paths,
+        owner,
+        origin,
+        false,
+    )
+}
+
+fn selected_anchors_for_context(
+    metadata: &[(&str, &str)],
+    selected: &[(&str, &str)],
+    qualified_name: Option<&str>,
+    restored_paths: bool,
+    owner: &rift_protocol::identity::SymbolNamespace,
+    origin: &ContributionOrigin,
+    library: bool,
+) -> super::super::Anchors {
+    prepared_for_context(
+        metadata,
+        selected,
+        qualified_name,
+        restored_paths,
+        owner,
+        origin,
+        library,
+    )
+    .anchors
+}
+
+fn prepared_for_context(
+    metadata: &[(&str, &str)],
+    selected: &[(&str, &str)],
+    qualified_name: Option<&str>,
+    restored_paths: bool,
+    owner: &rift_protocol::identity::SymbolNamespace,
+    origin: &ContributionOrigin,
+    library: bool,
+) -> super::super::PreparedModule {
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let paths = selected
+        .iter()
+        .map(|(path, _)| ProjectPath::new(*path).expect("selected physical path"))
+        .collect::<Vec<_>>();
+    let files = paths
+        .iter()
+        .zip(selected)
+        .map(|(path, (_, source))| PackageSource::new(path, source))
+        .collect::<Vec<_>>();
+    let metadata_paths = metadata
+        .iter()
+        .map(|(path, _)| ProjectPath::new(*path).expect("captured metadata path"))
+        .collect::<Vec<_>>();
+    let context = metadata_paths
+        .iter()
+        .zip(metadata)
+        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .collect::<Vec<_>>();
+    let limits = ExactPackageLimits::new(21, 16 * 1024 * 1024);
+    let input = match owner {
+        SymbolNamespace::Local
+        | SymbolNamespace::NamedLocal { .. }
+        | SymbolNamespace::ProfileLocal { .. } => {
+            ModulePlacementInput::project(owner, &language, &files, &context, &[], limits)
+                .expect("bounded project context")
+        }
+        _ => {
+            let input = ExactPackageInput::new(owner, &language, origin, &files, limits)
+                .expect("bounded input")
+                .with_framework_context(&context, &[])
+                .expect("captured Cargo metadata");
+            let input = if library {
+                selected_library(&input, owner, &context, &files)
+            } else {
+                input
+            };
+            input.module_placement_input()
+        }
+    };
+    let facts = files
+        .iter()
+        .map(|file| {
+            let source = file.text();
+            let (path, text) = (file.path(), source);
+            let facts = RustSyntaxProvider::default()
+                .analyze(SyntaxSource { path, text }, input.syntax())
+                .expect("parsed Rust source")
+                .into_facts();
+            if qualified_name.is_none() && !restored_paths {
+                return (*facts).clone();
+            }
+            let mut symbols = facts.symbols().to_vec();
+            if let Some(qualified_name) = qualified_name {
+                symbols[0].qualified_name = qualified_name.to_owned();
+            }
+            if restored_paths {
+                for symbol in &mut symbols {
+                    symbol.module_path = None;
+                }
+            }
+            rift_syntax::SyntaxFacts::from_parts(
+                source,
+                input.syntax(),
+                rift_syntax::SyntaxFactsParts {
+                    origin: facts.origin(),
+                    language: facts.language().clone(),
+                    symbols,
+                    left_out_symbols: facts.left_out_symbols().to_vec(),
+                    has_errors: facts.has_errors(),
+                    variance_errors_only: facts.variance_errors_only(),
+                    left_out_declarations: 0,
+                    markdown_facts: None,
+                    export_bindings: None,
+                    macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
+                    scope: facts.scope().map(<[_]>::to_vec),
+                    static_facts: facts.static_facts().cloned(),
+                    source_digest: rift_core::FileDigest::of(source.as_bytes()),
+                },
+            )
+            .expect("checked captured syntax facts")
+        })
+        .collect::<Vec<_>>();
+    let admitted = files
+        .iter()
+        .zip(&facts)
+        .map(|(file, syntax)| super::super::SelectedFile {
+            path: file.path(),
+            source: file.text(),
+            syntax,
+        })
+        .collect::<Vec<_>>();
+    let units = paths
+        .iter()
+        .map(|path| physical_unit(owner, path))
+        .collect::<Vec<_>>();
+    assert_original_sources(&input, selected, &units);
+    super::prepare(&input, &admitted)
+}
+
+fn selected_library<'input>(
+    input: &ExactPackageInput<'input>,
+    owner: &SymbolNamespace,
+    context: &[PackageSource<'input>],
+    files: &[PackageSource<'input>],
+) -> ExactPackageInput<'input> {
+    let manifest = *context
+        .iter()
+        .find(|file| file.path().as_str() == "Cargo.toml")
+        .expect("original selected manifest");
+    let root = *files
+        .iter()
+        .find(|file| file.path().as_str() == "src/lib.rs")
+        .expect("original selected library root");
+    (*input)
+        .with_library(owner, manifest, root)
+        .expect("explicit selected library acquisition")
+}
+
+fn assert_original_sources(
+    input: &ModulePlacementInput<'_>,
+    selected: &[(&str, &str)],
+    units: &[rift_core::SourceUnitId],
+) {
+    for ((file, (path, source)), unit) in input.files().iter().zip(selected).zip(units) {
+        assert_eq!(file.path().as_str(), *path);
+        assert_eq!(file.text(), *source);
+        assert_eq!(
+            physical_unit(
+                input.namespace(),
+                &ProjectPath::new(*path).expect("unchanged physical path")
+            ),
+            *unit
+        );
+    }
+}
+
+fn physical_unit(
+    owner: &rift_protocol::identity::SymbolNamespace,
+    path: &ProjectPath,
+) -> rift_core::SourceUnitId {
+    match owner {
+        rift_protocol::identity::SymbolNamespace::Local
+        | rift_protocol::identity::SymbolNamespace::NamedLocal { .. }
+        | rift_protocol::identity::SymbolNamespace::ProfileLocal { .. } => {
+            rift_syntax::source_unit_for_path(path).expect("physical project unit")
+        }
+        _ => rift_core::SourceUnitId::for_owner(owner.clone(), path.as_str())
+            .expect("physical released unit"),
+    }
+}
+
+#[test]
+fn captured_cargo_library_root_and_inline_members_have_logical_namespace() {
+    let found = anchors(
+        &[("Cargo.toml", MANIFEST)],
+        "src/lib.rs",
+        "pub fn start() {}\npub mod inner { pub struct Runner; impl Runner { pub fn run(&self) {} } }",
+    );
+    assert_eq!(
+        found["start"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/crate_root#start"
+    );
+    assert_eq!(
+        found["inner::Runner::run"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/crate_root/inner#Runner/run"
+    );
+    assert!(
+        !found
+            .values()
+            .any(|identity| identity.as_str().contains("src/lib.rs"))
+    );
+}
+
+#[test]
+fn unicode_source_names_keep_distinct_identities_and_original_ranges() {
+    let source = "pub fn café() {}\npub fn cafè() {}\npub mod marché { pub fn début() {} }\npub fn r#café() {}\npub fn cafe\u{301}() {}";
+    let found = anchors(&[("Cargo.toml", MANIFEST)], "src/lib.rs", source);
+    assert_eq!(found.len(), 6);
+    assert_ne!(found["café"], found["cafè"]);
+    assert_eq!(found["café"], found["r#café"]);
+    assert_eq!(found["café"], found["cafe\u{301}"]);
+    for (name, expected) in [
+        ("café", vec!["crate_root", "café"]),
+        ("cafè", vec!["crate_root", "cafè"]),
+        ("marché", vec!["crate_root", "marché"]),
+        ("marché::début", vec!["crate_root", "marché", "début"]),
+        ("r#café", vec!["crate_root", "café"]),
+        ("cafe\u{301}", vec!["crate_root", "café"]),
+    ] {
+        let identity = SymbolFqdn::parse(found[name].as_str()).expect("canonical Unicode identity");
+        assert_eq!(identity.qualified_path(), expected);
+    }
+    let path = ProjectPath::new("src/lib.rs").expect("original path");
+    let facts = RustSyntaxProvider::default()
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text: source,
+            },
+            ExactPackageLimits::new(20, 16 * 1024 * 1024).syntax(),
+        )
+        .expect("parsed Unicode identifiers")
+        .into_facts();
+    assert!(!facts.has_errors());
+    for (name, declaration) in [
+        ("café", "pub fn café() {}"),
+        ("cafè", "pub fn cafè() {}"),
+        ("marché::début", "pub fn début() {}"),
+        ("r#café", "pub fn r#café() {}"),
+        ("cafe\u{301}", "pub fn cafe\u{301}() {}"),
+    ] {
+        let symbol = facts
+            .symbols()
+            .iter()
+            .find(|symbol| symbol.qualified_name == name)
+            .expect("original declaration");
+        let start = source.find(declaration).expect("original source bytes");
+        let range_start = usize::try_from(symbol.item_range.start).expect("bounded source range");
+        let range_end = usize::try_from(symbol.item_range.end).expect("bounded source range");
+        assert_eq!(range_start, start);
+        assert_eq!(range_end, start + declaration.len());
+        assert_eq!(source.get(range_start..range_end), Some(declaration));
+    }
+}
+
+#[test]
+fn invalid_source_identifiers_and_unicode_crate_names_stay_unresolved() {
+    for source in [
+        "pub fn 1café() {}",
+        "pub fn café-() {}",
+        "pub fn ca\u{200c}fé() {}",
+        "pub fn ca\u{200d}fé() {}",
+        "pub fn r#self() {}",
+        "pub fn r#Self() {}",
+        "pub fn r#super() {}",
+        "pub fn r#crate() {}",
+        "pub fn r#_() {}",
+    ] {
+        assert!(
+            anchors(&[("Cargo.toml", MANIFEST)], "src/lib.rs", source).is_empty(),
+            "{source:?}"
+        );
+    }
+    let manifest = format!("{MANIFEST}[lib]\nname='café'\n");
+    assert!(
+        anchors(
+            &[("Cargo.toml", &manifest)],
+            "src/lib.rs",
+            "pub fn valid() {}"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn explicit_library_name_and_path_replace_physical_layout() {
+    let found = anchors(
+        &[(
+            "nested/Cargo.toml",
+            "[package]\nname='crate-root'\nversion='1.0.0'\nautolib=false\n[lib]\nname='actual_library'\npath='source/entry.rs'\n",
+        )],
+        "nested/source/entry.rs",
+        "pub struct Runner;",
+    );
+    assert_eq!(
+        found["Runner"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/actual_library#Runner"
+    );
+}
+
+#[test]
+fn repeated_declarations_share_one_identity() {
+    let source = "pub fn repeat() {}\npub fn repeat() {}";
+    let found = anchors(&[("Cargo.toml", MANIFEST)], "src/lib.rs", source);
+    let expected = "rift://symbol/cargo/crate-root/rust/crate_root#repeat";
+    assert_eq!(found.len(), 1, "both declarations spell one qualified name");
+    assert_eq!(found["repeat"].as_str(), expected);
+}
+
+#[test]
+fn qualified_name_differing_from_its_declared_path_stays_unresolved() {
+    assert!(
+        anchors_with_qualified_name(
+            &[("Cargo.toml", MANIFEST)],
+            "src/lib.rs",
+            "pub fn repeat() {}",
+            Some("other::repeat"),
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn absent_malformed_wrong_owner_and_disabled_library_metadata_stay_unresolved() {
+    for metadata in [
+        vec![],
+        vec![("Cargo.toml", "not a Cargo manifest")],
+        vec![("Cargo.toml", "[package]\nname='other'\nversion='1.0.0'\n")],
+        vec![(
+            "Cargo.toml",
+            "[package]\nname='crate-root'\nversion='2.0.0'\n",
+        )],
+        vec![(
+            "Cargo.toml",
+            "[package]\nname='crate-root'\nversion='1.0.0'\nautolib=false\n",
+        )],
+        vec![(
+            "Cargo.toml",
+            "[package]\nname='crate-root'\nversion.workspace=true\n",
+        )],
+    ] {
+        assert!(anchors(&metadata, "src/lib.rs", "pub struct Runner;").is_empty());
+    }
+}
+
+#[test]
+fn external_module_file_is_unresolved_without_selected_module_graph() {
+    assert!(
+        anchors(
+            &[("Cargo.toml", MANIFEST)],
+            "src/task.rs",
+            "pub struct Runner;"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn competing_library_roots_stay_unresolved() {
+    let outer = "[package]\nname='crate-root'\nversion='1.0.0'\n[lib]\npath='nested/src/lib.rs'\n";
+    assert!(
+        anchors(
+            &[("Cargo.toml", outer), ("nested/Cargo.toml", MANIFEST)],
+            "nested/src/lib.rs",
+            "pub struct Runner;"
+        )
+        .is_empty()
+    );
+}
+
+// Issue #1049: `.` names the folder it stands in, as Cargo reads a target path.
+#[test]
+fn current_folder_segments_keep_the_target_path() {
+    for path in ["./src/lib.rs", "src/./lib.rs", "././src/lib.rs"] {
+        let manifest = format!("{MANIFEST}[lib]\npath='{path}'\n");
+        let found = anchors(
+            &[("Cargo.toml", &manifest)],
+            "src/lib.rs",
+            "pub struct Runner;",
+        );
+        assert_eq!(
+            found["Runner"].as_str(),
+            "rift://symbol/cargo/crate-root/rust/crate_root#Runner",
+            "{path}"
+        );
+        let found = anchors(
+            &[("nested/Cargo.toml", &manifest)],
+            "nested/src/lib.rs",
+            "pub struct Runner;",
+        );
+        assert!(found.contains_key("Runner"), "{path}");
+        let found = project_anchors(
+            &rift_protocol::identity::SymbolNamespace::Local,
+            &[("Cargo.toml", &manifest)],
+            &[("src/lib.rs", "pub struct Root;")],
+        );
+        assert_eq!(
+            found["src/lib.rs"]["Root"].as_str(),
+            "rift://symbol/local/rust/crate_root#Root",
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn unsafe_library_paths_and_unsupported_crate_names_stay_unresolved() {
+    for field in [
+        "path='../lib.rs'",
+        "path='./../lib.rs'",
+        "path='src/./../src/lib.rs'",
+        "path='/lib.rs'",
+        "path='/./src/lib.rs'",
+        "path='.//src/lib.rs'",
+        "path='.'",
+        "path='./'",
+        "path=''",
+        "name='wrong.name'",
+        "name='4-wrong'",
+        "name='wrong-nam\u{e9}'",
+        "name=''",
+        "name='4wrong'",
+    ] {
+        let manifest = format!("{MANIFEST}[lib]\n{field}\n");
+        assert!(
+            anchors(
+                &[("Cargo.toml", &manifest)],
+                "src/lib.rs",
+                "pub struct Runner;"
+            )
+            .is_empty()
+        );
+    }
+}
+
+// Issue #1037: manifests published before RFC 940 spell a library name with a hyphen.
+#[test]
+fn hyphenated_library_names_form_crate_names() {
+    let manifest = format!("{MANIFEST}[lib]\nname='actual-library-name'\n");
+    let root = "pub mod a; pub struct Runner;";
+    let found = selected_anchors(
+        &[("Cargo.toml", &manifest)],
+        &[("src/lib.rs", root), ("src/a.rs", "pub struct Sender;")],
+        None,
+        false,
+    );
+    assert_eq!(
+        found["src/lib.rs"]["Runner"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/actual_library_name#Runner"
+    );
+    assert_eq!(
+        found["src/a.rs"]["Sender"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/actual_library_name/a#Sender"
+    );
+    let selected = [("src/lib.rs", "pub struct Root;")];
+    let local = project_anchors(
+        &rift_protocol::identity::SymbolNamespace::Local,
+        &[("Cargo.toml", &manifest)],
+        &selected,
+    );
+    assert_eq!(
+        local["src/lib.rs"]["Root"].as_str(),
+        "rift://symbol/local/rust/actual_library_name#Root"
+    );
+    let runtime = runtime_anchors(&[("Cargo.toml", &manifest)], &selected);
+    assert_eq!(
+        runtime["src/lib.rs"]["Root"].as_str(),
+        "rift://symbol/stdlib/rust/rust/actual_library_name#Root"
+    );
+}
+
+#[test]
+fn library_names_equal_as_crate_names_compete() {
+    let hyphenated = "[package]\nname='first'\nversion='1.0.0'\n[lib]\nname='shared-name'\n";
+    for other in [
+        "[package]\nname='second'\nversion='1.0.0'\n[lib]\nname='shared_name'\n",
+        "[package]\nname='shared-name'\nversion='1.0.0'\n",
+    ] {
+        let found = project_anchors(
+            &rift_protocol::identity::SymbolNamespace::Local,
+            &[("a/Cargo.toml", hyphenated), ("b/Cargo.toml", other)],
+            &[
+                ("a/src/lib.rs", "pub struct Root;"),
+                ("b/src/lib.rs", "pub struct Root;"),
+            ],
+        );
+        assert!(found.is_empty(), "{other}");
+    }
+}
+
+#[test]
+fn parser_errors_do_not_establish_library_declarations() {
+    assert!(anchors(&[("Cargo.toml", MANIFEST)], "src/lib.rs", "pub fn broken(").is_empty());
+}
+
+#[test]
+fn helper_uses_exact_package_owner_without_runtime_or_registry_defaults() {
+    let found = anchors(
+        &[("Cargo.toml", MANIFEST)],
+        "src/lib.rs",
+        "pub struct Runner;",
+    );
+    let identity = SymbolFqdn::parse(found["Runner"].as_str()).expect("canonical logical identity");
+    assert!(identity.matches_namespace(&crate_owner()));
+}
+
+#[test]
+fn declared_sibling_modules_keep_distinct_logical_paths() {
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", "mod a; mod b;"),
+            ("src/a.rs", "pub struct Sender;"),
+            ("src/b.rs", "pub struct Sender;"),
+        ],
+        None,
+        false,
+    );
+    assert_eq!(
+        found["src/a.rs"]["Sender"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/crate_root/a#Sender"
+    );
+    assert_eq!(
+        found["src/b.rs"]["Sender"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/crate_root/b#Sender"
+    );
+    assert_ne!(found["src/a.rs"]["Sender"], found["src/b.rs"]["Sender"]);
+}
+
+#[test]
+fn declared_default_modules_follow_file_and_inline_directories() {
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", "mod a; mod outer { mod leaf; }"),
+            ("src/a.rs", "mod b; pub struct First;"),
+            ("src/a/b/mod.rs", "mod c; pub struct Second;"),
+            ("src/a/b/c.rs", "pub struct Third;"),
+            ("src/outer/leaf.rs", "pub fn run() {}"),
+        ],
+        None,
+        false,
+    );
+    assert_eq!(
+        found["src/a/b/c.rs"]["Third"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/crate_root/a/b/c#Third"
+    );
+    assert_eq!(
+        found["src/outer/leaf.rs"]["run"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/crate_root/outer/leaf#run"
+    );
+}
+
+#[test]
+fn documented_modules_keep_default_external_and_inline_graph() {
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            (
+                "src/lib.rs",
+                "/// External module.\nmod a;\n/// Inline module.\nmod outer {\n    /// Nested module.\n    mod leaf;\n}\n",
+            ),
+            ("src/a.rs", "pub struct Sender;"),
+            ("src/outer/leaf.rs", "pub fn run() {}"),
+        ],
+        None,
+        false,
+    );
+    assert_eq!(
+        found["src/a.rs"]["Sender"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/crate_root/a#Sender"
+    );
+    assert_eq!(
+        found["src/outer/leaf.rs"]["run"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/crate_root/outer/leaf#run"
+    );
+}
+
+#[test]
+fn default_module_paths_use_logical_names_and_keep_external_ascii_rules() {
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            (
+                "src/lib.rs",
+                "mod r#type; mod marché { mod leaf; } mod café;",
+            ),
+            ("src/type.rs", "pub fn first() {}"),
+            ("src/marché/leaf.rs", "pub fn next() {}"),
+            ("src/café.rs", "pub fn refused() {}"),
+        ],
+        None,
+        false,
+    );
+    for (path, name, expected) in [
+        ("src/type.rs", "first", vec!["crate_root", "type", "first"]),
+        (
+            "src/marché/leaf.rs",
+            "next",
+            vec!["crate_root", "marché", "leaf", "next"],
+        ),
+    ] {
+        let identity =
+            SymbolFqdn::parse(found[path][name].as_str()).expect("canonical module identity");
+        assert_eq!(identity.qualified_path(), expected);
+    }
+    assert!(!found.contains_key("src/café.rs"));
+}
+
+#[test]
+fn ambiguous_default_module_files_remain_unresolved() {
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", "mod a; pub struct Root;"),
+            ("src/a.rs", "pub struct Sender;"),
+            ("src/a/mod.rs", "pub struct Sender;"),
+        ],
+        None,
+        false,
+    );
+    assert!(found["src/lib.rs"].contains_key("Root"));
+    assert!(!found.contains_key("src/a.rs"));
+    assert!(!found.contains_key("src/a/mod.rs"));
+}
+
+#[test]
+fn uncaptured_and_unlinked_module_files_do_not_supply_namespaces() {
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", "mod absent; pub struct Root;"),
+            ("src/unlinked.rs", "pub struct Sender;"),
+        ],
+        None,
+        false,
+    );
+    assert!(found["src/lib.rs"].contains_key("Root"));
+    assert!(!found.contains_key("src/unlinked.rs"));
+}
+
+#[test]
+fn path_attributes_and_unknown_inline_attributes_refuse_default_file_mapping() {
+    let supported = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", "#[path = \"a.rs\"] mod a;"),
+            ("src/a.rs", "pub struct Sender;"),
+            ("src/outer/a.rs", "pub struct Sender;"),
+        ],
+        None,
+        false,
+    );
+    let identity = SymbolFqdn::parse(supported["src/a.rs"]["Sender"].as_str())
+        .expect("original explicitly selected module");
+    assert_eq!(identity.qualified_path(), vec!["crate_root", "a", "Sender"]);
+    assert!(!supported.contains_key("src/outer/a.rs"));
+    for root in [
+        "#[path = \"missing.rs\"] mod a;",
+        "#[cfg_attr(feature = \"other\", path = \"a.rs\")] mod a;",
+        "#[custom] mod outer { mod a; }",
+        "mod outer { #![path = \"custom\"] mod a; }",
+        "mod outer { #![cfg_attr(feature = \"other\", path = \"custom\")] mod a; }",
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", root),
+                ("src/a.rs", "pub struct Sender;"),
+                ("src/outer/a.rs", "pub struct Sender;"),
+            ],
+            None,
+            false,
+        );
+        assert!(!found.contains_key("src/a.rs"), "{root}");
+        assert!(!found.contains_key("src/outer/a.rs"), "{root}");
+    }
+}
+
+#[test]
+fn restored_module_facts_without_path_state_remain_unresolved() {
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", "mod a; pub struct Root;"),
+            ("src/a.rs", "pub struct Sender;"),
+        ],
+        None,
+        true,
+    );
+    assert!(found["src/lib.rs"].contains_key("Root"));
+    assert!(!found.contains_key("src/a.rs"));
+}
+
+#[test]
+fn cyclic_default_module_assignment_refuses_competing_namespaces() {
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[("src/lib.rs", "mod lib; pub struct Root;")],
+        None,
+        false,
+    );
+    assert!(found.is_empty());
+}
+
+#[test]
+fn captured_library_name_above_canonical_identity_bound_stays_unresolved() {
+    let metadata = format!(
+        "{MANIFEST}\n[lib]\nname = '{}'\n",
+        "x".repeat(rift_protocol::identity::SYMBOL_FQDN_BYTES_MAX)
+    );
+    let found = selected_anchors(
+        &[("Cargo.toml", &metadata)],
+        &[
+            ("src/lib.rs", "mod a; pub struct Root;"),
+            ("src/a.rs", "pub struct Sender;"),
+        ],
+        None,
+        false,
+    );
+    assert!(found.is_empty());
+}
+
+fn runtime_anchors(metadata: &[(&str, &str)], selected: &[(&str, &str)]) -> super::super::Anchors {
+    let owner = rift_protocol::identity::SymbolNamespace::Runtime {
+        runtime: "rust".into(),
+    };
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Stdlib {
+            runtime: Some(rift_protocol::read::RuntimeIdentity {
+                runtime: "rust".into(),
+                version: "1.98.1".into(),
+            }),
+        }),
+        SourceKind::Authored,
+    )
+    .expect("verified runtime origin");
+    selected_anchors_for_owner(metadata, selected, None, false, &owner, &origin)
+}
+
+fn project_anchors(
+    owner: &rift_protocol::identity::SymbolNamespace,
+    metadata: &[(&str, &str)],
+    selected: &[(&str, &str)],
+) -> super::super::Anchors {
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Project { package: None }),
+        SourceKind::Authored,
+    )
+    .expect("selected project origin");
+    selected_anchors_for_owner(metadata, selected, None, false, owner, &origin)
+}
+
+#[test]
+fn local_cargo_root_and_modules_keep_local_owner() {
+    let found = project_anchors(
+        &rift_protocol::identity::SymbolNamespace::Local,
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", "mod a; pub struct Root;"),
+            ("src/a.rs", "pub struct Sender;"),
+        ],
+    );
+    assert_eq!(
+        found["src/lib.rs"]["Root"].as_str(),
+        "rift://symbol/local/rust/crate_root#Root"
+    );
+    assert_eq!(
+        found["src/a.rs"]["Sender"].as_str(),
+        "rift://symbol/local/rust/crate_root/a#Sender"
+    );
+    assert_eq!(found.len(), 2);
+}
+
+#[test]
+fn named_project_keeps_registered_owner_and_captured_crate_target() {
+    let owner = rift_protocol::identity::SymbolNamespace::NamedLocal {
+        name: "extra".into(),
+    };
+    let found = project_anchors(
+        &owner,
+        &[(
+            "Cargo.toml",
+            "[package]\nname='beacon'\nversion.workspace=true\n[lib]\nname='compass'\npath='root.rs'\n",
+        )],
+        &[("root.rs", "pub struct Root;")],
+    );
+    assert_eq!(
+        found["root.rs"]["Root"].as_str(),
+        "rift://symbol/local@extra/rust/compass#Root"
+    );
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn local_workspace_without_captured_library_target_stays_unresolved() {
+    assert!(
+        project_anchors(
+            &rift_protocol::identity::SymbolNamespace::Local,
+            &[("Cargo.toml", "[workspace]\nmembers=['beacon']\n")],
+            &[("src/lib.rs", "pub struct Root;")],
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn named_project_refuses_competing_captured_crate_roots() {
+    let owner = rift_protocol::identity::SymbolNamespace::NamedLocal {
+        name: "extra".into(),
+    };
+    assert!(
+        project_anchors(
+            &owner,
+            &[("a/Cargo.toml", MANIFEST), ("b/Cargo.toml", MANIFEST)],
+            &[
+                ("a/src/lib.rs", "pub struct Root;"),
+                ("b/src/lib.rs", "pub struct Root;")
+            ],
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn runtime_cargo_roots_keep_acquisition_version_and_distinct_crates() {
+    let found = runtime_anchors(
+        &[
+            (
+                "core/Cargo.toml",
+                "[package]\nname='core'\nversion='0.0.0'\n[lib]\ntest=false\n",
+            ),
+            (
+                "alloc/Cargo.toml",
+                "[package]\nname='alloc'\nversion='0.0.0'\n[lib]\ntest=false\n",
+            ),
+            (
+                "std/Cargo.toml",
+                "[package]\nname='std'\nversion='0.0.0'\n[lib]\ncrate-type=['dylib','rlib']\n",
+            ),
+        ],
+        &[
+            ("core/src/lib.rs", "mod option; pub struct Root;"),
+            ("core/src/option.rs", "pub enum Option { None }"),
+            ("alloc/src/lib.rs", "pub struct Root;"),
+            ("std/src/lib.rs", "pub mod io { pub fn read() {} }"),
+        ],
+    );
+    assert_eq!(
+        found["core/src/lib.rs"]["Root"].as_str(),
+        "rift://symbol/stdlib/rust/rust/core#Root"
+    );
+    assert_eq!(
+        found["core/src/option.rs"]["Option"].as_str(),
+        "rift://symbol/stdlib/rust/rust/core/option#Option"
+    );
+    assert_eq!(
+        found["alloc/src/lib.rs"]["Root"].as_str(),
+        "rift://symbol/stdlib/rust/rust/alloc#Root"
+    );
+    assert_eq!(
+        found["std/src/lib.rs"]["io::read"].as_str(),
+        "rift://symbol/stdlib/rust/rust/std/io#read"
+    );
+    assert_eq!(found.len(), 4);
+}
+
+#[test]
+fn runtime_workspace_and_tools_require_selected_library_targets() {
+    let found = runtime_anchors(
+        &[
+            ("Cargo.toml", "[workspace]\nmembers=['core','tool']"),
+            ("core/Cargo.toml", "[package]\nname='core'\nversion='0.0.0'"),
+            ("tool/Cargo.toml", "[package]\nname='tool'\nversion='0.1.0'"),
+            (
+                "disabled/Cargo.toml",
+                "[package]\nname='disabled'\nversion='0.1.0'\nautolib=false",
+            ),
+        ],
+        &[
+            ("core/src/lib.rs", "pub struct Root;"),
+            ("tool/src/main.rs", "fn main() {}"),
+            ("disabled/src/lib.rs", "pub struct Unproved;"),
+        ],
+    );
+    assert_eq!(found.len(), 1);
+    assert!(found.contains_key("core/src/lib.rs"));
+}
+
+#[test]
+fn runtime_duplicate_names_and_unsupported_paths_remain_unresolved() {
+    let found = runtime_anchors(
+        &[
+            ("core/Cargo.toml", "[package]\nname='core'\nversion='0.0.0'"),
+            (
+                "first/Cargo.toml",
+                "[package]\nname='compiler_builtins'\nversion='0.1.160'",
+            ),
+            (
+                "second/Cargo.toml",
+                "[package]\nname='compiler_builtins'\nversion='0.1.160'\n[lib]\npath='../first/src/lib.rs'",
+            ),
+            (
+                "escape/Cargo.toml",
+                "[package]\nname='escape'\nversion='0.0.0'\n[lib]\npath='../core/src/lib.rs'",
+            ),
+        ],
+        &[
+            ("core/src/lib.rs", "pub struct Root;"),
+            ("first/src/lib.rs", "pub fn intrinsic() {}"),
+            ("second/src/lib.rs", "pub fn intrinsic() {}"),
+            ("escape/src/lib.rs", "pub struct Unproved;"),
+        ],
+    );
+    assert_eq!(found.len(), 1);
+    assert!(found.contains_key("core/src/lib.rs"));
+}
+
+#[test]
+fn runtime_explicit_target_and_inherited_package_version_keep_runtime_owner() {
+    let found = runtime_anchors(
+        &[(
+            "wrapper/Cargo.toml",
+            "[package]\nname='rustc-std-workspace-core'\nversion={workspace=true}\n[lib]\npath='lib.rs'\nname='actual_core'",
+        )],
+        &[("wrapper/lib.rs", "pub struct Root;")],
+    );
+    assert_eq!(
+        found["wrapper/lib.rs"]["Root"].as_str(),
+        "rift://symbol/stdlib/rust/rust/actual_core#Root"
+    );
+}
+
+#[test]
+fn transparent_item_macros_use_captured_ordered_imports_for_module_roots() {
+    let definition = "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] #[cfg_attr(docsrs, doc(cfg(feature = \"rt\")))] $item )* } }";
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            (
+                "src/lib.rs",
+                "#[macro_use]\n#[doc(hidden)]\nmod macros;\ncfg_rt! { pub mod runtime; }\npub fn neighbor() {}",
+            ),
+            ("src/macros/mod.rs", "#[macro_use]\nmod cfg;"),
+            ("src/macros/cfg.rs", definition),
+            ("src/runtime/mod.rs", "mod builder; pub fn start() {}"),
+            ("src/runtime/builder.rs", "pub struct Builder;"),
+        ],
+        None,
+        false,
+    );
+    for (path, name, expected) in [
+        (
+            "src/runtime/mod.rs",
+            "start",
+            vec!["crate_root", "runtime", "start"],
+        ),
+        (
+            "src/runtime/builder.rs",
+            "Builder",
+            vec!["crate_root", "runtime", "builder", "Builder"],
+        ),
+    ] {
+        let identity =
+            SymbolFqdn::parse(found[path][name].as_str()).expect("captured module identity");
+        assert_eq!(identity.qualified_path(), expected);
+    }
+    assert!(found["src/lib.rs"].contains_key("neighbor"));
+}
+
+#[test]
+fn transparent_item_macros_refuse_shadowing_unknown_order_and_changed_items() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    for root in [
+        "cfg_rt! { pub mod runtime; }\n#[macro_use] mod macros;",
+        "mod macros; cfg_rt! { pub mod runtime; }",
+        "#[macro_use] mod macros; macro_rules! cfg_rt { () => {}; } cfg_rt! { pub mod runtime; }",
+        "#[macro_use] mod macros; cfg_rt! { #[path = \"renamed.rs\"] pub mod runtime; pub fn mixed() {} }",
+        "#[macro_use] mod macros; cfg_rt! { other! { pub mod runtime; } }",
+        "#[macro_use] mod macros; macros::cfg_rt! { pub mod runtime; }",
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", root),
+                ("src/macros.rs", definition),
+                ("src/runtime.rs", "pub fn refused() {}"),
+            ],
+            None,
+            false,
+        );
+        assert!(!found.contains_key("src/runtime.rs"), "{root}");
+    }
+    for changed in [
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* }; () => {}; }",
+        "macro_rules! cfg_rt { ($($item:item)*) => { pub mod runtime; } }",
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[path = \"runtime.rs\"] $item )* } }",
+        "#[cfg(feature = \"rt\")] macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }",
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                (
+                    "src/lib.rs",
+                    "#[macro_use] mod macros; cfg_rt! { pub mod runtime; }",
+                ),
+                ("src/macros.rs", changed),
+                ("src/runtime.rs", "pub fn refused() {}"),
+            ],
+            None,
+            false,
+        );
+        assert!(!found.contains_key("src/runtime.rs"), "{changed}");
+    }
+}
+
+#[test]
+fn transparent_item_macros_keep_direct_modules_in_mixed_item_bodies() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            (
+                "src/lib.rs",
+                "#[macro_use] mod macros; cfg_rt! { pub mod runtime; } cfg_rt! { pub mod task; }",
+            ),
+            ("src/macros.rs", definition),
+            (
+                "src/runtime/mod.rs",
+                "cfg_rt! { pub use builder::Builder; mod builder; }",
+            ),
+            ("src/runtime/builder.rs", "pub struct Builder;"),
+            (
+                "src/task/mod.rs",
+                "cfg_rt! { pub use crate::runtime::{Builder}; mod spawn; pub use spawn::spawn; unknown! { mod hidden; } }",
+            ),
+            ("src/task/spawn.rs", "pub fn spawn() {}"),
+            ("src/task/hidden.rs", "pub fn refused() {}"),
+        ],
+        None,
+        false,
+    );
+    for (path, name, expected) in [
+        (
+            "src/runtime/builder.rs",
+            "Builder",
+            vec!["crate_root", "runtime", "builder", "Builder"],
+        ),
+        (
+            "src/task/spawn.rs",
+            "spawn",
+            vec!["crate_root", "task", "spawn", "spawn"],
+        ),
+    ] {
+        let identity =
+            SymbolFqdn::parse(found[path][name].as_str()).expect("captured direct module identity");
+        assert_eq!(identity.qualified_path(), expected);
+    }
+    assert!(!found.contains_key("src/task/hidden.rs"));
+}
+
+#[test]
+fn transparent_item_macros_accept_forwarding_to_earlier_definitions() {
+    let definitions = "macro_rules! cfg_process { ($($item:item)*) => { $( #[cfg(feature = \"process\")] $item )* } }\nmacro_rules! cfg_process_driver { ($($item:item)*) => { #[cfg(unix)] #[cfg(not(loom))] cfg_process! { $($item)* } } }";
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            (
+                "src/lib.rs",
+                "#[macro_use] mod macros; cfg_process_driver! { pub mod runtime; }",
+            ),
+            ("src/macros.rs", definitions),
+            ("src/runtime.rs", "pub struct Runtime;"),
+        ],
+        None,
+        false,
+    );
+    let identity = SymbolFqdn::parse(found["src/runtime.rs"]["Runtime"].as_str())
+        .expect("captured forwarding module identity");
+    assert_eq!(
+        identity.qualified_path(),
+        ["crate_root", "runtime", "Runtime"]
+    );
+}
+
+#[test]
+fn transparent_item_macros_refuse_unproved_forwarding_and_changed_items() {
+    let target = "macro_rules! cfg_process { ($($item:item)*) => { $( #[cfg(feature = \"process\")] $item )* } }";
+    for definitions in [
+        "macro_rules! forward { ($($item:item)*) => { #[cfg(unix)] unknown! { $($item)* } } }"
+            .to_owned(),
+        format!(
+            "macro_rules! forward {{ ($($item:item)*) => {{ #[cfg(unix)] cfg_process! {{ $($item)* }} }} }} {target}"
+        ),
+        "macro_rules! forward { ($($item:item)*) => { #[cfg(unix)] forward! { $($item)* } } }"
+            .to_owned(),
+        format!(
+            "{target} macro_rules! cfg_process {{ () => {{}}; }} macro_rules! forward {{ ($($item:item)*) => {{ #[cfg(unix)] cfg_process! {{ $($item)* }} }} }}"
+        ),
+        format!(
+            "{target} macro_rules! forward {{ ($($item:item)*) => {{ #[cfg(unix)] cfg_process! {{ pub mod runtime; }} }} }}"
+        ),
+        format!(
+            "{target} macro_rules! forward {{ ($($item:item)*) => {{ #[path = \"runtime.rs\"] cfg_process! {{ $($item)* }} }} }}"
+        ),
+        format!(
+            "{target} macro_rules! forward {{ ($($item:item)*) => {{ #[cfg(unix)] cfg_process! {{ $($item)* }} }}; () => {{}}; }}"
+        ),
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                (
+                    "src/lib.rs",
+                    "#[macro_use] mod macros; forward! { pub mod runtime; }",
+                ),
+                ("src/macros.rs", &definitions),
+                ("src/runtime.rs", "pub struct Runtime;"),
+            ],
+            None,
+            false,
+        );
+        assert!(!found.contains_key("src/runtime.rs"), "{definitions}");
+    }
+}
+
+#[test]
+fn selected_non_test_library_context_requires_original_owner_manifest_and_root() {
+    let owner = crate_owner();
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "crate-root".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("actual owner origin");
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let root_path = ProjectPath::new("src/lib.rs").expect("library path");
+    let missing_path = ProjectPath::new("src/missing.rs").expect("missing source path");
+    let files = [PackageSource::new(&root_path, "pub struct Example;\n")];
+    let metadata = [PackageSource::new(&manifest_path, MANIFEST)];
+    let input = ExactPackageInput::new(
+        &owner,
+        &language,
+        &origin,
+        &files,
+        ExactPackageLimits::new(20, 16 * 1024 * 1024),
+    )
+    .expect("bounded original sources")
+    .with_framework_context(&metadata, &[])
+    .expect("original metadata");
+    assert!(input.module_placement_input().library().is_none());
+    let accepted = input
+        .with_library(&owner, metadata[0], files[0])
+        .expect("explicit selected library role");
+    let (manifest, root) = accepted
+        .module_placement_input()
+        .library()
+        .expect("captured selected context");
+    assert_eq!(manifest.path(), &manifest_path);
+    assert_eq!(manifest.text(), MANIFEST);
+    assert_eq!(root.path(), &root_path);
+    assert_eq!(root.text(), files[0].text());
+    assert!(
+        input
+            .with_library(
+                &rift_protocol::identity::SymbolNamespace::Local,
+                metadata[0],
+                files[0]
+            )
+            .is_err()
+    );
+    assert!(
+        input
+            .with_library(
+                &owner,
+                PackageSource::new(
+                    &manifest_path,
+                    "[package]\nname='foreign'\nversion='1.0.0'\n"
+                ),
+                files[0]
+            )
+            .is_err()
+    );
+    assert!(
+        input
+            .with_library(
+                &owner,
+                metadata[0],
+                PackageSource::new(&missing_path, files[0].text())
+            )
+            .is_err()
+    );
+    assert!(
+        input
+            .with_library(
+                &owner,
+                metadata[0],
+                PackageSource::new(&root_path, "pub struct Changed;\n")
+            )
+            .is_err()
+    );
+    assert!(accepted.with_framework_context(&[], &[]).is_err());
+}
+
+#[test]
+fn selected_library_context_refuses_admitted_manifest_with_wrong_release_or_target() {
+    let owner = crate_owner();
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "crate-root".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("actual owner origin");
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let root_path = ProjectPath::new("src/lib.rs").expect("library path");
+    let files = [PackageSource::new(&root_path, "pub struct Example;\n")];
+    for text in [
+        "[package]\nname='foreign'\nversion='1.0.0'\n",
+        "[package]\nname='crate-root'\nversion='2.0.0'\n",
+        "[package]\nname='crate-root'\nversion='1.0.0'\n[lib]\npath='src/other.rs'\n",
+        "[package]\nname='crate-root'\nversion='1.0.0'\nautolib=false\n",
+        "[package",
+    ] {
+        let metadata = [PackageSource::new(&manifest_path, text)];
+        let input = ExactPackageInput::new(
+            &owner,
+            &language,
+            &origin,
+            &files,
+            ExactPackageLimits::new(20, 16 * 1024 * 1024),
+        )
+        .expect("bounded original sources")
+        .with_framework_context(&metadata, &[])
+        .expect("original metadata");
+        assert!(
+            input.with_library(&owner, metadata[0], files[0]).is_err(),
+            "manifest {text}"
+        );
+        assert!(input.module_placement_input().library().is_none());
+    }
+}
+
+#[test]
+fn selected_library_context_accepts_a_hyphenated_library_name() {
+    let owner = crate_owner();
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "crate-root".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("actual owner origin");
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let root_path = ProjectPath::new("src/lib.rs").expect("library path");
+    let files = [PackageSource::new(&root_path, "pub struct Example;\n")];
+    let manifest = format!("{MANIFEST}[lib]\nname='crate-root'\n");
+    let metadata = [PackageSource::new(&manifest_path, &manifest)];
+    let input = ExactPackageInput::new(
+        &owner,
+        &language,
+        &origin,
+        &files,
+        ExactPackageLimits::new(20, 16 * 1024 * 1024),
+    )
+    .expect("bounded original sources")
+    .with_framework_context(&metadata, &[])
+    .expect("original metadata");
+    let accepted = input
+        .with_library(&owner, metadata[0], files[0])
+        .expect("hyphenated library name");
+    let (manifest, root) = accepted
+        .module_placement_input()
+        .library()
+        .expect("captured selected context");
+    assert_eq!(manifest.path(), &manifest_path);
+    assert_eq!(root.path(), &root_path);
+}
+
+#[test]
+fn complete_mixed_scope_keeps_selected_library_modules_after_literal_items() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    let source = "#[macro_use] mod macros; #[cfg(test)] #[macro_use] mod tests; compile_error!(\"unsupported target\"); cfg_rt! { use other::{Debug as Compass, Copy as Pointer}; #[derive(Debug, Copy, Clone, PartialEq)] enum Timer { Ready } impl Timer { fn poll<'a>(&self) { let _ = r#\"unknown! {}\"#; let _ = '\\''; } } } cfg_rt! { pub mod runtime; }";
+    let selected = [
+        ("src/lib.rs", source),
+        ("src/macros.rs", definition),
+        ("src/runtime.rs", "pub struct Runtime;"),
+    ];
+    let owner = crate_owner();
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "crate-root".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("owner origin");
+    let found = selected_anchors_for_context(
+        &[("Cargo.toml", MANIFEST)],
+        &selected,
+        None,
+        false,
+        &owner,
+        &origin,
+        true,
+    );
+    assert!(found["src/runtime.rs"].contains_key("Runtime"));
+    let unknown = selected_anchors_for_context(
+        &[("Cargo.toml", MANIFEST)],
+        &selected,
+        None,
+        false,
+        &owner,
+        &origin,
+        false,
+    );
+    assert!(!unknown.contains_key("src/runtime.rs"));
+}
+
+#[test]
+fn complete_mixed_scope_refuses_later_alias_glob_nested_and_unknown_import_effects() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    let owner = crate_owner();
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "crate-root".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("actual origin");
+    for (before, body, later) in [
+        (
+            "",
+            "#[derive(Debug)] struct Timer;",
+            "use other::Macro as Debug;",
+        ),
+        ("", "#[derive(Debug)] struct Timer;", "use other::*;"),
+        ("", "#[derive(Debug)] struct Timer;", "unknown! {};"),
+        (
+            "#[macro_use] mod unknown; macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }",
+            "#[derive(Debug)] struct Timer;",
+            "",
+        ),
+        ("", "impl Timer { fn poll(&self) { unknown! {}; } }", ""),
+        (
+            "",
+            "impl Timer { fn poll(&self) { #[macro_export] macro_rules! cfg_rt { () => {}; } } }",
+            "",
+        ),
+        ("", "use other::Macro as cfg_rt;", ""),
+    ] {
+        let root = format!(
+            "#[macro_use] mod macros; {before} cfg_rt! {{ {body} }} cfg_rt! {{ pub mod runtime; }} {later}"
+        );
+        let selected = [
+            ("src/lib.rs", root.as_str()),
+            ("src/macros.rs", definition),
+            ("src/runtime.rs", "pub struct Runtime;"),
+        ];
+        let found = selected_anchors_for_context(
+            &[("Cargo.toml", MANIFEST)],
+            &selected,
+            None,
+            false,
+            &owner,
+            &origin,
+            true,
+        );
+        assert!(!found.contains_key("src/runtime.rs"), "{root}");
+    }
+}
+
+#[test]
+#[ignore = "requires the immutable cold-run source artifact and verified Cargo manifest"]
+fn cold_tokio_original_sources_keep_required_library_anchors() {
+    let artifact_path = std::env::var("RIFT_COLD_TOKIO_ARTIFACT").expect("original artifact");
+    let manifest_path = std::env::var("RIFT_COLD_TOKIO_MANIFEST").expect("verified manifest");
+    let artifact: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(artifact_path).expect("retained original artifact"))
+            .expect("artifact data");
+    let manifest =
+        std::fs::read_to_string(manifest_path).expect("verified original Cargo metadata");
+    let units = artifact["units"].as_array().expect("retained units");
+    let selected = units
+        .iter()
+        .filter_map(|unit| {
+            let path = unit["path"].as_str()?;
+            (path.starts_with("src/macros/")
+                || [
+                    "src/lib.rs",
+                    "src/runtime/mod.rs",
+                    "src/runtime/runtime.rs",
+                    "src/runtime/builder.rs",
+                    "src/task/mod.rs",
+                    "src/task/spawn.rs",
+                ]
+                .contains(&path))
+            .then(|| {
+                (
+                    path,
+                    unit["source"].as_str().expect("original complete source"),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    assert!(selected.len() < 20, "existing fixture input bound");
+    let owner = serde_json::from_value(artifact["owner"].clone()).expect("actual captured owner");
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "tokio".to_owned(),
+                version: "1.53.2".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("actual captured origin");
+    let found = selected_anchors_for_context(
+        &[("Cargo.toml", manifest.as_str())],
+        &selected,
+        None,
+        false,
+        &owner,
+        &origin,
+        true,
+    );
+    eprintln!(
+        "actual retained input paths: {:?}",
+        selected.iter().map(|(path, _)| path).collect::<Vec<_>>()
+    );
+    eprintln!(
+        "admitted namespace paths: {:?}",
+        found.keys().collect::<Vec<_>>()
+    );
+    for (path, name) in [
+        ("src/runtime/runtime.rs", "Runtime"),
+        ("src/runtime/builder.rs", "Builder"),
+        ("src/task/spawn.rs", "spawn"),
+    ] {
+        assert!(
+            found
+                .get(path)
+                .is_some_and(|symbols| symbols.contains_key(name)),
+            "required original anchor missing: {path}::{name}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the immutable cold-run source artifact and verified Cargo manifest"]
+fn cold_serde_original_sources_keep_required_library_anchors() {
+    let artifact_path = std::env::var("RIFT_COLD_SERDE_ARTIFACT").expect("original artifact");
+    let manifest_path = std::env::var("RIFT_COLD_SERDE_MANIFEST").expect("verified manifest");
+    let artifact: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(artifact_path).expect("retained original artifact"))
+            .expect("artifact data");
+    let manifest =
+        std::fs::read_to_string(manifest_path).expect("verified original Cargo metadata");
+    let units = artifact["units"].as_array().expect("retained units");
+    let selected = units
+        .iter()
+        .filter_map(|unit| {
+            let path = unit["path"].as_str()?;
+            [
+                "src/lib.rs",
+                "src/core/lib.rs",
+                "src/core/crate_root.rs",
+                "src/core/macros.rs",
+                "src/core/de/mod.rs",
+                "src/core/de/ignored_any.rs",
+                "src/core/de/impls.rs",
+                "src/core/de/value.rs",
+                "src/core/ser/mod.rs",
+                "src/core/ser/fmt.rs",
+                "src/core/ser/impls.rs",
+                "src/core/ser/impossible.rs",
+                "src/core/format.rs",
+                "src/core/std_error.rs",
+                "src/core/private/mod.rs",
+                "src/core/private/doc.rs",
+                "src/core/private/seed.rs",
+                "src/private/mod.rs",
+                "src/integer128.rs",
+            ]
+            .contains(&path)
+            .then(|| {
+                (
+                    path,
+                    unit["source"].as_str().expect("original complete source"),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(selected.len(), 19, "original selected source count");
+    let owner = serde_json::from_value(artifact["owner"].clone()).expect("actual captured owner");
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "serde".to_owned(),
+                version: "1.0.228".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("actual captured origin");
+    let found = selected_anchors_for_context(
+        &[("Cargo.toml", manifest.as_str())],
+        &selected,
+        None,
+        false,
+        &owner,
+        &origin,
+        true,
+    );
+    eprintln!(
+        "actual retained input paths: {:?}",
+        selected.iter().map(|(path, _)| path).collect::<Vec<_>>()
+    );
+    eprintln!(
+        "admitted namespace paths: {:?}",
+        found.keys().collect::<Vec<_>>()
+    );
+    for (path, name) in [
+        ("src/core/de/mod.rs", "Deserialize"),
+        ("src/core/ser/mod.rs", "Serialize"),
+    ] {
+        assert!(
+            found
+                .get(path)
+                .is_some_and(|symbols| symbols.contains_key(name)),
+            "required original anchor missing: {path}::{name}"
+        );
+    }
+}
+
+#[test]
+fn conditional_documentation_keeps_complete_selected_library_scope() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    let source = "#[macro_use] mod macros; #[cfg_attr(docsrs, doc(cfg(feature = \"rt\")))] pub mod task; compile_error!(\"unsupported target\"); cfg_rt! { pub mod runtime; }";
+    let owner = crate_owner();
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "crate-root".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("owner origin");
+    let found = selected_anchors_for_context(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", source),
+            ("src/macros.rs", definition),
+            ("src/runtime.rs", "pub struct Runtime;"),
+        ],
+        None,
+        false,
+        &owner,
+        &origin,
+        true,
+    );
+    let identity = SymbolFqdn::parse(found["src/runtime.rs"]["Runtime"].as_str())
+        .expect("captured module identity");
+    assert!(identity.matches_namespace(&owner));
+    assert_eq!(
+        identity.qualified_path(),
+        ["crate_root", "runtime", "Runtime"]
+    );
+}
+
+#[test]
+fn conditional_documentation_refuses_mixed_unknown_path_and_macro_import_effects() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    let owner = crate_owner();
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "crate-root".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("owner origin");
+    for attribute in [
+        "cfg_attr(docsrs, doc(hidden), unknown())",
+        "cfg_attr(docsrs, doc(hidden), path = \"other.rs\")",
+        "cfg_attr(docsrs, doc(hidden), macro_use)",
+        "cfg_attr(docsrs, doc(hidden), macro_use())",
+        "cfg_attr(docsrs, unknown(), doc(hidden))",
+    ] {
+        let source = format!(
+            "#[macro_use] mod macros; #[{attribute}] pub mod task; compile_error!(\"unsupported target\"); cfg_rt! {{ pub mod runtime; }}"
+        );
+        let found = selected_anchors_for_context(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", &source),
+                ("src/macros.rs", definition),
+                ("src/runtime.rs", "pub struct Runtime;"),
+            ],
+            None,
+            false,
+            &owner,
+            &origin,
+            true,
+        );
+        assert!(!found.contains_key("src/runtime.rs"), "{attribute}");
+    }
+}
+
+#[test]
+#[ignore = "requires the immutable cold-run source artifact and verified Cargo manifest"]
+fn cold_serde_core_original_sources_keep_required_defining_anchors() {
+    let artifact_path = std::env::var("RIFT_COLD_SERDE_CORE_ARTIFACT").expect("original artifact");
+    let manifest_path = std::env::var("RIFT_COLD_SERDE_CORE_MANIFEST").expect("verified manifest");
+    let artifact: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(artifact_path).expect("retained original artifact"))
+            .expect("artifact data");
+    let manifest =
+        std::fs::read_to_string(manifest_path).expect("verified original Cargo metadata");
+    let units = artifact["units"].as_array().expect("retained units");
+    let selected = units
+        .iter()
+        .filter(|unit| unit["language"].as_str() == Some("rust"))
+        .map(|unit| {
+            assert_eq!(unit["source_complete"].as_bool(), Some(true));
+            (
+                unit["path"].as_str().expect("original Rust path"),
+                unit["source"]
+                    .as_str()
+                    .expect("original complete Rust source"),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(selected.len(), 20, "complete original Rust source count");
+    let owner = serde_json::from_value(artifact["owner"].clone()).expect("actual captured owner");
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "serde_core".to_owned(),
+                version: "1.0.228".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("actual captured origin");
+    let found = selected_anchors_for_context(
+        &[("Cargo.toml", manifest.as_str())],
+        &selected,
+        None,
+        false,
+        &owner,
+        &origin,
+        true,
+    );
+    eprintln!(
+        "actual retained input paths: {:?}",
+        selected.iter().map(|(path, _)| path).collect::<Vec<_>>()
+    );
+    eprintln!(
+        "admitted namespace paths: {:?}",
+        found.keys().collect::<Vec<_>>()
+    );
+    for (path, name) in [
+        ("src/de/mod.rs", "Deserialize"),
+        ("src/ser/mod.rs", "Serialize"),
+    ] {
+        assert!(
+            found
+                .get(path)
+                .is_some_and(|symbols| symbols.contains_key(name)),
+            "required original anchor missing: {path}::{name}"
+        );
+        let identity =
+            SymbolFqdn::parse(found[path][name].as_str()).expect("original defining identity");
+        assert!(identity.matches_namespace(&owner));
+        let module = if name == "Serialize" { "ser" } else { "de" };
+        assert_eq!(identity.qualified_path(), ["serde_core", module, name]);
+    }
+}
+
+#[test]
+fn documented_module_prefix_keeps_complete_selected_library_scope() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    for newline in ["\n", "\r\n"] {
+        let source = format!(
+            "#[macro_use] mod macros;{newline}/// Original module documentation.{newline}/// ```{newline}/// use crate_root::runtime::Runtime;{newline}/// ```{newline}pub mod stream {{}}{newline}cfg_rt! {{ pub mod runtime; }}"
+        );
+        let owner = crate_owner();
+        let origin = ContributionOrigin::new(
+            Some(SourceLocation::Dependency {
+                package: PackageIdentity {
+                    manager: "cargo".to_owned(),
+                    registry: "crates.io".to_owned(),
+                    name: "crate-root".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+            }),
+            SourceKind::Authored,
+        )
+        .expect("owner origin");
+        let found = selected_anchors_for_context(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", &source),
+                ("src/macros.rs", definition),
+                ("src/runtime.rs", "pub struct Runtime;"),
+            ],
+            None,
+            false,
+            &owner,
+            &origin,
+            true,
+        );
+        let identity = SymbolFqdn::parse(found["src/runtime.rs"]["Runtime"].as_str())
+            .expect("captured module identity");
+        assert!(identity.matches_namespace(&owner));
+        assert_eq!(
+            identity.qualified_path(),
+            ["crate_root", "runtime", "Runtime"]
+        );
+    }
+}
+
+#[test]
+fn documented_module_prefix_refuses_unknown_path_and_macro_import_effects() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    let owner = crate_owner();
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "crate-root".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("owner origin");
+    for attribute in ["unknown()", "path = \"other.rs\"", "macro_use()"] {
+        let source = format!(
+            "#[macro_use] mod macros; /// Original module documentation.\n#[{attribute}] pub mod stream {{}} compile_error!(\"unsupported target\"); cfg_rt! {{ pub mod runtime; }}"
+        );
+        let found = selected_anchors_for_context(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", &source),
+                ("src/macros.rs", definition),
+                ("src/runtime.rs", "pub struct Runtime;"),
+            ],
+            None,
+            false,
+            &owner,
+            &origin,
+            true,
+        );
+        assert!(!found.contains_key("src/runtime.rs"), "{attribute}");
+    }
+}
+
+fn cfg_expression_anchors(prefix: &str, suffix: &str, expression: &str) -> super::super::Anchors {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature=\"rt\")] $item )* } }";
+    let source = format!(
+        "{prefix}#[macro_use] mod macros; cfg_rt! {{ const BOX_FUTURE_THRESHOLD: usize = if {expression} {{ 2048 }} else {{ 16384 }}; pub mod runtime; }} {suffix}"
+    );
+    let owner = crate_owner();
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "crate-root".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("owner origin");
+    selected_anchors_for_context(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", &source),
+            ("src/macros.rs", definition),
+            ("src/runtime.rs", "pub struct Runtime;"),
+        ],
+        None,
+        false,
+        &owner,
+        &origin,
+        true,
+    )
+}
+
+#[test]
+fn cfg_expression_preserves_unknown_predicate_and_original_const_branches() {
+    for expression in [
+        "cfg!(debug_assertions)",
+        "cfg!(all(feature=\"rt\",not(test)))",
+    ] {
+        let found = cfg_expression_anchors("", "", expression);
+        assert!(found["src/runtime.rs"].contains_key("Runtime"));
+    }
+}
+
+#[test]
+fn cfg_expression_refuses_shadow_import_unknown_effect_and_prelude_changes() {
+    for (prefix, suffix) in [
+        ("#![no_std]", ""),
+        ("#![no_implicit_prelude]", ""),
+        ("#![cfg_attr(feature=\"bare\",no_std)]", ""),
+        ("use other::Macro as cfg;", ""),
+        ("use other::*;", ""),
+        ("macro_rules! cfg { ($($token:tt)*) => { false }; }", ""),
+        ("", "unknown!{}"),
+        ("", "use other::Macro as cfg;"),
+    ] {
+        let found = cfg_expression_anchors(prefix, suffix, "cfg!(debug_assertions)");
+        assert!(!found.contains_key("src/runtime.rs"), "{prefix} {suffix}");
+    }
+}
+
+#[test]
+fn cfg_expression_refuses_qualified_computed_and_unknown_macro_forms() {
+    for expression in [
+        "other::cfg!(debug_assertions)",
+        "cfg!(unknown!())",
+        "unknown!(debug_assertions)",
+        "cfg!{debug_assertions}",
+    ] {
+        let found = cfg_expression_anchors("", "", expression);
+        assert!(!found.contains_key("src/runtime.rs"), "{expression}");
+    }
+}
+
+#[test]
+fn transparent_item_macros_validate_original_modules_before_unknown_effects() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    for (body, admitted) in [
+        ("mod runtime; unknown! { mod hidden; }", true),
+        ("unknown! { mod hidden; } mod runtime;", false),
+        ("unknown! { mod runtime; } mod runtime;", false),
+    ] {
+        let source = format!("#[macro_use] mod macros; cfg_rt! {{ {body} }}");
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", source.as_str()),
+                ("src/macros.rs", definition),
+                ("src/runtime.rs", "pub struct Runtime;"),
+                ("src/hidden.rs", "pub fn hidden() {}"),
+            ],
+            None,
+            false,
+        );
+        assert_eq!(found.contains_key("src/runtime.rs"), admitted, "{source}");
+        assert!(!found.contains_key("src/hidden.rs"), "{source}");
+        if admitted {
+            let identity = SymbolFqdn::parse(found["src/runtime.rs"]["Runtime"].as_str())
+                .expect("original direct module identity");
+            assert_eq!(
+                identity.qualified_path(),
+                ["crate_root", "runtime", "Runtime"]
+            );
+        }
+    }
+}
+
+#[test]
+fn literal_module_paths_keep_original_sources_and_logical_names() {
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            (
+                "src/lib.rs",
+                "#[path = \"to.rs\"] pub mod kept; mod ordinary; mod inline { #[path = \"other.rs\"] mod child; }",
+            ),
+            ("src/to.rs", "pub fn travelled() {}"),
+            (
+                "src/ordinary.rs",
+                "#[path = \"same.rs\"] mod kept; mod inline { #[path = \"nested.rs\"] mod child; }",
+            ),
+            ("src/same.rs", "pub fn sibling() {}"),
+            ("src/inline/other.rs", "pub fn from_root() {}"),
+            ("src/ordinary/inline/nested.rs", "pub fn from_inline() {}"),
+        ],
+        None,
+        false,
+    );
+    for (path, name, expected) in [
+        (
+            "src/to.rs",
+            "travelled",
+            vec!["crate_root", "kept", "travelled"],
+        ),
+        (
+            "src/same.rs",
+            "sibling",
+            vec!["crate_root", "ordinary", "kept", "sibling"],
+        ),
+        (
+            "src/inline/other.rs",
+            "from_root",
+            vec!["crate_root", "inline", "child", "from_root"],
+        ),
+        (
+            "src/ordinary/inline/nested.rs",
+            "from_inline",
+            vec!["crate_root", "ordinary", "inline", "child", "from_inline"],
+        ),
+    ] {
+        let identity = SymbolFqdn::parse(found[path][name].as_str())
+            .expect("original literal module identity");
+        assert_eq!(identity.qualified_path(), expected);
+    }
+}
+
+#[test]
+fn literal_module_paths_refuse_missing_unknown_and_conflicting_sources() {
+    for root in [
+        "#[path = \"missing.rs\"] mod kept;",
+        "#[cfg_attr(docsrs, path = \"to.rs\")] mod kept;",
+        "#[path = \"../to.rs\"] mod kept;",
+        "#[path = \"directory\"] mod inline { #[path = \"to.rs\"] mod kept; }",
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[("src/lib.rs", root), ("src/to.rs", "pub fn refused() {}")],
+            None,
+            false,
+        );
+        assert!(!found.contains_key("src/to.rs"), "{root}");
+    }
+    let conflict = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            (
+                "src/lib.rs",
+                "#[path = \"to.rs\"] mod first; #[cfg(unknown)] #[path = \"to.rs\"] mod second;",
+            ),
+            ("src/to.rs", "pub fn refused() {}"),
+        ],
+        None,
+        false,
+    );
+    assert!(
+        conflict.is_empty(),
+        "an unknown route cannot establish a second logical owner"
+    );
+    let ambiguous = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", "mod kept;"),
+            ("src/kept.rs", "pub fn first() {}"),
+            ("src/kept/mod.rs", "pub fn second() {}"),
+        ],
+        None,
+        false,
+    );
+    assert!(!ambiguous.contains_key("src/kept.rs"));
+    assert!(!ambiguous.contains_key("src/kept/mod.rs"));
+}
+
+#[test]
+fn literal_macro_function_anchors_require_original_supported_invocations() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    let source = format!(
+        "{definition} cfg_rt! {{ pub fn spawn<F>(future: F) -> JoinHandle<F::Output> where F: Future + Send + 'static, F::Output: Send + 'static, {{ future }} }} pub fn plain() {{}}"
+    );
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[("src/lib.rs", &source)],
+        None,
+        false,
+    );
+    let identity = SymbolFqdn::parse(found["src/lib.rs"]["spawn"].as_str())
+        .expect("original literal identity");
+    assert_eq!(identity.qualified_path(), &["crate_root", "spawn"]);
+    assert!(found["src/lib.rs"].contains_key("plain"));
+}
+
+#[test]
+fn literal_macro_function_anchors_refuse_opaque_shadowed_and_unknown_effects() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    for source in [
+        "opaque! { pub fn spawn() {} } pub fn plain() {}".to_owned(),
+        format!(
+            "{definition} macro_rules! cfg_rt {{ () => {{}} }} cfg_rt! {{ pub fn spawn() {{}} }} pub fn plain() {{}}"
+        ),
+        format!(
+            "{definition} cfg_rt! {{ pub fn spawn() {{ unknown! {{}} }} }} pub fn plain() {{}}"
+        ),
+        format!("{definition} cfg_rt! {{ #[unknown] pub fn spawn() {{}} }} pub fn plain() {{}}"),
+        format!(
+            "#![no_std] {definition} cfg_rt! {{ pub fn spawn() {{ let _ = cfg!(feature = \"rt\"); }} }} pub fn plain() {{}}"
+        ),
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[("src/lib.rs", &source)],
+            None,
+            false,
+        );
+        assert!(!found["src/lib.rs"].contains_key("spawn"), "{source}");
+        assert!(found["src/lib.rs"].contains_key("plain"), "{source}");
+    }
+}
+
+fn function_body_anchors(
+    prefix: &str,
+    body: &str,
+    suffix: &str,
+    library: bool,
+) -> super::super::Anchors {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    let source = format!(
+        "{prefix}{definition} cfg_rt! {{ pub fn spawn<F>(future: F) -> JoinHandle<F::Output> where F: Future + Send + 'static, F::Output: Send + 'static, {{ {body} }} }} {suffix} pub fn plain() {{}}"
+    );
+    let owner = crate_owner();
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "crate-root".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("owner origin");
+    selected_anchors_for_context(
+        &[("Cargo.toml", MANIFEST)],
+        &[("src/lib.rs", &source)],
+        None,
+        false,
+        &owner,
+        &origin,
+        library,
+    )
+}
+
+#[test]
+fn literal_function_bodies_keep_local_imports_and_checked_panic() {
+    for body in [
+        "use crate::runtime::{context, task}; let future = task::spawn(future); match context::with_current(future) { Ok(value) => value, Err(e) => panic!(\"{}\", e), }",
+        "use crate::runtime::context as local_context; { use crate::runtime::task; } panic!(\"{}\", local_context)",
+    ] {
+        let found = function_body_anchors("", body, "", true);
+        let identity = SymbolFqdn::parse(found["src/lib.rs"]["spawn"].as_str())
+            .expect("original function identity");
+        assert_eq!(identity.qualified_path(), &["crate_root", "spawn"]);
+        assert!(found["src/lib.rs"].contains_key("plain"));
+    }
+    let found = function_body_anchors(
+        "pub fn borrowed(value: &Value) -> &Value { value }",
+        "future",
+        "#[track_caller] pub(super) fn spawn_inner<T>(future: T, meta: SpawnMeta<'_>) -> JoinHandle<T::Output> where T: Future + Send + 'static, T::Output: Send + 'static, { use crate::runtime::{context, task}; panic!(\"{}\", context); }",
+        true,
+    );
+    assert!(found["src/lib.rs"].contains_key("spawn"));
+    let found = function_body_anchors("", "use crate::runtime::{context, task}; future", "", false);
+    assert!(found["src/lib.rs"].contains_key("spawn"));
+}
+
+#[test]
+fn literal_function_bodies_keep_local_imports_out_of_outer_scope() {
+    for body in [
+        "use crate::other::Copy; future",
+        "use crate::other::Macro as Copy; future",
+    ] {
+        let found =
+            function_body_anchors("", body, "#[derive(Copy, Clone)] pub struct Marker;", true);
+        assert!(found["src/lib.rs"].contains_key("spawn"), "{body}");
+        assert!(found["src/lib.rs"].contains_key("Marker"), "{body}");
+    }
+}
+
+#[test]
+fn literal_function_bodies_refuse_panic_shadow_and_missing_prelude() {
+    for (prefix, body, suffix, library) in [
+        (
+            "",
+            "use crate::other::Macro as panic; panic!(\"message\");",
+            "",
+            true,
+        ),
+        (
+            "",
+            "panic!(\"message\"); use crate::other::Macro as panic;",
+            "",
+            true,
+        ),
+        ("", "use crate::other::*; panic!(\"message\");", "", true),
+        (
+            "use crate::other::Macro as panic;",
+            "panic!(\"message\");",
+            "",
+            true,
+        ),
+        (
+            "",
+            "panic!(\"message\");",
+            "use crate::other::Macro as panic;",
+            true,
+        ),
+        ("#![no_std]", "panic!(\"message\");", "", true),
+        ("#![no_implicit_prelude]", "panic!(\"message\");", "", true),
+        (
+            "#![cfg_attr(feature=\"bare\",no_std)]",
+            "panic!(\"message\");",
+            "",
+            true,
+        ),
+        ("", "panic!(\"message\");", "", false),
+        ("", "other::panic!(\"message\");", "", true),
+    ] {
+        let found = function_body_anchors(prefix, body, suffix, library);
+        assert!(
+            !found["src/lib.rs"].contains_key("spawn"),
+            "{prefix} {body} {suffix}"
+        );
+        assert!(found["src/lib.rs"].contains_key("plain"));
+    }
+}
+
+#[test]
+fn literal_function_bodies_refuse_unknown_and_exported_macro_effects() {
+    for (body, suffix) in [
+        ("use crate::runtime::context; unknown! {}; future", ""),
+        ("panic!(unknown!());", ""),
+        ("macro_rules! panic { () => {} } panic!();", ""),
+        (
+            "#[macro_export] macro_rules! emitted { () => {} } future",
+            "",
+        ),
+        ("#[unknown] let value = future; value", ""),
+        ("extern crate other; future", ""),
+        ("mod emitted; future", ""),
+        ("panic!(\"message\");", "unknown! {};"),
+    ] {
+        let found = function_body_anchors("", body, suffix, true);
+        assert!(
+            !found["src/lib.rs"].contains_key("spawn"),
+            "{body} {suffix}"
+        );
+        assert!(found["src/lib.rs"].contains_key("plain"));
+    }
+    let source = "opaque! { pub fn spawn() { use crate::runtime::context; panic!(\"message\"); } } pub fn plain() {}";
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[("src/lib.rs", source)],
+        None,
+        false,
+    );
+    assert!(!found["src/lib.rs"].contains_key("spawn"));
+    assert!(found["src/lib.rs"].contains_key("plain"));
+}
+
+#[test]
+fn literal_empty_matcher_definitions_keep_captured_conditional_declaration_sources() {
+    let definition = "macro_rules! crate_root { () => { #[cfg_attr(all(docsrs, if_docsrs_then_no_serde_core), path=\"core/de/mod.rs\")] pub mod de; pub mod ser; include!(concat!(env!(\"OUT_DIR\"), \"/private.rs\")); }; }";
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", "#[macro_use] mod crate_root; crate_root!();"),
+            ("src/crate_root.rs", definition),
+            ("src/de/mod.rs", "pub trait Deserialize {}"),
+            ("src/ser/mod.rs", "pub trait Serialize {}"),
+        ],
+        None,
+        false,
+    );
+    for (path, name, module) in [
+        ("src/de/mod.rs", "Deserialize", "de"),
+        ("src/ser/mod.rs", "Serialize", "ser"),
+    ] {
+        let identity = SymbolFqdn::parse(found[path][name].as_str())
+            .expect("original conditional declaration identity");
+        assert_eq!(identity.qualified_path(), ["crate_root", module, name]);
+    }
+}
+
+#[test]
+fn literal_empty_matcher_modules_keep_original_rows_before_and_after_unknown_effects() {
+    for definition in [
+        "macro_rules! crate_root { () => { pub mod de; unknown! {}; pub mod ser; }; }",
+        "macro_rules! crate_root { () => { include!(\"generated.rs\"); pub mod de; pub mod ser; }; }",
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", "#[macro_use] mod crate_root; crate_root!();"),
+                ("src/crate_root.rs", definition),
+                ("src/de.rs", "pub trait Deserialize {}"),
+                ("src/ser.rs", "pub trait Serialize {}"),
+            ],
+            None,
+            false,
+        );
+        assert!(found["src/de.rs"].contains_key("Deserialize"));
+        assert!(found["src/ser.rs"].contains_key("Serialize"));
+    }
+}
+
+#[test]
+fn literal_empty_matcher_modules_refuse_missing_conflicting_and_duplicate_sources() {
+    let root = "#[macro_use] mod crate_root; crate_root!();";
+    for definition in [
+        "macro_rules! crate_root { () => { #[path=\"missing.rs\"] pub mod de; }; }",
+        "macro_rules! crate_root { () => { pub mod de; pub mod de; }; }",
+        "macro_rules! crate_root { () => { #[cfg_attr(docsrs, path=\"other.rs\")] pub mod de; }; }",
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", root),
+                ("src/crate_root.rs", definition),
+                ("src/de.rs", "pub trait Deserialize {}"),
+                ("src/other.rs", "pub trait Other {}"),
+            ],
+            None,
+            false,
+        );
+        assert!(!found.contains_key("src/de.rs"), "{definition}");
+        assert!(!found.contains_key("src/other.rs"), "{definition}");
+    }
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", root),
+            (
+                "src/crate_root.rs",
+                "macro_rules! crate_root { () => { pub mod de; }; }",
+            ),
+            ("src/de.rs", "pub trait First {}"),
+            ("src/de/mod.rs", "pub trait Second {}"),
+        ],
+        None,
+        false,
+    );
+    assert!(!found.contains_key("src/de.rs"));
+    assert!(!found.contains_key("src/de/mod.rs"));
+}
+
+#[test]
+fn literal_empty_matcher_modules_refuse_unknown_matchers_arguments_and_shadowed_definitions() {
+    let definition = "macro_rules! crate_root { () => { pub mod de; }; }";
+    for root in [
+        "#[macro_use] mod crate_root; crate_root!(argument);",
+        "#[macro_use] mod crate_root; use other::Macro as crate_root; crate_root!();",
+        "#[macro_use] mod crate_root; unknown! {}; crate_root!();",
+        "#[macro_use] mod crate_root; macro_rules! crate_root { () => {}; } crate_root!();",
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", root),
+                ("src/crate_root.rs", definition),
+                ("src/de.rs", "pub trait Refused {}"),
+            ],
+            None,
+            false,
+        );
+        assert!(!found.contains_key("src/de.rs"), "{root}");
+    }
+    for definition in [
+        "macro_rules! crate_root { ($value:expr) => { pub mod de; }; }",
+        "macro_rules! crate_root { () => { pub mod de; }; () => { pub mod other; }; }",
+        "macro_rules! crate_root { () => { #[cfg_attr(docsrs, custom)] pub mod de; }; }",
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", "#[macro_use] mod crate_root; crate_root!();"),
+                ("src/crate_root.rs", definition),
+                ("src/de.rs", "pub trait Refused {}"),
+            ],
+            None,
+            false,
+        );
+        assert!(!found.contains_key("src/de.rs"), "{definition}");
+    }
+}
+
+#[test]
+fn literal_empty_matcher_modules_keep_references_after_opaque_exported_definitions() {
+    for attribute in ["#[macro_export]", "#[macro_export(local_inner_macros)]"] {
+        let macros = format!(
+            "{attribute} macro_rules! helper {{ ($($tokens:tt)*) => {{ unknown! {{ $($tokens)* }} }}; }}"
+        );
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                (
+                    "src/lib.rs",
+                    "#[macro_use] mod crate_root; #[macro_use] mod macros; crate_root!();",
+                ),
+                (
+                    "src/crate_root.rs",
+                    "macro_rules! crate_root { () => { pub mod de; }; }",
+                ),
+                ("src/macros.rs", macros.as_str()),
+                ("src/de.rs", "pub trait Deserialize {}"),
+            ],
+            None,
+            false,
+        );
+        let identity = SymbolFqdn::parse(found["src/de.rs"]["Deserialize"].as_str())
+            .expect("original declaration after opaque definition");
+        assert_eq!(
+            identity.qualified_path(),
+            ["crate_root", "de", "Deserialize"]
+        );
+    }
+}
+
+#[test]
+fn literal_empty_matcher_modules_refuse_exported_definition_invocations() {
+    for attribute in ["#[macro_export]", "#[macro_export(local_inner_macros)]"] {
+        let definition =
+            format!("{attribute} macro_rules! crate_root {{ () => {{ pub mod de; }}; }}");
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", "#[macro_use] mod crate_root; crate_root!();"),
+                ("src/crate_root.rs", definition.as_str()),
+                ("src/de.rs", "pub trait Deserialize {}"),
+            ],
+            None,
+            false,
+        );
+        assert!(!found.contains_key("src/de.rs"), "{definition}");
+    }
+}
+
+#[test]
+fn literal_empty_matcher_modules_refuse_unknown_and_misattached_export_attributes() {
+    for macros in [
+        "#[macro_export(unknown)] macro_rules! helper { () => {}; }",
+        "#[macro_export(local_inner_macros)] pub fn helper() {}",
+        "#[macro_export(local_inner_macros, unknown)] macro_rules! helper { () => {}; }",
+        "#[macro_use] mod unknown; #[macro_export(local_inner_macros)] macro_rules! helper { () => {}; }",
+        "#[macro_export(local_inner_macros)] macro_rules! helper { () => {}; } helper!();",
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                (
+                    "src/lib.rs",
+                    "#[macro_use] mod crate_root; #[macro_use] mod macros; crate_root!();",
+                ),
+                (
+                    "src/crate_root.rs",
+                    "macro_rules! crate_root { () => { pub mod de; }; }",
+                ),
+                ("src/macros.rs", macros),
+                ("src/de.rs", "pub trait Deserialize {}"),
+            ],
+            None,
+            false,
+        );
+        assert!(!found.contains_key("src/de.rs"), "{macros}");
+    }
+}
+
+fn local_alias_analysis(selected: &[(&str, &str)], manifest: &str) -> crate::PackageAnalysis {
+    let package = PackageIdentity {
+        manager: "cargo".to_owned(),
+        registry: "crates.io".to_owned(),
+        name: "serde_core".to_owned(),
+        version: "1.0.228".to_owned(),
+    };
+    let owner = package.namespace().expect("captured package owner");
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency { package }),
+        SourceKind::Authored,
+    )
+    .expect("captured origin");
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let paths = selected
+        .iter()
+        .map(|(path, _)| ProjectPath::new(*path).expect("original path"))
+        .collect::<Vec<_>>();
+    let files = paths
+        .iter()
+        .zip(selected)
+        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .collect::<Vec<_>>();
+    let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = PackageSource::new(&manifest_path, manifest);
+    let context = [metadata];
+    let root = files
+        .iter()
+        .find(|file| file.path().as_str() == "src/lib.rs")
+        .copied()
+        .expect("original root");
+    let input = ExactPackageInput::new(
+        &owner,
+        &language,
+        &origin,
+        &files,
+        ExactPackageLimits::new(21, 16 * 1024 * 1024),
+    )
+    .expect("bounded package")
+    .with_framework_context(&context, &[])
+    .expect("original manifest")
+    .with_library(&owner, metadata, root)
+    .expect("selected non-test library");
+    crate::PackageAnalyzer::analyze(input, 1).expect("checked original publication")
+}
+
+const LOCAL_ALIAS_MANIFEST: &str =
+    "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n";
+const LOCAL_ALIAS_ROOT: &str = "#[macro_use]\nmod crate_root;\ncrate_root!();\n";
+const LOCAL_ALIAS_DEFINITION: &str = "macro_rules! crate_root { () => { pub mod de; pub mod ser; #[doc(inline)] pub use crate::de::{Deserialize, Deserializer}; #[doc(inline)] pub use crate::ser::{Serialize, Serializer}; include!(concat!(env!(\"OUT_DIR\"), \"/private.rs\")); }; }\n";
+
+fn local_alias_sources(definition: &str) -> Vec<(&str, &str)> {
+    vec![
+        ("src/lib.rs", LOCAL_ALIAS_ROOT),
+        ("src/crate_root.rs", definition),
+        (
+            "src/de/mod.rs",
+            "pub trait Deserialize {}\npub trait Deserializer {}\n",
+        ),
+        (
+            "src/ser/mod.rs",
+            "pub trait Serialize {}\npub trait Serializer {}\n",
+        ),
+    ]
+}
+
+fn assert_local_alias(
+    publication: &rift_protocol::index::PackagePublication,
+    name: &str,
+    module: &str,
+) {
+    let alias = format!("rift://symbol/cargo/serde_core/rust/serde_core#{name}");
+    let target = format!("rift://symbol/cargo/serde_core/rust/serde_core/{module}#{name}");
+    let object = publication
+        .objects
+        .iter()
+        .find(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == alias))
+        .expect("source-backed public alias");
+    assert!(
+        object
+            .kinds
+            .contains(&rift_protocol::read::SymbolKind::Alias)
+    );
+    let binding = publication
+        .declarations
+        .iter()
+        .find(|declaration| Some(&declaration.symbol) == object.fqdn.as_ref())
+        .expect("original public binding");
+    assert!(binding.public && binding.source_complete);
+    let unit = publication
+        .units
+        .iter()
+        .find(|unit| unit.unit == binding.unit)
+        .expect("original defining unit");
+    assert_eq!(unit.path.0, "src/crate_root.rs");
+    assert_eq!(
+        unit.source.get(
+            usize::try_from(binding.range.start).expect("start")
+                ..usize::try_from(binding.range.end).expect("end")
+        ),
+        Some(binding.source.as_str())
+    );
+    assert!(binding.source.contains("pub use crate::"));
+    let identity = SymbolFqdn::parse(object.fqdn.as_ref().expect("canonical alias").as_str())
+        .expect("owner-preserving identity");
+    assert!(identity.matches_namespace(&publication.namespace));
+    let edge = publication
+        .edges
+        .iter()
+        .find(|edge| {
+            Some(&edge.from) == object.fqdn.as_ref()
+                && edge.kind.0 == rift_protocol::read::EdgeKind::Aliases.as_ref()
+        })
+        .expect("explicit alias target");
+    assert_eq!(edge.to.as_str(), target);
+    assert_eq!(
+        edge.occurrence
+            .as_ref()
+            .expect("original statement occurrence")
+            .unit,
+        binding.unit
+    );
+    assert_eq!(
+        edge.occurrence
+            .as_ref()
+            .expect("original statement occurrence")
+            .range,
+        binding.range
+    );
+    assert!(publication.objects.iter().any(|object| {
+        object.fqdn.as_ref().is_some_and(|id| id.as_str() == target)
+            && object
+                .kinds
+                .contains(&rift_protocol::read::SymbolKind::Type)
+    }));
+}
+
+#[test]
+fn literal_root_public_reexports_keep_original_defining_traits() {
+    let sources = local_alias_sources(LOCAL_ALIAS_DEFINITION);
+    let analysis = local_alias_analysis(&sources, LOCAL_ALIAS_MANIFEST);
+    for (name, module) in [
+        ("Deserialize", "de"),
+        ("Deserializer", "de"),
+        ("Serialize", "ser"),
+        ("Serializer", "ser"),
+    ] {
+        assert_local_alias(analysis.publication(), name, module);
+    }
+    for (path, source) in sources {
+        let unit = analysis
+            .publication()
+            .units
+            .iter()
+            .find(|unit| unit.path.0 == path)
+            .expect("original unit");
+        assert_eq!(unit.source, source);
+        assert!(unit.source_complete);
+    }
+}
+
+#[test]
+fn literal_root_public_reexports_refuse_missing_and_conflicting_targets() {
+    let mut sources = local_alias_sources(LOCAL_ALIAS_DEFINITION);
+    sources.retain(|(path, _)| *path != "src/de/mod.rs");
+    let analysis = local_alias_analysis(&sources, LOCAL_ALIAS_MANIFEST);
+    assert!(!analysis.publication().objects.iter().any(|object| {
+        object
+            .fqdn
+            .as_ref()
+            .is_some_and(|id| id.as_str().ends_with("/serde_core#Deserialize"))
+    }));
+    assert_local_alias(analysis.publication(), "Serialize", "ser");
+    let conflicting = "macro_rules! crate_root { () => { pub mod de; pub mod ser; pub use crate::de::Deserialize as Shared; pub use crate::ser::Serialize as Shared; }; }\n";
+    let sources = local_alias_sources(conflicting);
+    let analysis = local_alias_analysis(&sources, LOCAL_ALIAS_MANIFEST);
+    assert!(!analysis.publication().objects.iter().any(|object| {
+        object
+            .fqdn
+            .as_ref()
+            .is_some_and(|id| id.as_str().ends_with("/serde_core#Shared"))
+    }));
+    assert!(analysis.publication().objects.iter().any(|object| {
+        object
+            .fqdn
+            .as_ref()
+            .is_some_and(|id| id.as_str().ends_with("/serde_core/ser#Serialize"))
+    }));
+}
+
+#[test]
+fn literal_root_public_reexports_refuse_opaque_and_unknown_attributes() {
+    for definition in [
+        "macro_rules! crate_root { ($item:item) => { pub mod ser; pub use crate::ser::Serialize; }; }\n",
+        "macro_rules! crate_root { () => { pub mod ser; #[unknown] pub use crate::ser::Serialize; }; }\n",
+        "macro_rules! crate_root { () => { pub mod ser; pub(crate) use crate::ser::Serialize; }; }\n",
+    ] {
+        let sources = local_alias_sources(definition);
+        let analysis = local_alias_analysis(&sources, LOCAL_ALIAS_MANIFEST);
+        assert!(
+            !analysis.publication().objects.iter().any(|object| object
+                .fqdn
+                .as_ref()
+                .is_some_and(|id| id.as_str().ends_with("/serde_core#Serialize"))),
+            "opaque or unattested binding: {definition}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires immutable original serde_core source artifact and verified manifest"]
+fn cold_serde_core_original_public_reexports_keep_defining_traits() {
+    let artifact_path = std::env::var("RIFT_COLD_SERDE_CORE_ARTIFACT").expect("original artifact");
+    let manifest_path = std::env::var("RIFT_COLD_SERDE_CORE_MANIFEST").expect("verified manifest");
+    let artifact: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(artifact_path).expect("immutable original bytes"))
+            .expect("original artifact");
+    let manifest = std::fs::read_to_string(manifest_path).expect("verified original manifest");
+    let selected = artifact["units"]
+        .as_array()
+        .expect("original units")
+        .iter()
+        .filter(|unit| unit["language"].as_str() == Some("rust"))
+        .map(|unit| {
+            assert_eq!(unit["source_complete"].as_bool(), Some(true));
+            (
+                unit["path"].as_str().expect("original path"),
+                unit["source"].as_str().expect("original source"),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(selected.len(), 20);
+    let analysis = local_alias_analysis(&selected, &manifest);
+    assert_eq!(
+        serde_json::to_value(&analysis.publication().namespace).expect("owner"),
+        artifact["owner"]
+    );
+    for (name, module) in [
+        ("Deserialize", "de"),
+        ("Deserializer", "de"),
+        ("Serialize", "ser"),
+        ("Serializer", "ser"),
+    ] {
+        assert_local_alias(analysis.publication(), name, module);
+    }
+}
+
+fn external_alias_analysis(
+    target: &rift_protocol::index::PackagePublication,
+    selected: &[(&str, &str)],
+    manifest: &str,
+    include_target: bool,
+) -> crate::PackageAnalysis {
+    let package = PackageIdentity {
+        manager: "cargo".to_owned(),
+        registry: "crates.io".to_owned(),
+        name: "serde".to_owned(),
+        version: "1.0.228".to_owned(),
+    };
+    let owner = package.namespace().expect("source owner");
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency { package }),
+        SourceKind::Authored,
+    )
+    .expect("source origin");
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let paths = selected
+        .iter()
+        .map(|(path, _)| ProjectPath::new(*path).expect("original path"))
+        .collect::<Vec<_>>();
+    let files = paths
+        .iter()
+        .zip(selected)
+        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .collect::<Vec<_>>();
+    let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = PackageSource::new(&manifest_path, manifest);
+    let context = [metadata];
+    let root = files
+        .iter()
+        .find(|file| file.path().as_str() == "src/lib.rs")
+        .copied()
+        .expect("root");
+    let rift_protocol::identity::SymbolNamespace::Package {
+        manager,
+        registry,
+        name,
+    } = &target.namespace
+    else {
+        panic!("released package target");
+    };
+    let version = target.revision.release_version().expect("package release");
+    let target_origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: manager.clone(),
+                registry: registry.clone(),
+                name: name.clone(),
+                version: version.to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("target origin");
+    let target_paths = target
+        .units
+        .iter()
+        .map(|unit| ProjectPath::new(unit.path.0.as_str()).expect("admitted target path"))
+        .collect::<Vec<_>>();
+    let target_units = target
+        .units
+        .iter()
+        .map(|unit| {
+            rift_core::SourceUnitId::parse(unit.unit.as_str()).expect("admitted target unit")
+        })
+        .collect::<Vec<_>>();
+    let target_sources = target
+        .units
+        .iter()
+        .zip(&target_units)
+        .zip(&target_paths)
+        .map(|((unit, source_unit), path)| {
+            PackageSource::new(path, &unit.source)
+                .with_source_unit(source_unit, &target_origin)
+                .expect("original target source")
+        })
+        .collect::<Vec<_>>();
+    let dependencies = [crate::PackageDependency::new(
+        "serde_core",
+        metadata,
+        target,
+        &target_sources,
+    )];
+    let input = ExactPackageInput::new(
+        &owner,
+        &language,
+        &origin,
+        &files,
+        ExactPackageLimits::new(128, 32 * 1024 * 1024),
+    )
+    .expect("bounded source")
+    .with_framework_context(&context, &[])
+    .expect("source manifest")
+    .with_library(&owner, metadata, root)
+    .expect("source library");
+    let input = if include_target {
+        input
+            .with_dependencies(&dependencies)
+            .expect("admitted dependency")
+    } else {
+        input
+    };
+    crate::PackageAnalyzer::analyze(input, 1).expect("checked external binding")
+}
+
+fn assert_external_alias(publication: &rift_protocol::index::PackagePublication, name: &str) {
+    let alias = format!("rift://symbol/cargo/serde/rust/serde#{name}");
+    let target = format!("rift://symbol/cargo/serde_core/rust/serde_core#{name}");
+    let object = publication
+        .objects
+        .iter()
+        .find(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == alias))
+        .expect("original public reexport");
+    assert!(
+        object
+            .kinds
+            .contains(&rift_protocol::read::SymbolKind::Alias)
+    );
+    assert_eq!(
+        SymbolFqdn::parse(object.fqdn.as_ref().expect("alias identity").as_str())
+            .expect("source owner")
+            .namespace(),
+        publication.namespace.address_namespace()
+    );
+    let binding = publication
+        .declarations
+        .iter()
+        .find(|row| Some(&row.symbol) == object.fqdn.as_ref())
+        .expect("source binding");
+    assert!(binding.public && binding.source_complete);
+    let unit = publication
+        .units
+        .iter()
+        .find(|unit| unit.unit == binding.unit)
+        .expect("source unit");
+    assert_eq!(
+        unit.source.get(
+            usize::try_from(binding.range.start).expect("start")
+                ..usize::try_from(binding.range.end).expect("end")
+        ),
+        Some(binding.source.as_str())
+    );
+    assert!(binding.source.contains("pub use serde_core"));
+    let edge = publication
+        .edges
+        .iter()
+        .find(|edge| {
+            Some(&edge.from) == object.fqdn.as_ref()
+                && edge.kind.0 == rift_protocol::read::EdgeKind::Aliases.as_ref()
+        })
+        .expect("explicit target binding");
+    assert_eq!(edge.to.as_str(), target);
+    assert_eq!(
+        edge.occurrence.as_ref().expect("original occurrence").unit,
+        binding.unit
+    );
+    assert_eq!(
+        edge.occurrence.as_ref().expect("original occurrence").range,
+        binding.range
+    );
+    assert!(
+        !publication
+            .objects
+            .iter()
+            .any(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == target))
+    );
+    assert!(
+        !publication
+            .units
+            .iter()
+            .any(|unit| unit.unit.as_str().contains("serde_core@"))
+    );
+}
+
+#[test]
+fn external_public_reexports_keep_original_alias_chain_and_defining_owner() {
+    let target = local_alias_analysis(
+        &[
+            (
+                "src/lib.rs",
+                "pub mod ser;\npub use crate::ser::Serialize;\n",
+            ),
+            ("src/ser.rs", "pub trait Serialize {}\n"),
+        ],
+        "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n",
+    );
+    let source = external_alias_analysis(
+        target.publication(),
+        &[("src/lib.rs", "pub use serde_core::Serialize;\n")],
+        "[package]\nname='serde'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n[dependencies]\nserde_core='=1.0.228'\n",
+        true,
+    );
+    assert_external_alias(source.publication(), "Serialize");
+    assert!(
+        target.publication().edges.iter().any(|edge| edge
+            .from
+            .as_str()
+            .ends_with("/serde_core#Serialize")
+            && edge.to.as_str().ends_with("/serde_core/ser#Serialize"))
+    );
+}
+
+/// A `pub use` path that starts at a child module, without `crate::` or
+/// `self::`, names that module's item, and an `as` rename gives the alias
+/// its own name.
+#[test]
+fn relative_public_reexports_alias_the_child_module_item() {
+    let target = local_alias_analysis(
+        &[
+            (
+                "src/lib.rs",
+                "mod shapes;\npub use shapes::Circle as Round;\npub use shapes::Square;\n",
+            ),
+            ("src/shapes.rs", "pub struct Circle;\npub struct Square;\n"),
+        ],
+        "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n",
+    );
+    for (alias, item) in [
+        ("/serde_core#Round", "/serde_core/shapes#Circle"),
+        ("/serde_core#Square", "/serde_core/shapes#Square"),
+    ] {
+        assert!(
+            target.publication().edges.iter().any(|edge| edge
+                .from
+                .as_str()
+                .ends_with(alias)
+                && edge.to.as_str().ends_with(item)),
+            "alias {alias} must target {item}"
+        );
+    }
+}
+
+#[test]
+fn rust_public_reexports_keep_rust_identity_in_a_mixed_workspace() {
+    let path = ProjectPath::new("src/lib.rs").expect("source path");
+    let text = "mod shapes { pub struct Circle; }\npub use shapes::Circle as Round;\n";
+    let files = [PackageSource::new(&path, text)];
+    let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(&manifest_path, MANIFEST)];
+    let owner = SymbolNamespace::Local;
+    let language = rift_syntax::ShippedLanguage::Toml.language();
+    let limits = rift_syntax::SyntaxLimits::default();
+    let input = ModulePlacementInput::workspace(
+        &owner,
+        &language,
+        &files,
+        &metadata,
+        &[],
+        (2, 4096, limits),
+    )
+    .expect("mixed workspace");
+    let syntax = RustSyntaxProvider::default()
+        .analyze(SyntaxSource { path: &path, text }, limits)
+        .expect("Rust syntax")
+        .into_facts();
+    let selected = [super::super::SelectedFile {
+        path: &path,
+        source: text,
+        syntax: &syntax,
+    }];
+    let prepared = super::prepare(&input, &selected);
+    assert_eq!(prepared.exports.len(), 1);
+    assert_eq!(
+        prepared.exports[0].identity.as_str(),
+        "rift://symbol/local/rust/crate_root#Round"
+    );
+    assert_eq!(
+        prepared.exports[0].target.as_str(),
+        "rift://symbol/local/rust/crate_root/shapes#Circle"
+    );
+}
+
+#[test]
+fn public_reexports_resolve_only_one_public_declaration_per_target() {
+    let path = ProjectPath::new("src/lib.rs").expect("source path");
+    let text = "mod shapes { pub struct Circle; pub struct Square; struct Hidden; pub fn twice() {} pub fn twice() {} }\npub use shapes::Circle as Round;\npub use shapes::Square;\npub use shapes::Hidden;\npub use shapes::twice;\npub use shapes::Circle as Disc;\n";
+    let files = [PackageSource::new(&path, text)];
+    let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(&manifest_path, MANIFEST)];
+    let owner = SymbolNamespace::Local;
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let limits = rift_syntax::SyntaxLimits::default();
+    let input = ModulePlacementInput::workspace(
+        &owner,
+        &language,
+        &files,
+        &metadata,
+        &[],
+        (2, 4096, limits),
+    )
+    .expect("workspace");
+    let syntax = RustSyntaxProvider::default()
+        .analyze(SyntaxSource { path: &path, text }, limits)
+        .expect("Rust syntax")
+        .into_facts();
+    let selected = [super::super::SelectedFile {
+        path: &path,
+        source: text,
+        syntax: &syntax,
+    }];
+    let prepared = super::prepare(&input, &selected);
+    let exports = prepared
+        .exports
+        .iter()
+        .map(|export| (export.identity.as_str(), export.target.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        exports,
+        [
+            (
+                "rift://symbol/local/rust/crate_root#Round",
+                "rift://symbol/local/rust/crate_root/shapes#Circle"
+            ),
+            (
+                "rift://symbol/local/rust/crate_root#Square",
+                "rift://symbol/local/rust/crate_root/shapes#Square"
+            ),
+            (
+                "rift://symbol/local/rust/crate_root#Disc",
+                "rift://symbol/local/rust/crate_root/shapes#Circle"
+            ),
+        ],
+        "a private target and a target two declarations share stay unresolved"
+    );
+}
+
+#[test]
+fn public_reexports_remain_when_an_external_crate_is_declared() {
+    let target = local_alias_analysis(
+        &[
+            (
+                "src/lib.rs",
+                "mod shapes;\npub use shapes::Circle as Round;\nextern crate core;\n",
+            ),
+            ("src/shapes.rs", "pub struct Circle;\n"),
+        ],
+        "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n",
+    );
+    assert!(
+        target.publication().edges.iter().any(|edge| edge
+            .from
+            .as_str()
+            .ends_with("/serde_core#Round")
+            && edge.to.as_str().ends_with("/serde_core/shapes#Circle"))
+    );
+}
+
+/// A package's calls, heritage, and type uses into a dependency and the standard library
+/// are published as edges to the other owner. An admitted dependency publication supplies
+/// the defining identity; without one the edge names the spelled public path.
+#[test]
+fn package_edges_reach_dependency_and_standard_library_owners() {
+    use rift_protocol::read::{EdgeDerivation, EdgeKind};
+    let target = local_alias_analysis(
+        &[
+            ("src/lib.rs", "pub mod ser;\npub use crate::ser::encode;\n"),
+            ("src/ser.rs", "pub trait Serialize {}\npub fn encode() {}\n"),
+        ],
+        "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n",
+    );
+    let text = "use serde_core::encode;\npub struct Wrapper;\n\
+                impl serde_core::ser::Serialize for Wrapper {}\n\
+                pub fn run() -> Vec<u8> { encode(); Vec::new() }\n";
+    let manifest = "[package]\nname='serde'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n[dependencies]\nserde_core='=1.0.228'\n";
+    let edges = |admitted: bool| {
+        let source = external_alias_analysis(
+            target.publication(),
+            &[("src/lib.rs", text)],
+            manifest,
+            admitted,
+        );
+        source
+            .publication()
+            .edges
+            .iter()
+            .filter(|edge| !edge.to.as_str().contains("/serde/rust/"))
+            .map(|edge| {
+                (
+                    SymbolFqdn::parse(edge.from.as_str())
+                        .expect("source identity")
+                        .qualified_path()
+                        .last()
+                        .expect("source name")
+                        .clone(),
+                    edge.kinds.clone(),
+                    edge.to.as_str().to_owned(),
+                    edge.derivation,
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let run = "run".to_owned();
+    let core = "rift://symbol/cargo/serde_core/rust/serde_core";
+    let declared = edges(true);
+    for expected in [
+        (
+            run.clone(),
+            vec![EdgeKind::Calls],
+            format!("{core}/ser#encode"),
+            EdgeDerivation::Resolution,
+        ),
+        (
+            run.clone(),
+            vec![EdgeKind::Calls],
+            "rift://symbol/stdlib/rust/rust/alloc/vec#Vec/new".to_owned(),
+            EdgeDerivation::Syntax,
+        ),
+        (
+            "Wrapper".to_owned(),
+            vec![EdgeKind::Implements],
+            format!("{core}/ser#Serialize"),
+            EdgeDerivation::Resolution,
+        ),
+    ] {
+        assert!(
+            declared.contains(&expected),
+            "{expected:?} not in {declared:#?}"
+        );
+    }
+    let spelled = edges(false);
+    for target in [
+        format!("{core}#encode"),
+        "rift://symbol/stdlib/rust/rust/alloc/vec#Vec/new".to_owned(),
+    ] {
+        assert!(spelled.contains(&(
+            run.clone(),
+            vec![EdgeKind::Calls],
+            target,
+            EdgeDerivation::Syntax
+        )));
+    }
+    assert!(
+        spelled
+            .iter()
+            .all(|(_, _, target, _)| target != &format!("{core}/ser#Serialize"))
+    );
+}
+
+#[test]
+fn external_public_reexports_without_admitted_target_remain_unresolved() {
+    let target = local_alias_analysis(
+        &[("src/lib.rs", "pub trait Serialize {}\n")],
+        "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n",
+    );
+    let source = external_alias_analysis(
+        target.publication(),
+        &[("src/lib.rs", "pub use serde_core::Serialize;\n")],
+        "[package]\nname='serde'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n[dependencies]\nserde_core='=1.0.228'\n",
+        false,
+    );
+    assert!(!source.publication().objects.iter().any(|object| {
+        object
+            .kinds
+            .contains(&rift_protocol::read::SymbolKind::Alias)
+    }));
+}
+
+#[test]
+fn external_public_reexports_refuse_missing_target_and_opaque_source() {
+    let target = local_alias_analysis(
+        &[("src/lib.rs", "pub trait Other {}\n")],
+        "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n",
+    );
+    for text in [
+        "pub use serde_core::Serialize;\n",
+        "unknown! { pub use serde_core::Other; }\n",
+    ] {
+        let source = external_alias_analysis(
+            target.publication(),
+            &[("src/lib.rs", text)],
+            "[package]\nname='serde'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n[dependencies]\nserde_core='=1.0.228'\n",
+            true,
+        );
+        assert!(!source.publication().objects.iter().any(|object| {
+            object
+                .kinds
+                .contains(&rift_protocol::read::SymbolKind::Alias)
+        }));
+    }
+}
+
+#[test]
+#[ignore = "requires immutable original Serde and serde_core artifacts and verified manifests"]
+fn cold_serde_original_public_reexports_keep_serde_core_owner() {
+    let core_artifact: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(std::env::var("RIFT_COLD_SERDE_CORE_ARTIFACT").expect("target artifact"))
+            .expect("original target bytes"),
+    )
+    .expect("target artifact");
+    let core_manifest = std::fs::read_to_string(
+        std::env::var("RIFT_COLD_SERDE_CORE_MANIFEST").expect("target manifest"),
+    )
+    .expect("original target manifest");
+    let target_files = core_artifact["units"]
+        .as_array()
+        .expect("target units")
+        .iter()
+        .filter(|unit| unit["language"].as_str() == Some("rust"))
+        .map(|unit| {
+            assert_eq!(unit["source_complete"].as_bool(), Some(true));
+            (
+                unit["path"].as_str().expect("target path"),
+                unit["source"].as_str().expect("target source"),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(target_files.len(), 20);
+    let target = local_alias_analysis(&target_files, &core_manifest);
+    for (name, module) in [("Deserialize", "de"), ("Serialize", "ser")] {
+        assert_local_alias(target.publication(), name, module);
+    }
+    let artifact: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(std::env::var("RIFT_COLD_SERDE_ARTIFACT").expect("source artifact"))
+            .expect("original source bytes"),
+    )
+    .expect("source artifact");
+    let manifest = std::fs::read_to_string(
+        std::env::var("RIFT_COLD_SERDE_MANIFEST").expect("source manifest"),
+    )
+    .expect("original source manifest");
+    let selected = artifact["units"]
+        .as_array()
+        .expect("source units")
+        .iter()
+        .filter(|unit| unit["language"].as_str() == Some("rust"))
+        .map(|unit| {
+            assert_eq!(unit["source_complete"].as_bool(), Some(true));
+            (
+                unit["path"].as_str().expect("source path"),
+                unit["source"].as_str().expect("source bytes"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let source = external_alias_analysis(target.publication(), &selected, &manifest, true);
+    assert_eq!(
+        serde_json::to_value(&source.publication().namespace).expect("source owner"),
+        artifact["owner"]
+    );
+    for name in ["Deserialize", "Serialize"] {
+        assert_external_alias(source.publication(), name);
+    }
+}
+
+#[test]
+fn cargo_targets_other_than_the_library_and_their_modules_sit_outside_namespaces() {
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Project { package: None }),
+        SourceKind::Authored,
+    )
+    .expect("selected project origin");
+    let manifest = "[package]\nname='app'\nversion='1.0.0'\nbuild='scripts/generate.rs'\n\
+                    [[test]]\nname='checks'\npath='checks/all.rs'\n[[bin]]\nname='named'\n";
+    let prepared = prepared_for_context(
+        &[
+            ("Cargo.toml", "[workspace]\nmembers=['crates/*']\n"),
+            ("crates/app/Cargo.toml", manifest),
+            ("crates/broken/Cargo.toml", "[package\nname='broken'\n"),
+        ],
+        &[
+            ("crates/app/src/lib.rs", "pub mod shared;\n"),
+            ("crates/app/src/shared.rs", "pub fn shared() {}\n"),
+            (
+                "crates/app/src/main.rs",
+                "mod cli;\nmod shared;\nfn main() {}\n",
+            ),
+            ("crates/app/src/cli.rs", "mod flags;\npub fn run() {}\n"),
+            ("crates/app/src/cli/flags.rs", "pub fn parse() {}\n"),
+            ("crates/app/src/bin/named.rs", "fn main() {}\n"),
+            (
+                "crates/app/src/bin/tool/main.rs",
+                "mod helper;\nfn main() {}\n",
+            ),
+            ("crates/app/src/bin/tool/helper.rs", "pub fn help() {}\n"),
+            ("crates/app/src/bin/tool/unused.rs", "pub fn unused() {}\n"),
+            ("crates/app/benches/deep/nested/main.rs", "fn main() {}\n"),
+            ("crates/app/scripts/generate.rs", "fn main() {}\n"),
+            ("crates/app/checks/all.rs", "fn checks() {}\n"),
+            ("crates/app/build.rs", "fn main() {}\n"),
+            ("crates/app/src/orphan.rs", "pub fn orphan() {}\n"),
+            ("crates/broken/src/main.rs", "fn main() {}\n"),
+        ],
+        None,
+        false,
+        &SymbolNamespace::Local,
+        &origin,
+        false,
+    );
+    assert_eq!(
+        prepared
+            .outside_modules
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "crates/app/build.rs",
+            "crates/app/checks/all.rs",
+            "crates/app/scripts/generate.rs",
+            "crates/app/src/bin/named.rs",
+            "crates/app/src/bin/tool/helper.rs",
+            "crates/app/src/bin/tool/main.rs",
+            "crates/app/src/cli.rs",
+            "crates/app/src/cli/flags.rs",
+            "crates/app/src/main.rs",
+        ]
+    );
+    assert!(prepared.anchors.contains_key("crates/app/src/shared.rs"));
+}
+
+#[test]
+fn a_target_with_parse_errors_reaches_its_valid_modules() {
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Project { package: None }),
+        SourceKind::Authored,
+    )
+    .expect("selected project origin");
+    let prepared = prepared_for_context(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/main.rs", "mod a;\nfn main( {}\n"),
+            ("src/a.rs", "mod b;\npub fn run( {}\n"),
+            ("src/a/b.rs", "pub fn run() {}\n"),
+        ],
+        None,
+        false,
+        &SymbolNamespace::Local,
+        &origin,
+        false,
+    );
+    assert_eq!(
+        prepared
+            .outside_modules
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["src/a.rs", "src/a/b.rs", "src/main.rs"]
+    );
+}
+
+#[test]
+fn library_modules_keep_identities_beside_parse_errors() {
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", "pub mod a;\npub fn broken( {}\n"),
+            ("src/a.rs", "pub mod b;\npub fn broken( {}\n"),
+            ("src/a/b.rs", "pub struct Sender;\n"),
+        ],
+        None,
+        false,
+    );
+    assert_eq!(
+        found["src/lib.rs"]["a"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/crate_root/a"
+    );
+    assert_eq!(
+        found["src/a.rs"]["b"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/crate_root/a/b"
+    );
+    assert_eq!(
+        found["src/a/b.rs"]["Sender"].as_str(),
+        "rift://symbol/cargo/crate-root/rust/crate_root/a/b#Sender"
+    );
+}
+
+#[test]
+fn modules_inside_error_subtrees_are_not_followed() {
+    let text = "pub mod a;\nfn broken() { mod hidden;\n";
+    let path = ProjectPath::new("src/lib.rs").expect("source path");
+    let source = SyntaxSource { path: &path, text };
+    let provider = RustSyntaxProvider::default();
+    let limits = rift_syntax::SyntaxLimits::default();
+    let document = provider.analyze(source, limits).expect("captured syntax");
+    let hidden = document
+        .symbols()
+        .iter()
+        .find(|symbol| symbol.name == "hidden")
+        .expect("captured module inside error subtree");
+    assert!(hidden.container.is_none());
+    let invalid = provider
+        .invalid_declarations(source, limits, &[hidden.item_range])
+        .expect("declaration validation");
+    assert!(invalid.contains(&hidden.item_range));
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Project { package: None }),
+        SourceKind::Authored,
+    )
+    .expect("selected project origin");
+    for root in ["src/lib.rs", "src/main.rs"] {
+        let prepared = prepared_for_context(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                (root, text),
+                ("src/a.rs", "pub struct Sender;\n"),
+                ("src/hidden.rs", "pub struct Hidden;\n"),
+            ],
+            None,
+            false,
+            &SymbolNamespace::Local,
+            &origin,
+            false,
+        );
+        assert!(!prepared.anchors.contains_key("src/hidden.rs"));
+        assert!(!prepared.outside_modules.contains("src/hidden.rs"));
+        if root == "src/lib.rs" {
+            assert!(prepared.anchors.contains_key("src/a.rs"));
+        } else {
+            assert!(prepared.outside_modules.contains("src/a.rs"));
+        }
+    }
+}
+
+#[test]
+fn library_and_binary_with_parse_errors_keep_the_shared_module_library_identity() {
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Project { package: None }),
+        SourceKind::Authored,
+    )
+    .expect("selected project origin");
+    let prepared = prepared_for_context(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", "pub mod shared;\npub fn broken( {}\n"),
+            ("src/main.rs", "mod shared;\nfn main( {}\n"),
+            ("src/shared.rs", "pub struct Sender;\n"),
+        ],
+        None,
+        false,
+        &SymbolNamespace::Local,
+        &origin,
+        false,
+    );
+    assert_eq!(
+        prepared.anchors["src/shared.rs"]["Sender"].as_str(),
+        "rift://symbol/local/rust/crate_root/shared#Sender"
+    );
+    assert_eq!(
+        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
+        ["src/main.rs"]
+    );
+}
+
+#[test]
+fn ordinary_restricted_reexports_keep_non_public_bindings() {
+    // #828: crate-scoped aliases keep their source and never become public aliases.
+    for visibility in ["pub(crate)", "pub(super)", "pub(in crate)"] {
+        let bridge = format!("{visibility} use crate::ser::Serialize;");
+        let sources = [
+            ("src/lib.rs", "mod ser; pub mod bridge;"),
+            ("src/bridge.rs", bridge.as_str()),
+            ("src/ser.rs", "pub trait Serialize {}"),
+        ];
+        let analysis = local_alias_analysis(&sources, LOCAL_ALIAS_MANIFEST);
+        let publication = analysis.publication();
+        let declaration = publication
+            .declarations
+            .iter()
+            .find(|declaration| {
+                declaration
+                    .symbol
+                    .as_str()
+                    .ends_with("/serde_core/bridge#Serialize")
+            })
+            .expect("restricted alias identity");
+        let identity = SymbolFqdn::parse(declaration.symbol.as_str()).expect("identity");
+        assert!(identity.matches_namespace(&publication.namespace));
+        let unit = publication
+            .units
+            .iter()
+            .find(|unit| unit.unit == declaration.unit)
+            .expect("authored unit");
+        assert_eq!(unit.path.0, "src/bridge.rs");
+        assert_eq!(declaration.source, bridge);
+        assert!(declaration.source_complete);
+        assert_eq!(
+            unit.source.get(
+                usize::try_from(declaration.range.start).expect("start")
+                    ..usize::try_from(declaration.range.end).expect("end")
+            ),
+            Some(bridge.as_str())
+        );
+        assert!(
+            publication
+                .edges
+                .iter()
+                .any(|edge| edge.from == declaration.symbol
+                    && edge.kind.0 == rift_protocol::read::EdgeKind::Aliases.as_ref()
+                    && edge.to.as_str().ends_with("/serde_core/ser#Serialize"))
+        );
+        assert!(
+            !declaration.public,
+            "restricted alias became public: {visibility}"
+        );
+        let object = publication
+            .objects
+            .iter()
+            .find(|object| object.fqdn.as_ref() == Some(&declaration.symbol))
+            .expect("alias object");
+        assert!(
+            object
+                .kinds
+                .contains(&rift_protocol::read::SymbolKind::Alias)
+        );
+        assert!(
+            !object
+                .kinds
+                .contains(&rift_protocol::read::SymbolKind::Public)
+        );
+        let graph = analysis.semantics.graph();
+        let record = graph
+            .records()
+            .iter()
+            .find(|record| {
+                record
+                    .identity()
+                    .is_some_and(|id| id.as_str() == declaration.symbol.as_str())
+            })
+            .expect("alias record");
+        assert!(
+            record
+                .contributions()
+                .iter()
+                .filter_map(|key| graph.contribution(key))
+                .filter_map(|contribution| contribution.facts())
+                .any(|facts| facts.visibility_spelling() == Some(visibility))
+        );
+    }
+}
+
+#[test]
+fn partial_library_extraction_keeps_original_source_and_incomplete_coverage() {
+    let text = "pub mod a;\n}\n";
+    let analysis = local_alias_analysis(
+        &[("src/lib.rs", text), ("src/a.rs", "pub struct Sender;\n")],
+        LOCAL_ALIAS_MANIFEST,
+    );
+    let publication = analysis.publication();
+    let sender = publication
+        .objects
+        .iter()
+        .find(|object| object.name == "Sender")
+        .expect("valid module declaration");
+    assert_eq!(
+        sender.fqdn.as_ref().expect("library identity").as_str(),
+        "rift://symbol/cargo/serde_core/rust/serde_core/a#Sender"
+    );
+    assert!(
+        publication
+            .objects
+            .iter()
+            .all(|object| object.fqdn.is_some())
+    );
+    let root = publication
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == "src/lib.rs")
+        .expect("original root");
+    assert_eq!(root.source, text);
+    assert!(root.source_complete);
+    let parsed_root = analysis
+        .files()
+        .iter()
+        .find(|held| held.file().path().as_str() == "src/lib.rs")
+        .expect("captured root");
+    assert!(parsed_root.file().syntax().has_errors());
+    assert!(publication.coverage[0].inventory_complete);
+    assert!(!publication.coverage[0].identity_complete);
+}
+
+fn export_at(identity: &str) -> super::super::ExportBinding {
+    let identity = rift_protocol::identity::SymbolFqdn::parse(identity).expect("fixture identity");
+    super::super::ExportBinding {
+        path: "src/lib.rs".to_owned(),
+        binding: rift_syntax::SyntaxExportBinding {
+            kind: rift_syntax::SyntaxExportKind::Named,
+            range: rift_syntax::ByteRange { start: 0, end: 1 },
+            local: None,
+            exported: None,
+            source: None,
+            container: None,
+            type_only: false,
+        },
+        identity: identity.clone(),
+        target: identity,
+        target_path: "src/lib.rs".to_owned(),
+        target_qualified_name: "Item".to_owned(),
+        name: "Item".to_owned(),
+        qualified_name: "Item".to_owned(),
+    }
+}
+
+/// The scan the export path index replaces, ending at the first binding at `path`.
+fn scanned_export(
+    exports: &[super::super::ExportBinding],
+    path: &[String],
+) -> (Option<usize>, usize) {
+    for (index, export) in exports.iter().enumerate() {
+        if export.identity.qualified_path() == path {
+            return (Some(index), index + 1);
+        }
+    }
+    (None, exports.len())
+}
+
+#[test]
+fn export_paths_answer_and_charge_what_a_scan_in_order_does() {
+    let identities = [
+        "rift://symbol/local/rust/root/a#Item",
+        "rift://symbol/local/rust/root/b#Item",
+        "rift://symbol/local/rust/root/a#Item",
+        "rift://symbol/local/typescript/root/b#Item",
+        "rift://symbol/local/rust/root/c#Item",
+        "rift://symbol/local/rust/root/b#Item",
+    ];
+    let paths = [
+        vec!["root".to_owned(), "a".to_owned(), "Item".to_owned()],
+        vec!["root".to_owned(), "b".to_owned(), "Item".to_owned()],
+        vec!["root".to_owned(), "c".to_owned(), "Item".to_owned()],
+        vec!["root".to_owned(), "absent".to_owned()],
+    ];
+    let mut exports = Vec::new();
+    let mut indexed = super::ExportPaths::default();
+    for path in &paths {
+        assert_eq!(indexed.first(&exports, path), (None, 0));
+    }
+    // The bindings join one at a time, as the passes add them.
+    for identity in identities {
+        exports.push(export_at(identity));
+        for path in &paths {
+            assert_eq!(
+                indexed.first(&exports, path),
+                scanned_export(&exports, path),
+                "exports={}, path={path:?}",
+                exports.len()
+            );
+        }
+    }
+    assert_eq!(indexed.first(&exports, &paths[2]), (Some(4), 5));
+    assert!(SymbolFqdn::parse("not a symbol FQDN").is_err());
+}
+
+/// Anchors of one library, as the path after `crate_root/` by file and declared name.
+fn placed(files: &[(&str, &str)]) -> BTreeMap<(String, String), String> {
+    selected_anchors(&[("Cargo.toml", MANIFEST)], files, None, false)
+        .into_iter()
+        .flat_map(|(path, anchors)| {
+            std::sync::Arc::unwrap_or_clone(anchors)
+                .into_iter()
+                .map(move |(name, identity)| {
+                    let identity = SymbolFqdn::parse(identity.as_str()).expect("identity");
+                    (
+                        (path.clone(), name),
+                        identity.qualified_path()[1..].join("/"),
+                    )
+                })
+        })
+        .collect()
+}
+
+const OWNERS: &str = "pub struct Task; pub struct Holder<T>(T); pub enum Mode { On } pub union Bits { pub value: u8 } pub type Alias = Task; pub trait Run { fn go(&self) {} } pub mod prelude; pub mod types; mod user;";
+
+#[test]
+fn implementations_outside_the_type_module_take_the_type_identity() {
+    // #775: the written type of an implementation names its owner through the module's
+    // imports; the file's own declarations keep the file's module path.
+    let prelude = "pub use crate::types::Inner as Outer; pub use crate::types as renamed;";
+    let types = "pub struct Inner; pub mod nested { pub struct Deep; impl super::Inner { pub fn up(&self) {} } }";
+    for (user, expected) in [
+        (
+            "use crate::Task; impl Task { pub fn run(&self) { fn helper() {} } } fn local() {}",
+            &[
+                ("Task", "Task"),
+                ("Task::run", "Task/run"),
+                ("Task::run::helper", "Task/run/helper"),
+                ("local", "user/local"),
+            ][..],
+        ),
+        (
+            "use crate::Task as Job; impl Job { pub fn run(&self) {} }",
+            &[("Job", "Task"), ("Job::run", "Task/run")],
+        ),
+        (
+            "use crate::{types::{Inner, nested::Deep as Low}, Mode, Bits}; impl Inner { fn a(&self) {} } impl Low { fn b(&self) {} } impl Mode { fn c(&self) {} } impl Bits { fn d(&self) {} }",
+            &[
+                ("Inner::a", "types/Inner/a"),
+                ("Low::b", "types/nested/Deep/b"),
+                ("Mode::c", "Mode/c"),
+                ("Bits::d", "Bits/d"),
+            ],
+        ),
+        (
+            "use super::Holder; impl<T> Holder<T> { fn a(&self) {} } impl<T: Clone> Clone for Holder<T> { fn clone(&self) -> Self { loop {} } }",
+            &[
+                ("Holder", "Holder"),
+                ("Holder::a", "Holder/a"),
+                ("Holder::clone", "Holder/clone"),
+            ],
+        ),
+        (
+            "impl crate::Task { fn a(&self) {} } impl super::types::Inner { fn b(&self) {} }",
+            &[
+                ("crate::Task::a", "Task/a"),
+                ("super::types::Inner::b", "types/Inner/b"),
+            ],
+        ),
+        (
+            "use crate::types; impl types::Inner { fn a(&self) {} } impl self::types::nested::Deep { fn b(&self) {} }",
+            &[
+                ("types::Inner::a", "types/Inner/a"),
+                ("self::types::nested::Deep::b", "types/nested/Deep/b"),
+            ],
+        ),
+        (
+            "use crate::prelude::{Outer, renamed::nested::Deep}; impl Outer { fn a(&self) {} } impl Deep { fn b(&self) {} }",
+            &[
+                ("Outer::a", "types/Inner/a"),
+                ("Deep::b", "types/nested/Deep/b"),
+            ],
+        ),
+        (
+            "mod inner { use super::super::Task; impl Task { fn a(&self) {} } }",
+            &[("inner", "user/inner"), ("inner::Task::a", "Task/a")],
+        ),
+        (
+            "use derive::Error; pub struct Error; use crate::Task; impl Task { fn a(&self) {} } impl Error { fn b(&self) {} }",
+            &[("Task::a", "Task/a"), ("Error::b", "user/Error/b")],
+        ),
+        (
+            "#[cfg(unix)] use crate::Task; #[cfg(windows)] use crate::Mode as Task; impl Task { fn a(&self) {} }",
+            &[("Task::a", "Task/a")],
+        ),
+    ] {
+        let found = placed(&[
+            ("src/lib.rs", OWNERS),
+            ("src/prelude.rs", prelude),
+            ("src/types.rs", types),
+            ("src/user.rs", user),
+        ]);
+        for (name, path) in expected {
+            assert_eq!(
+                found
+                    .get(&("src/user.rs".to_owned(), (*name).to_owned()))
+                    .map(String::as_str),
+                Some(*path),
+                "{user}: {found:?}"
+            );
+        }
+        assert_eq!(
+            found[&(
+                "src/types.rs".to_owned(),
+                "nested::super::Inner::up".to_owned()
+            )],
+            "types/Inner/up"
+        );
+    }
+}
+
+#[test]
+fn implementations_without_one_established_owner_keep_their_module() {
+    for (user, name, path) in [
+        (
+            "use crate::*; impl Task { fn a(&self) {} }",
+            "Task::a",
+            "user/Task/a",
+        ),
+        (
+            "use crate::Alias; impl Alias { fn a(&self) {} }",
+            "Alias::a",
+            "user/Alias/a",
+        ),
+        (
+            "use std::vec::Vec; use crate::Run; impl Run for Vec<u8> { fn go(&self) {} }",
+            "Vec::go",
+            "user/Vec/go",
+        ),
+        (
+            "use crate::{Run, Task}; impl<Task> Run for Task { fn go(&self) {} }",
+            "Task::go",
+            "user/Task/go",
+        ),
+        (
+            "use crate::{Run, Task}; impl Run for &Task { fn go(&self) {} }",
+            "&Task::go",
+            "user/&Task/go",
+        ),
+        (
+            "#[cfg(custom)] use crate::Task; impl Task { fn a(&self) {} }",
+            "Task::a",
+            "user/Task/a",
+        ),
+        (
+            "use crate::Task; use crate::Mode as Task; impl Task { fn a(&self) {} }",
+            "Task::a",
+            "user/Task/a",
+        ),
+        (
+            "fn body() { use crate::Task; impl Task { fn a(&self) {} } }",
+            "body::Task::a",
+            "user/body/Task/a",
+        ),
+        (
+            "use crate::Missing; impl Missing { fn a(&self) {} }",
+            "Missing::a",
+            "user/Missing/a",
+        ),
+        (
+            "use self::loops as loops; impl loops::Task { fn a(&self) {} }",
+            "loops::Task::a",
+            "user/loops/Task/a",
+        ),
+    ] {
+        let found = placed(&[
+            ("src/lib.rs", OWNERS),
+            ("src/prelude.rs", ""),
+            ("src/types.rs", ""),
+            ("src/user.rs", user),
+        ]);
+        assert_eq!(
+            found
+                .get(&("src/user.rs".to_owned(), name.to_owned()))
+                .map(String::as_str),
+            Some(path),
+            "{user}: {found:?}"
+        );
+    }
+}
+
+const TWO_TASKS: &str = "pub struct Task; pub mod other { pub struct Task; } pub mod user;";
+
+#[test]
+fn implementations_follow_imports_past_values_modules_and_leading_lines() {
+    let cases = [
+        // A value import shares the name of the module that holds the implementation.
+        (
+            vec![
+                ("src/lib.rs", "pub struct Task; pub mod format;"),
+                ("src/format.rs", "mod parse; pub use parse::{parse, Wide};"),
+                (
+                    "src/format/parse.rs",
+                    "use crate::Task; pub struct Wide; pub fn parse() {} impl Task { fn a(&self) {} } impl super::Wide { fn b(&self) {} }",
+                ),
+            ],
+            "src/format/parse.rs",
+        ),
+        (
+            vec![
+                ("src/lib.rs", TWO_TASKS),
+                (
+                    "src/user.rs",
+                    "\n\n  use crate::Task;\nimpl Task { fn a(&self) {} }\n",
+                ),
+            ],
+            "src/user.rs",
+        ),
+        (
+            vec![
+                ("src/lib.rs", TWO_TASKS),
+                (
+                    "src/user.rs",
+                    "// Comment first.\nuse crate::Task;\nimpl Task { fn a(&self) {} }\n",
+                ),
+            ],
+            "src/user.rs",
+        ),
+        // A block's imports apply to the block alone.
+        (
+            vec![
+                ("src/lib.rs", TWO_TASKS),
+                (
+                    "src/user.rs",
+                    "const _: () = { use crate::other::Task; }; use crate::Task; impl Task { fn a(&self) {} }",
+                ),
+            ],
+            "src/user.rs",
+        ),
+    ];
+    assert_task_owner(&cases);
+}
+
+#[test]
+fn implementations_follow_the_active_condition() {
+    let cases = [
+        // An inactive module leaves its name to the import of the active condition.
+        (
+            vec![
+                (
+                    "src/lib.rs",
+                    "#[cfg(windows)] pub mod imp { pub struct Task; } #[cfg(unix)] use crate as imp; pub struct Task; pub mod user;",
+                ),
+                (
+                    "src/user.rs",
+                    "use crate::imp::Task; impl Task { fn a(&self) {} }",
+                ),
+            ],
+            "src/user.rs",
+        ),
+        (
+            vec![
+                (
+                    "src/lib.rs",
+                    "pub mod imp { #![cfg(windows)] pub struct Task; } use crate as imp; pub struct Task; pub mod user;",
+                ),
+                (
+                    "src/user.rs",
+                    "use crate::imp::Task; impl Task { fn a(&self) {} }",
+                ),
+            ],
+            "src/user.rs",
+        ),
+        // An inactive glob competes with nothing.
+        (
+            vec![
+                (
+                    "src/lib.rs",
+                    "#[cfg(custom)] pub struct Task; #[cfg(windows)] use other::*; pub mod other { pub struct Task; } pub mod user;",
+                ),
+                (
+                    "src/user.rs",
+                    "use crate::Task; impl Task { fn a(&self) {} }",
+                ),
+            ],
+            "src/user.rs",
+        ),
+        // An unknown condition without a competing import names one type.
+        (
+            vec![
+                (
+                    "src/lib.rs",
+                    "#[cfg(custom)] pub struct Task; pub mod user;",
+                ),
+                (
+                    "src/user.rs",
+                    "use crate::Task; impl Task { fn a(&self) {} }",
+                ),
+            ],
+            "src/user.rs",
+        ),
+    ];
+    assert_task_owner(&cases);
+}
+
+/// Each case's implementation of `Task` in the named file belongs to the library's `Task`.
+fn assert_task_owner(cases: &[(Vec<(&str, &str)>, &str)]) {
+    for (files, path) in cases {
+        let found = placed(files);
+        assert_eq!(
+            found
+                .get(&((*path).to_owned(), "Task::a".to_owned()))
+                .map(String::as_str),
+            Some("Task/a"),
+            "{files:?}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn implementations_refuse_competing_names_and_blocks() {
+    for (library, user) in [
+        // Beside a declaration with an unknown condition the import can be the type.
+        (
+            "#[cfg(custom)] pub struct Task; #[cfg(not(custom))] use other::Task; pub mod other { pub struct Task; } pub mod user;",
+            "use crate::Task; impl Task { fn a(&self) {} }",
+        ),
+        // A module of unknown condition competes with an import of its name.
+        (
+            "#[cfg(custom)] pub mod imp { pub struct Task; } #[cfg(not(custom))] use real as imp; pub mod real { pub struct Task; } pub mod user;",
+            "impl crate::imp::Task { fn a(&self) {} }",
+        ),
+        (
+            "#[cfg(custom)] pub mod imp { pub struct Task; } use real as imp; pub mod real { pub struct Task; } pub mod user;",
+            "impl crate::imp::Task { fn a(&self) {} }",
+        ),
+        (
+            "pub mod imp { #![cfg(custom)] pub struct Task; } #[cfg(not(custom))] use real as imp; pub mod real { pub struct Task; } pub mod user;",
+            "impl crate::imp::Task { fn a(&self) {} }",
+        ),
+        (
+            "pub mod imp { #![cfg(custom)] pub struct Task; } use real as imp; pub mod real { pub struct Task; } pub mod user;",
+            "impl crate::imp::Task { fn a(&self) {} }",
+        ),
+        // A glob can supply a name whose declaration has an unknown condition.
+        (
+            "#[cfg(custom)] pub struct Task; #[cfg(not(custom))] use other::*; pub mod other { pub struct Task; } pub mod user;",
+            "use crate::Task; impl Task { fn a(&self) {} }",
+        ),
+        (
+            "#[cfg(custom)] pub mod imp { pub struct Task; } use other::*; pub mod other { pub mod imp { pub struct Task; } } pub mod user;",
+            "impl crate::imp::Task { fn a(&self) {} }",
+        ),
+        // Two imports of one name refuse it, whatever a shorter path names.
+        (
+            "pub mod first { pub struct Task; } pub mod second { pub struct Task; } pub mod facade { pub use crate::first::Task; pub use crate::second::Task; } pub mod user;",
+            "use crate::facade::Task; impl Task { fn a(&self) {} }",
+        ),
+        // A block reads its own names, whatever the file imports.
+        (
+            TWO_TASKS,
+            "use crate::Task; const _: () = { use crate::other::Task; impl Task { fn a(&self) {} } };",
+        ),
+        (
+            TWO_TASKS,
+            "use crate::Task; const _: () = { use crate::other::*; impl Task { fn a(&self) {} } };",
+        ),
+        (
+            TWO_TASKS,
+            "use crate::Task; static VALUE: u8 = { use crate::other::Task; impl Task { fn a(&self) {} } 1 };",
+        ),
+        (
+            TWO_TASKS,
+            "use crate::Task; enum Kind { One = { use crate::other::Task; impl Task { fn a(&self) {} } 1 } }",
+        ),
+        (
+            TWO_TASKS,
+            "use crate::Task; fn body() { use crate::other::Task; impl Task { fn a(&self) {} } }",
+        ),
+        // A type declared in a block is no item of its module.
+        (
+            "pub fn body() { pub struct Task; } pub mod user;",
+            "use crate::body::Task; impl Task { fn a(&self) {} }",
+        ),
+        (
+            "const _: () = { pub struct Task; }; pub mod user;",
+            "use crate::Task; impl Task { fn a(&self) {} }",
+        ),
+    ] {
+        let found = placed(&[("src/lib.rs", library), ("src/user.rs", user)]);
+        assert!(
+            found
+                .iter()
+                .filter(|((path, _), _)| path == "src/user.rs")
+                .all(|(_, path)| path.starts_with("user/")),
+            "{user}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn registry_conditional_chain_admits_the_authored_nested_module() {
+    let cases = [
+        (
+            "[dependencies]\ncfg-if = '1'\n",
+            "use cfg_if::cfg_if;",
+            true,
+            true,
+        ),
+        (
+            "[dependencies.cfg-if]\nversion = '1.0'\n",
+            "use cfg_if::cfg_if;",
+            true,
+            true,
+        ),
+        ("", "use cfg_if::cfg_if;", true, false),
+        (
+            "[dependencies]\ncfg-if = '1'\n",
+            "#[cfg(override_path)] use cfg_if::cfg_if;",
+            true,
+            false,
+        ),
+        (
+            "[dependencies]\ncfg-if = '1'\n",
+            "mod cfg_if { pub use crate::different; } use cfg_if::cfg_if;",
+            true,
+            false,
+        ),
+        (
+            "[dependencies.cfg-if]\nversion = '1'\npath = 'local'\n",
+            "use cfg_if::cfg_if;",
+            true,
+            false,
+        ),
+        (
+            "[dependencies]\ncfg-if = '1'\n",
+            "use other::cfg_if;",
+            true,
+            false,
+        ),
+        (
+            "[dependencies]\ncfg-if = '1'\n",
+            "use cfg_if::cfg_if;",
+            false,
+            false,
+        ),
+        (
+            "[dependencies]\ncfg-if = '1'\n",
+            "use cfg_if::cfg_if; macro_rules! cfg_if { ($($token:tt)*) => {}; }",
+            true,
+            false,
+        ),
+    ];
+    for (dependency, import, captured, selected) in cases {
+        let analysis = registry_conditional_chain_analysis(dependency, import, captured);
+        let publication = analysis.publication();
+        let found = publication.objects.iter().any(|object| {
+            object
+                .fqdn
+                .as_ref()
+                .is_some_and(|id| id.as_str().ends_with("/crate_root/engines/chosen#Chosen"))
+        });
+        assert_eq!(found, selected, "{dependency} {import}");
+        if selected {
+            assert!(publication.declarations.iter().any(|declaration| {
+                declaration
+                    .symbol
+                    .as_str()
+                    .ends_with("/crate_root/engines/chosen#Chosen")
+                    && declaration.source == "pub struct Chosen;"
+                    && declaration.unit.0.ends_with("/src/engines/chosen.rs")
+            }));
+        }
+        let call = |module: &str| {
+            let target = format!("/crate_root/engines/{module}#target");
+            publication.edges.iter().any(|edge| {
+                edge.kind.0 == rift_protocol::read::EdgeKind::Calls.as_ref()
+                    && edge.to.as_str().ends_with(&target)
+            })
+        };
+        assert_eq!(call("chosen"), selected, "{dependency} {import}");
+        assert!(!call("alternate") && !call("fallback"));
+    }
+}
+
+fn registry_conditional_chain_analysis(
+    dependency: &str,
+    import: &str,
+    captured: bool,
+) -> crate::PackageAnalysis {
+    let manifest = format!("{MANIFEST}edition='2021'\n{dependency}");
+    let branch = format!(
+        r#"{import}
+        cfg_if! {{
+            if #[cfg(override_path)] {{ pub mod alternate; }}
+            else if #[cfg(target_arch = "aarch64")] {{ pub mod chosen; }}
+            else {{ pub mod fallback; }}
+        }}"#
+    );
+    let package = PackageIdentity {
+        manager: "cargo".to_owned(),
+        registry: "crates.io".to_owned(),
+        name: "crate-root".to_owned(),
+        version: "1.0.0".to_owned(),
+    };
+    let owner = package.namespace().expect("fixture owner");
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency { package }),
+        SourceKind::Authored,
+    )
+    .expect("fixture origin");
+    let lib = ProjectPath::new("src/lib.rs").expect("library path");
+    let engines = ProjectPath::new("src/engines.rs").expect("nested module path");
+    let chosen = ProjectPath::new("src/engines/chosen.rs").expect("chosen module path");
+    let alternate = ProjectPath::new("src/engines/alternate.rs").expect("alternate module path");
+    let fallback = ProjectPath::new("src/engines/fallback.rs").expect("fallback module path");
+    let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let files = [
+        PackageSource::new(&lib, "#![doc = include_str!(\"engines.rs\")]\nmod engines;"),
+        PackageSource::new(&engines, &branch),
+        PackageSource::new(
+            &chosen,
+            "pub struct Chosen; fn caller() { target(); } fn target() {}",
+        ),
+        PackageSource::new(
+            &alternate,
+            "pub struct Alternate; fn caller() { target(); } fn target() {}",
+        ),
+        PackageSource::new(
+            &fallback,
+            "pub struct Fallback; fn caller() { target(); } fn target() {}",
+        ),
+    ];
+    let metadata = PackageSource::new(&manifest_path, &manifest);
+    let context = [metadata];
+    let flags = [r#"target_arch="aarch64""#];
+    let mut input = ExactPackageInput::new(
+        &owner,
+        &language,
+        &origin,
+        &files,
+        ExactPackageLimits::new(21, 16 * 1024 * 1024),
+    )
+    .expect("bounded input")
+    .with_framework_context(&context, &[])
+    .expect("captured metadata")
+    .with_library(&owner, metadata, files[0])
+    .expect("selected library");
+    if captured {
+        input = input
+            .with_rust_configuration(&manifest_path, &flags)
+            .expect("checked flags");
+    }
+    crate::PackageAnalyzer::analyze(input, 1).expect("published package")
+}
+
+const GUARDED_MACRO: &str = r"
+macro_rules! select {
+    (#![$condition:meta] $($item:item)*) => {
+        $(#[cfg($condition)] $item)*
+    };
+}
+";
+
+const GUARDED_INVOCATION: &str = r#"
+select! {
+    #![feature = "checked"]
+    pub mod chosen;
+}
+"#;
+
+const GUARDED_CHILD: &str = "pub fn used() -> u8 { leaf() }\nfn leaf() -> u8 { 1 }\n";
+const GUARDED_FEATURE: &[&str] = &["feature=\"checked\""];
+
+#[test]
+fn rust_captured_macro_predicate_places_only_selected_outline_modules() {
+    const FIXED: &str = r#"
+macro_rules! select {
+    ($($item:item)*) => { $(#[cfg(feature = "checked")] $item)* };
+}
+select! { pub mod chosen; }
+"#;
+    let source = format!("{GUARDED_MACRO}{GUARDED_INVOCATION}");
+    let direct = "#[cfg(feature = \"checked\")] pub mod chosen;";
+    let ambiguous = source.replace("    (#![", "    ($($other:tt)*) => {};\n    (#![");
+    let transformed = source.replace(
+        "#[cfg($condition)] $item",
+        "#[cfg($condition)] mod hidden {} $item",
+    );
+    let unknown = source.replace("feature = \"checked\"", "unknown_predicate");
+    let inactive_invocation = source.replace("select! {", "#[cfg(any())]\nselect! {");
+    let inactive_definition = source.replace("macro_rules!", "#[cfg(any())]\nmacro_rules!");
+    let unknown_attribute = source.replace(
+        "#[cfg($condition)] $item",
+        "#[cfg($condition)] #[forged] $item",
+    );
+    let cases = [
+        ("direct attribute", direct, GUARDED_FEATURE, true),
+        ("fixed macro predicate", FIXED, GUARDED_FEATURE, true),
+        ("captured predicate", source.as_str(), GUARDED_FEATURE, true),
+        (
+            "unselected feature",
+            source.as_str(),
+            &["feature=\"other\""][..],
+            false,
+        ),
+        (
+            "inactive invocation",
+            inactive_invocation.as_str(),
+            GUARDED_FEATURE,
+            false,
+        ),
+        (
+            "inactive definition",
+            inactive_definition.as_str(),
+            GUARDED_FEATURE,
+            false,
+        ),
+        ("unknown predicate", unknown.as_str(), &[], false),
+        (
+            "unknown attribute",
+            unknown_attribute.as_str(),
+            GUARDED_FEATURE,
+            false,
+        ),
+        ("multiple arms", ambiguous.as_str(), GUARDED_FEATURE, false),
+        (
+            "transformed items",
+            transformed.as_str(),
+            GUARDED_FEATURE,
+            false,
+        ),
+    ];
+    for (name, root, flags, expected) in cases {
+        let root = format!("{root}\npub mod direct;\n");
+        let publication = guarded_macro_publication(
+            &[
+                ("src/lib.rs", &root),
+                ("src/chosen.rs", GUARDED_CHILD),
+                ("src/direct.rs", "pub fn preserved() -> u8 { 2 }\n"),
+            ],
+            flags,
+        );
+        assert_guarded_module(&publication, "src/chosen.rs", name, expected);
+    }
+}
+
+#[test]
+fn rust_captured_macro_predicate_keeps_checked_imported_definitions_with_docs() {
+    let documented = GUARDED_MACRO.replace(
+        "#[cfg($condition)] $item",
+        "#[cfg($condition)] #[cfg_attr(docsrs, doc(cfg($condition)))] $item",
+    );
+    for (guard, expected) in [("", true), ("#[cfg(any())]\n", false)] {
+        let root = format!("{guard}#[macro_use] mod macros;\npub mod branch;\npub mod direct;");
+        let inactive = GUARDED_INVOCATION
+            .replace("checked", "other")
+            .replace("chosen", "inactive");
+        let branch = format!("{inactive}{GUARDED_INVOCATION}");
+        let publication = guarded_macro_publication(
+            &[
+                ("src/lib.rs", &root),
+                ("src/macros.rs", &documented),
+                ("src/branch.rs", &branch),
+                ("src/branch/inactive.rs", GUARDED_CHILD),
+                ("src/branch/chosen.rs", GUARDED_CHILD),
+                ("src/direct.rs", "pub fn preserved() -> u8 { 2 }\n"),
+            ],
+            GUARDED_FEATURE,
+        );
+        assert_guarded_module(&publication, "src/branch/inactive.rs", guard, false);
+        assert_guarded_module(&publication, "src/branch/chosen.rs", guard, expected);
+    }
+}
+
+#[test]
+fn rust_captured_macro_predicate_keeps_scope_after_checked_plain_outlines() {
+    let next = GUARDED_INVOCATION.replace("chosen", "later");
+    let shadowed = GUARDED_INVOCATION.replace(
+        "pub mod chosen;",
+        "pub mod chosen; macro_rules! select { ($($rest:tt)*) => {} }",
+    );
+    let opaque = format!("{GUARDED_INVOCATION} opaque! {{}}");
+    let ambiguous = GUARDED_INVOCATION.replace("pub mod chosen;", "pub mod chosen; mod chosen;");
+    let inner = format!("#![macro_use]\n{GUARDED_CHILD}");
+    let guarded_inner = format!(
+        r#"#![cfg_attr(feature = "checked", macro_use)]
+{GUARDED_CHILD}"#
+    );
+    for (label, first, child, expected) in [
+        (
+            "two selected outlines",
+            GUARDED_INVOCATION,
+            GUARDED_CHILD,
+            true,
+        ),
+        (
+            "selected macro declaration",
+            shadowed.as_str(),
+            GUARDED_CHILD,
+            false,
+        ),
+        (
+            "opaque intervening macro",
+            opaque.as_str(),
+            GUARDED_CHILD,
+            false,
+        ),
+        (
+            "duplicate outline names",
+            ambiguous.as_str(),
+            GUARDED_CHILD,
+            false,
+        ),
+        (
+            "inner macro import",
+            GUARDED_INVOCATION,
+            inner.as_str(),
+            false,
+        ),
+        (
+            "conditional inner macro import",
+            GUARDED_INVOCATION,
+            guarded_inner.as_str(),
+            false,
+        ),
+    ] {
+        let root = format!("{GUARDED_MACRO}{first}{next} pub mod direct;");
+        let publication = guarded_macro_publication(
+            &[
+                ("src/lib.rs", &root),
+                ("src/chosen.rs", child),
+                ("src/later.rs", GUARDED_CHILD),
+                ("src/direct.rs", "pub fn preserved() -> u8 { 2 }\n"),
+            ],
+            GUARDED_FEATURE,
+        );
+        assert_guarded_module(&publication, "src/later.rs", label, expected);
+    }
+}
+
+#[test]
+fn rust_captured_macro_predicate_tracks_only_complete_named_import_effects() {
+    let next = GUARDED_INVOCATION.replace("chosen", "later");
+    for (label, tail, expected) in [
+        ("ordinary named import", "pub use chosen::used;", true),
+        (
+            "grouped renamed import",
+            "pub use chosen::{used as alias};",
+            true,
+        ),
+        ("wildcard import", "pub use chosen::*;", false),
+        (
+            "potential macro rebinding",
+            "pub use chosen::used as select;",
+            false,
+        ),
+        ("opaque sibling", "unknown! {}", false),
+    ] {
+        let first =
+            GUARDED_INVOCATION.replace("pub mod chosen;", &format!("pub mod chosen; {tail}"));
+        let root = format!("{GUARDED_MACRO}{first}{next} pub mod direct;");
+        let publication = guarded_macro_publication(
+            &[
+                ("src/lib.rs", &root),
+                ("src/chosen.rs", GUARDED_CHILD),
+                ("src/later.rs", GUARDED_CHILD),
+                ("src/direct.rs", "pub fn preserved() -> u8 { 2 }\n"),
+            ],
+            GUARDED_FEATURE,
+        );
+        assert_guarded_module(&publication, "src/chosen.rs", label, true);
+        assert_guarded_module(&publication, "src/later.rs", label, expected);
+    }
+}
+
+#[test]
+fn rust_captured_predicate_keeps_macro_scope_after_a_checked_sibling_glob() {
+    let root = format!("{GUARDED_MACRO} pub mod branch; pub mod direct;");
+    let next = GUARDED_INVOCATION.replace("chosen", "later");
+    let ordinary = format!("#[derive(Clone)] pub struct Marker;\n{GUARDED_CHILD}");
+    let guarded = format!(
+        r#"{GUARDED_CHILD}
+        select! {{
+            #![feature = "checked"]
+            use crate::direct::preserved;
+            struct Marker;
+            impl Marker {{}}
+        }}"#
+    );
+    let conflicting = format!(
+        "{GUARDED_CHILD} macro_rules! select {{ ($($rest:tt)*) => {{}} }} pub(crate) use select;"
+    );
+    let unknown = format!("{GUARDED_CHILD} unknown! {{}}");
+    let wildcard = format!("{GUARDED_CHILD} pub use self::unknown::*;");
+    for (label, import, child, expected) in [
+        (
+            "checked sibling",
+            "pub use self::chosen::*;",
+            GUARDED_CHILD,
+            true,
+        ),
+        (
+            "checked inert attributes",
+            "pub use self::chosen::*;",
+            ordinary.as_str(),
+            true,
+        ),
+        (
+            "captured sibling items",
+            "pub use self::chosen::*;",
+            guarded.as_str(),
+            true,
+        ),
+        (
+            "unqualified glob",
+            "pub use chosen::*;",
+            GUARDED_CHILD,
+            false,
+        ),
+        (
+            "different module",
+            "pub use self::unknown::*;",
+            GUARDED_CHILD,
+            false,
+        ),
+        (
+            "competing macro",
+            "pub use self::chosen::*;",
+            conflicting.as_str(),
+            false,
+        ),
+        (
+            "opaque child item",
+            "pub use self::chosen::*;",
+            unknown.as_str(),
+            false,
+        ),
+        (
+            "transitive wildcard",
+            "pub use self::chosen::*;",
+            wildcard.as_str(),
+            false,
+        ),
+        (
+            "introduced macro name",
+            "pub use self::chosen::*; use self::chosen::used as select;",
+            GUARDED_CHILD,
+            false,
+        ),
+    ] {
+        let first =
+            GUARDED_INVOCATION.replace("pub mod chosen;", &format!("pub mod chosen; {import}"));
+        let branch = format!("{first}{next}");
+        let result = guarded_macro_publication(
+            &[
+                ("src/lib.rs", &root),
+                ("src/branch.rs", &branch),
+                ("src/branch/chosen.rs", child),
+                ("src/branch/later.rs", GUARDED_CHILD),
+                ("src/direct.rs", "pub fn preserved() -> u8 { 2 }\n"),
+            ],
+            GUARDED_FEATURE,
+        );
+        assert_guarded_module(&result, "src/branch/later.rs", label, expected);
+    }
+}
+
+#[test]
+fn rust_captured_predicate_keeps_scope_across_an_ordinary_extern_crate() {
+    let first = GUARDED_INVOCATION.replace(
+        "pub mod chosen;",
+        "pub mod chosen; pub use self::chosen::*;",
+    );
+    let next = GUARDED_INVOCATION.replace("chosen", "later");
+    let branch = format!("{first}{next}");
+    let plain = "extern crate alloc;";
+    let active = "#[cfg(feature = \"checked\")] extern crate alloc;";
+    let inactive = "#[cfg(feature = \"off\")] extern crate alloc;";
+    let unknown = "#[cfg(version(\"1.88\"))] extern crate alloc;";
+    let macro_import = "#[macro_use] extern crate alloc;";
+    let conditional_import = "#[cfg_attr(feature = \"checked\", macro_use)] extern crate alloc;";
+    for (label, parent_extern, child_extern, expected) in [
+        ("no extern", "", "", true),
+        ("parent extern", plain, "", true),
+        ("sibling extern", "", plain, true),
+        ("both externs", plain, plain, true),
+        ("selected parent extern", active, "", true),
+        ("unselected parent extern", inactive, "", true),
+        ("selected sibling extern", "", active, true),
+        ("unselected sibling extern", "", inactive, true),
+        ("unproved parent condition", unknown, "", false),
+        ("unproved sibling condition", "", unknown, false),
+        ("parent macro import", macro_import, "", false),
+        ("sibling macro import", "", macro_import, false),
+        ("conditional macro import", conditional_import, "", false),
+    ] {
+        let root = format!("{parent_extern} {GUARDED_MACRO} pub mod branch; pub mod direct;");
+        let chosen = format!("{child_extern} #[derive(Debug)] pub struct Marker;\n{GUARDED_CHILD}");
+        let publication = guarded_macro_publication(
+            &[
+                ("src/lib.rs", &root),
+                ("src/branch.rs", &branch),
+                ("src/branch/chosen.rs", &chosen),
+                ("src/branch/later.rs", GUARDED_CHILD),
+                ("src/direct.rs", "pub fn preserved() -> u8 { 2 }\n"),
+            ],
+            GUARDED_FEATURE,
+        );
+        assert_guarded_module(&publication, "src/branch/later.rs", label, expected);
+    }
+}
+
+#[test]
+fn rust_captured_predicate_checks_globs_in_the_selected_inline_module_profile() {
+    let root = format!("{GUARDED_MACRO} pub mod branch; pub mod direct;");
+    let first = GUARDED_INVOCATION.replace(
+        "pub mod chosen;",
+        "pub mod chosen; pub use self::chosen::*;",
+    );
+    let next = GUARDED_INVOCATION.replace("chosen", "later");
+    let branch = format!("{first}{next}");
+    let with_test = ["feature=\"checked\"", "test"];
+    for (label, header, flags, expected) in [
+        ("inactive test", "#[cfg(test)]", GUARDED_FEATURE, true),
+        ("active test", "#[cfg(test)]", &with_test[..], false),
+        (
+            "inactive feature",
+            "#[cfg(feature = \"off\")]",
+            GUARDED_FEATURE,
+            true,
+        ),
+        (
+            "active feature",
+            "#[cfg(feature = \"checked\")]",
+            GUARDED_FEATURE,
+            false,
+        ),
+        (
+            "unknown predicate",
+            "#[cfg(version(\"1.88\"))]",
+            GUARDED_FEATURE,
+            false,
+        ),
+        (
+            "unresolved attribute",
+            "#[cfg(test)] #[custom]",
+            GUARDED_FEATURE,
+            false,
+        ),
+        ("unguarded", "", GUARDED_FEATURE, false),
+    ] {
+        let chosen = format!(
+            "{header} mod nested {{ use super::*; macro_rules! local {{ () => {{}} }} }} #[derive(Debug)] pub struct Marker;\n{GUARDED_CHILD}"
+        );
+        let publication = guarded_macro_publication(
+            &[
+                ("src/lib.rs", &root),
+                ("src/branch.rs", &branch),
+                ("src/branch/chosen.rs", &chosen),
+                ("src/branch/later.rs", GUARDED_CHILD),
+                ("src/direct.rs", "pub fn preserved() -> u8 { 2 }\n"),
+            ],
+            flags,
+        );
+        assert_guarded_module(&publication, "src/branch/later.rs", label, expected);
+    }
+}
+
+#[test]
+fn rust_captured_predicate_keeps_active_inline_imports_in_their_own_scope() {
+    let root = format!("{GUARDED_MACRO} pub mod branch; pub mod direct;");
+    let first = GUARDED_INVOCATION.replace(
+        "pub mod chosen;",
+        "pub mod chosen; pub use self::chosen::*;",
+    );
+    let next = GUARDED_INVOCATION.replace("chosen", "later");
+    let branch = format!("{first}{next}");
+    for (label, nested, expected) in [
+        (
+            "ordinary inline scope",
+            "mod nested { use super::*; }",
+            true,
+        ),
+        (
+            "selected inline scope",
+            "#[cfg(feature = \"checked\")] mod nested { use super::*; }",
+            true,
+        ),
+        (
+            "ordinary tests",
+            "mod nested { use super::*; #[test] fn check() { assert!(true); } }",
+            true,
+        ),
+        (
+            "unknown enclosing cfg",
+            "#[cfg(version(\"1.88\"))] mod nested { use super::*; }",
+            false,
+        ),
+        (
+            "enclosing transformer",
+            "#[custom] mod nested { use super::*; }",
+            false,
+        ),
+        (
+            "outer wildcard",
+            "use crate::direct::*; mod nested { use super::*; }",
+            false,
+        ),
+        (
+            "macro import",
+            "#[macro_use] mod nested { use super::*; macro_rules! imported { () => {} } }",
+            false,
+        ),
+        (
+            "macro export",
+            "mod nested { use super::*; #[macro_export] macro_rules! exported { () => {} } }",
+            false,
+        ),
+        (
+            "opaque item macro",
+            "mod nested { use super::*; unknown! {} }",
+            false,
+        ),
+        (
+            "opaque attribute",
+            "mod nested { use super::*; #[custom] fn check() {} }",
+            false,
+        ),
+    ] {
+        let chosen = format!("{nested} #[derive(Debug)] pub struct Marker;\n{GUARDED_CHILD}");
+        let test_profile = ["feature=\"checked\"", "test"];
+        let publication = guarded_macro_publication(
+            &[
+                ("src/lib.rs", &root),
+                ("src/branch.rs", &branch),
+                ("src/branch/chosen.rs", &chosen),
+                ("src/branch/later.rs", GUARDED_CHILD),
+                ("src/direct.rs", "pub fn preserved() -> u8 { 2 }\n"),
+            ],
+            &test_profile,
+        );
+        assert_guarded_module(&publication, "src/branch/later.rs", label, expected);
+    }
+}
+
+#[test]
+fn rust_captured_predicate_keeps_scope_across_inert_cfg_attribute_lists() {
+    let first = GUARDED_INVOCATION.replace(
+        "pub mod chosen;",
+        "pub mod chosen; pub use self::chosen::*;",
+    );
+    let next = GUARDED_INVOCATION.replace("chosen", "later");
+    let branch = format!("{first}{next}");
+    let child = format!("#[derive(Debug)] pub struct Marker;\n{GUARDED_CHILD}");
+    for (label, attribute, expected) in [
+        (
+            "one control",
+            "#![cfg_attr(feature = \"checked\", allow(dead_code))]",
+            true,
+        ),
+        (
+            "active lint list",
+            "#![cfg_attr(feature = \"checked\", allow(dead_code, unused), warn(unused_imports),)]",
+            true,
+        ),
+        (
+            "inactive lint list",
+            "#![cfg_attr(feature = \"off\", allow(dead_code), warn(unused_imports))]",
+            true,
+        ),
+        (
+            "nested predicate and inert metadata",
+            "#![cfg_attr(all(feature = \"checked\", not(test)), doc(hidden), allow(dead_code),)]",
+            true,
+        ),
+        (
+            "macro-importing arm",
+            "#![cfg_attr(feature = \"checked\", allow(dead_code), macro_use)]",
+            false,
+        ),
+        (
+            "transforming arm",
+            "#![cfg_attr(feature = \"checked\", allow(dead_code), custom)]",
+            false,
+        ),
+        (
+            "conditional declaration arm",
+            "#![cfg_attr(feature = \"checked\", allow(dead_code), cfg(test))]",
+            false,
+        ),
+        (
+            "malformed separator",
+            "#![cfg_attr(feature = \"checked\", allow(dead_code),, warn(unused_imports))]",
+            false,
+        ),
+    ] {
+        let root = format!("{attribute}\n{GUARDED_MACRO} pub mod branch; pub mod direct;");
+        let publication = guarded_macro_publication(
+            &[
+                ("src/lib.rs", &root),
+                ("src/branch.rs", &branch),
+                ("src/branch/chosen.rs", &child),
+                ("src/branch/later.rs", GUARDED_CHILD),
+                ("src/direct.rs", "pub fn preserved() -> u8 { 2 }\n"),
+            ],
+            GUARDED_FEATURE,
+        );
+        assert_guarded_module(&publication, "src/branch/later.rs", label, expected);
+    }
+}
+
+#[test]
+fn rust_captured_predicate_keeps_scope_across_inactive_outer_globs() {
+    let root = format!("{GUARDED_MACRO} pub mod branch; pub mod direct;");
+    let next = GUARDED_INVOCATION.replace("chosen", "later");
+    for (label, import, expected) in [
+        ("no import", "", true),
+        (
+            "inactive import",
+            "#[cfg(not(feature = \"checked\"))] pub use self::fallback::*;",
+            true,
+        ),
+        (
+            "active import",
+            "#[cfg(feature = \"checked\")] pub use self::fallback::*;",
+            false,
+        ),
+        (
+            "unknown import",
+            "#[cfg(version(\"1.88\"))] pub use self::fallback::*;",
+            false,
+        ),
+        (
+            "unknown attribute",
+            "#[cfg(not(feature = \"checked\"))] #[custom] pub use self::fallback::*;",
+            false,
+        ),
+        ("unguarded import", "pub use self::fallback::*;", false),
+    ] {
+        let branch =
+            format!("{GUARDED_INVOCATION} {import} {next} mod fallback {{ pub fn marker() {{}} }}");
+        let publication = guarded_macro_publication(
+            &[
+                ("src/lib.rs", &root),
+                ("src/branch.rs", &branch),
+                ("src/branch/chosen.rs", GUARDED_CHILD),
+                ("src/branch/later.rs", GUARDED_CHILD),
+                ("src/direct.rs", "pub fn preserved() -> u8 { 2 }\n"),
+            ],
+            GUARDED_FEATURE,
+        );
+        assert_guarded_module(&publication, "src/branch/later.rs", label, expected);
+    }
+}
+
+#[test]
+fn rust_captured_predicate_keeps_scope_after_a_checked_ordinary_sibling_glob() {
+    let root = format!("{GUARDED_MACRO} pub mod branch; pub mod direct;");
+    let next = GUARDED_INVOCATION.replace("chosen", "later");
+    let forwarded = format!(
+        r#"{GUARDED_CHILD}
+        select! {{
+            #![feature = "checked"]
+            use crate::direct::preserved;
+            struct Marker;
+            impl Marker {{}}
+        }}"#
+    );
+    let conflict = format!(
+        "{GUARDED_CHILD} macro_rules! select {{ ($($rest:tt)*) => {{}} }} pub(crate) use select;"
+    );
+    let opaque = format!("{GUARDED_CHILD} unknown! {{}}");
+    let ambiguous = "pub mod chosen; pub mod chosen; pub use self::chosen::*;";
+    for (label, prefix, child, expected) in [
+        (
+            "direct positive",
+            "pub mod chosen; pub use self::chosen::*;",
+            GUARDED_CHILD,
+            true,
+        ),
+        (
+            "checked child invocation",
+            "pub mod chosen; pub use self::chosen::*;",
+            forwarded.as_str(),
+            true,
+        ),
+        (
+            "active selected declaration",
+            "#[cfg(feature=\"checked\")] pub mod chosen; pub use self::chosen::*;",
+            GUARDED_CHILD,
+            true,
+        ),
+        (
+            "inactive target",
+            "#[cfg(feature=\"off\")] pub mod chosen; pub use self::chosen::*;",
+            GUARDED_CHILD,
+            false,
+        ),
+        (
+            "uncertain target",
+            "#[cfg(version(\"1.88\"))] pub mod chosen; pub use self::chosen::*;",
+            GUARDED_CHILD,
+            false,
+        ),
+        (
+            "unqualified route",
+            "pub mod chosen; pub use chosen::*;",
+            GUARDED_CHILD,
+            false,
+        ),
+        (
+            "missing declaration",
+            "pub use self::chosen::*;",
+            GUARDED_CHILD,
+            false,
+        ),
+        (
+            "later declaration",
+            "pub use self::chosen::*; pub mod chosen;",
+            GUARDED_CHILD,
+            false,
+        ),
+        ("ambiguous declaration", ambiguous, GUARDED_CHILD, false),
+        (
+            "competing macro",
+            "pub mod chosen; pub use self::chosen::*;",
+            conflict.as_str(),
+            false,
+        ),
+        (
+            "opaque child macro",
+            "pub mod chosen; pub use self::chosen::*;",
+            opaque.as_str(),
+            false,
+        ),
+    ] {
+        let branch = format!("{prefix} {next}");
+        let publication = guarded_macro_publication(
+            &[
+                ("src/lib.rs", &root),
+                ("src/branch.rs", &branch),
+                ("src/branch/chosen.rs", child),
+                ("src/branch/later.rs", GUARDED_CHILD),
+                ("src/direct.rs", "pub fn preserved() -> u8 { 2 }\n"),
+            ],
+            GUARDED_FEATURE,
+        );
+        assert_guarded_module(&publication, "src/branch/later.rs", label, expected);
+    }
+}
+
+fn assert_guarded_module(
+    publication: &rift_protocol::index::PackagePublication,
+    path: &str,
+    control: &str,
+    expected: bool,
+) {
+    let call = "leaf()";
+    let call_start = u64::try_from(GUARDED_CHILD.find(call).expect("written invocation"))
+        .expect("source offset");
+    let call_end = call_start + u64::try_from(call.len()).expect("call length");
+    let unit = publication
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == path)
+        .expect("retained original module bytes");
+    assert_eq!(unit.source, GUARDED_CHILD);
+    assert!(unit.source_complete);
+    assert!(publication.declarations.iter().any(|row| {
+        row.symbol.as_str().ends_with("/direct#preserved") && row.unit.0.ends_with("/src/direct.rs")
+    }));
+    let module = path
+        .rsplit('/')
+        .next()
+        .and_then(|file| file.strip_suffix(".rs"))
+        .expect("module name");
+    let caller = format!("/{module}#used");
+    let target = format!("/{module}#leaf");
+    let used = publication.declarations.iter().any(|row| {
+        row.symbol.as_str().ends_with(&caller)
+            && row.unit == unit.unit
+            && row.source == "pub fn used() -> u8 { leaf() }"
+    });
+    assert_eq!(used, expected, "{control}");
+    let calls_leaf = publication.edges.iter().any(|edge| {
+        edge.kinds == [rift_protocol::read::EdgeKind::Calls]
+            && edge.from.as_str().ends_with(&caller)
+            && edge.to.as_str().ends_with(&target)
+            && edge.occurrence.as_ref().is_some_and(|site| {
+                site.unit == unit.unit
+                    && site.range.start == call_start
+                    && site.range.end == call_end
+            })
+    });
+    assert_eq!(calls_leaf, expected, "{control}");
+}
+
+fn guarded_macro_publication(
+    files: &[(&str, &str)],
+    flags: &[&str],
+) -> rift_protocol::index::PackagePublication {
+    const MANIFEST: &str =
+        "[package]\nname = 'crate-root'\nversion = '1.0.0'\n[features]\nchecked = []\nother = []\n";
+    let package = PackageIdentity {
+        manager: "cargo".to_owned(),
+        registry: "crates.io".to_owned(),
+        name: "crate-root".to_owned(),
+        version: "1.0.0".to_owned(),
+    };
+    let owner = package.namespace().expect("fixture package owner");
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency { package }),
+        SourceKind::Authored,
+    )
+    .expect("fixture source origin");
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, MANIFEST)];
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let paths = files
+        .iter()
+        .map(|(path, _)| ProjectPath::new(*path).expect("fixture path"))
+        .collect::<Vec<_>>();
+    let sources = paths
+        .iter()
+        .zip(files)
+        .map(|(path, (_, source))| PackageSource::new(path, source))
+        .collect::<Vec<_>>();
+    let input = ExactPackageInput::new(
+        &owner,
+        &language,
+        &origin,
+        &sources,
+        ExactPackageLimits::new(16, 16_384),
+    )
+    .expect("authored package")
+    .with_framework_context(&metadata, &[])
+    .expect("captured manifest");
+    let input = if flags.is_empty() {
+        input
+    } else {
+        input
+            .with_rust_configuration(&manifest, flags)
+            .expect("selected Cargo flags")
+    };
+    crate::PackageAnalyzer::analyze(input, 1)
+        .expect("published package")
+        .into_parts()
+        .0
+}
+
+/// The prepared namespace of one released crate, owned as [`selected_anchors`] owns it.
+fn prepared_package(selected: &[(&str, &str)]) -> super::super::PreparedModule {
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency {
+            package: PackageIdentity {
+                manager: "cargo".to_owned(),
+                registry: "crates.io".to_owned(),
+                name: "crate-root".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        }),
+        SourceKind::Authored,
+    )
+    .expect("actual owner origin");
+    let manifest = format!("{MANIFEST}[features]\noff=[]\n");
+    prepared_for_context(
+        &[("Cargo.toml", manifest.as_str())],
+        selected,
+        None,
+        false,
+        &crate_owner(),
+        &origin,
+        false,
+    )
+}
+
+fn export_pairs(prepared: &super::super::PreparedModule) -> Vec<(&str, &str)> {
+    prepared
+        .exports
+        .iter()
+        .map(|export| (export.identity.as_str(), export.target.as_str()))
+        .collect()
+}
+
+const PACKAGE_ROOT: &str = "rift://symbol/cargo/crate-root/rust/crate_root";
+
+#[test]
+fn a_module_two_integration_tests_declare_stays_outside_every_namespace_once() {
+    let prepared = prepared_package(&[
+        ("src/lib.rs", "pub fn library() {}"),
+        (
+            "tests/first.rs",
+            "mod common; fn first() { common::helper(); }",
+        ),
+        (
+            "tests/second.rs",
+            "mod common; fn second() { common::helper(); }",
+        ),
+        ("tests/common/mod.rs", "pub fn helper() {}"),
+    ]);
+    for path in ["tests/first.rs", "tests/second.rs", "tests/common/mod.rs"] {
+        assert!(prepared.outside_modules.contains(path), "{path}");
+    }
+    assert!(!prepared.outside_modules.contains("src/lib.rs"));
+}
+
+#[test]
+fn a_file_module_inside_nested_inline_modules_keeps_every_enclosing_name() {
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            (
+                "src/lib.rs",
+                "pub mod outer { pub mod inner { pub mod leaf; } }",
+            ),
+            ("src/outer/inner/leaf.rs", "pub fn reached() {}"),
+        ],
+        None,
+        false,
+    );
+    let identity = SymbolFqdn::parse(found["src/outer/inner/leaf.rs"]["reached"].as_str())
+        .expect("captured module identity");
+    assert_eq!(
+        identity.qualified_path(),
+        ["crate_root", "outer", "inner", "leaf", "reached"]
+    );
+}
+
+#[test]
+fn reexports_under_inactive_and_unknown_conditions_publish_no_alias() {
+    let prepared = prepared_package(&[(
+        "src/lib.rs",
+        "mod shapes { pub struct Circle; pub struct Square; pub struct Line; }\n\
+         #[cfg(feature = \"off\")] pub use shapes::Circle as Round;\n\
+         #[cfg(unknown)] pub use shapes::Line as Segment;\n\
+         pub use shapes::Square;\n",
+    )]);
+    assert_eq!(
+        export_pairs(&prepared),
+        [(
+            format!("{PACKAGE_ROOT}#Square").as_str(),
+            format!("{PACKAGE_ROOT}/shapes#Square").as_str()
+        )]
+    );
+    assert!(prepared.unresolved_exports);
+}
+
+#[test]
+fn a_macro_reexported_at_its_own_path_publishes_no_alias() {
+    let prepared = prepared_package(&[(
+        "src/lib.rs",
+        "macro_rules! helper { () => {} }\npub(crate) use helper;\n\
+         mod shapes { pub fn area() { struct Scratch; } }\npub use shapes::area;\n",
+    )]);
+    // The function-local `Scratch` has no module path, so it never stands for `area`.
+    assert_eq!(
+        export_pairs(&prepared),
+        [(
+            format!("{PACKAGE_ROOT}#area").as_str(),
+            format!("{PACKAGE_ROOT}/shapes#area").as_str()
+        )]
+    );
+}
+
+#[test]
+fn transparent_item_macros_accept_hidden_documentation_and_refuse_comment_prefixes() {
+    let body =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    for (definition, reached) in [
+        (format!("#[doc(hidden)]\n{body}"), true),
+        (
+            format!("#![cfg_attr(docsrs, feature(doc_cfg))]\n{body}"),
+            true,
+        ),
+        (
+            format!("/// Expands each item when the runtime is enabled.\n{body}"),
+            false,
+        ),
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                (
+                    "src/lib.rs",
+                    "#[macro_use] mod macros; cfg_rt! { pub mod runtime; }",
+                ),
+                ("src/macros.rs", definition.as_str()),
+                ("src/runtime.rs", "pub fn start() {}"),
+            ],
+            None,
+            false,
+        );
+        assert_eq!(
+            found.contains_key("src/runtime.rs"),
+            reached,
+            "{definition}"
+        );
+    }
+}

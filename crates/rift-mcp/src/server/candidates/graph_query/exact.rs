@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::{FacetsParams, ReadWarning, Symbol, SyntaxElement};
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
@@ -73,15 +73,15 @@ impl RiftMcp {
             return Ok(Ok(None));
         };
         let identity = SymbolFqdn::parse(id)?;
-        if identity.owner().is_local() {
+        if identity.namespace().is_local() {
             return Ok(Ok(None));
         }
         let configuration = resolved.published.configuration.global_configuration();
         let context = resolved.published.reads.dependency_context();
-        let release = match identity.owner() {
-            SymbolOwner::Package { manager, .. } => crate::global::workspace_release(
+        let release = match identity.namespace() {
+            SymbolNamespace::Package { manager, .. } => crate::global::workspace_release(
                 context,
-                &identity.owner(),
+                &identity.namespace(),
                 configuration.registries.for_manager(&manager).as_ref(),
             ),
             owner => selected_release(context, &owner),
@@ -233,9 +233,9 @@ pub(super) fn exact_request(id: &SymbolFqdn, revision: &Revision) -> ExactSymbol
 
 pub(super) fn selected_release(
     context: &rift_dependency::DependencyContext,
-    owner: &rift_protocol::identity::SymbolAddressOwner,
+    owner: &rift_protocol::identity::SymbolAddressNamespace,
 ) -> Option<Revision> {
-    let SymbolOwner::Runtime { runtime } = owner else {
+    let SymbolNamespace::Runtime { runtime } = owner else {
         return crate::global::workspace_release(context, owner, None);
     };
     let versions: BTreeSet<_> = context
@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn runtime_owner_reads_only_an_exact_standard_library_version() {
-        let runtime = SymbolOwner::Runtime {
+        let runtime = SymbolNamespace::Runtime {
             runtime: "cpython".to_owned(),
         };
         let mut context = DependencyContext::default();
@@ -288,7 +288,7 @@ mod tests {
         });
         let release = selected_release(&context, &runtime).expect("exact CPython pin");
         assert_eq!(release.to_string(), "rift://revision/stdlib/cpython@3.12.9");
-        let rust = SymbolOwner::Runtime {
+        let rust = SymbolNamespace::Runtime {
             runtime: "rust".to_owned(),
         };
         assert_eq!(
@@ -300,7 +300,7 @@ mod tests {
         assert!(
             selected_release(
                 &context,
-                &SymbolOwner::Runtime {
+                &SymbolNamespace::Runtime {
                     runtime: "node".to_owned()
                 }
             )
@@ -309,7 +309,7 @@ mod tests {
         assert!(
             selected_release(
                 &context,
-                &SymbolOwner::Runtime {
+                &SymbolNamespace::Runtime {
                     runtime: "python".to_owned()
                 }
             )

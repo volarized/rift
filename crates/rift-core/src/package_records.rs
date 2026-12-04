@@ -12,9 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::{RiftError, errors};
 use rift_protocol::canonical::canonical_json;
-use rift_protocol::identity::{SymbolOwner, parse_source_unit_identity, released_source_identity};
+use rift_protocol::identity::{
+    SymbolNamespace, parse_source_unit_identity, released_source_identity,
+};
 use rift_protocol::index::{
-    OwnerSymbolPath, PACKAGE_DOCUMENTS_CEILING, PACKAGE_PUBLICATION_FORMAT_REVISION,
+    NamespaceSymbolPath, PACKAGE_DOCUMENTS_CEILING, PACKAGE_PUBLICATION_FORMAT_REVISION,
     PACKAGE_SOURCE_BYTES_CEILING, PACKAGE_SYMBOLS_CEILING, PACKAGE_UNITS_CEILING,
     PackageDeclarationRecord, PackageDocument, PackageDocumentKind, PackageDocumentRecord,
     PackageEdgeRecord, PackageObjectRecord, PackageOccurrence, PackageOccurrenceRecord,
@@ -68,7 +70,7 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
     {
         return Err(invalid("publication edges are out of their stored order"));
     }
-    let context = Context::new(&publication.owner, &publication.revision)?;
+    let context = Context::new(&publication.namespace, &publication.revision)?;
     let mut blocks = UnitBlocks::new(publication, &context)?;
     for declaration in &publication.declarations {
         blocks.declaration(declaration, &context)?;
@@ -106,7 +108,7 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
             format_revision: PACKAGE_PUBLICATION_FORMAT_REVISION,
             identity_format: publication.identity_format,
             analyzer_revision: publication.analyzer_revision.clone(),
-            owner: publication.owner.clone(),
+            namespace: publication.namespace.clone(),
             revision: publication.revision.clone(),
             source_digest: publication.source_digest.clone(),
             artifact: publication.artifact.clone(),
@@ -151,7 +153,7 @@ pub fn decode_package_publication(bytes: &[u8]) -> Result<PackagePublication, Ri
         return Err(invalid("publication record format revision differs"));
     }
     validate_counts(&header.counts)?;
-    let context = Context::new(&header.owner, &header.revision)?;
+    let context = Context::new(&header.namespace, &header.revision)?;
     let lists: ListsInput<'_> =
         serde_json::from_str(records.get()).map_err(|error| json_error(&error))?;
     if count(lists.units.len()) != header.counts.units
@@ -175,7 +177,7 @@ pub fn decode_package_publication(bytes: &[u8]) -> Result<PackagePublication, Ri
     }
     let mut units = BTreeSet::new();
     for raw in lists.units {
-        restored.unit(decode(raw)?, &header.owner, &context, &mut units)?;
+        restored.unit(decode(raw)?, &header.namespace, &context, &mut units)?;
     }
     if restored.counts() != header.counts || restored.source_bytes != header.source_bytes {
         return Err(invalid("publication record counts differ"));
@@ -263,7 +265,7 @@ struct Context {
 }
 
 impl Context {
-    fn new(owner: &SymbolOwner, revision: &Revision) -> Result<Self, RiftError> {
+    fn new(owner: &SymbolNamespace, revision: &Revision) -> Result<Self, RiftError> {
         if !revision.answers_for(owner) {
             return Err(invalid("publication revision belongs to another owner"));
         }
@@ -272,7 +274,7 @@ impl Context {
             .ok_or_else(|| invalid("publication does not name a release"))?
             .to_owned();
         let (location, package, runtime) = match owner {
-            SymbolOwner::Package {
+            SymbolNamespace::Package {
                 manager,
                 registry,
                 name,
@@ -286,7 +288,7 @@ impl Context {
                 }),
                 None,
             ),
-            SymbolOwner::Runtime { runtime } => (
+            SymbolNamespace::Runtime { runtime } => (
                 SourceLocationKind::Stdlib,
                 None,
                 Some(RuntimeIdentity {
@@ -307,14 +309,14 @@ impl Context {
         })
     }
 
-    fn owner_path(&self, id: &SymbolFqdn) -> Option<OwnerSymbolPath> {
+    fn namespace_path(&self, id: &SymbolFqdn) -> Option<NamespaceSymbolPath> {
         let path = id.as_str().strip_prefix(&self.prefix)?;
-        OwnerSymbolPath::new(path.to_owned()).ok()
+        NamespaceSymbolPath::new(path.to_owned()).ok()
     }
 
     fn record_symbol(&self, id: &SymbolFqdn) -> RecordSymbol {
-        self.owner_path(id)
-            .map_or_else(|| RecordSymbol::Full(id.clone()), RecordSymbol::Owner)
+        self.namespace_path(id)
+            .map_or_else(|| RecordSymbol::Full(id.clone()), RecordSymbol::Namespace)
     }
 
     fn unit_symbol(&self, id: &SymbolFqdn, base: Option<&SymbolFqdn>) -> UnitRecordSymbol {
@@ -325,18 +327,18 @@ impl Context {
             return UnitRecordSymbol::Unit(suffix);
         }
         match self.record_symbol(id) {
-            RecordSymbol::Owner(path) => UnitRecordSymbol::Owner(path),
+            RecordSymbol::Namespace(path) => UnitRecordSymbol::Namespace(path),
             RecordSymbol::Full(id) => UnitRecordSymbol::Full(id),
         }
     }
 
-    fn owned(&self, path: &OwnerSymbolPath) -> Result<SymbolFqdn, RiftError> {
+    fn owned(&self, path: &NamespaceSymbolPath) -> Result<SymbolFqdn, RiftError> {
         SymbolFqdn::parse(&format!("{}{}", self.prefix, path.as_str()))
     }
 
     fn symbol(&self, symbol: &RecordSymbol) -> Result<SymbolFqdn, RiftError> {
         match symbol {
-            RecordSymbol::Owner(path) => self.owned(path),
+            RecordSymbol::Namespace(path) => self.owned(path),
             RecordSymbol::Full(id) => Ok(id.clone()),
         }
     }
@@ -351,7 +353,7 @@ impl Context {
                 let base = base.ok_or_else(|| invalid("unit-relative symbol has no base"))?;
                 SymbolFqdn::parse(&format!("{}{}", base.as_str(), suffix.as_str()))
             }
-            UnitRecordSymbol::Owner(path) => self.owned(path),
+            UnitRecordSymbol::Namespace(path) => self.owned(path),
             UnitRecordSymbol::Full(id) => Ok(id.clone()),
         }
     }
@@ -427,7 +429,7 @@ impl UnitBlocks {
                 source_complete,
                 digest: _,
             } = unit;
-            let derived = released_source_identity(&publication.owner, &path.0)
+            let derived = released_source_identity(&publication.namespace, &path.0)
                 .is_ok_and(|derived| derived == id.0);
             if !derived {
                 validate_unit_path(&id.0, &path.0)?;
@@ -449,7 +451,7 @@ impl UnitBlocks {
                 content_digest: content_digest.clone(),
                 source: source.clone(),
                 source_complete: *source_complete,
-                base: base.as_ref().and_then(|base| context.owner_path(base)),
+                base: base.as_ref().and_then(|base| context.namespace_path(base)),
                 origin: origin.clone(),
                 declarations: Vec::new(),
                 edges: Vec::new(),
@@ -549,7 +551,7 @@ impl UnitBlocks {
             kind,
             unit,
             language,
-            owner,
+            namespace: owner,
             content_digest,
             name,
             qualified_name,
@@ -577,7 +579,7 @@ impl UnitBlocks {
             identity,
             kind: *kind,
             language: language.clone(),
-            owner: owner.clone(),
+            namespace: owner.clone(),
             content_digest: content_digest.clone(),
             name: name.clone(),
             qualified_name: qualified_name.clone(),
@@ -620,7 +622,7 @@ fn unit_bases<'publication>(
         if declaration.range.start != 0
             || usize::try_from(declaration.range.end).ok().as_ref() != complete.get(unit)
             || !modules.contains(&declaration.symbol)
-            || context.owner_path(&declaration.symbol).is_none()
+            || context.namespace_path(&declaration.symbol).is_none()
         {
             continue;
         }
@@ -825,7 +827,7 @@ impl Restored {
     fn unit(
         &mut self,
         record: PackageUnitRecord,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         context: &Context,
         units: &mut BTreeSet<String>,
     ) -> Result<(), RiftError> {
@@ -924,7 +926,7 @@ impl Restored {
             format_revision,
             identity_format,
             analyzer_revision,
-            owner,
+            namespace: owner,
             revision,
             source_digest,
             artifact,
@@ -965,7 +967,7 @@ impl Restored {
             format_revision,
             identity_format,
             analyzer_revision,
-            owner,
+            namespace: owner,
             revision,
             source_digest,
             units: self.units,
@@ -1038,7 +1040,7 @@ fn document(
         identity,
         kind,
         language,
-        owner,
+        namespace: owner,
         content_digest,
         name,
         qualified_name,
@@ -1084,7 +1086,7 @@ fn document(
         kind,
         unit: unit.clone(),
         language,
-        owner,
+        namespace: owner,
         content_digest,
         name,
         qualified_name,

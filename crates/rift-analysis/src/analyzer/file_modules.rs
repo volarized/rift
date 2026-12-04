@@ -7,7 +7,7 @@ use rift_core::{SourceKind, SourceUnitId as CoreSourceUnitId};
 use crate::{Edge, WorkspaceSemantics};
 use rift_error::RiftError;
 use rift_protocol::{
-    identity::{SymbolFqdn, SymbolOwner},
+    identity::{SymbolFqdn, SymbolNamespace},
     index::{PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageSourceUnit, PackageSymbol},
     read::{Digest, EdgeKind, SymbolKind, TextRange},
 };
@@ -16,7 +16,7 @@ use rift_provider::AssembledSymbol;
 use super::{
     AnalyzedFile, ExactPackageInput, ExactPackageLimits, Records, bound, digest_of,
     file_module_declarations_retained, javascript_module_source,
-    namespace::typescript::JavaScriptModulePaths, truncation, wire_path, wire_unit,
+    module::typescript::JavaScriptModulePaths, truncation, wire_path, wire_unit,
 };
 
 impl Records {
@@ -26,14 +26,14 @@ impl Records {
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
     ) -> Result<(), RiftError> {
-        let owner = input.owner();
+        let owner = input.namespace();
         let limits = input.limits();
-        let namespace = input.namespace_input();
-        let authored = super::namespace::typescript::checked_javascript_module_paths(&namespace);
+        let namespace = input.module_placement_input();
+        let authored = super::module::typescript::checked_javascript_module_paths(&namespace);
         let supplemental =
             self.retain_ecmascript_modules(owner, analyzed, semantics, limits, &authored)?;
         self.retain_javascript_callback_argument_properties(owner, analyzed, limits)?;
-        if matches!(owner, SymbolOwner::Package { manager, .. } if manager == "npm") {
+        if matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             let candidates = self.checked_local_export_module_candidates(analyzed, semantics);
             self.retain_file_module_candidates(owner, &candidates, limits.declarations_max())?;
             self.retain_incomplete_local_export_references(semantics, limits.edges_max());
@@ -44,7 +44,7 @@ impl Records {
         self.retain_commonjs_argument_imports(semantics, limits.edges_max());
         self.retain_checked_inline_import_modules(semantics, limits.edges_max());
         let checked_callback_modules =
-            if super::namespace::typescript::checked_commonjs_package(&namespace) {
+            if super::module::typescript::checked_commonjs_package(&namespace) {
                 self.retain_checked_commonjs_modules(owner, analyzed, semantics, limits)?
             } else {
                 BTreeSet::new()
@@ -73,7 +73,7 @@ impl Records {
 
     fn retain_supplemental_ecmascript_modules(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
         limits: ExactPackageLimits,
@@ -126,7 +126,7 @@ impl Records {
 
     fn retain_checked_commonjs_modules(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
         limits: ExactPackageLimits,
@@ -245,13 +245,13 @@ impl Records {
 
     pub(super) fn retain_ecmascript_modules<'file>(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &'file [AnalyzedFile],
         semantics: &WorkspaceSemantics,
         limits: ExactPackageLimits,
         authored: &JavaScriptModulePaths<'_>,
     ) -> Result<FileModuleCandidates<'file>, RiftError> {
-        if matches!(owner, SymbolOwner::Package { manager, .. } if manager == "npm") {
+        if matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             let supplemental = self.retain_ecmascript_file_modules(
                 owner,
                 analyzed,
@@ -298,12 +298,12 @@ impl Records {
 
     pub(super) fn retain_checked_declaration_specifiers(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
         limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
-        if !matches!(owner, SymbolOwner::Package { manager, .. } if manager == "npm") {
+        if !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             return Ok(());
         }
         let candidates = self.checked_declaration_source_candidates(analyzed);
@@ -652,7 +652,7 @@ impl Records {
     /// Admits whole-file declarations after the earlier publication rows.
     fn retain_ecmascript_file_modules<'file>(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &'file [AnalyzedFile],
         semantics: &WorkspaceSemantics,
         declaration_limit: usize,
@@ -669,7 +669,7 @@ impl Records {
 
     fn retain_file_module_candidates(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         modules: &FileModuleCandidates<'_>,
         declaration_limit: usize,
     ) -> Result<(), RiftError> {
@@ -701,7 +701,7 @@ impl Records {
             }
             let name = module.path().specifier();
             let language = file.file.syntax().language();
-            if !module.matches_owner(owner)
+            if !module.matches_namespace(owner)
                 || module.language() != *language
                 || declared.contains(module)
             {
@@ -784,11 +784,11 @@ impl Records {
 type FileModuleCandidates<'file> = BTreeMap<&'file SymbolFqdn, Option<(&'file AnalyzedFile, bool)>>;
 
 fn commonjs_expression_entries<'file>(
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
     analyzed: &'file [AnalyzedFile],
     units: &[PackageSourceUnit],
 ) -> FileModuleCandidates<'file> {
-    let SymbolOwner::Package { manager, name, .. } = owner else {
+    let SymbolNamespace::Package { manager, name, .. } = owner else {
         return BTreeMap::new();
     };
     if manager != "npm" {
@@ -811,7 +811,7 @@ fn commonjs_expression_entries<'file>(
             && matches!(path.rsplit_once('.'), Some((_, "js")))
             && syntax.declaration_syntax_complete()
             && complete.contains(file.placement.unit().to_string().as_str())
-            && module.matches_owner(owner)
+            && module.matches_namespace(owner)
             && module.path().declarations().is_empty()
             && module.path().specifier() == *name
             && syntax.static_facts().is_some_and(|facts| {
@@ -833,7 +833,7 @@ struct CheckedRelativeRequire<'edge> {
 
 /// Admits a complete secondary script through its checked load of a retained module.
 fn checked_relative_require_sources<'file, 'edge>(
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
     analyzed: &'file [AnalyzedFile],
     units: &[PackageSourceUnit],
     semantics: &'edge WorkspaceSemantics,
@@ -842,7 +842,7 @@ fn checked_relative_require_sources<'file, 'edge>(
     FileModuleCandidates<'file>,
     Vec<CheckedRelativeRequire<'edge>>,
 ) {
-    let SymbolOwner::Package { name, .. } = owner else {
+    let SymbolNamespace::Package { name, .. } = owner else {
         return (BTreeMap::new(), Vec::new());
     };
     let complete = units
@@ -867,7 +867,7 @@ fn checked_relative_require_sources<'file, 'edge>(
             && syntax.declaration_syntax_complete()
             && (existing.is_none() || source_complete)
             && complete.contains(physical.as_str())
-            && module.matches_owner(owner)
+            && module.matches_namespace(owner)
             && module.path().declarations().is_empty()
             && module.path().specifier() == format!("{name}/{path}");
         let mut loads = BTreeMap::<_, Option<&Edge>>::new();
@@ -948,7 +948,7 @@ fn written_relative_require_ranges(file: &AnalyzedFile) -> BTreeSet<(u64, u64)> 
 }
 
 fn file_module_candidates<'file>(
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
     analyzed: &'file [AnalyzedFile],
     units: &[PackageSourceUnit],
     semantics: &WorkspaceSemantics,

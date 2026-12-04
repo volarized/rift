@@ -1,5 +1,6 @@
 use super::{
-    Registry, SYMBOL_FQDN_BYTES_MAX, SymbolFqdn, SymbolOwner, SymbolPath, source_unit_is_project,
+    Registry, SYMBOL_FQDN_BYTES_MAX, SymbolFqdn, SymbolNamespace, SymbolPath,
+    source_unit_is_project,
 };
 use crate::read::Language;
 
@@ -98,7 +99,7 @@ fn test_source_unit_boundary_keeps_resolvers_paths_and_released_owners_distinct(
             "{value}"
         );
     }
-    let custom = SymbolOwner::Package {
+    let custom = SymbolNamespace::Package {
         manager: "custom".into(),
         registry: "registry.example".into(),
         name: "demo".into(),
@@ -283,20 +284,25 @@ fn test_typed_symbol_fqdn_conversion_preserves_wire_and_rejects_incomplete_owner
     );
     assert_eq!(wire.into_string(), identity.as_str().to_owned());
     for (registry, name) in [(":", "demo"), ("npmjs.org", "@scope")] {
-        let owner = SymbolOwner::Package {
+        let owner = SymbolNamespace::Package {
             manager: "npm".into(),
             registry: registry.into(),
             name: name.into(),
         };
         assert!(
-            SymbolFqdn::new(owner, &language(), &SymbolPath::module(vec!["demo".into()])).is_err()
+            SymbolFqdn::new(
+                owner,
+                &language(),
+                &SymbolPath::from_module(vec!["demo".into()])
+            )
+            .is_err()
         );
     }
 }
 
 #[test]
 fn test_released_source_full_encoded_bound() {
-    let owner = SymbolOwner::Package {
+    let owner = SymbolNamespace::Package {
         manager: "npm".to_owned(),
         registry: "registry.example".to_owned(),
         name: "example".to_owned(),
@@ -344,24 +350,24 @@ fn test_canonical_owners_round_trip_without_losing_hierarchy() {
 fn scoped_package_symbol_binds_distinct_registries() {
     let address = "rift://symbol/npm/@scope/parser/typescript/@scope/parser/sub#default";
     let symbol = SymbolFqdn::parse(address).expect("scoped package symbol");
-    assert_eq!(symbol.path().namespace(), ["@scope", "parser", "sub"]);
+    assert_eq!(symbol.path().module(), ["@scope", "parser", "sub"]);
     assert_eq!(symbol.path().declarations(), ["default"]);
     assert_eq!(symbol.language().name, "typescript");
-    assert!(symbol.owner().with_registry(None).is_err());
+    assert!(symbol.namespace().with_registry(None).is_err());
 
     let registry = Registry::parse("npmjs.org").expect("public registry");
     let public = symbol
-        .owner()
+        .namespace()
         .with_registry(Some(&registry))
         .expect("public owner");
     let registry = Registry::parse("registry.example/npm").expect("registry endpoint");
     let other = symbol
-        .owner()
+        .namespace()
         .with_registry(Some(&registry))
         .expect("other owner");
     assert_ne!(public, other);
     for owner in [public, other.clone()] {
-        assert!(symbol.matches_owner(&owner));
+        assert!(symbol.matches_namespace(&owner));
         let constructed =
             SymbolFqdn::new(owner, &symbol.language(), &symbol.path()).expect("canonical symbol");
         assert_eq!(constructed.as_str().to_owned(), address);
@@ -430,7 +436,7 @@ fn test_package_owner_requires_registry_and_runtime_has_no_registry() {
     let json = serde_json::json!({"manager":"cargo", "registry":"crates.io", "name":"demo", "version":"1.0.0"});
     let package: PackageIdentity = serde_json::from_value(json.clone()).expect("package");
     assert!(
-        matches!(package.owner().expect("owner"), SymbolOwner::Package { registry, .. } if registry == "crates.io")
+        matches!(package.namespace().expect("namespace"), SymbolNamespace::Package { registry, .. } if registry == "crates.io")
     );
     assert_eq!(
         package.release().expect("release").to_string(),
@@ -444,8 +450,8 @@ fn test_package_owner_requires_registry_and_runtime_has_no_registry() {
         version: "3.12.9".into(),
     };
     assert!(matches!(
-        runtime.owner().expect("runtime"),
-        SymbolOwner::Runtime { .. }
+        runtime.namespace().expect("runtime"),
+        SymbolNamespace::Runtime { .. }
     ));
     assert_eq!(
         runtime.release().expect("release").to_string(),
@@ -455,7 +461,7 @@ fn test_package_owner_requires_registry_and_runtime_has_no_registry() {
         runtime: "cpython".into(),
         version: "3.12".into(),
     };
-    assert!(partial.owner().is_err());
+    assert!(partial.namespace().is_err());
     for registry in [
         "",
         "https://crates.io",
@@ -477,7 +483,7 @@ fn test_full_endpoint_width_obeys_final_encoded_identity_bound() {
         "registry.example/{}",
         "x".repeat(4096 - "registry.example/".len())
     );
-    let owner = SymbolOwner::Package {
+    let owner = SymbolNamespace::Package {
         manager: "cargo".into(),
         registry,
         name: "demo".into(),
@@ -486,7 +492,7 @@ fn test_full_endpoint_width_obeys_final_encoded_identity_bound() {
     let base = SymbolFqdn::new(
         owner.clone(),
         &language(),
-        &SymbolPath::module(vec!["demo".into()]),
+        &SymbolPath::from_module(vec!["demo".into()]),
     )
     .expect("short path");
     assert_eq!(
@@ -497,7 +503,7 @@ fn test_full_endpoint_width_obeys_final_encoded_identity_bound() {
     let at = SymbolFqdn::new(
         owner.clone(),
         &language(),
-        &SymbolPath::module(vec![format!("demo{}", "x".repeat(remaining))]),
+        &SymbolPath::from_module(vec![format!("demo{}", "x".repeat(remaining))]),
     )
     .expect("final width");
     assert_eq!(at.as_str().to_owned().len(), super::SYMBOL_FQDN_BYTES_MAX);
@@ -505,7 +511,7 @@ fn test_full_endpoint_width_obeys_final_encoded_identity_bound() {
         SymbolFqdn::new(
             owner,
             &language(),
-            &SymbolPath::module(vec![format!("demo{}", "x".repeat(remaining + 1))]),
+            &SymbolPath::from_module(vec![format!("demo{}", "x".repeat(remaining + 1))]),
         )
         .is_err()
     );
@@ -514,7 +520,7 @@ fn test_full_endpoint_width_obeys_final_encoded_identity_bound() {
 #[test]
 fn test_component_escaping_preserves_data_and_rejects_alternate_spellings() {
     let identity = SymbolFqdn::new(
-        SymbolOwner::Local,
+        SymbolNamespace::Local,
         &language(),
         &SymbolPath::declaration(vec!["app".into()], vec!["café/part%~2#1".into()]),
     )
@@ -555,7 +561,7 @@ fn test_component_escaping_preserves_data_and_rejects_alternate_spellings() {
 #[test]
 fn test_occurrence_suffixes_are_refused_as_noncanonical_names() {
     let literal = SymbolFqdn::new(
-        SymbolOwner::Local,
+        SymbolNamespace::Local,
         &language(),
         &SymbolPath::declaration(vec!["app".into()], vec!["anonymous~2".into()]),
     )
@@ -643,9 +649,9 @@ fn test_length_bound_applies_before_decode_and_after_encoding() {
     );
     assert_eq!(
         SymbolFqdn::new(
-            SymbolOwner::Local,
+            SymbolNamespace::Local,
             &language(),
-            &SymbolPath::module(vec!["é".repeat(SYMBOL_FQDN_BYTES_MAX / 3)]),
+            &SymbolPath::from_module(vec!["é".repeat(SYMBOL_FQDN_BYTES_MAX / 3)]),
         )
         .err()
         .map(|error| error_violation(&error)),
@@ -653,9 +659,9 @@ fn test_length_bound_applies_before_decode_and_after_encoding() {
     );
     assert_eq!(
         SymbolFqdn::new(
-            SymbolOwner::Local,
+            SymbolNamespace::Local,
             &language(),
-            &SymbolPath::module(vec!["a".into(); SYMBOL_FQDN_BYTES_MAX + 1]),
+            &SymbolPath::from_module(vec!["a".into(); SYMBOL_FQDN_BYTES_MAX + 1]),
         )
         .err()
         .map(|error| error_violation(&error)),
@@ -694,11 +700,11 @@ fn test_construction_and_registration_use_same_acceptance() {
         assert!(!super::valid_registration_name(name));
     }
     let named = SymbolFqdn::new(
-        SymbolOwner::NamedLocal {
+        SymbolNamespace::NamedLocal {
             name: "service".into(),
         },
         &language(),
-        &SymbolPath::module(vec!["app".into()]),
+        &SymbolPath::from_module(vec!["app".into()]),
     )
     .expect("named identity");
     assert_eq!(
@@ -707,9 +713,9 @@ fn test_construction_and_registration_use_same_acceptance() {
     );
     assert_eq!(
         SymbolFqdn::new(
-            SymbolOwner::Local,
+            SymbolNamespace::Local,
             &language(),
-            &SymbolPath::module(Vec::new())
+            &SymbolPath::from_module(Vec::new())
         )
         .err()
         .map(|error| error_violation(&error)),
@@ -721,9 +727,9 @@ fn test_construction_and_registration_use_same_acceptance() {
     };
     assert_eq!(
         SymbolFqdn::new(
-            SymbolOwner::Local,
+            SymbolNamespace::Local,
             &malformed_language,
-            &SymbolPath::module(vec!["Name".into()]),
+            &SymbolPath::from_module(vec!["Name".into()]),
         )
         .err()
         .map(|error| error_violation(&error)),

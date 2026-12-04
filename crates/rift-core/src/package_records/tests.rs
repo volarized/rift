@@ -38,7 +38,7 @@ fn publication() -> PackagePublication {
     let mut publication = serde_json::from_value(json!({
         "format_revision": PACKAGE_PUBLICATION_FORMAT_REVISION,
         "identity_format": rift_protocol::identity::SYMBOL_FQDN_FORMAT_REVISION,
-        "analyzer_revision": "00000000", "owner": owner, "source_digest": "00000000",
+        "analyzer_revision": "00000000", "namespace": owner, "source_digest": "00000000",
         "revision": "rift://revision/pypi/pypi.org/demo@1.0.0",
         "units": [{
             "unit": UNIT, "path": "demo/__init__.py", "language": "python",
@@ -67,7 +67,7 @@ fn publication() -> PackagePublication {
         }],
         "documents": [{
             "identity": UNIT, "kind": "file", "unit": UNIT, "language": "python",
-            "owner": owner, "content_digest": "00000000", "name": "__init__.py",
+            "namespace": owner, "content_digest": "00000000", "name": "__init__.py",
             "file_content": SOURCE, "digest": "00000000"
         }],
         "documentation": {
@@ -408,7 +408,7 @@ fn package_records_refuse_rows_their_unit_cannot_restore() {
 fn package_records_keep_unit_bytes_across_release_only_changes() {
     let original = publication();
     let mut next = original.clone();
-    next.revision = rift_protocol::revision::Revision::release(&next.owner, "2.0.0")
+    next.revision = rift_protocol::revision::Revision::release(&next.namespace, "2.0.0")
         .expect("next package release");
     for origin in next
         .declarations
@@ -457,6 +457,21 @@ fn package_records_conform_to_the_publication_schema() {
         let mut bad = frame.clone();
         *bad.pointer_mut(path).expect(path) = value;
         assert!(!validator.is_valid(&bad), "{path}");
+    }
+    for path in ["/header", "/records/units/0/documents/0"] {
+        let mut bad = frame.clone();
+        let record = bad
+            .pointer_mut(path)
+            .and_then(Value::as_object_mut)
+            .expect(path);
+        let namespace = record.remove("namespace").expect("current namespace field");
+        record.insert("owner".to_owned(), namespace);
+        assert!(!validator.is_valid(&bad), "{path}");
+        let bytes = rift_protocol::canonical::canonical_json(&bad).expect("encode obsolete field");
+        assert!(
+            decode_package_publication(bytes.as_bytes()).is_err(),
+            "{path}"
+        );
     }
 }
 

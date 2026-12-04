@@ -15,7 +15,7 @@ pub(crate) const CANDIDATE_BYTES_MAX: usize = 16 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SavedCandidateBackend {
-    pub(crate) owner: Option<rift_protocol::identity::SymbolOwner>,
+    pub(crate) namespace: Option<rift_protocol::identity::SymbolNamespace>,
     pub(crate) backend: String,
     pub(crate) root: String,
     pub(crate) view: CapturedView,
@@ -24,7 +24,7 @@ pub(crate) struct SavedCandidateBackend {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchCandidatePool {
-    pub(crate) owner: Option<rift_protocol::identity::SymbolOwner>,
+    pub(crate) namespace: Option<rift_protocol::identity::SymbolNamespace>,
     pub(crate) backend: String,
     pub(crate) root: String,
     pub(crate) view: CapturedView,
@@ -70,7 +70,7 @@ pub(crate) fn package_candidate_pool(
     };
     Ok(Some(SearchCandidatePool {
         backend: "global".to_owned(),
-        owner: None,
+        namespace: None,
         root,
         view,
         revision: None,
@@ -218,7 +218,8 @@ mod tests {
         .expect("physical captured hit");
         SearchCandidatePool {
             backend: backend.to_owned(),
-            owner: (backend != "global").then_some(rift_protocol::identity::SymbolOwner::Local),
+            namespace: (backend != "global")
+                .then_some(rift_protocol::identity::SymbolNamespace::Local),
             root: format!("/workspace/{backend}"),
             view: CapturedView {
                 id: CapturedViewId::parse(&if backend == "local" { "1" } else { "2" }.repeat(64))
@@ -247,7 +248,7 @@ mod tests {
         let params: SearchParams =
             serde_json::from_value(serde_json::json!({"query":"beacon"})).expect("query");
         let id = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolOwner::Local,
+            rift_protocol::identity::SymbolNamespace::Local,
             &serde_json::from_value(serde_json::json!("rust")).expect("language"),
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".into()],

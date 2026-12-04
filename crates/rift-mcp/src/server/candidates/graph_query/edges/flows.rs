@@ -188,7 +188,7 @@ impl<'request> FlowAcquisition<'request> {
         }
         let mut neighbors = Vec::new();
         for symbol in reached {
-            let continuation = if symbol.owner().is_local() {
+            let continuation = if symbol.namespace().is_local() {
                 FlowContinuation::Traverse
             } else {
                 FlowContinuation::Terminal
@@ -293,7 +293,7 @@ pub(in super::super) fn stored_flows(
         }
         let mut neighbors = Vec::with_capacity(reached.len());
         for symbol in reached {
-            let continuation = if symbol.owner().is_local() {
+            let continuation = if symbol.namespace().is_local() {
                 FlowContinuation::Traverse
             } else {
                 FlowContinuation::Terminal

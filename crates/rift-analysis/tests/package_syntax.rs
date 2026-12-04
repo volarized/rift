@@ -42,7 +42,7 @@ fn analyze_with_library(
         name: "beacon".to_owned(),
         version: version.to_owned(),
     };
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let language = shipped.language();
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
@@ -550,7 +550,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
         assert!(
             rift_protocol::identity::SymbolFqdn::parse(symbol.symbol.as_str())
                 .expect("canonical declaration")
-                .matches_owner(&reused.publication().owner),
+                .matches_namespace(&reused.publication().namespace),
             "{}",
             symbol.symbol.as_str().to_owned()
         );

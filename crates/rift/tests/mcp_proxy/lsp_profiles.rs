@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::workspace_client::query;
-use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::mcp_symbol::SymbolResult;
 use rift_protocol::query::{QueryLanguage, QueryParams};
 use serde_json::{Value, json};
@@ -257,8 +257,8 @@ async fn caller_read(
         "{syntax_elements}"
     );
     assert_eq!(
-        SymbolFqdn::parse(query::iri(&rows[0], "symbol")?)?.owner(),
-        SymbolFqdn::parse(hit.id.as_str())?.owner(),
+        SymbolFqdn::parse(query::iri(&rows[0], "symbol")?)?.namespace(),
+        SymbolFqdn::parse(hit.id.as_str())?.namespace(),
         "{answer}"
     );
     Ok(())
@@ -346,8 +346,8 @@ async fn require_profile_pattern(
     let patterned = proxied_call(client, "search", &serde_json::to_value(arguments)?).await?;
     let symbol = hit(&patterned)?;
     assert_eq!(
-        SymbolFqdn::parse(symbol.id.as_str())?.owner(),
-        SymbolOwner::ProfileLocal {
+        SymbolFqdn::parse(symbol.id.as_str())?.namespace(),
+        SymbolNamespace::ProfileLocal {
             name: "docs".to_owned()
         }
     );
@@ -363,12 +363,12 @@ async fn require_original_profile_hit(
 ) -> TestResult {
     let id = &hit.id;
     let identity = SymbolFqdn::parse(id.as_str())?;
-    let expected = match identity.owner() {
-        SymbolOwner::Local => {
+    let expected = match identity.namespace() {
+        SymbolNamespace::Local => {
             owners.insert("main");
             MAIN_SOURCE.trim()
         }
-        SymbolOwner::ProfileLocal { name } if name == "docs" => {
+        SymbolNamespace::ProfileLocal { name } if name == "docs" => {
             owners.insert("docs");
             DOCS_SOURCE.trim()
         }
@@ -376,7 +376,7 @@ async fn require_original_profile_hit(
     };
     assert_eq!(hit.source.as_str(), expected, "{hit:?}");
     symbol_read(client, hit).await?;
-    if matches!(identity.owner(), SymbolOwner::ProfileLocal { .. }) {
+    if matches!(identity.namespace(), SymbolNamespace::ProfileLocal { .. }) {
         named_missing_read(client, hit).await?;
     }
     Ok(())

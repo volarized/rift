@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::PortableSymbolFacts;
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::PackageSymbol;
 use rift_protocol::read::{Digest, EdgeKind, ExactKind, SymbolKind, TextRange};
 use rift_provider::AssembledSymbol;
@@ -26,12 +26,12 @@ impl Records {
     /// Splits equally spelled local declarations after their physical callbacks are published.
     pub(in crate::analyzer) fn retain_typescript_callback_bindings(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
         if self.symbols_truncated
-            || !matches!(owner, SymbolOwner::Package { manager, .. } if manager == "npm")
+            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
             || analyzed
                 .iter()
                 .all(|file| file.file.syntax().language().name != "typescript")
@@ -213,7 +213,7 @@ impl Records {
 
     fn publish_typescript_callback_binding(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         file: &CallbackFile<'_>,
         local: Local<'_>,
     ) -> Result<(), RiftError> {

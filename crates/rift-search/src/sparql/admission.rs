@@ -253,7 +253,7 @@ fn admit_pattern<'a>(
                 super::requirements::symbol_patterns(patterns).is_some_and(|selection| {
                     if let super::SymbolSelection::Identified(id) = selection {
                         rift_protocol::identity::SymbolFqdn::parse(id)
-                            .is_ok_and(|id| id.owner().is_local())
+                            .is_ok_and(|id| id.namespace().is_local())
                     } else {
                         true
                     }

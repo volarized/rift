@@ -1,6 +1,6 @@
 use super::{CANDIDATE_BYTES_MAX, RiftProxy, invalid};
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{Registry, SymbolAddressOwner, SymbolFqdn};
+use rift_protocol::identity::{Registry, SymbolAddressNamespace, SymbolFqdn};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult, SymbolEdges};
 use rift_protocol::mcp_facets::{FacetsEntry, FacetsResult};
 use rift_protocol::mcp_flows::{FlowsParams, FlowsResult};
@@ -74,7 +74,7 @@ impl RiftProxy {
     ) -> Result<Result<CallToolResponse, rmcp::ErrorData>, RiftError> {
         let mut groups: Vec<ProjectIds> = Vec::new();
         for (position, id) in params.ids().iter().enumerate() {
-            let owner = id.owner();
+            let owner = id.namespace();
             refuse_local_registry(&owner, params.registry())?;
             let key = super::super::identity::backend_key(&owner);
             let name = key.as_deref().unwrap_or("local");
@@ -170,11 +170,11 @@ impl RiftProxy {
         };
         let from = SymbolFqdn::parse(params.from.as_str())?;
         let to = SymbolFqdn::parse(params.to.as_str())?;
-        if from.owner() != to.owner() {
+        if from.namespace() != to.namespace() {
             return Err(invalid("to", "a flow joins symbols of one owner"));
         }
-        refuse_local_registry(&from.owner(), params.registry.as_ref())?;
-        let key = super::super::identity::backend_key(&from.owner());
+        refuse_local_registry(&from.namespace(), params.registry.as_ref())?;
+        let key = super::super::identity::backend_key(&from.namespace());
         let name = key.as_deref().unwrap_or("local");
         let backend = match key {
             Some(ref key) => self.project_backend(request, key)?,
@@ -228,7 +228,7 @@ impl RiftProxy {
         };
         let mut primary = true;
         for id in &params.fqdn {
-            let owner = id.owner();
+            let owner = id.namespace();
             refuse_local_registry(&owner, params.registry.as_ref())?;
             primary &= super::super::identity::backend_key(&owner).is_none();
         }
@@ -272,7 +272,7 @@ fn facets_params(request: &CallToolRequestParams) -> serde_json::Result<FacetsPa
 }
 
 fn refuse_local_registry(
-    owner: &SymbolAddressOwner,
+    owner: &SymbolAddressNamespace,
     registry: Option<&Registry>,
 ) -> Result<(), RiftError> {
     if owner.is_local() && registry.is_some() {
@@ -299,7 +299,7 @@ pub(in crate::proxy) fn dispatch_facets_request(
     })?;
     let mut dispatched = Vec::with_capacity(params.fqdn.as_slice().len());
     for id in &params.fqdn {
-        refuse_local_registry(&id.owner(), params.registry.as_ref())?;
+        refuse_local_registry(&id.namespace(), params.registry.as_ref())?;
         dispatched.push(super::super::identity::dispatch_id(id, backend)?);
     }
     params.fqdn = SymbolFqdns::new(dispatched)

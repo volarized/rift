@@ -130,7 +130,7 @@ fn wrapped_arrow_parameters_follow_established_declaration_slots() {
     let mut identity = fixture::identity();
     identity.manager = "npm".to_owned();
     identity.registry = "registry.npmjs.org".to_owned();
-    let owner = identity.owner().expect("package owner");
+    let owner = identity.namespace().expect("package owner");
     let origin = fixture::origin(&identity);
     let language = ShippedLanguage::JavaScript.language();
     let path = ProjectPath::new("index.mjs").expect("entry path");

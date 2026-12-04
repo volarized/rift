@@ -78,8 +78,8 @@ async fn travelled_history(
         .ok_or("travelled has an established identity")?;
     let identity = rift_protocol::identity::SymbolFqdn::parse(id)?;
     assert!(matches!(
-        identity.owner(),
-        rift_protocol::identity::SymbolOwner::Local
+        identity.namespace(),
+        rift_protocol::identity::SymbolNamespace::Local
     ));
     assert_eq!(identity.as_str(), id);
     let structured = call_retrying_acceptance(

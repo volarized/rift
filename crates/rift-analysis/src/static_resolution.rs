@@ -50,7 +50,7 @@ pub(crate) use javascript_exports::{declared_extensions, is_declaration_file};
 pub(crate) use occurrence_rows::{OccurrenceRange, OccurrenceRows, UsageOrder};
 pub(crate) use replay::{StaticReplay, StaticReplaySource};
 
-use crate::{EnclosingDefinitions, NamespaceInput};
+use crate::{EnclosingDefinitions, ModulePlacementInput};
 
 /// One file from the same selection as the normalized graph.
 #[derive(Debug)]
@@ -317,13 +317,13 @@ impl EdgeCallCoverage {
 pub(crate) struct ReexportCapture<'a> {
     pub(crate) documents: &'a [&'a crate::IndexedFile],
     pub(crate) previous: Option<&'a StaticReplay>,
-    pub(crate) namespace: Option<&'a crate::analyzer::namespace::TypeScriptNamespaceCache>,
+    pub(crate) namespace: Option<&'a crate::analyzer::module::TypeScriptModuleCache>,
 }
 
 pub(crate) fn prepare_javascript_reexports(
-    input: &NamespaceInput<'_>,
-    prepared: &mut crate::analyzer::namespace::PreparedNamespace,
-    selected: &[crate::analyzer::namespace::SelectedFile<'_>],
+    input: &ModulePlacementInput<'_>,
+    prepared: &mut crate::analyzer::module::PreparedModule,
+    selected: &[crate::analyzer::module::SelectedFile<'_>],
     placements: &[&DocumentPlacement],
     aliases_max: usize,
     captured: Option<ReexportCapture<'_>>,
@@ -355,7 +355,7 @@ pub(crate) fn resolve(
     graph: &NormalizedGraph,
     documents: &[StaticSource<'_>],
     shared: &[StaticSource<'_>],
-    namespace: &NamespaceInput<'_>,
+    namespace: &ModulePlacementInput<'_>,
     work_max: usize,
 ) -> StaticResolution {
     resolve_by(
@@ -372,7 +372,7 @@ pub(crate) fn resolve_reusing(
     graph: &NormalizedGraph,
     documents: &[StaticSource<'_>],
     shared: &[StaticSource<'_>],
-    namespace: &NamespaceInput<'_>,
+    namespace: &ModulePlacementInput<'_>,
     work_max: usize,
     previous: Option<&StaticReplay>,
 ) -> StaticResolution {
@@ -386,7 +386,7 @@ pub(crate) fn resolve_reusing_with_artifacts(
     graph: &NormalizedGraph,
     documents: &[StaticSource<'_>],
     shared: &[StaticSource<'_>],
-    namespace: &NamespaceInput<'_>,
+    namespace: &ModulePlacementInput<'_>,
     work_max: usize,
     previous: Option<&StaticReplay>,
     artifacts: &StaticReplaySource<'_>,
@@ -406,7 +406,7 @@ fn resolve_reusing_from(
     graph: &NormalizedGraph,
     documents: &[StaticSource<'_>],
     shared: &[StaticSource<'_>],
-    namespace: &NamespaceInput<'_>,
+    namespace: &ModulePlacementInput<'_>,
     work_max: usize,
     previous: Option<&StaticReplay>,
     artifacts: Option<&StaticReplaySource<'_>>,
@@ -460,7 +460,7 @@ fn resolve_by<'source>(
         &'source [StaticSource<'source>],
         &'source [StaticSource<'source>],
     ),
-    namespace: &NamespaceInput<'source>,
+    namespace: &ModulePlacementInput<'source>,
     work_max: usize,
     files: impl FnOnce(&Index<'source>, &mut Work, &mut StaticResolution),
 ) -> StaticResolution {
@@ -473,7 +473,7 @@ fn resolve_by_prepared<'source>(
         &'source [StaticSource<'source>],
         &'source [StaticSource<'source>],
     ),
-    namespace: &NamespaceInput<'source>,
+    namespace: &ModulePlacementInput<'source>,
     work_max: usize,
     previous: Option<&StaticReplay>,
     files: impl FnOnce(&Index<'source>, &mut Work, &mut StaticResolution),
@@ -546,7 +546,7 @@ fn resolve_by_prepared<'source>(
 fn resolve_late<'source>(
     index: &Index<'source>,
     shared: &'source [StaticSource<'source>],
-    namespace: &NamespaceInput<'_>,
+    namespace: &ModulePlacementInput<'_>,
     (work_max, previous): (usize, Option<&StaticReplay>),
     mut work: Work,
     mut resolution: StaticResolution,
@@ -574,7 +574,7 @@ fn resolve_late<'source>(
 fn resolve_rust_late<'source>(
     index: &Index<'source>,
     shared: &'source [StaticSource<'source>],
-    namespace: &NamespaceInput<'_>,
+    namespace: &ModulePlacementInput<'_>,
     previous: Option<&StaticReplay>,
     work: &mut Work,
     resolution: &mut StaticResolution,
@@ -1345,7 +1345,7 @@ impl<'source> File<'source> {
     fn new(
         document: &'source StaticSource<'source>,
         facts: &'source StaticFacts,
-        configuration: Option<&crate::analyzer::namespace::RustConfiguration<'_>>,
+        configuration: Option<&crate::analyzer::module::RustConfiguration<'_>>,
         admitted_binding: &impl Fn(Target<'source>) -> bool,
         work: &mut Work,
     ) -> Option<Self> {
@@ -1355,7 +1355,7 @@ impl<'source> File<'source> {
     fn with_declarations(
         document: &'source StaticSource<'source>,
         facts: &'source StaticFacts,
-        configuration: Option<&crate::analyzer::namespace::RustConfiguration<'_>>,
+        configuration: Option<&crate::analyzer::module::RustConfiguration<'_>>,
         admitted_binding: &impl Fn(Target<'source>) -> bool,
         work: &mut Work,
         previous: Option<&Arc<Declarations>>,
@@ -1435,7 +1435,7 @@ impl<'source> File<'source> {
         };
         if document.facts.language().name == "rust" {
             file.primary_reference_count = facts.rust_local_reference_start(document.source);
-            file.chain_modules = crate::analyzer::namespace::rust_chain_modules(
+            file.chain_modules = crate::analyzer::module::rust_chain_modules(
                 document.source,
                 document.facts,
                 configuration,
@@ -2460,7 +2460,7 @@ struct Index<'source> {
     /// Rust results.
     rust_namespaces: OnceLock<rust::Namespaces<'source>>,
     /// The input a namespace build on first use reads.
-    rust_input: NamespaceInput<'source>,
+    rust_input: ModulePlacementInput<'source>,
     /// The earlier tables a namespace build on first use reuses.
     rust_prior: replay::RustTables,
     /// The work the Rust namespaces charge, when their build did not end on the budget.
@@ -2506,7 +2506,7 @@ impl<'source> RustPreparation<'source> {
             &Arc<BTreeMap<&'source str, File<'source>>>,
             &'source [StaticSource<'source>],
         ),
-        namespace: &NamespaceInput<'_>,
+        namespace: &ModulePlacementInput<'_>,
         admitted_binding: &impl Fn(Target<'source>) -> bool,
         work: &mut Work,
         previous: Option<&StaticReplay>,
@@ -2555,7 +2555,7 @@ impl<'source> Index<'source> {
             &'source [StaticSource<'source>],
             &'source [StaticSource<'source>],
         ),
-        namespace: &NamespaceInput<'source>,
+        namespace: &ModulePlacementInput<'source>,
         work: &mut Work,
     ) -> Option<Self> {
         Self::new_prepared(graph, documents, namespace, work, None)
@@ -2567,7 +2567,7 @@ impl<'source> Index<'source> {
             &'source [StaticSource<'source>],
             &'source [StaticSource<'source>],
         ),
-        namespace: &NamespaceInput<'source>,
+        namespace: &ModulePlacementInput<'source>,
         work: &mut Work,
         previous: Option<&StaticReplay>,
     ) -> Option<Self> {
@@ -2579,7 +2579,7 @@ impl<'source> Index<'source> {
         let admitted_binding = |target| {
             Self::admitted_binding(graph, provider.as_ref().zip(syntax_publication), target)
         };
-        let configurations = crate::analyzer::namespace::RustConfigurations::new(namespace);
+        let configurations = crate::analyzer::module::RustConfigurations::new(namespace);
         let preparation::PreparedFiles {
             files,
             mut rust_extern_files,

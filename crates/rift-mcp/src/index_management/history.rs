@@ -173,7 +173,7 @@ pub(super) fn workspace_roots(
 fn scoped_revision(root: &Path, configuration: &ConfigurationState) -> Result<String, RiftError> {
     crate::history::owner_store_revision(
         root,
-        &rift_protocol::identity::SymbolOwner::Local,
+        &rift_protocol::identity::SymbolNamespace::Local,
         &rift_analysis::analyzer_digest(),
         configuration,
     )

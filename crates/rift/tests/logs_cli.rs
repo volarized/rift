@@ -586,8 +586,8 @@ async fn repository_beacon(
     };
     let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
     assert_eq!(
-        parsed.owner(),
-        rift_protocol::identity::SymbolOwner::Local,
+        parsed.namespace(),
+        rift_protocol::identity::SymbolNamespace::Local,
         "fixture owner: {answer}"
     );
     assert_eq!(parsed.as_str(), identity.as_str());

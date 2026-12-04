@@ -16,7 +16,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn identity(namespace: &[&str], declaration: &str) -> String {
     rift_protocol::identity::SymbolFqdn::new(
-        rift_protocol::identity::SymbolOwner::Local,
+        rift_protocol::identity::SymbolNamespace::Local,
         &rift_protocol::read::Language {
             name: "rust".to_owned(),
             dialect: None,

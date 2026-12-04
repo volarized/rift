@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rift_error::{ErrorContext, RiftError, errors};
 use rift_protocol::configuration::McpConfiguration;
-use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolOwner};
+use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
 #[cfg(test)]
 mod tests;
 
@@ -223,7 +223,7 @@ fn extra_profile_roots(project_root: &Path) -> Result<BTreeMap<String, PathBuf>,
 /// The backend key of one extra project's profile, refused when its `local@project:name`
 /// scope exceeds the symbol FQDN byte bound.
 fn checked_profile_key(project: &str, name: &str) -> Result<String, RiftError> {
-    let owner = SymbolOwner::NamedProfileLocal {
+    let owner = SymbolNamespace::NamedProfileLocal {
         project: project.to_owned(),
         name: name.to_owned(),
     };

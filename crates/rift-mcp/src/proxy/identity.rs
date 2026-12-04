@@ -1,11 +1,14 @@
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolFqdn, SymbolOwner};
+use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolFqdn, SymbolNamespace};
 use rift_protocol::mcp_symbol::SymbolResult;
 use rift_protocol::read::{ReadWarning, SearchHit, SearchHitTarget, Symbol, TypeBinding};
 
-pub(super) fn public_owner(owner: &SymbolOwner, backend: &str) -> Result<SymbolOwner, RiftError> {
+pub(super) fn public_owner(
+    owner: &SymbolNamespace,
+    backend: &str,
+) -> Result<SymbolNamespace, RiftError> {
     let owner = match owner {
-        SymbolOwner::Local => backend_owner(backend).unwrap_or(SymbolOwner::Local),
+        SymbolNamespace::Local => backend_owner(backend).unwrap_or(SymbolNamespace::Local),
         _ => owner.clone(),
     };
     owner.validate()?;
@@ -13,36 +16,38 @@ pub(super) fn public_owner(owner: &SymbolOwner, backend: &str) -> Result<SymbolO
 }
 
 /// The owner a backend key names: `cloud`, `:docs`, or `cloud:docs`.
-fn backend_owner(backend: &str) -> Option<SymbolOwner> {
+fn backend_owner(backend: &str) -> Option<SymbolNamespace> {
     if ["local", "global"].contains(&backend) {
         return None;
     }
     Some(match backend.split_once(PROFILE_SEPARATOR) {
-        Some(("", name)) => SymbolOwner::ProfileLocal {
+        Some(("", name)) => SymbolNamespace::ProfileLocal {
             name: name.to_owned(),
         },
-        Some((project, name)) => SymbolOwner::NamedProfileLocal {
+        Some((project, name)) => SymbolNamespace::NamedProfileLocal {
             project: project.to_owned(),
             name: name.to_owned(),
         },
-        None => SymbolOwner::NamedLocal {
+        None => SymbolNamespace::NamedLocal {
             name: backend.to_owned(),
         },
     })
 }
 
-pub(super) fn backend_key<RegistryField>(owner: &SymbolOwner<RegistryField>) -> Option<String> {
+pub(super) fn backend_key<RegistryField>(owner: &SymbolNamespace<RegistryField>) -> Option<String> {
     match owner {
-        SymbolOwner::NamedLocal { name } => Some(name.clone()),
-        SymbolOwner::ProfileLocal { name } => Some(profile_key(name)),
-        SymbolOwner::NamedProfileLocal { project, name } => Some(extra_profile_key(project, name)),
+        SymbolNamespace::NamedLocal { name } => Some(name.clone()),
+        SymbolNamespace::ProfileLocal { name } => Some(profile_key(name)),
+        SymbolNamespace::NamedProfileLocal { project, name } => {
+            Some(extra_profile_key(project, name))
+        }
         _ => None,
     }
 }
 
 /// The backend key a project scope selects, absent for `local`, `global`, and `all`.
 pub(super) fn scope_key(scope: &rift_protocol::read::SearchScope) -> Option<String> {
-    scope.project_owner().as_ref().and_then(backend_key)
+    scope.project_namespace().as_ref().and_then(backend_key)
 }
 
 /// The backend key of a registered profile defined by the extra project `project`.
@@ -55,29 +60,29 @@ pub(super) fn profile_key(name: &str) -> String {
     format!("{PROFILE_SEPARATOR}{name}")
 }
 
-fn with_owner(identity: &SymbolFqdn, owner: SymbolOwner) -> Result<SymbolFqdn, RiftError> {
+fn with_owner(identity: &SymbolFqdn, owner: SymbolNamespace) -> Result<SymbolFqdn, RiftError> {
     let translated = SymbolFqdn::new(owner, &identity.language(), &identity.path())?;
     Ok(translated.clone())
 }
 
 pub(super) fn dispatch_id(id: &SymbolFqdn, backend: &str) -> Result<SymbolFqdn, RiftError> {
     let identity = SymbolFqdn::parse(id.as_str())?;
-    if !identity.owner().is_local() || matches!(identity.owner(), SymbolOwner::Local) {
+    if !identity.namespace().is_local() || matches!(identity.namespace(), SymbolNamespace::Local) {
         Ok(id.clone())
-    } else if backend_owner(backend).is_some_and(|owner| identity.matches_owner(&owner)) {
-        with_owner(&identity, SymbolOwner::Local)
+    } else if backend_owner(backend).is_some_and(|owner| identity.matches_namespace(&owner)) {
+        with_owner(&identity, SymbolNamespace::Local)
     } else {
         errors::server::read_invalid()
             .field("fqdn")
-            .violation("symbol owner does not match the accepted project")
+            .violation("symbol namespace does not match the accepted project")
             .fail()
     }
 }
 
 pub(super) fn qualify_id(id: &mut SymbolFqdn, backend: &str) -> Result<(), RiftError> {
     let identity = SymbolFqdn::parse(id.as_str())?;
-    if matches!(identity.owner(), SymbolOwner::Local) {
-        *id = with_owner(&identity, public_owner(&SymbolOwner::Local, backend)?)?;
+    if matches!(identity.namespace(), SymbolNamespace::Local) {
+        *id = with_owner(&identity, public_owner(&SymbolNamespace::Local, backend)?)?;
     }
     Ok(())
 }
@@ -262,7 +267,7 @@ pub(super) fn qualify_symbol_result(
 #[cfg(test)]
 mod tests {
     use super::{
-        SymbolOwner, backend_key, backend_owner, dispatch_id, qualify_hit, qualify_id,
+        SymbolNamespace, backend_key, backend_owner, dispatch_id, qualify_hit, qualify_id,
         qualify_symbol_result, scope_key,
     };
     use rift_protocol::mcp_symbol::SymbolResult;
@@ -316,7 +321,7 @@ mod tests {
         for backend in ["cloud", ":docs", "cloud:api", "other:docs"] {
             assert!(dispatch_id(&extra_profile, backend).is_err(), "{backend}");
         }
-        let owner = SymbolOwner::NamedProfileLocal {
+        let owner = SymbolNamespace::NamedProfileLocal {
             project: "cloud".to_owned(),
             name: "docs".to_owned(),
         };

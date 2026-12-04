@@ -1477,7 +1477,7 @@ fn restored_signatures_keep_syntax_shape() {
     let original = parts(document.facts());
     let limits = SyntaxLimits::new(text.len(), 100, 8).expect("source limits");
     let identity = rift_protocol::identity::SymbolFqdn::new(
-        rift_protocol::identity::SymbolOwner::Local,
+        rift_protocol::identity::SymbolNamespace::Local,
         &ShippedLanguage::Rust.language(),
         &rift_protocol::identity::SymbolPath::declaration(
             vec!["fixture".to_owned()],

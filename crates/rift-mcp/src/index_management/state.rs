@@ -8,7 +8,7 @@ use rift_core::constants::{RIFT_STATE_DIRECTORY, WRITE_AHEAD_LOG_SUFFIX};
 use rift_error::{RiftError, errors};
 use rift_history::Repository;
 use rift_index::DatabaseName;
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 
 use super::{IndexCounts, history, unavailable};
 
@@ -96,7 +96,7 @@ pub fn info(root: &Path) -> Result<IndexInfo, RiftError> {
 }
 
 pub(super) fn state_directory(root: &Path) -> Result<PathBuf, RiftError> {
-    let directory = crate::workspace_state_directory(root, &SymbolOwner::Local)?;
+    let directory = crate::workspace_state_directory(root, &SymbolNamespace::Local)?;
     ensure_directory(&directory)?;
     Ok(directory)
 }

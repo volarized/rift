@@ -1865,9 +1865,9 @@ fn validate_search_traversal_request(request: &PackageSearchRequest) -> Result<(
             )
         })?;
         if !matches!(
-            identity.owner(),
-            rift_protocol::identity::SymbolOwner::Package { .. }
-                | rift_protocol::identity::SymbolOwner::Runtime { .. }
+            identity.namespace(),
+            rift_protocol::identity::SymbolNamespace::Package { .. }
+                | rift_protocol::identity::SymbolNamespace::Runtime { .. }
         ) {
             return Err(failure::request_invalid(
                 "validate_search_request",
@@ -1894,7 +1894,7 @@ fn validate_package_identity(package: &PackageIdentity) -> Result<(), RiftError>
         "package_version",
     )?;
     domain::package_identity(package)
-        .owner()
+        .namespace()
         .map(|_| ())
         .map_err(|source| {
             failure::request_invalid_source(
@@ -2343,11 +2343,11 @@ fn validate_canonical_hit(
         )
     })?;
     let owner = domain::package_identity(package)
-        .owner()
+        .namespace()
         .map_err(|_| invalid())?;
     let language = rift_protocol::read::Language::from_identity_segment(&symbol.language)
         .map_err(|_| invalid())?;
-    if !identity.matches_owner(&owner) || identity.language() != language {
+    if !identity.matches_namespace(&owner) || identity.language() != language {
         return Err(invalid());
     }
     let registry_error = || {
@@ -2450,7 +2450,7 @@ fn package_source_path(package: &PackageIdentity, unit: &str) -> Result<String, 
         )
     })?;
     let owner = domain::package_identity(package)
-        .owner()
+        .namespace()
         .map_err(|source| {
             failure::response_source(
                 "package_source_path",

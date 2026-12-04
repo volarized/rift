@@ -66,7 +66,7 @@ fn python_publication_with_limits(
         name: "click".to_owned(),
         version: "8.3.3".to_owned(),
     };
-    let owner = package.owner().expect("canonical package");
+    let owner = package.namespace().expect("canonical package");
     let origin = ContributionOrigin::new(
         Some(rift_core::SourceLocation::Dependency { package }),
         rift_core::SourceKind::Authored,
@@ -391,7 +391,7 @@ fn logical_runtime_object_keeps_released_physical_binding() {
         name: "runtime-stubs".into(),
         version: "1.0.0".into(),
     };
-    let physical_owner = package.owner().expect("physical package owner");
+    let physical_owner = package.namespace().expect("physical package owner");
     let physical_origin = rift_core::ContributionOrigin::new(
         Some(rift_core::SourceLocation::Dependency {
             package: package.clone(),
@@ -410,7 +410,7 @@ fn logical_runtime_object_keeps_released_physical_binding() {
         runtime: "rust".into(),
         version: "1.98.1".into(),
     };
-    let owner = runtime.owner().expect("logical runtime owner");
+    let owner = runtime.namespace().expect("logical runtime owner");
     let logical_origin = rift_core::ContributionOrigin::new(
         Some(rift_core::SourceLocation::Stdlib {
             runtime: Some(runtime.clone()),
@@ -444,7 +444,7 @@ fn logical_runtime_object_keeps_released_physical_binding() {
     let id = object.fqdn.as_ref().expect("established runtime identity");
     let parsed =
         rift_protocol::identity::SymbolFqdn::parse(id.as_str()).expect("canonical identity");
-    assert!(parsed.matches_owner(&owner));
+    assert!(parsed.matches_namespace(&owner));
     assert_eq!(object.origin.runtime, Some(runtime));
     assert!(object.origin.package.is_none());
     assert_eq!(
@@ -487,7 +487,7 @@ def package_call():
         name: "demo".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("package owner");
+    let owner = package.namespace().expect("package owner");
     let origin = ContributionOrigin::new(
         Some(rift_core::SourceLocation::Dependency { package }),
         rift_core::SourceKind::Authored,

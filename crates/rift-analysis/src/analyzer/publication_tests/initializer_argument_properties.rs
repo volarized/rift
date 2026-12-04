@@ -13,7 +13,7 @@ fn collect(worker: &str, edge_limit: usize) -> PackageAnalysis {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("package owner");
+    let owner = package.namespace().expect("package owner");
     let origin = fixture::origin(&package);
     let language = ShippedLanguage::JavaScript.language();
     let entry = ProjectPath::new("index.mjs").expect("entry path");

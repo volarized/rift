@@ -174,7 +174,7 @@ impl<'source> AcceptedDeclarations<'source> {
 pub(crate) fn declarations<'source>(
     files: &'source BTreeMap<CoreProjectPath, Arc<IndexedFile>>,
     semantics: &WorkspaceSemantics,
-    owner: &rift_protocol::identity::SymbolOwner,
+    owner: &rift_protocol::identity::SymbolNamespace,
     selection: AttachmentSelection,
     previous: Option<&DeclarationFiles>,
 ) -> (
@@ -291,7 +291,7 @@ impl FileDeclarations {
         let mut attachment_candidate_rows = 0;
         let attaches = attachment.applies(accepted, &mut attachment_candidate_rows);
         Self {
-            source: Arc::new(project_owner(path, None)),
+            source: Arc::new(project_namespace(path, None)),
             rows,
             count,
             examples,
@@ -357,7 +357,7 @@ impl ReadableIdentity {
     fn at(
         semantics: &WorkspaceSemantics,
         position: usize,
-        owner: &rift_protocol::identity::SymbolOwner,
+        owner: &rift_protocol::identity::SymbolNamespace,
     ) -> Option<Self> {
         let canonical = semantics.readable_identity_at(position)?;
         let symbol = DocumentationSymbol::new(
@@ -367,7 +367,7 @@ impl ReadableIdentity {
         Some(Self {
             canonical: canonical.clone(),
             language: Arc::new(language.clone()),
-            owned: *identity_owner == owner.address_owner(),
+            owned: *identity_owner == owner.address_namespace(),
             symbol: Arc::new(symbol),
         })
     }
@@ -642,7 +642,7 @@ fn append_notebook_inputs<'source>(
     collected: &mut CollectedInputs<'source, '_>,
 ) -> Result<(), RiftError> {
     for cell in notebook.cells() {
-        let identity = project_owner(path, Some(cell.cell().clone()));
+        let identity = project_namespace(path, Some(cell.cell().clone()));
         let source = source(&identity, cell, source_format, file.content());
         check_next_source_count(
             path,
@@ -681,7 +681,7 @@ fn append_regular_input<'source>(
     source_format: DocumentationSourceFormat,
     collected: &mut CollectedInputs<'source, '_>,
 ) -> Result<(), RiftError> {
-    let identity = project_owner(path, None);
+    let identity = project_namespace(path, None);
     let text = file.content();
     check_next_source_count(
         path,
@@ -785,7 +785,7 @@ fn decode_notebooks(
     for (path, file) in text_files.iter().filter(|(path, _)| {
         selection.format(path.as_str()) == Some(DocumentationSourceFormat::Notebook)
     }) {
-        let identity = project_owner(path, None);
+        let identity = project_namespace(path, None);
         let digest = content_digest(file.content().as_bytes());
         if let Some(previous) = previous
             .and_then(|notebooks| notebooks.get(path))
@@ -837,7 +837,7 @@ fn append_attached_inputs<'source>(
             attachment_sources, ..
         } => {
             for &(path, file) in *attachment_sources {
-                append_attached_input(path, file, project_owner(path, None), collected)?;
+                append_attached_input(path, file, project_namespace(path, None), collected)?;
             }
             return Ok(());
         }
@@ -845,7 +845,7 @@ fn append_attached_inputs<'source>(
     };
     let attached_symbols = attached_symbols(facts);
     for (path, file) in files {
-        let identity = project_owner(path, None);
+        let identity = project_namespace(path, None);
         if has_attached_declaration(file, path, &identity, &attached_symbols) {
             append_attached_input(path, file, identity, collected)?;
         }
@@ -1010,7 +1010,7 @@ fn cell_documents_from<'notebooks>(
             continue;
         };
         for cell in content.cells() {
-            let owner = project_owner(path, Some(cell.cell().clone()));
+            let owner = project_namespace(path, Some(cell.cell().clone()));
             let chunks = text_chunks(cell.text(), chunk_bytes_max);
             for (index, chunk) in chunks.iter().enumerate() {
                 let ordinal = u32::try_from(index).unwrap_or_else(|_| {
@@ -1080,7 +1080,7 @@ impl<'source> DeclarationFacts<'source> {
             file.path(),
             symbol,
             Arc::new(DocumentationSymbol::new(identity)),
-            Arc::new(project_owner(file.path(), None)),
+            Arc::new(project_namespace(file.path(), None)),
             Arc::new(file.syntax().language().clone()),
         )
     }
@@ -1188,7 +1188,7 @@ fn source(
     }
 }
 
-fn project_owner(
+fn project_namespace(
     path: &CoreProjectPath,
     cell: Option<rift_protocol::documentation::NotebookCell>,
 ) -> DocumentationContentIdentity {
@@ -1714,9 +1714,9 @@ mod tests {
         name: &str,
     ) -> rift_protocol::read::SymbolFqdn {
         rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolOwner::Local,
+            rift_protocol::identity::SymbolNamespace::Local,
             language,
-            &rift_protocol::identity::SymbolPath::module(vec![name.to_owned()]),
+            &rift_protocol::identity::SymbolPath::from_module(vec![name.to_owned()]),
         )
         .expect("established local fixture identity")
     }
@@ -1788,13 +1788,13 @@ mod tests {
         );
         serde_json::to_string(collection.index()).expect("canonical documentation publication");
         let attached = super::attached_symbols(std::slice::from_ref(&accepted_facts));
-        let owner = super::project_owner(&path, None);
+        let owner = super::project_namespace(&path, None);
 
         assert!(super::has_attached_declaration(
             file, &path, &owner, &attached
         ));
 
-        let other_owner = super::project_owner(
+        let other_owner = super::project_namespace(
             &rift_core::ProjectPath::new("src/other.rs").expect("valid source path"),
             None,
         );
@@ -1912,7 +1912,7 @@ mod tests {
             .expect("current documentation bounds");
         let reopened = held
             .reuse_source_input(
-                &super::project_owner(&path, None),
+                &super::project_namespace(&path, None),
                 file.source_content(),
                 Some(file.syntax_facts()),
                 DocumentationSourceFormat::AttachedComment,

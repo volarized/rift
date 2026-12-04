@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::RiftError;
 use rift_protocol::edge_read::{EdgeSearchPage, EdgeSearchRequest, QuerySource};
-use rift_protocol::identity::{SymbolFqdn, SymbolOwner, parse_source_unit_identity};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, parse_source_unit_identity};
 use rift_protocol::read::{PAGE_LIMIT_MAX, SourceKind, SourceUnitId};
 
 use super::invalid;
@@ -21,10 +21,10 @@ pub(super) fn validate_page(
     }
     let mut versions = BTreeMap::new();
     for package in &request.packages {
-        versions.insert(package.owner()?, package.version.as_str());
+        versions.insert(package.namespace()?, package.version.as_str());
     }
     for runtime in &request.runtimes {
-        versions.insert(runtime.owner()?, runtime.version.as_str());
+        versions.insert(runtime.namespace()?, runtime.version.as_str());
     }
     for symbol in &page.symbols {
         let id = symbol
@@ -37,24 +37,24 @@ pub(super) fn validate_page(
         let package = origin.package.as_ref();
         let runtime = origin.runtime.as_ref();
         let origin_owner = package
-            .map(rift_protocol::read::PackageIdentity::owner)
-            .or_else(|| runtime.map(rift_protocol::read::RuntimeIdentity::owner))
+            .map(rift_protocol::read::PackageIdentity::namespace)
+            .or_else(|| runtime.map(rift_protocol::read::RuntimeIdentity::namespace))
             .transpose()?;
         let explicit_owner = origin_owner.or_else(|| {
             identity
-                .owner()
+                .namespace()
                 .with_registry(symbol.symbol.registry.as_ref())
                 .ok()
         });
         let mut candidates = versions
             .keys()
-            .filter(|owner| identity.matches_owner(owner));
+            .filter(|owner| identity.matches_namespace(owner));
         let owner = explicit_owner
             .or_else(|| {
                 let first = candidates.next()?;
                 candidates.next().is_none().then(|| first.clone())
             })
-            .filter(|owner| identity.matches_owner(owner))
+            .filter(|owner| identity.matches_namespace(owner))
             .ok_or_else(|| invalid("edge symbol has no unique defining owner"))?;
         let version = versions
             .get(&owner)
@@ -97,7 +97,7 @@ pub(super) fn validate_page(
         if !owner.is_some_and(|owner| {
             matches!(
                 owner,
-                SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+                SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
             )
         }) || source
             .text
@@ -163,8 +163,8 @@ pub(super) fn validate_complete(
 
 fn require_symbol(id: &SymbolFqdn, symbols: &BTreeSet<&SymbolFqdn>) -> Result<(), RiftError> {
     if matches!(
-        SymbolFqdn::parse(id.as_str())?.owner(),
-        SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+        SymbolFqdn::parse(id.as_str())?.namespace(),
+        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
     ) && !symbols.contains(id)
     {
         return Err(invalid(

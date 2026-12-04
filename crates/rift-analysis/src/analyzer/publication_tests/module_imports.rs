@@ -626,7 +626,7 @@ fn argument_property_publication(retained_bytes: u64) -> Result<PackagePublicati
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("owner");
+    let owner = package.namespace().expect("owner");
     let origin = fixture::origin(&package);
     let language = ShippedLanguage::JavaScript.language();
     let root = ProjectPath::new("index.mjs").expect("entry");
@@ -817,7 +817,7 @@ fn analyze_module(
         name: "app".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("established owner");
+    let owner = package.namespace().expect("established owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,
@@ -999,11 +999,11 @@ fn typescript_local_export_references_follow_existing_package_edges() {
             .expect("bounded edge count");
         records
             .retain_ecmascript_modules(
-                &publication.owner,
+                &publication.namespace,
                 &files,
                 &semantics,
                 limits,
-                &super::super::namespace::typescript::JavaScriptModulePaths::default(),
+                &super::super::module::typescript::JavaScriptModulePaths::default(),
             )
             .expect("bounded module references");
         assert_eq!(records.edges.len(), prior.len() + extra);
@@ -1100,7 +1100,7 @@ fn module_imports_refuse_competing_units_and_do_not_spend_an_edge_past_its_bound
         ..Records::default()
     };
     capped
-        .edges(&publication.owner, &semantics, &files, 0)
+        .edges(&publication.namespace, &semantics, &files, 0)
         .expect("capped publication");
     assert_eq!(capped.objects, objects);
     assert!(capped.edges.is_empty());
@@ -1116,7 +1116,7 @@ fn module_imports_refuse_competing_units_and_do_not_spend_an_edge_past_its_bound
         ..Records::default()
     };
     omitted
-        .edges(&publication.owner, &semantics, &files, usize::MAX)
+        .edges(&publication.namespace, &semantics, &files, usize::MAX)
         .expect("omitted source publication");
     assert_eq!(omitted.objects, objects);
     assert!(
@@ -1141,7 +1141,7 @@ fn module_imports_refuse_competing_units_and_do_not_spend_an_edge_past_its_bound
         ..Records::default()
     };
     records
-        .edges(&publication.owner, &semantics, &files, usize::MAX)
+        .edges(&publication.namespace, &semantics, &files, usize::MAX)
         .expect("competing source publication");
     assert!(
         records
@@ -1418,7 +1418,7 @@ fn javascript_file_module_calls_do_not_displace_typescript_module_imports() {
         ..Records::default()
     };
     uncapped
-        .edges(&publication.owner, &semantics, &files, usize::MAX)
+        .edges(&publication.namespace, &semantics, &files, usize::MAX)
         .expect("all graph edges");
     assert!(
         uncapped
@@ -1443,7 +1443,7 @@ fn javascript_file_module_calls_do_not_displace_typescript_module_imports() {
         ..Records::default()
     };
     capped
-        .edges(&publication.owner, &semantics, &files, earlier + 1)
+        .edges(&publication.namespace, &semantics, &files, earlier + 1)
         .expect("one place for a synthetic module edge");
     assert!(
         capped
@@ -1627,7 +1627,12 @@ fn assert_new_runtime_roles_follow_prior_package_edges(
         ..Records::default()
     };
     capped
-        .edges(&publication.owner, semantics, files, available_before.len())
+        .edges(
+            &publication.namespace,
+            semantics,
+            files,
+            available_before.len(),
+        )
         .expect("existing module edges fit the previous complete capacity");
     assert_eq!(capped.edges.len(), available_before.len());
     assert!(
@@ -1820,7 +1825,7 @@ fn assert_empty_module_respects_the_symbol_bound(
         ..Records::default()
     };
     bounded
-        .edges(&publication.owner, semantics, files, usize::MAX)
+        .edges(&publication.namespace, semantics, files, usize::MAX)
         .expect("bounded file module publication");
     assert!(bounded.objects.is_empty());
     assert!(bounded.symbols_truncated);
@@ -1853,7 +1858,7 @@ fn empty_file_modules_refuse_a_competing_selected_source() {
         ..Records::default()
     };
     records
-        .edges(&publication.owner, &semantics, &files, usize::MAX)
+        .edges(&publication.namespace, &semantics, &files, usize::MAX)
         .expect("competing source publication");
     assert!(records.objects.iter().all(|object| {
         object
@@ -1892,7 +1897,7 @@ fn empty_file_module_objects_follow_existing_module_edge_owners_at_the_cap() {
         .iter()
         .find(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == ENTRY))
         .expect("published entry module");
-    assert_eq!(entry.registry, publication.owner.registry());
+    assert_eq!(entry.registry, publication.namespace.registry());
     let declared = publication
         .objects
         .into_iter()
@@ -1908,14 +1913,14 @@ fn empty_file_module_objects_follow_existing_module_edge_owners_at_the_cap() {
         ..Records::default()
     };
     capped
-        .edges(&publication.owner, &semantics, &files, usize::MAX)
+        .edges(&publication.namespace, &semantics, &files, usize::MAX)
         .expect("prior worker module retained within the bound");
     let worker = capped
         .objects
         .iter()
         .find(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == WORKER))
         .expect("retained worker module");
-    assert_eq!(worker.registry, publication.owner.registry());
+    assert_eq!(worker.registry, publication.namespace.registry());
     assert!(
         capped
             .edges
@@ -2481,7 +2486,7 @@ export function choose() {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("owner");
+    let owner = package.namespace().expect("owner");
     let origin = fixture::origin(&package);
     let language = ShippedLanguage::JavaScript.language();
     let root = ProjectPath::new("index.mjs").expect("entry");
@@ -2860,7 +2865,7 @@ fn callback_parameters_preserve_earlier_package_declarations() {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("owned package");
+    let owner = package.namespace().expect("owned package");
     let origin = fixture::origin(&package);
     let language = ShippedLanguage::JavaScript.language();
     let file = ProjectPath::new("index.mjs").expect("entry");
@@ -3038,7 +3043,7 @@ fn overload_parameters_preserve_regular_parameter_and_module_slots() {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("owned package");
+    let owner = package.namespace().expect("owned package");
     let origin = fixture::origin(&package);
     let language = ShippedLanguage::TypeScript.language();
     let file = ProjectPath::new("index.ts").expect("entry");
@@ -3152,7 +3157,7 @@ fn javascript_method_parameters_preserve_existing_parameter_slots() {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("owned package");
+    let owner = package.namespace().expect("owned package");
     let origin = fixture::origin(&package);
     let language = ShippedLanguage::JavaScript.language();
     let file = ProjectPath::new("index.mjs").expect("entry");
@@ -3219,7 +3224,7 @@ fn standalone_typescript_signatures_keep_their_written_value_parameters() {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("owned package");
+    let owner = package.namespace().expect("owned package");
     let origin = fixture::origin(&package);
     let language = ShippedLanguage::TypeScript.language();
     let file = ProjectPath::new("index.ts").expect("entry");
@@ -3292,7 +3297,7 @@ fn javascript_scoped_function_parameters_use_their_established_owner() {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("owned package");
+    let owner = package.namespace().expect("owned package");
     let origin = fixture::origin(&package);
     let language = ShippedLanguage::JavaScript.language();
     let file = ProjectPath::new("index.mjs").expect("entry");
@@ -3442,7 +3447,7 @@ fn non_entry_lexical_binding_analysis(source: &str, edge_cap: usize) -> PackageA
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("owned package");
+    let owner = package.namespace().expect("owned package");
     let origin = fixture::origin(&package);
     let language = ShippedLanguage::JavaScript.language();
     let entry = ProjectPath::new("index.mjs").expect("entry");
@@ -3541,7 +3546,7 @@ fn javascript_shorthand_property_preserves_both_the_key_and_parameter() {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.owner().expect("owned package");
+    let owner = package.namespace().expect("owned package");
     let origin = fixture::origin(&package);
     let language = ShippedLanguage::JavaScript.language();
     let file = ProjectPath::new("index.mjs").expect("entry");
@@ -6040,7 +6045,13 @@ fn assert_callback_edge_capacity(
         .with_edges(admitted.len())
         .expect("edge bound");
     records
-        .retain_ecmascript_callback_edges(&found.owner, files, semantics, limits, EdgeKind::Calls)
+        .retain_ecmascript_callback_edges(
+            &found.namespace,
+            files,
+            semantics,
+            limits,
+            EdgeKind::Calls,
+        )
         .expect("bounded calls");
     assert_eq!(records.edges, admitted);
     assert_eq!(
@@ -7495,7 +7506,13 @@ fn assert_callback_reads_preserve_prior_records_at_the_cap(
         .with_edges(prior_edges.len())
         .expect("edge bound");
     records
-        .retain_ecmascript_callback_edges(&found.owner, files, semantics, limits, EdgeKind::Reads)
+        .retain_ecmascript_callback_edges(
+            &found.namespace,
+            files,
+            semantics,
+            limits,
+            EdgeKind::Reads,
+        )
         .expect("bounded callback reads");
     assert_eq!(records.edges, prior_edges);
     assert_eq!(records.objects, prior_objects);

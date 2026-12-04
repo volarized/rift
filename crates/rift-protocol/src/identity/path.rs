@@ -4,33 +4,33 @@ use super::{
     SYMBOL_FQDN_BYTES_MAX, SymbolFqdnViolation, decode_component, encode_component, valid_component,
 };
 
-const FILE_NAMESPACE: &str = "@file";
-const FILE_NAMESPACE_PREFIX: &str = "@file/";
-const ESCAPED_FILE_NAMESPACE: &str = "%40file";
+const FILE_MODULE: &str = "@file";
+const FILE_MODULE_PREFIX: &str = "@file/";
+const ESCAPED_FILE_MODULE: &str = "%40file";
 
-/// The namespace path and declaration path of one symbol.
+/// The module path and declaration path of one symbol.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SymbolPath {
     components: Vec<String>,
-    namespace_len: usize,
+    module_len: usize,
     file: bool,
 }
 
 impl SymbolPath {
-    /// Builds the path of a logical namespace itself.
+    /// Builds the path of a logical module itself.
     #[must_use]
-    pub fn module(namespace: Vec<String>) -> Self {
-        Self::declaration(namespace, Vec::new())
+    pub fn from_module(module: Vec<String>) -> Self {
+        Self::declaration(module, Vec::new())
     }
 
-    /// Builds a declaration path in a logical namespace.
+    /// Builds a declaration path in a logical module.
     #[must_use]
-    pub fn declaration(mut namespace: Vec<String>, declarations: Vec<String>) -> Self {
-        let namespace_len = namespace.len();
-        namespace.extend(declarations);
+    pub fn declaration(mut module: Vec<String>, declarations: Vec<String>) -> Self {
+        let module_len = module.len();
+        module.extend(declarations);
         Self {
-            components: namespace,
-            namespace_len,
+            components: module,
+            module_len,
             file: false,
         }
     }
@@ -47,41 +47,41 @@ impl SymbolPath {
         }
     }
 
-    /// Builds a path in a namespace supplied by a relative source file.
+    /// Builds a path in a module supplied by a relative source file.
     #[must_use]
     pub fn file(path: &str, declarations: Vec<String>) -> Self {
-        let namespace = path.split('/').map(str::to_owned).collect();
+        let module = path.split('/').map(str::to_owned).collect();
         Self {
             file: true,
-            ..Self::declaration(namespace, declarations)
+            ..Self::declaration(module, declarations)
         }
     }
 
-    /// Returns the decoded namespace components, including the filename for a file namespace.
+    /// Returns the decoded module components, including the filename for a file module.
     #[must_use]
-    pub fn namespace(&self) -> &[String] {
-        &self.components[..self.namespace_len]
+    pub fn module(&self) -> &[String] {
+        &self.components[..self.module_len]
     }
 
-    /// Returns the decoded declaration components, empty for the namespace itself.
+    /// Returns the decoded declaration components, empty for the module itself.
     #[must_use]
     pub fn declarations(&self) -> &[String] {
-        &self.components[self.namespace_len..]
+        &self.components[self.module_len..]
     }
 
-    /// Returns the decoded namespace and declaration components in path order.
+    /// Returns the decoded module and declaration components in path order.
     #[must_use]
     pub fn as_components(&self) -> &[String] {
         &self.components
     }
 
-    /// Whether the namespace names a relative source file.
+    /// Whether the module names a relative source file.
     #[must_use]
     pub const fn is_file(&self) -> bool {
         self.file
     }
 
-    /// Returns the namespace as an ECMAScript module specifier.
+    /// Returns the module as an ECMAScript module specifier.
     #[must_use]
     pub fn specifier(&self) -> String {
         let mut specifier = if self.file {
@@ -89,35 +89,35 @@ impl SymbolPath {
         } else {
             String::new()
         };
-        specifier.push_str(&self.namespace().join("/"));
+        specifier.push_str(&self.module().join("/"));
         specifier
     }
 
-    /// Replaces the declaration path within the same namespace.
+    /// Replaces the declaration path within the same module.
     #[must_use]
     pub fn with_declarations(&self, declarations: Vec<String>) -> Self {
         Self {
             file: self.file,
-            ..Self::declaration(self.namespace().to_vec(), declarations)
+            ..Self::declaration(self.module().to_vec(), declarations)
         }
     }
 
-    /// Places a member below this declaration in the same namespace.
+    /// Places a member below this declaration in the same module.
     #[must_use]
     pub fn child(mut self, name: String) -> Self {
         self.components.push(name);
         self
     }
 
-    /// Returns the enclosing declaration or logical namespace.
+    /// Returns the enclosing declaration or logical module.
     #[must_use]
     pub fn parent(&self) -> Option<Self> {
         let mut parent = self.clone();
         if parent.declarations().is_empty() {
-            if parent.file || parent.namespace_len <= 1 {
+            if parent.file || parent.module_len <= 1 {
                 return None;
             }
-            parent.namespace_len -= 1;
+            parent.module_len -= 1;
         }
         parent.components.pop()?;
         Some(parent)
@@ -127,20 +127,16 @@ impl SymbolPath {
         if path.len() > SYMBOL_FQDN_BYTES_MAX {
             return Err(SymbolFqdnViolation::Length.into());
         }
-        let (namespace, fragment) = path
+        let (module, fragment) = path
             .split_once('#')
-            .map_or((path, None), |(namespace, fragment)| {
-                (namespace, Some(fragment))
-            });
-        let file = namespace.starts_with(FILE_NAMESPACE_PREFIX);
-        let namespace = namespace
-            .strip_prefix(FILE_NAMESPACE_PREFIX)
-            .unwrap_or(namespace);
-        let mut components = namespace
+            .map_or((path, None), |(module, fragment)| (module, Some(fragment)));
+        let file = module.starts_with(FILE_MODULE_PREFIX);
+        let module = module.strip_prefix(FILE_MODULE_PREFIX).unwrap_or(module);
+        let mut components = module
             .split('/')
             .map(decode_component)
             .collect::<Result<Vec<_>, _>>()?;
-        let namespace_len = components.len();
+        let module_len = components.len();
         if let Some(fragment) = fragment {
             for component in fragment.split('/') {
                 components.push(decode_component(component)?);
@@ -148,7 +144,7 @@ impl SymbolPath {
         }
         let parsed = Self {
             components,
-            namespace_len,
+            module_len,
             file,
         };
         if parsed.wire()? != path {
@@ -158,12 +154,12 @@ impl SymbolPath {
     }
 
     pub(super) fn wire(&self) -> Result<String, RiftError> {
-        let (first, namespace_tail) = self
-            .namespace()
+        let (first, module_tail) = self
+            .module()
             .split_first()
             .ok_or(SymbolFqdnViolation::QualifiedPath)?;
-        let prefix = if self.file { FILE_NAMESPACE_PREFIX } else { "" };
-        let input_bytes = namespace_tail
+        let prefix = if self.file { FILE_MODULE_PREFIX } else { "" };
+        let input_bytes = module_tail
             .iter()
             .chain(self.declarations())
             .try_fold(prefix.len().saturating_add(first.len()), |bytes, part| {
@@ -172,23 +168,19 @@ impl SymbolPath {
             .filter(|bytes| *bytes <= SYMBOL_FQDN_BYTES_MAX)
             .ok_or(SymbolFqdnViolation::Length)?;
         if self.components.iter().any(|part| !valid_component(part))
-            || (self.file
-                && self
-                    .namespace()
-                    .iter()
-                    .any(|part| part.contains(['/', '\\'])))
+            || (self.file && self.module().iter().any(|part| part.contains(['/', '\\'])))
         {
             return Err(SymbolFqdnViolation::QualifiedPath.into());
         }
 
         let mut wire = String::with_capacity(input_bytes);
         wire.push_str(prefix);
-        if !self.file && first == FILE_NAMESPACE {
-            wire.push_str(ESCAPED_FILE_NAMESPACE);
+        if !self.file && first == FILE_MODULE {
+            wire.push_str(ESCAPED_FILE_MODULE);
         } else {
             wire.push_str(&encode_component(first));
         }
-        for (components, first_delimiter) in [(namespace_tail, '/'), (self.declarations(), '#')] {
+        for (components, first_delimiter) in [(module_tail, '/'), (self.declarations(), '#')] {
             let mut delimiter = first_delimiter;
             for component in components {
                 wire.push(delimiter);
@@ -211,7 +203,7 @@ mod tests {
     fn round_trips_file_logical_and_escaped_components() {
         for (path, expected) in [
             (
-                SymbolPath::module(vec!["@scope".into(), "parser".into()]),
+                SymbolPath::from_module(vec!["@scope".into(), "parser".into()]),
                 "@scope/parser",
             ),
             (
@@ -254,10 +246,10 @@ mod tests {
         ] {
             assert!(SymbolPath::parse(invalid).is_err(), "{invalid}");
         }
-        assert!(SymbolPath::module(Vec::new()).wire().is_err());
+        assert!(SymbolPath::from_module(Vec::new()).wire().is_err());
         assert!(SymbolPath::parse(&"a".repeat(SYMBOL_FQDN_BYTES_MAX + 1)).is_err());
         assert!(
-            SymbolPath::module(vec!["é".repeat(SYMBOL_FQDN_BYTES_MAX / 3)])
+            SymbolPath::from_module(vec!["é".repeat(SYMBOL_FQDN_BYTES_MAX / 3)])
                 .wire()
                 .is_err()
         );

@@ -939,7 +939,7 @@ fn facets_preparing_failure(resolved: &ResolvedWorkspace) -> ToolFailure {
 /// Whether `symbol` belongs to a package or a runtime release, whose facets the global API
 /// serves: the project index holds no facts of such a symbol.
 fn is_release_symbol(symbol: &rift_protocol::read::SymbolFqdn) -> bool {
-    !symbol.owner().is_local()
+    !symbol.namespace().is_local()
 }
 
 fn facets_preparing_warnings(resolved: &ResolvedWorkspace) -> Vec<ReadWarning> {
@@ -1983,7 +1983,7 @@ struct SearchTier {
 }
 
 struct AssembleOptions {
-    owner: rift_protocol::identity::SymbolOwner,
+    owner: rift_protocol::identity::SymbolNamespace,
     storage: Option<WorkspaceStorage>,
     checkout: BuildCheckout,
     history_gate: Option<AnalysisGate>,
@@ -2049,7 +2049,7 @@ impl RiftMcp {
 
     /// Builds an independent server with its local owner fixed before allocation.
     pub(crate) async fn build_with_storage_for_owner(
-        (root, owner): (&Path, rift_protocol::identity::SymbolOwner),
+        (root, owner): (&Path, rift_protocol::identity::SymbolNamespace),
         limits: WorkspaceIndexLimits,
         storage: WorkspaceStorage,
         checkout: BuildCheckout,
@@ -2086,7 +2086,7 @@ impl RiftMcp {
             workspace_watcher,
             LexicalLane::spawn,
             AssembleOptions {
-                owner: rift_protocol::identity::SymbolOwner::Local,
+                owner: rift_protocol::identity::SymbolNamespace::Local,
                 storage: Some(storage),
                 checkout,
                 history_gate: None,
@@ -2166,7 +2166,7 @@ impl RiftMcp {
             watch,
             spawn_lexical,
             AssembleOptions {
-                owner: rift_protocol::identity::SymbolOwner::Local,
+                owner: rift_protocol::identity::SymbolNamespace::Local,
                 storage,
                 checkout,
                 history_gate,
@@ -2359,7 +2359,7 @@ impl RiftMcp {
     /// ownership to the supervisor. The blocking pool owns root and provider validation.
     async fn empty_publication(
         root: &Path,
-        owner: &rift_protocol::identity::SymbolOwner,
+        owner: &rift_protocol::identity::SymbolNamespace,
         limits: WorkspaceIndexLimits,
         configuration: &ConfigurationState,
         validation: &IndexValidation,
@@ -2389,7 +2389,7 @@ impl RiftMcp {
     /// counts, and the history lane that waits on them before each batch.
     async fn open_history_tier(
         root: &Path,
-        owner: &rift_protocol::identity::SymbolOwner,
+        owner: &rift_protocol::identity::SymbolNamespace,
         configuration: &ConfigurationState,
         analyzer_revision: &str,
         cancellation: CancellationToken,
@@ -3798,7 +3798,7 @@ impl RiftMcp {
         self.blocking
             .run("revision workspace read", move || {
                 let reads = ReadService::at_revision_with_owner_and_cache(
-                    (&root, rift_protocol::identity::SymbolOwner::Local),
+                    (&root, rift_protocol::identity::SymbolNamespace::Local),
                     &git,
                     limits,
                     &visibility,
@@ -8039,7 +8039,10 @@ done
             .as_ref()
             .ok_or("captured seed has an established identity")?;
         let parsed = rift_protocol::identity::SymbolFqdn::parse(identity.as_str())?;
-        assert_eq!(parsed.owner(), rift_protocol::identity::SymbolOwner::Local);
+        assert_eq!(
+            parsed.namespace(),
+            rift_protocol::identity::SymbolNamespace::Local
+        );
         assert_eq!(parsed.as_str(), identity.as_str());
         Ok(identity.as_str().to_owned())
     }

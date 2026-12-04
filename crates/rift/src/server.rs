@@ -2164,7 +2164,7 @@ mod tests {
             },
             server: None,
             root: None,
-            owner: None,
+            namespace: None,
         }
     }
 

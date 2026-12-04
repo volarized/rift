@@ -1370,7 +1370,7 @@ mod tests {
         let names = ["Compass", "Apex"];
         let symbols = names.map(|name| {
             let identity = rift_protocol::identity::SymbolFqdn::new(
-                rift_protocol::identity::SymbolOwner::Local,
+                rift_protocol::identity::SymbolNamespace::Local,
                 &language,
                 &rift_protocol::identity::SymbolPath::declaration(
                     vec!["fixture".into()],

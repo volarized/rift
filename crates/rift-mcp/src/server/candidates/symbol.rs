@@ -2,7 +2,7 @@ use super::RiftMcp;
 use super::read_failure;
 use crate::output::Json;
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult, SymbolEdges};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsParams, FlowsResult};
 use rift_protocol::mcp_symbol::{SymbolResult, SymbolSections, SymbolsParams, SymbolsResult};
@@ -155,10 +155,10 @@ impl RiftMcp {
     ) -> Result<Option<ReleaseLists>, super::ToolFailure> {
         let mut owners = Vec::new();
         for (position, fqdn) in fqdns.iter().enumerate() {
-            let owner = fqdn.owner();
+            let owner = fqdn.namespace();
             if matches!(
                 owner,
-                SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+                SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
             ) {
                 owners.push((position, fqdn.clone(), owner));
             }
@@ -242,7 +242,7 @@ impl RiftMcp {
         }
         let from = SymbolFqdn::parse(params.from.as_str()).map_err(read_failure)?;
         let to = SymbolFqdn::parse(params.to.as_str()).map_err(read_failure)?;
-        if from.owner() != to.owner() {
+        if from.namespace() != to.namespace() {
             return Err(read_failure(
                 errors::server::read_invalid()
                     .field("to")
@@ -251,8 +251,8 @@ impl RiftMcp {
             ));
         }
         if !matches!(
-            from.owner(),
-            SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+            from.namespace(),
+            SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
         ) {
             return Box::pin(self.local_flows(&params)).await.map(Json);
         }
@@ -268,7 +268,7 @@ impl RiftMcp {
         select_package_release(
             &configuration.registries,
             resolved.published.reads.dependency_context(),
-            &from.owner(),
+            &from.namespace(),
             &mut params.registry,
             &mut params.revision,
         );
@@ -510,12 +510,12 @@ pub(in crate::server) async fn release_group_facets(
 fn select_package_release(
     defaults: &rift_protocol::configuration::RegistryConfiguration,
     context: &rift_dependency::DependencyContext,
-    owner: &rift_protocol::identity::SymbolAddressOwner,
+    owner: &rift_protocol::identity::SymbolAddressNamespace,
     registry: &mut Option<rift_protocol::identity::Registry>,
     revision: &mut Option<rift_protocol::revision::Revision>,
 ) {
     if revision.is_none()
-        && let SymbolOwner::Package { manager, .. } = owner
+        && let SymbolNamespace::Package { manager, .. } = owner
     {
         if registry.is_none() {
             *registry = defaults.for_manager(manager);
@@ -597,7 +597,7 @@ mod tests {
             select_package_release(
                 &defaults,
                 &context,
-                &package.owner(),
+                &package.namespace(),
                 &mut registry,
                 &mut revision,
             );

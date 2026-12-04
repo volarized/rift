@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rift_core::{ProjectPath, SourceVisibility, TextFileInclusion};
 use rift_history::fixture::{commit_all, git, init};
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 use rusqlite::{Connection, params};
 
 use super::{GenerationChange, GenerationFile, GenerationHead, PublishResult, RepositoryView};
@@ -13,7 +13,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 fn view(root: &Path, policy: &str) -> Result<RepositoryView, Box<dyn std::error::Error>> {
     WorkspaceContentCache::default()
         .for_workspace(root)?
-        .repository_view(&SymbolOwner::Local, policy)?
+        .repository_view(&SymbolNamespace::Local, policy)?
         .ok_or_else(|| "missing repository".into())
 }
 fn put<'a>(path: &'a ProjectPath, text: &'a str) -> GenerationChange<'a> {
@@ -726,7 +726,7 @@ impl Revisions {
         let view = RepositoryView::open(
             std::sync::Arc::new(content),
             &self.location,
-            &SymbolOwner::Local,
+            &SymbolNamespace::Local,
             "p",
         )?;
         let sources = self
@@ -1099,7 +1099,7 @@ fn semantic_lookup_shares_committed_candidates_only_within_the_same_project_and_
     let base = main.publish_commit("base", None, &[replace(b"base")])?;
     let checked = WorkspaceContentCache::default()
         .for_workspace(&linked)?
-        .with_repository_replay(&SymbolOwner::Local, "configured")?;
+        .with_repository_replay(&SymbolNamespace::Local, "configured")?;
     assert_eq!(
         checked.semantic_candidate(&file, digest).as_deref(),
         Some(b"base".as_slice())
@@ -1118,7 +1118,7 @@ fn semantic_lookup_shares_committed_candidates_only_within_the_same_project_and_
     );
     assert!(
         checked
-            .with_repository_replay(&SymbolOwner::Local, "other")?
+            .with_repository_replay(&SymbolNamespace::Local, "other")?
             .semantic_candidate(&file, digest)
             .is_none()
     );
@@ -1176,9 +1176,9 @@ fn invalid_repository_payload_is_a_replay_cache_miss() -> TestResult {
     init(root.path());
     let cache = WorkspaceContentCache::default()
         .for_workspace(root.path())?
-        .with_repository_replay(&SymbolOwner::Local, "policy")?;
+        .with_repository_replay(&SymbolNamespace::Local, "policy")?;
     let view = cache
-        .repository_view(&SymbolOwner::Local, "policy")?
+        .repository_view(&SymbolNamespace::Local, "policy")?
         .expect("Git view");
     let path = ProjectPath::new("lib.rs")?;
     view.publish_commit("base", None, &[put(&path, "source")])?;

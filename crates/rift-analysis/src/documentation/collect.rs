@@ -497,7 +497,7 @@ mod attachment_tests {
         assert_ne!(symbol.range, symbol.item_range);
         let identity = |name: &str| {
             let identity = rift_protocol::identity::SymbolFqdn::new(
-                rift_protocol::identity::SymbolOwner::Local,
+                rift_protocol::identity::SymbolNamespace::Local,
                 &language,
                 &rift_protocol::identity::SymbolPath::declaration(
                     vec!["fixture".to_owned()],

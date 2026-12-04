@@ -25,7 +25,7 @@ fn pattern_hit_json(unit: &str, start: u64) -> Value {
 
 fn pattern_symbol_fqdn(package: &str, language: &str) -> String {
     rift_protocol::identity::SymbolFqdn::new(
-        rift_protocol::identity::SymbolOwner::Package {
+        rift_protocol::identity::SymbolNamespace::Package {
             manager: "cargo".to_owned(),
             registry: "crates.io".to_owned(),
             name: package.to_owned(),

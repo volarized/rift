@@ -225,7 +225,7 @@ mod tests {
     use super::*;
     use crate::{WorkspaceContentCache, WorkspaceIndexLimits};
     use rift_history::fixture::{commit_all, git, init};
-    use rift_protocol::identity::SymbolOwner;
+    use rift_protocol::identity::SymbolNamespace;
 
     #[test]
     fn a_waiting_commit_seed_selects_the_new_default_after_its_peer_releases()
@@ -258,7 +258,7 @@ mod tests {
         let scope = |root: &Path| {
             WorkspaceContentCache::default()
                 .for_workspace(root)?
-                .repository_view(&SymbolOwner::Local, "policy")
+                .repository_view(&SymbolNamespace::Local, "policy")
                 .map(|view| view.expect("versioned root"))
         };
         let main = scope(&root)?;
@@ -313,7 +313,7 @@ mod tests {
         )?;
         let view = WorkspaceContentCache::default()
             .for_workspace(root)?
-            .repository_view(&SymbolOwner::Local, "policy")?
+            .repository_view(&SymbolNamespace::Local, "policy")?
             .expect("versioned root");
         index.seed_repository_generations(&visibility, 1, &view, &|| false)?;
         let seeded = view.commit(&commit)?.expect("seeded commit");
@@ -355,7 +355,7 @@ mod tests {
         )?;
         let cache = WorkspaceContentCache::default().for_workspace(root)?;
         let view = cache
-            .repository_view(&SymbolOwner::Local, "policy")?
+            .repository_view(&SymbolNamespace::Local, "policy")?
             .expect("versioned root");
         let lib = ProjectPath::new("lib.rs")?;
         let gone = ProjectPath::new("gone.rs")?;

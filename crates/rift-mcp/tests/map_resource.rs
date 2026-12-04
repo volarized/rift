@@ -105,7 +105,7 @@ async fn the_map_resource_answers_revision_languages_modules_and_entry_points() 
     );
 
     let main = rift_protocol::identity::SymbolFqdn::new(
-        rift_protocol::identity::SymbolOwner::Local,
+        rift_protocol::identity::SymbolNamespace::Local,
         &rift_protocol::read::Language::from_identity_segment("rust")?,
         &rift_protocol::identity::SymbolPath::declaration(
             vec!["probe".into()],

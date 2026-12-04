@@ -2382,7 +2382,7 @@ pub(crate) fn empty_workspace_preparation(
     content_cache: &rift_index::WorkspaceContentCache,
 ) -> Result<(Arc<PublishedWorkspace>, WorkspaceIndexPreparation), RiftError> {
     empty_workspace_preparation_with_owner(
-        (root, &rift_protocol::identity::SymbolOwner::Local),
+        (root, &rift_protocol::identity::SymbolNamespace::Local),
         limits,
         configuration,
         epoch,
@@ -2392,7 +2392,7 @@ pub(crate) fn empty_workspace_preparation(
 
 /// Creates an empty publication under one fixed local owner.
 pub(crate) fn empty_workspace_preparation_with_owner(
-    (root, owner): (&Path, &rift_protocol::identity::SymbolOwner),
+    (root, owner): (&Path, &rift_protocol::identity::SymbolNamespace),
     limits: WorkspaceIndexLimits,
     configuration: ConfigurationState,
     epoch: u64,
@@ -2443,7 +2443,7 @@ pub(crate) fn empty_workspace_preparation_with_owner(
 
 fn scoped_repository_replay(
     cache: &rift_index::WorkspaceContentCache,
-    owner: &rift_protocol::identity::SymbolOwner,
+    owner: &rift_protocol::identity::SymbolNamespace,
     configuration: &ConfigurationState,
 ) -> rift_index::WorkspaceContentCache {
     let policy = derivation_revision(&rift_analysis::analyzer_digest(), configuration);
@@ -2851,7 +2851,7 @@ fn whole_workspace_candidate(
     }
     let content_cache = scoped_repository_replay(
         content_cache,
-        &rift_protocol::identity::SymbolOwner::Local,
+        &rift_protocol::identity::SymbolNamespace::Local,
         &configuration,
     );
     let reads = match sharing {

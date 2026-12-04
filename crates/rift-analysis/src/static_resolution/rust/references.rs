@@ -14,8 +14,8 @@ use super::{
     Namespace, Namespaces, RECEIVER_DEPTH_MAX, inherent_member, is_type_binding, is_value_binding,
     path_segments,
 };
-use crate::NamespaceInput;
-use crate::analyzer::namespace::RustConfigurations;
+use crate::ModulePlacementInput;
+use crate::analyzer::module::RustConfigurations;
 use crate::static_resolution::{
     Binding, File, Index, StaticOccurrence, StaticResolution, StaticSource, Target, Work,
     admitted_facts,
@@ -37,7 +37,7 @@ impl<'source> Index<'source> {
     pub(in crate::static_resolution) fn resolve_rust_shared_sources(
         &self,
         shared: &'source [StaticSource<'source>],
-        namespace: &NamespaceInput<'_>,
+        namespace: &ModulePlacementInput<'_>,
         work: &mut Work,
         resolution: &mut StaticResolution,
     ) {
@@ -827,7 +827,7 @@ impl<'source> Index<'source> {
             .rust_uses()
             .iter()
             .find(|imported| work.charge() && imported.range == range)?;
-        let scope = crate::analyzer::namespace::rust_file_scope(file.document.source)?;
+        let scope = crate::analyzer::module::rust_file_scope(file.document.source)?;
         if imported.scope == scope {
             return file.document.placement.module().cloned();
         }

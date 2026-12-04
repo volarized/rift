@@ -613,8 +613,8 @@ fn validate_package_origin(
             .error()
     })?;
     let owner = match (&source.origin.package, &source.origin.runtime) {
-        (Some(package), None) => package.owner(),
-        (None, Some(runtime)) => runtime.owner(),
+        (Some(package), None) => package.namespace(),
+        (None, Some(runtime)) => runtime.namespace(),
         _ => {
             return errors::analysis::documentation_origin_invalid()
                 .field("origin")

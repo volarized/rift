@@ -9,12 +9,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
-use rift_protocol::identity::{SymbolFqdn, SymbolOwner, SymbolPath};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::read::{EdgeKind, Language};
 use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee};
 
 use super::{Binding, File, Index, StaticResolution, Work};
-use crate::NamespaceInput;
+use crate::ModulePlacementInput;
 
 mod names;
 
@@ -63,7 +63,7 @@ pub(crate) struct ExternalOccurrence {
 
 /// Dependency owners named by the manifests captured with one selection.
 pub(super) struct Owners<'source> {
-    owner: SymbolOwner,
+    owner: SymbolNamespace,
     dependencies: &'source [crate::PackageDependency<'source>],
     /// Manifest directory, then library name to registry package.
     cargo: Vec<(String, BTreeMap<String, String>)>,
@@ -78,9 +78,9 @@ impl<'source> Owners<'source> {
         &self.npm
     }
 
-    pub(super) fn new(namespace: &NamespaceInput<'source>, work: &mut Work) -> Option<Self> {
+    pub(super) fn new(namespace: &ModulePlacementInput<'source>, work: &mut Work) -> Option<Self> {
         let mut owners = Self {
-            owner: namespace.owner().clone(),
+            owner: namespace.namespace().clone(),
             dependencies: namespace.dependencies(),
             cargo: Vec::new(),
             npm: Vec::new(),
@@ -158,7 +158,7 @@ impl<'source> Owners<'source> {
     }
 
     /// Owner and public path of a Rust path whose root no selected source declares.
-    fn rust(&self, file: &str, path: &[String]) -> Option<(SymbolOwner, Vec<String>)> {
+    fn rust(&self, file: &str, path: &[String]) -> Option<(SymbolNamespace, Vec<String>)> {
         let (head, tail) = path.split_first()?;
         if names::RUST_RUNTIME_CRATES.contains(&head.as_str()) {
             return Some((runtime("rust"), path.to_vec()));
@@ -179,7 +179,7 @@ impl<'source> Owners<'source> {
     }
 
     /// Owner of a Python module path whose root no selected source declares.
-    fn python(&self, path: &[String]) -> Option<SymbolOwner> {
+    fn python(&self, path: &[String]) -> Option<SymbolNamespace> {
         let root = path.first()?;
         if names::PYTHON_STANDARD_MODULES
             .binary_search(&root.as_str())
@@ -194,7 +194,7 @@ impl<'source> Owners<'source> {
     }
 
     /// Owner and module segment of an ECMAScript module specifier.
-    fn javascript(&self, file: &str, specifier: &str) -> Option<(SymbolOwner, String)> {
+    fn javascript(&self, file: &str, specifier: &str) -> Option<(SymbolNamespace, String)> {
         if !dependency_specifier(specifier) {
             return None;
         }
@@ -223,7 +223,7 @@ impl<'source> Owners<'source> {
 
     fn rust_identity(
         &self,
-        owner: SymbolOwner,
+        owner: SymbolNamespace,
         language: &Language,
         spelled: Vec<String>,
         prelude: bool,
@@ -231,14 +231,14 @@ impl<'source> Owners<'source> {
         work: &mut Work,
     ) -> Option<rift_protocol::identity::SymbolFqdn> {
         if spelled.len() == 1 {
-            return self.identity(owner, language, &SymbolPath::module(spelled));
+            return self.identity(owner, language, &SymbolPath::from_module(spelled));
         }
-        if matches!(owner, SymbolOwner::Runtime { .. }) {
+        if matches!(owner, SymbolNamespace::Runtime { .. }) {
             let namespace_len = match (prelude, spelled.len(), role) {
                 (true, 3.., _) | (false, 3, _) => 2,
                 (false, 4, ReferenceRole::Call) if names::rust_formatting_trait(&spelled) => 2,
                 (false, 2, ReferenceRole::Import) => {
-                    return self.identity(owner, language, &SymbolPath::module(spelled));
+                    return self.identity(owner, language, &SymbolPath::from_module(spelled));
                 }
                 (false, 2, _) => 1,
                 _ => return None,
@@ -259,7 +259,7 @@ impl<'source> Owners<'source> {
             if spent > maximum {
                 break;
             }
-            if dependency.publication().owner != owner {
+            if dependency.publication().namespace != owner {
                 continue;
             }
             let mut path = spelled.clone();
@@ -296,7 +296,7 @@ impl<'source> Owners<'source> {
 
     fn identity(
         &self,
-        owner: SymbolOwner,
+        owner: SymbolNamespace,
         language: &Language,
         path: &SymbolPath,
     ) -> Option<rift_protocol::identity::SymbolFqdn> {
@@ -315,14 +315,14 @@ fn dependency_specifier(specifier: &str) -> bool {
     !specifier.is_empty() && !specifier.starts_with(['.', '/', '#'])
 }
 
-fn runtime(name: &str) -> SymbolOwner {
-    SymbolOwner::Runtime {
+fn runtime(name: &str) -> SymbolNamespace {
+    SymbolNamespace::Runtime {
         runtime: name.to_owned(),
     }
 }
 
-fn registry_package(manager: &str, registry: &str, name: &str) -> SymbolOwner {
-    SymbolOwner::Package {
+fn registry_package(manager: &str, registry: &str, name: &str) -> SymbolNamespace {
+    SymbolNamespace::Package {
         manager: manager.to_owned(),
         registry: registry.to_owned(),
         name: name.to_owned(),
@@ -627,7 +627,7 @@ impl<'source> Index<'source> {
             }
             StaticBindingKind::PythonImport { .. } | StaticBindingKind::PythonModule { .. } => {
                 let path = python_binding_path(file, binding, work)?;
-                let owner = self.owners.python(path.namespace())?;
+                let owner = self.owners.python(path.module())?;
                 self.owners.identity(owner, language, &path)
             }
             StaticBindingKind::JavaScriptImport { .. }
@@ -933,7 +933,7 @@ fn python_binding_path(
 /// Replaces spelled Rust identities with the defining identities admitted dependency
 /// publications declare.
 pub(super) fn admit_declared(
-    namespace: &NamespaceInput<'_>,
+    namespace: &ModulePlacementInput<'_>,
     occurrences: &mut [ExternalOccurrence],
     work_max: usize,
 ) {
@@ -946,7 +946,7 @@ pub(super) fn admit_declared(
             continue;
         };
         for dependency in namespace.dependencies() {
-            if !identity.matches_owner(&dependency.publication().owner) {
+            if !identity.matches_namespace(&dependency.publication().namespace) {
                 continue;
             }
             let mut path = identity.qualified_path().clone();

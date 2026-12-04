@@ -93,7 +93,7 @@ fn captured_wheel_metadata_establishes_the_original_stub_paths() {
         name: "types-widget".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("checked PyPI owner");
+    let owner = package.namespace().expect("checked PyPI owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,
@@ -203,7 +203,7 @@ fn a_wheel_script_remains_separate_from_inferred_stub_import_roots() {
         name: "types-widget".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("wheel owner");
+    let owner = package.namespace().expect("wheel owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,

@@ -17,7 +17,7 @@ fn analyze(source: &str) -> PackagePublication {
 
 fn analyze_with_limits(source: &str, limits: ExactPackageLimits) -> PackagePublication {
     let package = fixture::identity();
-    let owner = package.owner().expect("package owner");
+    let owner = package.namespace().expect("package owner");
     let language = fixture::language(ShippedLanguage::Rust);
     let origin = fixture::origin(&package);
     let root = ProjectPath::new("src/lib.rs").expect("library path");

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{PortableSymbolFacts, ReferenceRole, SourceUnitId as CoreSourceUnitId};
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::{PackageAnalysisWarning, PackageSymbol, StoredEdge};
 use rift_protocol::read::{
     Digest, EdgeKind, EdgeProvider, ExactKind, SourceKind, SymbolKind, TextRange,
@@ -54,7 +54,7 @@ impl Records {
     /// Uses already resolved targets, and corrects admitted sites before adding any more edges.
     pub(super) fn retain_ecmascript_callback_edges(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
         limits: ExactPackageLimits,
@@ -65,7 +65,7 @@ impl Records {
 
     pub(super) fn retain_ecmascript_callback_edges_in(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
         limits: ExactPackageLimits,
@@ -244,7 +244,7 @@ impl Records {
 
     fn publish_ecmascript_callback(
         &mut self,
-        owner: &SymbolOwner,
+        owner: &SymbolNamespace,
         file: &CallbackFile<'_>,
         caller: Callback,
         objects: &BTreeSet<SymbolFqdn>,

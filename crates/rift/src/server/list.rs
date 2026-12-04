@@ -529,7 +529,7 @@ mod tests {
             identity: registration.identity,
             server: None,
             root: None,
-            owner: None,
+            namespace: None,
         };
         std::fs::create_dir_all(registration.lock.parent().expect("lock directory"))
             .expect("state directory");

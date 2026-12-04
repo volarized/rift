@@ -20,7 +20,7 @@ fn supplied_enriched_facts_are_refused_after_framework_context_is_removed() {
         name: "beacon".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: package.clone(),
@@ -90,7 +90,7 @@ fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolve
         registry: "npmjs.org".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: package.clone(),
@@ -189,7 +189,7 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
         registry: "npmjs.org".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: package.clone(),

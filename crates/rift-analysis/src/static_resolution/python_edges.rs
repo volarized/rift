@@ -27,7 +27,7 @@ use rift_syntax::{
 };
 
 use super::{Binding, File, Index, StaticOccurrence, Target, Work};
-use crate::analyzer::namespace::python::{importable_namespace, python_import_target};
+use crate::analyzer::module::python::{importable_namespace, python_import_target};
 
 /// An established import terminal beside its written from-module token.
 pub(super) struct PythonImportQualifier<'source> {

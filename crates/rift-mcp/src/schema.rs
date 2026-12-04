@@ -132,7 +132,7 @@ fn drop_local_examples_in(value: &mut serde_json::Value) {
 /// owner is neither a package nor a runtime, a `@file` module, a revision other than a release,
 /// or a project source unit.
 fn names_a_project(example: &serde_json::Value) -> bool {
-    use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
     use rift_protocol::revision::{Revision, RevisionPoint};
 
     if has_path_field(example) {
@@ -145,8 +145,8 @@ fn names_a_project(example: &serde_json::Value) -> bool {
             address.contains("/@file/")
                 || !SymbolFqdn::parse(address).is_ok_and(|identity| {
                     matches!(
-                        identity.owner(),
-                        SymbolOwner::Package { .. } | SymbolOwner::Runtime { .. }
+                        identity.namespace(),
+                        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
                     )
                 })
         } else if address.starts_with("rift://revision/") {

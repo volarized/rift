@@ -2,7 +2,7 @@ use super::{
     Arc, BTreeMap, DocumentationCollection, DocumentationContentIdentity,
     DocumentationSourceIdentity, EdgeStore, IdentifierMatcher, IndexDocument, IndexedFile,
     Language, NormalizedGraph, NotebookFiles, Path, PathBuf, ProjectPath, ReadableSymbol,
-    RiftError, SymbolDeclarations, SymbolFqdn, SymbolMatch, SymbolOwner, TextSourceFile,
+    RiftError, SymbolDeclarations, SymbolFqdn, SymbolMatch, SymbolNamespace, TextSourceFile,
     WorkspaceIndex, WorkspaceIndexLimits, WorkspaceSemantics, errors, symbol_rank,
 };
 
@@ -17,7 +17,7 @@ mod tests;
 #[derive(Clone, Debug)]
 pub struct WorkspaceSymbolView {
     root: PathBuf,
-    owner: SymbolOwner,
+    owner: SymbolNamespace,
     files: BTreeMap<ProjectPath, Arc<IndexedFile>>,
     frameworks: BTreeMap<ProjectPath, rift_analysis::ResolvedFramework>,
     text_files: BTreeMap<ProjectPath, Arc<TextSourceFile>>,
@@ -135,7 +135,7 @@ impl WorkspaceSymbolView {
 
     /// Fixed local owner established before normalization.
     #[must_use]
-    pub const fn owner(&self) -> &SymbolOwner {
+    pub const fn namespace(&self) -> &SymbolNamespace {
         &self.owner
     }
 

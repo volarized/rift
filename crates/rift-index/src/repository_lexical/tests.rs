@@ -5,7 +5,7 @@ use crate::repository_generation::{
 };
 use rift_core::ProjectPath;
 use rift_history::fixture::init;
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 use rift_ranking::{BodyTerms, FieldSet, ParsedQuery, QueryPhase, SearchableField};
 use std::fmt::Write as _;
 
@@ -168,7 +168,7 @@ fn selected_generation_matches_native_fts5_scores_fields_limits_and_frequencies(
     init(tmp.path());
     let cache = WorkspaceContentCache::default().for_workspace(tmp.path())?;
     let view = cache
-        .repository_view(&SymbolOwner::Local, "lexical")?
+        .repository_view(&SymbolNamespace::Local, "lexical")?
         .expect("Git view");
     let original = [
         document("a.ts", "alpha alphabet a a a gamma café 界", "gamma alpha"),
@@ -256,7 +256,7 @@ fn trigram_ranges_and_empty_projections_follow_membership_and_compaction() -> Te
     init(tmp.path());
     let view = WorkspaceContentCache::default()
         .for_workspace(tmp.path())?
-        .repository_view(&SymbolOwner::Local, "trigram")?
+        .repository_view(&SymbolNamespace::Local, "trigram")?
         .expect("repository");
     let a = ProjectPath::new("a.ts")?;
     let b = ProjectPath::new("b.ts")?;
@@ -353,7 +353,7 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
     init(tmp.path());
     let view = WorkspaceContentCache::default()
         .for_workspace(tmp.path())?
-        .repository_view(&SymbolOwner::Local, "words")?
+        .repository_view(&SymbolNamespace::Local, "words")?
         .expect("Git view");
     let path = ProjectPath::new("one.ts")?;
     let publish = |expected: Option<i64>, text: &str| -> Result<i64, Box<dyn std::error::Error>> {
@@ -428,7 +428,7 @@ fn each_generation_keeps_its_exact_document_range_through_compaction() -> TestRe
     init(tmp.path());
     let view = WorkspaceContentCache::default()
         .for_workspace(tmp.path())?
-        .repository_view(&SymbolOwner::Local, "shared rows")?
+        .repository_view(&SymbolNamespace::Local, "shared rows")?
         .expect("Git view");
     let path = ProjectPath::new("one.ts")?;
     let content = "unchanged searchable text";
@@ -507,7 +507,7 @@ fn a_generation_past_units_max_is_refused_and_a_removal_frees_its_units() -> Tes
     init(tmp.path());
     let view = WorkspaceContentCache::default()
         .for_workspace(tmp.path())?
-        .repository_view(&SymbolOwner::Local, "p")?
+        .repository_view(&SymbolNamespace::Local, "p")?
         .ok_or("missing repository")?
         .with_units_max(1);
     let a = ProjectPath::new("a.txt")?;

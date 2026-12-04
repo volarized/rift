@@ -7,7 +7,7 @@ use rift_error::RiftError;
 use rift_protocol::edge_read::{
     EdgeInclude, EdgeRecord, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult, EdgeSelection,
 };
-use rift_protocol::identity::SymbolOwner;
+use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::mcp_edges::{SYMBOL_EDGES_MAX, SymbolEdge, SymbolEdges};
 use rift_protocol::mcp_facets::SymbolFacets;
 use rift_protocol::mcp_symbol::{
@@ -610,7 +610,7 @@ async fn release_edges(
         return None;
     };
     let (packages, runtimes) = match owner {
-        SymbolOwner::Package {
+        SymbolNamespace::Package {
             manager,
             registry,
             name,
@@ -623,7 +623,7 @@ async fn release_edges(
             }],
             Vec::new(),
         ),
-        SymbolOwner::Runtime { runtime } => (
+        SymbolNamespace::Runtime { runtime } => (
             Vec::new(),
             vec![RuntimeIdentity {
                 runtime: runtime.clone(),

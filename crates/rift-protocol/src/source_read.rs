@@ -27,7 +27,7 @@ pub enum PositionEncoding {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePosition {
-    /// Canonical physical source unit, independent of the logical symbol owner.
+    /// Canonical physical source unit, independent of the symbol namespace.
     pub unit: SourceUnitId,
     /// The release of the unit's package or runtime owner whose bytes hold the position, as
     /// `rift://revision/cargo/crates.io/demo@1.0.0`. Present exactly when the unit has such an

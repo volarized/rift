@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rift_core::{DeclarationBinding, ReferenceRole};
-use rift_protocol::identity::{SymbolFqdn, SymbolOwner};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::SymbolKind;
 use rift_provider::NormalizedTarget;
 use rift_syntax::{ByteRange, StaticCall, StaticPythonInitializer};
@@ -254,7 +254,7 @@ impl<'source> Index<'source> {
         self.external_type(file, range, work)
             .and_then(|symbol| SymbolFqdn::parse(symbol.as_str()).ok())
             .is_some_and(|identity| {
-                matches!(identity.owner(), SymbolOwner::Runtime { runtime } if runtime == "cpython")
+                matches!(identity.namespace(), SymbolNamespace::Runtime { runtime } if runtime == "cpython")
                     && identity
                         .qualified_path()
                         .iter()

@@ -156,8 +156,7 @@ impl<'source> Index<'source> {
         let name = file.text(crate_name)?;
         if !RUST_RUNTIME_CRATES.contains(&name)
             || file.conditional(crate_name, work)
-            || crate::analyzer::namespace::rust_file_scope(file.document.source)
-                != Some(binding.scope)
+            || crate::analyzer::module::rust_file_scope(file.document.source) != Some(binding.scope)
         {
             return None;
         }
@@ -345,8 +344,8 @@ impl<'source> Namespaces<'source> {
             else {
                 continue;
             };
-            let physical = inline
-                .or_else(|| crate::analyzer::namespace::rust_file_scope(file.document.source));
+            let physical =
+                inline.or_else(|| crate::analyzer::module::rust_file_scope(file.document.source));
             // A crate-root alias can enter the extern prelude. A nested alias belongs to its module.
             if physical != Some(candidate.scope) || (origin != module && origin.len() != 1) {
                 continue;

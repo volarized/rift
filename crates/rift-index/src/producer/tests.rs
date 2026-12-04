@@ -42,7 +42,7 @@ fn click() -> PackagePublication {
         name: "click".to_owned(),
         version: "8.3.3".to_owned(),
     };
-    let owner = package.owner().expect("canonical package");
+    let owner = package.namespace().expect("canonical package");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency { package }),
         SourceKind::Authored,

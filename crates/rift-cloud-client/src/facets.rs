@@ -2,7 +2,7 @@ use rift_core::SourceUnitId;
 use rift_error::RiftError;
 
 use rift_protocol::{
-    identity::{SymbolFqdn, SymbolOwner},
+    identity::{SymbolFqdn, SymbolNamespace},
     read::{
         FACETS_SOURCE_BYTES_MAX, FacetsEntry, FacetsParams, FacetsResult, Language, SymbolFacets,
         SyntaxElement,
@@ -252,7 +252,7 @@ fn source_matches(root: &SyntaxElement, element: &SyntaxElement) -> bool {
 /// Checks the syntax element's source identity and the exact number of bytes its range spans.
 fn valid_syntax_element(
     syntax_element: &SyntaxElement,
-    owner: &SymbolOwner,
+    owner: &SymbolNamespace,
     language: &Language,
 ) -> bool {
     let in_release = SourceUnitId::parse(syntax_element.unit.as_str()).is_ok_and(|unit| {

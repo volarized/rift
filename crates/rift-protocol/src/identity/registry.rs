@@ -45,7 +45,7 @@ impl Registry {
             return Err(SymbolFqdnViolation::Length.into());
         }
         if !valid_registry(value) {
-            return Err(SymbolFqdnViolation::Owner.into());
+            return Err(SymbolFqdnViolation::Namespace.into());
         }
         Ok(())
     }

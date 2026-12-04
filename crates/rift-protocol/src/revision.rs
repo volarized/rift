@@ -6,7 +6,7 @@ use rift_error::{RiftError, errors};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::identity::{
-    Registry, SYMBOL_FQDN_BYTES_MAX, SymbolFqdn, SymbolOwner, parse_release_owner,
+    Registry, SYMBOL_FQDN_BYTES_MAX, SymbolFqdn, SymbolNamespace, parse_release_namespace,
 };
 use crate::read::RevisionId;
 
@@ -58,7 +58,7 @@ pub struct Revision(Point);
 enum Point {
     Commit(String),
     Reference(String),
-    Release(SymbolOwner, String),
+    Release(SymbolNamespace, String),
     Tree(String),
 }
 
@@ -69,8 +69,8 @@ pub enum RevisionPoint<'a> {
     Commit(&'a str),
     /// A git branch, tag, or `HEAD`, optionally followed by `~N` ancestry suffixes.
     Reference(&'a str),
-    /// One package or runtime release: the versionless owner and the release's version.
-    Release(&'a SymbolOwner, &'a str),
+    /// One package or runtime release: the versionless namespace and the release's version.
+    Release(&'a SymbolNamespace, &'a str),
     /// The `<origin>.<serial>` revision of one served working tree.
     Tree(&'a str),
 }
@@ -138,17 +138,17 @@ impl Revision {
         Ok(Self(Point::Tree(revision.to_owned())))
     }
 
-    /// The revision of one release of a package or runtime owner, as
+    /// The revision of one release of a package or runtime namespace, as
     /// `rift://revision/cargo/crates.io/demo@1.0.0`.
     ///
     /// # Errors
-    /// Returns `read_invalid` naming `revision` for a local owner, invalid coordinates, or a
-    /// version the owner's ecosystem does not spell canonically.
-    pub fn release(owner: &SymbolOwner, version: &str) -> Result<Self, RiftError> {
-        if !owner.accepts_release(version) {
+    /// Returns `read_invalid` naming `revision` for a local namespace, invalid coordinates, or a
+    /// version the namespace's ecosystem does not spell canonically.
+    pub fn release(namespace: &SymbolNamespace, version: &str) -> Result<Self, RiftError> {
+        if !namespace.accepts_release(version) {
             return Err(RevisionViolation::Release.error());
         }
-        Ok(Self(Point::Release(owner.clone(), version.to_owned())))
+        Ok(Self(Point::Release(namespace.clone(), version.to_owned())))
     }
 
     /// Parses one revision IRI without resolving it.
@@ -171,8 +171,8 @@ impl Revision {
             GIT_FORM => git_point(body),
             TREE_FORM if is_tree_revision(body) => Ok(Point::Tree(body.to_owned())),
             TREE_FORM => Err(RevisionViolation::Tree),
-            _ => parse_release_owner(rest)
-                .map(|(owner, version)| Point::Release(owner, version))
+            _ => parse_release_namespace(rest)
+                .map(|(namespace, version)| Point::Release(namespace, version))
                 .map_err(|_| RevisionViolation::Release),
         }
         .map(Self)
@@ -184,18 +184,18 @@ impl Revision {
         match &self.0 {
             Point::Commit(id) => RevisionPoint::Commit(id),
             Point::Reference(name) => RevisionPoint::Reference(name),
-            Point::Release(owner, version) => RevisionPoint::Release(owner, version),
+            Point::Release(namespace, version) => RevisionPoint::Release(namespace, version),
             Point::Tree(digest) => RevisionPoint::Tree(digest),
         }
     }
 
-    /// Whether an answer about a symbol of `owner` may report this revision: a release of
+    /// Whether an answer about a symbol of `namespace` may report this revision: a release of
     /// that package or runtime, a commit or a working tree for a project.
     #[must_use]
-    pub fn answers_for(&self, owner: &SymbolOwner) -> bool {
+    pub fn answers_for(&self, namespace: &SymbolNamespace) -> bool {
         match &self.0 {
-            Point::Release(release, _) => release == owner,
-            Point::Commit(_) | Point::Tree(_) => owner.is_local(),
+            Point::Release(release, _) => release == namespace,
+            Point::Commit(_) | Point::Tree(_) => namespace.is_local(),
             Point::Reference(_) => false,
         }
     }
@@ -204,14 +204,16 @@ impl Revision {
     #[must_use]
     pub fn answers_for_symbol(&self, symbol: &SymbolFqdn, registry: Option<&Registry>) -> bool {
         match &self.0 {
-            Point::Release(owner, _) => {
-                symbol.matches_owner(owner)
+            Point::Release(namespace, _) => {
+                symbol.matches_namespace(namespace)
                     && registry.is_none_or(|registry| {
-                        matches!(owner, SymbolOwner::Package { registry: name, .. }
+                        matches!(namespace, SymbolNamespace::Package { registry: name, .. }
                             if name == registry.as_str())
                     })
             }
-            Point::Commit(_) | Point::Tree(_) => registry.is_none() && symbol.owner().is_local(),
+            Point::Commit(_) | Point::Tree(_) => {
+                registry.is_none() && symbol.namespace().is_local()
+            }
             Point::Reference(_) => false,
         }
     }
@@ -286,8 +288,8 @@ impl fmt::Display for Revision {
                 write!(formatter, "{GIT_FORM}/{spelling}")
             }
             Point::Tree(digest) => write!(formatter, "{TREE_FORM}/{digest}"),
-            Point::Release(owner, version) => {
-                formatter.write_str(&owner.release_spelling(version).unwrap_or_default())
+            Point::Release(namespace, version) => {
+                formatter.write_str(&namespace.release_spelling(version).unwrap_or_default())
             }
         }
     }

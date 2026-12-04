@@ -890,7 +890,7 @@ impl DocumentPlacement {
     pub fn with_module(mut self, module: Option<SymbolFqdn>) -> Self {
         self.module_path = module
             .as_ref()
-            .map_or_else(Vec::new, |module| module.path().namespace().to_vec());
+            .map_or_else(Vec::new, |module| module.path().module().to_vec());
         self.module = module.filter(|_| !self.module_path.is_empty());
         self
     }
@@ -1407,7 +1407,7 @@ impl crate::SyntaxSymbol {
             return self.facts(language);
         };
         let path = module.path();
-        let path = path.namespace();
+        let path = path.module();
         let Some(name) = path.last() else {
             return self.facts(language);
         };

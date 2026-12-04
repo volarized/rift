@@ -184,7 +184,9 @@ impl RiftProxy {
         deadline: tokio::time::Instant,
     ) -> Result<Response, RiftError> {
         if let Some(adjacency) = query.adjacency_selection() {
-            let owner = SymbolFqdn::parse(adjacency.seed.as_str())?.owner().clone();
+            let owner = SymbolFqdn::parse(adjacency.seed.as_str())?
+                .namespace()
+                .clone();
             if let Some(backend) = identity::backend_key(&owner) {
                 let local = identity::dispatch_id(&adjacency.seed, &backend)?;
                 let mut dispatched = request.clone();

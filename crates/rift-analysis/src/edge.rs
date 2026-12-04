@@ -268,7 +268,7 @@ impl UnitDefinitions {
                     .and_modify(|(first, shared)| {
                         *shared = shared_namespace_len(first, identity, *shared);
                     })
-                    .or_insert_with(|| (identity.clone(), identity.path().namespace().len()));
+                    .or_insert_with(|| (identity.clone(), identity.path().module().len()));
                 by_unit.entry(binding.unit().clone()).or_default().push((
                     range.start(),
                     range.end(),
@@ -287,10 +287,10 @@ impl UnitDefinitions {
                     return None;
                 }
                 let path = address.path();
-                let namespace = if shared == path.namespace().len() {
+                let namespace = if shared == path.module().len() {
                     path.with_declarations(Vec::new())
                 } else {
-                    SymbolPath::module(path.namespace()[..shared].to_vec())
+                    SymbolPath::from_module(path.module()[..shared].to_vec())
                 };
                 let module = address.with_path(&namespace).ok()?;
                 Some((unit, module))
@@ -446,22 +446,22 @@ impl<'a> DefinitionCursor<'a> {
 
 /// Number of leading namespace components the unit's declarations share.
 fn shared_namespace_len(first: &SymbolFqdn, next: &SymbolFqdn, limit: usize) -> usize {
-    if first.owner() != next.owner() || first.language() != next.language() {
+    if first.namespace() != next.namespace() || first.language() != next.language() {
         return 0;
     }
     let first = first.path();
     let next = next.path();
     if first.is_file() || next.is_file() {
         // A shared directory cannot identify a source file.
-        return if first.is_file() == next.is_file() && first.namespace() == next.namespace() {
+        return if first.is_file() == next.is_file() && first.module() == next.module() {
             limit
         } else {
             0
         };
     }
-    first.namespace()[..limit]
+    first.module()[..limit]
         .iter()
-        .zip(next.namespace())
+        .zip(next.module())
         .take_while(|(left, right)| left == right)
         .count()
 }
@@ -852,9 +852,9 @@ impl EdgeStore {
             changed |= fits > 0;
             if fits > 0 && fits < edges.len() {
                 // Give edges within the source namespace priority in a partial batch.
-                let namespace_len = from.path().namespace().len();
+                let namespace_len = from.path().module().len();
                 edges.sort_by_cached_key(|edge| {
-                    edge.to.path().namespace().len() != namespace_len
+                    edge.to.path().module().len() != namespace_len
                         || shared_namespace_len(from, &edge.to, namespace_len) != namespace_len
                 });
             }
@@ -1207,7 +1207,7 @@ mod tests {
 
     fn fixture_symbol(name: &str) -> SymbolFqdn {
         let identity = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolOwner::Local,
+            rift_protocol::identity::SymbolNamespace::Local,
             &Language {
                 name: "rust".to_owned(),
                 dialect: None,

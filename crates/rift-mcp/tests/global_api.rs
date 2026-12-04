@@ -645,15 +645,15 @@ fn package_value((manager, name, version): (&str, &str, &str)) -> Value {
     json!({"manager": manager, "registry": registry, "name": name, "version": version})
 }
 
-fn named_owner(named: &NamedPosition) -> rift_protocol::identity::SymbolOwner {
-    use rift_protocol::identity::SymbolOwner;
+fn named_owner(named: &NamedPosition) -> rift_protocol::identity::SymbolNamespace {
+    use rift_protocol::identity::SymbolNamespace;
     let (manager, name, _) = named.package;
     if manager == "stdlib" {
-        SymbolOwner::Runtime {
+        SymbolNamespace::Runtime {
             runtime: name.to_owned(),
         }
     } else {
-        SymbolOwner::Package {
+        SymbolNamespace::Package {
             manager: manager.to_owned(),
             registry: "pypi.org".to_owned(),
             name: name.to_owned(),
@@ -820,7 +820,7 @@ fn release_revision(id: &str) -> Value {
         return json!("");
     };
     let (manager, name, version) = COLLECTED;
-    let collected = rift_protocol::identity::SymbolOwner::Package {
+    let collected = rift_protocol::identity::SymbolNamespace::Package {
         manager: manager.to_owned(),
         registry: "crates.io".to_owned(),
         name: name.to_owned(),
@@ -829,7 +829,7 @@ fn release_revision(id: &str) -> Value {
         .iter()
         .map(|named| (named_owner(named), named.package.2))
         .chain(std::iter::once((collected, version)))
-        .find(|(owner, _)| identity.matches_owner(owner))
+        .find(|(owner, _)| identity.matches_namespace(owner))
         .and_then(|(owner, version)| {
             rift_protocol::revision::Revision::release(&owner, version).ok()
         });
@@ -1228,7 +1228,7 @@ pub(crate) fn collected_identity(fixture: SymbolFixture, declaration: &str) -> S
         name
     };
     rift_protocol::identity::SymbolFqdn::new(
-        rift_protocol::identity::SymbolOwner::Package {
+        rift_protocol::identity::SymbolNamespace::Package {
             manager: manager.to_owned(),
             registry: "crates.io".to_owned(),
             name: if matches!(fixture, SymbolFixture::InvalidIdentity) {

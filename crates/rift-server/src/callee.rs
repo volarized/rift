@@ -544,13 +544,15 @@ impl CalleePackage {
 
     /// The identity owner of the callee's declarations; `None` for invalid coordinates.
     #[must_use]
-    pub fn owner(&self) -> Option<rift_protocol::identity::SymbolOwner> {
+    pub fn namespace(&self) -> Option<rift_protocol::identity::SymbolNamespace> {
         match self {
-            Self::Installed(package) => package.owner().ok(),
-            Self::Runtime(runtime) => runtime.owner().ok(),
-            Self::StandardLibrary(library) => Some(rift_protocol::identity::SymbolOwner::Runtime {
-                runtime: library.runtime().to_owned(),
-            }),
+            Self::Installed(package) => package.namespace().ok(),
+            Self::Runtime(runtime) => runtime.namespace().ok(),
+            Self::StandardLibrary(library) => {
+                Some(rift_protocol::identity::SymbolNamespace::Runtime {
+                    runtime: library.runtime().to_owned(),
+                })
+            }
         }
     }
 }
@@ -658,12 +660,12 @@ impl PackageCallee {
         else {
             return None;
         };
-        if !parsed.matches_owner(owner) {
+        if !parsed.matches_namespace(owner) {
             return None;
         }
         let version = version.to_owned();
         let origin = match owner {
-            rift_protocol::identity::SymbolOwner::Package {
+            rift_protocol::identity::SymbolNamespace::Package {
                 manager,
                 registry,
                 name,
@@ -678,7 +680,7 @@ impl PackageCallee {
                 runtime: None,
                 source_kind: SourceKind::Authored,
             },
-            rift_protocol::identity::SymbolOwner::Runtime { runtime } => SymbolOrigin {
+            rift_protocol::identity::SymbolNamespace::Runtime { runtime } => SymbolOrigin {
                 location: Some(SourceLocationKind::Stdlib),
                 package: None,
                 runtime: Some(rift_protocol::read::RuntimeIdentity {

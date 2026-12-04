@@ -30,7 +30,7 @@ fn named_commonjs_analysis(
         name: "beacon".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("fixture package owner");
+    let owner = package.namespace().expect("fixture package owner");
     let origin = super::fixture::origin(&package);
     let language = ShippedLanguage::JavaScript.language();
     let paths = ["index.js", "lib/entry.js", "lib/request.js", "lib/other.js"]
@@ -52,14 +52,14 @@ fn named_commonjs_analysis(
         r#"{"name":"beacon","version":"1.0.0","main":"index.js"}"#
     };
     let metadata = [crate::PackageSource::new(&metadata_path, metadata_source)];
-    let mut modules = vec![crate::NamespaceModule::new(
+    let mut modules = vec![crate::ModuleObservation::new(
         "beacon",
         sources[0],
         &[],
         &["node", "require"],
     )];
     if conflicting_subpath {
-        modules.push(crate::NamespaceModule::new(
+        modules.push(crate::ModuleObservation::new(
             "beacon/lib/request.js",
             sources[3],
             &[],
@@ -223,7 +223,7 @@ fn conditional_analysis(files: Vec<(&str, &str)>) -> super::PackageAnalysis {
         name: "beacon".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("fixture package owner");
+    let owner = package.namespace().expect("fixture package owner");
     let origin = super::fixture::origin(&package);
     let language = ShippedLanguage::TypeScript.language();
     let files = files
@@ -245,8 +245,8 @@ fn conditional_analysis(files: Vec<(&str, &str)>) -> super::PackageAnalysis {
     let esm = [sources[0]];
     let cjs = [sources[2]];
     let modules = [
-        crate::NamespaceModule::new("beacon", sources[1], &esm, &["import"]),
-        crate::NamespaceModule::new("beacon", sources[3], &cjs, &["require"]),
+        crate::ModuleObservation::new("beacon", sources[1], &esm, &["import"]),
+        crate::ModuleObservation::new("beacon", sources[3], &cjs, &["require"]),
     ];
     let bytes = sources
         .iter()
@@ -276,7 +276,7 @@ fn syntax_element_analysis(files: Vec<(&str, &str)>) -> super::PackageAnalysis {
         runtime: "node".to_owned(),
         version: "26.11.1".to_owned(),
     };
-    let owner = runtime.owner().expect("fixture runtime owner");
+    let owner = runtime.namespace().expect("fixture runtime owner");
     let origin = rift_core::ContributionOrigin::new(
         Some(rift_core::SourceLocation::Stdlib {
             runtime: Some(runtime),
@@ -290,7 +290,7 @@ fn syntax_element_analysis(files: Vec<(&str, &str)>) -> super::PackageAnalysis {
         name: "@types/node".to_owned(),
         version: "26.6.4".to_owned(),
     };
-    let physical_owner = companion.owner().expect("companion package owner");
+    let physical_owner = companion.namespace().expect("companion package owner");
     let physical_origin = super::fixture::origin(&companion);
     let physical_unit = rift_core::SourceUnitId::for_owner(physical_owner, "fs.d.ts")
         .expect("archive-root-relative companion path");
@@ -309,7 +309,7 @@ fn syntax_element_analysis(files: Vec<(&str, &str)>) -> super::PackageAnalysis {
         crate::PackageSource::new(&files[1].0, files[1].1),
     ];
     let declarations = [sources[0]];
-    let modules = [crate::NamespaceModule::new(
+    let modules = [crate::ModuleObservation::new(
         "fs",
         sources[1],
         &declarations,
@@ -1129,7 +1129,7 @@ fn test_syntax_element_declare_module_members_join_the_runtime_module() {
     let unit = rift_core::SourceUnitId::parse(&companion.unit.0).expect("physical companion unit");
     assert_eq!(unit.key().as_str(), "fs.d.ts");
     assert!(unit.source_owner().is_some_and(|owner| matches!(owner,
-        rift_protocol::identity::SymbolOwner::Package { manager, registry, name }
+        rift_protocol::identity::SymbolNamespace::Package { manager, registry, name }
             if manager == "npm" && registry == "registry.npmjs.org"
                 && name == "@types/node")));
     assert!(
@@ -1368,7 +1368,7 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
         name: "beacon".to_owned(),
         version: "1.0.0".to_owned(),
     };
-    let owner = package.owner().expect("fixture owner");
+    let owner = package.namespace().expect("fixture owner");
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Dependency {
             package: package.clone(),

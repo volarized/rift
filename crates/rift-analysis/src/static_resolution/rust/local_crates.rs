@@ -6,8 +6,8 @@ use rift_core::ProjectPath;
 use rift_syntax::StaticCall;
 
 use super::{File, Namespaces, Target, Work};
-use crate::NamespaceInput;
-use crate::analyzer::namespace::cargo_library_target;
+use crate::ModulePlacementInput;
+use crate::analyzer::module::cargo_library_target;
 
 #[derive(Default)]
 pub(super) struct LocalCrates {
@@ -17,13 +17,13 @@ pub(super) struct LocalCrates {
 
 impl LocalCrates {
     pub(super) fn from_manifests(
-        input: &NamespaceInput<'_>,
+        input: &ModulePlacementInput<'_>,
         roots: &BTreeMap<String, Option<&str>>,
         files: &BTreeMap<&str, File<'_>>,
         work: &mut Work,
     ) -> Option<Self> {
         let mut result = Self::default();
-        if !input.owner().is_local() || roots.len() < 2 {
+        if !input.namespace().is_local() || roots.len() < 2 {
             return Some(result);
         }
         let mut manifests = BTreeMap::new();
