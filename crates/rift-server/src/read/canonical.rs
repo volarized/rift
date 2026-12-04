@@ -399,7 +399,7 @@ impl LocalSymbolViewInput {
         deadline: std::time::Instant,
     ) -> Result<InventoryCoverage, RiftError> {
         use rift_protocol::read::FacetsParams;
-        use rift_search::sparql::SymbolAddress;
+        use rift_search::sparql::{RevisionIri, SymbolAddress};
 
         let coverage = self.project_symbols(selection.symbols, dataset, cancellation, deadline)?;
         for (id, symbol) in self.material.index.objects() {
@@ -415,6 +415,7 @@ impl LocalSymbolViewInput {
             loop {
                 check_graph_projection(cancellation, deadline)?;
                 let page = reads.facets(&request)?;
+                let revision = RevisionIri::parse(&page.revision.to_string())?;
                 for syntax_element in page
                     .declarations
                     .into_iter()
@@ -422,6 +423,7 @@ impl LocalSymbolViewInput {
                 {
                     dataset.insert_declared_syntax_element(
                         id,
+                        &revision,
                         &syntax_element,
                         selection.source,
                     )?;

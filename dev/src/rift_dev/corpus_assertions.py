@@ -225,14 +225,25 @@ def unit_path(element: JsonObject) -> str | None:
 
 
 def facet_syntax(answer: JsonObject) -> list[JsonObject]:
-    """Read the syntax structure carried by each declaration in a facets answer."""
-    return [
-        object_value(element, "syntax element")
-        for value in array_value(answer.get("declarations"), "facets declarations")
-        for element in array_value(
-            object_value(value, "declaration").get("syntax"), "syntax"
-        )
-    ]
+    """Read each declaration's syntax and verify its facet address."""
+    elements: list[JsonObject] = []
+    for value in array_value(answer.get("declarations"), "facets declarations"):
+        declaration = object_value(value, "declaration")
+        facet = object_value(declaration.get("span"), "facet span")
+        unit = string_value(facet.get("unit"), "facet unit")
+        span = object_value(facet.get("range"), "facet range")
+        start = number(span.get("start"), "facet start")
+        end = number(span.get("end"), "facet end")
+        require(start <= end, "facet bounds are reversed")
+        expected = {"unit": unit, "range": {"start": start, "end": end}}
+        for value in array_value(declaration.get("syntax"), "syntax"):
+            element = object_value(value, "syntax element")
+            require(
+                element.get("facet") == expected and element.get("unit") == unit,
+                f"syntax element names another facet at {expected}",
+            )
+            elements.append(element)
+    return elements
 
 
 def warnings(answer: JsonObject) -> list[JsonObject]:
@@ -707,11 +718,7 @@ def churn_answer(
     warnings(answer)
     if tool == "facets":
         elements = facet_syntax(answer)
-        matches = [
-            element
-            for element in elements
-            if element.get("index") == 0 and element.get("declaration") is not None
-        ]
+        matches = [element for element in elements if element.get("index") == 0]
         require(
             answer.get("fqdn") is not None and len(matches) == 1,
             "elements lost probe declaration",

@@ -307,9 +307,11 @@ Each symbol from a project that refuses its read carries the reason `read_failed
 
 ## Facets [#tool-facets]
 
-Pass a symbol FQDN from `search` or `symbols` as `fqdn` to `facets`, or a list of them, when you need a
-declaration's byte range and edges. A successful answer holds one entry per symbol, in request
-order. Each unavailable entry carries its `fqdn` and a typed `reason`.
+Pass a symbol FQDN from `search` or `symbols` as `fqdn` to `facets`, or a list of them, to read
+the symbol's facets and edges. The `span` of each facet gives its source unit and byte range
+at the answer's `revision`. Facets are ordered by unit, start byte and end byte. A successful
+answer holds one entry per symbol, in request order. Each unavailable entry carries its `fqdn`
+and a typed `reason`.
 
 When a server reads several symbols, a failed global request gives each affected symbol the
 reason `read_failed`. The server uses the same reason for a project symbol with no declaration.
@@ -319,7 +321,8 @@ and that read fails. The proxy handles lists spanning projects as it does for
 
 <ReadExample name="symbol-facets" />
 
-Use the JSON response for syntax elements within a declaration.
+Use the JSON response for syntax elements within a facet. Each syntax element names its facet
+by span and gives its preorder `index` within that facet.
 
 For a package or runtime symbol, Rift reads the global API at the release `revision`
 names, or at the version the project's dependencies pin when the request names none.

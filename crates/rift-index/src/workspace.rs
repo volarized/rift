@@ -3006,11 +3006,12 @@ const DIRECT_DECLARATIONS_MAX: usize = 4_096;
 struct SymbolDeclarations {
     incomplete_languages: BTreeSet<String>,
     canonical: BTreeMap<SymbolFqdn, Vec<(ProjectPath, usize)>>,
+    facet_order: BTreeMap<SymbolFqdn, Vec<usize>>,
     provider: BTreeMap<String, Vec<(ProjectPath, usize)>>,
     objects: BTreeMap<SymbolFqdn, usize>,
     assembled: BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>>,
-    facts: BTreeMap<(ProjectPath, usize), rift_protocol::symbol_read::SymbolDeclaration>,
-    addresses: BTreeMap<(ProjectPath, usize), (SymbolFqdn, usize)>,
+    facts: BTreeMap<(ProjectPath, usize), rift_protocol::symbol_read::SymbolFacet>,
+    addresses: BTreeMap<(ProjectPath, usize), SymbolFqdn>,
 }
 
 /// The assembled record one declaration belongs to, as the directory build already holds it.
@@ -3024,16 +3025,9 @@ enum HeldRecordObject<'a> {
 }
 
 impl SymbolDeclarations {
-    /// The symbol one declaration binds, and the declaration's ordinal among that symbol's
-    /// bindings in the order a symbol read lists them.
-    pub(super) fn address(
-        &self,
-        path: &ProjectPath,
-        position: usize,
-    ) -> Option<(&SymbolFqdn, usize)> {
-        self.addresses
-            .get(&(path.clone(), position))
-            .map(|(identity, ordinal)| (identity, *ordinal))
+    /// The established symbol one declaration binds.
+    pub(super) fn address(&self, path: &ProjectPath, position: usize) -> Option<&SymbolFqdn> {
+        self.addresses.get(&(path.clone(), position))
     }
 
     fn object_positions<'a>(
@@ -5082,10 +5076,7 @@ impl WorkspaceIndex {
     pub fn exact_relative_singleton(
         &self,
         key: &SymbolFqdn,
-    ) -> Option<(
-        ReadableSymbol,
-        rift_protocol::symbol_read::SymbolDeclaration,
-    )> {
+    ) -> Option<(ReadableSymbol, rift_protocol::symbol_read::SymbolFacet)> {
         if self.symbol_declarations.get().is_some() {
             return None;
         }
@@ -5305,26 +5296,21 @@ impl WorkspaceIndex {
             .transpose()
     }
 
-    /// The symbol the declaration at `position` of `path`'s symbols binds, and that
-    /// declaration's ordinal among the symbol's declarations in the order
-    /// [`Self::symbols_by_identity_page`] lists them. `None` for a declaration without an
-    /// established identity.
+    /// The established identity of the declaration at `position` in `path`.
     ///
     /// # Errors
     /// Returns [`RiftError`] when the canonical declaration directory cannot be built.
-    pub fn declaration_address(
+    pub fn symbol_fqdn_at(
         &self,
         path: &ProjectPath,
         position: usize,
-    ) -> Result<Option<(SymbolFqdn, usize)>, RiftError> {
+    ) -> Result<Option<SymbolFqdn>, RiftError> {
         let declarations = self
             .symbol_declarations
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
             .as_ref()
             .map_err(Clone::clone)?;
-        Ok(declarations
-            .address(path, position)
-            .map(|(identity, ordinal)| (identity.clone(), ordinal)))
+        Ok(declarations.address(path, position).cloned())
     }
 
     /// Returns a bounded page of physical declarations and the complete binding count.
@@ -5337,22 +5323,43 @@ impl WorkspaceIndex {
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
+        self.symbol_matches_page(identity, offset, limit, false)
+    }
+
+    /// Returns one page of a symbol's facets in source unit and byte range order.
+    ///
+    /// # Errors
+    /// Returns the existing result-limit refusal or failed symbol assembly.
+    pub fn facets_by_identity_page(
+        &self,
+        identity: &SymbolFqdn,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
+        self.symbol_matches_page(identity, offset, limit, true)
+    }
+
+    fn symbol_matches_page(
+        &self,
+        identity: &SymbolFqdn,
+        offset: usize,
+        limit: usize,
+        source_order: bool,
+    ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
         self.validate_result_limit(limit)?;
         let declarations = self
             .symbol_declarations
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
             .as_ref()
             .map_err(Clone::clone)?;
-        let (bindings, total) = declarations.page(identity, offset, limit);
+        let (bindings, total) = declarations.page(identity, offset, limit, source_order);
         let page = bindings
-            .iter()
             .filter_map(|(path, index)| self.declaration_match(path, *index))
             .collect();
         Ok((page, total))
     }
 
-    /// Orders one symbol's declarations as a read lists them: an exact name first, then the
-    /// declarations that define the symbol before its implementations.
+    /// Ranks the declarations that define a symbol before its implementations.
     fn order_declarations(&self, bindings: &mut Vec<(ProjectPath, usize)>) {
         let declared = bindings
             .iter()
@@ -5393,7 +5400,7 @@ impl WorkspaceIndex {
         provider: &str,
         assembled: &ReadableSymbol,
         starts: &[usize],
-    ) -> Result<rift_protocol::symbol_read::SymbolDeclaration, RiftError> {
+    ) -> Result<rift_protocol::symbol_read::SymbolFacet, RiftError> {
         let missing = || {
             errors::index::workspace_provider()
                 .path(std::path::Path::new(matched.file.path().as_str()))
@@ -5406,7 +5413,7 @@ impl WorkspaceIndex {
         let supplied = contribution.facts().ok_or_else(&missing)?;
         let binding = contribution.source().ok_or_else(&missing)?;
         let combined = assembled.facts();
-        Ok(rift_protocol::symbol_read::SymbolDeclaration {
+        Ok(rift_protocol::symbol_read::SymbolFacet {
             origin: AssembledSymbol::wire_origin(contribution.origin()),
             path: Some(rift_protocol::read::ProjectPath(
                 matched.file.path().as_str().to_owned(),
@@ -5444,16 +5451,15 @@ impl WorkspaceIndex {
         identity: &SymbolFqdn,
         offset: usize,
         limit: usize,
-    ) -> Result<(Vec<rift_protocol::symbol_read::SymbolDeclaration>, usize), RiftError> {
+    ) -> Result<(Vec<rift_protocol::symbol_read::SymbolFacet>, usize), RiftError> {
         self.validate_result_limit(limit)?;
         let declarations = self
             .symbol_declarations
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
             .as_ref()
             .map_err(Clone::clone)?;
-        let (bindings, total) = declarations.page(identity, offset, limit);
+        let (bindings, total) = declarations.page(identity, offset, limit, true);
         let page = bindings
-            .iter()
             .map(|binding| {
                 declarations
                     .facts
@@ -5596,10 +5602,22 @@ impl WorkspaceIndex {
             self.order_declarations(bindings);
         }
         for (identity, bindings) in &declarations.canonical {
-            for (ordinal, binding) in bindings.iter().enumerate() {
+            if bindings.len() > 1 {
+                let mut order = (0..bindings.len()).collect::<Vec<_>>();
+                order.sort_by_cached_key(|&position| {
+                    declarations
+                        .facts
+                        .get(&bindings[position])
+                        .and_then(rift_protocol::symbol_read::SymbolFacet::span)
+                });
+                if order.iter().copied().ne(0..bindings.len()) {
+                    declarations.facet_order.insert(identity.clone(), order);
+                }
+            }
+            for binding in bindings {
                 declarations
                     .addresses
-                    .insert(binding.clone(), (identity.clone(), ordinal));
+                    .insert(binding.clone(), identity.clone());
             }
         }
         Ok(declarations)
@@ -5850,7 +5868,7 @@ impl WorkspaceIndex {
         if let Some(document) = self.syntax(path)? {
             let source = self.file(path).map_or("", IndexedFile::source);
             let declarations = (0..document.symbols().len())
-                .map(|position| self.declaration_address(path, position))
+                .map(|position| self.symbol_fqdn_at(path, position))
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(LocatedSyntax::in_document(
                 &document,
@@ -9221,7 +9239,7 @@ mod tests {
     }
 
     fn assert_original_binding_facts(
-        binding: &rift_protocol::symbol_read::SymbolDeclaration,
+        binding: &rift_protocol::symbol_read::SymbolFacet,
         expected: SymbolMatch<'_>,
         object: &ReadableSymbol,
     ) {
@@ -9298,7 +9316,7 @@ mod tests {
             assert_eq!(
                 established,
                 index
-                    .declaration_address(file.path(), position)
+                    .symbol_fqdn_at(file.path(), position)
                     .expect("full declaration address")
                     .is_some()
             );
@@ -9336,7 +9354,11 @@ mod tests {
         let all = index
             .symbols_by_identity(identity, 10)
             .expect("all bindings");
+        let (ordered, facet_count) = index
+            .facets_by_identity_page(identity, 0, 10)
+            .expect("physical order");
         assert_eq!(all.len(), 3);
+        assert_eq!(facet_count, 3);
         assert_eq!(object.facts().signatures_slice().len(), 3);
         assert_eq!(object.facts().documentation_blocks().len(), 3);
         for (offset, expected) in all.iter().enumerate() {
@@ -9352,7 +9374,7 @@ mod tests {
                 .declarations_by_identity_page(identity, offset, 1)
                 .expect("cached original fact positions");
             assert_eq!(count, 3);
-            assert_original_binding_facts(&facts[0], *expected, &object);
+            assert_original_binding_facts(&facts[0], ordered[offset], &object);
             assert_eq!(
                 index
                     .assembled_symbol(page[0])

@@ -400,16 +400,17 @@ impl AcquiredAdjacency {
             {
                 return Err(coverage_failure());
             }
-            for (position, declaration) in item.declarations.iter().enumerate() {
+            let revision = &self.remote_revision(id)?.iri;
+            for declaration in &item.declarations {
                 let unit = declaration.unit.as_ref().ok_or_else(coverage_failure)?;
                 let text = sources
                     .get(unit)
                     .and_then(|source| source.text.as_deref())
                     .ok_or_else(coverage_failure)?;
                 let excerpt = source_slice(text, &declaration.range)?;
-                dataset.insert_declaration_excerpt(
+                dataset.insert_facet_excerpt(
                     id,
-                    position,
+                    revision,
                     SyntaxLocation {
                         unit,
                         range: &declaration.range,

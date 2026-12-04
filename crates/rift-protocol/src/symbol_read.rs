@@ -413,10 +413,10 @@ fn default_page() -> u64 {
     crate::read::PAGE_DEFAULT
 }
 
-/// One source binding for a logical object. Source-less objects have no bindings.
+/// One facet of a logical symbol, at the answer's revision.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SymbolDeclaration {
+pub struct SymbolFacet {
     /// Contextual owner and source kind of this declaration's source.
     pub origin: SymbolOrigin,
     /// Repository-relative path. Exactly one of `path` and `unit` is present.
@@ -438,7 +438,21 @@ pub struct SymbolDeclaration {
     pub documentation_indices: Vec<u64>,
 }
 
-impl SymbolDeclaration {
+impl SymbolFacet {
+    /// The facet's unit and byte range, at the answer's revision.
+    #[must_use]
+    pub fn span(&self) -> Option<crate::read::SourceUnitSpan> {
+        let unit = match (&self.path, &self.unit) {
+            (Some(path), None) => SourceUnitId::project(&path.0),
+            (None, Some(unit)) => unit.clone(),
+            _ => return None,
+        };
+        Some(crate::read::SourceUnitSpan {
+            unit,
+            range: self.range.clone(),
+        })
+    }
+
     /// Checks location and projection references against their one owning symbol.
     #[must_use]
     pub fn is_valid_for(&self, symbol: &Symbol) -> bool {
@@ -548,7 +562,7 @@ pub enum ExactSymbolResult {
         revision: Revision,
         /// Declaration bindings in deterministic source order.
         #[schemars(length(max = PAGE_LIMIT_MAX))]
-        declarations: Vec<SymbolDeclaration>,
+        declarations: Vec<SymbolFacet>,
         /// The requested page and complete declaration count.
         pagination: crate::read::Pagination,
         /// Requested timeline for the logical symbol.

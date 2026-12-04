@@ -7491,12 +7491,14 @@ done
         let structured = &structured["symbols"][0];
         let item = &structured["declarations"][0];
         assert_eq!(item["kind"], json!("function_item"), "{structured}");
-        assert_eq!(item["declaration"], json!(0), "{structured}");
+        assert!(item.get("declaration").is_none(), "{structured}");
+        assert_eq!(item["span"], item["source"]["span"], "{structured}");
         assert_eq!(item["source"]["text"], "pub fn beacon() {}");
         assert_eq!(structured["fqdn"], json!(id), "{structured}");
         assert!(structured.get("facets").is_none());
 
         assert_eq!(item["syntax"][0]["index"], 0, "{structured}");
+        assert_eq!(item["syntax"][0]["facet"], item["span"], "{structured}");
         assert_eq!(item["syntax"][0]["source"], item["source"]["text"]);
         for field in ["path", "position", "scope", "syntax"] {
             let request = json!({"fqdn": id, field: true});
@@ -11698,7 +11700,12 @@ done
             facets
                 .declarations
                 .first()
-                .is_some_and(|declaration| declaration.facet.declaration == 0
+                .is_some_and(|declaration| declaration
+                    .facet
+                    .span
+                    .unit
+                    .as_str()
+                    .ends_with("src/blob.rs")
                     && declaration.facet.source.text.contains("BLOB")),
             "{facets:?}"
         );

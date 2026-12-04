@@ -18,7 +18,6 @@ pub(super) fn facets_request() -> FacetsParams {
 fn syntax_element_json(index: u64, kind: &str, start: u64, source: &str) -> Value {
     let end = start + u64::try_from(source.len()).expect("fixture source length fits u64");
     json!({
-        "declaration": 0,
         "index": index,
         "unit": UNIT,
         "language": "rust",
@@ -47,22 +46,44 @@ pub(super) fn single_syntax_element_response_json(source_bytes: usize) -> Value 
 }
 
 fn facet_response(syntax: &[Value]) -> Value {
-    let declarations = syntax.first().map(|root| json!({
-        "declaration": root["declaration"], "kind": root["kind"], "range": root["range"],
-        "source": {"span": {"unit": root["unit"], "range": root["range"]}, "text": root["source"]},
-        "syntax": syntax,
-    })).into_iter().collect::<Vec<_>>();
+    let declarations = syntax
+        .first()
+        .map(|root| {
+            let span = json!({"unit": root["unit"], "range": root["range"]});
+            let syntax = syntax
+                .iter()
+                .cloned()
+                .map(|mut element| {
+                    element["facet"] = span.clone();
+                    element
+                })
+                .collect::<Vec<_>>();
+            json!({
+                "span": span, "kind": root["kind"],
+                "source": {"span": span, "text": root["source"]},
+                "syntax": syntax,
+            })
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
     json!({"fqdn": SYMBOL, "revision": RELEASE, "pagination": {"page":1,"pages":u64::from(!declarations.is_empty()),"max_results":10,"total":declarations.len()}, "declarations": declarations})
 }
 
-/// Sets the declaration's ordinal and every syntax element's owner together.
-fn set_ordinal(declaration: &mut Value, ordinal: u64) {
-    declaration["declaration"] = json!(ordinal);
+/// Moves a facet and its syntax to a distinct place in the same source unit.
+fn move_facet(declaration: &mut Value, offset: u64) {
+    let shift = |range: &mut Value| {
+        for bound in ["start", "end"] {
+            range[bound] = json!(range[bound].as_u64().expect("fixture byte offset") + offset);
+        }
+    };
+    shift(&mut declaration["span"]["range"]);
+    shift(&mut declaration["source"]["span"]["range"]);
     for element in declaration["syntax"]
         .as_array_mut()
         .expect("fixture syntax")
     {
-        element["declaration"] = json!(ordinal);
+        shift(&mut element["facet"]["range"]);
+        shift(&mut element["range"]);
     }
 }
 
@@ -266,7 +287,16 @@ async fn a_global_api_without_the_facets_feature_refuses_before_the_read() {
 /// the contract, refuses as an invalid response.
 #[tokio::test]
 async fn facets_breaking_the_contract_refuse_as_invalid_responses() {
-    let mutations: [AnswerMutation; 8] = [
+    let mutations: [AnswerMutation; 11] = [
+        ("old facet ordinal", |answer| {
+            answer["declarations"][0]["declaration"] = json!(0);
+        }),
+        ("old syntax ordinal", |answer| {
+            answer["declarations"][0]["syntax"][1]["declaration"] = json!(0);
+        }),
+        ("syntax points to a different facet", |answer| {
+            answer["declarations"][0]["syntax"][1]["facet"]["range"]["start"] = json!(1);
+        }),
         ("project file unit", |answer| {
             answer["declarations"][0]["syntax"][1]["unit"] =
                 json!("rift://source/project/src/lib.rs");
@@ -294,7 +324,7 @@ async fn facets_breaking_the_contract_refuse_as_invalid_responses() {
             let half = usize::try_from(FACETS_SOURCE_BYTES_MAX / 2 + 1).expect("bound fits usize");
             let one = single_syntax_element_response_json(half);
             let mut second = one["declarations"][0].clone();
-            set_ordinal(&mut second, 1);
+            move_facet(&mut second, half as u64);
             answer["declarations"] = json!([one["declarations"][0].clone(), second]);
         }),
     ];
@@ -332,9 +362,9 @@ async fn a_page_over_the_advertised_declaration_bound_refuses() {
         .page_limit_max;
     let count = usize::try_from(advertised).expect("advertised bound fits usize") + 1;
     let declarations = (0..count)
-        .map(|ordinal| {
+        .map(|position| {
             let mut declaration = facets_response_json()["declarations"][0].clone();
-            set_ordinal(&mut declaration, ordinal as u64);
+            move_facet(&mut declaration, position as u64 * 64);
             declaration
         })
         .collect::<Vec<_>>();

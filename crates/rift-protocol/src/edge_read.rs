@@ -4,7 +4,7 @@ use crate::read::{
     Edge, EdgeKind, PackageIdentity, RuntimeIdentity, SourceUnitId, SourceUnitSpan, Symbol,
     SymbolFqdn, TraversalDirection,
 };
-use crate::symbol_read::{CapturedView, CapturedViewId, SymbolDeclaration, SymbolFqdns};
+use crate::symbol_read::{CapturedView, CapturedViewId, SymbolFacet, SymbolFqdns};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -169,7 +169,7 @@ pub struct QuerySymbol {
     /// The logical symbol's current selected facts.
     pub symbol: Symbol,
     /// Physical declarations, preserving their association indices.
-    pub declarations: Vec<SymbolDeclaration>,
+    pub declarations: Vec<SymbolFacet>,
 }
 
 /// Selected source bytes, when their projection was requested.

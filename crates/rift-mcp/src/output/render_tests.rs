@@ -3089,7 +3089,7 @@ fn facets_render_declaration_location_source_and_edges_heading() {
     let answer = example::<SymbolFacets>(0);
     let text = rendered(&answer);
     let declaration = &answer.declarations[0];
-    assert!(text.contains("facet 1 of "), "{text}");
+    assert!(text.contains("facet of "), "{text}");
     assert!(
         text.contains("declared in src/config.rs | bytes "),
         "{text}"
@@ -3546,7 +3546,7 @@ fn canonical_symbol_render_keeps_source_less_object_without_physical_bindings() 
 
 #[test]
 fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation() {
-    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolDeclaration, SymbolResult};
+    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolFacet, SymbolResult};
     use rift_protocol::read::{SourceExcerpt, SourceUnitSpan};
     let id = "rift://symbol/local/rust/app/a#A";
     let mut logical = symbol(Some(id), "A");
@@ -3557,8 +3557,8 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
     let source = "// original\nstruct A;";
     let span = range(0, source.len() as u64);
     let answer = SymbolResult::Found(Box::new(FoundSymbol {
-        declarations: vec![SymbolDeclaration {
-            binding: rift_protocol::symbol_read::SymbolDeclaration {
+        declarations: vec![SymbolFacet {
+            binding: rift_protocol::symbol_read::SymbolFacet {
                 origin: logical.origin.clone(),
                 path: Some(project_path("a.rs")),
                 unit: None,
@@ -3586,7 +3586,7 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
     assert_eq!(
         rendered(&answer),
         format!(
-            "{id}\npage 2/2, total 2 results\nfacets 2/2:\n\ta.rs:1 | bytes 0..{}\n\tsource:\n\t\t// original\n\t\tstruct A;\n\tdoc:\n\t\tA declaration.\n",
+            "{id}\npage 2/2, total 2 results\nfacet:\n\ta.rs:1 | bytes 0..{}\n\tsource:\n\t\t// original\n\t\tstruct A;\n\tdoc:\n\t\tA declaration.\n",
             source.len()
         )
     );

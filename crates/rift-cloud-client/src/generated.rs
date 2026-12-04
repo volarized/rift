@@ -2686,10 +2686,10 @@ pub enum ExactSymbolResult {
     /// The exact selection cannot establish presence or absence.
     Object3(ExactSymbolResultObject3),
 }
-/// One source binding for a logical object. Source-less objects have no bindings.
+/// One facet of a logical symbol, at the answer's revision.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
-pub struct SymbolDeclaration {
+pub struct SymbolFacet {
     /// Where a symbol belongs and how its declaration came to exist. Source location and
     /// generation are separate: generated code can belong to the project or to a dependency.
     /// Absent from `Symbol` entirely when it says a project declaration, authored, with no
@@ -3356,19 +3356,19 @@ pub struct FacetsResult {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum FacetsEntry {
-    /// Declarations of one symbol, each with its location, source, and syntax structure.
+    /// Facets of one symbol, each with its location, source, and syntax structure.
     #[default]
     Symbol(SymbolFacets),
     /// A symbol whose declarations could not be read; the other entries of the answer stand.
     Unavailable(UnavailableFacets),
 }
-/// Declarations of one symbol, each with its location, source, and syntax structure.
+/// Facets of one symbol, each with its location, source, and syntax structure.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct SymbolFacets {
     /// Canonical fully qualified name (FQDN) of a symbol. The path names the symbol's module and the fragment names a declaration within it. A registry selects the defining registry of a package. A release revision selects a package or runtime version.
     pub fqdn: String,
-    /// Declarations in symbol order, with each declaration's syntax elements in pre-order.
+    /// Facets in unit and byte range order. Each facet lists its syntax elements in preorder.
     pub declarations: Vec<FacetDeclaration>,
     /// The requested page and the size of its complete result set.
     pub pagination: Pagination,
@@ -3378,20 +3378,14 @@ pub struct SymbolFacets {
     #[default(Some(Default::default()))]
     pub warnings: Option<Vec<ReadWarning>>,
 }
-/// One facet: a declaration with its location, source, and syntax structure.
+/// One facet with its location, source, and syntax structure.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct FacetDeclaration {
-    /// Declaration ordinal in the symbol, from zero.
-    pub declaration: u64,
+    /// One byte range in a source-catalog unit.
+    pub span: SourceUnitSpan,
     /// A provider-local kind preserving the construct name used by that language implementation.
     pub kind: String,
-    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
-    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
-    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
-    /// another, so that `end` is never below `start` is asserted by the surface
-    /// validation tests instead.
-    pub range: TextRange,
     /// A copy of source from the catalog. The unit may belong to the project, a dependency, or
     /// the standard library; the excerpt preserves bytes as they were when the answer was
     /// produced.
@@ -3492,22 +3486,17 @@ impl<'de> serde::Deserialize<'de> for RegionRole {
         }
     }
 }
-/// One syntax element of a source unit's syntax tree, with its source text, addressed by its place inside
-/// a symbol. A syntax element inside a declaration's item subtree is syntax element `index` of declaration
-/// `declaration` of the symbol the read names; a syntax element outside every declaration is syntax element `index`
-/// of its `unit`. Indexes count in pre-order from 0 at the declaration's item syntax element, or from 0 at
-/// the unit's file syntax element, and skip the subtrees of nested declarations, whose syntax elements belong to the
-/// nested symbol. The address names a place at the read's revision: an edit renumbers the syntax elements
-/// after it.
+/// One syntax element with its source text. Inside a symbol's facet, `index` counts from 0 in
+/// the facet's item subtree. Outside every facet, `index` counts from 0 in the source unit.
+/// Both counts follow pre-order and skip the subtrees of nested facets. The address selects a
+/// syntax element at the answer's `revision`.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct SyntaxElement {
-    /// Ordinal of the declaration holding this syntax element among the declarations of the symbol the
-    /// read names, from 0 in the order a symbol read lists them. Absent for a syntax element outside
-    /// every declaration: the file syntax element, an import, a top-level statement.
-    pub declaration: Option<u64>,
-    /// Pre-order position of this syntax element inside its declaration's item subtree, or inside its
-    /// unit when `declaration` is absent. The item syntax element and the unit's file syntax element are 0.
+    /// One byte range in a source-catalog unit.
+    pub facet: Option<SourceUnitSpan>,
+    /// Pre-order position inside the facet, or inside the unit when `facet` is absent.
+    /// The facet's item syntax element and the unit's file syntax element are 0.
     pub index: u64,
     /// Physical source identity with a defining package or runtime owner, or a source resolver and canonical unit key. It names no revision: a read selects the revision whose bytes it answers. The codec validates decoded paths, UTF-8 and canonical percent-encoding before lookup.
     pub unit: String,
@@ -3530,7 +3519,7 @@ pub struct SyntaxElement {
     /// The syntax element's named parts, including its function body and documentation. Absent when empty.
     #[default(Some(Default::default()))]
     pub regions: Option<Vec<FacetRegion>>,
-    /// `index` of the syntax element this one is nested inside, in the same declaration or unit. Absent
+    /// `index` of the syntax element this one is nested inside, in the same facet or unit. Absent
     /// for syntax element 0.
     pub parent: Option<u64>,
     /// Facts a provider carries that the model has no field for, under a reverse-domain key.
@@ -3968,7 +3957,7 @@ pub struct QuerySymbol {
     /// and is connected through Edge.
     pub symbol: Symbol,
     /// Physical declarations, preserving their association indices.
-    pub declarations: Vec<SymbolDeclaration>,
+    pub declarations: Vec<SymbolFacet>,
 }
 /// Selected source bytes, when their projection was requested.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -5737,7 +5726,7 @@ pub struct ExactSymbolResultObject {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<manager>/<registry>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
     /// Declaration bindings in deterministic source order.
-    pub declarations: Vec<SymbolDeclaration>,
+    pub declarations: Vec<SymbolFacet>,
     /// The requested page and the size of its complete result set.
     pub pagination: Pagination,
     /// One symbol's history as edges from the symbol to the points that touched it. A project

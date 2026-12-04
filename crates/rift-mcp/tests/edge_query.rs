@@ -1079,8 +1079,8 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
     assert_eq!(facets["pagination"]["total"], json!(1), "{facets}");
     assert_eq!(facets["declarations"][0]["source"]["text"], json!(""));
     assert_eq!(
-        facets["declarations"][0]["range"],
-        json!({"start":0,"end":0})
+        facets["declarations"][0]["span"],
+        json!({"unit":"rift://source/project/pkg/empty.py","range":{"start":0,"end":0}})
     );
     client.cancel().await?;
     task.await?;

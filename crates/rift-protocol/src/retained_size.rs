@@ -200,7 +200,7 @@ impl GetSize for crate::read::TextRange {
     }
 }
 heap_fields!(
-    crate::symbol_read::SymbolDeclaration,
+    crate::symbol_read::SymbolFacet,
     origin,
     path,
     unit,

@@ -11,7 +11,7 @@ use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::mcp_edges::{SYMBOL_EDGES_MAX, SymbolEdge, SymbolEdges};
 use rift_protocol::mcp_facets::SymbolFacets;
 use rift_protocol::mcp_symbol::{
-    FoundSymbol, SymbolDeclaration, SymbolResult, SymbolSection, SymbolSections,
+    FoundSymbol, SymbolFacet, SymbolResult, SymbolSection, SymbolSections,
 };
 use rift_protocol::read::{
     ExactKind, FACETS_DECLARATIONS_MAX, FACETS_SOURCE_BYTES_MAX, FacetsParams, PackageIdentity,
@@ -94,7 +94,7 @@ pub(super) fn project_symbol_edges(
     })
 }
 
-fn project_sources(reads: &ReadService, declarations: &mut [SymbolDeclaration]) {
+fn project_sources(reads: &ReadService, declarations: &mut [SymbolFacet]) {
     let mut remaining = FACETS_SOURCE_BYTES_MAX;
     let mut omitted = false;
     for declaration in declarations {
@@ -277,20 +277,23 @@ fn attach_facet_edges<'a, Unit: Ord + 'a>(
     source_unit: impl Fn(&SourceUnitId) -> Option<Unit>,
 ) {
     let mut scopes: BTreeMap<Unit, Vec<_>> = BTreeMap::new();
-    for (ordinal, declaration) in facets.declarations.iter().enumerate() {
-        let span = &declaration.facet.source.span;
+    for (position, declaration) in facets.declarations.iter().enumerate() {
+        let span = &declaration.facet.span;
         if let Some(unit) = source_unit(&span.unit) {
-            scopes.entry(unit).or_default().push((ordinal, &span.range));
+            scopes
+                .entry(unit)
+                .or_default()
+                .push((position, &span.range));
         }
     }
     let mut selected = vec![BTreeSet::new(); facets.declarations.len()];
     let mut budget = EdgeBudget::default();
     'records: for (edge, unit, occurrence) in records {
         if let Some(ranges) = scopes.get(unit) {
-            for &(ordinal, span) in ranges {
+            for &(position, span) in ranges {
                 if occurrence.start >= span.start
                     && occurrence.end <= span.end
-                    && !budget.admit(&mut selected[ordinal], edge)
+                    && !budget.admit(&mut selected[position], edge)
                 {
                     section_warning("edges", "the selected facet edge bound omits some edges");
                     break 'records;
@@ -354,7 +357,7 @@ async fn attach_release_sources(
     id: &SymbolFqdn,
     revision: &Revision,
     offset: usize,
-    declarations: &mut [SymbolDeclaration],
+    declarations: &mut [SymbolFacet],
 ) {
     let result = release_sources(client, deadline, id, revision, offset, declarations).await;
     if let Err(error) = result {
@@ -376,7 +379,7 @@ async fn release_sources(
     id: &SymbolFqdn,
     revision: &Revision,
     offset: usize,
-    declarations: &mut [SymbolDeclaration],
+    declarations: &mut [SymbolFacet],
 ) -> Result<(), ToolFailure> {
     let capabilities = within_deadline(deadline, "symbols", client.capabilities()).await?;
     let per_page = usize::try_from(capabilities.bounds.page_limit_max)
@@ -384,6 +387,11 @@ async fn release_sources(
         .clamp(1, FACETS_DECLARATIONS_MAX);
     let first = offset / per_page + 1;
     let last = offset.saturating_add(declarations.len().saturating_sub(1)) / per_page + 1;
+    let positions: BTreeMap<_, _> = declarations
+        .iter()
+        .enumerate()
+        .filter_map(|(position, declaration)| Some((declaration.binding.span()?, position)))
+        .collect();
     let mut remaining = FACETS_SOURCE_BYTES_MAX;
     let mut request = FacetsParams {
         registry: None,
@@ -400,13 +408,10 @@ async fn release_sources(
         let answer = within_deadline(deadline, "symbols", client.symbol_facets(&request)).await?;
         crate::output::log_warnings(&answer.warnings);
         for facet in answer.declarations {
-            let position = usize::try_from(facet.declaration)
-                .ok()
-                .and_then(|position| position.checked_sub(offset));
-            let Some(declaration) = position.and_then(|position| declarations.get_mut(position))
-            else {
+            let Some(&position) = positions.get(&facet.span) else {
                 continue;
             };
+            let declaration = &mut declarations[position];
             declaration.source =
                 release_excerpt(&declaration.binding, facet.source, &mut remaining);
         }
@@ -415,7 +420,7 @@ async fn release_sources(
 }
 
 fn release_excerpt(
-    binding: &rift_protocol::symbol_read::SymbolDeclaration,
+    binding: &rift_protocol::symbol_read::SymbolFacet,
     source: SourceExcerpt,
     remaining: &mut u64,
 ) -> Option<SourceExcerpt> {
@@ -769,7 +774,7 @@ mod tests {
         let mut facets: SymbolFacets = serde_json::from_value(json!({
             "fqdn": SYMBOL,
             "declarations": [{
-                "declaration":0, "kind":"function_item", "range":{"start":0,"end":2},
+                "span":{"unit":unit,"range":{"start":0,"end":2}}, "kind":"function_item",
                 "source":{"span":{"unit":unit,"range":{"start":0,"end":2}},"text":"fn"},
                 "syntax":[]
             }],

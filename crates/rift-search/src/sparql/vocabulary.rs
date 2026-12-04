@@ -42,23 +42,23 @@ pub enum VocabularyProperty {
     To,
     /// The name of a symbol, as written in source.
     Name,
-    /// The selected revision of a symbol.
+    /// The selected revision of a symbol or facet.
     Revision,
     /// The declaration, syntax, occurrence, or edge kind.
     Kind,
     /// The language identity segment.
     Language,
-    /// The symbol whose declaration holds a syntax element.
+    /// The symbol that holds a syntax element or occurrence.
     Of,
-    /// The position of a syntax element's declaration among its symbol's declarations.
-    Declaration,
-    /// The preorder position of a syntax element in its declaration or source unit.
+    /// The facet holding a syntax element.
+    Facet,
+    /// The preorder position of a syntax element in its facet or source unit.
     Index,
     /// The syntax element enclosing a syntax element.
     Parent,
     /// The place a syntax element is written.
     Range,
-    /// The source unit a range lies in, or that holds a syntax element outside every declaration.
+    /// The source unit that holds a range, facet, or syntax element outside a facet.
     Unit,
     /// The first byte of a range.
     Start,
@@ -168,10 +168,10 @@ impl VocabularyClass {
                 "A logical, timeless unit of code with an FQDN such as `rift://symbol/<namespace>/<language>/<qualified path>`. Several declarations of one path are several facets of one symbol."
             }
             Self::SyntaxElement => {
-                "A syntax element, written as a blank node: inside a declaration it carries `of`, `declaration` and `index`, outside every declaration `unit` and `index`. It has one `range` at the read's revision."
+                "A syntax element inside a facet carries `of`, `facet` and `index`. Outside every facet it carries `unit` and `index`. Its `range` locates it at the read's revision."
             }
             Self::Occurrence => {
-                "One physical usage of a symbol. An occurrence names its source range and, when known, its enclosing symbol."
+                "One physical definition or use of a symbol. A definition occurrence identifies a facet by its unit, byte range and revision."
             }
             Self::Revision => {
                 "A point on the history axis: `rift://revision/git/<commit sha>`, a package or runtime release such as `rift://revision/cargo/crates.io/demo@1.0.0`, or a served working tree `rift://revision/tree/<origin>.<serial>`."
@@ -217,9 +217,9 @@ impl VocabularyProperty {
                 "The name of the symbol, as written in source.",
             ),
             Self::Revision => (
-                &[SYMBOL],
+                &[SYMBOL, OCCURRENCE],
                 Resource(REVISION),
-                "The revision at which the server read the symbol's facts.",
+                "The revision at which the server read the symbol or facet.",
             ),
             Self::Kind => (
                 &[SYMBOL, SYNTAX_ELEMENT, OCCURRENCE, EDGE],
@@ -234,17 +234,17 @@ impl VocabularyProperty {
             Self::Of => (
                 &[SYNTAX_ELEMENT, OCCURRENCE],
                 Resource(SYMBOL),
-                "The symbol whose declaration holds the syntax element.",
+                "The symbol that holds the syntax element or occurrence.",
             ),
-            Self::Declaration => (
+            Self::Facet => (
                 &[SYNTAX_ELEMENT],
-                Integer,
-                "The position of the syntax element's declaration among its symbol's declarations.",
+                Resource(OCCURRENCE),
+                "The definition occurrence that holds the syntax element.",
             ),
             Self::Index => (
                 &[SYNTAX_ELEMENT],
                 Integer,
-                "The preorder position of the syntax element in its declaration, the declaration's own syntax element at 0, or among its unit's syntax elements outside every declaration.",
+                "The preorder position of the syntax element in its facet or outside all facets in the unit. The facet's root syntax element is at 0.",
             ),
             Self::Parent => (
                 &[SYNTAX_ELEMENT],
@@ -257,12 +257,20 @@ impl VocabularyProperty {
                 "The place the syntax element is written at the read's revision.",
             ),
             Self::Unit => (
-                &[Range, SYNTAX_ELEMENT],
+                &[Range, SYNTAX_ELEMENT, OCCURRENCE],
                 Resource(SOURCE_UNIT),
-                "The source unit the range lies in, or that holds a syntax element outside every declaration.",
+                "The source unit that holds the range, facet, or syntax element outside a facet.",
             ),
-            Self::Start => (&[Range], Integer, "The first UTF-8 byte of the range."),
-            Self::End => (&[Range], Integer, "One past the last byte of the range."),
+            Self::Start => (
+                &[Range, OCCURRENCE],
+                Integer,
+                "The first UTF-8 byte of the range.",
+            ),
+            Self::End => (
+                &[Range, OCCURRENCE],
+                Integer,
+                "One past the last byte of the range.",
+            ),
             Self::Source => (
                 &[SYNTAX_ELEMENT, OCCURRENCE],
                 String,

@@ -51,7 +51,12 @@ impl ExactFacts {
             dataset.insert_history(history)?;
         }
         for syntax_element in &self.kinds {
-            dataset.insert_declared_syntax_element(id, syntax_element, self.source)?;
+            dataset.insert_declared_syntax_element(
+                id,
+                &self.revision,
+                syntax_element,
+                self.source,
+            )?;
         }
         Ok(())
     }

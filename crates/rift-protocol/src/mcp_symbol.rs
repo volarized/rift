@@ -121,16 +121,16 @@ impl SymbolsParams {
 /// One returned declaration with its selected exact source.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SymbolDeclaration {
+pub struct SymbolFacet {
     /// The declaration location and its associations to symbol facts.
     #[serde(flatten)]
-    pub binding: symbol_read::SymbolDeclaration,
+    pub binding: symbol_read::SymbolFacet,
     /// Exact bytes of the declaration when selected and available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceExcerpt>,
 }
 
-impl SymbolDeclaration {
+impl SymbolFacet {
     fn is_valid_for(&self, symbol: &Symbol) -> bool {
         self.binding.is_valid_for(symbol)
             && self.source.as_ref().is_none_or(|source| {
@@ -157,7 +157,7 @@ pub struct FoundSymbol {
     pub revision: Revision,
     /// Declaration bindings with their selected source, in deterministic order.
     #[schemars(length(max = PAGE_LIMIT_MAX))]
-    pub declarations: Vec<SymbolDeclaration>,
+    pub declarations: Vec<SymbolFacet>,
     /// The requested page and complete declaration count.
     pub pagination: Pagination,
     /// The selected commit or release timeline, when available.
@@ -282,7 +282,7 @@ impl SymbolResult {
                     revision,
                     declarations: declarations
                         .into_iter()
-                        .map(|binding| SymbolDeclaration {
+                        .map(|binding| SymbolFacet {
                             binding,
                             source: None,
                         })

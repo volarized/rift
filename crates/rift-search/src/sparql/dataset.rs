@@ -57,13 +57,15 @@ impl RevisionIri {
 /// names it, and the dataset writes it as a blank node labeled by that address.
 #[derive(Clone, Copy, Debug)]
 pub enum SyntaxAddress<'a> {
-    /// A syntax element inside one declaration of a symbol.
-    Declaration {
-        /// The symbol the declaration belongs to.
+    /// A syntax element inside a symbol facet.
+    Facet {
+        /// The symbol the facet belongs to.
         symbol: &'a SymbolFqdn,
-        /// The declaration's position among the symbol's declarations.
-        declaration: u64,
-        /// The syntax element's preorder position inside the declaration, its own syntax element at 0.
+        /// The facet's item extent.
+        span: SyntaxLocation<'a>,
+        /// The revision at which the facet was read.
+        revision: &'a RevisionIri,
+        /// The syntax element's preorder position inside the facet, its own syntax element at 0.
         index: u64,
     },
     /// A syntax element outside every declaration, such as a file's outermost syntax element.
@@ -369,15 +371,20 @@ impl GraphDatasetBuilder {
     pub fn insert_declared_syntax_element(
         &mut self,
         symbol: &SymbolFqdn,
+        revision: &RevisionIri,
         syntax_element: &rift_protocol::read::SyntaxElement,
         include_source: bool,
     ) -> Result<(), RiftError> {
-        let Some(declaration) = syntax_element.declaration else {
+        let Some(facet) = &syntax_element.facet else {
             return Ok(());
         };
-        let address = |index| SyntaxAddress::Declaration {
+        let address = |index| SyntaxAddress::Facet {
             symbol,
-            declaration,
+            span: SyntaxLocation {
+                unit: &facet.unit,
+                range: &facet.range,
+            },
+            revision,
             index,
         };
         self.insert(GraphFact::SyntaxElement(SyntaxFact {
@@ -393,30 +400,26 @@ impl GraphDatasetBuilder {
         }))
     }
 
-    /// Adds the item extent and optional excerpt of a captured physical declaration.
-    ///
-    /// The record position distinguishes declarations within this captured publication.
+    /// Adds the item extent and optional excerpt of a captured facet.
     ///
     /// # Errors
     /// Returns an identity or graph admission refusal.
-    pub fn insert_declaration_excerpt(
+    pub fn insert_facet_excerpt(
         &mut self,
         id: &SymbolFqdn,
-        position: usize,
+        revision: &RevisionIri,
         location: SyntaxLocation<'_>,
         source: Option<&str>,
     ) -> Result<(), RiftError> {
         use VocabularyProperty as Property;
 
         let mut out = TripleWriter::default();
-        let symbol = out.symbol(id)?;
-        let position = position.to_string();
-        let syntax_element = out.typed(
-            content_blank_node(&[symbol.as_str(), "captured-declaration", &position]),
-            VocabularyClass::SyntaxElement,
-        );
-        out.link(&syntax_element, Property::Of, symbol);
-        out.link(&syntax_element, Property::Index, Literal::from(0_u64));
+        let syntax_element = out.syntax_element(SyntaxAddress::Facet {
+            symbol: id,
+            span: location,
+            revision,
+            index: 0,
+        })?;
         out.location(&syntax_element, location.unit, location.range)?;
         if let Some(source) = source {
             out.literal(&syntax_element, Property::Source, source);
@@ -660,38 +663,57 @@ impl TripleWriter {
         Ok(self.typed(iri, VocabularyClass::Symbol))
     }
 
-    /// Writes the syntax element at `address` as a blank node labeled by the address, with the triples
-    /// that place it: `of`, `declaration` and `index` inside a declaration, `unit` and `index`
-    /// outside every declaration.
+    /// Writes the syntax element at `address` with its parent facet or source unit and index.
     fn syntax_element(&mut self, address: SyntaxAddress<'_>) -> Result<BlankNode, RiftError> {
         use VocabularyProperty as Property;
-        let (owner, declaration, index) = match address {
-            SyntaxAddress::Declaration {
+        let (element, index) = match address {
+            SyntaxAddress::Facet {
                 symbol,
-                declaration,
+                span,
+                revision,
                 index,
-            } => (self.symbol(symbol)?, Some(declaration), index),
-            SyntaxAddress::Unit { unit, index } => (self.unit(unit)?, None, index),
-        };
-        let (declared, indexed) = (
-            declaration.map(|value| value.to_string()),
-            index.to_string(),
-        );
-        let label = [owner.as_str(), declared.as_deref().unwrap_or("-"), &indexed];
-        let syntax_element = self.typed(content_blank_node(&label), VocabularyClass::SyntaxElement);
-        match declaration {
-            Some(declaration) => {
-                self.link(&syntax_element, Property::Of, owner);
-                self.link(
-                    &syntax_element,
-                    Property::Declaration,
-                    Literal::from(declaration),
-                );
+            } => {
+                let symbol = self.symbol(symbol)?;
+                let facet = self.facet(&symbol, span, revision)?;
+                let element = content_blank_node(&[facet.as_str(), &index.to_string()]);
+                self.link(&element, Property::Of, symbol);
+                self.link(&element, Property::Facet, facet);
+                (element, index)
             }
-            None => self.link(&syntax_element, Property::Unit, owner),
-        }
-        self.link(&syntax_element, Property::Index, Literal::from(index));
-        Ok(syntax_element)
+            SyntaxAddress::Unit { unit, index } => {
+                let unit = self.unit(unit)?;
+                let element = content_blank_node(&[unit.as_str(), "-", &index.to_string()]);
+                self.link(&element, Property::Unit, unit);
+                (element, index)
+            }
+        };
+        self.link(&element, Property::Index, Literal::from(index));
+        Ok(self.typed(element, VocabularyClass::SyntaxElement))
+    }
+
+    fn facet(
+        &mut self,
+        symbol: &NamedNode,
+        span: SyntaxLocation<'_>,
+        revision: &RevisionIri,
+    ) -> Result<BlankNode, RiftError> {
+        use VocabularyProperty as Property;
+        let unit = self.unit(span.unit)?;
+        let revision = self.revision(revision);
+        let label = content_blank_node(&[
+            unit.as_str(),
+            &span.range.start.to_string(),
+            &span.range.end.to_string(),
+            revision.as_str(),
+        ]);
+        let facet = self.typed(label, VocabularyClass::Occurrence);
+        self.link(&facet, Property::Of, symbol.clone());
+        self.literal(&facet, Property::Kind, "definition");
+        self.link(&facet, Property::Unit, unit);
+        self.link(&facet, Property::Start, Literal::from(span.range.start));
+        self.link(&facet, Property::End, Literal::from(span.range.end));
+        self.link(&facet, Property::Revision, revision);
+        Ok(facet)
     }
 
     fn location(

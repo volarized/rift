@@ -32,15 +32,11 @@ fn declaration_text(
     page: Option<&str>,
 ) -> Result<(), TextError> {
     let facet = &declaration.facet;
-    let ordinal = facet.declaration.saturating_add(1);
-    out.raw_line(
-        0,
-        &format!("facet {ordinal} of {}", visible(symbol.as_str())),
-    )?;
+    out.raw_line(0, &format!("facet of {}", visible(symbol.as_str())))?;
     if let Some(page) = page {
         out.raw_line(0, page)?;
     }
-    let unit = &facet.source.span.unit;
+    let unit = &facet.span.unit;
     let path = unit.project_path();
     let path = visible(path.as_deref().unwrap_or(unit.as_str()));
     out.raw_line(
@@ -48,8 +44,8 @@ fn declaration_text(
         &format!(
             "declared in {} | bytes {}..{}",
             quoted(&path, &[" | "]),
-            facet.range.start,
-            facet.range.end
+            facet.span.range.start,
+            facet.span.range.end
         ),
     )?;
     out.raw_line(0, "code:")?;

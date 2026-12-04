@@ -496,7 +496,7 @@ async fn capture_paged_examples(
         Some("page 2/2, total 2 results"),
         "{next}"
     );
-    assert!(lines.any(|line| line == "facets 2/2:"), "{next}");
+    assert!(lines.any(|line| line == "facet:"), "{next}");
     for (name, example) in [
         ("multi-declaration-full", all),
         ("multi-declaration-first", first),
@@ -641,7 +641,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     let local_json = &local["json"]["symbols"][0];
     assert_eq!(local_text.lines().next(), Some(symbol), "{local}");
     assert!(
-        local_text.contains("facets 1/1:\n")
+        local_text.contains("facet:\n")
             && local_text.contains("source:")
             && local_text.contains("doc:")
             && !local_text.lines().any(|line| line == "edges:"),
@@ -697,7 +697,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     );
     let facets = &queries["symbol-facets"];
     let facet = facets["text"].as_str().ok_or("facet text")?;
-    let heading = format!("facet 1 of {symbol}");
+    let heading = format!("facet of {symbol}");
     assert_eq!(facet.lines().next(), Some(heading.as_str()), "{facets}");
     assert_eq!(
         facet.lines().nth(1),

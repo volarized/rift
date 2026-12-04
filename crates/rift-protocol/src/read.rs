@@ -680,25 +680,19 @@ fn is_language_word(word: &str) -> bool {
         })
 }
 
-/// One syntax element of a source unit's syntax tree, with its source text, addressed by its place inside
-/// a symbol. A syntax element inside a declaration's item subtree is syntax element `index` of declaration
-/// `declaration` of the symbol the read names; a syntax element outside every declaration is syntax element `index`
-/// of its `unit`. Indexes count in pre-order from 0 at the declaration's item syntax element, or from 0 at
-/// the unit's file syntax element, and skip the subtrees of nested declarations, whose syntax elements belong to the
-/// nested symbol. The address names a place at the read's revision: an edit renumbers the syntax elements
-/// after it.
+/// One syntax element with its source text. Inside a symbol's facet, `index` counts from 0 in
+/// the facet's item subtree. Outside every facet, `index` counts from 0 in the source unit.
+/// Both counts follow pre-order and skip the subtrees of nested facets. The address selects a
+/// syntax element at the answer's `revision`.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = schema::declare_syntax_element_empty_defaults)]
 pub struct SyntaxElement {
-    /// Ordinal of the declaration holding this syntax element among the declarations of the symbol the
-    /// read names, from 0 in the order a symbol read lists them. Absent for a syntax element outside
-    /// every declaration: the file syntax element, an import, a top-level statement.
+    /// Unit and byte range of the enclosing facet. Absent for syntax outside every facet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
-    pub declaration: Option<u64>,
-    /// Pre-order position of this syntax element inside its declaration's item subtree, or inside its
-    /// unit when `declaration` is absent. The item syntax element and the unit's file syntax element are 0.
+    pub facet: Option<SourceUnitSpan>,
+    /// Pre-order position inside the facet, or inside the unit when `facet` is absent.
+    /// The facet's item syntax element and the unit's file syntax element are 0.
     #[schemars(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
     pub index: u64,
     /// The source unit the syntax element is written in: a project file, as
@@ -722,7 +716,7 @@ pub struct SyntaxElement {
     /// The syntax element's named parts, including its function body and documentation. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<FacetRegion>,
-    /// `index` of the syntax element this one is nested inside, in the same declaration or unit. Absent
+    /// `index` of the syntax element this one is nested inside, in the same facet or unit. Absent
     /// for syntax element 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
@@ -872,7 +866,7 @@ fn default_page() -> u64 {
     PAGE_DEFAULT
 }
 
-/// Declarations of one symbol, each with its location, source, and syntax structure.
+/// Facets of one symbol, each with its location, source, and syntax structure.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = schema::declare_facets_result_empty_defaults)]
@@ -881,12 +875,8 @@ fn default_page() -> u64 {
         "fqdn": "rift://symbol/local/rust/app/config#Config",
         "declarations": [
             {
-                "declaration": 0,
+                "span": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                 "kind": "struct_item",
-                "range": {
-                    "end": 160,
-                    "start": 105
-                },
                 "source": {
                     "span": {
                         "unit": "rift://source/project/src/config.rs",
@@ -899,7 +889,7 @@ fn default_page() -> u64 {
                 },
                 "syntax": [
                     {
-                        "declaration": 0,
+                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "kinds": [
                             "declaration",
                             "definition"
@@ -915,7 +905,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "declaration": 0,
+                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 1,
                         "kind": "visibility_modifier",
                         "language": "rust",
@@ -928,7 +918,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "declaration": 0,
+                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 2,
                         "kind": "type_identifier",
                         "language": "rust",
@@ -941,7 +931,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "declaration": 0,
+                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 3,
                         "kind": "field_declaration_list",
                         "language": "rust",
@@ -954,7 +944,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "declaration": 0,
+                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "kinds": [
                             "declaration",
                             "definition"
@@ -971,7 +961,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "declaration": 0,
+                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 5,
                         "kind": "visibility_modifier",
                         "language": "rust",
@@ -984,7 +974,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "declaration": 0,
+                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 6,
                         "kind": "field_identifier",
                         "language": "rust",
@@ -997,7 +987,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "declaration": 0,
+                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 7,
                         "kind": "scoped_type_identifier",
                         "language": "rust",
@@ -1010,7 +1000,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "declaration": 0,
+                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 8,
                         "kind": "scoped_identifier",
                         "language": "rust",
@@ -1023,7 +1013,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "declaration": 0,
+                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 9,
                         "kind": "identifier",
                         "language": "rust",
@@ -1036,7 +1026,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "declaration": 0,
+                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 10,
                         "kind": "identifier",
                         "language": "rust",
@@ -1049,7 +1039,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "declaration": 0,
+                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 11,
                         "kind": "type_identifier",
                         "language": "rust",
@@ -1074,11 +1064,11 @@ fn default_page() -> u64 {
     }
 ]))]
 pub struct SymbolFacets {
-    /// The symbol whose declarations this answer carries.
+    /// The symbol whose facets this answer carries.
     pub fqdn: SymbolFqdn,
-    /// Declarations in symbol order, with each declaration's syntax elements in pre-order.
+    /// Facets in unit and byte range order. Each facet lists its syntax elements in preorder.
     pub declarations: Vec<crate::facets_read::FacetDeclaration>,
-    /// The requested page and complete declaration count.
+    /// The requested page and complete facet count.
     pub pagination: Pagination,
     /// The revision this answer was read at.
     pub revision: crate::revision::Revision,
@@ -2572,7 +2562,7 @@ impl<'de> Deserialize<'de> for SourceUnitId {
 const PROJECT_SOURCE_UNIT_PREFIX: &str = "rift://source/project/";
 
 /// One byte range in a source-catalog unit.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceUnitSpan {
     /// Source unit containing the bytes.
@@ -3024,7 +3014,7 @@ pub enum SymbolVersionKind {
 /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
 /// another, so that `end` is never below `start` is asserted by the surface
 /// validation tests instead.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
 #[schemars(extend("examples" = [
     {
         "start": 0,

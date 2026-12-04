@@ -87,7 +87,7 @@ fn model(limits: GraphLimits) -> Result<GraphDataset, RiftError> {
         },
     ];
     let mut graph = GraphDataset::builder(limits);
-    insert_syntax_elements(&mut graph, &main, &unit, &language)?;
+    insert_syntax_elements(&mut graph, &main, &unit, &tree, &language)?;
     for fact in facts {
         graph.insert(fact)?;
     }
@@ -99,24 +99,26 @@ fn insert_syntax_elements(
     graph: &mut GraphDatasetBuilder,
     main: &SymbolFqdn,
     unit: &SourceUnitId,
+    revision: &RevisionIri,
     language: &Language,
 ) -> Result<(), RiftError> {
-    let file = SyntaxAddress::Unit { unit, index: 0 };
-    let declaration = SyntaxAddress::Declaration {
-        symbol: main,
-        declaration: 0,
-        index: 0,
-    };
-    let call = SyntaxAddress::Declaration {
-        symbol: main,
-        declaration: 0,
-        index: 3,
-    };
     let (file_range, declaration_range, call_range) = (
         TextRange { start: 0, end: 30 },
         TextRange { start: 4, end: 30 },
         TextRange { start: 16, end: 23 },
     );
+    let file = SyntaxAddress::Unit { unit, index: 0 };
+    let facet_address = |index| SyntaxAddress::Facet {
+        symbol: main,
+        span: SyntaxLocation {
+            unit,
+            range: &declaration_range,
+        },
+        revision,
+        index,
+    };
+    let declaration = facet_address(0);
+    let call = facet_address(3);
     let syntax_element = |address, kind, parent, range, source| SyntaxFact {
         address,
         kind,
@@ -187,6 +189,34 @@ fn refusal(result: Result<impl std::fmt::Debug, RiftError>) -> ErrorSlug {
 }
 
 #[test]
+fn a_facet_at_the_same_bytes_in_two_revisions_has_two_graph_addresses() {
+    let mut graph = GraphDataset::builder(GraphLimits::default());
+    let symbol = symbol(MAIN);
+    let unit = SourceUnitId(UNIT.to_owned());
+    let span = SyntaxLocation {
+        unit: &unit,
+        range: &TextRange { start: 4, end: 30 },
+    };
+    for selected in [revision(TREE), revision(COMMIT)] {
+        graph
+            .insert_facet_excerpt(&symbol, &selected, span, None)
+            .expect("facet fits the dataset");
+    }
+    let dataset = graph.build();
+    assert_eq!(
+        rows(
+            &dataset,
+            "SELECT ?revision WHERE {
+                ?item :index 0 ; :facet ?facet .
+                ?facet :of <rift://symbol/local/rust/app/main> ; :revision ?revision
+            }"
+        ),
+        vec![vec![COMMIT.to_owned()], vec![TREE.to_owned()]]
+    );
+    assert!(rows(&dataset, "SELECT ?ordinal { ?item :declaration ?ordinal }").is_empty());
+}
+
+#[test]
 fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
     let dataset = model(GraphLimits::default()).expect("model builds");
     assert_eq!(
@@ -203,13 +233,21 @@ fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
         ),
         vec![vec![LOAD.to_owned()]]
     );
-    let declared = "SELECT ?symbol ?declaration ?index ?kind ?parent ?source { ?n a :SyntaxElement ; :of ?symbol ; :declaration ?declaration ; :index ?index ; :kind ?kind ; :source ?source ; :parent/:kind ?parent }";
+    let declared = "SELECT ?symbol ?unit ?start ?end ?revision ?index ?kind ?parent ?source {
+        ?n a :SyntaxElement ; :of ?symbol ; :facet ?facet ; :index ?index ; :kind ?kind ;
+           :source ?source ; :parent/:kind ?parent .
+        ?facet a :Occurrence ; :of ?symbol ; :kind \"definition\" ;
+               :unit ?unit ; :start ?start ; :end ?end ; :revision ?revision
+    }";
     assert_eq!(
         rows(&dataset, declared),
         vec![
             vec![
                 MAIN,
-                "0",
+                UNIT,
+                "4",
+                "30",
+                TREE,
                 "0",
                 "function_item",
                 "source_file",
@@ -217,7 +255,10 @@ fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
             ],
             vec![
                 MAIN,
-                "0",
+                UNIT,
+                "4",
+                "30",
+                TREE,
                 "3",
                 "call_expression",
                 "function_item",

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rift_analysis::{PackageImportRoot, PackageImportRootOrigin};
 use rift_error::RiftError;
-use rift_protocol::read::{SourceUnitId, Symbol, SymbolFqdn, SyntaxElement};
+use rift_protocol::read::{SourceUnitId, SourceUnitSpan, Symbol, SymbolFqdn, SyntaxElement};
 use rift_protocol::revision::Revision;
 use rift_search::sparql::{GraphDatasetBuilder, GraphFact, RevisionIri, SymbolAddress};
 use rift_server::{CalleePackage, CalleeRoots, PackageCallee};
@@ -210,7 +210,7 @@ impl InstalledTarget {
             revision: &revision,
         })?;
         if let Some(include_source) = include_syntax_element {
-            for (index, declaration) in self.declarations.iter().enumerate() {
+            for declaration in &self.declarations {
                 let range = &declaration.range;
                 let start = usize::try_from(range.start).map_err(|_| coverage_failure())?;
                 let end = usize::try_from(range.end).map_err(|_| coverage_failure())?;
@@ -225,8 +225,12 @@ impl InstalledTarget {
                 };
                 dataset.insert_declared_syntax_element(
                     id,
+                    &revision,
                     &SyntaxElement {
-                        declaration: Some(u64::try_from(index).map_err(|_| coverage_failure())?),
+                        facet: Some(SourceUnitSpan {
+                            unit: self.unit.clone(),
+                            range: range.clone(),
+                        }),
                         index: 0,
                         unit: self.unit.clone(),
                         language: self.symbol.language.clone(),

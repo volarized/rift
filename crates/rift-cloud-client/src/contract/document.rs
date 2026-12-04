@@ -1832,7 +1832,7 @@ fn symbols_200_exact() -> Value {
 fn facets_200_symbol_value_declarations_1_syntax() -> Value {
     json!([
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 0,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -1846,7 +1846,7 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "regions": [],
         },
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 1,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -1861,7 +1861,7 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 0,
         },
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 2,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -1876,7 +1876,7 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 0,
         },
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 3,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -1891,7 +1891,7 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 0,
         },
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 4,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -1906,7 +1906,7 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 3,
         },
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 5,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -1921,7 +1921,7 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 4,
         },
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 6,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -1936,7 +1936,7 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 4,
         },
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 7,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -1951,7 +1951,7 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 6,
         },
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 8,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -1966,7 +1966,7 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 7,
         },
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 9,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -1981,7 +1981,7 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 7,
         },
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 10,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -1996,7 +1996,7 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 9,
         },
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 11,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -2011,7 +2011,7 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 6,
         },
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 12,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -2026,7 +2026,7 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
             "parent": 11,
         },
         {
-            "declaration": 0,
+            "facet": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
             "index": 13,
             "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",
             "language": "rust",
@@ -2045,12 +2045,8 @@ fn facets_200_symbol_value_declarations_1_syntax() -> Value {
 
 fn facets_200_symbol_value_declarations_1() -> Value {
     json!({
-        "declaration": 0,
+        "span": {"unit": "rift://source/cargo/crates.io/itoa/src/lib.rs", "range": {"start": 2357, "end": 2427}},
         "kind": "struct_item",
-        "range": {
-            "start": 2357,
-            "end": 2427,
-        },
         "source": {
             "span": {
                 "unit": "rift://source/cargo/crates.io/itoa/src/lib.rs",

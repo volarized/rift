@@ -59,7 +59,7 @@ pub struct AdjacencyStep {
 pub struct ReachedFacets {
     /// The query can inspect the exact declaration excerpt.
     pub source: bool,
-    /// The query can inspect grammar facts or the exact syntax element declaration ordinal.
+    /// The query can inspect syntax kinds or languages.
     pub syntax_metadata: bool,
 }
 
@@ -181,18 +181,21 @@ impl GraphQuery {
         let QueryExpression::Bgp { patterns } = query_pattern(self) else {
             return None;
         };
-        let owner = patterns
-            .iter()
-            .find(|triple| property(triple) == Some("of"))?;
-        if !patterns.iter().any(|triple| {
-            triple.subject == owner.subject
-                && (property(triple) == Some("index") || is_class(triple, "SyntaxElement"))
-        }) {
-            return None;
-        }
+        let owner = patterns.iter().find(|triple| {
+            property(triple) == Some("of")
+                && patterns.iter().any(|field| {
+                    field.subject == triple.subject
+                        && (property(field) == Some("index") || is_class(field, "SyntaxElement"))
+                })
+        })?;
         let ranges = patterns
             .iter()
             .filter(|triple| triple.subject == owner.subject && property(triple) == Some("range"))
+            .map(|triple| &triple.object)
+            .collect::<Vec<_>>();
+        let facets = patterns
+            .iter()
+            .filter(|triple| triple.subject == owner.subject && property(triple) == Some("facet"))
             .map(|triple| &triple.object)
             .collect::<Vec<_>>();
         let mut name = None;
@@ -203,7 +206,7 @@ impl GraphQuery {
                 match predicate {
                     Some("of") if triple == owner => {}
                     Some("source") => source = true,
-                    Some("range" | "index" | "declaration" | "kind" | "language") => {}
+                    Some("range" | "index" | "facet" | "kind" | "language") => {}
                     _ if is_class(triple, "SyntaxElement") => {}
                     _ => return None,
                 }
@@ -218,9 +221,7 @@ impl GraphQuery {
                     _ if is_symbol_class(triple) => {}
                     _ => return None,
                 }
-            } else if !ranges.contains(&&triple.subject)
-                || !matches!(predicate, Some("unit" | "start" | "end"))
-            {
+            } else if !syntax_location_detail(triple, &ranges, &facets) {
                 return None;
             }
         }
@@ -361,22 +362,22 @@ fn endpoint_details(
             .iter()
             .any(|edge| &edge.subject == term || &edge.object == term)
     };
-    let mut syntax_owner = details
-        .iter()
-        .filter(|detail| property(detail) == Some("of") && endpoint(&detail.object));
+    let mut syntax_owner = details.iter().filter(|detail| {
+        property(detail) == Some("of")
+            && endpoint(&detail.object)
+            && details.iter().any(|field| {
+                field.subject == detail.subject
+                    && property(field) == Some("index")
+                    && matches!(&field.object, TermPattern::Literal(value) if value.value() == "0")
+            })
+    });
     let owner = syntax_owner.next().copied();
     if syntax_owner.next().is_some() {
         return None;
     }
     let mut ranges = Vec::new();
+    let mut facets = Vec::new();
     if let Some(owner) = owner {
-        if !details.iter().any(|detail| {
-            detail.subject == owner.subject
-                && property(detail) == Some("index")
-                && matches!(&detail.object, TermPattern::Literal(value) if value.value() == "0")
-        }) {
-            return None;
-        }
         ranges.extend(
             details
                 .iter()
@@ -384,6 +385,12 @@ fn endpoint_details(
                     detail.subject == owner.subject && property(detail) == Some("range")
                 })
                 .map(|detail| &detail.object),
+        );
+        facets.extend(
+            details
+                .iter()
+                .filter(|field| field.subject == owner.subject && property(field) == Some("facet"))
+                .map(|field| &field.object),
         );
     }
     let mut symbols = false;
@@ -399,18 +406,30 @@ fn endpoint_details(
             match predicate {
                 Some("of") if detail == owner => {}
                 Some("source") => syntax_elements.source = true,
-                Some("declaration" | "kind" | "language") => syntax_elements.syntax_metadata = true,
-                Some("range" | "index") => {}
+                Some("kind" | "language") => syntax_elements.syntax_metadata = true,
+                Some("range" | "index" | "facet") => {}
                 _ if is_class(detail, "SyntaxElement") => {}
                 _ => return None,
             }
-        } else if !ranges.contains(&&detail.subject)
-            || !matches!(predicate, Some("unit" | "start" | "end"))
-        {
+        } else if !syntax_location_detail(detail, &ranges, &facets) {
             return None;
         }
     }
     Some((symbols, owner.map(|_| syntax_elements)))
+}
+
+fn syntax_location_detail(
+    field: &TriplePattern,
+    ranges: &[&TermPattern],
+    facets: &[&TermPattern],
+) -> bool {
+    let predicate = property(field);
+    (ranges.contains(&&field.subject) && matches!(predicate, Some("unit" | "start" | "end")))
+        || (facets.contains(&&field.subject)
+            && (matches!(
+                predicate,
+                Some("unit" | "start" | "end" | "revision" | "of" | "kind")
+            ) || is_class(field, "Occurrence")))
 }
 
 fn property(pattern: &TriplePattern) -> Option<&str> {

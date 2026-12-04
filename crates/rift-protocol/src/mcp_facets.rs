@@ -21,16 +21,16 @@ pub struct Facet {
     pub edges: Vec<SymbolEdge>,
 }
 
-/// The declarations of one symbol at a selected revision.
+/// The facets of one symbol at a selected revision.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = facet_examples)]
 pub struct SymbolFacets {
-    /// The symbol FQDN whose declarations were read.
+    /// The symbol FQDN whose facets were read.
     pub fqdn: SymbolFqdn,
-    /// Declarations in symbol order.
+    /// Facets in unit and byte range order.
     pub declarations: Vec<Facet>,
-    /// The requested page and complete declaration count.
+    /// The requested page and complete facet count.
     pub pagination: Pagination,
     /// The revision read.
     pub revision: Revision,

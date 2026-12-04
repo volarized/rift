@@ -4,7 +4,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{ReadWarning, SymbolHistory};
 use rift_protocol::symbol_read::{
-    ExactSymbolParams, ExactSymbolResult, SymbolAlternative, SymbolDeclaration, SymbolMatchContext,
+    ExactSymbolParams, ExactSymbolResult, SymbolAlternative, SymbolFacet, SymbolMatchContext,
     SymbolNotFound, SymbolUnavailableReason,
 };
 
@@ -66,7 +66,7 @@ impl ReadService {
 
     /// Borrows the exact declaration range from this snapshot's accepted source bytes.
     #[must_use]
-    pub fn declaration_source(&self, declaration: &SymbolDeclaration) -> Option<&str> {
+    pub fn declaration_source(&self, declaration: &SymbolFacet) -> Option<&str> {
         let path = rift_core::ProjectPath::new(declaration.path.as_ref()?.0.as_str()).ok()?;
         let start = usize::try_from(declaration.range.start).ok()?;
         let end = usize::try_from(declaration.range.end).ok()?;
@@ -166,7 +166,7 @@ impl ReadService {
         key: &rift_protocol::identity::SymbolFqdn,
         page: DeclarationPage,
         mut warnings: Vec<ReadWarning>,
-        direct_declaration: Option<SymbolDeclaration>,
+        direct_declaration: Option<SymbolFacet>,
     ) -> Result<ExactSymbolResult, RiftError> {
         let symbol = readable.to_protocol_symbol();
         if !symbol.name_is_public() {
@@ -335,7 +335,7 @@ fn declarations_page(
     key: &rift_protocol::identity::SymbolFqdn,
     offset: usize,
     max_results: usize,
-) -> Result<(Vec<rift_protocol::symbol_read::SymbolDeclaration>, usize), RiftError> {
+) -> Result<(Vec<rift_protocol::symbol_read::SymbolFacet>, usize), RiftError> {
     let mut declarations = Vec::new();
     let mut total = 0;
     for start in (0..max_results).step_by(index.results_max()) {

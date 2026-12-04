@@ -2793,11 +2793,10 @@ pub(crate) mod tests {
         );
 
         let item = item_syntax_element(&service, &value["hits"][0])?;
-        assert_eq!(
-            (item.declaration, item.index),
-            (Some(0), 0),
-            "the declaration's item syntax element is syntax element 0 of its declaration"
-        );
+        assert_eq!(item.index, 0, "the facet's item syntax element comes first");
+        let facet = item.facet.as_ref().ok_or("the item belongs to a facet")?;
+        assert_eq!(facet.unit, item.unit);
+        assert_eq!(facet.range, item.range);
 
         let top_level: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
         let top_value = serde_json::to_value(service.lookup_symbol(&top_level)?)?;
@@ -3594,7 +3593,7 @@ pub(crate) mod tests {
         Ok((directory, service))
     }
 
-    /// An edit inside one declaration renumbers no syntax element of another declaration.
+    /// An edit that moves a facet's bytes preserves its syntax preorder positions.
     #[test]
     fn an_edit_in_one_declaration_leaves_another_declarations_indexes() -> TestResult {
         let (_before_directory, before) = service_over(NESTED_SOURCE)?;
@@ -3603,7 +3602,6 @@ pub(crate) mod tests {
         let address = |syntax_element: &rift_protocol::read::SyntaxElement| {
             (
                 syntax_element.kind.0.clone(),
-                syntax_element.declaration,
                 syntax_element.index,
                 syntax_element.parent,
             )
@@ -3614,6 +3612,7 @@ pub(crate) mod tests {
         ))?;
         let dim_after = after.facets(&FacetsParams::of(dim_before.fqdn.clone()))?;
         assert_eq!(dim_before.fqdn, dim_after.fqdn);
+        assert_ne!(dim_before.revision, dim_after.revision);
         assert_eq!(
             dim_before.declarations[0]
                 .syntax
@@ -3625,19 +3624,25 @@ pub(crate) mod tests {
                 .iter()
                 .map(address)
                 .collect::<Vec<_>>(),
-            "the edit inside `light` leaves `dim`'s addresses"
+            "the edit inside `light` preserves `dim`'s syntax preorder"
         );
         assert_ne!(
-            dim_before.declarations[0]
-                .syntax
-                .first()
-                .map(|syntax_element| syntax_element.range.start),
-            dim_after.declarations[0]
-                .syntax
-                .first()
-                .map(|syntax_element| syntax_element.range.start),
-            "the edit moved the bytes"
+            dim_before.declarations[0].span, dim_after.declarations[0].span,
+            "the edit moved the facet's bytes"
         );
+        for (page, source) in [(&dim_before, NESTED_SOURCE), (&dim_after, edited.as_str())] {
+            let facet = &page.declarations[0];
+            let span = &facet.span;
+            assert_eq!(span.unit.as_str(), "rift://source/project/src/lib.rs");
+            let range = usize::try_from(span.range.start)?..usize::try_from(span.range.end)?;
+            assert_eq!(&source[range], "pub fn dim() {}");
+            assert!(
+                facet
+                    .syntax
+                    .iter()
+                    .all(|element| element.facet.as_ref() == Some(span))
+            );
+        }
         Ok(())
     }
 
@@ -3650,7 +3655,10 @@ pub(crate) mod tests {
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let hit = &value["hits"][0];
         let item = item_syntax_element(&service, hit)?;
-        assert_eq!((item.declaration, item.index), (Some(0), 0));
+        assert_eq!(item.index, 0);
+        let facet = item.facet.as_ref().ok_or("the item belongs to a facet")?;
+        assert_eq!(facet.unit, item.unit);
+        assert_eq!(facet.range, item.range);
         assert_eq!(item.source, "pub struct Beacon;");
         assert_eq!(
             declared_text(directory.path(), hit)?,

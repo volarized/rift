@@ -249,15 +249,19 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
     )
     .await?;
     let next = next["symbols"][0].clone();
-    let declarations = |value: Value| -> TestResult<Vec<u64>> {
+    let spans = |value: &Value| -> TestResult<Vec<(String, u64)>> {
         value["declarations"]
             .as_array()
             .ok_or("declarations")?
             .iter()
-            .map(|declaration| {
-                declaration["declaration"]
+            .map(|facet| {
+                assert!(facet.get("declaration").is_none());
+                assert_eq!(facet["syntax"][0]["facet"], facet["span"]);
+                let unit = facet["span"]["unit"].as_str().ok_or("facet unit")?;
+                let start = facet["span"]["range"]["start"]
                     .as_u64()
-                    .ok_or("declaration index".into())
+                    .ok_or("facet start")?;
+                Ok((unit.to_owned(), start))
             })
             .collect()
     };
@@ -265,8 +269,24 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
         next["pagination"],
         json!({"page":2,"pages":2,"max_results":4,"total":6})
     );
-    assert_eq!(declarations(default.clone())?, [0, 1, 2, 3]);
-    assert_eq!(declarations(next)?, [4, 5]);
+    let (first, second) = (spans(&default)?, spans(&next)?);
+    assert_eq!((first.len(), second.len()), (4, 2));
+    let facets = first.into_iter().chain(second).collect::<Vec<_>>();
+    assert!(
+        facets.windows(2).all(|pair| pair[0] < pair[1]),
+        "{facets:?}"
+    );
+    assert_eq!(
+        facets.first().map(|(unit, start)| (unit.as_str(), *start)),
+        Some((
+            "rift://source/project/index.d.ts",
+            "export declare ".len() as u64
+        ))
+    );
+    assert_eq!(
+        facets.last().map(|(unit, _)| unit.as_str()),
+        Some("rift://source/project/index.js")
+    );
     let refused = client
         .call_tool(tool_request(
             "facets",

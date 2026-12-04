@@ -33,18 +33,17 @@ pub const PRODUCER_FACTS_MAX: u32 = PACKAGE_SYMBOLS_CEILING;
 struct ParsedUnit<'publication> {
     source: &'publication str,
     document: Option<SyntaxDocument>,
-    declarations: Vec<Option<(rift_protocol::identity::SymbolFqdn, usize)>>,
+    declarations: Vec<Option<SymbolFqdn>>,
 }
 
 /// Resolves byte ranges inside a publication's source units to syntax element addresses.
 ///
-/// A declaration's address is its symbol and its ordinal among that symbol's declarations in
-/// publication order, the order a symbol read lists them. Each unit is parsed once, under
-/// `limits`, the first time a range names it.
+/// A facet is identified by its unit and byte range within this publication's revision.
+/// Each unit is parsed once, under `limits`, the first time a range names it.
 pub struct PublicationSyntax<'publication> {
     publication: &'publication PackagePublication,
     limits: SyntaxLimits,
-    addresses: BTreeMap<(&'publication str, u64, u64), (&'publication SymbolFqdn, usize)>,
+    addresses: BTreeMap<(&'publication str, u64, u64), &'publication SymbolFqdn>,
     parsed: BTreeMap<SourceUnitId, ParsedUnit<'publication>>,
 }
 
@@ -61,19 +60,16 @@ impl<'publication> PublicationSyntax<'publication> {
     /// Prepares resolution over `publication`'s units, parsed under `limits`.
     #[must_use]
     pub fn new(publication: &'publication PackagePublication, limits: SyntaxLimits) -> Self {
-        let mut ordinals = BTreeMap::<&SymbolFqdn, usize>::new();
         let mut addresses = BTreeMap::new();
         for declaration in &publication.declarations {
-            let ordinal = ordinals.entry(&declaration.symbol).or_default();
             addresses.insert(
                 (
                     declaration.unit.0.as_str(),
                     declaration.range.start,
                     declaration.range.end,
                 ),
-                (&declaration.symbol, *ordinal),
+                &declaration.symbol,
             );
-            *ordinal += 1;
         }
         Self {
             publication,
@@ -157,7 +153,7 @@ impl<'publication> PublicationSyntax<'publication> {
         &self,
         unit: &SourceUnitId,
         document: &SyntaxDocument,
-    ) -> Vec<Option<(rift_protocol::identity::SymbolFqdn, usize)>> {
+    ) -> Vec<Option<SymbolFqdn>> {
         document
             .symbols()
             .iter()
@@ -167,9 +163,7 @@ impl<'publication> PublicationSyntax<'publication> {
                     symbol.item_range.start,
                     symbol.item_range.end,
                 );
-                self.addresses
-                    .get(&key)
-                    .map(|(identity, ordinal)| ((*identity).clone(), *ordinal))
+                self.addresses.get(&key).map(|identity| (*identity).clone())
             })
             .collect()
     }
@@ -323,7 +317,7 @@ fn resolve_edge(
         (
             None,
             Some(LocatedSyntax {
-                address: SyntaxAddress::Declaration { symbol, .. },
+                address: SyntaxAddress::Facet { symbol, .. },
                 ..
             }),
         ) => SymbolFqdn::parse(symbol.as_str()).expect("canonical symbol FQDN"),

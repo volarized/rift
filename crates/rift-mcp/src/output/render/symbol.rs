@@ -3,7 +3,7 @@
 use rift_protocol::documentation::{
     DocumentationContext, DocumentationHit, DocumentationReferenceHit,
 };
-use rift_protocol::mcp_symbol::{FoundSymbol, SymbolDeclaration, SymbolResult};
+use rift_protocol::mcp_symbol::{FoundSymbol, SymbolFacet, SymbolResult};
 use rift_protocol::read::{
     CoChangeTruncation, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory, SymbolLookupHit,
 };
@@ -294,10 +294,8 @@ fn found_symbol(
         out.raw_line(0, &page)?;
     }
     let total = found.pagination.total;
-    let offset = found.pagination.offset();
-    for (index, declaration) in found.declarations.iter().enumerate() {
-        let ordinal = offset.saturating_add(index).saturating_add(1);
-        out.raw_line(0, &format!("facets {ordinal}/{total}:"))?;
+    for declaration in &found.declarations {
+        out.raw_line(0, "facet:")?;
         declaration_section(&mut Lines::new(out, 0, 1), found, declaration)?;
     }
 
@@ -326,7 +324,7 @@ fn found_symbol(
 fn declaration_section(
     lines: &mut Lines<'_>,
     found: &FoundSymbol,
-    declaration: &SymbolDeclaration,
+    declaration: &SymbolFacet,
 ) -> Result<(), TextError> {
     let binding = &declaration.binding;
     let mut facts = Facts::default();

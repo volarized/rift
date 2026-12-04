@@ -168,7 +168,7 @@ fn valid_result(
     let ordered = result
         .declarations
         .windows(2)
-        .all(|pair| pair[0].declaration < pair[1].declaration);
+        .all(|pair| pair[0].span < pair[1].span);
     let declarations_valid = result.declarations.iter().all(|declaration| {
         let syntax = &declaration.syntax;
         let Some(root) = syntax.first() else {
@@ -176,15 +176,18 @@ fn valid_result(
         };
         let root_valid = root.index == 0
             && root.parent.is_none()
-            && root.declaration == Some(declaration.declaration)
+            && root.facet.as_ref() == Some(&declaration.span)
             && root.kind == declaration.kind
-            && root.range == declaration.range
+            && root.unit == declaration.span.unit
+            && declaration.span.range.start <= declaration.span.range.end
+            && root.range.start <= declaration.span.range.start
+            && declaration.span.range.end <= root.range.end
             && root.unit == declaration.source.span.unit
             && root.range == declaration.source.span.range
             && root.source == declaration.source.text;
         root_valid
             && syntax.iter().all(|element| {
-                element.declaration == Some(declaration.declaration)
+                element.facet.as_ref() == Some(&declaration.span)
                     && element.unit == root.unit
                     && element.range.start >= root.range.start
                     && element.range.end <= root.range.end

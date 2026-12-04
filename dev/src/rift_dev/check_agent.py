@@ -192,7 +192,7 @@ async def check_resources(client: Client) -> None:
 
 
 async def declaration_facet(client: Client, name: str) -> str:
-    """Prove symbols and elements answer the searched declaration at one revision."""
+    """Prove symbols and facets answer the searched declaration at one revision."""
     hit = await symbol_hit(client, name)
     identity = symbol_fqdn(hit)
     answer = only_symbol(await client.call("symbols", {"fqdn": identity}))
@@ -216,9 +216,10 @@ async def declaration_facet(client: Client, name: str) -> str:
         type(start) is int and type(end) is int and 0 <= start < end,
         f"declaration range is invalid: {span}",
     )
+    facet_span = {"unit": iri(hit, "unit"), "range": span}
     source = object_value(declaration.get("source"), "declaration source")
     require(
-        source.get("span") == {"unit": iri(hit, "unit"), "range": span}
+        source.get("span") == facet_span
         and source.get("text") == literal(hit, "source"),
         f"symbol source disagrees with the selected declaration: {answer}",
     )
@@ -228,32 +229,30 @@ async def declaration_facet(client: Client, name: str) -> str:
     )
     require(
         listing.get("revision") == revision,
-        f"elements answered another revision: {listing}",
+        f"facets answered another revision: {listing}",
     )
-    elements = [
-        object_value(entry, "element")
-        for declaration_value in array_value(
-            listing.get("declarations"), "facets.declarations"
-        )
-        for entry in array_value(
-            object_value(declaration_value, "declaration").get("syntax"), "syntax"
-        )
-    ]
     require(
         listing.get("fqdn") == identity,
         f"facets changed the declaration's symbol FQDN: {listing}",
     )
-    require(bool(elements), f"elements listed nothing: {listing}")
-    element = elements[0]
+    facets = array_value(listing.get("declarations"), "facets.declarations")
+    require(len(facets) == 1, f"expected one facet: {listing}")
+    facet = object_value(facets[0], "facet")
+    require(
+        facet.get("span") == facet_span, f"facets changed declaration span: {listing}"
+    )
+    elements = array_value(facet.get("syntax"), "facet syntax")
+    require(bool(elements), f"facet listed no syntax: {listing}")
+    element = object_value(elements[0], "item element")
     require(
         element.get("range") == span
-        and element.get("declaration") == 0
+        and element.get("facet") == facet_span
         and element.get("index") == 0,
-        f"the declaration's item element is not element 0 of its declaration: {listing}",
+        f"expected item element at index 0 of the selected facet: {listing}",
     )
     require(
         element.get("source") == literal(hit, "source"),
-        f"elements changed source: {listing}",
+        f"facet syntax changed source: {listing}",
     )
     return identity
 

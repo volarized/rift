@@ -2115,9 +2115,10 @@ mod tests {
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
         let statement = format!(
-            "SELECT ?source ?unit ?start ?end ?provider {{ <{ROOT}> :calls ?target . \
+            "SELECT ?source ?unit ?start ?end ?revision ?provider {{ <{ROOT}> :calls ?target . \
              ?edge a :Edge; :from <{ROOT}>; :to ?target; :provider ?provider . \
-             ?syntax_element :of ?target; :index 0; :source ?source; :range [ :unit ?unit; :start ?start; :end ?end ] }}"
+             ?syntax_element :of ?target; :index 0; :source ?source; :facet ?facet . \
+             ?facet :of ?target; :unit ?unit; :start ?start; :end ?end; :revision ?revision }}"
         );
         let response = server
             .graph_query(QueryParams {
@@ -2147,6 +2148,10 @@ mod tests {
         assert_eq!(row["provider"]["value"], "static");
         assert_eq!(row["start"]["value"], "10");
         assert_eq!(row["end"]["value"], "29");
+        assert_eq!(
+            row["revision"]["value"],
+            "rift://revision/cargo/crates.io/demo@1.0.0"
+        );
 
         let metadata = server.graph_query(QueryParams {
             query: format!("SELECT ?kind {{ <{ROOT}> :calls ?target . ?syntax_element :of ?target; :index 0; :kind ?kind }}"),
@@ -2171,6 +2176,30 @@ mod tests {
         );
         service.abort();
         Ok(())
+    }
+
+    fn remote_facet_page(request: &Value, release: &str, unit: &str) -> Value {
+        let page_number = request["page"].as_u64().expect("page");
+        let max_results = request["max_results"].as_u64().expect("max_results");
+        let pagination = rift_protocol::read::Pagination::new(page_number, max_results, 2);
+        let declarations = (0..2)
+            .skip(pagination.offset())
+            .take(usize::try_from(max_results).expect("fixture count"))
+            .map(|position| {
+                let start = position * 13;
+                let source = "fn root() {}";
+                let span = json!({"unit":unit,"range":{"start":start,"end":start+12}});
+                json!({
+                    "span":span,"kind":"function_item",
+                    "source":{"span":span,"text":source},
+                    "syntax":[
+                        {"facet":span,"index":0,"unit":unit,"language":"rust","kind":"function_item","range":{"start":start,"end":start+12},"source":source},
+                        {"facet":span,"index":1,"unit":unit,"language":"rust","kind":"identifier","range":{"start":start+3,"end":start+7},"source":"root","parent":0}
+                    ]
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({"symbols":[{"fqdn":ROOT,"revision":release,"declarations":declarations,"pagination":pagination}]})
     }
 
     #[tokio::test]
@@ -2206,24 +2235,7 @@ mod tests {
                 assert_eq!(request["fqdn"], ROOT);
                 assert_eq!(request["revision"], RELEASE);
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let page_number = request["page"].as_u64().expect("page");
-                let max_results = request["max_results"].as_u64().expect("max_results");
-                let declarations = (0..2).map(|ordinal| {
-                let start = ordinal * 13;
-                let source = "fn root() {}";
-                json!({
-                    "declaration":ordinal,"kind":"function_item","range":{"start":start,"end":start+12},
-                    "source":{"span":{"unit":UNIT,"range":{"start":start,"end":start+12}},"text":source},
-                    "syntax":[
-                        {"declaration":ordinal,"index":0,"unit":UNIT,"language":"rust","kind":"function_item","range":{"start":start,"end":start+12},"source":source},
-                        {"declaration":ordinal,"index":1,"unit":UNIT,"language":"rust","kind":"identifier","range":{"start":start+3,"end":start+7},"source":"root","parent":0}
-                    ]
-                })
-                }).collect::<Vec<_>>();
-                let pagination = rift_protocol::read::Pagination::new(page_number, max_results, 2);
-                let selected = declarations.into_iter().skip(pagination.offset()).take(usize::try_from(max_results).expect("fixture count")).collect::<Vec<_>>();
-                let page = json!({"fqdn":ROOT,"revision":RELEASE,"declarations":selected,"pagination":pagination});
-                json_response(&json!({"symbols":[page]}))
+                json_response(&remote_facet_page(&request, RELEASE, UNIT))
             }
         }));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -2243,10 +2255,13 @@ mod tests {
         let result = server
             .graph_query(QueryParams {
                 query: format!(
-                    "SELECT ?i ?text {{ ?syntax_element :of <{ROOT}>; :index ?i; :source ?text }} ORDER BY ?i"
+                    "SELECT ?i ?text ?start ?revision {{
+                        ?element :of <{ROOT}> ; :facet ?facet ; :index ?i ; :source ?text .
+                        ?facet :revision ?revision ; :start ?start ; :unit <{UNIT}> .
+                    }} ORDER BY ?i ?start"
                 ),
                 language: QueryLanguage::Sparql,
-            ..Default::default()
+                ..Default::default()
             })
             .await
             .map_err(|failure| format!("{failure:?}"))?
@@ -2268,6 +2283,17 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(sources, ["fn root() {}", "fn root() {}", "root", "root"]);
+        let starts = bindings
+            .iter()
+            .map(|row| match &row["start"] {
+                rift_protocol::query::RdfTerm::Literal { value, .. } => value.as_str(),
+                _ => "",
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(starts, ["0", "13", "0", "13"]);
+        assert!(bindings.iter().all(|row| {
+            matches!(&row["revision"], rift_protocol::query::RdfTerm::Iri { value } if value == RELEASE)
+        }));
         Ok(())
     }
 

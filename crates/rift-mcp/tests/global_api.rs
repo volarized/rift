@@ -877,7 +877,7 @@ fn symbol_kinds(fixture: SymbolFixture, request: &Value) -> Option<Value> {
             id,
             &release_revision(id),
             &[json!({
-                "declaration": 0, "index": 0,
+                "index": 0,
                 "unit": named_unit(&NAMED_POSITIONS[1]), "language": "python",
                 "kind": "function_definition", "kinds": ["declaration", "definition"],
                 "range": {"start": 0, "end": source.len()}, "source": source,
@@ -908,7 +908,7 @@ fn symbol_kinds(fixture: SymbolFixture, request: &Value) -> Option<Value> {
         .map(|(index, (kind, offset, source))| {
             let syntax_element_start = start + offset;
             let mut syntax_element = json!({
-                "declaration": 0, "index": index, "unit": COLLECTED_UNIT, "language": "rust",
+                "index": index, "unit": COLLECTED_UNIT, "language": "rust",
                 "kind": kind,
                 "range": {"start": syntax_element_start, "end": syntax_element_start + source.len()},
                 "source": source,
@@ -926,9 +926,18 @@ fn symbol_kinds(fixture: SymbolFixture, request: &Value) -> Option<Value> {
 
 fn facet_answer(id: &str, revision: &Value, syntax: &[Value]) -> Value {
     let root = &syntax[0];
+    let span = json!({"unit":root["unit"],"range":root["range"]});
+    let syntax = syntax
+        .iter()
+        .cloned()
+        .map(|mut element| {
+            element["facet"] = span.clone();
+            element
+        })
+        .collect::<Vec<_>>();
     json!({"fqdn":id,"revision":revision,"declarations":[{
-        "declaration":root["declaration"],"kind":root["kind"],"range":root["range"],
-        "source":{"span":{"unit":root["unit"],"range":root["range"]},"text":root["source"]},
+        "span":span,"kind":root["kind"],
+        "source":{"span":span,"text":root["source"]},
         "syntax":syntax
     }]})
 }
@@ -955,7 +964,7 @@ fn runtime_facets(request: &Value) -> Value {
         &named_identity(&NAMED_POSITIONS[0]),
         &release_revision(&named_identity(&NAMED_POSITIONS[0])),
         &[json!({
-            "declaration": 0, "index": 0,
+            "index": 0,
             "unit": named_unit(&NAMED_POSITIONS[0]), "language": "python",
             "kind": "function_definition", "kinds": ["declaration", "definition"],
             "range": {"start": start, "end": end}, "source": source,

@@ -3185,7 +3185,7 @@ mod captured_runtime_tests {
     fn syntax_element(index: u64, unit: &str, start: u64, source: &str) -> serde_json::Value {
         let end = start + u64::try_from(source.len()).expect("fixture length fits u64");
         let mut syntax_element = serde_json::json!({
-            "declaration": 0, "index": index, "unit": unit, "language": "python",
+            "index": index, "unit": unit, "language": "python",
             "kind": "function_definition", "range": {"start": start, "end": end},
             "source": source
         });
@@ -3198,9 +3198,18 @@ mod captured_runtime_tests {
     fn answer(symbol: Option<&str>, facets: &[serde_json::Value]) -> SymbolFacets {
         let revision = "rift://revision/stdlib/cpython@3.12.3";
         let root = &facets[0];
+        let span = serde_json::json!({"unit":root["unit"],"range":root["range"]});
+        let syntax = facets
+            .iter()
+            .cloned()
+            .map(|mut element| {
+                element["facet"] = span.clone();
+                element
+            })
+            .collect::<Vec<_>>();
         let answer = serde_json::json!({"fqdn":symbol.unwrap_or("rift://symbol/stdlib/cpython/python/builtins#other"),"revision":revision,"pagination":{"page":1,"pages":1,"max_results":10,"total":1},"declarations":[{
-            "declaration":root["declaration"],"kind":root["kind"],"range":root["range"],
-            "source":{"span":{"unit":root["unit"],"range":root["range"]},"text":root["source"]},"syntax":facets
+            "span":span,"kind":root["kind"],
+            "source":{"span":span,"text":root["source"]},"syntax":syntax
         }]});
         serde_json::from_value(answer).expect("facets answer")
     }

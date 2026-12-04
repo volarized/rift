@@ -245,8 +245,8 @@ fn test_rust_reexport_and_implementation_of_one_type_are_two_symbols() {
     }
 }
 
-/// A read lists the declaration that defines a symbol before the implementations of it and
-/// their members, whichever file sorts first (#1025).
+/// The semantic index ranks a symbol's definition before its implementations (#1025).
+/// The public facet page follows source order over the same physical declarations.
 #[test]
 fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
     for module in ["facade", "zfacade"] {
@@ -296,12 +296,24 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
             let (read, _) = index
                 .declarations_by_identity_page(&id, 0, 10)
                 .expect("declarations");
-            let first = held[0].symbol.item_range;
-            assert_eq!(
-                (read[0].range.start, read[0].range.end),
-                (first.start, first.end)
-            );
-            for (ordinal, declaration) in held.iter().enumerate() {
+            let spans = read
+                .iter()
+                .map(|facet| facet.span().expect("facet span"))
+                .collect::<Vec<_>>();
+            assert_eq!(spans.len(), count);
+            assert!(spans.windows(2).all(|pair| pair[0] < pair[1]), "{spans:?}");
+            let (facets, _) = index.facets_by_identity_page(&id, 0, 10).expect("facets");
+            for (facet, span) in facets.into_iter().zip(&spans) {
+                assert_eq!(
+                    span.unit,
+                    rift_protocol::read::SourceUnitId::project(facet.file.path().as_str())
+                );
+                assert_eq!(
+                    (span.range.start, span.range.end),
+                    (facet.symbol.item_range.start, facet.symbol.item_range.end)
+                );
+            }
+            for declaration in &held {
                 let position = declaration
                     .file
                     .syntax()
@@ -311,9 +323,9 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
                     .expect("held symbol");
                 assert_eq!(
                     index
-                        .declaration_address(declaration.file.path(), position)
+                        .symbol_fqdn_at(declaration.file.path(), position)
                         .expect("address"),
-                    Some((id.clone(), ordinal)),
+                    Some(id.clone()),
                     "{module}: {name}"
                 );
             }

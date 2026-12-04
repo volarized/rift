@@ -94,16 +94,19 @@ fn syntax_elements_summary_text_states(
         .as_array()
         .ok_or("declarations")?;
     for declaration in declarations {
-        let ordinal = declaration["declaration"]
-            .as_u64()
-            .ok_or("facet ordinal")?
-            .saturating_add(1);
         let symbol = structured["fqdn"].as_str().ok_or("symbol FQDN")?;
         if !text
             .lines()
-            .any(|line| line == format!("facet {ordinal} of {symbol}"))
+            .any(|line| line == format!("facet of {symbol}"))
         {
-            return Err(format!("missing facet {ordinal}"));
+            return Err(format!("missing facet of {symbol}"));
+        }
+        let range = format!(
+            "{}..{}",
+            declaration["span"]["range"]["start"], declaration["span"]["range"]["end"]
+        );
+        if !text.contains(&range) {
+            return Err(format!("missing facet byte range {range}"));
         }
         if !text.contains("code:\n") || !text.contains("edges:\n") {
             return Err("missing facet sections".to_owned());
@@ -224,25 +227,10 @@ fn canonical_text_states(text: &str, structured: &serde_json::Value) -> Result<(
         let declarations = structured["declarations"]
             .as_array()
             .ok_or("$.declarations")?;
-        let page = &structured["pagination"];
-        let total = page["total"].as_u64().ok_or("$.pagination.total")?;
-        let offset = page["page"]
-            .as_u64()
-            .ok_or("$.pagination.page")?
-            .saturating_sub(1)
-            .saturating_mul(
-                page["max_results"]
-                    .as_u64()
-                    .ok_or("$.pagination.max_results")?,
-            );
-        for (index, declaration) in declarations.iter().enumerate() {
-            let ordinal = offset.saturating_add(index as u64).saturating_add(1);
-            if !text
-                .lines()
-                .any(|line| line == format!("facets {ordinal}/{total}:"))
-            {
-                return Err(format!("missing facet {ordinal}/{total}"));
-            }
+        if text.lines().filter(|line| *line == "facet:").count() != declarations.len() {
+            return Err("wrong number of facets".to_owned());
+        }
+        for declaration in declarations {
             let place = declaration
                 .get("path")
                 .or_else(|| declaration.get("unit"))

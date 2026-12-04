@@ -30,7 +30,7 @@ fn symbol_response() -> Value {
     json!({
         "outcome":"found", "revision":RELEASE, "pagination":{"page":1,"pages":1,"max_results":10,"total":2},
         "symbol":{"fqdn":ID,"name":"dumps","kind":"function","language":"python","origin":runtime},
-        "declarations":[declaration(&runtime, IMPLEMENTATION), declaration(&external, STUB)],
+        "declarations":[declaration(&external, STUB), declaration(&runtime, IMPLEMENTATION)],
     })
 }
 
@@ -43,12 +43,24 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
     let answer = client.symbol(&request).await.expect("paired declarations");
     assert_eq!(serde_json::to_value(answer).expect("answer"), expected);
 
+    let mut reversed = expected.clone();
+    reversed["declarations"]
+        .as_array_mut()
+        .expect("fixture facets")
+        .reverse();
+    let (_server, client) = operation_client(OperationFixture::ExactSymbol(reversed)).await;
+    let error = client
+        .symbol(&request)
+        .await
+        .expect_err("reversed facet order");
+    assert_registered_field(&error, "rift.client.response_invalid", "body");
+
     for (field, value) in [
-        ("/declarations/1/unit", json!(OTHER_RESOLVER)),
-        ("/declarations/1/unit", json!(UNPINNED)),
-        ("/declarations/1/unit", json!(OTHER_PATH)),
+        ("/declarations/0/unit", json!(OTHER_RESOLVER)),
+        ("/declarations/0/unit", json!(UNPINNED)),
+        ("/declarations/0/unit", json!(OTHER_PATH)),
         (
-            "/declarations/1/origin",
+            "/declarations/0/origin",
             expected["symbol"]["origin"].clone(),
         ),
         ("/revision", json!("rift://revision/stdlib/cpython@3.12.0")),
@@ -73,8 +85,8 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
     other["revision"] = json!(other_release);
     other["symbol"]["fqdn"] = json!(other_id);
     other["symbol"]["origin"]["runtime"]["runtime"] = json!("pypy");
-    other["declarations"][0]["origin"] = other["symbol"]["origin"].clone();
-    other["declarations"][0]["unit"] = json!("rift://source/stdlib/pypy/json/__init__.py");
+    other["declarations"][1]["origin"] = other["symbol"]["origin"].clone();
+    other["declarations"][1]["unit"] = json!("rift://source/stdlib/pypy/json/__init__.py");
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(other)).await;
     let error = client
         .symbol(&other_request)
@@ -84,10 +96,11 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
 }
 
 fn syntax_element_response(unit: &str) -> Value {
+    let span = json!({"unit": unit, "range": {"start": 0, "end": 5}});
     json!({"fqdn":ID,"revision":RELEASE,"declarations":[{
-        "declaration":1,"kind":"identifier","range":{"start":0,"end":5},
-        "source":{"span":{"unit":unit,"range":{"start":0,"end":5}},"text":"dumps"},
-        "syntax":[{"declaration":1,"index":0,"unit":unit,"kind":"identifier","language":"python",
+        "span":span,"kind":"identifier",
+        "source":{"span":span,"text":"dumps"},
+        "syntax":[{"facet":span,"index":0,"unit":unit,"kind":"identifier","language":"python",
         "range":{"start":0,"end":5},"source":"dumps"}]
     }]})
 }

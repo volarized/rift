@@ -7,15 +7,13 @@ use rift_syntax::{ByteRange, SyntaxDocument, SyntaxHolder, SyntaxMatch, SyntaxPl
 /// Where one syntax element sits: inside a declaration of a symbol, or inside its unit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SyntaxAddress {
-    /// Syntax element `index` of declaration `declaration` of `symbol`, counted in pre-order from the
-    /// declaration's item syntax element at 0.
-    Declaration {
-        /// The symbol the declaration binds.
+    /// Syntax element `index` inside one facet of `symbol`, in pre-order from its item at 0.
+    Facet {
+        /// The symbol the facet binds.
         symbol: SymbolFqdn,
-        /// Ordinal of the declaration among the symbol's declarations, in the order a symbol
-        /// read lists them.
-        declaration: usize,
-        /// Pre-order position inside the declaration's item subtree.
+        /// The enclosing facet's byte range in the held file.
+        range: ByteRange,
+        /// Pre-order position inside the facet's item subtree.
         index: usize,
     },
     /// Syntax element `index` of its unit: 0 for the file syntax element, then the syntax elements no declaration holds.
@@ -41,15 +39,14 @@ impl LocatedSyntax {
     /// [`SyntaxMatch::Enclosing`] the innermost one containing it, and the file syntax element of
     /// `source` when no grammar syntax element answers.
     ///
-    /// `declarations` holds, for each of the document's declarations in its symbol order,
-    /// the symbol it binds and its ordinal among that symbol's declarations; `None` for a
-    /// declaration without an established identity, whose syntax elements its holder keeps. The
+    /// `declarations` names the established symbol at each declaration's position in the file.
+    /// Syntax elements of a declaration without an established identity stay with its holder. The
     /// work is linear in the document's syntax elements.
     #[must_use]
     pub fn in_document(
         document: &SyntaxDocument,
         source: &str,
-        declarations: &[Option<(SymbolFqdn, usize)>],
+        declarations: &[Option<SymbolFqdn>],
         range: ByteRange,
         matching: SyntaxMatch,
     ) -> Option<Self> {
@@ -64,7 +61,7 @@ impl LocatedSyntax {
                     .iter()
                     .position(|candidate| std::ptr::eq(candidate, syntax_element))?;
                 Some(Self {
-                    address: SyntaxAddress::of(places[position], declarations),
+                    address: SyntaxAddress::of(places[position], declarations, document),
                     kind: syntax_element.kind,
                     range: syntax_element.range,
                 })
@@ -92,21 +89,22 @@ impl LocatedSyntax {
 
 impl SyntaxAddress {
     /// The address `place` names, given the address of each declaration of its file.
-    fn of(place: SyntaxPlace, declarations: &[Option<(SymbolFqdn, usize)>]) -> Self {
-        let held = match place.holder {
-            SyntaxHolder::Declaration(position) => {
-                declarations.get(position).and_then(Option::as_ref)
-            }
-            SyntaxHolder::Unit => None,
-        };
-        match held {
-            Some((symbol, declaration)) => Self::Declaration {
+    fn of(
+        place: SyntaxPlace,
+        declarations: &[Option<SymbolFqdn>],
+        document: &SyntaxDocument,
+    ) -> Self {
+        if let SyntaxHolder::Declaration(position) = place.holder
+            && let Some(Some(symbol)) = declarations.get(position)
+            && let Some(facet) = document.symbols().get(position)
+        {
+            return Self::Facet {
                 symbol: symbol.clone(),
-                declaration: *declaration,
+                range: facet.item_range,
                 index: place.index,
-            },
-            None => Self::Unit { index: place.index },
+            };
         }
+        Self::Unit { index: place.index }
     }
 }
 
@@ -171,14 +169,15 @@ mod tests {
             .expect("the function syntax element");
         assert_eq!(exact.kind, "function_item");
         assert_eq!(exact.range, function);
-        let SyntaxAddress::Declaration {
+        let SyntaxAddress::Facet {
             symbol,
-            declaration: 0,
+            range,
             index: 0,
         } = &exact.address
         else {
             panic!("the function is syntax element 0 of its declaration: {exact:?}");
         };
+        assert_eq!(*range, function);
         let seven = span("7");
         let enclosing = index
             .syntax_element_at(
@@ -195,8 +194,8 @@ mod tests {
         assert!(
             matches!(
                 &enclosing.address,
-                SyntaxAddress::Declaration { symbol: held, declaration: 0, index }
-                    if held == symbol && *index > 0
+                SyntaxAddress::Facet { symbol: held, range, index }
+                    if held == symbol && *range == function && *index > 0
             ),
             "the literal lies inside the function's declaration: {enclosing:?}"
         );

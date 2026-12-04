@@ -83,6 +83,8 @@ impl GetSize for SymbolDeclarations {
         let (mut bytes, tracker) = set(&self.incomplete_languages, tracker);
         let (part, tracker) = map(&self.canonical, tracker);
         bytes = bytes.saturating_add(part);
+        let (part, tracker) = map(&self.facet_order, tracker);
+        bytes = bytes.saturating_add(part);
         let (part, tracker) = map(&self.provider, tracker);
         bytes = bytes.saturating_add(part);
         let (part, tracker) = map(&self.objects, tracker);

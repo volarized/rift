@@ -224,6 +224,9 @@ fn valid_result(
             .is_ok()
                 && u64::try_from(declarations.len())
                     .is_ok_and(|length| length <= request.max_results)
+                && declarations
+                    .windows(2)
+                    .all(|pair| (&pair[0].unit, &pair[0].range) < (&pair[1].unit, &pair[1].range))
                 && (valid_origin(&symbol.origin, owner, version)
                     || (declarations.is_empty()
                         && symbol.origin.source_kind == SourceKind::Synthetic

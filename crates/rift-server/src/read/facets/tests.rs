@@ -83,14 +83,13 @@ fn each_facet_carries_declaration_source_and_syntax_structure() -> TestResult {
     assert_eq!(answer.fqdn, id);
     assert_eq!(answer.declarations.len(), 1);
     let declaration = &answer.declarations[0];
-    assert_eq!(declaration.declaration, 0);
     assert_eq!(declaration.kind.0, "function_item");
-    let range = &declaration.range;
+    let range = &declaration.span.range;
     assert_eq!(
         declaration.source.text,
         RUST_SOURCE[usize::try_from(range.start)?..usize::try_from(range.end)?]
     );
-    assert_eq!(declaration.source.span.range, *range);
+    assert_eq!(declaration.source.span, declaration.span);
     assert!(
         declaration
             .source
@@ -106,7 +105,7 @@ fn each_facet_carries_declaration_source_and_syntax_structure() -> TestResult {
             .any(|element| element.kind.0 == "binary_expression" && element.source == "level / 2")
     );
     for (index, element) in declaration.syntax.iter().enumerate() {
-        assert_eq!(element.declaration, Some(0));
+        assert_eq!(element.facet.as_ref(), Some(&declaration.span));
         assert_eq!(element.index, index as u64);
         assert_eq!(
             element.source,
@@ -256,19 +255,17 @@ fn declaration_pages_keep_every_syntax_tree() -> TestResult {
         .iter()
         .chain(&second.declarations)
         .collect::<Vec<_>>();
-    for (ordinal, declaration) in listed.iter().enumerate() {
-        assert_eq!(declaration.declaration, ordinal as u64);
+    assert!(listed.windows(2).all(|pair| pair[0].span < pair[1].span));
+    for (value, declaration) in listed.into_iter().enumerate() {
         assert_eq!(declaration.syntax[0].index, 0);
-        assert_eq!(
-            declaration.source.text,
-            source[usize::try_from(declaration.range.start)?
-                ..usize::try_from(declaration.range.end)?]
-        );
+        let range = usize::try_from(declaration.span.range.start)?
+            ..usize::try_from(declaration.span.range.end)?;
+        assert_eq!(&source[range], format!("pub fn tick() -> u8 {{ {value} }}"));
         assert!(
             declaration
                 .syntax
                 .iter()
-                .all(|element| element.declaration == Some(ordinal as u64))
+                .all(|element| element.facet.as_ref() == Some(&declaration.span))
         );
     }
     Ok(())
