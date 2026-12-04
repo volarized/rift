@@ -123,6 +123,10 @@ jobs:
           R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
         run: uv run --locked --project dev rift-dev build-cache
+      - name: Optimize Windows x86_64 release size
+        if: ${{ matrix.target == 'x86_64-pc-windows-msvc' }}
+        shell: bash
+        run: echo 'CARGO_PROFILE_RELEASE_OPT_LEVEL=s' >> "$GITHUB_ENV"
       # `release-cache` compiles the dependencies ahead of a tag, and a tag then
       # misses 17 to 20 crates and builds in 385 to 900 s (`v0.0.106`). The bound
       # is for a tag that arrives before that: `v0.0.107` missed 211 crates on
