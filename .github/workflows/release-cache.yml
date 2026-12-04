@@ -7,11 +7,10 @@ name: release-cache
 # target and built in 385 to 900 s; `v0.0.107`, after `syn`, `rig-core` and
 # `jsonschema` moved, missed 211 to 298 and built in 843 to over 1800 s.
 #
-# This workflow runs the same build on the same runners, so the next tag misses
-# only the workspace crates. It checks Windows archive bounds on each runner
-# and publishes nothing. It runs on dispatch alone (`just release-cache`).
-# `just release` requires it to pass on the commit to tag if the dependencies or
-# toolchain changed since the previous tag.
+# This workflow runs the release build and checks archive bounds on each native
+# runner. Linux x86_64 also exercises the released v0.0.83 updater.
+# Dispatch it with `just release-cache` on the commit to tag. `just release`
+# requires it to pass before creating the tag.
 on:
   workflow_dispatch:
 
@@ -30,8 +29,8 @@ jobs:
   # `rift-release`'s `build` job: the cache key of a crate holds its compiler
   # flags and paths, so a difference here fills entries no tag reads.
   # The job writes the cache every later build reads, so it holds the R2 pair in
-  # one step, which hands it to the cache server alone. The Windows archive
-  # check reads the binary's version and packages it.
+  # one step, which hands it to the cache server alone. Each native archive
+  # check reads the binary's version and packages it with the release tool.
   build:
     strategy:
       fail-fast: false
@@ -39,20 +38,26 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            binary: target/release/rift
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            binary: target/release/rift
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            binary: target/release/rift
           - os: macos-15
             target: aarch64-apple-darwin
+            binary: target/release/rift
           - os: windows-2025
             target: x86_64-pc-windows-msvc
+            binary: target/release/rift.exe
             rustflags: -C link-arg=/Brepro
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
+            binary: target/release/rift.exe
             rustflags: -C link-arg=/Brepro
     runs-on: ${{ matrix.os }}
-    # No release waits on this job, so its bound covers a build with nothing cached.
+    # Allow a cold native build before the tag is cut.
     timeout-minutes: 120
     env:
       UV_PYTHON: ${{ matrix.os == 'windows-11-arm' && 'cpython-3.12-windows-x86_64-none' || '3.12' }}
@@ -86,8 +91,8 @@ jobs:
           R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
         run: uv run --locked --project dev rift-dev build-cache
-      - name: Optimize Windows x86_64 release size
-        if: ${{ matrix.target == 'x86_64-pc-windows-msvc' }}
+      - name: Optimize Linux and Windows x86_64 release size
+        if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-pc-windows-msvc' }}
         shell: bash
         run: echo 'CARGO_PROFILE_RELEASE_OPT_LEVEL=s' >> "$GITHUB_ENV"
       - name: Build release binary
@@ -97,15 +102,25 @@ jobs:
       - name: Report the build cache
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --show-stats
-      - name: Verify Windows release archive bounds
-        if: ${{ runner.os == 'Windows' }}
+      - name: Verify release archive bounds
         env:
           RIFT_TARGET: ${{ matrix.target }}
+          RIFT_BINARY: ${{ matrix.binary }}
         shell: bash
         run: |
-          binary=target/release/rift.exe
-          version="$("$binary" --version)"
-          wc -c "$binary"
+          version="$("$RIFT_BINARY" --version)"
+          wc -c "$RIFT_BINARY"
           uv run --locked --project tools/rift-release rift-release package \
-            --tag "v${version#rift }" --binary "$binary" \
+            --tag "v${version#rift }" --binary "$RIFT_BINARY" \
             --output "$RUNNER_TEMP/rift-release-package"
+      - name: Verify upgrade from Rift v0.0.83
+        if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RIFT_BINARY: ${{ matrix.binary }}
+        shell: bash
+        run: |
+          version="$("$RIFT_BINARY" --version)"
+          tag="v${version#rift }"
+          bash tools/rift-release/verify-legacy-upgrade.sh "$tag" \
+            "$RUNNER_TEMP/rift-release-package/rift-$tag-x86_64-unknown-linux-gnu.tar.gz"
