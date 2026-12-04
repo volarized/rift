@@ -90,16 +90,15 @@ quick-gate: format dashes generate-check check clippy
 
 rust-gate: quick-gate docs doctest audit test release-test installer-test
 
-# One signed tag on the commit `origin/main` names right now; pushing it starts
-# `rift-release` and `rift-release-docs`. When a dependency or the toolchain
-# changed since the last tag, it first requires a passed `release-cache` run on
-# that commit.
+# Sign and push a tag for the commit `origin/main` names. Every tag requires a
+# successful `release-cache` run on that exact commit. The tag starts
+# `rift-release` and `rift-release-docs`.
 release tag:
     {{ rift_dev }} release {{ tag }}
 
-# Compile the release build of `main` into the build cache, before `just release`.
+# Run the native release builds for the current commit on `main` before tagging.
 release-cache:
-    gh workflow run release-cache.yml --ref main
+    {{ rift_dev }} release-cache
 
 # Publish the docs from main.
 release-docs:

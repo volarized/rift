@@ -336,6 +336,12 @@ def release(tag: Annotated[str, typer.Argument()]) -> None:
     release_tag.release(tag)
 
 
+@app.command("release-cache")
+def release_cache() -> None:
+    """Dispatch the native release builds for main in the release repository."""
+    release_tag.release_cache()
+
+
 @test_app.command("unit")
 def unit_tests(
     report: Annotated[
