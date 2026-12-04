@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::{
     Adjacency, DefinitionCursor, DefinitionSpans, Edge, EdgeStore, FileModuleReference,
-    StaticBatch, edge_order, role_kind,
+    StaticBatch, TargetEvidence, edge_order, role_kind,
 };
 use crate::static_resolution::{ExternalOccurrence, StaticOccurrence};
 use get_size2::{GetSize as _, GetSizeTracker};
@@ -20,11 +20,16 @@ use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId};
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::EdgeDerivation;
 use rift_protocol::read::EdgeKind;
+use rift_protocol::revision::Revision;
 use rift_provider::NormalizedTarget;
 use rift_syntax::ByteRange;
 
 /// Upper bound on retained candidate rows before adjacency deduplication.
 const INPUT_BYTES_MAX: usize = 128 * 1024 * 1024;
+// Every retained candidate can own one shared target value.
+const CANDIDATE_BYTES: usize = std::mem::size_of::<Candidate>()
+    + std::mem::size_of::<TargetEvidence>()
+    + 2 * std::mem::size_of::<usize>();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Attributes {
@@ -56,11 +61,18 @@ impl Attributes {
         }
     }
 
-    fn edge(self, from: &SymbolFqdn, to: &SymbolFqdn, occurrence: DeclarationBinding) -> Edge {
+    fn edge(
+        self,
+        from: &SymbolFqdn,
+        to: &SymbolFqdn,
+        occurrence: DeclarationBinding,
+        target: Option<Arc<TargetEvidence>>,
+    ) -> Edge {
         Edge {
             from: from.clone(),
             to: to.clone(),
             occurrence,
+            target,
             kind: self.kind,
             static_callee: self.has_callee.then_some(self.callee),
             derivation: self.derivation,
@@ -75,6 +87,8 @@ pub(super) struct View<'a> {
     pub(super) from: &'a SymbolFqdn,
     to: &'a SymbolFqdn,
     binding: &'a DeclarationBinding,
+    target_facet: Option<&'a DeclarationBinding>,
+    target_revision: Option<&'a Revision>,
     attributes: Attributes,
 }
 
@@ -84,6 +98,8 @@ impl<'a> View<'a> {
             from: &edge.from,
             to: &edge.to,
             binding: &edge.occurrence,
+            target_facet: edge.target_facet(),
+            target_revision: edge.target_revision(),
             attributes: Attributes::new(
                 edge.kind,
                 edge.static_callee,
@@ -114,6 +130,8 @@ impl<'a> View<'a> {
                 .or_else(|| definitions.resolve(spans, modules, &occurrence.binding))?,
             to,
             binding: &occurrence.binding,
+            target_facet: occurrence.target_binding.as_ref(),
+            target_revision: None,
             attributes: Attributes::new(
                 occurrence
                     .edge_kind
@@ -143,6 +161,8 @@ impl<'a> View<'a> {
                 .or_else(|| definitions.resolve(spans, modules, &occurrence.binding))?,
             to: &occurrence.target,
             binding: &occurrence.binding,
+            target_facet: occurrence.target_binding.as_ref(),
+            target_revision: occurrence.target_revision.as_ref(),
             attributes: Attributes::new(
                 occurrence
                     .edge_kind
@@ -160,8 +180,12 @@ impl<'a> View<'a> {
     }
 
     pub(super) fn owned(self) -> Edge {
-        self.attributes
-            .edge(self.from, self.to, self.binding.clone())
+        self.attributes.edge(
+            self.from,
+            self.to,
+            self.binding.clone(),
+            TargetEvidence::new(self.target_facet, self.target_revision),
+        )
     }
 }
 
@@ -171,6 +195,7 @@ struct Candidate {
     from: SymbolFqdn,
     to: SymbolFqdn,
     range: SourceRange,
+    target: Option<Arc<TargetEvidence>>,
     attributes: Attributes,
 }
 
@@ -180,18 +205,45 @@ impl Candidate {
             && &self.from == view.from
             && &self.to == view.to
             && self.range == view.binding.range()
+            && self
+                .target
+                .as_ref()
+                .and_then(|target| target.facet.as_ref())
+                == view.target_facet
+            && self
+                .target
+                .as_ref()
+                .and_then(|target| target.revision.as_deref())
+                == view.target_revision
             && self.attributes == view.attributes
     }
 
-    fn key(&self) -> (&SymbolFqdn, &SymbolFqdn, EdgeKind, SourceRange) {
-        (&self.from, &self.to, self.attributes.kind, self.range)
+    fn key(
+        &self,
+    ) -> (
+        &SymbolFqdn,
+        &SymbolFqdn,
+        EdgeKind,
+        SourceRange,
+        Option<&Revision>,
+    ) {
+        (
+            &self.from,
+            &self.to,
+            self.attributes.kind,
+            self.range,
+            self.target
+                .as_ref()
+                .and_then(|target| target.revision.as_deref()),
+        )
     }
 
-    fn edge(&self, unit: &SourceUnitId) -> Edge {
+    fn edge(&self, unit: &SourceUnitId, evidence: &Self) -> Edge {
         self.attributes.edge(
             &self.from,
             &self.to,
             DeclarationBinding::new(unit.clone(), self.range),
+            evidence.target.clone(),
         )
     }
 }
@@ -241,6 +293,7 @@ impl Cursor<'_> {
                 from: row.from.clone(),
                 to: row.to.clone(),
                 range: row.binding.range(),
+                target: TargetEvidence::new(row.target_facet, row.target_revision),
                 attributes: row.attributes,
             });
         self.read += 1;
@@ -270,21 +323,35 @@ impl Changes {
     fn insert(&mut self, unit: &SourceUnitId, inputs: Vec<Candidate>) -> Arc<Unit> {
         let mut from = BTreeSet::new();
         let mut to = BTreeSet::new();
-        let mut earlier = BTreeSet::new();
+        let mut sites = BTreeMap::new();
+        for row in &inputs {
+            let (_, evidence): &mut (u8, &Candidate) =
+                sites.entry(row.key()).or_insert((row.lane, row));
+            if evidence
+                .target
+                .as_ref()
+                .is_none_or(|target| target.facet.is_none())
+                && row
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.facet.is_some())
+            {
+                *evidence = row;
+            }
+        }
         let mut static_count = 0;
         for group in inputs.chunk_by(|left, right| left.lane == right.lane) {
             let mut accepted = group.iter().collect::<Vec<_>>();
             accepted.sort_by(|left, right| left.key().cmp(&right.key()));
             if group[0].lane != 0 {
                 accepted.dedup();
-                accepted.retain(|row| !earlier.contains(&row.key()));
+                accepted.retain(|row| sites[&row.key()].0 == row.lane);
                 static_count += accepted.len();
             }
             for row in accepted {
-                earlier.insert(row.key());
                 from.insert(&row.from);
                 to.insert(&row.to);
-                let edge = row.edge(unit);
+                let edge = row.edge(unit, sites[&row.key()].1);
                 self.outgoing
                     .entry(row.from.clone())
                     .or_default()
@@ -446,7 +513,7 @@ fn candidate_material_fits(
     batches: &[StaticBatch<'_>],
     receipts: Option<&Receipts>,
 ) -> bool {
-    let maximum = INPUT_BYTES_MAX / std::mem::size_of::<Candidate>();
+    let maximum = INPUT_BYTES_MAX / CANDIDATE_BYTES;
     if raw_rows <= maximum {
         return true;
     }
@@ -626,7 +693,7 @@ mod tests {
     use rift_protocol::read::EdgeKind;
     use rift_provider::NormalizedTarget;
 
-    use super::{Candidate, INPUT_BYTES_MAX, candidate_material_fits};
+    use super::{CANDIDATE_BYTES, INPUT_BYTES_MAX, candidate_material_fits};
     use crate::static_resolution::{StaticOccurrence, StaticResolution};
 
     fn callee() -> SymbolFqdn {
@@ -683,7 +750,7 @@ mod tests {
             ..StaticResolution::default()
         };
         let batches = super::super::static_batches(&mut resolution);
-        let maximum = INPUT_BYTES_MAX / std::mem::size_of::<Candidate>();
+        let maximum = INPUT_BYTES_MAX / CANDIDATE_BYTES;
         assert!(candidate_material_fits(maximum, maximum, &batches, None));
         assert!(candidate_material_fits(
             maximum - 2,

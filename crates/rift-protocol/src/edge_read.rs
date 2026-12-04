@@ -158,17 +158,35 @@ pub struct QueryOccurrence {
     pub enclosing: Option<SymbolFqdn>,
     /// The exact source unit and UTF-8 byte range of the occurrence.
     pub source: SourceUnitSpan,
+    /// The exact target facet established by the resolver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_facet: Option<SourceUnitSpan>,
+    /// The package or runtime release selected for the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision: Option<crate::revision::Revision>,
     /// The edge established by this occurrence.
     pub kind: EdgeKind,
 }
 
-/// A symbol together with the physical declarations selected for this read.
+impl QueryOccurrence {
+    /// Whether the optional target coordinates fit this use's selected symbol.
+    #[must_use]
+    pub fn has_valid_target_evidence(&self) -> bool {
+        crate::edge_projection::valid_target_evidence(
+            &self.target,
+            self.target_facet.as_ref(),
+            self.target_revision.as_ref(),
+        )
+    }
+}
+
+/// A symbol together with the facets selected for this read.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySymbol {
     /// The logical symbol's current selected facts.
     pub symbol: Symbol,
-    /// Physical declarations, preserving their association indices.
+    /// The selected facets, each addressed by source unit, byte span, and revision.
     pub declarations: Vec<SymbolFacet>,
 }
 

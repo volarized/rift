@@ -243,6 +243,8 @@ pub(super) fn edge_protocol(
     provider: EdgeProvider,
 ) -> StoredEdge {
     StoredEdge {
+        target_facet: None,
+        target_revision: None,
         producer: None,
         from,
         to,

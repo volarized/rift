@@ -1057,6 +1057,8 @@ pub(crate) mod tests {
     fn engine_hop(from: &str, to: &str) -> GraphHop {
         GraphHop {
             edge: Edge {
+                target_facet: None,
+                target_revision: None,
                 producer: None,
                 from: rift_protocol::read::SymbolFqdn::parse(from).expect("canonical symbol FQDN"),
                 kind: ExactKind(EdgeKind::References.as_ref().to_owned()),

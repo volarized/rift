@@ -601,6 +601,8 @@ pub struct PlacedAlias {
     pub identity: SymbolFqdn,
     /// Defining declaration identity supplied to normalization.
     pub target_identity: String,
+    /// Exact declaration binding selected by the export resolver.
+    pub target_facet: Option<rift_core::DeclarationBinding>,
     /// Path of the selected source when the alias targets its module.
     pub module_target: Option<Box<str>>,
     /// Original export statement range.
@@ -760,10 +762,15 @@ impl DocumentPlacement {
         .into_iter()
         .fold(0usize, usize::saturating_add);
         for alias in &self.aliases {
-            let (identity, next) = alias.identity.get_heap_size_with_tracker(tracker);
+            let (identity, tracker_after_identity) =
+                alias.identity.get_heap_size_with_tracker(tracker);
+            let (target_facet, next) = alias
+                .target_facet
+                .get_heap_size_with_tracker(tracker_after_identity);
             tracker = next;
             bytes = [
                 identity,
+                target_facet,
                 alias.name.capacity(),
                 alias.qualified_name.capacity(),
                 alias.target_identity.capacity(),
@@ -808,6 +815,10 @@ impl DocumentPlacement {
                     &alias.qualified_name,
                     alias.identity.as_str(),
                     &alias.target_identity,
+                    alias
+                        .target_facet
+                        .as_ref()
+                        .map(rift_protocol::read::SourceUnitSpan::from),
                     &alias.module_target,
                     alias.range,
                     &alias.visibility,
@@ -1290,7 +1301,8 @@ impl SyntaxPublicationBuilder {
             .visibility(alias.visibility.as_deref().unwrap_or("public"));
             let edge = rift_core::ContributionEdge::new(rift_core::EdgeKind::Alias, target)
                 .with_derivation(rift_protocol::read::EdgeDerivation::Syntax)
-                .with_occurrence(source.clone());
+                .with_occurrence(source.clone())
+                .with_target_facet(alias.target_facet.clone());
             additions.push(
                 Contribution::builder(
                     ContributionKey::new(self.provider.clone(), self.publication, provider_symbol),
@@ -1630,6 +1642,7 @@ mod tests {
             .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
             .expect("syntax document");
         let alias = |name: &str, module: &str| PlacedAlias {
+            target_facet: None,
             name: name.to_owned(),
             qualified_name: name.to_owned(),
             identity: SymbolFqdn::parse(&format!(

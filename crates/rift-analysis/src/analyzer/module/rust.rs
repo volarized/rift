@@ -1248,6 +1248,7 @@ fn export_binding(
     let (_, (path, range, name, _, _)) = request;
     let (target, target_path, target_qualified_name) = target;
     super::ExportBinding {
+        target_range: None,
         path: path.as_str().to_owned(),
         binding: rift_syntax::SyntaxExportBinding {
             kind: rift_syntax::SyntaxExportKind::Named,

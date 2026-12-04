@@ -23,7 +23,7 @@ pub use record_form::{
     NamespaceSymbolPath, PackageDeclarationRecord, PackageDocumentRecord, PackageEdgeRecord,
     PackageObjectRecord, PackageOccurrenceRecord, PackageRecordCounts, PackageRecordFile,
     PackageRecordHeader, PackageRecordLists, PackageUnitRecord, RecordRange, RecordSymbol,
-    UnitRecordSymbol, UnitSourceContent, UnitSymbolSuffix,
+    RecordTargetRevision, UnitRecordSymbol, UnitSourceContent, UnitSymbolSuffix,
 };
 
 pub use crate::stored_edge::StoredEdge;
@@ -178,6 +178,12 @@ pub struct PackageOccurrence {
     /// The occurrence's byte range inside its unit. It resolves to a syntax element of the
     /// unit.
     pub range: TextRange,
+    /// The exact target facet established by the resolver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_facet: Option<crate::read::SourceUnitSpan>,
+    /// The package or runtime release selected for the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision: Option<crate::revision::Revision>,
     /// The external producer that found the occurrence. Absent when the built-in analyzer
     /// found it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -42,7 +42,7 @@ static REGEX_EDGE_SEARCH_REQUEST_VIEW: std::sync::LazyLock<regex::Regex> = std::
     regex::Regex::new("^(?:[0-9a-f]{64}|[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)$")
         .expect("invalid regex")
 });
-static REGEX_EXACT_SYMBOLS_PARAMS_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+static REGEX_EDGE_TARGET_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new(
             "^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*|tree/[0-9a-f]{16}\\.(?:0|[1-9][0-9]{0,19})|stdlib/[a-z][a-z0-9_-]*@[^/?#]+|[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+@[^@/?#]+)$",
@@ -2051,6 +2051,15 @@ pub struct Edge {
     /// One byte range in a source-catalog unit.
     #[validate(nested)]
     pub occurrence: Option<SourceUnitSpan>,
+    /// One byte range in a source-catalog unit.
+    #[validate(nested)]
+    pub target_facet: Option<SourceUnitSpan>,
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    #[validate(
+        length(min = 1u64, max = 8_192u64),
+        regex(path = "REGEX_EDGE_TARGET_REVISION")
+    )]
+    pub target_revision: Option<String>,
     /// Sorted analyses that produced this edge, present when `include.providers` is `true`.
     pub providers: Option<Vec<EdgeProvider>>,
     /// How this edge was established. Every edge reaches Rift from a provider, and this field
@@ -2301,6 +2310,8 @@ pub struct SourceUnitSpan {
     #[validate(nested)]
     pub range: TextRange,
 }
+/// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+pub type Revision = String;
 /// Which analysis produced an edge.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
 pub enum EdgeProvider {
@@ -2644,7 +2655,7 @@ pub struct ExactSymbolsParams {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_EXACT_SYMBOLS_PARAMS_REVISION")
+        regex(path = "REGEX_EDGE_TARGET_REVISION")
     )]
     pub revision: Option<String>,
     /// Declarations per page of each entry, at most 10,000.
@@ -2667,8 +2678,6 @@ pub struct SymbolInclude {
     /// collected releases that introduced, changed, or removed a package or runtime symbol.
     pub history: Option<bool>,
 }
-/// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-pub type Revision = String;
 /// One exact answer per requested address, in request order.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -3371,7 +3380,7 @@ pub struct FacetsParams {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_EXACT_SYMBOLS_PARAMS_REVISION")
+        regex(path = "REGEX_EDGE_TARGET_REVISION")
     )]
     pub revision: Option<String>,
 }
@@ -3760,7 +3769,7 @@ pub struct SourcePosition {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_EXACT_SYMBOLS_PARAMS_REVISION")
+        regex(path = "REGEX_EDGE_TARGET_REVISION")
     )]
     pub revision: Option<String>,
     /// The selected source of a package release's bytes.
@@ -3826,7 +3835,7 @@ pub struct FlowsParams {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_EXACT_SYMBOLS_PARAMS_REVISION")
+        regex(path = "REGEX_EDGE_TARGET_REVISION")
     )]
     pub revision: Option<String>,
     /// Flows to return, at most 32.
@@ -3979,18 +3988,22 @@ pub struct QueryOccurrence {
     pub enclosing: Option<String>,
     /// One byte range in a source-catalog unit.
     pub source: SourceUnitSpan,
+    /// One byte range in a source-catalog unit.
+    pub target_facet: Option<SourceUnitSpan>,
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    pub target_revision: Option<String>,
     /// One portable category an edge falls into. The local kinds `import` and `use` can share
     /// the `imports` kind, which lets one query cross languages.
     pub kind: EdgeKind,
 }
-/// A symbol together with the physical declarations selected for this read.
+/// A symbol together with the facets selected for this read.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySymbol {
     /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
     /// and is connected through Edge.
     pub symbol: Symbol,
-    /// Physical declarations, preserving their association indices.
+    /// The selected facets, each addressed by source unit, byte span, and revision.
     pub declarations: Vec<SymbolFacet>,
 }
 /// Selected source bytes, when their projection was requested.
@@ -5982,6 +5995,8 @@ pub struct DeclarationPositionResultObject {
     pub kind: String,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
+    /// One byte range in a source-catalog unit.
+    pub target_facet: Option<SourceUnitSpan>,
     /// The selected source of a package release's bytes.
     pub origin: Option<ReleaseOrigin>,
 }

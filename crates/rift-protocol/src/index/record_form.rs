@@ -16,7 +16,7 @@ use crate::producer::FactProducer;
 use crate::read::{
     Digest, Documentation, EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions,
     IDENTITY_PATH_CHARACTER, LANGUAGE_IDENTITY_PATTERN, Language, ProjectPath, Signature,
-    SourceUnitId, SymbolFqdn, SymbolKind, SymbolOrigin, TypeBinding,
+    SourceUnitId, SourceUnitSpan, SymbolFqdn, SymbolKind, SymbolOrigin, TypeBinding,
 };
 use crate::revision::Revision;
 
@@ -255,6 +255,12 @@ pub struct PackageEdgeRecord<S> {
     /// top level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<RecordRange>,
+    /// The exact target facet established by the resolver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_facet: Option<SourceUnitSpan>,
+    /// The package or runtime release selected for the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision: Option<RecordTargetRevision>,
     /// Which analysis produced this edge.
     pub provider: EdgeProvider,
     /// How this edge was established.
@@ -280,9 +286,64 @@ pub struct PackageOccurrenceRecord {
     pub symbol: UnitRecordSymbol,
     /// The occurrence's byte range inside the unit.
     pub range: RecordRange,
+    /// The exact target facet established by the resolver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_facet: Option<SourceUnitSpan>,
+    /// The package or runtime release selected for the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision: Option<RecordTargetRevision>,
     /// The external producer that found the occurrence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub producer: Option<FactProducer>,
+}
+
+/// A stored target release, relative to the publication when it is the same release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordTargetRevision {
+    /// The release already stated in the publication header.
+    Publication,
+    /// Another selected target release.
+    Exact(Revision),
+}
+
+impl Serialize for RecordTargetRevision {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Publication => serializer.serialize_str("publication"),
+            Self::Exact(revision) => revision.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RecordTargetRevision {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        if value == "publication" {
+            return Ok(Self::Publication);
+        }
+        let revision = Revision::parse(&value).map_err(serde::de::Error::custom)?;
+        if revision.release_version().is_none() {
+            return Err(serde::de::Error::custom(
+                "the target revision must name a release",
+            ));
+        }
+        Ok(Self::Exact(revision))
+    }
+}
+
+impl JsonSchema for RecordTargetRevision {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "RecordTargetRevision".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "anyOf": [
+                {"const": "publication"},
+                generator.subschema_for::<Revision>()
+            ]
+        })
+    }
 }
 
 /// One search document built from the unit. See [`PackageDocument`](super::PackageDocument).

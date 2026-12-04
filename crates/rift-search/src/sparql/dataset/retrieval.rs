@@ -34,10 +34,10 @@ impl GraphDatasetBuilder {
             .contains(class.as_ref().in_graph(oxrdf::GraphNameRef::DefaultGraph))
         {
             let mut fields = serde_json::to_value(edge).map_err(|_| projection_failure())?;
-            fields
-                .as_object_mut()
-                .ok_or_else(projection_failure)?
-                .remove("providers");
+            let object = fields.as_object_mut().ok_or_else(projection_failure)?;
+            for field in ["providers", "target_facet", "target_revision"] {
+                object.remove(field);
+            }
             triples.push(class);
             project_fields(
                 id.clone().into(),

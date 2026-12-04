@@ -54,15 +54,30 @@ pub const REVISION_FIELD: &str = "revision";
 /// A commit, a release, and a working tree name a point exactly. A git reference names
 /// a point through the repository it is resolved in, so only a request carries one: the
 /// server resolves it to a commit and answers with that commit.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Revision(Point);
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum Point {
     Commit(String),
     Reference(String),
     Release(SymbolAddressNamespace, String),
     Tree(String),
+}
+
+impl get_size2::GetSize for Revision {
+    fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        match &self.0 {
+            Point::Commit(value) | Point::Reference(value) | Point::Tree(value) => {
+                value.get_heap_size_with_tracker(tracker)
+            }
+            Point::Release(namespace, version) => {
+                let (namespace, tracker) = namespace.get_heap_size_with_tracker(tracker);
+                let (version, tracker) = version.get_heap_size_with_tracker(tracker);
+                (namespace.saturating_add(version), tracker)
+            }
+        }
+    }
 }
 
 /// The point a [`Revision`] names, borrowed from it.

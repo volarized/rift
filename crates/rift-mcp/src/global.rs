@@ -28,7 +28,7 @@ use rift_protocol::identity::{Registry, ReleaseOrigin};
 use rift_protocol::read::{
     DEPENDENCY_WARNINGS_MAX, ExactKind, GlobalFailureClass, GlobalPageWarningCode, PackageIdentity,
     Pagination, ReadWarning, ResultOrder, SearchHit, SearchHitTarget, SearchParams,
-    SearchParamsTarget, SearchResult, SearchScope, SymbolFqdn,
+    SearchParamsTarget, SearchResult, SearchScope, SourceUnitSpan, SymbolFqdn,
 };
 use rift_ranking::{
     DocumentIdentity, FieldSet, ParsedQuery, QueryPhase, RankedIdentity, RankingInput,
@@ -568,6 +568,7 @@ pub(crate) async fn callee_declarations_bounded(
                 kind,
                 revision,
                 origin,
+                target_facet,
             } = result
             else {
                 continue;
@@ -588,7 +589,16 @@ pub(crate) async fn callee_declarations_bounded(
                 line: position.line,
                 character: position.character,
             };
-            named.insert((encoding.clone(), key), (id, kind, revision, origin));
+            named.insert(
+                (encoding.clone(), key),
+                NamedCallee {
+                    id,
+                    kind,
+                    revision,
+                    origin,
+                    target_facet: target_facet.map(|facet| *facet),
+                },
+            );
         }
     }
     Ok(CalleeDeclarations { named })
@@ -1042,12 +1052,14 @@ pub(crate) struct CalleeDeclarations {
     named: HashMap<(PackageDeclarationRequestPositionEncoding, CalleePosition), NamedCallee>,
 }
 
-type NamedCallee = (
-    SymbolFqdn,
-    ExactKind,
-    rift_protocol::revision::Revision,
-    Option<ReleaseOrigin>,
-);
+#[derive(Debug)]
+struct NamedCallee {
+    id: SymbolFqdn,
+    kind: ExactKind,
+    revision: rift_protocol::revision::Revision,
+    origin: Option<ReleaseOrigin>,
+    target_facet: Option<SourceUnitSpan>,
+}
 
 /// One package position as a request carries it and its answer names it.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -1066,13 +1078,20 @@ impl CalleeDeclarations {
     pub(crate) fn declaration(&self, callee: &PackageCallee) -> Option<CalleeDeclaration> {
         let origin = callee_origin(callee)?;
         let key = (wire_encoding(callee), callee_position(callee, &origin)?);
-        let (id, kind, revision, target_origin) = self.named.get(&key)?;
+        let NamedCallee {
+            id,
+            kind,
+            revision,
+            origin: target_origin,
+            target_facet,
+        } = self.named.get(&key)?;
         Some(CalleeDeclaration {
             id: id.clone(),
             kind: kind.clone(),
             origin,
             revision: revision.clone(),
             target_origin: target_origin.clone(),
+            target_facet: target_facet.clone(),
         })
     }
 }

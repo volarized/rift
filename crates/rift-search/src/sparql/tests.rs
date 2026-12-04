@@ -2,8 +2,10 @@ use std::time::Duration;
 
 use rift_error::{ErrorSlug, RiftError, errors};
 use rift_protocol::read::{
-    EdgeKind, Language, SourceUnitId, SymbolFqdn, TextRange, TraversalDirection,
+    Edge, EdgeKind, Language, SourceUnitId, SourceUnitSpan, SymbolFqdn, TextRange,
+    TraversalDirection,
 };
+use rift_protocol::revision::Revision;
 
 use super::{
     GraphAnswer, GraphDataset, GraphDatasetBuilder, GraphFact, GraphLimits, GraphQuery, GraphTerm,
@@ -173,6 +175,7 @@ fn rows(dataset: &GraphDataset, text: &str) -> Vec<Vec<String>> {
     let render = |term: Option<GraphTerm>| match term {
         Some(GraphTerm::Iri(text) | GraphTerm::BlankNode(text)) => text,
         Some(GraphTerm::Literal { value, .. }) => value,
+        Some(GraphTerm::Triple(triple)) => triple.to_string(),
         None => "unbound".to_owned(),
     };
     let mut rendered: Vec<Vec<String>> = table
@@ -186,6 +189,168 @@ fn rows(dataset: &GraphDataset, text: &str) -> Vec<Vec<String>> {
 
 fn refusal(result: Result<impl std::fmt::Debug, RiftError>) -> ErrorSlug {
     result.expect_err("the call is refused").slug()
+}
+
+fn edge_use(from: &str, provider: &str, occurrence_start: u64) -> Edge {
+    serde_json::from_value(serde_json::json!({
+        "from": from,
+        "to": "rift://symbol/cargo/demo/~/rust/demo#parse",
+        "kind": "calls",
+        "kinds": ["calls"],
+        "occurrence": {"unit": UNIT, "range": {
+            "start": occurrence_start,
+            "end": occurrence_start + 6
+        }},
+        "derivation": "resolution",
+        "providers": [provider]
+    }))
+    .expect("valid edge use")
+}
+
+#[test]
+fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
+    let text = "SELECT ?start ?end ?revision ?provider {\
+        ?caller :calls ?target {| :targetFacet [ :start ?start ; :end ?end ] ;\
+            :targetRevision ?revision ; :provider ?provider |} .\
+    }";
+    let limits = GraphLimits::default();
+    let query = GraphQuery::parse(text, &limits).expect("annotation query parses");
+    let selection = query.edge_reification();
+    assert!(query.semantic_inventory().is_some());
+    for property in [
+        super::VocabularyProperty::TargetFacet,
+        super::VocabularyProperty::TargetRevision,
+        super::VocabularyProperty::Provider,
+    ] {
+        assert!(selection.includes(property));
+    }
+    assert!(!selection.includes(super::VocabularyProperty::Occurrence));
+
+    let revision = Revision::parse(RELEASE).expect("valid release");
+    let mut graph = GraphDataset::builder(limits);
+    for (provider, start) in [("static", 10), ("lsp", 64), ("static", 10)] {
+        let edge = edge_use(MAIN, provider, 0);
+        let facet = SourceUnitSpan {
+            unit: SourceUnitId("rift://source/cargo/demo/~/src/lib.rs".to_owned()),
+            range: TextRange {
+                start,
+                end: start + 42,
+            },
+        };
+        graph
+            .insert_reified_edge(
+                &edge,
+                SymbolRelation::Calls,
+                selection,
+                (Some(&facet), Some(&revision)),
+            )
+            .expect("the fact fits");
+    }
+    graph
+        .insert_reified_edge(
+            &edge_use(LOAD, "static", 50),
+            SymbolRelation::Calls,
+            selection,
+            (None, None),
+        )
+        .expect("edge with no ambiguous target still writes the relation");
+    let dataset = graph.build();
+    assert_eq!(
+        rows(&dataset, text),
+        vec![
+            vec!["10", "52", RELEASE, "static"],
+            vec!["64", "106", RELEASE, "lsp"]
+        ]
+    );
+    assert_eq!(
+        rows(&dataset, "SELECT ?caller { ?caller :calls ?callee }"),
+        vec![vec![LOAD], vec![MAIN]]
+    );
+    assert!(
+        rows(
+            &dataset,
+            "SELECT ?occurrence { ?reifier rdf:reifies ?triple ; :occurrence ?occurrence }"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn one_anchored_reifier_selects_the_same_adjacency_as_its_call() {
+    let source = format!(
+        "SELECT ?target ?start {{ <{MAIN}> :calls ?target {{| :targetFacet [ :start ?start ] |}} . }}"
+    );
+    let query = GraphQuery::parse(&source, &GraphLimits::default()).expect("annotation query");
+    let selection = query.adjacency_selection().expect("anchored call");
+    assert_eq!(selection.seed.as_str(), MAIN);
+    assert_eq!(selection.step(0).kind, EdgeKind::Calls);
+    assert_eq!(selection.step(0).direction, TraversalDirection::Out);
+    assert_eq!(selection.depth, Some(1));
+}
+
+#[test]
+fn reifier_metadata_in_an_optional_pattern_selects_the_captured_edges() {
+    let query = GraphQuery::parse(
+        "SELECT ?unit ?derivation { ?use rdf:reifies <<( ?from :calls ?to )>> .\
+         OPTIONAL { ?use :occurrence/:unit ?unit ; :derivation ?derivation } }",
+        &GraphLimits::default(),
+    )
+    .expect("optional reifier query parses");
+    let required = query
+        .semantic_inventory()
+        .expect("query selects captured edges");
+    assert!(required.adjacency.calls);
+    assert!(
+        required
+            .edges
+            .reification
+            .includes(super::VocabularyProperty::Occurrence)
+    );
+    assert!(
+        required
+            .edges
+            .reification
+            .includes(super::VocabularyProperty::Derivation)
+    );
+}
+
+#[test]
+fn reified_edge_preserves_the_plain_triple_bound() {
+    let limits = GraphLimits::builder()
+        .triples_max(3)
+        .build()
+        .expect("valid triple bound");
+    let plain = "SELECT ?caller { ?caller :calls ?target }";
+    let plain = GraphQuery::parse(plain, &limits).expect("plain call query parses");
+    assert!(plain.edge_reification().is_empty());
+    let metadata = GraphQuery::parse(
+        "SELECT ?revision { ?caller :calls ?target {| :targetRevision ?revision |} }",
+        &limits,
+    )
+    .expect("annotation query parses");
+    let revision = Revision::parse(RELEASE).expect("valid release");
+    let edge = edge_use(MAIN, "static", 0);
+    let mut graph = GraphDataset::builder(limits);
+    assert_eq!(
+        refusal(graph.insert_reified_edge(
+            &edge,
+            SymbolRelation::Calls,
+            metadata.edge_reification(),
+            (None, Some(&revision))
+        )),
+        errors::search::graph_dataset_limit::SLUG,
+    );
+    assert!(graph.build().triples().is_empty());
+    let mut graph = GraphDataset::builder(limits);
+    graph
+        .insert_reified_edge(
+            &edge,
+            SymbolRelation::Calls,
+            plain.edge_reification(),
+            (None, Some(&revision)),
+        )
+        .expect("a bare call fits");
+    assert_eq!(graph.build().triples().len(), 3);
 }
 
 #[test]
@@ -308,12 +473,18 @@ fn test_graph_dataset_answers_history_and_revision_vocabulary() {
             vec!["urn:rift:vocabulary:removedIn".to_owned(), LOAD.to_owned()],
         ]
     );
+    for query in [
+        "SELECT ?other ?count { ?a :coChanges ?other . ?reifier rdf:reifies <<( ?a :coChanges ?other )>> ; :commitCount ?count }",
+        "SELECT ?other ?count { ?a :coChanges ?other {| :commitCount ?count |} }",
+    ] {
+        assert_eq!(
+            rows(&dataset, query),
+            vec![vec![PARSE.to_owned(), "3".to_owned()]]
+        );
+    }
     assert_eq!(
-        rows(
-            &dataset,
-            "SELECT ?other ?count { ?a :coChanges ?other . ?st rdf:subject ?a ; rdf:predicate :coChanges ; rdf:object ?other ; :commitCount ?count }"
-        ),
-        vec![vec![PARSE.to_owned(), "3".to_owned()]]
+        refusal(answer(&dataset, "ASK { ?node a rdf:Statement }")),
+        errors::search::query_feature_refused::SLUG,
     );
     assert_eq!(
         rows(
@@ -329,6 +500,83 @@ fn test_graph_dataset_answers_history_and_revision_vocabulary() {
     assert_eq!(
         answer(&dataset, "ASK { ?s :calls ?s }").ok(),
         Some(GraphAnswer::Boolean(false))
+    );
+}
+
+#[test]
+fn test_rdf12_triple_terms_preserve_nested_terms_and_literal_direction() {
+    let dataset = GraphDataset::builder(GraphLimits::default()).build();
+    let answer = answer(
+        &dataset,
+        r#"SELECT ?term {
+            BIND(TRIPLE(<urn:inner>, <urn:p>, "value"@en--ltr) AS ?inner)
+            BIND(TRIPLE(<urn:outer>, <urn:p>, ?inner) AS ?term)
+        }"#,
+    )
+    .expect("SPARQL 1.2 constructs nested triple terms");
+    let wire = rift_protocol::query::QueryAnswer::from(answer);
+    let wire = serde_json::to_value(wire).expect("query answer serializes");
+    assert_eq!(
+        wire["bindings"][0]["term"],
+        serde_json::json!({
+            "type": "triple",
+            "value": {
+                "subject": {"type": "iri", "value": "urn:outer"},
+                "predicate": {"type": "iri", "value": "urn:p"},
+                "object": {
+                    "type": "triple",
+                    "value": {
+                        "subject": {"type": "iri", "value": "urn:inner"},
+                        "predicate": {"type": "iri", "value": "urn:p"},
+                        "object": {"type": "language_literal", "value": "value", "language": "en", "direction": "ltr"}
+                    }
+                }
+            }
+        })
+    );
+}
+
+#[test]
+fn test_co_change_reifier_spends_one_triple_and_deduplicates() {
+    let limits = GraphLimits::builder()
+        .triples_max(5)
+        .build()
+        .expect("valid bound");
+    let mut dataset = GraphDataset::builder(limits);
+    let (main, parse) = (symbol(MAIN), symbol(PARSE));
+    let fact = GraphFact::CoChange {
+        symbol: &main,
+        other: &parse,
+        commit_count: 3,
+    };
+    dataset
+        .insert(fact)
+        .expect("two node types, edge, reifier and count fit");
+    dataset
+        .insert(fact)
+        .expect("a repeated fact adds no triples");
+    assert_eq!(dataset.build().triple_count(), 5);
+}
+
+#[test]
+fn test_rdf12_triple_terms_spend_the_existing_answer_and_expression_bounds() {
+    let query =
+        "SELECT ?term { BIND(TRIPLE(<urn:subject>, <urn:predicate>, <urn:object>) AS ?term) }";
+    let answer_bound = GraphLimits::builder()
+        .answer_bytes_max(25)
+        .build()
+        .expect("valid bound");
+    let dataset = GraphDataset::builder(answer_bound).build();
+    assert!(rows(&dataset, query).is_empty());
+
+    let expression_bound = GraphLimits::builder()
+        .expression_bytes_max(25)
+        .build()
+        .expect("valid bound");
+    let dataset = GraphDataset::builder(expression_bound).build();
+    assert_eq!(
+        refusal(answer(&dataset, query)),
+        errors::search::query_answer_limit::SLUG
     );
 }
 

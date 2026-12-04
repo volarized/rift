@@ -689,13 +689,20 @@ fn qualify_answer(answer: &mut QueryAnswer, backend: &str) -> Result<(), RiftErr
 }
 
 fn qualify_term(term: &mut RdfTerm, backend: &str) -> Result<(), RiftError> {
-    if let RdfTerm::Iri { value } = term
-        && value.starts_with("rift://symbol/local/~/")
-        && let Ok(mut id) = SymbolFqdn::parse(value)
-    {
-        identity::qualify_id(&mut id, backend)?;
-        value.clear();
-        value.push_str(id.as_str());
+    match term {
+        RdfTerm::Iri { value } if value.starts_with("rift://symbol/local/~/") => {
+            if let Ok(mut id) = SymbolFqdn::parse(value) {
+                identity::qualify_id(&mut id, backend)?;
+                value.clear();
+                value.push_str(id.as_str());
+            }
+        }
+        RdfTerm::Triple { value } => {
+            for term in [&mut value.subject, &mut value.predicate, &mut value.object] {
+                qualify_term(term, backend)?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

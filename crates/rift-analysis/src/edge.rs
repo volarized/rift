@@ -60,6 +60,26 @@ enum FileModuleReference {
     InlineImportModule,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TargetEvidence {
+    facet: Option<DeclarationBinding>,
+    revision: Option<Arc<rift_protocol::revision::Revision>>,
+}
+
+impl TargetEvidence {
+    fn new(
+        facet: Option<&DeclarationBinding>,
+        revision: Option<&rift_protocol::revision::Revision>,
+    ) -> Option<Arc<Self>> {
+        (facet.is_some() || revision.is_some()).then(|| {
+            Arc::new(Self {
+                facet: facet.cloned(),
+                revision: revision.cloned().map(Arc::new),
+            })
+        })
+    }
+}
+
 /// One resolved reference edge: the enclosing definition a reference occurred in, the
 /// established symbol it resolved to, and the reference's portable category.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +88,7 @@ pub struct Edge {
     to: SymbolFqdn,
     kind: EdgeKind,
     occurrence: DeclarationBinding,
+    target: Option<Arc<TargetEvidence>>,
     static_callee: Option<rift_syntax::ByteRange>,
     derivation: rift_protocol::read::EdgeDerivation,
     from_graph: bool,
@@ -146,13 +167,9 @@ impl Edge {
             to: self.to.clone(),
             kind: rift_protocol::read::ExactKind(self.kind.as_ref().to_owned()),
             kinds: vec![self.kind],
-            occurrence: Some(rift_protocol::read::SourceUnitSpan {
-                unit: rift_protocol::read::SourceUnitId(self.occurrence.unit().to_string()),
-                range: rift_protocol::read::TextRange {
-                    start: self.occurrence.range().start(),
-                    end: self.occurrence.range().end(),
-                },
-            }),
+            occurrence: Some((&self.occurrence).into()),
+            target_facet: self.target_facet().map(Into::into),
+            target_revision: self.target_revision().cloned(),
             provider: rift_protocol::read::EdgeProvider::Static,
             derivation: self.derivation,
             confidence: None,
@@ -181,6 +198,22 @@ impl Edge {
     #[must_use]
     pub const fn occurrence(&self) -> &DeclarationBinding {
         &self.occurrence
+    }
+
+    /// The physical facet established by resolution.
+    #[must_use]
+    pub fn target_facet(&self) -> Option<&DeclarationBinding> {
+        self.target
+            .as_ref()
+            .and_then(|target| target.facet.as_ref())
+    }
+
+    /// The package or runtime release selected for the target.
+    #[must_use]
+    pub fn target_revision(&self) -> Option<&rift_protocol::revision::Revision> {
+        self.target
+            .as_ref()
+            .and_then(|target| target.revision.as_deref())
     }
 
     /// The authored static callee range used to compare independently resolved call sites.
@@ -499,6 +532,7 @@ fn reference_edges<'graph>(
             to: to.clone(),
             kind,
             occurrence: reference.binding().clone(),
+            target: None,
             static_callee: None,
             derivation: rift_protocol::read::EdgeDerivation::Resolution,
             from_graph: false,
@@ -519,6 +553,7 @@ fn edge_order(left: &Edge, right: &Edge) -> Ordering {
         left.occurrence.unit(),
         left.occurrence.range().start(),
         left.occurrence.range().end(),
+        left.target_revision(),
     )
         .cmp(&(
             &right.from,
@@ -527,6 +562,7 @@ fn edge_order(left: &Edge, right: &Edge) -> Ordering {
             right.occurrence.unit(),
             right.occurrence.range().start(),
             right.occurrence.range().end(),
+            right.target_revision(),
         ))
 }
 
@@ -569,6 +605,25 @@ impl get_size2::GetSize for Edge {
             get_size2::GetSize::get_heap_size_with_tracker(&self.occurrence, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
+        if let Some(target) = &self.target {
+            let (field, next) =
+                rift_protocol::retained_arc_material(target, tracker, |target, tracker| {
+                    let (facet, tracker) =
+                        get_size2::GetSize::get_heap_size_with_tracker(&target.facet, tracker);
+                    let (revision, tracker) = if let Some(revision) = &target.revision {
+                        rift_protocol::retained_arc_material(
+                            revision,
+                            tracker,
+                            get_size2::GetSize::get_heap_size_with_tracker,
+                        )
+                    } else {
+                        (0, tracker)
+                    };
+                    (facet.saturating_add(revision), tracker)
+                });
+            bytes = bytes.saturating_add(field);
+            tracker = next;
+        }
         (bytes, tracker)
     }
 }
@@ -1066,6 +1121,7 @@ impl EdgeStore {
                         to: to.clone(),
                         kind: crate::analyzer::edge_kind(edge.kind()),
                         occurrence: occurrence.clone(),
+                        target: TargetEvidence::new(edge.target_facet(), None),
                         static_callee: None,
                         derivation,
                         from_graph: true,
@@ -1103,6 +1159,30 @@ impl EdgeStore {
     #[must_use]
     pub fn edge_module(&self, unit: &SourceUnitId) -> Option<&SymbolFqdn> {
         self.edge_modules.get(unit)
+    }
+
+    /// Binds the selected package release on both directions of the same captured rows.
+    pub(crate) fn bind_package_release(
+        &mut self,
+        revision: &rift_protocol::revision::Revision,
+        targets: &BTreeSet<&SymbolFqdn>,
+    ) {
+        let revision = Arc::new(revision.clone());
+        let needs_release =
+            |edge: &Edge| edge.target_revision().is_none() && targets.contains(&edge.to);
+        for adjacency in [&mut self.outgoing, &mut self.incoming] {
+            for rows in Arc::make_mut(adjacency).values_mut() {
+                if !rows.iter().any(&needs_release) {
+                    continue;
+                }
+                let rows = Arc::make_mut(rows);
+                for edge in rows.iter_mut().filter(|edge| needs_release(edge)) {
+                    let target = edge.target.get_or_insert_default();
+                    Arc::make_mut(target).revision = Some(Arc::clone(&revision));
+                }
+                rows.sort_by(edge_order);
+            }
+        }
     }
 
     /// Every captured edge, ordered by source and target.
@@ -1961,6 +2041,8 @@ mod tests {
                     occurrences,
                     supplemental_start: Some((if split { 1 } else { 2 }, 0)),
                     external: vec![ExternalOccurrence {
+                        target_binding: None,
+                        target_revision: None,
                         binding: unit.clone(),
                         target: external.clone(),
                         callee_range: rift_syntax::ByteRange { start: 4, end: 5 },
@@ -2126,6 +2208,8 @@ mod tests {
             StaticResolution {
                 occurrences: vec![occurrence(20, 25), occurrence(27, 32), occurrence(2, 6)].into(),
                 external: vec![ExternalOccurrence {
+                    target_binding: None,
+                    target_revision: None,
                     binding: binding(path, 31, 37),
                     target: fixture_symbol("external"),
                     callee_range: rift_syntax::ByteRange { start: 31, end: 37 },

@@ -22,7 +22,8 @@ use rift_protocol::index::{
     PackageEdgeRecord, PackageObjectRecord, PackageOccurrence, PackageOccurrenceRecord,
     PackagePublication, PackageRecordCounts, PackageRecordFile, PackageRecordHeader,
     PackageRecordLists, PackageSourceUnit, PackageSymbol, PackageUnitRecord, RecordRange,
-    RecordSymbol, StoredEdge, UnitRecordSymbol, UnitSourceContent, UnitSymbolSuffix,
+    RecordSymbol, RecordTargetRevision, StoredEdge, UnitRecordSymbol, UnitSourceContent,
+    UnitSymbolSuffix,
 };
 use rift_protocol::read::{
     Digest, PackageIdentity, RuntimeIdentity, SourceKind, SourceLocationKind, SourceUnitId,
@@ -80,12 +81,12 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
         match &edge.occurrence {
             Some(occurrence) => {
                 let index = blocks.slot(&occurrence.unit)?;
-                let record = edge_record(edge, |id| {
+                let record = edge_record(edge, &context, |id| {
                     context.unit_symbol(id, blocks.bases[index].as_ref())
                 })?;
                 blocks.records[index].edges.push(record);
             }
-            None => edges.push(edge_record(edge, |id| context.record_symbol(id))?),
+            None => edges.push(edge_record(edge, &context, |id| context.record_symbol(id))?),
         }
     }
     for occurrence in &publication.occurrences {
@@ -171,9 +172,9 @@ pub fn decode_package_publication(bytes: &[u8]) -> Result<PackagePublication, Ri
         if record.occurrence.is_some() {
             return Err(invalid("top-level edge has a source occurrence"));
         }
-        restored
-            .edges
-            .push(edge(record, None, |symbol| context.symbol(symbol))?);
+        restored.edges.push(edge(record, None, &context, |symbol| {
+            context.symbol(symbol)
+        })?);
     }
     let mut units = BTreeSet::new();
     for raw in lists.units {
@@ -258,10 +259,11 @@ fn verify<T: Serialize>(record: &T, carried: &Digest) -> Result<(), RiftError> {
     }
 }
 
-/// The owner's symbol prefix and the origin a row inherits when it states none.
+/// The publication facts a compact record inherits from its header.
 struct Context {
     prefix: String,
     origin: SymbolOrigin,
+    revision: Revision,
 }
 
 impl Context {
@@ -300,6 +302,7 @@ impl Context {
         };
         Ok(Self {
             prefix: owner.symbol_prefix(),
+            revision: revision.clone(),
             origin: SymbolOrigin {
                 location: Some(location),
                 package,
@@ -307,6 +310,21 @@ impl Context {
                 source_kind: SourceKind::Authored,
             },
         })
+    }
+
+    fn record_revision(&self, revision: &Revision) -> RecordTargetRevision {
+        if revision == &self.revision {
+            RecordTargetRevision::Publication
+        } else {
+            RecordTargetRevision::Exact(revision.clone())
+        }
+    }
+
+    fn target_revision(&self, revision: RecordTargetRevision) -> Revision {
+        match revision {
+            RecordTargetRevision::Publication => self.revision.clone(),
+            RecordTargetRevision::Exact(revision) => revision,
+        }
     }
 
     fn namespace_path(&self, id: &SymbolFqdn) -> Option<NamespaceSymbolPath> {
@@ -533,12 +551,18 @@ impl UnitBlocks {
             symbol,
             unit,
             range,
+            target_facet,
+            target_revision,
             producer,
         } = occurrence;
         let index = self.slot(unit)?;
         let record = PackageOccurrenceRecord {
             symbol: context.unit_symbol(symbol, self.bases[index].as_ref()),
             range: record_range(range)?,
+            target_facet: target_facet.clone(),
+            target_revision: target_revision
+                .as_ref()
+                .map(|revision| context.record_revision(revision)),
             producer: producer.clone(),
         };
         self.records[index].occurrences.push(record);
@@ -733,6 +757,7 @@ fn object(record: PackageObjectRecord, context: &Context) -> Result<Symbol, Rift
 
 fn edge_record<S>(
     edge: &StoredEdge,
+    context: &Context,
     symbol: impl Fn(&SymbolFqdn) -> S,
 ) -> Result<PackageEdgeRecord<S>, RiftError> {
     let StoredEdge {
@@ -741,6 +766,8 @@ fn edge_record<S>(
         kinds,
         to,
         occurrence,
+        target_facet,
+        target_revision,
         provider,
         derivation,
         confidence,
@@ -756,6 +783,10 @@ fn edge_record<S>(
             .as_ref()
             .map(|span| record_range(&span.range))
             .transpose()?,
+        target_facet: target_facet.clone(),
+        target_revision: target_revision
+            .as_ref()
+            .map(|revision| context.record_revision(revision)),
         provider: *provider,
         derivation: *derivation,
         confidence: *confidence,
@@ -767,6 +798,7 @@ fn edge_record<S>(
 fn edge<S>(
     record: PackageEdgeRecord<S>,
     unit: Option<&SourceUnitId>,
+    context: &Context,
     symbol: impl Fn(&S) -> Result<SymbolFqdn, RiftError>,
 ) -> Result<StoredEdge, RiftError> {
     let PackageEdgeRecord {
@@ -775,6 +807,8 @@ fn edge<S>(
         kinds,
         to,
         occurrence,
+        target_facet,
+        target_revision,
         provider,
         derivation,
         confidence,
@@ -796,6 +830,8 @@ fn edge<S>(
         kinds,
         to: symbol(&to)?,
         occurrence,
+        target_facet,
+        target_revision: target_revision.map(|revision| context.target_revision(revision)),
         provider,
         derivation,
         confidence,
@@ -886,20 +922,25 @@ impl Restored {
                 .push(declaration(record, &block, context)?);
         }
         for record in edges {
-            self.edges.push(edge(record, Some(&unit.unit), |symbol| {
-                context.unit_symbol_id(symbol, block.base)
-            })?);
+            self.edges
+                .push(edge(record, Some(&unit.unit), context, |symbol| {
+                    context.unit_symbol_id(symbol, block.base)
+                })?);
         }
         for record in occurrences {
             let PackageOccurrenceRecord {
                 symbol,
                 range,
+                target_facet,
+                target_revision,
                 producer,
             } = record;
             self.occurrences.push(PackageOccurrence {
                 symbol: context.unit_symbol_id(&symbol, block.base)?,
                 unit: unit.unit.clone(),
                 range: text_range(range)?,
+                target_facet,
+                target_revision: target_revision.map(|revision| context.target_revision(revision)),
                 producer,
             });
         }
@@ -945,22 +986,7 @@ impl Restored {
                 right.range.end,
             ))
         });
-        self.occurrences.sort_by(|left, right| {
-            (
-                &left.unit,
-                left.range.start,
-                left.range.end,
-                &left.symbol,
-                &left.producer,
-            )
-                .cmp(&(
-                    &right.unit,
-                    right.range.start,
-                    right.range.end,
-                    &right.symbol,
-                    &right.producer,
-                ))
-        });
+        self.occurrences.sort_by(PackageOccurrence::stored_order);
         self.documents
             .sort_by(|left, right| (left.kind, &left.identity).cmp(&(right.kind, &right.identity)));
         PackagePublication {

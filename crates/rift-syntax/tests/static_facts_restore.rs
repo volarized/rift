@@ -393,6 +393,7 @@ fn macro_module_items_need_a_closing_semicolon() {
 fn placement_digest_covers_every_alias_field() {
     let path = ProjectPath::new("src/facade.rs").expect("path");
     let alias = |target: &str| PlacedAlias {
+        target_facet: None,
         name: "Job".to_owned(),
         qualified_name: "Job".to_owned(),
         identity: rift_protocol::identity::SymbolFqdn::parse(

@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::ReferenceRole;
+use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId};
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::read::{EdgeKind, Language};
 use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee};
@@ -52,6 +52,14 @@ pub(crate) struct ExternalOccurrence {
     pub(crate) binding: rift_core::DeclarationBinding,
     #[serde(with = "super::replay::codec::symbol")]
     pub(crate) target: rift_protocol::identity::SymbolFqdn,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::replay::codec::optional_binding"
+    )]
+    pub(crate) target_binding: Option<DeclarationBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_revision: Option<rift_protocol::revision::Revision>,
     pub(crate) callee_range: ByteRange,
     pub(crate) role: ReferenceRole,
     #[serde(with = "super::replay::codec::optional_symbol")]
@@ -953,12 +961,29 @@ pub(super) fn admit_declared(
             if let Some(root) = path.first_mut() {
                 dependency.name().clone_into(root);
             }
-            let Some((target, _, _)) =
+            let Some((target, facet, _)) =
                 dependency.target(&path, &identity.language(), &mut work, work_max)
             else {
                 continue;
             };
-            occurrence.target = dependency.defining(target, &mut work, work_max);
+            let defining = dependency.defining(target.clone(), &mut work, work_max);
+            let facet = if defining == target {
+                Some(facet)
+            } else {
+                dependency
+                    .declaration(&defining, &mut work, work_max)
+                    .map(|(facet, _)| facet)
+            };
+            occurrence.target_binding = facet.and_then(|facet| {
+                let unit = SourceUnitId::parse(facet.unit.as_str()).ok()?;
+                let range = SourceRange::new(facet.range.start, facet.range.end).ok()?;
+                Some(DeclarationBinding::new(unit, range))
+            });
+            let revision = &dependency.publication().revision;
+            occurrence.target_revision = revision
+                .answers_for_symbol(&defining)
+                .then(|| revision.clone());
+            occurrence.target = defining;
             occurrence.declared = true;
         }
     }

@@ -69,6 +69,21 @@ pub struct WorkspaceSemantics {
     definitions: Option<Arc<crate::edge::UnitDefinitions>>,
 }
 
+/// One established usage and the physical declaration its resolver selected.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticUsage<'a> {
+    /// Parent occurrence and source unit.
+    pub binding: &'a rift_core::DeclarationBinding,
+    /// Byte range of the target token in the source.
+    pub range: rift_syntax::ByteRange,
+    /// Exact captured source digest.
+    pub digest: rift_core::FileDigest,
+    /// Role the resolver established at the source token.
+    pub role: rift_core::ReferenceRole,
+    /// Target declaration address when it was established by the resolver.
+    pub target_facet: Option<&'a rift_core::DeclarationBinding>,
+}
+
 /// One build's captured semantics and documents not included in publication.
 #[derive(Debug)]
 pub struct BuiltSemantics {
@@ -621,6 +636,14 @@ impl WorkspaceSemantics {
         self.outside_modules.contains(unit)
     }
 
+    pub(crate) fn bind_package_release(
+        &mut self,
+        revision: &rift_protocol::revision::Revision,
+        targets: &std::collections::BTreeSet<&rift_protocol::identity::SymbolFqdn>,
+    ) {
+        self.edges.bind_package_release(revision, targets);
+    }
+
     /// Returns the symbol reference adjacency built from this revision's graph.
     #[must_use]
     pub const fn edges(&self) -> &EdgeStore {
@@ -676,15 +699,23 @@ impl WorkspaceSemantics {
             rift_core::ReferenceRole,
         ),
     > {
+        self.static_usage_evidence(target)
+            .map(|usage| (usage.binding, usage.range, usage.digest, usage.role))
+    }
+
+    /// Resolved physical usages, including each exact target facet the resolver selected.
+    pub fn static_usage_evidence(
+        &self,
+        target: &rift_protocol::identity::SymbolFqdn,
+    ) -> impl Iterator<Item = StaticUsage<'_>> {
         self.static_occurrence_order
             .for_target(&self.static_resolution.occurrences, target)
-            .map(|occurrence| {
-                (
-                    &occurrence.binding,
-                    occurrence.callee_range,
-                    occurrence.source_digest,
-                    occurrence.role,
-                )
+            .map(|occurrence| StaticUsage {
+                binding: &occurrence.binding,
+                range: occurrence.callee_range,
+                digest: occurrence.source_digest,
+                role: occurrence.role,
+                target_facet: occurrence.target_binding.as_ref(),
             })
     }
 

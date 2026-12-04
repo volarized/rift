@@ -193,6 +193,18 @@ impl DeclarationBinding {
     }
 }
 
+impl From<&DeclarationBinding> for rift_protocol::read::SourceUnitSpan {
+    fn from(binding: &DeclarationBinding) -> Self {
+        Self {
+            unit: rift_protocol::read::SourceUnitId(binding.unit().to_string()),
+            range: rift_protocol::read::TextRange {
+                start: binding.range().start(),
+                end: binding.range().end(),
+            },
+        }
+    }
+}
+
 /// Where one provider fact came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContributionOrigin {
@@ -554,6 +566,7 @@ pub struct ContributionEdge {
     target: ContributionReference,
     derivation: Option<rift_protocol::read::EdgeDerivation>,
     occurrence: Option<DeclarationBinding>,
+    target_facet: Option<Box<DeclarationBinding>>,
 }
 
 impl ContributionEdge {
@@ -565,6 +578,7 @@ impl ContributionEdge {
             target,
             derivation: None,
             occurrence: None,
+            target_facet: None,
         }
     }
 
@@ -583,6 +597,19 @@ impl ContributionEdge {
     pub fn with_occurrence(mut self, occurrence: DeclarationBinding) -> Self {
         self.occurrence = Some(occurrence);
         self
+    }
+
+    /// Carries the exact target declaration the provider selected, when present.
+    #[must_use]
+    pub fn with_target_facet(mut self, target: Option<DeclarationBinding>) -> Self {
+        self.target_facet = target.map(Box::new);
+        self
+    }
+
+    /// The target binding established by the edge's provider.
+    #[must_use]
+    pub fn target_facet(&self) -> Option<&DeclarationBinding> {
+        self.target_facet.as_deref()
     }
 
     /// The supplied derivation. Absent means the provider did not establish it.

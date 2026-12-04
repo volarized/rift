@@ -4883,6 +4883,14 @@ impl WorkspaceIndex {
         self.semantics.static_usages(target)
     }
 
+    /// Resolved physical usages, including each exact target facet the resolver selected.
+    pub fn static_usage_evidence(
+        &self,
+        target: &rift_protocol::identity::SymbolFqdn,
+    ) -> impl Iterator<Item = rift_analysis::StaticUsage<'_>> {
+        self.semantics.static_usage_evidence(target)
+    }
+
     /// Assembles readable symbol through its normalized record.
     ///
     /// # Errors

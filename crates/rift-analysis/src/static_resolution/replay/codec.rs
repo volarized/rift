@@ -343,7 +343,7 @@ pub(in crate::static_resolution) mod binding {
     }
 }
 
-pub(super) mod optional_binding {
+pub(in crate::static_resolution) mod optional_binding {
     use super::{
         DeclarationBinding, Deserialize, Deserializer, Serialize, Serializer, StoredBinding,
         invalid,

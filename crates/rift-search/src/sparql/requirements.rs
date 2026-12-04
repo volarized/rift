@@ -278,6 +278,11 @@ impl GraphQuery {
         if !locations.is_empty() {
             return None;
         }
+        if !self.edge_reification().is_empty()
+            && let Some(selected) = reified_adjacency(&triples)
+        {
+            return Some(selected);
+        }
         let (edges, details): (Vec<_>, Vec<_>) = triples
             .into_iter()
             .partition(|edge| property(edge).and_then(kind).is_some());
@@ -288,6 +293,45 @@ impl GraphQuery {
         selected.syntax_elements = syntax_elements;
         Some(selected)
     }
+}
+
+/// Selects one anchored relation and the metadata on its reifier and source spans.
+fn reified_adjacency(triples: &[&TriplePattern]) -> Option<AdjacencySelection> {
+    let mut reifiers = triples.iter().copied().filter(|pattern| {
+        matches!(&pattern.predicate, NamedNodePattern::NamedNode(iri) if *iri == rdf::REIFIES)
+    });
+    let reifier = reifiers.next()?;
+    if reifiers.next().is_some() {
+        return None;
+    }
+    let TermPattern::Triple(relation) = &reifier.object else {
+        return None;
+    };
+    let kind = property(relation).and_then(kind)?;
+    let mut spans = Vec::new();
+    let mut remaining = Vec::new();
+    for &pattern in triples {
+        if pattern == reifier || pattern == relation.as_ref() {
+            continue;
+        }
+        match property(pattern) {
+            Some("targetFacet" | "occurrence") if pattern.subject == reifier.subject => {
+                spans.push(&pattern.object);
+            }
+            Some(
+                "targetRevision" | "derivation" | "provider" | "confidence" | "validFrom"
+                | "validTo",
+            ) if pattern.subject == reifier.subject => {}
+            _ => remaining.push(pattern),
+        }
+    }
+    if remaining.iter().any(|pattern| {
+        !matches!(property(pattern), Some("unit" | "start" | "end"))
+            || !spans.contains(&&pattern.subject)
+    }) {
+        return None;
+    }
+    adjacency(&relation.subject, &relation.object, kind, false, Some(1))
 }
 
 fn query_pattern(query: &GraphQuery) -> &QueryExpression {

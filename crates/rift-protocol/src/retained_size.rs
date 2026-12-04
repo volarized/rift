@@ -508,7 +508,7 @@ heap_fields!(crate::read::SourceUnitSpan, unit);
 heap_fields!(crate::producer::ProducerName, 0);
 heap_fields!(crate::producer::ProducerRevision, 0);
 heap_fields!(crate::producer::FactProducer, name, revision);
-heap_fields!(crate::read::Edge, from, kind, kinds => vector, to, occurrence, providers => edge_providers, producer, extensions);
+heap_fields!(crate::read::Edge, from, kind, kinds => vector, to, occurrence, target_facet, target_revision, providers => edge_providers, producer, extensions);
 heap_fields!(crate::search::GraphHop, edge);
 
 impl GetSize for crate::read::EdgeKind {
@@ -584,6 +584,8 @@ mod tests {
         let mut kinds = Vec::with_capacity(32);
         kinds.push(crate::read::EdgeKind::Calls);
         let edge = crate::read::Edge {
+            target_facet: None,
+            target_revision: None,
             from: SymbolFqdn::parse("rift://symbol/local/~/rust/app/caller")
                 .expect("canonical symbol FQDN"),
             kind: ExactKind(kind),

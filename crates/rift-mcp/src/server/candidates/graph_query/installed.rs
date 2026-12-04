@@ -22,6 +22,8 @@ pub(super) struct InstalledTarget {
     pub(super) symbol: Symbol,
     pub(super) revision: Revision,
     pub(super) unit: SourceUnitId,
+    pub(super) target_facet: SourceUnitSpan,
+    pub(super) multiple_facets: bool,
     pub(super) source: Arc<String>,
     sources: Arc<Sources>,
     declarations: Vec<InstalledDeclaration>,
@@ -157,6 +159,10 @@ impl InstalledTarget {
             .find(|symbol| symbol.fqdn.as_ref() == Some(&selected.symbol))
             .ok_or_else(coverage_failure)?
             .clone();
+        let multiple_facets = publication.declarations.iter().any(|facet| {
+            facet.symbol == selected.symbol
+                && (facet.unit != selected.unit || facet.range != selected.range)
+        });
         let declarations = publication
             .declarations
             .iter()
@@ -171,6 +177,11 @@ impl InstalledTarget {
             symbol,
             revision: publication.revision.clone(),
             unit: selected.unit.clone(),
+            target_facet: SourceUnitSpan {
+                unit: selected.unit.clone(),
+                range: selected.range.clone(),
+            },
+            multiple_facets,
             source,
             sources: Arc::clone(&captured.sources),
             declarations,
@@ -183,6 +194,10 @@ impl InstalledTarget {
 
     pub(super) fn retained_bytes(&self) -> usize {
         self.sources.retained_bytes()
+    }
+
+    pub(super) fn same_origin(&self, other: &Self) -> bool {
+        self.sources.same_origin(&other.sources)
     }
 
     pub(super) fn same_capture(&self, other: &Self) -> bool {

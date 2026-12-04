@@ -3645,6 +3645,8 @@ impl<'source> Index<'source> {
         file.text(callee_range)?;
         let range = SourceRange::new(range.start, range.end).ok()?;
         Some(ExternalOccurrence {
+            target_binding: None,
+            target_revision: None,
             binding: DeclarationBinding::new(file.document.placement.unit().clone(), range),
             target,
             callee_range,

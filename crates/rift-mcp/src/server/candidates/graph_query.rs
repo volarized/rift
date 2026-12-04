@@ -548,6 +548,7 @@ fn project_semantic_inventory(
             ..required.edges
         },
         required.occurrences,
+        reads.dependency_context(),
     )?;
     Ok(if acquired.is_partial() {
         InventoryCoverage::Partial
@@ -701,20 +702,20 @@ impl AcquiredGraph {
             configuration,
             mut warnings,
         } = self;
-        if acquired.is_incomplete() {
-            warnings.push(ReadWarning::EdgeCoverageMissing {
-                kinds: Vec::new(),
-                detail: "the selected edge read is incomplete, so edges outside its captured and engine coverage are missing from this answer".to_owned(),
-            });
-            if !query.admits_partial_rows() && !query.admits_partial_witness() {
-                return Ok(insufficient_coverage(warnings).into());
-            }
+        if !admits_acquired_edges(query, &acquired, &mut warnings) {
+            return Ok(insufficient_coverage(warnings).into());
         }
         let input = reads.local_search_view_input(true)?;
         let mut dataset = local_graph(query, limits, &reads, cancellation)?;
         let mut inventory = InventoryCoverage::Complete;
         if let Some(selected) = &selected {
-            if let Err(error) = acquired.project(&mut dataset, selected, &input) {
+            if let Err(error) = acquired.project(
+                &mut dataset,
+                selected,
+                &input,
+                reads.dependency_context(),
+                query.edge_reification(),
+            ) {
                 if lacks_coverage(&error) {
                     return Ok(
                         query_unavailable(SymbolUnavailableReason::InsufficientCoverage).into(),
@@ -793,6 +794,21 @@ impl AcquiredGraph {
         };
         retention.store(views, input, cancellation)
     }
+}
+
+fn admits_acquired_edges(
+    query: &GraphQuery,
+    acquired: &AcquiredAdjacency,
+    warnings: &mut Vec<ReadWarning>,
+) -> bool {
+    if !acquired.is_incomplete() {
+        return true;
+    }
+    warnings.push(ReadWarning::EdgeCoverageMissing {
+        kinds: Vec::new(),
+        detail: "the selected edge read is incomplete, so edges outside its captured and engine coverage are missing from this answer".to_owned(),
+    });
+    query.admits_partial_rows() || query.admits_partial_witness()
 }
 
 fn local_graph(

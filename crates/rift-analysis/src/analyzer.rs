@@ -442,12 +442,12 @@ impl PackageAnalyzer {
         analyzed.sort_by(|left, right| left.file.path().cmp(right.file.path()));
         let namespace = place_namespace(&input, &mut analyzed)?;
         join::join_modules(&mut analyzed);
-        let (semantics, local_declaration_limit) =
+        let (mut semantics, local_declaration_limit) =
             assemble_package_graph(&input, &analyzed, &namespace, revision)?;
         let (mut publication, notebook_cells) = publish(
             &input,
             &analyzed,
-            &semantics,
+            &mut semantics,
             namespace.unresolved_exports,
             local_declaration_limit,
         )?;
@@ -1364,7 +1364,7 @@ fn place_rust_module_source(held: &mut AnalyzedFile, module: &SymbolFqdn) {
 fn publish(
     input: &ExactPackageInput<'_>,
     analyzed: &[AnalyzedFile],
-    semantics: &WorkspaceSemantics,
+    semantics: &mut WorkspaceSemantics,
     unresolved_exports: bool,
     local_declaration_limit: Option<usize>,
 ) -> Result<
@@ -1393,7 +1393,8 @@ fn publish(
     records.graph(package, &origin, semantics, analyzed)?;
     let retained_syntax_complete = records.retained_syntax(analyzed);
     records.edges(package, semantics, analyzed, limits.edges_max())?;
-    records.static_occurrences(semantics, analyzed, limits.edges_max());
+    let revision = input.release()?;
+    records.static_occurrences(semantics, analyzed, &revision, limits.edges_max());
     let (documentation, notebook_cells) = package_documentation(
         package,
         input.language(),
@@ -1407,29 +1408,7 @@ fn publish(
     for object in &mut records.objects {
         object.registry.clone_from(&registry);
     }
-    records
-        .units
-        .sort_by(|left, right| left.unit.0.cmp(&right.unit.0));
-    records.declarations.sort_by(|left, right| {
-        (
-            &left.symbol.as_str().to_owned(),
-            &left.unit.0,
-            left.range.start,
-            left.range.end,
-        )
-            .cmp(&(
-                &right.symbol.as_str().to_owned(),
-                &right.unit.0,
-                right.range.start,
-                right.range.end,
-            ))
-    });
-    records
-        .objects
-        .sort_by(|left, right| left.fqdn.cmp(&right.fqdn));
-    records
-        .documents
-        .sort_by(|left, right| (left.kind, &left.identity).cmp(&(right.kind, &right.identity)));
+    records.sort_publication();
     let source_digest = digest_of(
         &SourceFingerprint {
             units: records
@@ -1453,6 +1432,21 @@ fn publish(
         unresolved_exports,
         retained_syntax_complete,
     );
+    let release_targets = records
+        .objects
+        .iter()
+        .filter_map(|object| object.fqdn.as_ref())
+        .filter(|id| revision.answers_for_symbol(id))
+        .collect::<BTreeSet<_>>();
+    for edge in &mut records.edges {
+        if edge.occurrence.is_some()
+            && edge.target_revision.is_none()
+            && release_targets.contains(&edge.to)
+        {
+            edge.target_revision = Some(revision.clone());
+        }
+    }
+    semantics.bind_package_release(&revision, &release_targets);
     Ok((
         PackagePublication {
             occurrences: records.occurrences,
@@ -1460,7 +1454,7 @@ fn publish(
             identity_format: rift_protocol::identity::SYMBOL_FQDN_FORMAT_REVISION,
             analyzer_revision: analyzer_revision(),
             namespace: package.clone(),
-            revision: input.release()?,
+            revision,
             source_digest,
             units: records.units,
             coverage,
@@ -2332,10 +2326,34 @@ fn javascript_declaration_scopes(syntax: &SyntaxFacts) -> Option<crate::Enclosin
 }
 
 impl Records {
+    fn sort_publication(&mut self) {
+        self.units
+            .sort_by(|left, right| left.unit.0.cmp(&right.unit.0));
+        self.declarations.sort_by(|left, right| {
+            (
+                &left.symbol.as_str().to_owned(),
+                &left.unit.0,
+                left.range.start,
+                left.range.end,
+            )
+                .cmp(&(
+                    &right.symbol.as_str().to_owned(),
+                    &right.unit.0,
+                    right.range.start,
+                    right.range.end,
+                ))
+        });
+        self.objects
+            .sort_by(|left, right| left.fqdn.cmp(&right.fqdn));
+        self.documents
+            .sort_by(|left, right| (left.kind, &left.identity).cmp(&(right.kind, &right.identity)));
+    }
+
     fn static_occurrences(
         &mut self,
         semantics: &WorkspaceSemantics,
         analyzed: &[AnalyzedFile],
+        revision: &rift_protocol::revision::Revision,
         limit: usize,
     ) {
         let sources = self
@@ -2347,7 +2365,7 @@ impl Records {
             .iter()
             .map(|held| (held.placement.unit(), held.file.digest()))
             .collect::<BTreeMap<_, _>>();
-        let mut occurrences = BTreeSet::new();
+        let mut occurrences = BTreeMap::new();
         for occurrence in semantics.static_occurrences() {
             let rift_provider::NormalizedTarget::Symbol(target) = &occurrence.target else {
                 continue;
@@ -2367,18 +2385,26 @@ impl Records {
             if bytes.is_none() {
                 continue;
             }
-            let key = (unit, range.start, range.end, target.as_str().to_owned());
-            if occurrences.len() == limit && !occurrences.contains(&key) {
+            let key = (unit, range.start, range.end, target);
+            if occurrences.len() == limit && !occurrences.contains_key(&key) {
                 break;
             }
             self.occurrence_languages
                 .insert(language.identity_segment());
-            occurrences.insert(key);
+            let facet = occurrence.target_binding.as_ref();
+            let held = occurrences.entry(key).or_insert(facet);
+            if held.is_none() {
+                *held = facet;
+            }
         }
         self.occurrences = occurrences
             .into_iter()
-            .map(|(unit, start, end, symbol)| PackageOccurrence {
-                symbol: SymbolFqdn::parse(&(symbol)).expect("canonical symbol FQDN"),
+            .map(|((unit, start, end, symbol), facet)| PackageOccurrence {
+                target_facet: facet.map(Into::into),
+                target_revision: revision
+                    .answers_for_symbol(symbol)
+                    .then(|| revision.clone()),
+                symbol: symbol.clone(),
                 unit: SourceUnitId(unit),
                 range: TextRange { start, end },
                 producer: None,
@@ -2855,6 +2881,8 @@ impl Records {
             }
             let kind = edge_kind(edge.kind());
             self.edges.push(rift_protocol::index::StoredEdge {
+                target_facet: edge.target_facet().map(Into::into),
+                target_revision: None,
                 producer: None,
                 from: SymbolFqdn::parse(from.as_str()).map_err(|_| {
                     errors::analysis::package_provider_failed()

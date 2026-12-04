@@ -112,9 +112,13 @@ that physical source address.
 
 Stored edges retain one row per analysis: `static` for static analysis captured into the
 index, `engine` for a language engine embedded in Rift, or `lsp` for a language server reached
-through LSP. Read answers merge rows with the same `from`, `kind`, `to`, and `occurrence`.
-Their `derivation` records resolution, syntax, or heuristic analysis. Optional `producer` names
-an external producer.
+through LSP. Read answers merge rows with the same `from`, `kind`, `to`, `occurrence`, and
+`target_revision`. Their `derivation` records resolution, syntax, or heuristic analysis. Optional
+`producer` names an external producer.
+
+When the resolver knows the exact target facet, `target_facet` carries its source unit and
+byte range. When it selects a package or runtime release, `target_revision` carries that
+release. Both fields are optional and belong to the physical use.
 
 Read edges omit analyses by default. `include: ["providers"]` attaches the sorted
 `providers` set, for example `["engine", "lsp", "static"]`.

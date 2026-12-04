@@ -594,15 +594,26 @@ impl RiftMcp {
             let mut dropped = 0usize;
             for (target, identity) in targets.into_iter().zip(named) {
                 // An engine target the static pass named at the same site keeps that name.
-                let Some(identity) = identity.or_else(|| target.static_target.clone()) else {
-                    dropped = dropped.saturating_add(1);
-                    continue;
+                let (identity, facet, revision) = if let Some(named) = identity {
+                    (named.id, named.facet, Some(named.revision))
+                } else {
+                    let Some(id) = target.static_target.clone() else {
+                        dropped = dropped.saturating_add(1);
+                        continue;
+                    };
+                    (id, None, None)
                 };
-                let edge = target.named(identity);
+                let mut edge = target.named(identity);
+                if target.direction == TraversalDirection::Out {
+                    edge.target_facet = facet;
+                    edge.target_revision = revision;
+                }
                 if kind == EdgeKind::References
                     && let Some(source) = edge.occurrence.clone()
                 {
                     let occurrence = QueryOccurrence {
+                        target_facet: edge.target_facet.clone(),
+                        target_revision: edge.target_revision.clone(),
                         target: edge.to.clone(),
                         enclosing: Some(edge.from.clone()),
                         source,

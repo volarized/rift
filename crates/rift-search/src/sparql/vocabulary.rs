@@ -42,6 +42,20 @@ pub enum VocabularyProperty {
     From,
     /// The symbol an edge points at.
     To,
+    /// The physical occurrence that supplies an edge.
+    Occurrence,
+    /// The physical facet an edge targets.
+    TargetFacet,
+    /// The revision an edge targets.
+    TargetRevision,
+    /// The first revision at which the edge holds.
+    ValidFrom,
+    /// The revision at which the edge stops holding.
+    ValidTo,
+    /// How an analysis established the edge.
+    Derivation,
+    /// The likelihood of a heuristic edge.
+    Confidence,
     /// The name of a symbol, as written in source.
     Name,
     /// The selected revision of a symbol or facet.
@@ -104,7 +118,7 @@ pub enum VocabularyProperty {
     RenamedFrom,
     /// A symbol changed in the same commits as a symbol.
     CoChanges,
-    /// The commits a reified `coChanges` statement counts.
+    /// The commits counted by a reified `coChanges` triple.
     CommitCount,
     /// A revision depends on a revision.
     Uses,
@@ -119,8 +133,8 @@ pub enum VocabularyResource {
     Class(VocabularyClass),
     /// The blank node a syntax element's `range` names.
     Range,
-    /// An `rdf:Statement` blank node reifying one `coChanges` triple.
-    Statement,
+    /// A blank node linked to a triple term by `rdf:reifies`.
+    Reifier,
 }
 
 /// The value a vocabulary property points at.
@@ -134,6 +148,8 @@ pub enum VocabularyValue {
     String,
     /// An `xsd:integer` literal.
     Integer,
+    /// An `xsd:double` literal.
+    Double,
 }
 
 /// One row of the property table.
@@ -209,16 +225,51 @@ impl VocabularyProperty {
         reason = "One table defines the domain and range of every predicate."
     )]
     pub const fn definition(self) -> PropertyDefinition {
-        use VocabularyResource::{Range, Statement};
-        use VocabularyValue::{Integer, OneOf, Resource, String};
+        use VocabularyResource::{Range, Reifier};
+        use VocabularyValue::{Double, Integer, OneOf, Resource, String};
         let (subjects, object, description): (&'static [VocabularyResource], _, _) = match self {
             Self::Provider => (
-                &[EDGE],
+                &[EDGE, Reifier],
                 String,
                 "The analysis that produced the edge: `static`, `engine`, or `lsp`.",
             ),
             Self::From => (&[EDGE], Resource(SYMBOL), "The symbol the edge starts at."),
             Self::To => (&[EDGE], Resource(SYMBOL), "The symbol the edge points at."),
+            Self::Occurrence => (
+                &[Reifier],
+                Resource(Range),
+                "The physical source range that supplies the edge.",
+            ),
+            Self::TargetFacet => (
+                &[Reifier],
+                Resource(Range),
+                "The physical facet selected at the target.",
+            ),
+            Self::TargetRevision => (
+                &[Reifier],
+                Resource(REVISION),
+                "The revision selected at the target.",
+            ),
+            Self::ValidFrom => (
+                &[Reifier],
+                Resource(REVISION),
+                "The first revision at which the edge holds.",
+            ),
+            Self::ValidTo => (
+                &[Reifier],
+                Resource(REVISION),
+                "The revision at which the edge stops holding.",
+            ),
+            Self::Derivation => (
+                &[EDGE, Reifier],
+                String,
+                "How the provider established the edge: `resolution`, `syntax`, or `heuristic`.",
+            ),
+            Self::Confidence => (
+                &[EDGE, Reifier],
+                Double,
+                "The likelihood of a heuristic edge, from zero to one.",
+            ),
             Self::Name => (
                 &[SYMBOL],
                 String,
@@ -364,10 +415,10 @@ impl VocabularyProperty {
             Self::CoChanges => (
                 &[SYMBOL],
                 Resource(SYMBOL),
-                "The two symbols changed in the same commits. An `rdf:Statement` reifying the triple carries `commitCount`.",
+                "The two symbols changed in the same commits. The reifier linked by `rdf:reifies` carries `commitCount`.",
             ),
             Self::CommitCount => (
-                &[Statement],
+                &[Reifier],
                 Integer,
                 "The number of commits that changed both symbols of the reified `coChanges` triple.",
             ),

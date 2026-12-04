@@ -142,7 +142,7 @@ error_namespace! {
 
     query_syntax_invalid {
         message = "SPARQL query does not parse: {detail}",
-        action = "correct the SPARQL 1.1 query syntax at the reported position and resend the request",
+        action = "correct the SPARQL 1.2 query syntax at the reported position and resend the request",
         fields = {
             detail: required(string),
         },

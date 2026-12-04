@@ -300,16 +300,11 @@ fn ends_of(hop: &GraphHop) -> (&SymbolFqdn, &SymbolFqdn) {
 fn lead_of(hop: &GraphHop) -> Result<Lead, TextError> {
     let GraphHop { edge, direction } = hop;
     let Edge {
-        from: _,
-        kind: _,
         kinds,
-        to: _,
-        occurrence: _,
         providers,
         derivation,
-        confidence: _,
         producer,
-        extensions: _,
+        ..
     } = edge;
     let mut phrases = Vec::with_capacity(kinds.len());
     for kind in kinds {

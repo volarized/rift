@@ -1176,8 +1176,13 @@ impl GraphCalls {
         callee: &PackageCallee,
         target: SymbolFqdn,
         occurrences: Vec<SourceUnitSpan>,
+        (facet, revision): (
+            Option<SourceUnitSpan>,
+            Option<rift_protocol::revision::Revision>,
+        ),
     ) {
         let seed = SymbolFqdn::parse(callee.caller().as_str()).expect("canonical symbol FQDN");
+        let before = self.edges.len();
         self.push_local(
             &seed,
             target,
@@ -1185,6 +1190,10 @@ impl GraphCalls {
             TraversalDirection::Out,
             callee.edge_provider(),
         );
+        for edge in &mut self.edges[before..] {
+            edge.target_facet.clone_from(&facet);
+            edge.target_revision.clone_from(&revision);
+        }
     }
 
     fn push_local(
@@ -1230,6 +1239,8 @@ fn graph_edge(
     provider: EdgeProvider,
 ) -> StoredEdge {
     StoredEdge {
+        target_facet: None,
+        target_revision: None,
         from: from.clone(),
         to,
         kind: ExactKind(kind.as_ref().to_owned()),
@@ -1424,6 +1435,7 @@ async fn graph_calls_for_declaration(
             source: file.source(),
             unit: crate::read::source_unit_id(file.path()),
             direction,
+            seed_facet: Some(symbol_facet(file, declaration.symbol)),
         },
     );
     match engine {
@@ -1458,6 +1470,7 @@ struct CallGraphSource<'source> {
     unit: SourceUnitId,
     direction: TraversalDirection,
     provider: EdgeProvider,
+    seed_facet: Option<SourceUnitSpan>,
 }
 
 fn map_graph_calls(
@@ -1539,7 +1552,7 @@ fn map_graph_calls(
                 file,
                 (start, end),
                 &seed,
-                held.provider,
+                (held.provider, held.seed_facet.as_ref()),
                 occurrences,
                 &mut result,
             )?;
@@ -1570,13 +1583,21 @@ fn push_reported_graph_call(
     match neighbor {
         CalleeFile::Project(path) => {
             let target = match held.direction {
-                TraversalDirection::Out => project_definition(reads, &path, selection, false)?,
+                TraversalDirection::Out => {
+                    project_definition_target(reads, &path, selection, false)?
+                        .map(|(id, facet)| (id, Some(facet)))
+                }
                 TraversalDirection::In => {
                     project_declaration(reads, &path, selection, "graph calls")?
+                        .map(|id| (id, held.seed_facet.clone()))
                 }
             };
-            if let Some(target) = target {
+            if let Some((target, facet)) = target {
+                let before = result.edges.len();
                 result.push_local(seed, target, occurrences, held.direction, held.provider);
+                for edge in &mut result.edges[before..] {
+                    edge.target_facet.clone_from(&facet);
+                }
             } else {
                 result.complete = false;
             }
@@ -1628,7 +1649,7 @@ fn place_incoming_call_sites(
     file: &IndexedFile,
     (selection_start, selection_end): (u64, u64),
     seed: &SymbolFqdn,
-    provider: EdgeProvider,
+    (provider, facet): (EdgeProvider, Option<&SourceUnitSpan>),
     occurrences: Vec<SourceUnitSpan>,
     result: &mut GraphCalls,
 ) -> Result<(), RiftError> {
@@ -1668,8 +1689,12 @@ fn place_incoming_call_sites(
         };
         callers.entry(caller).or_default().push(occurrence);
     }
+    let before = result.edges.len();
     for (caller, occurrences) in callers {
         result.push_local(seed, caller, occurrences, direction, provider);
+    }
+    for edge in &mut result.edges[before..] {
+        edge.target_facet = facet.cloned();
     }
     Ok(())
 }
@@ -1784,6 +1809,7 @@ pub async fn installed_graph_calls(
         &identity,
         report,
         &CallGraphSource {
+            seed_facet: None,
             provider: slot.edge_provider(),
             trees: [slot.workspace_root(), reads.index().root()],
             source: text,
@@ -2255,7 +2281,9 @@ pub fn captured_graph_references(
 ) -> Result<GraphReferences, RiftError> {
     let mut occurrences = Vec::new();
     let mut complete = true;
-    for (position, (binding, range, digest, _)) in reads.index().static_usages(target).enumerate() {
+    for (position, usage) in reads.index().static_usage_evidence(target).enumerate() {
+        let binding = usage.binding;
+        let range = usage.range;
         if position == TRAVERSAL_SYMBOLS_MAX {
             complete = false;
             break;
@@ -2264,7 +2292,7 @@ pub fn captured_graph_references(
         let Some(file) = reads
             .index()
             .file(&path)
-            .filter(|file| file.syntax().source_digest() == Some(&digest))
+            .filter(|file| file.syntax().source_digest() == Some(&usage.digest))
         else {
             complete = false;
             continue;
@@ -2282,6 +2310,8 @@ pub fn captured_graph_references(
             continue;
         }
         occurrences.push(QueryOccurrence {
+            target_facet: usage.target_facet.map(Into::into),
+            target_revision: captured_edge.and_then(|edge| edge.target_revision().cloned()),
             target: target.clone(),
             enclosing,
             source: SourceUnitSpan {
@@ -2309,11 +2339,19 @@ fn merge_reference_occurrences(
     let mut occurrences = BTreeMap::new();
     for occurrence in engine.into_iter().chain(captured) {
         let key = (
-            &occurrence.source.unit.0,
+            occurrence.source.unit.clone(),
             occurrence.source.range.start,
             occurrence.source.range.end,
+            occurrence.target_revision.clone(),
         );
-        occurrences.insert((key.0.clone(), key.1, key.2), occurrence);
+        let mut occurrence = occurrence;
+        if let Some(held) = occurrences.get(&key)
+            && occurrence.target_facet.is_none()
+        {
+            let held: &QueryOccurrence = held;
+            occurrence.target_facet.clone_from(&held.target_facet);
+        }
+        occurrences.insert(key, occurrence);
         if occurrences.len() > TRAVERSAL_SYMBOLS_MAX {
             return Err(graph_reference_coverage());
         }
@@ -2466,9 +2504,9 @@ fn map_inventory_references_with_mapping(
         if resolved.is_empty() {
             dropped += 1;
         }
-        if !resolved.contains(target) {
+        let Some(target_facet) = resolved.get(target) else {
             continue;
-        }
+        };
         if found.len() == TRAVERSAL_SYMBOLS_MAX {
             return Err(graph_reference_coverage());
         }
@@ -2479,6 +2517,8 @@ fn map_inventory_references_with_mapping(
         found.insert(
             key.clone(),
             QueryOccurrence {
+                target_facet: target_facet.clone(),
+                target_revision: None,
                 target: target.clone(),
                 enclosing,
                 source: SourceUnitSpan {
@@ -2519,7 +2559,7 @@ struct ReferenceMapping<'a> {
     encoding: PositionEncoding,
     provider: EdgeProvider,
     positions: BTreeMap<ProjectPath, LineIndex<'a>>,
-    definitions: BTreeMap<DefinitionLocationKey, Option<SymbolFqdn>>,
+    definitions: BTreeMap<DefinitionLocationKey, Option<(SymbolFqdn, SourceUnitSpan)>>,
     #[cfg(test)]
     line_index_builds: usize,
     #[cfg(test)]
@@ -2571,21 +2611,29 @@ impl<'a> ReferenceMapping<'a> {
         &mut self,
         definitions: &ReferenceDefinitions,
         location: &Location,
-    ) -> Result<BTreeSet<SymbolFqdn>, RiftError> {
-        let mut resolved = BTreeSet::new();
+    ) -> Result<BTreeMap<SymbolFqdn, Option<SourceUnitSpan>>, RiftError> {
+        let mut resolved = BTreeMap::new();
         for definition in definitions
             .get(&reference_key(location))
             .into_iter()
             .flatten()
         {
-            if let Some(symbol) = self.definition(definition)? {
-                resolved.insert(symbol);
+            if let Some((symbol, facet)) = self.definition(definition)? {
+                let held = resolved
+                    .entry(symbol)
+                    .or_insert_with(|| Some(facet.clone()));
+                if held.as_ref() != Some(&facet) {
+                    *held = None;
+                }
             }
         }
         Ok(resolved)
     }
 
-    fn definition(&mut self, location: &Location) -> Result<Option<SymbolFqdn>, RiftError> {
+    fn definition(
+        &mut self,
+        location: &Location,
+    ) -> Result<Option<(SymbolFqdn, SourceUnitSpan)>, RiftError> {
         let key = (
             location.uri.as_str().to_owned(),
             location.range.start.line,
@@ -2647,6 +2695,8 @@ pub async fn outgoing_reference_edges(
             )
         })
         .map(|edge| QueryOccurrence {
+            target_facet: edge.target_facet().map(Into::into),
+            target_revision: edge.target_revision().cloned(),
             target: edge.to().clone(),
             enclosing: Some(seed.clone()),
             source: SourceUnitSpan {
@@ -2781,13 +2831,16 @@ fn reference_edges(occurrences: &[QueryOccurrence], provider: EdgeProvider) -> V
     occurrences
         .iter()
         .filter_map(|occurrence| {
-            Some(graph_edge(
+            let mut edge = graph_edge(
                 occurrence.enclosing.as_ref()?,
                 occurrence.target.clone(),
                 EdgeKind::References,
                 Some(occurrence.source.clone()),
                 provider,
-            ))
+            );
+            edge.target_facet.clone_from(&occurrence.target_facet);
+            edge.target_revision.clone_from(&occurrence.target_revision);
+            Some(edge)
         })
         .collect()
 }
@@ -2927,9 +2980,18 @@ fn project_declaration(
 fn project_definition(
     reads: &ReadService,
     path: &ProjectPath,
-    (range, encoding): (Range, PositionEncoding),
+    selection: (Range, PositionEncoding),
     require_type: bool,
 ) -> Result<Option<SymbolFqdn>, RiftError> {
+    Ok(project_definition_target(reads, path, selection, require_type)?.map(|(id, _)| id))
+}
+
+fn project_definition_target(
+    reads: &ReadService,
+    path: &ProjectPath,
+    (range, encoding): (Range, PositionEncoding),
+    require_type: bool,
+) -> Result<Option<(SymbolFqdn, SourceUnitSpan)>, RiftError> {
     let Some(file) = reads.index().file(path) else {
         return Ok(None);
     };
@@ -2944,7 +3006,7 @@ fn project_definition_at(
     file: &IndexedFile,
     (start, end): (u64, u64),
     require_type: bool,
-) -> Result<Option<SymbolFqdn>, RiftError> {
+) -> Result<Option<(SymbolFqdn, SourceUnitSpan)>, RiftError> {
     let Some(symbol) = file.enclosing_symbol(start, end) else {
         return Ok(None);
     };
@@ -2964,7 +3026,20 @@ fn project_definition_at(
     {
         return Ok(None);
     }
-    symbol_fqdn(reads.index(), crate::search::declared(file, symbol))
+    Ok(
+        symbol_fqdn(reads.index(), crate::search::declared(file, symbol))?
+            .map(|id| (id, symbol_facet(file, symbol))),
+    )
+}
+
+fn symbol_facet(file: &IndexedFile, symbol: &SyntaxSymbol) -> SourceUnitSpan {
+    SourceUnitSpan {
+        unit: crate::read::source_unit_id(file.path()),
+        range: TextRange {
+            start: symbol.item_range.start,
+            end: symbol.item_range.end,
+        },
+    }
 }
 
 /// Reads the exact name range retained by the syntax provider.
@@ -3300,6 +3375,7 @@ mod tests {
         let caller = symbol(&reads, "larger");
         let roots = CalleeRoots::default();
         let held = super::CallGraphSource {
+            seed_facet: None,
             provider: EdgeProvider::Lsp,
             trees: [directory.path(), directory.path()],
             source,
@@ -3338,6 +3414,7 @@ mod tests {
             Range::new(Position::new(1, direct), Position::new(1, direct + 4)),
         ];
         let held = super::CallGraphSource {
+            seed_facet: None,
             provider: rift_protocol::read::EdgeProvider::Engine,
             trees: [directory.path(), directory.path()],
             source,
@@ -3452,6 +3529,7 @@ pub fn unlocated() {}
         let missing = item(location(root, "missing.rs", 0, 7, 14), "missing");
         let unlocated = item(location(root, "lib.rs", 24, 7, 16), "unlocated");
         let held = super::CallGraphSource {
+            seed_facet: None,
             trees: [root, root],
             source,
             unit: unit.clone(),
@@ -3689,6 +3767,7 @@ pub fn unlocated() {}
         assert_eq!(references.package_callees().len(), 3);
         references.name_package_callees(|callee| {
             (callee.path().as_str() == "builtins.pyi").then(|| CalleeDeclaration {
+                target_facet: None,
                 id: len.clone(),
                 kind: ExactKind("function".to_owned()),
                 origin: rift_core::SourceLocation::Stdlib {

@@ -228,6 +228,10 @@ impl Sources {
             .fold(0, usize::saturating_add)
     }
 
+    pub(super) fn same_origin(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.origin == other.origin && self.root == other.root
+    }
+
     pub(super) fn same_capture(&self, other: &Self) -> bool {
         self.files == other.files
             && self.context == other.context

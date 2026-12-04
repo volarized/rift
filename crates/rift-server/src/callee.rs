@@ -584,6 +584,8 @@ pub struct CalleeDeclaration {
     pub origin: rift_core::SourceLocation,
     /// The release of the declaration's own owner that `fqdn` answers in.
     pub revision: rift_protocol::revision::Revision,
+    /// Exact declaration span when the position read established one.
+    pub target_facet: Option<rift_protocol::read::SourceUnitSpan>,
     /// Origin selected for the logical declaration's package release.
     pub target_origin: Option<rift_protocol::identity::ReleaseOrigin>,
 }
@@ -656,6 +658,7 @@ impl PackageCallee {
             origin: _,
             revision,
             target_origin,
+            ..
         } = declaration;
         let parsed = rift_protocol::identity::SymbolFqdn::parse(id.as_str()).ok()?;
         let language = parsed.language().clone();
@@ -1389,6 +1392,7 @@ mod tests {
 
     fn declaration(id: &str, kind: &str, package: &PackageIdentity) -> CalleeDeclaration {
         CalleeDeclaration {
+            target_facet: None,
             id: SymbolFqdn::parse(id).expect("canonical symbol FQDN"),
             kind: ExactKind(kind.to_owned()),
             origin: rift_core::SourceLocation::Dependency {
@@ -1456,6 +1460,7 @@ mod tests {
         let len = "rift://symbol/stdlib/cpython/~/python/builtins#len";
         let symbol = stub
             .symbol(&CalleeDeclaration {
+                target_facet: None,
                 id: SymbolFqdn::parse(len).expect("canonical symbol FQDN"),
                 kind: ExactKind("class".to_owned()),
                 origin: python.clone(),
@@ -1489,6 +1494,7 @@ mod tests {
         let runtime_id = "rift://symbol/stdlib/python/~/python/sys#getsizeof";
         let symbol = held
             .symbol(&CalleeDeclaration {
+                target_facet: None,
                 id: SymbolFqdn::parse(runtime_id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: physical.clone(),
@@ -1524,6 +1530,7 @@ mod tests {
         let package_id = "rift://symbol/pypi/runtime-stubs/~/python/helpers#size";
         let inverse = held
             .symbol(&CalleeDeclaration {
+                target_facet: None,
                 id: SymbolFqdn::parse(package_id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: runtime.clone(),
@@ -1550,6 +1557,7 @@ mod tests {
         );
         assert!(
             held.symbol(&CalleeDeclaration {
+                target_facet: None,
                 id: SymbolFqdn::parse("rift://symbol/local/~/python/helpers#size")
                     .expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
@@ -1561,6 +1569,7 @@ mod tests {
         );
         assert!(
             held.symbol(&CalleeDeclaration {
+                target_facet: None,
                 id: SymbolFqdn::parse(runtime_id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: runtime,
@@ -1598,6 +1607,7 @@ mod tests {
         let id = "rift://symbol/stdlib/rustc/~/rust/std/fs#read_to_string";
         let symbol = held
             .symbol(&CalleeDeclaration {
+                target_facet: None,
                 id: SymbolFqdn::parse(id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: rust.clone(),

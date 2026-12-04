@@ -3,7 +3,7 @@
 //! A caller states one read's facts - symbols, syntax elements, source units, revisions, and the edges
 //! between them - as [`GraphFact`] values. [`GraphDatasetBuilder`] writes each fact as triples
 //! over the fixed vocabulary under [`VOCABULARY_NAMESPACE`], within [`GraphLimits`].
-//! [`GraphQuery::parse`] admits one SPARQL 1.1 query, and
+//! [`GraphQuery::parse`] admits one SPARQL 1.2 query, and
 //! [`GraphDataset::evaluate`] answers it as a [`GraphAnswer`].
 //!
 //! # Examples
@@ -64,8 +64,8 @@ pub use dataset::{
 };
 pub use evaluation::{GraphAnswer, GraphTerm, QueryCancellation, SolutionTable};
 pub use inventory::{
-    OccurrenceSelection, SemanticAdjacency, SemanticEdges, SemanticHeritage, SemanticInventory,
-    TypeSelection,
+    EdgeReification, OccurrenceSelection, SemanticAdjacency, SemanticEdges, SemanticHeritage,
+    SemanticInventory, TypeSelection,
 };
 pub use limits::{
     ALGEBRA_DEPTH_MAX, ANSWER_BYTES_MAX, BRACKETS_MAX, COMPUTED_BYTES_MAX, EVALUATION_TIMEOUT,

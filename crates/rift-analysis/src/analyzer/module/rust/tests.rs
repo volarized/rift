@@ -3628,6 +3628,7 @@ fn partial_library_extraction_keeps_original_source_and_incomplete_coverage() {
 fn export_at(identity: &str) -> super::super::ExportBinding {
     let identity = rift_protocol::identity::SymbolFqdn::parse(identity).expect("fixture identity");
     super::super::ExportBinding {
+        target_range: None,
         path: "src/lib.rs".to_owned(),
         binding: rift_syntax::SyntaxExportBinding {
             kind: rift_syntax::SyntaxExportKind::Named,

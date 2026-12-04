@@ -202,6 +202,7 @@ fn export(
         return None;
     }
     Some(ExportBinding {
+        target_range: None,
         path: request.path.to_owned(),
         binding: request.binding.clone(),
         identity,

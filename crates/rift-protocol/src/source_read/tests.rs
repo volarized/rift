@@ -135,6 +135,7 @@ fn position_results_keep_order_without_conflating_physical_and_logical_owner() {
                     .expect("runtime symbol"),
                 kind: ExactKind("class".to_owned()),
                 revision: revision(RUNTIME_RELEASE),
+                target_facet: None,
                 origin: None,
             },
             DeclarationPositionResult::Missing {
@@ -227,6 +228,7 @@ fn one_batch_keeps_origins_and_releases_distinct_at_one_coordinate() {
     assert!(request.is_valid());
     let fqdn = SymbolFqdn::parse("rift://symbol/cargo/demo/~/rust/demo#read").expect("symbol");
     let found = |position: SourcePosition| DeclarationPositionResult::Found {
+        target_facet: None,
         origin: position.origin.clone(),
         revision: position.revision.clone().expect("released position"),
         position,

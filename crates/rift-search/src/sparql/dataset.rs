@@ -13,6 +13,7 @@ use super::limits::GraphLimits;
 use super::vocabulary::{VocabularyClass, VocabularyProperty as Property};
 
 mod flows;
+mod reified_edges;
 mod retrieval;
 
 pub use flows::{FlowCallSite, QueryFlows};
@@ -251,6 +252,7 @@ impl GraphDataset {
             dataset: Dataset::new(),
             limits,
             literal_bytes: 0,
+            edge_reifiers: std::collections::HashMap::new(),
         }
     }
 
@@ -292,6 +294,7 @@ pub struct GraphDatasetBuilder {
     dataset: Dataset,
     limits: GraphLimits,
     literal_bytes: usize,
+    edge_reifiers: std::collections::HashMap<reified_edges::EdgeEvidence, usize>,
 }
 
 impl GraphDatasetBuilder {
@@ -738,10 +741,20 @@ impl TripleWriter {
         unit: &SourceUnitId,
         range: &TextRange,
     ) -> Result<(), RiftError> {
+        self.location_with(subject, Property::Range, unit, range)
+    }
+
+    fn location_with(
+        &mut self,
+        subject: &BlankNode,
+        property: Property,
+        unit: &SourceUnitId,
+        range: &TextRange,
+    ) -> Result<(), RiftError> {
         let unit = self.unit(unit)?;
         let (start, end) = (range.start.to_string(), range.end.to_string());
         let location = content_blank_node(&[subject.as_str(), unit.as_str(), &start, &end]);
-        self.link(subject, Property::Range, location.clone());
+        self.link(subject, property, location.clone());
         self.link(&location, Property::Unit, unit);
         self.link(&location, Property::Start, Literal::from(range.start));
         self.link(&location, Property::End, Literal::from(range.end));
@@ -783,25 +796,15 @@ impl TripleWriter {
         );
     }
 
-    /// Writes `a :coChanges b` and the `rdf:Statement` reifying it with its commit count.
+    /// Writes `a :coChanges b` and its commit count on a reifier.
     fn co_change(&mut self, symbol: NamedNode, other: NamedNode, commit_count: u64) {
         let predicate = Property::CoChanges.iri();
-        let statement = content_blank_node(&[predicate.as_str(), symbol.as_str(), other.as_str()]);
-        self.link(&symbol, Property::CoChanges, other.clone());
-        let reified: [(NamedNode, Term); 5] = [
-            (rdf::TYPE, rdf::STATEMENT.into()),
-            (rdf::SUBJECT, symbol.into()),
-            (rdf::PREDICATE, predicate.into()),
-            (rdf::OBJECT, other.into()),
-            (
-                Property::CommitCount.iri(),
-                Literal::from(commit_count).into(),
-            ),
-        ];
-        let reified = reified
-            .into_iter()
-            .map(|(predicate, object)| Triple::new(statement.clone(), predicate, object));
-        self.0.extend(reified);
+        let reifier = content_blank_node(&[predicate.as_str(), symbol.as_str(), other.as_str()]);
+        let fact = Triple::new(symbol, predicate, other);
+        self.0.push(fact.clone());
+        self.0
+            .push(Triple::new(reifier.clone(), rdf::REIFIES, fact));
+        self.link(&reifier, Property::CommitCount, Literal::from(commit_count));
     }
 }
 
@@ -820,9 +823,13 @@ fn content_blank_node(parts: &[&str]) -> BlankNode {
 
 /// The literal text bytes one triple carries.
 fn literal_bytes(triple: &Triple) -> usize {
-    match &triple.object {
-        Term::Literal(literal) => literal.value().len(),
-        Term::NamedNode(_) | Term::BlankNode(_) => 0,
+    let mut object = &triple.object;
+    loop {
+        match object {
+            Term::Literal(literal) => return literal.value().len(),
+            Term::NamedNode(_) | Term::BlankNode(_) => return 0,
+            Term::Triple(triple) => object = &triple.object,
+        }
     }
 }
 

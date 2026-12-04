@@ -150,7 +150,7 @@ impl PackageAnalyzer {
                 source.unit,
                 span,
                 kind,
-                producer,
+                (producer, &publication.revision),
             ));
         }
         report
@@ -491,7 +491,7 @@ fn edge(
     unit: &PackageSourceUnit,
     range: SourceRange,
     kind: EdgeKind,
-    producer: &FactProducer,
+    (producer, revision): (&FactProducer, &rift_protocol::revision::Revision),
 ) -> StoredEdge {
     let word = match kind {
         EdgeKind::Writes => "write",
@@ -500,6 +500,11 @@ fn edge(
         _ => "reference",
     };
     StoredEdge {
+        target_facet: Some(SourceUnitSpan {
+            unit: target.unit.clone(),
+            range: target.range.clone(),
+        }),
+        target_revision: Some(revision.clone()),
         from: source.symbol.clone(),
         to: target.symbol.clone(),
         kind: ExactKind(word.to_owned()),

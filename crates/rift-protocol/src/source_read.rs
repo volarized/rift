@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{ReleaseOrigin, SymbolNamespace};
-use crate::read::{ExactKind, ReadWarning, SourceUnitId, SymbolFqdn};
+use crate::read::{ExactKind, ReadWarning, SourceUnitId, SourceUnitSpan, SymbolFqdn};
 use crate::revision::Revision;
 use crate::symbol_read::SymbolUnavailableReason;
 
@@ -73,6 +73,9 @@ pub enum DeclarationPositionResult {
         /// The release of the declaration's owner that `fqdn` answers in. It differs from
         /// the position's release when a proved stub mapping names a runtime declaration.
         revision: Revision,
+        /// The exact source span of the declaration established at this position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_facet: Option<Box<SourceUnitSpan>>,
         /// The origin selected for the logical declaration's package release.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<ReleaseOrigin>,
@@ -175,6 +178,7 @@ impl FindDeclarationsResult {
                             kind,
                             revision,
                             origin,
+                            target_facet,
                             ..
                         } => {
                             let package_origin = if id.namespace().is_package() {
@@ -185,6 +189,11 @@ impl FindDeclarationsResult {
                                 origin.is_none()
                             };
                             revision.answers_for_symbol(id)
+                                && crate::edge_projection::valid_target_evidence(
+                                    id,
+                                    target_facet.as_deref(),
+                                    None,
+                                )
                                 && package_origin
                                 && ExactKind::try_from(kind.0.clone()).is_ok()
                         }

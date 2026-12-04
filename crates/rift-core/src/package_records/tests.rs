@@ -406,7 +406,32 @@ fn package_records_refuse_rows_their_unit_cannot_restore() {
 
 #[test]
 fn package_records_keep_unit_bytes_across_release_only_changes() {
-    let original = publication();
+    let mut original = publication();
+    let target_facet = rift_protocol::read::SourceUnitSpan {
+        unit: original.units[0].unit.clone(),
+        range: original.declarations[1].range.clone(),
+    };
+    let mut own_edge = edge(LEAF, Some((UNIT, 0)));
+    own_edge.target_facet = Some(target_facet.clone());
+    own_edge.target_revision = Some(original.revision.clone());
+    original.edges.push(own_edge);
+    let foreign = rift_protocol::revision::Revision::parse("rift://revision/stdlib/cpython@3.12.0")
+        .expect("foreign runtime release");
+    original.edges[0].target_revision = Some(foreign.clone());
+    original
+        .edges
+        .sort_by(rift_protocol::index::StoredEdge::stored_order);
+    original
+        .occurrences
+        .push(rift_protocol::index::PackageOccurrence {
+            symbol: original.declarations[1].symbol.clone(),
+            unit: original.units[0].unit.clone(),
+            range: rift_protocol::read::TextRange { start: 0, end: 3 },
+            target_facet: Some(target_facet),
+            target_revision: Some(original.revision.clone()),
+            producer: None,
+        });
+
     let mut next = original.clone();
     next.revision = rift_protocol::revision::Revision::release(&next.namespace, "2.0.0")
         .expect("next package release");
@@ -420,15 +445,34 @@ fn package_records_keep_unit_bytes_across_release_only_changes() {
             package.version = "2.0.0".into();
         }
     }
+    for edge in &mut next.edges {
+        if edge.target_revision.as_ref() == Some(&original.revision) {
+            edge.target_revision = Some(next.revision.clone());
+        }
+    }
+    next.occurrences[0].target_revision = Some(next.revision.clone());
     refresh_digests(&mut next);
     assert_ne!(original.declarations[0].digest, next.declarations[0].digest);
     let encode = |publication: &PackagePublication| {
-        compact(&encode_package_publication(publication).expect("encode fixture release"))
+        let bytes = encode_package_publication(publication).expect("encode fixture release");
+        let decoded =
+            decode_package_publication(bytes.as_bytes()).expect("restore target precision");
+        assert_eq!(&decoded, publication);
+        compact(&bytes)
     };
     let left = encode(&original);
     let right = encode(&next);
     assert_ne!(left["header"]["revision"], right["header"]["revision"]);
     assert_eq!(left["records"]["units"], right["records"]["units"]);
+    let unit = &right["records"]["units"][0];
+    assert_eq!(unit["occurrences"][0]["target_revision"], "publication");
+    assert!(
+        unit["edges"]
+            .as_array()
+            .expect("edges")
+            .iter()
+            .any(|edge| { edge["target_revision"] == foreign.to_string() })
+    );
 }
 
 #[test]

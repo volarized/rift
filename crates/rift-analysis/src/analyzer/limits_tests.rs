@@ -185,7 +185,7 @@ fn supplemental_python_read_keeps_primary_package_calls_at_the_edge_cap() {
             "def callee(): pass\n\ndef alpha():\n    callee()\n    return {returned}\n\ndef zeta():\n{calls}"
         )
     };
-    let baseline = variants("None  ");
+    let baseline = variants("(None)");
     let expanded = variants("callee");
     let limits = || ExactPackageLimits::new(2, 1 << 20);
     let full = analyze(limits(), &baseline, "").expect("baseline package");

@@ -46,6 +46,7 @@ pub(crate) struct ExportBinding {
     pub(crate) target: SymbolFqdn,
     pub(crate) target_path: String,
     pub(crate) target_qualified_name: String,
+    pub(crate) target_range: Option<rift_syntax::ByteRange>,
     pub(crate) name: String,
     pub(crate) qualified_name: String,
 }
@@ -152,7 +153,7 @@ pub(crate) fn placed_aliases(
         if bytes.is_none() {
             return Err(invalid());
         }
-        let (target_identity, module_target) =
+        let (target_identity, module_target, target_facet) =
             if export.identity.namespace() == export.target.namespace() {
                 let target = *positions
                     .get(export.target_path.as_str())
@@ -167,9 +168,16 @@ pub(crate) fn placed_aliases(
                         0,
                     ),
                     (export.target_qualified_name == ".").then(|| Box::<str>::from(path)),
+                    export
+                        .target_range
+                        .map(|range| rift_core::SourceRange::new(range.start, range.end))
+                        .transpose()?
+                        .map(|range| {
+                            rift_core::DeclarationBinding::new(placement.unit().clone(), range)
+                        }),
                 )
             } else {
-                (export.target.as_str().to_owned(), None)
+                (export.target.as_str().to_owned(), None, None)
             };
         aliases
             .entry(export.path.clone())
@@ -179,6 +187,7 @@ pub(crate) fn placed_aliases(
                 qualified_name: export.qualified_name.clone(),
                 identity: export.identity.clone(),
                 target_identity,
+                target_facet,
                 module_target,
                 range,
                 visibility: prepared.alias_visibilities.get(&export.identity).cloned(),

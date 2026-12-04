@@ -5,6 +5,16 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// The base direction of an RDF language-tagged string.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RdfDirection {
+    /// Left to right.
+    Ltr,
+    /// Right to left.
+    Rtl,
+}
+
 /// One RDF term, preserving its identity or literal interpretation.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -35,10 +45,18 @@ pub enum RdfTerm {
         value: String,
         /// The normalized language tag.
         language: String,
+        /// The base direction, when the literal declares one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<RdfDirection>,
+    },
+    /// An RDF 1.2 triple term.
+    Triple {
+        /// The subject, predicate, and object of the triple term.
+        value: Box<RdfTriple>,
     },
 }
 
-/// One RDF triple in a constructed or described graph.
+/// One RDF triple in a constructed or described graph, or in a triple term.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RdfTriple {

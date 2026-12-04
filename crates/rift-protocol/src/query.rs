@@ -2,7 +2,7 @@
 
 mod answer;
 
-pub use answer::{QueryAnswer, RdfTerm, RdfTriple};
+pub use answer::{QueryAnswer, RdfDirection, RdfTerm, RdfTriple};
 
 use std::collections::BTreeSet;
 
@@ -17,7 +17,7 @@ use crate::symbol_read::CapturedView;
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryLanguage {
-    /// SPARQL 1.1 Query over the selected codebase facts.
+    /// SPARQL 1.2 query over the selected codebase facts.
     #[default]
     Sparql,
 }

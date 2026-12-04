@@ -27,6 +27,12 @@ pub struct StoredEdge {
     /// whether the provider supplied a source syntax element.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<SourceUnitSpan>,
+    /// The exact target facet established by the resolver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_facet: Option<SourceUnitSpan>,
+    /// The package or runtime release selected for the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision: Option<crate::revision::Revision>,
     /// Which analysis produced this edge.
     pub provider: EdgeProvider,
     /// How this edge was established.
@@ -62,6 +68,8 @@ impl From<StoredEdge> for crate::read::Edge {
             kinds: edge.kinds,
             to: edge.to,
             occurrence: edge.occurrence,
+            target_facet: edge.target_facet,
+            target_revision: edge.target_revision,
             providers: std::collections::BTreeSet::from([edge.provider]),
             derivation: edge.derivation,
             confidence: edge.confidence,
@@ -73,7 +81,8 @@ impl From<StoredEdge> for crate::read::Edge {
 
 impl StoredEdge {
     /// The one order a publication keeps its edges in: `from`, `to`, `kind`, occurrence unit
-    /// and range (an edge with no occurrence first), `provider` (static analysis, then an
+    /// and range (an edge with no occurrence first), target revision and target facet,
+    /// `provider` (static analysis, then an
     /// embedded engine, then a language server), `derivation`, `kinds`, `confidence` (absent
     /// first), then `producer` (absent first). Two edges equal under it differ in their
     /// `extensions` alone.
@@ -87,6 +96,8 @@ impl StoredEdge {
         (&self.from, &self.to, &self.kind)
             .cmp(&(&other.from, &other.to, &other.kind))
             .then_with(|| span(self).cmp(&span(other)))
+            .then_with(|| self.target_revision.cmp(&other.target_revision))
+            .then_with(|| self.target_facet.cmp(&other.target_facet))
             .then_with(|| provider_rank(self.provider).cmp(&provider_rank(other.provider)))
             .then_with(|| self.derivation.cmp(&other.derivation))
             .then_with(|| self.kinds.cmp(&other.kinds))
@@ -165,6 +176,53 @@ mod tests {
                 stored
             );
         }
+    }
+
+    #[test]
+    fn one_use_can_select_distinct_target_releases() {
+        let mut first = row(EdgeProvider::Static);
+        first.to =
+            crate::identity::SymbolFqdn::parse("rift://symbol/cargo/beacon/~/rust/beacon#open")
+                .expect("package symbol");
+        first.target_revision = Some(
+            crate::revision::Revision::parse("rift://revision/cargo/beacon@1.2.0")
+                .expect("first release"),
+        );
+        let mut richer = first.clone();
+        richer.provider = EdgeProvider::Lsp;
+        richer.target_facet = Some(
+            serde_json::from_value(json!({
+                "unit": "rift://source/cargo/beacon/~/src/lib.rs",
+                "range": { "start": 60, "end": 84 }
+            }))
+            .expect("target facet"),
+        );
+        let mut second = first.clone();
+        second.target_revision = Some(
+            crate::revision::Revision::parse("rift://revision/cargo/beacon@2.0.0")
+                .expect("second release"),
+        );
+        let projected = StoredEdge::project(
+            [first, richer.clone(), second.clone()],
+            EdgeInclude {
+                providers: true,
+                ..EdgeInclude::default()
+            },
+        );
+        assert_eq!(projected.len(), 2);
+        assert_eq!(projected[0].target_facet, richer.target_facet);
+        assert_eq!(projected[0].target_revision, richer.target_revision);
+        assert_eq!(
+            projected[0].providers,
+            std::collections::BTreeSet::from([EdgeProvider::Lsp, EdgeProvider::Static])
+        );
+        assert_eq!(projected[1].target_revision, second.target_revision);
+        assert!(projected[1].target_facet.is_none());
+        assert!(
+            projected
+                .iter()
+                .all(crate::read::Edge::has_valid_target_evidence)
+        );
     }
 
     #[test]

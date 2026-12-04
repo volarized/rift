@@ -757,7 +757,7 @@ fn placed_target(
     resolved: ResolvedExport<'_>,
     prepared: &PreparedModule,
 ) -> Option<ExportBinding> {
-    let (target_file, target, target_qualified_name) = match resolved {
+    let (target_file, target, target_qualified_name, target_range) = match resolved {
         ResolvedExport::Declaration {
             target,
             member: None,
@@ -769,8 +769,11 @@ fn placed_target(
                 .get(&target.symbol.qualified_name)?
                 .clone(),
             target.symbol.qualified_name.clone(),
+            Some(target.symbol.item_range),
         ),
-        ResolvedExport::Module(target) => (target, module_id(target, prepared)?, ".".to_owned()),
+        ResolvedExport::Module(target) => {
+            (target, module_id(target, prepared)?, ".".to_owned(), None)
+        }
         ResolvedExport::Declaration { .. } => return None,
     };
     Some(ExportBinding {
@@ -780,6 +783,7 @@ fn placed_target(
         target,
         target_path: target_file.path.as_str().to_owned(),
         target_qualified_name,
+        target_range,
         name: name.to_owned(),
         qualified_name: name.to_owned(),
     })

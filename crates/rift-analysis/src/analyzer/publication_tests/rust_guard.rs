@@ -89,6 +89,14 @@ fn member_pair(source: &str, caller: &str, site: &str, target: Option<&str>) {
                 (EdgeProvider::Static, EdgeDerivation::Resolution)
             );
             assert_eq!(published, [edge]);
+            assert_eq!(edge.target_revision.as_ref(), Some(&publication.revision));
+            assert!(
+                semantics
+                    .edges()
+                    .incoming(&edge.to)
+                    .iter()
+                    .any(|incoming| incoming.to_protocol() == *edge)
+            );
         } else {
             assert!(
                 stored.is_empty() && published.is_empty(),

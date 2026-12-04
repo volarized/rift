@@ -1962,6 +1962,12 @@ pub struct Edge {
     /// whether the provider supplied a source syntax element.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<SourceUnitSpan>,
+    /// The exact target facet established by the resolver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_facet: Option<SourceUnitSpan>,
+    /// The package or runtime release selected for the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision: Option<crate::revision::Revision>,
     /// Sorted analyses that produced this edge, present when `include.providers` is `true`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub providers: std::collections::BTreeSet<EdgeProvider>,

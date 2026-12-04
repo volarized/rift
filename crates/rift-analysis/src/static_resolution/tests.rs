@@ -5916,6 +5916,7 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
             qualified_name: "run".to_owned(),
             identity: forward,
             target_identity,
+            target_facet: None,
             module_target: None,
             range: first.item_range,
             visibility: None,

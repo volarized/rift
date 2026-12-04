@@ -99,6 +99,8 @@ fn write_sites(
         };
         let key = format!("{} {} {} {}", target.as_str(), unit.as_str(), start, end);
         let occurrence = QueryOccurrence {
+            target_facet: None,
+            target_revision: None,
             target: target.as_ref().clone(),
             enclosing: Some(caller.as_ref().clone()),
             source: SourceUnitSpan {

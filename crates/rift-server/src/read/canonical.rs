@@ -103,6 +103,15 @@ impl InventoryCoverage {
 }
 
 impl LocalSymbolViewInput {
+    /// Whether this publication retains more than one declaration facet for the symbol.
+    ///
+    /// # Errors
+    /// Returns the captured failure to build the declaration directory.
+    pub fn has_multiple_facets(&self, id: &SymbolFqdn) -> Result<bool, RiftError> {
+        let (_, total) = self.material.index.symbols_by_identity_page(id, 0, 1)?;
+        Ok(total > 1)
+    }
+
     /// Projects selected symbols and their complete commit timelines.
     ///
     /// # Errors

@@ -4,12 +4,19 @@ use std::sync::Arc;
 
 use rift_error::RiftError;
 use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolFqdn};
-use rift_protocol::read::{EdgeKind, ReadWarning, SymbolKind};
+use rift_protocol::read::{EdgeKind, ReadWarning, SourceUnitSpan, SymbolKind};
 use rift_protocol::revision::Revision;
 use rift_search::sparql::RevisionIri;
 use rift_server::{CalleePackage, PackageCallee};
 
 use super::{AdjacencyWalk, claim_request, coverage_failure, exact_request, selected_release};
+
+#[derive(Clone)]
+pub(super) struct NamedTarget {
+    pub(super) id: SymbolFqdn,
+    pub(super) facet: Option<SourceUnitSpan>,
+    pub(super) revision: Revision,
+}
 
 impl AdjacencyWalk<'_> {
     pub(super) async fn name_package_calls(
@@ -25,9 +32,14 @@ impl AdjacencyWalk<'_> {
         let named = self
             .name_package_targets(&callees, EdgeKind::Calls, lookup_details)
             .await?;
-        for ((callee, occurrences), identity) in packages.into_iter().zip(named) {
-            if let Some(identity) = identity {
-                calls.name_package_call(&callee, identity, occurrences);
+        for ((callee, occurrences), target) in packages.into_iter().zip(named) {
+            if let Some(target) = target {
+                calls.name_package_call(
+                    &callee,
+                    target.id,
+                    occurrences,
+                    (target.facet, Some(target.revision)),
+                );
             } else {
                 calls.complete = false;
             }
@@ -40,7 +52,7 @@ impl AdjacencyWalk<'_> {
         callees: &[PackageCallee],
         kind: EdgeKind,
         lookup_details: bool,
-    ) -> Result<Vec<Option<SymbolFqdn>>, RiftError> {
+    ) -> Result<Vec<Option<NamedTarget>>, RiftError> {
         let named = self
             .name_package_targets_unreported(callees, kind, lookup_details)
             .await?;
@@ -56,7 +68,7 @@ impl AdjacencyWalk<'_> {
         callees: &[PackageCallee],
         kind: EdgeKind,
         lookup_details: bool,
-    ) -> Result<Vec<Option<SymbolFqdn>>, RiftError> {
+    ) -> Result<Vec<Option<NamedTarget>>, RiftError> {
         if callees.is_empty() {
             return Ok(Vec::new());
         }
@@ -93,7 +105,7 @@ impl AdjacencyWalk<'_> {
         callees: &[PackageCallee],
         kind: EdgeKind,
         lookup_details: bool,
-    ) -> Result<Vec<Option<SymbolFqdn>>, RiftError> {
+    ) -> Result<Vec<Option<NamedTarget>>, RiftError> {
         let client = self.server.global.client(&self.configuration).await?;
         let declarations = crate::global::callee_declarations_bounded(
             &client,
@@ -124,23 +136,13 @@ impl AdjacencyWalk<'_> {
                 continue;
             }
             let selected_revision = RevisionIri::parse(&declaration.revision.to_string())?;
-            if self
-                .acquired
-                .named_package_symbols
-                .get(&declaration.id)
-                .is_some_and(|(symbol, held)| {
-                    held != &selected_revision || symbol.registry.as_ref() != registry
-                })
-            {
+            let existing = self.acquired.named_package_symbols.get(&declaration.id);
+            let held = existing.filter(|(_, revision)| revision == &selected_revision);
+            if held.is_some_and(|(symbol, _)| symbol.registry.as_ref() != registry) {
                 named.push(None);
                 continue;
             }
-            if (lookup_details || type_target(kind))
-                && !self
-                    .acquired
-                    .named_package_symbols
-                    .contains_key(&declaration.id)
-            {
+            if (lookup_details || type_target(kind)) && held.is_none() {
                 if self.remaining.requests_max == 0 {
                     named.push(None);
                     continue;
@@ -160,25 +162,29 @@ impl AdjacencyWalk<'_> {
                     named.push(None);
                     continue;
                 };
-                if revision != declaration.revision {
+                if revision != declaration.revision
+                    || type_target(kind) && !symbol.kinds.contains(&SymbolKind::Type)
+                {
                     named.push(None);
                     continue;
                 }
+                // The logical projection uses one selected symbol. Each use retains
+                // the particular release its independently verified position named.
                 self.acquired
                     .named_package_symbols
-                    .insert(declaration.id.clone(), (*symbol, selected_revision));
-            }
-            if type_target(kind)
-                && self
-                    .acquired
-                    .named_package_symbols
-                    .get(&declaration.id)
-                    .is_none_or(|(symbol, _)| !symbol.kinds.contains(&SymbolKind::Type))
+                    .entry(declaration.id.clone())
+                    .or_insert((*symbol, selected_revision));
+            } else if type_target(kind)
+                && held.is_none_or(|(symbol, _)| !symbol.kinds.contains(&SymbolKind::Type))
             {
                 named.push(None);
                 continue;
             }
-            named.push(Some(declaration.id.clone()));
+            named.push(Some(NamedTarget {
+                id: declaration.id,
+                facet: declaration.target_facet,
+                revision: declaration.revision,
+            }));
         }
         Ok(named)
     }
@@ -187,7 +193,7 @@ impl AdjacencyWalk<'_> {
         &mut self,
         callees: &[PackageCallee],
         kind: EdgeKind,
-    ) -> Result<Vec<Option<SymbolFqdn>>, RiftError> {
+    ) -> Result<Vec<Option<NamedTarget>>, RiftError> {
         let (_, roots) = self.local.as_ref().ok_or_else(coverage_failure)?;
         let roots = roots.clone();
         let tree = self.server.root.clone();
@@ -250,8 +256,9 @@ impl AdjacencyWalk<'_> {
                 named.push(None);
                 continue;
             }
-            if let Some(held) = self.acquired.installed.get(&identity)
-                && !held.same_capture(&target)
+            let incumbent = self.acquired.installed.get(&identity);
+            if incumbent
+                .is_some_and(|held| held.revision == target.revision && !held.same_origin(&target))
             {
                 named.push(None);
                 continue;
@@ -263,10 +270,20 @@ impl AdjacencyWalk<'_> {
                     u64::try_from(target.retained_bytes()).map_err(|_| coverage_failure())?,
                 )
                 .ok_or_else(coverage_failure)?;
-            self.acquired
-                .installed
-                .insert(identity.clone(), Arc::new(target));
-            named.push(Some(identity));
+            named.push(Some(NamedTarget {
+                id: identity.clone(),
+                facet: Some(target.target_facet.clone()),
+                revision: target.revision.clone(),
+            }));
+            match incumbent {
+                None => {
+                    self.acquired.installed.insert(identity, Arc::new(target));
+                }
+                Some(held) if !held.same_capture(&target) => {
+                    self.acquired.installed_witnesses.push(Arc::new(target));
+                }
+                Some(_) => {}
+            }
         }
         Ok(named)
     }

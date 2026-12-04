@@ -47,7 +47,7 @@ Let's assume we're working with the following example project:
 
 ## Search [#tool-search]
 
-`search` evaluates SPARQL over the facts Rift holds. The request carries `query` and an
+`search` evaluates SPARQL 1.2 over the facts Rift holds. The request carries `query` and an
 optional `language`, whose default is `sparql`:
 
 <ReadExample name="select-symbols" />
@@ -59,8 +59,8 @@ available. An explicit `PREFIX` declaration can name another namespace.
 
 `SELECT` returns typed bindings, `ASK` returns a boolean, and `CONSTRUCT` and `DESCRIBE`
 return triples. The selected variables are the answer's columns. An unbound variable is
-absent from its row. An IRI, blank node, literal with a datatype, and literal with a language
-remain distinct terms.
+absent from its row. An IRI, blank node, literal with a datatype, literal with a language, and
+RDF triple term remain distinct terms.
 
 The example project has no declaration named `load_configs`.
 
@@ -140,7 +140,8 @@ SELECT ?package WHERE {
 
 ### Edge provider
 
-Read answers merge edges with the same source, exact kind, target, and physical occurrence.
+Read answers merge edges with the same source, exact kind, target, physical occurrence, and
+selected target revision.
 They omit the [analyses that produced each edge](/docs/developer/protocol/core#edge-provider)
 by default. The edge's `derivation` records how it was established, and optional `producer`
 names an external producer.
@@ -172,6 +173,19 @@ scope remain separate rows. Its enclosing declaration, when available, is a sepa
 <ReadExample name="calls" />
 
 <ReadExample name="transitive-references" />
+
+Use a SPARQL 1.2 annotation to read exact target evidence on a call. This query returns
+calls whose target has multiple facets and whose resolver picked a specific facet.
+
+```sparql
+SELECT ?caller ?target ?unit ?start ?end {
+  ?caller :calls ?target {| :targetFacet [ :unit ?unit ; :start ?start ; :end ?end ] |} .
+}
+```
+
+`:occurrence` names the physical source range of the use. `:targetRevision` names the
+selected package or runtime release when the query's facts contain distinct releases for the
+target namespace. An RDF 1.2 reifier links to its triple term through `rdf:reifies`.
 
 Property paths express fixed depth, alternatives, and closure. SPARQL owns path and
 binding semantics. A fixed two-step path can reach a symbol also reachable in one step.

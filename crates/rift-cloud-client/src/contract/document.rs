@@ -817,6 +817,10 @@ fn facets() -> Value {
                                             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
                                             "kind": "struct",
                                             "revision": "rift://revision/cargo/itoa@1.0.18",
+                                            "target_facet": {
+                                                "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+                                                "range": { "start": 2357, "end": 2427 }
+                                            },
                                             "origin": {"kind":"registry","endpoint":"crates.io"},
                                             "outcome": "found",
                                         },

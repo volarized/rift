@@ -182,6 +182,11 @@ impl PackageAnalyzer {
                 continue;
             }
             report.edges.push(StoredEdge {
+                target_facet: Some(SourceUnitSpan {
+                    unit: to.declaration.unit.clone(),
+                    range: to.declaration.range.clone(),
+                }),
+                target_revision: Some(publication.revision.clone()),
                 from: from.declaration.symbol.clone(),
                 kind: ExactKind("call".to_owned()),
                 kinds: vec![EdgeKind::Calls],
@@ -442,6 +447,15 @@ pub fn combine(left: Counter, right: Counter) -> Counter {
         assert!(edge.from.as_str().ends_with("#combine"));
         assert!(edge.to.as_str().ends_with("#Counter/add"));
         assert_eq!(edge.provider, EdgeProvider::Lsp);
+        let target = publication
+            .declarations
+            .iter()
+            .find(|facet| facet.symbol == edge.to)
+            .expect("exact implementation");
+        let facet = edge.target_facet.as_ref().expect("target facet");
+        assert_eq!(facet.unit, target.unit);
+        assert_eq!(facet.range, target.range);
+        assert_eq!(edge.target_revision.as_ref(), Some(&publication.revision));
         assert_eq!(edge.kinds, [EdgeKind::Calls]);
         assert_eq!(
             edge.occurrence.as_ref().expect("authored occurrence").range,

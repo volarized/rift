@@ -511,6 +511,7 @@ fn validate_group(
             }
         };
         if !matches
+            || !occurrence.has_valid_target_evidence()
             || occurrence.source.range.start > occurrence.source.range.end
             || occurrence.source.range.end > 9_007_199_254_740_991
             || (!selection.kinds.is_empty() && !selection.kinds.contains(&occurrence.kind))
@@ -540,6 +541,7 @@ fn validate_group(
             rift_protocol::read::TraversalDirection::Out => &edge.from == seed,
         };
         if !matches
+            || !edge.has_valid_target_evidence()
             || edge.kinds.is_empty()
             || (!selection.kinds.is_empty()
                 && !edge.kinds.iter().any(|kind| selection.kinds.contains(kind)))

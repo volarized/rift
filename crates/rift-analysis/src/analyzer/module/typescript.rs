@@ -501,6 +501,7 @@ fn export_bindings(
             target: target.1.clone(),
             target_path: file.path.as_str().to_owned(),
             target_qualified_name: target.0.qualified_name.clone(),
+            target_range: Some(target.0.item_range),
             name,
             qualified_name,
         });

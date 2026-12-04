@@ -223,22 +223,9 @@ pub fn accept_producer_facts(
     edges.sort_by(StoredEdge::stored_order);
     publication.edges = merge_edges(std::mem::take(&mut publication.edges), edges);
     publication.occurrences.extend(occurrences);
-    publication.occurrences.sort_by(|left, right| {
-        (
-            &left.unit,
-            left.range.start,
-            left.range.end,
-            &left.symbol,
-            &left.producer,
-        )
-            .cmp(&(
-                &right.unit,
-                right.range.start,
-                right.range.end,
-                &right.symbol,
-                &right.producer,
-            ))
-    });
+    publication
+        .occurrences
+        .sort_by(PackageOccurrence::stored_order);
     publication.coverage[coverage]
         .facts
         .extend(kinds.into_iter().map(|kind| FactCoverage {
@@ -325,6 +312,8 @@ fn resolve_edge(
         (None, None) => return Err(invalid("edges.from", "missing")),
     };
     Ok(StoredEdge {
+        target_facet: None,
+        target_revision: None,
         from,
         kind,
         kinds,
@@ -351,6 +340,8 @@ fn resolve_occurrence(
     let span = SourceUnitSpan { unit, range };
     syntax_elements.syntax_element_at(&span.unit, byte_range(&span), SyntaxMatch::Enclosing)?;
     Ok(PackageOccurrence {
+        target_facet: None,
+        target_revision: None,
         symbol,
         unit: span.unit,
         range: span.range,

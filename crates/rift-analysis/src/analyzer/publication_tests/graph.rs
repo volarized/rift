@@ -2865,7 +2865,7 @@ impl GraphFixture {
 
     fn publication(
         &self,
-        semantics: &WorkspaceSemantics,
+        semantics: &mut WorkspaceSemantics,
         limits: ExactPackageLimits,
     ) -> Result<PackagePublication, RiftError> {
         let sources = self
@@ -2899,14 +2899,14 @@ fn artifact_name_bytes_and_public_name_characters_keep_distinct_bounds() {
         ("n".repeat(8192), false),
     ] {
         assert!(rift_core::is_portable_name(&name));
-        let semantics = GraphFixture::graph_with_contributions(vec![
+        let mut semantics = GraphFixture::graph_with_contributions(vec![
             fixture
                 .named_contribution(&name, Vec::new(), true)
                 .expect("provider name within byte bound"),
             fixture.contribution("finish", Vec::new()),
         ]);
         let publication = fixture
-            .publication(&semantics, ExactPackageLimits::new(1, 1024))
+            .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
             .expect("full artifact name retained");
         let object = publication
             .objects
@@ -2956,14 +2956,14 @@ fn source_less_wide_objects_roundtrip_all_facts_and_edge_occurrences() {
         } else {
             Vec::new()
         };
-        let semantics = GraphFixture::graph_with_contributions(vec![
+        let mut semantics = GraphFixture::graph_with_contributions(vec![
             fixture
                 .named_contribution(&name, edges, established)
                 .expect("full source-less facts"),
             fixture.contribution("finish", Vec::new()),
         ]);
         let publication = fixture
-            .publication(&semantics, ExactPackageLimits::new(1, 1024))
+            .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
             .expect("source-less artifact projection");
         let object = publication
             .objects
@@ -3101,9 +3101,9 @@ fn source_less_objects_keep_logical_runtime_origin() {
         rift_core::SourceKind::Authored,
     )
     .expect("runtime origin");
-    let semantics = fixture.graph(Vec::new());
+    let mut semantics = fixture.graph(Vec::new());
     let publication = fixture
-        .publication(&semantics, ExactPackageLimits::new(1, 1024))
+        .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
         .expect("source-less object projection");
     assert_eq!(publication.objects.len(), 2);
     assert!(publication.declarations.is_empty());
@@ -3164,9 +3164,9 @@ fn foreign_logical_owner_cannot_receive_publication_origin() {
     let fixture = GraphFixture::new();
     let mut foreign = GraphFixture::new();
     foreign.namespace = SymbolNamespace::Local;
-    let local = foreign.graph(Vec::new());
+    let mut local = foreign.graph(Vec::new());
     let publication = fixture
-        .publication(&local, ExactPackageLimits::new(1, 1024))
+        .publication(&mut local, ExactPackageLimits::new(1, 1024))
         .expect("unresolved foreign owner retained");
     assert_foreign_facts_retained(&publication);
     assert_eq!(local.graph().records().len(), 2);
@@ -3177,9 +3177,9 @@ fn foreign_logical_owner_cannot_receive_publication_origin() {
         .expect("canonical foreign registry");
     foreign.origin = fixture::origin(&other_package);
     assert_eq!(foreign.identity("start"), fixture.identity("start"));
-    let private = foreign.graph(Vec::new());
+    let mut private = foreign.graph(Vec::new());
     let publication = fixture
-        .publication(&private, ExactPackageLimits::new(1, 1024))
+        .publication(&mut private, ExactPackageLimits::new(1, 1024))
         .expect("unresolved foreign registry retained");
     assert_foreign_facts_retained(&publication);
     assert_eq!(private.graph().records().len(), 2);
@@ -3257,13 +3257,13 @@ fn portable_edges_keep_two_original_call_sites_without_syntax_elements() {
     let fixture = GraphFixture::new();
     let first = SOURCE.find("finish();").expect("first call");
     let second = SOURCE.rfind("finish();").expect("second call");
-    let semantics = fixture.graph(vec![
+    let mut semantics = fixture.graph(vec![
         fixture.edge(fixture.occurrence(first, first + "finish()".len())),
         fixture.edge(fixture.occurrence(second, second + "finish()".len())),
     ]);
     let publication = fixture
         .publication(
-            &semantics,
+            &mut semantics,
             ExactPackageLimits::new(1, 1024)
                 .with_retained_source_bytes(8, 1024)
                 .expect("bounded retained excerpts"),
@@ -3307,12 +3307,12 @@ fn portable_edges_keep_two_original_call_sites_without_syntax_elements() {
 #[test]
 fn absent_derivation_keeps_graph_fact_without_portable_edge() {
     let fixture = GraphFixture::new();
-    let semantics = fixture.graph(vec![ContributionEdge::new(
+    let mut semantics = fixture.graph(vec![ContributionEdge::new(
         rift_core::EdgeKind::Reference,
         fixture.reference("finish"),
     )]);
     let publication = fixture
-        .publication(&semantics, ExactPackageLimits::new(1, 1024))
+        .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
         .expect("unresolved edge projection");
     assert_eq!(semantics.graph().edges().len(), 1);
     assert!(publication.edges.is_empty());
@@ -3328,10 +3328,10 @@ fn absent_derivation_keeps_graph_fact_without_portable_edge() {
 fn invalid_occurrence_refuses_original_byte_range_and_unknown_unit() {
     let fixture = GraphFixture::new();
     for (start, end) in [(0, SOURCE.len() + 1), (4, 5)] {
-        let semantics = fixture.graph(vec![fixture.edge(fixture.occurrence(start, end))]);
+        let mut semantics = fixture.graph(vec![fixture.edge(fixture.occurrence(start, end))]);
         assert!(
             fixture
-                .publication(&semantics, ExactPackageLimits::new(1, 1024))
+                .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
                 .is_err()
         );
         assert_eq!(semantics.graph().edges().len(), 1);
@@ -3340,9 +3340,9 @@ fn invalid_occurrence_refuses_original_byte_range_and_unknown_unit() {
         .expect("canonical unit outside selected inventory");
     let occurrence =
         DeclarationBinding::new(unit, SourceRange::new(0, 1).expect("nonempty source range"));
-    let semantics = fixture.graph(vec![fixture.edge(occurrence)]);
+    let mut semantics = fixture.graph(vec![fixture.edge(occurrence)]);
     let publication = fixture
-        .publication(&semantics, ExactPackageLimits::new(1, 1024))
+        .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
         .expect("unavailable occurrence projection");
     assert!(publication.edges.is_empty());
     assert!(
@@ -3358,13 +3358,13 @@ fn invalid_occurrence_refuses_original_byte_range_and_unknown_unit() {
 #[test]
 fn edge_bound_keeps_captured_graph_immutable() {
     let fixture = GraphFixture::new();
-    let semantics = fixture.graph(vec![
+    let mut semantics = fixture.graph(vec![
         fixture.edge(fixture.occurrence(0, 1)),
         fixture.edge(fixture.occurrence(1, 2)),
     ]);
     let publication = fixture
         .publication(
-            &semantics,
+            &mut semantics,
             ExactPackageLimits::new(1, 1024)
                 .with_edges(1)
                 .expect("portable edge bound"),

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rift_error::{RiftError, errors};
 
 use super::{PackageCoverage, PackageOccurrence, PackagePublication, PackageSourceUnit};
+use crate::edge_projection::valid_target_evidence;
 use crate::producer::{FactKind, FactProducer};
 use crate::read::Language;
 
@@ -19,7 +20,9 @@ enum FactViolation {
     Unit,
     /// An occurrence's range falls outside its unit's source.
     Range,
-    /// Occurrences are not in strict unit, range, symbol, and producer order.
+    /// Exact target coordinates are invalid for their target symbol.
+    Target,
+    /// Occurrences are not in strict stored order.
     Order,
 }
 
@@ -30,6 +33,7 @@ impl FactViolation {
             Self::Uncovered => "uncovered",
             Self::Unit => "unit",
             Self::Range => "range",
+            Self::Target => "target",
             Self::Order => "order",
         }
     }
@@ -63,6 +67,13 @@ impl PackagePublication {
             if !covered(&language, FactKind::Edges, edge.producer.as_ref()) {
                 return Err(FactViolation::Uncovered.error("edges"));
             }
+            if !valid_target_evidence(
+                &edge.to,
+                edge.target_facet.as_ref(),
+                edge.target_revision.as_ref(),
+            ) {
+                return Err(FactViolation::Target.error("edges.target"));
+            }
         }
         let units = self
             .units
@@ -70,7 +81,7 @@ impl PackagePublication {
             .map(|unit| (&unit.unit, unit))
             .collect::<BTreeMap<_, _>>();
         for pair in self.occurrences.windows(2) {
-            if occurrence_key(&pair[0]) >= occurrence_key(&pair[1]) {
+            if !pair[0].stored_order(&pair[1]).is_lt() {
                 return Err(FactViolation::Order.error("occurrences"));
             }
         }
@@ -80,6 +91,13 @@ impl PackagePublication {
                 .ok_or_else(|| FactViolation::Unit.error("occurrences.unit"))?;
             if !range_inside(unit, occurrence) {
                 return Err(FactViolation::Range.error("occurrences.range"));
+            }
+            if !valid_target_evidence(
+                &occurrence.symbol,
+                occurrence.target_facet.as_ref(),
+                occurrence.target_revision.as_ref(),
+            ) {
+                return Err(FactViolation::Target.error("occurrences.target"));
             }
             if !covered(
                 &unit.language,
@@ -105,14 +123,27 @@ fn validate_coverage(coverage: &[PackageCoverage]) -> Result<(), RiftError> {
     Ok(())
 }
 
-fn occurrence_key(occurrence: &PackageOccurrence) -> (&str, u64, u64, &str, Option<&FactProducer>) {
-    (
-        occurrence.unit.0.as_str(),
-        occurrence.range.start,
-        occurrence.range.end,
-        occurrence.symbol.as_str(),
-        occurrence.producer.as_ref(),
-    )
+impl PackageOccurrence {
+    /// Orders occurrences by their source position, symbol, producer and selected target.
+    #[must_use]
+    pub fn stored_order(&self, other: &Self) -> std::cmp::Ordering {
+        (
+            &self.unit,
+            &self.range,
+            &self.symbol,
+            &self.producer,
+            &self.target_revision,
+            &self.target_facet,
+        )
+            .cmp(&(
+                &other.unit,
+                &other.range,
+                &other.symbol,
+                &other.producer,
+                &other.target_revision,
+                &other.target_facet,
+            ))
+    }
 }
 
 /// Whether the occurrence's range is ordered and inside its unit. A unit whose retained
