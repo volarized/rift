@@ -68,28 +68,21 @@ const WARM_READY_MAX: Duration = Duration::from_mins(1);
 /// Wait between two readings of the tier's state.
 const READINESS_POLL: Duration = Duration::from_millis(250);
 
-/// One served workspace and the task serving it.
-type Served = (
-    tempfile::TempDir,
-    RunningService<RoleClient, ()>,
-    tokio::task::JoinHandle<()>,
-);
+/// The prefix of the server's model preparation refusal.
+const VECTOR_PREPARATION_REFUSED: &str = "the vector ranking could not be prepared";
 
-/// Serves one workspace carrying no `rift.toml`, so every shipped default
-/// applies and the vector ranking acquires its model.
-async fn served_default_workspace(files: &[(&str, &str)]) -> TestResult<Served> {
-    served_configured_workspace(files, None).await
-}
-
-/// Serves one workspace, optionally under `configuration`.
+/// Serves one workspace and checks readiness with its server logs.
 ///
 /// The `None` spelling leaves the shipped defaults in place, which is the whole
 /// point of this suite; the `Some` spelling is how the control below turns the
 /// vector ranking off over the very same files.
-async fn served_configured_workspace(
+async fn ready_workspace(
     files: &[(&str, &str)],
     configuration: Option<&str>,
-) -> TestResult<Served> {
+    budget: Duration,
+) -> TestResult<(Value, Duration)> {
+    let mut diagnostics =
+        ReadDiagnostics::capture_with("rift_mcp::output::warnings=warn,rift_mcp::server=warn")?;
     let directory = tempfile::tempdir()?;
     for (name, source) in files {
         fs::write(directory.path().join(name), source)?;
@@ -107,7 +100,13 @@ async fn served_configured_workspace(
         service.waiting().await.expect("server must stop cleanly");
     });
     let client = ().serve(client_transport).await?;
-    Ok((directory, client, server_task))
+    let answer = ready_answer(&client, PARAPHRASE, budget, &mut diagnostics).await;
+    let cancelled = client.cancel().await;
+    let stopped = server_task.await;
+    let answer = answer?;
+    cancelled?;
+    stopped?;
+    Ok(answer)
 }
 
 /// The fixture both tests serve.
@@ -142,12 +141,7 @@ fn tier_is_waiting(answer: &Value, warnings: &[Value]) -> bool {
 fn is_preparation_warning(warning: &Value) -> bool {
     matches!(
         warning["code"].as_str(),
-        Some(
-            "local_index_preparing"
-                | "lexical_ranking_unavailable"
-                | "vector_index_preparing"
-                | "vector_ranking_unavailable"
-        )
+        Some("local_index_preparing" | "lexical_ranking_unavailable" | "vector_index_preparing")
     )
 }
 
@@ -161,16 +155,32 @@ async fn ready_answer(
     client: &RunningService<RoleClient, ()>,
     query: &str,
     budget: Duration,
+    diagnostics: &mut ReadDiagnostics,
 ) -> TestResult<(Value, Duration)> {
     let started = Instant::now();
     let attempts_max = budget.as_millis() / READINESS_POLL.as_millis();
-    let mut diagnostics = ReadDiagnostics::capture()?;
     let mut last = Value::Null;
     let mut last_warnings = Vec::new();
     for _attempt in 0..attempts_max {
         let answer = search(client, query).await?;
         assert!(answer.get("warnings").is_none(), "{answer:#}");
-        let warnings = diagnostics.take()?;
+        let mut load_refusal = None;
+        let warnings = diagnostics.take_observing(|record| {
+            if record.operation() == "search.prepare"
+                && record.message().starts_with(VECTOR_PREPARATION_REFUSED)
+            {
+                load_refusal = Some(record.fields().to_owned());
+            }
+        })?;
+        if let Some(fields) = load_refusal {
+            return Err(format!("{VECTOR_PREPARATION_REFUSED}. Server log {fields}").into());
+        }
+        if let Some(warning) = warnings
+            .iter()
+            .find(|warning| warning["code"] == "vector_ranking_unavailable")
+        {
+            return Err(format!("{VECTOR_PREPARATION_REFUSED}. Server warning {warning}").into());
+        }
         if !tier_is_waiting(&answer, &warnings) {
             return Ok((answer, started.elapsed()));
         }
@@ -240,14 +250,12 @@ fn test_tier_is_waiting_for_a_pending_lexical_commit() {
 }
 
 #[test]
-fn test_tier_is_waiting_preserves_vector_preparation_and_unavailable() {
-    for code in ["vector_index_preparing", "vector_ranking_unavailable"] {
-        let answer = json!({"results": []});
-        assert!(
-            tier_is_waiting(&answer, &[json!({"code": code})]),
-            "vector ranking remains: {answer:#}"
-        );
-    }
+fn test_tier_is_waiting_for_vector_preparation() {
+    let answer = json!({"results": []});
+    assert!(
+        tier_is_waiting(&answer, &[json!({"code": "vector_index_preparing"})]),
+        "vector preparation remains: {answer:#}"
+    );
 }
 
 #[test]
@@ -265,6 +273,26 @@ fn test_tier_is_waiting_accepts_completed_answers_without_vector_warnings() {
 }
 
 #[tokio::test]
+async fn a_vector_model_refusal_reports_the_missing_file() -> TestResult {
+    const LOCAL_REFUSAL_MAX: Duration = Duration::from_secs(5);
+    let configuration = concat!(
+        "[dependencies]\nresolution = \"static\"\n",
+        "[search.vector.embedding]\nkind = \"directory\"\nmodel = \"weights\"\n",
+    );
+    let error = ready_workspace(&workspace(), Some(configuration), LOCAL_REFUSAL_MAX)
+        .await
+        .expect_err("the local model directory holds no model files");
+    let detail = error.to_string();
+    assert!(detail.starts_with(VECTOR_PREPARATION_REFUSED), "{detail}");
+    assert!(
+        detail.contains("model directory is missing file"),
+        "{detail}"
+    );
+    assert!(detail.contains("config.json"), "{detail}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_paraphrase_reaches_code_it_shares_no_word_with() -> TestResult {
     if !search_live() {
         return Ok(());
@@ -274,26 +302,18 @@ async fn a_paraphrase_reaches_code_it_shares_no_word_with() -> TestResult {
     // Local preparation and the lexical commit must finish before the disabled-vector
     // control can prove that the same files do not answer the paraphrase through lexical
     // ranking.
-    let (_off_directory, off, off_task) =
-        served_configured_workspace(&workspace(), Some(VECTOR_DISABLED)).await?;
-    let (lexical_only, _) = ready_answer(&off, PARAPHRASE, WARM_READY_MAX).await?;
+    let (lexical_only, _) =
+        ready_workspace(&workspace(), Some(VECTOR_DISABLED), WARM_READY_MAX).await?;
     assert!(
         !reaches(&lexical_only, "lib.rs"),
         "a paraphrase must not reach the declaration lexically: {lexical_only:#}"
     );
-    off.cancel().await?;
-    off_task.await?;
-
-    let (_directory, client, server_task) = served_default_workspace(&workspace()).await?;
-    let (answer, elapsed) = ready_answer(&client, PARAPHRASE, COLD_READY_MAX).await?;
+    let (answer, elapsed) = ready_workspace(&workspace(), None, COLD_READY_MAX).await?;
     assert!(
         reaches(&answer, "lib.rs"),
         "the prepared vector ranking must reach the declaration the paraphrase describes \
          after {elapsed:?}: {answer:#}"
     );
-
-    client.cancel().await?;
-    server_task.await?;
     Ok(())
 }
 
@@ -304,15 +324,11 @@ async fn a_second_server_loads_the_cached_weights_instead_of_fetching_them() -> 
     }
     // The first server leaves the revision in the shared cache, whatever the
     // machine already held.
-    let (_first_directory, first, first_task) = served_default_workspace(&workspace()).await?;
-    ready_answer(&first, PARAPHRASE, COLD_READY_MAX).await?;
-    first.cancel().await?;
-    first_task.await?;
+    ready_workspace(&workspace(), None, COLD_READY_MAX).await?;
 
     // A cached revision short-circuits before any request, so the second server
     // reaches the same state inside a budget no download fits in.
-    let (_second_directory, second, second_task) = served_default_workspace(&workspace()).await?;
-    let (answer, elapsed) = ready_answer(&second, PARAPHRASE, WARM_READY_MAX).await?;
+    let (answer, elapsed) = ready_workspace(&workspace(), None, WARM_READY_MAX).await?;
     assert!(
         reaches(&answer, "lib.rs"),
         "the second server must rank through the cached weights: {answer:#}"
@@ -321,8 +337,5 @@ async fn a_second_server_loads_the_cached_weights_instead_of_fetching_them() -> 
         elapsed < WARM_READY_MAX,
         "a cached acquisition must not spend a download's time: {elapsed:?}"
     );
-
-    second.cancel().await?;
-    second_task.await?;
     Ok(())
 }
