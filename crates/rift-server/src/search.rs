@@ -1864,7 +1864,7 @@ pub(crate) fn order_hits(results: &mut [SearchHit], order: ResultOrder) {
     results.sort_by(|left, right| hit_ordering(left, right, order));
 }
 
-fn hit_ordering(left: &SearchHit, right: &SearchHit, order: ResultOrder) -> Ordering {
+pub(crate) fn hit_ordering(left: &SearchHit, right: &SearchHit, order: ResultOrder) -> Ordering {
     match order {
         ResultOrder::Relevance => right
             .score
