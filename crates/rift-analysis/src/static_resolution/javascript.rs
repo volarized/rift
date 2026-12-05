@@ -900,16 +900,21 @@ impl<'source> Index<'source> {
     /// is written with resolves, in the member's own file, to a callable declaration. The
     /// call targets the member itself.
     fn javascript_shorthand_callable(&self, target: Target<'source>, work: &mut Work) -> bool {
+        self.javascript_shorthand_target(target, work).is_some()
+    }
+
+    pub(super) fn javascript_shorthand_target(
+        &self,
+        target: Target<'source>,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
         if target.symbol.syntax_element_kind != Some("shorthand_property_identifier") {
-            return false;
+            return None;
         }
-        let Some((file, name)) = self
+        let (file, name) = self
             .files
             .get(target.file.path.as_str())
-            .zip(target.symbol.name_range)
-        else {
-            return false;
-        };
+            .zip(target.symbol.name_range)?;
         work.javascript_lookup(|work| {
             let binding = js_binding(
                 file,
@@ -919,15 +924,9 @@ impl<'source> Index<'source> {
                 rift_core::ReferenceRole::Call,
                 work,
             )?;
-            let value = self.javascript_binding_target(
-                file,
-                binding,
-                rift_core::ReferenceRole::Call,
-                work,
-            )?;
-            value.callable().map(|_| ())
+            self.javascript_binding_target(file, binding, rift_core::ReferenceRole::Call, work)?
+                .callable()
         })
-        .is_some()
     }
 
     /// The immutable local function named by a direct property of an object literal that no
@@ -944,6 +943,19 @@ impl<'source> Index<'source> {
             || !(javascript_final_pair(file, member, object, work)
                 || file.exported_pair_is_settled(member, work))
         {
+            return None;
+        }
+        self.javascript_local_pair_callable(file, member, work)
+    }
+
+    /// The callable named by the value of an independently checked literal pair.
+    pub(super) fn javascript_local_pair_callable(
+        &self,
+        file: &File<'source>,
+        member: Target<'source>,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        if member.symbol.syntax_element_kind != Some("pair") {
             return None;
         }
         let value = member.symbol.body_range?;
