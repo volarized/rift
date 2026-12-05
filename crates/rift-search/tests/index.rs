@@ -297,6 +297,14 @@ async fn opened(root: &Path, limits: SearchIndexLimits) -> Fallible<SearchIndex>
     Ok(SearchIndex::open(root, limits).await?)
 }
 
+/// Stops the index before the next test index opens the same files.
+/// Dropping alone can leave a final SQLite checkpoint running on the worker.
+async fn stop_before_reopen(index: SearchIndex) -> Result<(), RiftError> {
+    index
+        .shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+}
+
 /// One index with its encoder loaded from the workspace's own model.
 async fn prepared(root: &Path, limits: SearchIndexLimits) -> Fallible<SearchIndex> {
     let index = opened(root, limits).await?;
@@ -636,7 +644,7 @@ async fn a_fresh_path_starts_preparing_and_reopening_reads_what_was_left() -> Te
     assert_eq!(index.tree_revision().await?, None, "nothing has been built");
     let fixture = two()?;
     whole_pass(&index, fixture.documents(), &fixture.described(), REVISION).await?;
-    drop(index);
+    stop_before_reopen(index).await?;
 
     let reopened = opened(root.path(), limits()).await?;
     assert_eq!(reopened.tree_revision().await?, Some(REVISION.to_owned()));
@@ -1526,7 +1534,7 @@ async fn vectors_with_no_document_to_rank_them_as_leave_the_full_text_ranking_al
     let index = prepared(root.path(), limits()).await?;
     let fixture = two()?;
     whole_pass(&index, fixture.documents(), &fixture.described(), REVISION).await?;
-    drop(index);
+    stop_before_reopen(index).await?;
 
     let reopened = prepared(root.path(), limits()).await?;
     assert_eq!(
@@ -1554,7 +1562,7 @@ async fn a_model_change_drops_the_vectors_the_previous_model_wrote() -> TestResu
     let fixture = two()?;
     whole_pass(&index, fixture.documents(), &fixture.described(), REVISION).await?;
     assert_eq!(stored(root.path(), "model").await?.len(), 2);
-    drop(index);
+    stop_before_reopen(index).await?;
 
     let changed = opened(root.path(), limits()).await?;
     changed
