@@ -10,6 +10,7 @@ use super::super::{
     ExternalOccurrence, File, Index, StaticOccurrence, StaticResolution, Target, Work,
 };
 use super::{EdgePythonModules, ModuleName, Scope, ScopeLookup};
+use crate::analyzer::module::python::is_scoped_alias;
 
 /// What one read or written name names.
 #[derive(Clone)]
@@ -59,6 +60,7 @@ enum SupplementalLocalBinding {
     Loop,
     AssignmentExpression,
     LambdaParameter,
+    ScopedAlias,
 }
 
 impl<'source> Index<'source> {
@@ -74,6 +76,7 @@ impl<'source> Index<'source> {
         for &(read, name) in file.facts.python_local_reads() {
             if file.python_loop_bindings.contains_key(&name)
                 || file.python_lambda_parameters.contains_key(&name)
+                || file.python_scoped_aliases.contains_key(&name)
                 || file
                     .python_assignment_expression_bindings
                     .contains_key(&name)
@@ -187,6 +190,7 @@ impl<'source> Index<'source> {
             for &(read, name) in file.facts.python_local_reads() {
                 if file.python_loop_bindings.contains_key(&name)
                     || file.python_lambda_parameters.contains_key(&name)
+                    || file.python_scoped_aliases.contains_key(&name)
                     || file
                         .python_assignment_expression_bindings
                         .contains_key(&name)
@@ -341,6 +345,7 @@ impl<'source> Index<'source> {
                     &file.python_assignment_expression_bindings
                 }
                 SupplementalLocalBinding::LambdaParameter => &file.python_lambda_parameters,
+                SupplementalLocalBinding::ScopedAlias => &file.python_scoped_aliases,
             };
             if bindings.is_empty() {
                 continue;
@@ -368,6 +373,21 @@ impl<'source> Index<'source> {
                 }
             }
         }
+    }
+
+    /// Resolves local Reads of an already admitted context or exception alias.
+    pub(in crate::static_resolution) fn resolve_python_scoped_alias_reads(
+        &self,
+        work: &mut Work,
+        result: &mut StaticResolution,
+    ) {
+        let start = result.occurrences.len();
+        self.resolve_python_supplemental_local_reads(
+            SupplementalLocalBinding::ScopedAlias,
+            work,
+            result,
+        );
+        result.python_scoped_alias_start = (result.occurrences.len() > start).then_some(start);
     }
 
     fn record_python_local_read(
@@ -913,7 +933,8 @@ impl<'source> File<'source> {
         } else {
             (target.symbol.kind == "variable"
                 || target.symbol.is_python_loop_binding()
-                || target.symbol.is_python_assignment_expression_binding())
+                || target.symbol.is_python_assignment_expression_binding()
+                || is_scoped_alias(target.symbol))
                 && body.encloses(item)
         };
         if !in_scope

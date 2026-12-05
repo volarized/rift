@@ -645,6 +645,191 @@ fn package_python_assignment_expression_targets_preserve_existing_owners() {
 }
 
 #[test]
+fn package_python_context_and_handler_aliases_keep_authored_body_reads() {
+    const SOURCE: &str = concat!(
+        "def item(): return 0\n",
+        "def error(): return 0\n",
+        "def selected(manager):\n",
+        "    with manager() as item:\n",
+        "        return item\n",
+        "def paired(manager):\n",
+        "    with manager() as (first, second):\n",
+        "        return first, second\n",
+        "async def contextual(manager):\n",
+        "    async with manager() as item:\n",
+        "        return item\n",
+        "def handled(call):\n",
+        "    try:\n",
+        "        call()\n",
+        "    except ValueError as error:\n",
+        "        saved = error\n",
+        "    return error\n",
+        "def outer():\n",
+        "    return item, error\n",
+    );
+    let result = publication(&[("click.py", SOURCE)], None, &["click"]);
+    let id = |suffix: &str| format!("rift://symbol/pypi/click/~/python/click#{suffix}");
+    for (owner, name, declared, read) in [
+        ("selected", "item", "as item:", "return item"),
+        ("paired", "first", "as (first,", "return first,"),
+        ("paired", "second", "first, second)", "return first, second"),
+        ("contextual", "item", "as item:", "return item"),
+        ("handled", "error", "as error:", "saved = error"),
+    ] {
+        let authored = SOURCE
+            .find(&format!("def {owner}("))
+            .expect("authored function");
+        let offset = |context: &str| {
+            u64::try_from(
+                authored
+                    + SOURCE[authored..].find(context).expect("authored site")
+                    + context.find(name).expect("authored name"),
+            )
+            .expect("byte offset")
+        };
+        let declaration_start = offset(declared);
+        let read_start = offset(read);
+        let length = u64::try_from(name.len()).expect("name length");
+        let identity = id(&format!("{owner}/{name}"));
+        let declaration = result
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str() == identity)
+            .unwrap_or_else(|| panic!("missing authored declaration {identity}"));
+        assert_eq!(declaration.source, name);
+        assert_eq!(declaration.range.start, declaration_start);
+        assert_eq!(declaration.range.end, declaration_start + length);
+        let reads = result
+            .edges
+            .iter()
+            .filter(|edge| edge.kinds == [EdgeKind::Reads] && edge.to == declaration.symbol)
+            .collect::<Vec<_>>();
+        let [edge] = reads.as_slice() else {
+            panic!("one body read of {identity}: {reads:?}")
+        };
+        assert_eq!(edge.from.as_str(), id(owner));
+        let occurrence = edge.occurrence.as_ref().expect("written body read");
+        assert_eq!(occurrence.unit, declaration.unit);
+        assert_eq!(occurrence.range.start, read_start);
+        assert_eq!(occurrence.range.end, read_start + length);
+        let target = edge.target_facet.as_ref().expect("authored alias target");
+        assert_eq!(target.unit, declaration.unit);
+        assert_eq!(target.range, declaration.range);
+    }
+    for name in ["item", "error"] {
+        let reads = result
+            .edges
+            .iter()
+            .filter(|edge| edge.kinds == [EdgeKind::Reads] && edge.to.as_str() == id(name))
+            .collect::<Vec<_>>();
+        let [edge] = reads.as_slice() else {
+            panic!("one outer read of {name}: {reads:?}")
+        };
+        assert_eq!(edge.from.as_str(), id("outer"));
+    }
+}
+
+#[test]
+fn package_python_context_aliases_use_remaining_publication_capacity() {
+    const SOURCE: &str = concat!(
+        "def manager(): return None\n",
+        "def observed():\n",
+        "    with manager() as item:\n",
+        "        return item\n",
+        "def extra():\n",
+        "    with manager() as item:\n",
+        "        return item\n",
+        "def later():\n",
+        "    if (retained := 1): return retained\n",
+    );
+    let files = [("click.py", SOURCE)];
+    let complete = publication(&files, None, &["click"]);
+    let alias = |symbol: &rift_protocol::identity::SymbolFqdn| {
+        ["#observed/item", "#extra/item"]
+            .iter()
+            .any(|suffix| symbol.as_str().ends_with(suffix))
+    };
+    let incumbent_declarations = complete
+        .declarations
+        .iter()
+        .filter(|row| !alias(&row.symbol))
+        .cloned()
+        .collect::<Vec<_>>();
+    let incumbent_edges = complete
+        .edges
+        .iter()
+        .filter(|edge| !alias(&edge.to))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        complete.declarations.len(),
+        incumbent_declarations.len() + 2
+    );
+    assert_eq!(complete.edges.len(), incumbent_edges.len() + 2);
+    let call = incumbent_edges
+        .iter()
+        .find(|edge| {
+            edge.kinds == [EdgeKind::Calls]
+                && edge.from.as_str().ends_with("#observed")
+                && edge.to.as_str().ends_with("#manager")
+        })
+        .expect("manager call to the module function");
+    let site = call.occurrence.as_ref().expect("written manager call");
+    let start = SOURCE.find("with manager()").expect("context clause") + "with ".len();
+    assert_eq!(offset_in(site.range.start), start);
+    assert_eq!(offset_in(site.range.end), start + "manager()".len());
+    assert!(incumbent_edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Reads] && edge.to.as_str().ends_with("#later/retained")
+    }));
+
+    let symbols = u32::try_from(incumbent_declarations.len()).expect("symbol count");
+    let configuration = |symbols| rift_protocol::configuration::PackageConfiguration {
+        symbols,
+        ..rift_protocol::configuration::PackageConfiguration::default()
+    };
+    let limited = publication_with_configuration(&files, None, &["click"], configuration(symbols));
+    assert_eq!(limited.declarations, incumbent_declarations);
+    assert_eq!(limited.edges, incumbent_edges);
+    let partial =
+        publication_with_configuration(&files, None, &["click"], configuration(symbols + 1));
+    assert_eq!(
+        partial
+            .declarations
+            .iter()
+            .filter(|row| !alias(&row.symbol))
+            .cloned()
+            .collect::<Vec<_>>(),
+        incumbent_declarations
+    );
+    assert_eq!(
+        partial
+            .declarations
+            .iter()
+            .filter(|row| alias(&row.symbol))
+            .count(),
+        1
+    );
+    assert_eq!(
+        partial
+            .edges
+            .iter()
+            .filter(|edge| !alias(&edge.to))
+            .cloned()
+            .collect::<Vec<_>>(),
+        incumbent_edges
+    );
+
+    let edge_limited = python_publication_with_limits(
+        &files,
+        None,
+        &["click"],
+        rift_protocol::configuration::PackageConfiguration::default(),
+        Some(incumbent_edges.len()),
+    );
+    assert_eq!(edge_limited.edges, incumbent_edges);
+}
+
+#[test]
 fn package_python_loop_targets_keep_authored_declarations() {
     const SOURCE: &str = concat!(
         "def collect(items):\n",

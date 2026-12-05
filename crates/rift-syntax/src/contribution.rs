@@ -577,7 +577,9 @@ impl PackageBindingSlots {
             &mut self.rust_parameter
         } else if symbol.is_python_loop_binding() {
             &mut self.python_loop_binding
-        } else if symbol.is_python_assignment_expression_binding() {
+        } else if symbol.is_python_assignment_expression_binding()
+            || symbol.kind == crate::python::SCOPED_ALIAS_KIND
+        {
             &mut self.python_assignment_expression_binding
         } else if symbol.is_python_comprehension_binding() {
             &mut self.python_comprehension_binding
@@ -1436,11 +1438,16 @@ impl crate::SyntaxSymbol {
         name: String,
         qualified_name: String,
     ) -> PortableSymbolFacts {
+        let kind = if self.kind == crate::python::SCOPED_ALIAS_KIND {
+            "variable"
+        } else {
+            self.kind
+        };
         let mut facts = PortableSymbolFacts::new(
             language.clone(),
             name,
             qualified_name,
-            ExactKind(self.kind.to_owned()),
+            ExactKind(kind.to_owned()),
         )
         .kinds(self.kinds.clone())
         .with_shared_signatures(Arc::clone(&self.signatures))
