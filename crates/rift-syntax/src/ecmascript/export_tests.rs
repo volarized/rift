@@ -190,6 +190,85 @@ fn typescript_export_forms_keep_type_and_namespace_bindings() {
 }
 
 #[test]
+fn typescript_reexport_names_and_type_only_prefixes_keep_their_written_ranges() {
+    for dialect in [TypeScriptDialect::TypeScript, TypeScriptDialect::Tsx] {
+        let provider = TypeScriptSyntaxProvider::new(dialect);
+        for (text, expected) in [
+            ("export { type } from './index.ts';", &[("type", false)][..]),
+            (
+                "export { typeof } from './index.ts';",
+                &[("typeof", false)][..],
+            ),
+            (
+                "export { type Name } from './index.ts';",
+                &[("Name", true)][..],
+            ),
+            (
+                "export { type, typeof } from './index.ts';",
+                &[("type", false), ("typeof", false)][..],
+            ),
+            (
+                "export { type, /* outside */ typeof /* name */, type Name } from './index.ts';",
+                &[("type", false), ("typeof", false), ("Name", true)][..],
+            ),
+            (
+                "export type { type, typeof } from './index.ts';",
+                &[("type", true), ("typeof", true)][..],
+            ),
+        ] {
+            let document = analyze(&provider, text);
+            let bindings = document.facts().export_bindings().expect("exports");
+            let reexports = document
+                .facts()
+                .static_facts()
+                .expect("static facts")
+                .reexports();
+            assert_eq!(bindings.len(), expected.len(), "{text}");
+            assert_eq!(reexports.len(), expected.len(), "{text}");
+            for ((binding, reexport), &(name, type_only)) in
+                bindings.iter().zip(reexports).zip(expected)
+            {
+                assert_eq!(binding.kind, SyntaxExportKind::Named);
+                assert_eq!(token(text, Some(binding.range)), Some(text));
+                assert_eq!(token(text, binding.local), Some(name));
+                assert_eq!(binding.local, binding.exported);
+                assert_eq!(binding.local, Some(reexport.export));
+                assert_eq!(binding.exported, Some(reexport.name));
+                assert_eq!(token(text, binding.source), Some("'./index.ts'"));
+                assert_eq!(token(text, Some(reexport.module)), Some("./index.ts"));
+                assert_eq!(binding.type_only, type_only, "{text} {name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn typescript_reexport_name_recovery_refuses_incomplete_sources() {
+    let path = rift_core::ProjectPath::new("index.ts").expect("fixture path");
+    let provider = TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript);
+    for text in [
+        "export { type @ } from './index.ts';",
+        "export { type } from;",
+        "export { type };",
+        "export { type, typeof } from './index.ts';\nconst broken = ;",
+    ] {
+        let document = provider
+            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .expect("incomplete source");
+        assert!(document.has_errors(), "{text}");
+        assert!(
+            document
+                .facts()
+                .static_facts()
+                .expect("static facts")
+                .reexports()
+                .is_empty(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn default_exports_keep_named_references_and_anonymous_forms() {
     for (text, local) in [
         ("function run() {}\nexport default run;", "run"),

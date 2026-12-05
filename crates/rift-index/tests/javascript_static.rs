@@ -78,6 +78,53 @@ export function create() { return Result.make(); }
 }
 
 #[test]
+fn test_typescript_reexports_named_type_and_typeof_keep_original_aliases() {
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","exports":{".":"./index.ts","./forward":"./forward.ts"}}"#;
+    const INDEX: &str = "function _type() {}\nfunction _typeof() {}\nexport { _type as type, _typeof as typeof };\n";
+    for (forward, expected) in [
+        (
+            "export { type, typeof } from './index.ts';",
+            &["type", "typeof"][..],
+        ),
+        ("export { type } from './index.ts';", &["type"][..]),
+        ("export { typeof } from './index.ts';", &["typeof"][..]),
+    ] {
+        let (_directory, index) =
+            workspace_with_manifest(&[("index.ts", INDEX), ("forward.ts", forward)], MANIFEST);
+        let aliases = index
+            .edges()
+            .edges()
+            .filter(|edge| edge.kind() == EdgeKind::Aliases)
+            .collect::<Vec<_>>();
+        assert_eq!(aliases.len(), 2 + expected.len(), "{forward}");
+        for name in expected {
+            let from = format!("rift://symbol/local/~/typescript/beacon/forward#{name}");
+            let to = format!("rift://symbol/local/~/typescript/beacon#_{name}");
+            let alias = aliases
+                .iter()
+                .find(|edge| edge.from().as_str() == from)
+                .expect("written reexport alias");
+            assert_eq!(alias.to().as_str(), to, "{forward}");
+            let occurrence = alias.occurrence();
+            assert_eq!(occurrence.unit().key().as_str(), "forward.ts");
+            assert_eq!(occurrence.range().start(), 0);
+            assert_eq!(
+                occurrence.range().end(),
+                u64::try_from(forward.len()).expect("reexport statement bytes")
+            );
+        }
+        for name in ["type", "typeof"] {
+            assert!(has_edge(
+                &index,
+                EdgeKind::Aliases,
+                &format!("/beacon#{name}"),
+                &format!("/beacon#_{name}")
+            ));
+        }
+    }
+}
+
+#[test]
 fn test_typescript_export_overloads_store_one_identity_and_call() {
     let (_directory, index) = workspace_with_manifest(
         &[

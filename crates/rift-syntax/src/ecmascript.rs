@@ -2396,10 +2396,12 @@ pub(crate) fn analyze_included(
     }
     let mut parser = parser_for_ranges(grammar, ranges)?;
     // A host grammar's ranges already select what this parser reads.
-    let parsed = if ranges.is_empty() {
-        recovery::parse(&mut parser, source.text)
-    } else {
+    let parsed = if !ranges.is_empty() {
         parser.parse(source.text, None).map(|tree| (tree, false))
+    } else if language.name == "typescript" {
+        recovery::parse_typescript(&mut parser, source.text, limits)
+    } else {
+        recovery::parse(&mut parser, source.text)
     };
     let (tree, recovered) =
         parsed.ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
@@ -2475,7 +2477,7 @@ pub(crate) fn analyze_included(
         source.path.clone(),
         syntax_elements,
         symbols,
-        // A recovered tree holds no error node; the source still failed to parse whole.
+        // Leaving out a body does not make the original source complete.
         recovered || tree.root_node().has_error(),
     )
     .with_source_witness(source.text)
