@@ -1954,25 +1954,21 @@ mod tests {
         assert!(waiting, "the stop waits while the slot is held");
         drop(holding);
         stop.await;
-        let metrics = recorder.metrics();
         drop(recorder);
         pool.shutdown().await;
 
-        let count = |name: &str, labels: &[(&str, &str)]| match metrics
-            .find(name, labels)
-            .map(rift_tracing::MetricSeries::value)
-        {
-            Some(rift_tracing::SeriesValue::Buckets { count, .. }) => *count,
-            _ => 0,
-        };
-        let slot_lock = [("lock.name", ENGINE_SLOT_LOCK), ("lock.mode", "exclusive")];
-        assert_eq!(
-            count("lock.wait.duration", &slot_lock),
-            2,
-            "two acquisitions"
-        );
-        assert_eq!(count("lock.held.duration", &slot_lock), 2, "both released");
         let records = drain.queued_records();
+        let holds = records
+            .iter()
+            .filter(|record| record.message() == "lock.held")
+            .map(fields)
+            .filter(|hold| {
+                hold["span"] == "closed"
+                    && hold["lock.name"] == ENGINE_SLOT_LOCK
+                    && hold["lock.mode"] == "exclusive"
+            })
+            .count();
+        assert_eq!(holds, 2, "both acquisitions were released");
         let wait = records
             .iter()
             .find(|record| {
