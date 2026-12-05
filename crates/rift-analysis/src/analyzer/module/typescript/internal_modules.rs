@@ -34,7 +34,9 @@ pub(super) fn prepare(
         return;
     }
     let foreign = foreign_directories(input, &metadata.name);
-    let private = private_imports::reached_modules(input, files, selected, &foreign, metadata);
+    let scopes = private_imports::package_scopes(input);
+    let private =
+        private_imports::reached_modules(input, files, selected, &foreign, metadata, &scopes);
     let mut modules = held_modules(prepared);
     let relative_types = metadata
         .exports
@@ -93,7 +95,16 @@ pub(super) fn prepare(
         prepared.anchors.remove(path);
         let mut anchors = declaration_anchors(input, file, Some(&module));
         let class_members = class_member_identities(file, &anchors);
-        let physical = module_scoped_anchors(input, file, &mut anchors, &ambient, &class_members);
+        let commonjs =
+            language.name == "javascript" && private_imports::is_commonjs(file, metadata, &scopes);
+        let physical = module_scoped_anchors(
+            input,
+            file,
+            &mut anchors,
+            &ambient,
+            &class_members,
+            commonjs,
+        );
         if prepare_anchors(input, file, &module, anchors, class_members, prepared) {
             if !physical.is_empty() {
                 let anchors = prepared.scoped_anchors.entry(path.to_owned()).or_default();
@@ -116,11 +127,13 @@ fn module_scoped_anchors(
     anchors: &mut BTreeMap<String, SymbolFqdn>,
     ambient: &BTreeMap<String, SymbolFqdn>,
     class_members: &ScopedIdentityAnchors,
+    commonjs: bool,
 ) -> ScopedIdentityAnchors {
     let scopes = scopes::FileScopes::new(file.syntax, file.source);
     let mut withheld = scopes.repeated_names(file);
     let original_withheld = withheld.clone();
-    let arguments = scopes.separate_module_argument_properties(file, &mut withheld, anchors);
+    let arguments =
+        scopes.separate_module_argument_properties(file, &mut withheld, anchors, commonjs);
     let lexical = scopes.withheld_lexical_bindings(file, &withheld, anchors);
     let mut physical = scopes.literal_properties(file, &withheld, anchors);
     physical.extend(lexical);
@@ -132,6 +145,7 @@ fn module_scoped_anchors(
     scopes.place_scoped_call_argument_properties(file, &withheld, anchors, &mut physical);
     scopes.place_default_array_properties(file, &withheld, anchors, &mut physical);
     physical.extend(scopes.withheld_union_properties(file, &withheld, anchors));
+    physical.extend(scopes.withheld_overload_properties(file, &withheld, anchors, &physical));
     physical.extend(scopes.withheld_conditional_properties(
         file,
         &withheld,

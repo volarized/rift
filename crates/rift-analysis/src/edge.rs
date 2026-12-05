@@ -814,7 +814,7 @@ struct StaticBatch<'a> {
     mode: FileModuleReference,
 }
 
-const STATIC_BATCHES: usize = 70;
+const STATIC_BATCHES: usize = 72;
 
 fn static_batches(resolution: &mut StaticResolution) -> [StaticBatch<'_>; STATIC_BATCHES] {
     let late_external_start = resolution
@@ -836,10 +836,17 @@ fn static_batches(resolution: &mut StaticResolution) -> [StaticBatch<'_>; STATIC
         });
     let tail_starts = static_tail_starts(resolution, alias, value_qualifier);
     let mut boundaries = [0; STATIC_BATCHES + 1];
-    let mut next = resolution.occurrences.len();
-    boundaries[STATIC_BATCHES] = next;
-    boundaries[STATIC_BATCHES - 1] = next;
-    for (boundary, start) in boundaries[2..STATIC_BATCHES - 1]
+    let end = resolution.occurrences.len();
+    let scoped_alias = resolution.python_scoped_alias_start.take().unwrap_or(end);
+    let mut next = resolution
+        .javascript_returned_local_call_start
+        .take()
+        .unwrap_or(scoped_alias);
+    boundaries[STATIC_BATCHES] = end;
+    boundaries[STATIC_BATCHES - 1] = scoped_alias;
+    boundaries[STATIC_BATCHES - 2] = next;
+    boundaries[STATIC_BATCHES - 3] = next;
+    for (boundary, start) in boundaries[2..STATIC_BATCHES - 3]
         .iter_mut()
         .zip(tail_starts)
         .rev()
@@ -878,7 +885,7 @@ fn static_batches(resolution: &mut StaticResolution) -> [StaticBatch<'_>; STATIC
     batches[1].external = supplemental_external;
     batches[26].external = alias_external_rows;
     batches[43].external = qualifier_external_rows;
-    batches[STATIC_BATCHES - 1].external = late_external;
+    batches[STATIC_BATCHES - 3].external = late_external;
     // New ECMAScript references use the capacity left by the earlier stages.
     batches[15..36].rotate_left(11);
     // Preserve the established Rust and ECMAScript order ahead of newer Rust sites.

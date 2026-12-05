@@ -96,6 +96,7 @@ pub(in crate::static_analysis) struct Names<'source> {
     reads: Vec<ByteRange>,
     direct_locals: BTreeMap<&'source str, BTreeMap<ByteRange, DirectLocal>>,
     body_locals: BTreeMap<&'source str, BTreeMap<ByteRange, BodyLocal>>,
+    scoped_aliases: BTreeMap<&'source str, BTreeMap<ByteRange, BodyLocal>>,
     assignment_expressions: BTreeMap<&'source str, BTreeMap<ByteRange, AssignmentExpressionLocal>>,
     receivers: BTreeMap<ByteRange, ByteRange>,
     /// Written names with the scope that holds the target.
@@ -130,9 +131,14 @@ impl<'source> Names<'source> {
         name: ByteRange,
         scope: ByteRange,
         body: ByteRange,
+        kind: BodyBindingKind,
     ) {
         if let Some(spelling) = text(source, name) {
-            self.body_locals
+            let bindings = match kind {
+                BodyBindingKind::Local => &mut self.body_locals,
+                BodyBindingKind::ScopedAlias => &mut self.scoped_aliases,
+            };
+            bindings
                 .entry(spelling)
                 .or_default()
                 .entry(scope)
@@ -167,6 +173,12 @@ struct AssignmentExpressionLocal {
 struct BodyLocal {
     name: ByteRange,
     body: ByteRange,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BodyBindingKind {
+    Local,
+    ScopedAlias,
 }
 
 /// One parameter or initialized name directly inside a function body.
@@ -422,18 +434,25 @@ impl EdgePythonKinds {
         };
         let assignments = names.direct_locals.get(spelling);
         let body_bindings = names.body_locals.get(spelling);
+        let aliases = names.scoped_aliases.get(spelling);
         let expressions = names.assignment_expressions.get(spelling);
-        if assignments.is_none() && body_bindings.is_none() && expressions.is_none() {
+        if assignments.is_none()
+            && body_bindings.is_none()
+            && aliases.is_none()
+            && expressions.is_none()
+        {
             return Ok(());
         }
         let Some(scope) = self.direct_local_read_scope(visited) else {
             return Ok(());
         };
         let inner = byte_range(scope)?;
-        if let Some(local) = body_bindings.and_then(|bindings| bindings.get(&inner))
-            && local.body.encloses(range)
-        {
-            facts.python_local_reads.push((range, local.name));
+        for bindings in [body_bindings, aliases].into_iter().flatten() {
+            if let Some(local) = bindings.get(&inner)
+                && local.body.encloses(range)
+            {
+                facts.python_local_reads.push((range, local.name));
+            }
         }
         if let Some(local) = expressions.and_then(|expressions| expressions.get(&inner))
             && local.end <= range.start
@@ -484,12 +503,12 @@ impl EdgePythonKinds {
     }
 
     /// Records what a name outside annotations does.
-    pub(super) fn edge_name(
+    pub(super) fn edge_name<'source>(
         &self,
         visited: Visited<'_, '_>,
-        source: &str,
+        source: &'source str,
         facts: &mut StaticFactsParts,
-        names: &mut Names<'_>,
+        names: &mut Names<'source>,
     ) -> Result<(), RiftError> {
         let name = visited.syntax_element();
         let range = byte_range(name)?;
@@ -522,6 +541,17 @@ impl EdgePythonKinds {
         };
         let binding = self.scoped_binding(name, scope, range.end, StaticBindingKind::Shadow)?;
         if name_use == NameUse::Bound {
+            if scope.kind_id() == self.definitions[0]
+                && let Some(body) = crate::python::scoped_alias_body(visited)
+            {
+                names.body_binding(
+                    source,
+                    range,
+                    binding.scope,
+                    byte_range(body)?,
+                    BodyBindingKind::ScopedAlias,
+                );
+            }
             facts.bindings.push(binding);
         } else if name_use == NameUse::Deleted {
             names.deleted.push(StaticBinding {

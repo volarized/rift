@@ -13,7 +13,7 @@ use super::javascript::{ModuleMode, PackageModes, builtin_commonjs_name, js_bind
 use super::javascript_exports::{Exports, NameIndex, ResolvedExport, literal_contents};
 use super::{File, StaticSource, Target, Work, admitted_facts};
 use crate::ModulePlacementInput;
-use crate::analyzer::module::typescript::commonjs;
+use crate::analyzer::module::typescript::{binding_name_from_token, commonjs};
 use crate::analyzer::module::{ExportBinding, PreparedModule, SelectedFile};
 
 const WORK_PER_DECLARATION: usize = 16;
@@ -535,7 +535,14 @@ fn collect<'source>(
             _ => next,
         };
         previous = Some((binding.range, first));
-        for name in forwarding.names(binding, work).unwrap_or_default() {
+        let names = forwarding.names(binding, work).unwrap_or_default();
+        // Different spellings can give one star occurrence the same name and target.
+        let mut star_targets = (!forwarding.commonjs
+            && binding.kind == SyntaxExportKind::All
+            && names.len() > 1
+            && names.iter().any(|name| name.starts_with(['"', '\''])))
+        .then(BTreeSet::new);
+        for name in names {
             if !work.charge()
                 || additions.len().saturating_add(prepared.exports.len()) >= aliases_max
             {
@@ -544,13 +551,21 @@ fn collect<'source>(
             }
             let Some(target) = forwarding
                 .target(binding, name, work)
-                .and_then(|target| placed(file, binding, name, target, prepared))
+                .and_then(|target| forwarding.place(binding, name, target, prepared))
             else {
                 continue;
             };
             if additions[first..next]
                 .iter()
                 .all(|alias| alias.identity != target.identity)
+                && star_targets.as_mut().is_none_or(|seen| {
+                    seen.insert((
+                        target.identity.clone(),
+                        target.target.clone(),
+                        target.target_path.clone(),
+                        target.target_range,
+                    ))
+                })
             {
                 additions.push(target);
             }
@@ -591,6 +606,27 @@ struct Forwarding<'resolver, 'index, 'source> {
 }
 
 impl<'source> Forwarding<'_, '_, 'source> {
+    fn place(
+        &self,
+        binding: &SyntaxExportBinding,
+        name: &str,
+        resolved: ResolvedExport<'_>,
+        prepared: &PreparedModule,
+    ) -> Option<ExportBinding> {
+        // The resolver already matched the written selectors. Decode the published name
+        // when the existing decoder and the identity contract accept it.
+        let decoded = (!self.commonjs && name.starts_with(['"', '\'']))
+            .then(|| binding_name_from_token(name))
+            .flatten()
+            .filter(|value| rift_core::is_portable_name(value));
+        let name = decoded.as_deref().unwrap_or(name);
+        if !self.commonjs && binding.kind == SyntaxExportKind::All && name == DEFAULT_NAME {
+            return None;
+        }
+        let identity = export_identity(self.file, name, prepared)?;
+        placed_target(self.file, binding, name, identity, resolved, prepared)
+    }
+
     /// The module a binding writes, by the contents of its specifier.
     fn module(&self, binding: &SyntaxExportBinding) -> Option<&'source str> {
         literal_contents(self.file.text(binding.source?)?)
@@ -611,7 +647,7 @@ impl<'source> Forwarding<'_, '_, 'source> {
                 let imported = resolver.imported(file, module, work)?;
                 let names = resolver.names(imported, work)?;
                 let default = commonjs.then_some(DEFAULT_NAME);
-                return Some(names.iter().copied().chain(default).collect());
+                return Some(names.written.iter().copied().chain(default).collect());
             }
         } else if binding.source.is_some() || commonjs || local_binding(file, binding) {
             return None;
@@ -654,7 +690,10 @@ impl<'source> Forwarding<'_, '_, 'source> {
             SyntaxExportKind::All => (resolver.imported(file, module, work)?, name),
             SyntaxExportKind::Named | SyntaxExportKind::Default => {
                 let local = file.text(binding.local?)?;
-                (resolver.imported_for(file, module, local, work)?, local)
+                (
+                    resolver.imported_for(file, module, local, ModuleMode::Esm, work)?,
+                    local,
+                )
             }
         };
         let value = own_export(resolver, imported, local, work)?;
@@ -709,17 +748,6 @@ fn own_export<'source>(
 
 fn module_id(file: &StaticSource<'_>, prepared: &PreparedModule) -> Option<SymbolFqdn> {
     prepared.anchors.get(file.path.as_str())?.get(".").cloned()
-}
-
-fn placed(
-    file: &File<'_>,
-    binding: &SyntaxExportBinding,
-    name: &str,
-    resolved: ResolvedExport<'_>,
-    prepared: &PreparedModule,
-) -> Option<ExportBinding> {
-    let identity = export_identity(file, name, prepared)?;
-    placed_target(file, binding, name, identity, resolved, prepared)
 }
 
 fn export_identity(file: &File<'_>, name: &str, prepared: &PreparedModule) -> Option<SymbolFqdn> {

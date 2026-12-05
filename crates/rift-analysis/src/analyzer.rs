@@ -509,11 +509,14 @@ fn assemble_package_graph(
         // The source unit has no single module owner; only its declarations do.
         placement: source.placement.clone().with_module(None),
     }));
-    let (bindings, mut binding_slots) = binding_capacity(
+    let (bindings, mut binding_slots, scoped_alias_slots) = binding_capacity(
         analyzed,
         input.limits(),
         usize::from(namespace.rust_package_root.is_some()),
     );
+    if let Some(scoped_alias_slots) = scoped_alias_slots {
+        limit_python_scoped_aliases(&mut placed, scoped_alias_slots);
+    }
     let binding_limit = binding_slots.remaining();
     let (external_work, external_work_max) = external_work_limits(input);
     let static_sources = analyzed
@@ -567,6 +570,39 @@ fn assemble_package_graph(
     Ok((built.semantics, truncated))
 }
 
+/// Applies the alias reservation before its declarations share the late binding slots.
+fn limit_python_scoped_aliases(placed: &mut [PlacedFacts<'_>], mut slots: usize) {
+    for file in placed
+        .iter_mut()
+        .filter(|file| file.facts.language().name == "python")
+    {
+        let Some(mut anchors) = file.placement.shared_identity_anchors().cloned() else {
+            continue;
+        };
+        let withheld = file
+            .facts
+            .symbols()
+            .iter()
+            .filter(|symbol| module::python::is_scoped_alias(symbol))
+            .filter(|symbol| anchors.contains_key(&symbol.qualified_name))
+            .filter(|_| {
+                let withheld = slots == 0;
+                slots = slots.saturating_sub(1);
+                withheld
+            })
+            .map(|symbol| symbol.qualified_name.as_str())
+            .collect::<BTreeSet<_>>();
+        if !withheld.is_empty() {
+            std::sync::Arc::make_mut(&mut anchors)
+                .retain(|name, _| !withheld.contains(name.as_str()));
+            file.placement = file
+                .placement
+                .clone()
+                .with_shared_identity_anchors(Some(anchors), None);
+        }
+    }
+}
+
 #[derive(Default)]
 struct BindingDemands {
     rust_locals: BindingDemand,
@@ -583,6 +619,7 @@ struct BindingDemands {
     python_receivers: BindingDemand,
     python_loop_bindings: BindingDemand,
     python_assignment_expression_bindings: BindingDemand,
+    python_scoped_aliases: BindingDemand,
     python_comprehension_bindings: BindingDemand,
     python_variadic_parameters: BindingDemand,
     python_overload_parameters: BindingDemand,
@@ -659,6 +696,8 @@ impl BindingDemands {
                     &mut demands.python_loop_bindings
                 } else if symbol.is_python_assignment_expression_binding() {
                     &mut demands.python_assignment_expression_bindings
+                } else if module::python::is_scoped_alias(symbol) {
+                    &mut demands.python_scoped_aliases
                 } else if symbol.is_python_comprehension_binding() {
                     &mut demands.python_comprehension_bindings
                 } else {
@@ -677,6 +716,7 @@ impl BindingDemands {
             + self.python_receivers.count
             + self.python_loop_bindings.count
             + self.python_assignment_expression_bindings.count
+            + self.python_scoped_aliases.count
             + self.python_lambda_parameters.count
             + self.python_comprehension_bindings.count
             + self.python_variadic_parameters.count
@@ -697,7 +737,7 @@ fn binding_capacity(
     documents: &[AnalyzedFile],
     limits: ExactPackageLimits,
     synthetic_objects: usize,
-) -> (usize, rift_syntax::PackageBindingSlots) {
+) -> (usize, rift_syntax::PackageBindingSlots, Option<usize>) {
     let demands = BindingDemands::collect(documents);
     let rust_module_sources = BindingDemand::module_sources(documents);
     let provider = limits.declarations_max().saturating_sub(demands.primary);
@@ -767,26 +807,29 @@ fn binding_capacity(
     .with_python_overload_parameter_slots(python_overload_slots)
     .with_javascript_parameters(javascript_parameter_slots)
     .with_typescript_method_parameters(typescript_method_slots);
+    let (binding_slots, scoped_alias_slots) = demands.ecmascript.reserve_late_bindings(
+        documents,
+        [
+            &rust_module_sources,
+            &demands.rust_shorthand,
+            &demands.rust_macro_methods,
+            &demands.rust_disjoint,
+        ],
+        [
+            &demands.python_comprehension_bindings,
+            &demands.python_property_receivers,
+            &demands.python_assignment_expression_bindings,
+            &demands.python_lambda_parameters,
+            &demands.python_scoped_aliases,
+        ],
+        (slots, bytes),
+        record,
+        &established,
+    );
     (
         count,
-        demands.ecmascript.reserve_late_bindings(
-            documents,
-            [
-                &rust_module_sources,
-                &demands.rust_shorthand,
-                &demands.rust_macro_methods,
-                &demands.rust_disjoint,
-            ],
-            [
-                &demands.python_comprehension_bindings,
-                &demands.python_property_receivers,
-                &demands.python_assignment_expression_bindings,
-                &demands.python_lambda_parameters,
-            ],
-            (slots, bytes),
-            record,
-            &established,
-        ),
+        binding_slots,
+        (demands.python_scoped_aliases.count != 0).then_some(scoped_alias_slots),
     )
 }
 
@@ -839,11 +882,12 @@ impl EcmaScriptBindingDemand {
             python_property_receivers,
             python_assignment_expressions,
             python_lambda_parameters,
-        ]: [&BindingDemand; 4],
+            python_scoped_aliases,
+        ]: [&BindingDemand; 5],
         (mut slots, mut bytes): (usize, u64),
         record: u64,
         established: &rift_syntax::PackageBindingSlots,
-    ) -> rift_syntax::PackageBindingSlots {
+    ) -> (rift_syntax::PackageBindingSlots, usize) {
         let [
             callback_slots,
             overload_slots,
@@ -876,6 +920,7 @@ impl EcmaScriptBindingDemand {
             typed_arrow_argument_slots,
             assignment_expression_slots,
             lambda_parameter_slots,
+            scoped_alias_slots,
         ] = reserve_scoped_parameters(
             documents,
             [
@@ -910,12 +955,20 @@ impl EcmaScriptBindingDemand {
                 &self.typescript_argument_callbacks,
                 python_assignment_expressions,
                 python_lambda_parameters,
+                python_scoped_aliases,
             ],
             &mut slots,
             &mut bytes,
             record,
         );
-        established
+        // The shared pool covers every incumbent assignment expression before admitting aliases.
+        let scoped_alias_slots =
+            if assignment_expression_slots == python_assignment_expressions.count {
+                scoped_alias_slots
+            } else {
+                0
+            };
+        let reserved = established
             .with_javascript_callback_parameters(callback_slots)
             .with_typescript_overload_parameters(overload_slots)
             .with_rust_module_sources(rust_module_slots)
@@ -945,8 +998,11 @@ impl EcmaScriptBindingDemand {
             .with_typescript_callable_type_rest_parameters(callable_rest_slots)
             .with_typescript_callable_type_pattern_parameters(callable_pattern_slots)
             .with_typescript_argument_callback_parameters(typed_arrow_argument_slots)
-            .with_python_assignment_expression_binding_slots(assignment_expression_slots)
-            .with_python_lambda_parameter_slots(lambda_parameter_slots)
+            .with_python_assignment_expression_binding_slots(
+                assignment_expression_slots.saturating_add(scoped_alias_slots),
+            )
+            .with_python_lambda_parameter_slots(lambda_parameter_slots);
+        (reserved, scoped_alias_slots)
     }
 
     fn classify(

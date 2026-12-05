@@ -140,6 +140,10 @@ pub(crate) struct StaticResolution {
         BTreeMap<rift_core::SourceUnitId, Vec<StaticCall>>,
     /// First member reference through a checked call-result assignment.
     pub(crate) javascript_assigned_member_start: Option<usize>,
+    /// First Call through a checked returned local object.
+    pub(crate) javascript_returned_local_call_start: Option<usize>,
+    /// First Read of a Python context manager or exception alias in its suite.
+    pub(crate) python_scoped_alias_start: Option<usize>,
     /// First read of a property selected from a returned JavaScript object.
     pub(crate) javascript_call_object_selector_start: Option<usize>,
     /// Member sites that the ordinary pass could not place.
@@ -712,6 +716,8 @@ fn resolve_late_after_rust(
     index.resolve_python_lambda_parameter_reads(&mut work, &mut resolution);
     index.resolve_keyof_members(keyof, &mut work, &mut resolution);
     index.resolve_external_references(&mut work, &mut resolution);
+    index.resolve_javascript_returned_local_calls(&mut work, &mut resolution);
+    index.resolve_python_scoped_alias_reads(&mut work, &mut resolution);
     resolution.exhausted = work.exhausted || index.edge_python_classes.ended;
     resolution.ended |= resolution.exhausted;
     resolution
@@ -1215,6 +1221,7 @@ struct File<'source> {
     /// Supplemental parameter witnesses do not participate in primary binding lookup.
     python_parameters: BTreeMap<ByteRange, Option<&'source SyntaxSymbol>>,
     python_lambda_parameters: BTreeMap<ByteRange, Option<&'source SyntaxSymbol>>,
+    python_scoped_aliases: BTreeMap<ByteRange, Option<&'source SyntaxSymbol>>,
     python_loop_bindings: BTreeMap<ByteRange, Option<&'source SyntaxSymbol>>,
     python_assignment_expression_bindings: BTreeMap<ByteRange, Option<&'source SyntaxSymbol>>,
     has_python_property_receiver: bool,
@@ -1420,6 +1427,7 @@ impl<'source> File<'source> {
             javascript_shorthand_parameters: BTreeMap::new(),
             python_parameters: BTreeMap::new(),
             python_lambda_parameters: BTreeMap::new(),
+            python_scoped_aliases: BTreeMap::new(),
             python_loop_bindings: BTreeMap::new(),
             python_assignment_expression_bindings: BTreeMap::new(),
             has_python_property_receiver: false,
@@ -1727,6 +1735,9 @@ impl<'source> File<'source> {
                 .insert(name, admitted.then_some(symbol));
         } else if symbol.is_python_assignment_expression_binding() {
             self.python_assignment_expression_bindings
+                .insert(name, admitted.then_some(symbol));
+        } else if crate::analyzer::module::python::is_scoped_alias(symbol) {
+            self.python_scoped_aliases
                 .insert(name, admitted.then_some(symbol));
         } else if symbol.is_python_comprehension_binding() {
             self.python_comprehension_bindings
@@ -2107,6 +2118,7 @@ impl<'source> File<'source> {
         self.facts.python_local_reads().iter().any(|(_, name)| {
             if self.python_loop_bindings.contains_key(name)
                 || self.python_lambda_parameters.contains_key(name)
+                || self.python_scoped_aliases.contains_key(name)
                 || self
                     .python_assignment_expression_bindings
                     .contains_key(name)

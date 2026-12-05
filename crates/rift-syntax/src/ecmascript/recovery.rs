@@ -6,9 +6,10 @@
 //! again without that body's interior keeps every byte offset and loses only what the body
 //! declares.
 
+use rift_core::LoopBudget;
 use tree_sitter::{Node, Parser, Tree};
 
-use crate::ByteRange;
+use crate::{ByteRange, SyntaxLimits};
 
 /// Most bodies left out of one source before recovery gives up.
 const BODIES_MAX: usize = 64;
@@ -78,6 +79,106 @@ pub(crate) fn parse(parser: &mut Parser, text: &str) -> Option<(Tree, bool)> {
         Some(tree) => (tree, true),
         None => (first, false),
     })
+}
+
+/// Parses TypeScript, also checking standalone reexport names the grammar can mistake for
+/// type-only prefixes. A tree with omitted bodies still reports that source is incomplete.
+pub(super) fn parse_typescript(
+    parser: &mut Parser,
+    source: &str,
+    limits: SyntaxLimits,
+) -> Option<(Tree, bool)> {
+    let (tree, omitted_bodies) = parse(parser, source)?;
+    let tree = if !omitted_bodies && tree.root_node().has_error() {
+        contextual_reexports(parser, tree.root_node(), source, limits).unwrap_or(tree)
+    } else {
+        tree
+    };
+    Some((tree, omitted_bodies))
+}
+
+/// Only a complete reparse can supply new facts, all read from the original source bytes.
+fn contextual_reexports(
+    parser: &mut Parser,
+    root: Node<'_>,
+    source: &str,
+    limits: SyntaxLimits,
+) -> Option<Tree> {
+    let mut budget = LoopBudget::new(limits.syntax_elements_max());
+    budget.consume().ok()?;
+    let mut pending = vec![(root, 0)];
+    let mut names = Vec::new();
+    let mut cursor = root.walk();
+    while let Some((node, depth)) = pending.pop() {
+        if depth > limits.syntax_depth_max() {
+            return None;
+        }
+        let reexport = node.kind() == "export_statement"
+            && node
+                .child_by_field_name("source")
+                .is_some_and(|literal| literal.kind() == "string" && !literal.has_error());
+        for child in node.named_children(&mut cursor) {
+            budget.consume().ok()?;
+            if !child.has_error() {
+                continue;
+            }
+            if reexport && child.kind() == "export_clause" {
+                contextual_names(child, source, &mut budget, &mut names, depth + 1, limits)?;
+            } else {
+                pending.push((child, depth + 1));
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let mut checked = source.as_bytes().to_vec();
+    // Keep token lengths fixed so every range still addresses the original source.
+    for start in names {
+        checked[start] = b'_';
+    }
+    parser
+        .parse(&checked, None)
+        .filter(|tree| !tree.root_node().has_error())
+}
+
+fn contextual_names(
+    clause: Node<'_>,
+    source: &str,
+    budget: &mut LoopBudget,
+    names: &mut Vec<usize>,
+    depth: usize,
+    limits: SyntaxLimits,
+) -> Option<()> {
+    let mut pending = vec![(clause, depth)];
+    let mut cursor = clause.walk();
+    let mut after_separator = false;
+    let mut name = None;
+    while let Some((node, depth)) = pending.pop() {
+        if depth > limits.syntax_depth_max() {
+            return None;
+        }
+        let kind = node.kind();
+        if matches!(kind, "export_clause" | "export_specifier" | "ERROR") {
+            let first = pending.len();
+            for child in node.children(&mut cursor) {
+                budget.consume().ok()?;
+                pending.push((child, depth + 1));
+            }
+            pending[first..].reverse();
+        } else if !node.is_missing() && !node.is_extra() {
+            if matches!(kind, "," | "}") {
+                names.extend(name.take());
+            }
+            name = (after_separator
+                && matches!(kind, "type" | "typeof")
+                && !node.is_named()
+                && source.get(node.byte_range()) == Some(kind))
+            .then_some(node.start_byte());
+            after_separator = matches!(kind, "{" | ",");
+        }
+    }
+    Some(())
 }
 
 /// The opening brace of the innermost body still open at the first error below `root`.

@@ -594,6 +594,7 @@ impl EdgePythonKinds {
                         byte_range(name)?,
                         self.scope_range(scope)?,
                         byte_range(body)?,
+                        names::BodyBindingKind::Local,
                     );
                 }
                 facts.bindings.push(self.scoped_binding(
@@ -653,12 +654,12 @@ impl EdgePythonKinds {
             .flatten()
     }
 
-    fn edge_reference(
+    fn edge_reference<'source>(
         &self,
         visited: Visited<'_, '_>,
-        source: &str,
+        source: &'source str,
         facts: &mut StaticFactsParts,
-        names: &mut Names<'_>,
+        names: &mut Names<'source>,
     ) -> Result<(), RiftError> {
         let element = visited.syntax_element();
         let id = element.kind_id();
@@ -850,7 +851,13 @@ impl EdgePythonKinds {
         while let Some((target, place)) = pending.pop() {
             if target.kind_id() == self.identifier {
                 if let Some(body) = loop_body {
-                    names.body_binding(source, byte_range(target)?, self.scope_range(scope)?, body);
+                    names.body_binding(
+                        source,
+                        byte_range(target)?,
+                        self.scope_range(scope)?,
+                        body,
+                        names::BodyBindingKind::Local,
+                    );
                 }
                 let kind = self.edge_assignment_kind(visited, target, place)?;
                 let available = match kind {

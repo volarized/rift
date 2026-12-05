@@ -5790,6 +5790,192 @@ fn commonjs_named_export_arrays_keep_properties_under_their_written_slots() {
     );
 }
 
+const RETURNED_BUS_FACTORY: &str = concat!(
+    "export function makeBus() {\n",
+    "  let position = 0;\n",
+    "  function move(next) { position = next; }\n",
+    "  function writes() { this.pulse = () => 3; }\n",
+    "  var bus = { pulse: () => position, setOffset: move, mutate: writes };\n",
+    "  return bus;\n",
+    "}\n",
+);
+const RETURNED_BUS_DIRECT: &str = concat!(
+    "import { makeBus } from './factory.js';\n",
+    "export function run() { const bus = makeBus(); return bus.pulse(); }\n",
+);
+const RETURNED_BUS_FORWARD: &str = concat!(
+    "import { makeBus } from './factory.js';\n",
+    "function pass() { const bus = makeBus(); bus.setOffset(1); return bus; }\n",
+    "export function run() { const bus = pass(); return bus.pulse(); }\n",
+);
+
+fn assert_returned_local_pulse(factory: &str, consumer: &str, expected: bool) {
+    assert_returned_local_member_call(
+        factory,
+        consumer,
+        None,
+        expected.then_some("pulse: () => position"),
+    );
+}
+
+fn assert_returned_local_member_call(
+    factory: &str,
+    consumer: &str,
+    donor: Option<&str>,
+    expected: Option<&str>,
+) {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.js"}"#;
+    let mut files = vec![("index.js", consumer), ("factory.js", factory)];
+    files.extend(donor.map(|source| ("pulse.js", source)));
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        files,
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("checked JavaScript package");
+    let found = analysis.publication();
+    found.validate_facts().expect("valid package facts");
+    let written = "bus.pulse()";
+    let location = module_runtime_range(consumer.find(written).expect("member call"), written);
+    let calls = found
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.kinds == [EdgeKind::Calls]
+                && edge.occurrence.as_ref().is_some_and(|site| {
+                    site.unit.as_str().ends_with("/index.js") && site.range == location
+                })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls.len(),
+        usize::from(expected.is_some()),
+        "{factory}\n{consumer}"
+    );
+    if let ([call], Some(text)) = (calls.as_slice(), expected) {
+        let row = found
+            .declarations
+            .iter()
+            .find(|row| row.symbol == call.to)
+            .expect("authored member");
+        assert_eq!(row.source, text);
+        assert!(row.source_complete && row.unit.as_str().ends_with("/factory.js"));
+        let start = if text == "pulse" {
+            factory.find("{ pulse,").expect("written shorthand") + "{ ".len()
+        } else {
+            factory.find(text).expect("written member")
+        };
+        assert_eq!(row.range, module_runtime_range(start, text));
+        assert!(declaration_ends_with(call.from.as_str(), "run"));
+    }
+}
+
+#[test]
+fn javascript_calls_follow_a_checked_returned_local_object() {
+    assert_returned_local_pulse(RETURNED_BUS_FACTORY, RETURNED_BUS_DIRECT, true);
+    assert_returned_local_pulse(RETURNED_BUS_FACTORY, RETURNED_BUS_FORWARD, true);
+    let literal = RETURNED_BUS_FACTORY
+        .replace("var bus = {", "return {")
+        .replace("  return bus;\n", "");
+    assert_returned_local_pulse(&literal, RETURNED_BUS_DIRECT, true);
+}
+
+#[test]
+fn javascript_returned_local_calls_refuse_uncertain_receivers() {
+    for statement in [
+        "bus = replacement; return bus;",
+        "inspect(bus); return bus;",
+        "unknown(); return bus;",
+        "bus[selector] = replacement; return bus;",
+        "if (position) return { pulse: () => 4 }; return bus;",
+        r"b\u0075s = replacement; return bus;",
+    ] {
+        assert_returned_local_pulse(
+            &RETURNED_BUS_FACTORY.replace("return bus;", statement),
+            RETURNED_BUS_DIRECT,
+            false,
+        );
+    }
+    for statement in [
+        "inspect(bus);",
+        "unknown();",
+        "bus.unknown(1);",
+        "bus[selector](1);",
+        "bus.mutate();",
+        "bus.setOffset(bus);",
+    ] {
+        assert_returned_local_pulse(
+            RETURNED_BUS_FACTORY,
+            &RETURNED_BUS_FORWARD.replace("bus.setOffset(1);", statement),
+            false,
+        );
+    }
+    for body in [
+        "let bus = makeBus(); bus = replacement; return bus.pulse();",
+        "const bus = makeBus(); inspect(bus); return bus.pulse();",
+        "const bus = makeBus(); unknown(); return bus.pulse();",
+        "if (enabled) { var bus = makeBus(); } return bus.pulse();",
+    ] {
+        assert_returned_local_pulse(
+            RETURNED_BUS_FACTORY,
+            &RETURNED_BUS_DIRECT.replace("const bus = makeBus(); return bus.pulse();", body),
+            false,
+        );
+    }
+    let writes_in_parameter =
+        RETURNED_BUS_FACTORY.replace("move(next)", "move(next = (this.pulse = replacement))");
+    let defaults = RETURNED_BUS_FORWARD.replace("bus.setOffset(1);", "bus.setOffset();");
+    assert_returned_local_pulse(&writes_in_parameter, &defaults, false);
+}
+
+#[test]
+fn javascript_returned_local_calls_refuse_escaped_factory_binding() {
+    let source = format!("{RETURNED_BUS_FACTORY}m\\u0061keBus = replacement;\n");
+    assert_returned_local_pulse(&source, RETURNED_BUS_DIRECT, false);
+}
+
+#[test]
+fn javascript_returned_local_calls_refuse_escaped_outer_method_binding() {
+    let source = RETURNED_BUS_FACTORY.replace("  function move(next) { position = next; }\n", "");
+    let factory = format!("function move(next) {{}}\n{source}");
+    assert_returned_local_pulse(&factory, RETURNED_BUS_FORWARD, true);
+    let written = format!("{factory}m\\u006fve = replacement;\n");
+    assert_returned_local_pulse(&written, RETURNED_BUS_FORWARD, false);
+}
+
+#[test]
+fn javascript_returned_local_calls_refuse_escaped_import_alias_binding() {
+    let source = RETURNED_BUS_DIRECT
+        .replace("import { makeBus }", "import { makeBus as factory }")
+        .replace("makeBus()", "factory()");
+    assert_returned_local_pulse(RETURNED_BUS_FACTORY, &source, true);
+    let written = format!("{source}f\\u0061ctory = replacement;\n");
+    assert_returned_local_pulse(RETURNED_BUS_FACTORY, &written, false);
+}
+
+#[test]
+fn javascript_returned_local_calls_keep_checked_local_shorthand() {
+    let source = RETURNED_BUS_FACTORY
+        .replace("pulse: () => position", "pulse")
+        .replace(
+            "  var bus =",
+            "  function pulse() { return position; }\n  var bus =",
+        );
+    assert_returned_local_member_call(&source, RETURNED_BUS_DIRECT, None, Some("pulse"));
+}
+
+#[test]
+fn javascript_returned_local_calls_refuse_escaped_imported_shorthand() {
+    const DONOR: &str = "export function pulse() { return 1; }\n";
+    let source = RETURNED_BUS_FACTORY.replace("pulse: () => position", "pulse");
+    let factory = format!("import {{ pulse }} from './pulse.js';\n{source}");
+    assert_returned_local_member_call(&factory, RETURNED_BUS_DIRECT, Some(DONOR), Some("pulse"));
+    let written = format!("{DONOR}p\\u0075lse = replacement;\n");
+    assert_returned_local_member_call(&factory, RETURNED_BUS_DIRECT, Some(&written), None);
+}
+
 #[test]
 fn javascript_direct_literal_returns_keep_their_checked_object_and_initializer_owners() {
     const SOURCE: &str = concat!(
@@ -8635,6 +8821,154 @@ fn checked_commonjs_callbacks_keep_same_file_variable_reads() {
                 .as_ref()
                 .is_some_and(|span| span.unit == unit.unit)
     }));
+}
+
+const COMMONJS_FUNCTION_ASSIGNMENTS: &str = concat!(
+    "function verify(value) {\n",
+    "  if (!value) return verify.errors = [{ params: { missing: value } }], false;\n",
+    "  if (value === 1) return verify.errors = [{ params: { wrong: value } }], false;\n",
+    "  return true;\n",
+    "}\n",
+    "exports.verify = verify;\n",
+);
+const COMMONJS_FUNCTION_CONSUMER: &str =
+    "const check = require('./check.js'); exports.run = check.verify;";
+fn analyze_commonjs_function_assignments(sources: Vec<(&str, &str)>) -> PackageAnalysis {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"commonjs","main":"index.js"}"#;
+    fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        sources,
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("checked CommonJS function")
+}
+
+#[test]
+fn secondary_commonjs_function_keeps_its_written_array_properties() {
+    let source = COMMONJS_FUNCTION_ASSIGNMENTS;
+    let entry = analyze_commonjs_function_assignments(vec![("index.js", source)]);
+    let secondary = analyze_commonjs_function_assignments(vec![
+        ("index.js", COMMONJS_FUNCTION_CONSUMER),
+        ("check.js", source),
+    ]);
+    for (path, result) in [("index.js", entry), ("check.js", secondary)] {
+        let found = result.publication();
+        found
+            .validate_facts()
+            .expect("valid function property facts");
+        let unit = &found
+            .units
+            .iter()
+            .find(|unit| unit.path.0 == path)
+            .expect("written source")
+            .unit;
+        let function = found
+            .declarations
+            .iter()
+            .find(|row| {
+                row.unit == *unit
+                    && row.syntax_element_kind.as_deref() == Some("function_declaration")
+                    && row.source.starts_with("function verify(value)")
+            })
+            .expect("checked lexical function");
+        let property = |written| {
+            let start = source.find(written).expect("written property");
+            found
+                .declarations
+                .iter()
+                .find(|row| {
+                    row.unit == *unit
+                        && row.range == module_runtime_range(start, written)
+                        && row.source_complete
+                        && row.source == written
+                })
+                .unwrap_or_else(|| panic!("missing property {written} in {path}"))
+        };
+        let left = property("params: { missing: value }");
+        let right = property("params: { wrong: value }");
+        if path == "check.js" {
+            assert_ne!(left.symbol, right.symbol);
+        }
+        assert!(function.range.start <= left.range.start && right.range.end <= function.range.end);
+        for (parent, child) in [(left, "missing: value"), (right, "wrong: value")] {
+            let child = property(child);
+            if path == "check.js" {
+                for (row, owner) in [(parent, &function.symbol), (child, &parent.symbol)] {
+                    assert!(
+                        found.objects.iter().any(|object| {
+                            object.fqdn.as_ref() == Some(&row.symbol)
+                                && object.container.as_ref() == Some(owner)
+                        }),
+                        "{} under {owner}",
+                        row.symbol
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn secondary_commonjs_function_refuses_unchecked_array_receivers() {
+    const SOURCE: &str = COMMONJS_FUNCTION_ASSIGNMENTS;
+    for (receiver, source) in [
+        (
+            "shadowed",
+            SOURCE.replace("verify(value)", "verify(value, verify)"),
+        ),
+        (
+            "foreign",
+            SOURCE.replace(
+                "function verify(value) {",
+                "function verify() {}\nfunction other(value) {",
+            ),
+        ),
+        ("reassigned", format!("{SOURCE}verify = replacement;\n")),
+        (
+            "parenthesized reassignment",
+            format!("{SOURCE}(/* before */ ((verify))) = replacement;\n"),
+        ),
+        (
+            "escaped reassignment",
+            format!("{SOURCE}ver\\u0069fy = replacement;\n"),
+        ),
+        (
+            "escaped shadow",
+            SOURCE.replace("verify(value)", r"verify(value, ver\u0069fy)"),
+        ),
+        (
+            "computed",
+            SOURCE.replace("verify.errors =", "verify['errors'] ="),
+        ),
+        (
+            "compound",
+            SOURCE.replace("verify.errors =", "verify.errors +="),
+        ),
+        (
+            "inside with",
+            SOURCE
+                .replace("  if (!value)", "  with (value) {\n  if (!value)")
+                .replace("  return true;", "  }\n  return true;"),
+        ),
+    ] {
+        let result = analyze_commonjs_function_assignments(vec![
+            ("index.js", COMMONJS_FUNCTION_CONSUMER),
+            ("check.js", &source),
+        ]);
+        let found = result.publication();
+        found
+            .validate_facts()
+            .expect("valid function property facts");
+        assert!(
+            found.declarations.iter().all(|row| {
+                !row.source.starts_with("params: ")
+                    && !matches!(row.source.as_str(), "missing: value" | "wrong: value")
+            }),
+            "{receiver} receiver kept assigned array properties"
+        );
+    }
 }
 
 #[test]

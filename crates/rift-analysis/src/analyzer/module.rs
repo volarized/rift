@@ -431,6 +431,7 @@ fn identity_anchors_with_roots(
         if (symbol.is_python_parameter()
             || symbol.is_python_loop_binding()
             || symbol.is_python_assignment_expression_binding()
+            || python::is_scoped_alias(symbol)
             || symbol.is_python_comprehension_binding())
             && (input.release_version().is_none()
                 || !matches!(

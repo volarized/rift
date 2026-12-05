@@ -1,5 +1,7 @@
 //! Types an unannotated callback parameter from the function type written for it.
 
+mod returned_locals;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;

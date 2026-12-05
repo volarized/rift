@@ -6,13 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_syntax::StaticBindingKind;
 
-use super::super::PackageImports;
+use super::super::{Loader, PackageImports};
 use super::{
     ModulePlacementInput, NestedManifest, PackageFiles, PackageMetadata, ProjectPath, SelectedFile,
     declaration_targets, is_declaration_file, is_foreign, is_script, selected_source_is_valid,
 };
 
-type PackageScopes<'a> = BTreeMap<&'a str, Option<NestedManifest>>;
+pub(super) type PackageScopes<'a> = BTreeMap<&'a str, Option<NestedManifest>>;
 
 /// Retains the reached modules within each target's nearest package scope.
 pub(super) fn reached_modules(
@@ -21,6 +21,7 @@ pub(super) fn reached_modules(
     selected: &[SelectedFile<'_>],
     foreign: &BTreeSet<String>,
     metadata: &PackageMetadata,
+    scopes: &PackageScopes<'_>,
 ) -> BTreeSet<ProjectPath> {
     let Some(imports) = (!foreign.is_empty())
         .then(|| PackageImports::captured(input))
@@ -29,7 +30,17 @@ pub(super) fn reached_modules(
     else {
         return BTreeSet::new();
     };
-    let scopes = input
+    let mut admitted = declaration_modules(files, selected, foreign, &imports, scopes);
+    admitted.extend(runtime::modules(
+        files, selected, foreign, &imports, scopes, metadata,
+    ));
+    admitted
+}
+
+pub(super) fn package_scopes<'input>(
+    input: &'input ModulePlacementInput<'_>,
+) -> PackageScopes<'input> {
+    input
         .files()
         .iter()
         .chain(input.context_sources())
@@ -40,12 +51,19 @@ pub(super) fn reached_modules(
                 .flatten();
             Some((scope, manifest))
         })
-        .collect::<PackageScopes<'_>>();
-    let mut admitted = declaration_modules(files, selected, foreign, &imports, &scopes);
-    admitted.extend(runtime::modules(
-        files, selected, foreign, &imports, &scopes, metadata,
-    ));
-    admitted
+        .collect()
+}
+
+pub(super) fn is_commonjs(
+    file: &SelectedFile<'_>,
+    metadata: &PackageMetadata,
+    scopes: &PackageScopes<'_>,
+) -> bool {
+    let loader = match nearest_scope(file.path.as_str(), scopes) {
+        None => runtime::loader(file, metadata.module_type.as_deref()),
+        Some((_, manifest)) => manifest.and_then(|manifest| runtime::nested_loader(file, manifest)),
+    };
+    loader == Some(Loader::CommonJs)
 }
 
 fn declaration_modules(

@@ -403,6 +403,7 @@ impl SyntaxSymbol {
             || self.is_python_parameter()
             || self.is_python_loop_binding()
             || self.is_python_assignment_expression_binding()
+            || self.kind == crate::python::SCOPED_ALIAS_KIND
             || self.is_python_comprehension_binding()
             || self.is_ecmascript_package_binding()
     }

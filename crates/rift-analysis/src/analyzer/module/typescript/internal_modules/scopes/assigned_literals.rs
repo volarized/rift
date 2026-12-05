@@ -40,6 +40,7 @@ pub(super) fn array_owners<'source>(
             writes.entry(name).or_default().push(*range);
         }
     }
+    let unchecked = UncheckedBindings::captured(source, facts);
     let bodies = facts
         .body_members()
         .iter()
@@ -69,17 +70,24 @@ pub(super) fn array_owners<'source>(
             let owner =
                 owner.filter(|owner| owner.body_range.is_some_and(|body| body.encloses(holder)))?;
             let receiver_name = text(source, target.receiver)?;
+            let receiver_bindings = bindings.get(receiver_name)?;
+            let receiver_writes = writes.get(receiver_name).map(Vec::as_slice);
+            if owner.syntax_element_kind == Some("function_declaration")
+                && checked_binding(owner, target.range, receiver_bindings).is_some_and(|binding| {
+                    unchecked.permits(target.range, binding.scope)
+                        && receiver_writes.is_none_or(|writes| {
+                            !writes.iter().any(|write| binding.scope.encloses(*write))
+                        })
+                })
+            {
+                return Some((holder, owner.qualified_name.as_str()));
+            }
             let receiver = *declarations
                 .get(format!("{}.{receiver_name}", owner.qualified_name).as_str())?
                 .as_ref()?;
             if receiver.syntax_element_kind != Some("variable_declarator")
                 || !anchors.contains_key(&receiver.qualified_name)
-                || !checked_receiver(
-                    receiver,
-                    target.range,
-                    bindings.get(receiver_name)?,
-                    writes.get(receiver_name).map(Vec::as_slice),
-                )
+                || !checked_receiver(receiver, target.range, receiver_bindings, receiver_writes)
             {
                 return None;
             }
@@ -190,6 +198,54 @@ pub(super) fn local_assignment_owners<'source>(
         .collect()
 }
 
+/// Captured scopes and writes that can prevent checks of a written function binding.
+pub(super) struct UncheckedBindings {
+    scopes: BTreeSet<ByteRange>,
+    escaped_writes: BTreeSet<ByteRange>,
+}
+
+impl UncheckedBindings {
+    pub(super) fn captured(source: &str, facts: &StaticFacts) -> Self {
+        // Binding names preserve their source spelling. An escaped binding or write
+        // can change the name in scope even when its written spelling differs.
+        let escaped = |range| text(source, range).is_some_and(|name| name.contains("\\u"));
+        let scopes = facts
+            .unsupported_bindings()
+            .iter()
+            .copied()
+            .chain(
+                facts
+                    .bindings()
+                    .iter()
+                    .filter_map(|binding| escaped(binding.name).then_some(binding.scope)),
+            )
+            .collect();
+        let mut escaped_writes = facts
+            .assignments()
+            .iter()
+            .copied()
+            .filter(|&range| escaped(range))
+            .collect::<BTreeSet<_>>();
+        if !escaped_writes.is_empty() {
+            for member in facts.members() {
+                escaped_writes.remove(&member.range);
+            }
+        }
+        Self {
+            scopes,
+            escaped_writes,
+        }
+    }
+
+    pub(super) fn permits(&self, site: ByteRange, scope: ByteRange) -> bool {
+        !self.scopes.iter().any(|unchecked| unchecked.encloses(site))
+            && !self
+                .escaped_writes
+                .iter()
+                .any(|write| scope.encloses(*write))
+    }
+}
+
 fn direct_member(source: &str, member: &StaticMember) -> bool {
     let Some(name) = member.member else {
         return false;
@@ -212,24 +268,33 @@ fn checked_receiver(
     bindings: &[&StaticBinding],
     writes: Option<&[ByteRange]>,
 ) -> bool {
-    let prevailing = bindings
-        .iter()
-        .filter(|binding| binding.scope.encloses(site))
-        .min_by_key(|binding| binding.scope.end - binding.scope.start);
-    prevailing.is_some_and(|binding| {
-        binding.kind == StaticBindingKind::Local
-            && declaration.name_range == Some(binding.name)
-            && declaration.item_range.end <= site.start
-            && binding.available_from <= site.start
-            && !bindings
-                .iter()
-                .any(|other| other.name != binding.name && other.scope == binding.scope)
-            && writes.is_none_or(|writes| {
+    declaration.item_range.end <= site.start
+        && checked_binding(declaration, site, bindings).is_some_and(|binding| {
+            writes.is_none_or(|writes| {
                 !writes
                     .iter()
                     .any(|write| binding.scope.encloses(*write) && write.start < site.start)
             })
-    })
+        })
+}
+
+fn checked_binding<'bindings>(
+    declaration: &SyntaxSymbol,
+    site: ByteRange,
+    bindings: &[&'bindings StaticBinding],
+) -> Option<&'bindings StaticBinding> {
+    let prevailing = bindings
+        .iter()
+        .copied()
+        .filter(|binding| binding.scope.encloses(site))
+        .min_by_key(|binding| binding.scope.end - binding.scope.start)?;
+    (prevailing.kind == StaticBindingKind::Local
+        && declaration.name_range == Some(prevailing.name)
+        && prevailing.available_from <= site.start
+        && !bindings
+            .iter()
+            .any(|other| other.name != prevailing.name && other.scope == prevailing.scope))
+    .then_some(prevailing)
 }
 
 fn text(source: &str, range: ByteRange) -> Option<&str> {

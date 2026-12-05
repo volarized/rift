@@ -92,6 +92,7 @@ mod members;
 mod overload_parameters;
 mod property_selectors;
 pub(crate) mod recovery;
+mod returned_functions;
 mod scoped_function_parameters;
 mod shorthand_parameters;
 pub(crate) mod type_parameters;
@@ -2396,10 +2397,12 @@ pub(crate) fn analyze_included(
     }
     let mut parser = parser_for_ranges(grammar, ranges)?;
     // A host grammar's ranges already select what this parser reads.
-    let parsed = if ranges.is_empty() {
-        recovery::parse(&mut parser, source.text)
-    } else {
+    let parsed = if !ranges.is_empty() {
         parser.parse(source.text, None).map(|tree| (tree, false))
+    } else if language.name == "typescript" {
+        recovery::parse_typescript(&mut parser, source.text, limits)
+    } else {
+        recovery::parse(&mut parser, source.text)
     };
     let (tree, recovered) =
         parsed.ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
@@ -2450,14 +2453,15 @@ pub(crate) fn analyze_included(
         )?;
         facts.set_member_aliases(aliases);
         if !recovered {
-            append_package_parameters(
+            append_package_declarations(
                 language,
                 tree.root_node(),
                 source,
                 &mut symbols,
                 parameters,
                 facts,
-            );
+                &visits,
+            )?;
         }
     }
     let variance_errors_only = finish_package_type_recovery(
@@ -2475,7 +2479,7 @@ pub(crate) fn analyze_included(
         source.path.clone(),
         syntax_elements,
         symbols,
-        // A recovered tree holds no error node; the source still failed to parse whole.
+        // Leaving out a body does not make the original source complete.
         recovered || tree.root_node().has_error(),
     )
     .with_source_witness(source.text)
@@ -2639,19 +2643,20 @@ fn complete_region(root: Node<'_>, range: ByteRange) -> Option<Node<'_>> {
     (start < end && node.byte_range() == (start..end) && !node.has_error()).then_some(node)
 }
 
-fn append_package_parameters(
+fn append_package_declarations(
     language: &Language,
     root: Node<'_>,
     source: SyntaxSource<'_>,
     symbols: &mut Vec<crate::SyntaxSymbol>,
     candidates: ParameterDeclarations,
     facts: &crate::StaticFacts,
-) {
+    visits: &extract::Visits<'_>,
+) -> Result<(), RiftError> {
     if root.has_error() {
         if syntax_cache_path_mode(language, source.path) == DECLARATION_TS {
             append_parameters(symbols, candidates.values, facts, Some(root));
         }
-        return;
+        return Ok(());
     }
     let source = source.text;
     let ParameterDeclarations {
@@ -2743,6 +2748,10 @@ fn append_package_parameters(
     checked_parameters::append_under_checked_owner(symbols, arrow_wrapped, facts, |owner, name| {
         wrapped_parameters::arrow_binding_scope(root, owner, name)
     });
+    if language.name == "javascript" {
+        returned_functions::append(source, language, facts, visits, symbols)?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]

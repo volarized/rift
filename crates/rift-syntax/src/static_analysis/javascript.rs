@@ -2715,7 +2715,7 @@ impl Kinds {
             .contains(&id)
             {
                 facts.assignments.push(byte_range(target)?);
-            } else if self.patterns.contains(&id) {
+            } else if id == self.parenthesized || self.patterns.contains(&id) {
                 let mut cursor = target.walk();
                 pending.extend(target.named_children(&mut cursor));
             } else {

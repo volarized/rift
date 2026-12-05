@@ -46,11 +46,13 @@ mod assignment_expressions;
 mod declared_exports;
 mod overload;
 mod property;
+mod scoped_aliases;
 mod variable_scopes;
 
 pub(crate) use assignment_expressions::{
     KIND as ASSIGNMENT_EXPRESSION_BINDING_KIND, direct_owner as direct_assignment_expression_owner,
 };
+pub(crate) use scoped_aliases::{KIND as SCOPED_ALIAS_KIND, body as scoped_alias_body};
 
 #[cfg(test)]
 mod declaration_tests;
@@ -1271,7 +1273,8 @@ impl GrammarRules for PythonRules {
                 .or_else(|| self.pattern_declaration(visited, text))
                 .or_else(|| self.loop_declaration(visited, text))
                 .or_else(|| self.comprehension_declaration(visited, text))
-                .or_else(|| assignment_expressions::declaration(visited, text)));
+                .or_else(|| assignment_expressions::declaration(visited, text))
+                .or_else(|| scoped_aliases::declaration(visited, text)));
         }
         if id == self.kinds.attribute {
             let Some(_) = self.attribute_method(visited, text) else {
@@ -1449,7 +1452,7 @@ impl SyntaxProvider for PythonSyntaxProvider {
         retain_expression_bindings(&mut symbols, &static_facts);
         variable_scopes::apply(&mut symbols, &static_facts, source.text, limits)?;
         retain_loop_bindings(&mut symbols, &static_facts, source.text);
-        assignment_expressions::retain(&mut symbols, &mut static_facts, source.text);
+        retain_fallback_bindings(&mut symbols, &mut static_facts, source.text);
         retain_parameters(
             &mut symbols,
             &mut static_facts,
@@ -1570,7 +1573,9 @@ fn retain_loop_bindings(
     let incumbent = symbols
         .iter()
         .filter(|symbol| {
-            !symbol.is_python_loop_binding() && !symbol.is_python_assignment_expression_binding()
+            !symbol.is_python_loop_binding()
+                && !symbol.is_python_assignment_expression_binding()
+                && symbol.kind != SCOPED_ALIAS_KIND
         })
         .map(|symbol| symbol.qualified_name.as_str())
         .collect::<BTreeSet<_>>();
@@ -1593,6 +1598,82 @@ fn retain_loop_bindings(
                 .name_range
                 .is_some_and(|name| !withheld.contains(&name))
     });
+}
+
+/// Keeps a late target only when its authored scope has no established declaration for it.
+fn retain_fallback_bindings(
+    symbols: &mut Vec<crate::SyntaxSymbol>,
+    facts: &mut crate::StaticFacts,
+    source: &str,
+) {
+    use crate::StaticBindingKind;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let fallback = |symbol: &crate::SyntaxSymbol| {
+        symbol.is_python_assignment_expression_binding() || symbol.kind == SCOPED_ALIAS_KIND
+    };
+    if !symbols.iter().any(fallback) {
+        return;
+    }
+    let mut counts = BTreeMap::new();
+    for symbol in symbols.iter() {
+        let counts = counts
+            .entry(symbol.qualified_name.as_str())
+            .or_insert((0_usize, 0_usize));
+        if symbol.kind == SCOPED_ALIAS_KIND {
+            counts.1 += 1;
+        } else {
+            counts.0 += 1;
+        }
+    }
+    let mut scopes = BTreeMap::new();
+    let mut redirects = BTreeSet::new();
+    for binding in facts.bindings() {
+        if matches!(
+            binding.kind,
+            StaticBindingKind::PythonGlobal | StaticBindingKind::PythonNonlocal
+        ) {
+            if let Some(name) = binding_text(source, binding.name) {
+                redirects.insert((binding.scope, name));
+            }
+        } else if binding.kind == StaticBindingKind::Shadow {
+            scopes.insert(binding.name, binding.scope);
+        }
+    }
+    let withheld = symbols
+        .iter()
+        .filter(|symbol| fallback(symbol))
+        .filter_map(|symbol| {
+            let name = symbol.name_range?;
+            let owner =
+                counts
+                    .get(symbol.qualified_name.as_str())
+                    .is_some_and(|&(prior, aliases)| {
+                        if symbol.kind == SCOPED_ALIAS_KIND {
+                            prior == 0 && aliases == 1
+                        } else {
+                            prior == 1
+                        }
+                    });
+            let established = owner
+                && scopes
+                    .get(&name)
+                    .is_some_and(|scope| !redirects.contains(&(*scope, symbol.name.as_str())))
+                && rift_core::is_portable_name(&symbol.qualified_name);
+            (!established).then_some(name)
+        })
+        .collect::<BTreeSet<_>>();
+    symbols.retain(|symbol| {
+        !fallback(symbol)
+            || symbol
+                .name_range
+                .is_some_and(|name| !withheld.contains(&name))
+    });
+    facts.retain_python_local_reads(|name| !withheld.contains(&name));
+}
+
+fn binding_text(source: &str, range: crate::ByteRange) -> Option<&str> {
+    source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
 }
 
 /// Keeps parameter declarations with exact bindings, including repeated names
@@ -1675,6 +1756,7 @@ pub(crate) fn restored_symbol_kind(name: &str) -> Option<&'static str> {
         VARIABLE_KIND_WORD,
         LOOP_BINDING_KIND_WORD,
         ASSIGNMENT_EXPRESSION_BINDING_KIND,
+        SCOPED_ALIAS_KIND,
         COMPREHENSION_BINDING_KIND,
         METHOD_KIND_WORD,
         TYPE_ALIAS_KIND_WORD,

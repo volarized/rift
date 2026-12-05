@@ -228,6 +228,18 @@ fn text(source: &str, range: ByteRange) -> Option<&str> {
     source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
 }
 
+// Match the parser's single BOM at byte zero without changing original offsets.
+fn after_file_bom(source: &str, range: ByteRange) -> ByteRange {
+    const UTF8_BOM_BYTES: u64 = 3;
+    if range.start == 0 && source.starts_with('\u{feff}') {
+        return ByteRange {
+            start: UTF8_BOM_BYTES,
+            ..range
+        };
+    }
+    range
+}
+
 // The source digest and original syntax element rows establish the capture. Restoration checks
 // the literal bytes and rejects ranges inside strings, comments, or nested groups.
 pub(crate) struct Context<'source> {
@@ -840,7 +852,7 @@ pub(crate) fn scope_children_valid(
         if range.start != 0 || usize::try_from(range.end).ok() != Some(source.len()) {
             return false;
         }
-        (range.start, range.end)
+        (after_file_bom(source, range).start, range.end)
     } else {
         if !scope.starts_with('{')
             || !scope.ends_with('}')
@@ -909,6 +921,7 @@ pub fn tokens(
     if source.len() > limits.source_bytes_max() {
         return false;
     }
+    let range = after_file_bom(source, range);
     let Some(value) = text(source, range) else {
         return false;
     };

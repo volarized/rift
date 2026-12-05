@@ -93,6 +93,170 @@ pub(super) fn public(analysis: &PackageAnalysis, segments: &[&str], file: &str) 
 }
 
 #[test]
+fn secondary_typescript_overload_properties_keep_their_physical_owners() {
+    const SOURCE: &str = concat!(
+        "export declare function choose(input: { amount: number }): number;\n",
+        "export declare function choose(input: { amount: string }): string;\n",
+        "export interface Named { ready: boolean }\n",
+    );
+    let distinct = SOURCE.replace("amount: string", "label: string");
+    for (selected, text, member_names) in [
+        (false, SOURCE, ["amount#0", "amount#1"]),
+        (true, SOURCE, ["amount", "amount"]),
+        (false, distinct.as_str(), ["amount", "label"]),
+    ] {
+        let analysis = overload_property_package(text, selected);
+        let publication = analysis.publication();
+        publication.validate_facts().expect("overload publication");
+        let module = if selected {
+            "beacon"
+        } else {
+            "beacon/internals.d.mts"
+        };
+        let file = analysis
+            .files()
+            .iter()
+            .find(|file| file.file().path().as_str() == "internals.d.mts")
+            .expect("original declaration unit");
+        let overloads = publication
+            .declarations
+            .iter()
+            .filter(|row| {
+                row.symbol.as_str()
+                    == format!("rift://symbol/npm/beacon/~/typescript/{module}#choose")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(overloads.len(), 2);
+        assert!(
+            overloads
+                .iter()
+                .all(|row| row.public == selected && row.source_complete)
+        );
+        assert_eq!(overloads[0].range.start, 15);
+        assert_eq!(overloads[1].range.start, 82);
+        for (owner, name) in overloads.into_iter().zip(member_names) {
+            let member = publication
+                .declarations
+                .iter()
+                .find(|row| {
+                    spelled(row.symbol.as_str()) == path(&[module, "choose", name])
+                        && owner.range.start < row.range.start
+                        && row.range.end < owner.range.end
+                })
+                .unwrap_or_else(|| panic!("missing {name} in {}", owner.source));
+            assert_eq!(member.public, selected);
+            assert!(member.source_complete);
+            assert_eq!(
+                member.syntax_element_kind.as_deref(),
+                Some("property_signature")
+            );
+            let start = usize::try_from(member.range.start).expect("member start");
+            let end = usize::try_from(member.range.end).expect("member end");
+            assert_eq!(&text[start..end], member.source);
+            assert!([40, 107].contains(&start));
+            assert_eq!(end - start, if name == "label" { 13 } else { 14 });
+            assert_overload_property_owner(&analysis, file, member, owner);
+        }
+        assert!(publication.declarations.iter().any(|row| {
+            spelled(row.symbol.as_str()) == path(&[module, "Named", "ready"])
+                && row.source == "ready: boolean"
+                && row.public == selected
+        }));
+    }
+}
+
+fn overload_property_package(internal: &str, selected: bool) -> PackageAnalysis {
+    let entry = if selected {
+        "internals.d.mts"
+    } else {
+        "index.d.mts"
+    };
+    let manifest = format!(
+        r#"{{"name":"beacon","version":"1.0.0","exports":{{".":{{"types":"./{entry}"}}}}}}"#
+    );
+    fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        vec![
+            (
+                "index.d.mts",
+                "export declare function entry(n: number): number;\n",
+            ),
+            ("internals.d.mts", internal),
+        ],
+        None,
+        Some(("package.json", &manifest)),
+    )
+    .expect("TypeScript declaration package")
+}
+
+fn assert_overload_property_owner(
+    analysis: &PackageAnalysis,
+    file: &AnalyzedFile,
+    member: &rift_protocol::index::PackageSymbol,
+    owner: &rift_protocol::index::PackageSymbol,
+) {
+    let syntax = file.file().syntax();
+    let provider_id = |row: &rift_protocol::index::PackageSymbol| {
+        syntax
+            .symbols()
+            .iter()
+            .find(|symbol| {
+                symbol.item_range.start == row.range.start && symbol.item_range.end == row.range.end
+            })
+            .expect("authored syntax declaration")
+            .provider_address(
+                &syntax.language().identity_segment(),
+                file.placement().identity_path(),
+            )
+    };
+    let physical = analysis
+        .semantics
+        .syntax_contribution(&provider_id(member))
+        .expect("member contribution");
+    assert_eq!(
+        physical
+            .facts()
+            .and_then(rift_core::PortableSymbolFacts::container_reference)
+            .expect("physical overload owner")
+            .symbol()
+            .as_str(),
+        provider_id(owner)
+    );
+    let facts = syntax.static_facts().expect("authored inline type");
+    let body = facts
+        .body_members()
+        .iter()
+        .find(|row| row.member.start == member.range.start && row.member.end == member.range.end)
+        .expect("inline object type");
+    assert!(body.body.encloses(body.member));
+    assert!(facts.parameters().iter().any(|parameter| {
+        parameter.function.start == owner.range.start
+            && parameter.function.end == owner.range.end
+            && parameter.name.start == body.holder.start
+            && body.holder.encloses(body.body)
+    }));
+}
+
+#[test]
+fn secondary_typescript_overload_properties_require_distinct_parameter_owners() {
+    for text in [
+        "export declare function choose(input: { amount: number }, other: { amount: string }): number;\nexport declare function choose(input: string): string;",
+        "export declare function choose(input: { amount: number }): number;\nexport declare function choose(input: number): { amount: string };",
+        "export declare function choose(input: { nested: { amount: number } }): number;\nexport declare function choose(input: { nested: { amount: string } }): string;",
+    ] {
+        let analysis = overload_property_package(text, false);
+        assert!(
+            analysis
+                .publication()
+                .declarations
+                .iter()
+                .all(|row| !row.source.starts_with("amount:")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn versioned_types_entry_scripts_keep_their_file_identities() {
     let manifest = r#"{"name":"beacon","version":"1.0.0","main":"","types":"index.d.ts","typesVersions":{"<=5.6":{"*":["ts5.6/*"]}}}"#;
     let analysis = fixture::package_result_with_metadata(
@@ -236,6 +400,132 @@ fn the_other_file_of_a_dual_entry_keeps_its_own_module() {
         names.len(),
         modules.len(),
         "no two files share a module: {modules:?}"
+    );
+}
+
+const DUAL_ENTRY: &str = r#"{"name":"beacon","version":"1.0.0","main":"./index.cjs","exports":{"import":{"import":"./index.mjs"},"require":{"require":"./index.cjs"}}}"#;
+const INLINE_CHOOSE: &str = "expose(table, { choose: () => 0 });\n";
+const COMMONJS_CHOOSE: &str =
+    "module.exports = { choose };\nfunction choose(value) { return value; }\n";
+const ESM_OTHER_NAME: &str = "export function otherName(value) { return !value; }\n";
+
+const CHOOSE_FUNCTION: &str = "function choose(value) { return value; }";
+const INLINE_CHOOSE_PROPERTY: &str = "choose: () => 0";
+
+fn assert_dual_commonjs_placement(
+    manifest: &str,
+    file: &str,
+    source: &str,
+    property: Option<&str>,
+) {
+    let analysis = analyze(manifest, &[(file, source), ("index.mjs", ESM_OTHER_NAME)]);
+    let found = analysis.publication();
+    found.validate_facts().expect("valid dual-entry facts");
+    let unit = found
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == file)
+        .expect("CommonJS unit");
+    assert!(unit.source_complete);
+    let written = |text: &str, kind: &str| {
+        let start = u64::try_from(source.find(text).expect("written source")).expect("start");
+        let end = start + u64::try_from(text.len()).expect("length");
+        found
+            .declarations
+            .iter()
+            .find(|row| {
+                row.unit == unit.unit
+                    && row.source == text
+                    && row.source_complete
+                    && row.syntax_element_kind.as_deref() == Some(kind)
+                    && row.range.start == start
+                    && row.range.end == end
+            })
+            .unwrap_or_else(|| panic!("missing {kind} {text} in {file}"))
+    };
+    let module = format!("beacon/{file}");
+    let function = written(CHOOSE_FUNCTION, "function_declaration");
+    assert_eq!(
+        spelled(function.symbol.as_str()),
+        path(&[&module, "choose"])
+    );
+    if let Some(property) = property {
+        assert_ne!(written(property, "pair").symbol, function.symbol);
+    }
+    assert!(found.declarations.iter().any(|row| {
+        spelled(row.symbol.as_str()) == path(&[&module, "default", "choose"])
+            && row.unit == unit.unit
+            && row.source == "choose"
+    }));
+    assert!(found.declarations.iter().any(|row| {
+        spelled(row.symbol.as_str()) == path(&["beacon", "otherName"])
+            && row.source == "function otherName(value) { return !value; }"
+    }));
+}
+
+#[test]
+fn dual_commonjs_function_and_inline_key_keep_separate_declarations() {
+    const COMMONJS_ONLY: &str = r#"{"name":"beacon","version":"1.0.0","main":"./index.cjs"}"#;
+    for (argument, property) in [
+        (INLINE_CHOOSE, Some(INLINE_CHOOSE_PROPERTY)),
+        (
+            "expose(table, { getter: () => 0 });\n",
+            Some("getter: () => 0"),
+        ),
+        ("expose(table);\n", None),
+        (
+            "const readers = { choose: () => 0 }; expose(table, readers);\n",
+            Some(INLINE_CHOOSE_PROPERTY),
+        ),
+    ] {
+        let source = format!("const table = {{}};\n{argument}{COMMONJS_CHOOSE}");
+        assert_dual_commonjs_placement(DUAL_ENTRY, "index.cjs", &source, property);
+    }
+    let source = format!("const table = {{}};\n{INLINE_CHOOSE}{COMMONJS_CHOOSE}");
+    let entry = analyze(COMMONJS_ONLY, &[("index.cjs", &source)]);
+    assert!(entry.publication().declarations.iter().any(|row| {
+        spelled(row.symbol.as_str()) == path(&["beacon", "choose"])
+            && row.source == CHOOSE_FUNCTION
+            && row.source_complete
+    }));
+}
+
+#[test]
+fn explicit_commonjs_js_function_keeps_its_inline_key() {
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","type":"commonjs","main":"./index.js","exports":{"import":{"import":"./index.mjs"},"require":{"require":"./index.js"}}}"#;
+    let source = format!("const table = {{}};\n{INLINE_CHOOSE}{COMMONJS_CHOOSE}");
+    assert_dual_commonjs_placement(MANIFEST, "index.js", &source, Some(INLINE_CHOOSE_PROPERTY));
+}
+
+#[test]
+fn inline_key_does_not_restore_unchecked_commonjs_function_names() {
+    let mut restored = Vec::new();
+    for competing in [
+        "if (enabled) { function choose(value) { return !value; } }\n",
+        "choose = replacement;\n",
+        "ch\\u006fose = replacement;\n",
+        "function ch\\u006fose(value) { return !value; }\n",
+        "eval('choose = replacement');\n",
+    ] {
+        let source = format!(
+            "'use strict';\nconst table = {{}};\n{INLINE_CHOOSE}{COMMONJS_CHOOSE}{competing}"
+        );
+        let analysis = analyze(
+            DUAL_ENTRY,
+            &[("index.cjs", &source), ("index.mjs", ESM_OTHER_NAME)],
+        );
+        let found = analysis.publication();
+        found.validate_facts().expect("valid dual-entry facts");
+        if found.declarations.iter().any(|row| {
+            row.syntax_element_kind.as_deref() == Some("function_declaration")
+                && row.source.starts_with("function choose(")
+        }) {
+            restored.push(competing);
+        }
+    }
+    assert!(
+        restored.is_empty(),
+        "unchecked function declarations retained: {restored:?}"
     );
 }
 

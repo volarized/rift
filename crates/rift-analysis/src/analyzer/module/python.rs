@@ -10,10 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProjectPath;
 use rift_protocol::read::ProjectPath as ObservationPath;
-use rift_syntax::SyntaxLimits;
+use rift_syntax::{SyntaxLimits, SyntaxSymbol};
 use serde::Deserialize;
 
 use crate::{ModulePlacementInput, PackageImportRoot, PackageImportRootOrigin, PackageSource};
+
+pub(crate) fn is_scoped_alias(symbol: &SyntaxSymbol) -> bool {
+    symbol.kind == "python_scoped_alias"
+}
 
 #[derive(Default, Deserialize)]
 struct Metadata {

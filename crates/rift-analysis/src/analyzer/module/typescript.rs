@@ -555,7 +555,10 @@ pub(crate) fn conflicting_export_identities(exports: &[ExportBinding]) -> BTreeS
 fn binding_name(source: &str, range: ByteRange) -> Option<String> {
     let start = usize::try_from(range.start).ok()?;
     let end = usize::try_from(range.end).ok()?;
-    let token = source.get(start..end)?;
+    binding_name_from_token(source.get(start..end)?)
+}
+
+pub(crate) fn binding_name_from_token(token: &str) -> Option<String> {
     if token.starts_with('"') {
         return serde_json::from_str(token).ok();
     }
