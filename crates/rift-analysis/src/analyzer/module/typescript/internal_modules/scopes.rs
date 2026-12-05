@@ -24,6 +24,7 @@ mod function_arguments;
 mod method_return_pairs;
 mod mixed_shorthand;
 mod module_assignment_shorthand;
+mod overload_properties;
 mod private_return_functions;
 mod restored_arguments;
 mod scoped_initializer_children;

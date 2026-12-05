@@ -145,6 +145,7 @@ fn module_scoped_anchors(
     scopes.place_scoped_call_argument_properties(file, &withheld, anchors, &mut physical);
     scopes.place_default_array_properties(file, &withheld, anchors, &mut physical);
     physical.extend(scopes.withheld_union_properties(file, &withheld, anchors));
+    physical.extend(scopes.withheld_overload_properties(file, &withheld, anchors, &physical));
     physical.extend(scopes.withheld_conditional_properties(
         file,
         &withheld,

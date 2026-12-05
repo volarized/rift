@@ -93,6 +93,170 @@ pub(super) fn public(analysis: &PackageAnalysis, segments: &[&str], file: &str) 
 }
 
 #[test]
+fn secondary_typescript_overload_properties_keep_their_physical_owners() {
+    const SOURCE: &str = concat!(
+        "export declare function choose(input: { amount: number }): number;\n",
+        "export declare function choose(input: { amount: string }): string;\n",
+        "export interface Named { ready: boolean }\n",
+    );
+    let distinct = SOURCE.replace("amount: string", "label: string");
+    for (selected, text, member_names) in [
+        (false, SOURCE, ["amount#0", "amount#1"]),
+        (true, SOURCE, ["amount", "amount"]),
+        (false, distinct.as_str(), ["amount", "label"]),
+    ] {
+        let analysis = overload_property_package(text, selected);
+        let publication = analysis.publication();
+        publication.validate_facts().expect("overload publication");
+        let module = if selected {
+            "beacon"
+        } else {
+            "beacon/internals.d.mts"
+        };
+        let file = analysis
+            .files()
+            .iter()
+            .find(|file| file.file().path().as_str() == "internals.d.mts")
+            .expect("original declaration unit");
+        let overloads = publication
+            .declarations
+            .iter()
+            .filter(|row| {
+                row.symbol.as_str()
+                    == format!("rift://symbol/npm/beacon/~/typescript/{module}#choose")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(overloads.len(), 2);
+        assert!(
+            overloads
+                .iter()
+                .all(|row| row.public == selected && row.source_complete)
+        );
+        assert_eq!(overloads[0].range.start, 15);
+        assert_eq!(overloads[1].range.start, 82);
+        for (owner, name) in overloads.into_iter().zip(member_names) {
+            let member = publication
+                .declarations
+                .iter()
+                .find(|row| {
+                    spelled(row.symbol.as_str()) == path(&[module, "choose", name])
+                        && owner.range.start < row.range.start
+                        && row.range.end < owner.range.end
+                })
+                .unwrap_or_else(|| panic!("missing {name} in {}", owner.source));
+            assert_eq!(member.public, selected);
+            assert!(member.source_complete);
+            assert_eq!(
+                member.syntax_element_kind.as_deref(),
+                Some("property_signature")
+            );
+            let start = usize::try_from(member.range.start).expect("member start");
+            let end = usize::try_from(member.range.end).expect("member end");
+            assert_eq!(&text[start..end], member.source);
+            assert!([40, 107].contains(&start));
+            assert_eq!(end - start, if name == "label" { 13 } else { 14 });
+            assert_overload_property_owner(&analysis, file, member, owner);
+        }
+        assert!(publication.declarations.iter().any(|row| {
+            spelled(row.symbol.as_str()) == path(&[module, "Named", "ready"])
+                && row.source == "ready: boolean"
+                && row.public == selected
+        }));
+    }
+}
+
+fn overload_property_package(internal: &str, selected: bool) -> PackageAnalysis {
+    let entry = if selected {
+        "internals.d.mts"
+    } else {
+        "index.d.mts"
+    };
+    let manifest = format!(
+        r#"{{"name":"beacon","version":"1.0.0","exports":{{".":{{"types":"./{entry}"}}}}}}"#
+    );
+    fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        vec![
+            (
+                "index.d.mts",
+                "export declare function entry(n: number): number;\n",
+            ),
+            ("internals.d.mts", internal),
+        ],
+        None,
+        Some(("package.json", &manifest)),
+    )
+    .expect("TypeScript declaration package")
+}
+
+fn assert_overload_property_owner(
+    analysis: &PackageAnalysis,
+    file: &AnalyzedFile,
+    member: &rift_protocol::index::PackageSymbol,
+    owner: &rift_protocol::index::PackageSymbol,
+) {
+    let syntax = file.file().syntax();
+    let provider_id = |row: &rift_protocol::index::PackageSymbol| {
+        syntax
+            .symbols()
+            .iter()
+            .find(|symbol| {
+                symbol.item_range.start == row.range.start && symbol.item_range.end == row.range.end
+            })
+            .expect("authored syntax declaration")
+            .provider_address(
+                &syntax.language().identity_segment(),
+                file.placement().identity_path(),
+            )
+    };
+    let physical = analysis
+        .semantics
+        .syntax_contribution(&provider_id(member))
+        .expect("member contribution");
+    assert_eq!(
+        physical
+            .facts()
+            .and_then(rift_core::PortableSymbolFacts::container_reference)
+            .expect("physical overload owner")
+            .symbol()
+            .as_str(),
+        provider_id(owner)
+    );
+    let facts = syntax.static_facts().expect("authored inline type");
+    let body = facts
+        .body_members()
+        .iter()
+        .find(|row| row.member.start == member.range.start && row.member.end == member.range.end)
+        .expect("inline object type");
+    assert!(body.body.encloses(body.member));
+    assert!(facts.parameters().iter().any(|parameter| {
+        parameter.function.start == owner.range.start
+            && parameter.function.end == owner.range.end
+            && parameter.name.start == body.holder.start
+            && body.holder.encloses(body.body)
+    }));
+}
+
+#[test]
+fn secondary_typescript_overload_properties_require_distinct_parameter_owners() {
+    for text in [
+        "export declare function choose(input: { amount: number }, other: { amount: string }): number;\nexport declare function choose(input: string): string;",
+        "export declare function choose(input: { amount: number }): number;\nexport declare function choose(input: number): { amount: string };",
+        "export declare function choose(input: { nested: { amount: number } }): number;\nexport declare function choose(input: { nested: { amount: string } }): string;",
+    ] {
+        let analysis = overload_property_package(text, false);
+        assert!(
+            analysis
+                .publication()
+                .declarations
+                .iter()
+                .all(|row| !row.source.starts_with("amount:")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn versioned_types_entry_scripts_keep_their_file_identities() {
     let manifest = r#"{"name":"beacon","version":"1.0.0","main":"","types":"index.d.ts","typesVersions":{"<=5.6":{"*":["ts5.6/*"]}}}"#;
     let analysis = fixture::package_result_with_metadata(
