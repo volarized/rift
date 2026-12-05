@@ -14,6 +14,7 @@ use harness::{
 };
 use rift_mcp::{BuildCheckout, PRESENCE_POLL_INTERVAL, ServerPresence};
 use rift_protocol::lock::SERVER_LOCK_FILE_NAME;
+use rift_tracing::{LogQuery, LogRecord, LogStore};
 use rmcp::model::ReadResourceRequestParams;
 
 /// Longest one case waits for persisted records, including CLI reads.
@@ -166,44 +167,68 @@ async fn a_component_filter_returns_only_that_component() -> TestResult {
 }
 
 #[tokio::test]
-async fn the_logs_command_prints_the_recorded_set_oldest_first() -> TestResult {
-    let directory = workspace()?;
-    let _stop = StopOnDrop::new(directory.path());
-    let failure_window = FailureWindow::begin(directory.path());
-    let client = proxy_client(directory.path()).await?;
-    within("a tool listing", client.list_tools(None)).await??;
-    let seen = recorded(directory.path(), &[]).await?;
-    let oldest = seen.first().ok_or("the recorded set carries a line")?;
+async fn the_logs_command_prints_and_tails_records_in_store_order() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    std::fs::write(root.join("rift.toml"), "")?;
+    let state = root.join(".rift");
+    std::fs::create_dir(&state)?;
+    let store = LogStore::open(&state.join("metrics"), None).await?;
+    let appended = [
+        (3, "first written"),
+        (1, "second written"),
+        (2, "last written"),
+    ];
+    store
+        .append(
+            appended.map(|(stamp, message)| {
+                LogRecord::new(stamp, "info", "rift", "index", "index.build", message, "{}")
+            }),
+            1_000,
+        )
+        .await?;
+    let stored = store
+        .reader()
+        .connect()?
+        .following(&LogQuery::newest(appended.len()))?;
+    store
+        .close(tokio::time::Instant::now() + RECORDED_WAIT_MAX)
+        .await?;
+    assert_eq!(
+        stored
+            .iter()
+            .map(|stored| (stored.record().recorded_at_ms(), stored.record().message()))
+            .collect::<Vec<_>>(),
+        appended
+    );
 
-    let printed = run_rift(directory.path(), &["server", "logs"]).await?;
+    let printed = run_rift(root, &["server", "logs"]).await?;
 
     require_success(&printed, "rift server logs")?;
     let lines = printed_lines(&printed);
-    assert!(!lines.is_empty(), "{lines:?}");
-    let mut previous = String::new();
-    for line in &lines {
-        let stamp = harness::printed_timestamp(line);
-        assert!(
-            stamp.is_some(),
-            "every line opens with a UTC timestamp: {line:?}"
-        );
-        let stamp = stamp.unwrap_or_default().to_owned();
-        assert!(stamp >= previous, "records print oldest first: {lines:?}");
-        previous = stamp;
+    assert_eq!(lines.len(), stored.len());
+    for (line, stored) in lines.iter().zip(&stored) {
+        let record = stored.record();
+        let stamp = format!("1970-01-01 00:00:00.{:03}Z", record.recorded_at_ms());
+        assert_eq!(harness::printed_timestamp(line), Some(stamp.as_str()));
+        assert!(line.ends_with(record.message()), "{line:?}");
     }
-    assert!(
-        lines.len() >= seen.len(),
-        "the command prints at least what the earlier CLI read answered: {lines:?}"
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.split_whitespace().eq(oldest.split_whitespace())),
-        "the command prints the earlier CLI read's oldest record: \
-         {oldest:?} missing from {lines:?}"
-    );
-    client.cancel().await?;
-    failure_window.passed();
+
+    let tailed = run_rift(root, &["server", "logs", "--tail", "2", "--json"]).await?;
+    require_success(&tailed, "rift server logs --tail 2 --json")?;
+    let tail: Vec<serde_json::Value> = std::str::from_utf8(&tailed.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(tail.len(), 2);
+    for (printed, stored) in tail.iter().zip(&stored[1..]) {
+        let record = stored.record();
+        assert_eq!(printed["message"], record.message());
+        assert_eq!(
+            printed["recorded_at"],
+            format!("1970-01-01T00:00:00.{:03}Z", record.recorded_at_ms())
+        );
+    }
     Ok(())
 }
 
