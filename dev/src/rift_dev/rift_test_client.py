@@ -21,10 +21,10 @@ import tomllib
 import traceback
 import xml.etree.ElementTree as ET
 from collections.abc import (
-    AsyncIterator,
+    AsyncGenerator,
     Callable,
     Coroutine,
-    Iterator,
+    Generator,
     Mapping,
     Sequence,
 )
@@ -188,7 +188,7 @@ def remaining_seconds(seconds: float) -> float:
 
 
 @asynccontextmanager
-async def gate_deadline(name: str, seconds: float) -> AsyncIterator[None]:
+async def gate_deadline(name: str, seconds: float) -> AsyncGenerator[None, None]:
     """Bound direct callers as well as CLI runs, including synchronous work.
 
     asyncio.timeout schedules cancellation on the event loop. The elapsed check
@@ -525,7 +525,7 @@ def failure_window(
 @contextmanager
 def stderr_log(
     path: Path | None = None, *, output: BinaryIO | None = None
-) -> Iterator[TextIO]:
+) -> Generator[TextIO, None, None]:
     """Give the SDK a real stderr handle backed by the shared bounded drain.
 
     The SDK must close its process before this context exits. On overflow the
@@ -1155,7 +1155,7 @@ class Server:
     @asynccontextmanager
     async def connect(
         self, call_seconds: float = 120.0, *, log_path: Path | None = None
-    ) -> AsyncIterator[Client]:
+    ) -> AsyncGenerator[Client, None]:
         """Connect through the SDK's real `rift mcp` stdio subprocess.
 
         `call_seconds` is the session's own read timeout; the client's deadline stands

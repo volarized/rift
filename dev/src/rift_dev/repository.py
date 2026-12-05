@@ -13,7 +13,7 @@ tags from here.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -36,7 +36,7 @@ HTTP_SCHEMES = ("https://", "http://")
 
 
 @contextmanager
-def opened(path: Path = REPOSITORY) -> Iterator[Repo]:
+def opened(path: Path = REPOSITORY) -> Generator[Repo, None, None]:
     """The repository checked out at `path`, closed when the context ends."""
     with Repo(str(path)) as repository:
         yield repository

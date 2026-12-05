@@ -17,10 +17,10 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
 from rift_dev import trace
 
 
-def _windows_accept_error(code: int) -> OSError:
-    error = OSError("simulated Windows accept error")
-    error.winerror = code
-    return error
+class _WindowsAcceptError(OSError):
+    def __init__(self, code: int) -> None:
+        super().__init__("simulated Windows accept error")
+        self.winerror = code
 
 
 class AcceptRetryTests(unittest.IsolatedAsyncioTestCase):
@@ -28,7 +28,7 @@ class AcceptRetryTests(unittest.IsolatedAsyncioTestCase):
         accepted = object()
         accept = AsyncMock(
             side_effect=[
-                _windows_accept_error(trace.WINDOWS_ERROR_NETNAME_DELETED),
+                _WindowsAcceptError(trace.WINDOWS_ERROR_NETNAME_DELETED),
                 accepted,
             ]
         )
@@ -39,7 +39,7 @@ class AcceptRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(accept.await_count, 2)
 
     async def test_other_errors_and_cancellation_leave_accept_unchanged(self) -> None:
-        for error in (_windows_accept_error(5), asyncio.CancelledError()):
+        for error in (_WindowsAcceptError(5), asyncio.CancelledError()):
             with self.subTest(error=type(error)), socket.socket() as listener:
                 accept = AsyncMock(side_effect=error)
                 with self.assertRaises(type(error)) as failure:
@@ -54,7 +54,7 @@ class AcceptRetryTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(close=close), socket.socket() as listener:
                 if close:
                     listener.close()
-                error = _windows_accept_error(trace.WINDOWS_ERROR_NETNAME_DELETED)
+                error = _WindowsAcceptError(trace.WINDOWS_ERROR_NETNAME_DELETED)
                 accept = AsyncMock(side_effect=error)
                 with self.assertRaises(OSError) as failure:
                     await trace._accept_after_windows_disconnect(accept, listener)
@@ -104,7 +104,11 @@ class IntakeTests(unittest.TestCase):
     def test_a_failed_close_leaves_settle_returning(self) -> None:
         intake = trace.Intake()
         release = threading.Event()
-        intake.put(0, release.wait)
+
+        def wait_for_release() -> None:
+            release.wait()
+
+        intake.put(0, wait_for_release)
         try:
             with (
                 patch.object(trace, "INTAKE_STOP_SECONDS", 0.05),
@@ -136,7 +140,7 @@ if sys.platform == "win32":
                 if len(listeners) == 1:
                     result = asyncio.get_running_loop().create_future()
                     result.set_exception(
-                        _windows_accept_error(trace.WINDOWS_ERROR_NETNAME_DELETED)
+                        _WindowsAcceptError(trace.WINDOWS_ERROR_NETNAME_DELETED)
                     )
                     return result
                 return original_accept(proactor, listener)

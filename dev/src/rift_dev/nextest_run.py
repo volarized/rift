@@ -13,7 +13,7 @@ import time
 import tomllib
 import uuid
 import zlib
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from statistics import median
@@ -255,7 +255,7 @@ class RunSummary(CollectionSummary):
 
 
 @contextmanager
-def retained_collector(directory: Path) -> Iterator[Collector]:
+def retained_collector(directory: Path) -> Generator[Collector, None, None]:
     """Keep scenario telemetry through server cleanup and collector shutdown."""
     directory.mkdir(parents=True, exist_ok=True)
     artifact = ArtifactStore(directory / "telemetry.jsonl.gz", {})

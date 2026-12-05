@@ -45,7 +45,7 @@ import time
 import traceback
 import zlib
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -1444,7 +1444,7 @@ def collector(
     logs_max: int = LOGS_MAX,
     cases: CaseStore | None = None,
     request_observer: Callable[[ExportRequest], None] | None = None,
-) -> Iterator[Collector]:
+) -> Generator[Collector, None, None]:
     """Serves a receiver on `127.0.0.1` from a thread until the block exits.
 
     The socket is bound before the thread starts, on a port the system picks, and the

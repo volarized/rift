@@ -576,7 +576,8 @@ def index_database(root: Path) -> Path:
 def checkout_generation(connection: sqlite3.Connection, root: Path) -> int:
     """The generation the checkout at `root` serves from the repository index."""
     directories = git_directories(root)
-    require(directories is not None, f"{root} is not a Git checkout")
+    if directories is None:
+        raise AssertionError(f"{root} is not a Git checkout")
     registration = (directories[0] / "rift-worktree-id").read_bytes()
     heads = connection.execute(
         "SELECT generation FROM repo_views WHERE registration = ?", (registration,)

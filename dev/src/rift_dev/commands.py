@@ -29,7 +29,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -288,7 +288,7 @@ class Command:
             return output
 
     @contextmanager
-    def spawn(self, log: BinaryIO | None = None) -> Iterator[Process]:
+    def spawn(self, log: BinaryIO | None = None) -> Generator[Process, None, None]:
         """Starts the program and owns it, with every descendant, until the context ends.
 
         Stdout and stderr go together to `log`, or to the process's `stdout` pipe
@@ -479,7 +479,7 @@ class Drain:
 
 
 @contextmanager
-def termination_handler() -> Iterator[None]:
+def termination_handler() -> Generator[None, None, None]:
     """Turn SIGTERM into unwinding so nextest's grace period reaches child cleanup."""
     if threading.current_thread() is not threading.main_thread():
         yield
@@ -546,7 +546,7 @@ def stop_children(children: Sequence[psutil.Process], deadline: float) -> None:
 @contextmanager
 def owned_environment(
     environment: Mapping[str, str] | None,
-) -> Iterator[dict[str, str]]:
+) -> Generator[dict[str, str], None, None]:
     """Track cooperating Unix children around a transport that creates its own process.
 
     The MCP SDK's stdio transport starts the server itself and receives this
@@ -667,7 +667,7 @@ class GroupOwner:
         self.pid = pid
 
     @contextmanager
-    def active(self) -> Iterator[None]:
+    def active(self) -> Generator[None, None, None]:
         """Pass owners to nested commands and explicit SDK environments in this context."""
         token = _OWNERS.set(tuple(self.environment[OWNER_ENV].split(",")))
         try:
@@ -840,7 +840,7 @@ def owned_process(
     *,
     stdout: IO[bytes] | int = subprocess.PIPE,
     stderr: int = subprocess.PIPE,
-) -> Iterator[subprocess.Popen[bytes]]:
+) -> Generator[subprocess.Popen[bytes], None, None]:
     """Start `command` under this platform's owner, and stop what remains on exit."""
     owner = process_owner(environment)
     process: subprocess.Popen[bytes] | None = None
