@@ -239,6 +239,132 @@ fn the_other_file_of_a_dual_entry_keeps_its_own_module() {
     );
 }
 
+const DUAL_ENTRY: &str = r#"{"name":"beacon","version":"1.0.0","main":"./index.cjs","exports":{"import":{"import":"./index.mjs"},"require":{"require":"./index.cjs"}}}"#;
+const INLINE_CHOOSE: &str = "expose(table, { choose: () => 0 });\n";
+const COMMONJS_CHOOSE: &str =
+    "module.exports = { choose };\nfunction choose(value) { return value; }\n";
+const ESM_OTHER_NAME: &str = "export function otherName(value) { return !value; }\n";
+
+const CHOOSE_FUNCTION: &str = "function choose(value) { return value; }";
+const INLINE_CHOOSE_PROPERTY: &str = "choose: () => 0";
+
+fn assert_dual_commonjs_placement(
+    manifest: &str,
+    file: &str,
+    source: &str,
+    property: Option<&str>,
+) {
+    let analysis = analyze(manifest, &[(file, source), ("index.mjs", ESM_OTHER_NAME)]);
+    let found = analysis.publication();
+    found.validate_facts().expect("valid dual-entry facts");
+    let unit = found
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == file)
+        .expect("CommonJS unit");
+    assert!(unit.source_complete);
+    let written = |text: &str, kind: &str| {
+        let start = u64::try_from(source.find(text).expect("written source")).expect("start");
+        let end = start + u64::try_from(text.len()).expect("length");
+        found
+            .declarations
+            .iter()
+            .find(|row| {
+                row.unit == unit.unit
+                    && row.source == text
+                    && row.source_complete
+                    && row.syntax_element_kind.as_deref() == Some(kind)
+                    && row.range.start == start
+                    && row.range.end == end
+            })
+            .unwrap_or_else(|| panic!("missing {kind} {text} in {file}"))
+    };
+    let module = format!("beacon/{file}");
+    let function = written(CHOOSE_FUNCTION, "function_declaration");
+    assert_eq!(
+        spelled(function.symbol.as_str()),
+        path(&[&module, "choose"])
+    );
+    if let Some(property) = property {
+        assert_ne!(written(property, "pair").symbol, function.symbol);
+    }
+    assert!(found.declarations.iter().any(|row| {
+        spelled(row.symbol.as_str()) == path(&[&module, "default", "choose"])
+            && row.unit == unit.unit
+            && row.source == "choose"
+    }));
+    assert!(found.declarations.iter().any(|row| {
+        spelled(row.symbol.as_str()) == path(&["beacon", "otherName"])
+            && row.source == "function otherName(value) { return !value; }"
+    }));
+}
+
+#[test]
+fn dual_commonjs_function_and_inline_key_keep_separate_declarations() {
+    const COMMONJS_ONLY: &str = r#"{"name":"beacon","version":"1.0.0","main":"./index.cjs"}"#;
+    for (argument, property) in [
+        (INLINE_CHOOSE, Some(INLINE_CHOOSE_PROPERTY)),
+        (
+            "expose(table, { getter: () => 0 });\n",
+            Some("getter: () => 0"),
+        ),
+        ("expose(table);\n", None),
+        (
+            "const readers = { choose: () => 0 }; expose(table, readers);\n",
+            Some(INLINE_CHOOSE_PROPERTY),
+        ),
+    ] {
+        let source = format!("const table = {{}};\n{argument}{COMMONJS_CHOOSE}");
+        assert_dual_commonjs_placement(DUAL_ENTRY, "index.cjs", &source, property);
+    }
+    let source = format!("const table = {{}};\n{INLINE_CHOOSE}{COMMONJS_CHOOSE}");
+    let entry = analyze(COMMONJS_ONLY, &[("index.cjs", &source)]);
+    assert!(entry.publication().declarations.iter().any(|row| {
+        spelled(row.symbol.as_str()) == path(&["beacon", "choose"])
+            && row.source == CHOOSE_FUNCTION
+            && row.source_complete
+    }));
+}
+
+#[test]
+fn explicit_commonjs_js_function_keeps_its_inline_key() {
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","type":"commonjs","main":"./index.js","exports":{"import":{"import":"./index.mjs"},"require":{"require":"./index.js"}}}"#;
+    let source = format!("const table = {{}};\n{INLINE_CHOOSE}{COMMONJS_CHOOSE}");
+    assert_dual_commonjs_placement(MANIFEST, "index.js", &source, Some(INLINE_CHOOSE_PROPERTY));
+}
+
+#[test]
+fn inline_key_does_not_restore_unchecked_commonjs_function_names() {
+    let mut restored = Vec::new();
+    for competing in [
+        "if (enabled) { function choose(value) { return !value; } }\n",
+        "choose = replacement;\n",
+        "ch\\u006fose = replacement;\n",
+        "function ch\\u006fose(value) { return !value; }\n",
+        "eval('choose = replacement');\n",
+    ] {
+        let source = format!(
+            "'use strict';\nconst table = {{}};\n{INLINE_CHOOSE}{COMMONJS_CHOOSE}{competing}"
+        );
+        let analysis = analyze(
+            DUAL_ENTRY,
+            &[("index.cjs", &source), ("index.mjs", ESM_OTHER_NAME)],
+        );
+        let found = analysis.publication();
+        found.validate_facts().expect("valid dual-entry facts");
+        if found.declarations.iter().any(|row| {
+            row.syntax_element_kind.as_deref() == Some("function_declaration")
+                && row.source.starts_with("function choose(")
+        }) {
+            restored.push(competing);
+        }
+    }
+    assert!(
+        restored.is_empty(),
+        "unchecked function declarations retained: {restored:?}"
+    );
+}
+
 #[test]
 fn an_entry_keeps_the_name_another_file_would_take() {
     let analysis = analyze(

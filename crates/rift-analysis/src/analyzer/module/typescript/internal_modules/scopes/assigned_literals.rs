@@ -29,17 +29,9 @@ pub(super) fn array_owners<'source>(
         return BTreeMap::new();
     }
     let mut bindings = BTreeMap::<&str, Vec<&StaticBinding>>::new();
-    let mut unchecked_scopes = facts
-        .unsupported_bindings()
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>();
     for binding in facts.bindings() {
         if let Some(name) = text(source, binding.name) {
             bindings.entry(name).or_default().push(binding);
-            if name.contains("\\u") {
-                unchecked_scopes.insert(binding.scope);
-            }
         }
     }
     let mut writes = BTreeMap::<&str, Vec<ByteRange>>::new();
@@ -48,7 +40,7 @@ pub(super) fn array_owners<'source>(
             writes.entry(name).or_default().push(*range);
         }
     }
-    let escaped_writes = escaped_lexical_writes(source, facts, &assigned);
+    let unchecked = UncheckedBindings::captured(source, facts);
     let bodies = facts
         .body_members()
         .iter()
@@ -80,18 +72,12 @@ pub(super) fn array_owners<'source>(
             let receiver_name = text(source, target.receiver)?;
             let receiver_bindings = bindings.get(receiver_name)?;
             let receiver_writes = writes.get(receiver_name).map(Vec::as_slice);
-            // Binding names preserve their source spelling. An escaped binding or write
-            // can refer to this function even when its written name differs.
             if owner.syntax_element_kind == Some("function_declaration")
-                && !unchecked_scopes
-                    .iter()
-                    .any(|scope| scope.encloses(target.range))
                 && checked_binding(owner, target.range, receiver_bindings).is_some_and(|binding| {
-                    !receiver_writes
-                        .into_iter()
-                        .flatten()
-                        .chain(&escaped_writes)
-                        .any(|write| binding.scope.encloses(*write))
+                    unchecked.permits(target.range, binding.scope)
+                        && receiver_writes.is_none_or(|writes| {
+                            !writes.iter().any(|write| binding.scope.encloses(*write))
+                        })
                 })
             {
                 return Some((holder, owner.qualified_name.as_str()));
@@ -212,22 +198,52 @@ pub(super) fn local_assignment_owners<'source>(
         .collect()
 }
 
-fn escaped_lexical_writes(
-    source: &str,
-    facts: &StaticFacts,
-    assigned: &BTreeSet<ByteRange>,
-) -> BTreeSet<ByteRange> {
-    let mut escaped = assigned
-        .iter()
-        .copied()
-        .filter(|range| text(source, *range).is_some_and(|target| target.contains("\\u")))
-        .collect::<BTreeSet<_>>();
-    if !escaped.is_empty() {
-        for member in facts.members() {
-            escaped.remove(&member.range);
+/// Captured scopes and writes that can prevent checks of a written function binding.
+pub(super) struct UncheckedBindings {
+    scopes: BTreeSet<ByteRange>,
+    escaped_writes: BTreeSet<ByteRange>,
+}
+
+impl UncheckedBindings {
+    pub(super) fn captured(source: &str, facts: &StaticFacts) -> Self {
+        // Binding names preserve their source spelling. An escaped binding or write
+        // can change the name in scope even when its written spelling differs.
+        let escaped = |range| text(source, range).is_some_and(|name| name.contains("\\u"));
+        let scopes = facts
+            .unsupported_bindings()
+            .iter()
+            .copied()
+            .chain(
+                facts
+                    .bindings()
+                    .iter()
+                    .filter_map(|binding| escaped(binding.name).then_some(binding.scope)),
+            )
+            .collect();
+        let mut escaped_writes = facts
+            .assignments()
+            .iter()
+            .copied()
+            .filter(|&range| escaped(range))
+            .collect::<BTreeSet<_>>();
+        if !escaped_writes.is_empty() {
+            for member in facts.members() {
+                escaped_writes.remove(&member.range);
+            }
+        }
+        Self {
+            scopes,
+            escaped_writes,
         }
     }
-    escaped
+
+    pub(super) fn permits(&self, site: ByteRange, scope: ByteRange) -> bool {
+        !self.scopes.iter().any(|unchecked| unchecked.encloses(site))
+            && !self
+                .escaped_writes
+                .iter()
+                .any(|write| scope.encloses(*write))
+    }
 }
 
 fn direct_member(source: &str, member: &StaticMember) -> bool {

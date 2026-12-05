@@ -8,8 +8,8 @@ use rift_syntax::{ByteRange, StaticBindingKind};
 
 use super::super::super::{Loader, binding_name, observations};
 use super::{
-    PackageFiles, PackageImports, PackageMetadata, PackageScopes, ProjectPath, SelectedFile,
-    is_foreign, nearest_scope, selected_source_is_valid,
+    NestedManifest, PackageFiles, PackageImports, PackageMetadata, PackageScopes, ProjectPath,
+    SelectedFile, is_foreign, nearest_scope, selected_source_is_valid,
 };
 use crate::{EnclosingDefinitions, static_resolution::commonjs_literal_require};
 
@@ -45,16 +45,7 @@ pub(super) fn modules(
                 );
             }
             Some((scope, Some(manifest))) if is_foreign(path, foreign) => {
-                let module_type = match manifest.module_type.as_ref() {
-                    None => None,
-                    Some(value) => {
-                        let Some(value) = value.as_str() else {
-                            continue;
-                        };
-                        Some(value)
-                    }
-                };
-                if let Some(loader) = loader(file, module_type) {
+                if let Some(loader) = nested_loader(file, manifest) {
                     available.insert(file.path, (file, scope, loader));
                 }
             }
@@ -91,7 +82,15 @@ fn checked(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -> bool {
         && selected_source_is_valid(files, file)
 }
 
-fn loader(file: &SelectedFile<'_>, module_type: Option<&str>) -> Option<Loader> {
+pub(super) fn nested_loader(file: &SelectedFile<'_>, manifest: &NestedManifest) -> Option<Loader> {
+    let module_type = match manifest.module_type.as_ref() {
+        None => None,
+        Some(value) => Some(value.as_str()?),
+    };
+    loader(file, module_type)
+}
+
+pub(super) fn loader(file: &SelectedFile<'_>, module_type: Option<&str>) -> Option<Loader> {
     match Path::new(file.path.as_str()).extension()?.to_str()? {
         "cjs" => Some(Loader::CommonJs),
         "mjs" => Some(Loader::Module),

@@ -278,11 +278,16 @@ struct ModuleArgumentBindings {
     local: BTreeSet<ByteRange>,
     required: BTreeSet<ByteRange>,
     writes: BTreeSet<String>,
+    functions: Option<assigned_literals::UncheckedBindings>,
 }
 
 impl ModuleArgumentBindings {
-    fn captured(source: &str, facts: &StaticFacts) -> Self {
-        let mut bound = Self::default();
+    fn captured(source: &str, facts: &StaticFacts, commonjs: bool) -> Self {
+        let mut bound = Self {
+            functions: (commonjs && !facts.has_javascript_module_statement())
+                .then(|| assigned_literals::UncheckedBindings::captured(source, facts)),
+            ..Self::default()
+        };
         for binding in facts.bindings() {
             match binding.kind {
                 StaticBindingKind::Local | StaticBindingKind::JavaScriptClassValue { .. } => {
@@ -300,6 +305,24 @@ impl ModuleArgumentBindings {
             .filter_map(|&range| binding_name(source, range))
             .collect();
         bound
+    }
+
+    fn permits(
+        &self,
+        binding: &SyntaxSymbol,
+        property: ByteRange,
+        module_scope: Option<ByteRange>,
+    ) -> bool {
+        if binding.is_ecmascript_package_binding() || self.writes.contains(binding.name.as_str()) {
+            return false;
+        }
+        match binding.syntax_element_kind {
+            Some("class_declaration" | "variable_declarator") => true,
+            Some("function_declaration") => module_scope
+                .zip(self.functions.as_ref())
+                .is_some_and(|(scope, bindings)| bindings.permits(property, scope)),
+            _ => false,
+        }
     }
 }
 
@@ -402,6 +425,7 @@ impl<'source> FileScopes<'source> {
         file: &SelectedFile<'source>,
         repeated: &mut BTreeSet<&'source str>,
         anchors: &BTreeMap<String, SymbolFqdn>,
+        commonjs: bool,
     ) -> ScopedIdentityAnchors {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !repeated.is_empty()
@@ -418,7 +442,7 @@ impl<'source> FileScopes<'source> {
                 groups.entry(name).or_default().push(symbol);
             }
         }
-        let bound = ModuleArgumentBindings::captured(file.source, facts);
+        let bound = ModuleArgumentBindings::captured(file.source, facts, commonjs);
         let mut physical = BTreeMap::new();
         let candidates = groups
             .into_iter()
@@ -432,19 +456,18 @@ impl<'source> FileScopes<'source> {
                     (*a, *b)
                 };
                 let binding_name = binding.name_range?;
+                let nested = (self.lexical(binding, file.source) != self.source)
+                    .then_some(binding.item_range);
                 if property.syntax_element_kind != Some("pair")
-                    || !matches!(
-                        binding.syntax_element_kind,
-                        Some("class_declaration" | "variable_declarator")
+                    || !bound.permits(
+                        binding,
+                        property.item_range,
+                        nested.is_none().then_some(self.source),
                     )
-                    || binding.is_ecmascript_package_binding()
-                    || bound.writes.contains(binding.name.as_str())
                     || !self.body_members.contains_key(&property.item_range)
                 {
                     return None;
                 }
-                let nested = (self.lexical(binding, file.source) != self.source)
-                    .then_some(binding.item_range);
                 if nested.is_none() && (binding.container.is_some() || property.container.is_some())
                 {
                     return None;
