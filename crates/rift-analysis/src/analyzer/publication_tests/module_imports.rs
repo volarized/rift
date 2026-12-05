@@ -8637,6 +8637,154 @@ fn checked_commonjs_callbacks_keep_same_file_variable_reads() {
     }));
 }
 
+const COMMONJS_FUNCTION_ASSIGNMENTS: &str = concat!(
+    "function verify(value) {\n",
+    "  if (!value) return verify.errors = [{ params: { missing: value } }], false;\n",
+    "  if (value === 1) return verify.errors = [{ params: { wrong: value } }], false;\n",
+    "  return true;\n",
+    "}\n",
+    "exports.verify = verify;\n",
+);
+const COMMONJS_FUNCTION_CONSUMER: &str =
+    "const check = require('./check.js'); exports.run = check.verify;";
+fn analyze_commonjs_function_assignments(sources: Vec<(&str, &str)>) -> PackageAnalysis {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"commonjs","main":"index.js"}"#;
+    fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        sources,
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("checked CommonJS function")
+}
+
+#[test]
+fn secondary_commonjs_function_keeps_its_written_array_properties() {
+    let source = COMMONJS_FUNCTION_ASSIGNMENTS;
+    let entry = analyze_commonjs_function_assignments(vec![("index.js", source)]);
+    let secondary = analyze_commonjs_function_assignments(vec![
+        ("index.js", COMMONJS_FUNCTION_CONSUMER),
+        ("check.js", source),
+    ]);
+    for (path, result) in [("index.js", entry), ("check.js", secondary)] {
+        let found = result.publication();
+        found
+            .validate_facts()
+            .expect("valid function property facts");
+        let unit = &found
+            .units
+            .iter()
+            .find(|unit| unit.path.0 == path)
+            .expect("written source")
+            .unit;
+        let function = found
+            .declarations
+            .iter()
+            .find(|row| {
+                row.unit == *unit
+                    && row.syntax_element_kind.as_deref() == Some("function_declaration")
+                    && row.source.starts_with("function verify(value)")
+            })
+            .expect("checked lexical function");
+        let property = |written| {
+            let start = source.find(written).expect("written property");
+            found
+                .declarations
+                .iter()
+                .find(|row| {
+                    row.unit == *unit
+                        && row.range == module_runtime_range(start, written)
+                        && row.source_complete
+                        && row.source == written
+                })
+                .unwrap_or_else(|| panic!("missing property {written} in {path}"))
+        };
+        let left = property("params: { missing: value }");
+        let right = property("params: { wrong: value }");
+        if path == "check.js" {
+            assert_ne!(left.symbol, right.symbol);
+        }
+        assert!(function.range.start <= left.range.start && right.range.end <= function.range.end);
+        for (parent, child) in [(left, "missing: value"), (right, "wrong: value")] {
+            let child = property(child);
+            if path == "check.js" {
+                for (row, owner) in [(parent, &function.symbol), (child, &parent.symbol)] {
+                    assert!(
+                        found.objects.iter().any(|object| {
+                            object.fqdn.as_ref() == Some(&row.symbol)
+                                && object.container.as_ref() == Some(owner)
+                        }),
+                        "{} under {owner}",
+                        row.symbol
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn secondary_commonjs_function_refuses_unchecked_array_receivers() {
+    const SOURCE: &str = COMMONJS_FUNCTION_ASSIGNMENTS;
+    for (receiver, source) in [
+        (
+            "shadowed",
+            SOURCE.replace("verify(value)", "verify(value, verify)"),
+        ),
+        (
+            "foreign",
+            SOURCE.replace(
+                "function verify(value) {",
+                "function verify() {}\nfunction other(value) {",
+            ),
+        ),
+        ("reassigned", format!("{SOURCE}verify = replacement;\n")),
+        (
+            "parenthesized reassignment",
+            format!("{SOURCE}(/* before */ ((verify))) = replacement;\n"),
+        ),
+        (
+            "escaped reassignment",
+            format!("{SOURCE}ver\\u0069fy = replacement;\n"),
+        ),
+        (
+            "escaped shadow",
+            SOURCE.replace("verify(value)", r"verify(value, ver\u0069fy)"),
+        ),
+        (
+            "computed",
+            SOURCE.replace("verify.errors =", "verify['errors'] ="),
+        ),
+        (
+            "compound",
+            SOURCE.replace("verify.errors =", "verify.errors +="),
+        ),
+        (
+            "inside with",
+            SOURCE
+                .replace("  if (!value)", "  with (value) {\n  if (!value)")
+                .replace("  return true;", "  }\n  return true;"),
+        ),
+    ] {
+        let result = analyze_commonjs_function_assignments(vec![
+            ("index.js", COMMONJS_FUNCTION_CONSUMER),
+            ("check.js", &source),
+        ]);
+        let found = result.publication();
+        found
+            .validate_facts()
+            .expect("valid function property facts");
+        assert!(
+            found.declarations.iter().all(|row| {
+                !row.source.starts_with("params: ")
+                    && !matches!(row.source.as_str(), "missing: value" | "wrong: value")
+            }),
+            "{receiver} receiver kept assigned array properties"
+        );
+    }
+}
+
 #[test]
 fn secondary_commonjs_callbacks_keep_separate_private_return_functions() {
     const SOURCE: &str = concat!(
