@@ -7,6 +7,10 @@ import socket
 import sys
 import threading
 import unittest
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 from urllib.request import Request, urlopen
 
@@ -15,6 +19,7 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
 )
 
 from rift_dev import trace
+from rift_dev.nextest_run import EVIDENCE, ArtifactStore, RequestEvidence
 
 
 class _WindowsAcceptError(OSError):
@@ -60,6 +65,47 @@ class AcceptRetryTests(unittest.IsolatedAsyncioTestCase):
                     await trace._accept_after_windows_disconnect(accept, listener)
                 self.assertIs(failure.exception, error)
                 self.assertEqual(accept.await_count, attempts)
+
+
+class RequestAccountingTests(unittest.TestCase):
+    def test_nextest_retains_an_unread_disconnect_without_a_collection_error(
+        self,
+    ) -> None:
+        abandoned = trace.ExportRequest(
+            request_id=1,
+            path=trace.TRACES_PATH,
+            arrived_unix_nano=1,
+            finished_unix_nano=3,
+            intended_status=400,
+            outcome="disconnect",
+        )
+        failed_requests = [
+            replace(abandoned, request_id=2, body_read_unix_nano=2),
+            replace(abandoned, request_id=3, body_read_unix_nano=2, outcome="protobuf"),
+            replace(
+                abandoned, request_id=4, intended_status=500, outcome="receiver-error"
+            ),
+        ]
+        strict_request = replace(abandoned, request_id=5)
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "telemetry.jsonl.gz"
+            with closing(ArtifactStore(path, {})) as artifact:
+                artifact.request(abandoned, allow_unread_disconnect=True)
+                self.assertEqual(artifact.request_errors, 0)
+                for request in failed_requests:
+                    artifact.request(request, allow_unread_disconnect=True)
+                self.assertEqual(artifact.request_errors, len(failed_requests))
+                artifact.request(strict_request)
+                self.assertEqual(artifact.request_errors, len(failed_requests) + 1)
+
+            self.assertEqual(
+                [EVIDENCE.validate_json(line) for line in ArtifactStore.read(path)],
+                [
+                    RequestEvidence(record=request)
+                    for request in (abandoned, *failed_requests, strict_request)
+                ],
+            )
 
 
 def _post(endpoint: str, path: str, body: bytes) -> int:

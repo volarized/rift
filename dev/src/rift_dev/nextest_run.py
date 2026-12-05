@@ -15,6 +15,7 @@ import uuid
 import zlib
 from collections.abc import Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from statistics import median
 from typing import Annotated, Literal
@@ -461,9 +462,18 @@ class ArtifactStore:
         self.record(record)
         return False
 
-    def request(self, request: ExportRequest) -> None:
+    def request(
+        self, request: ExportRequest, *, allow_unread_disconnect: bool = False
+    ) -> None:
         """Retain every finished request before its diagnostic cache expires."""
         self.write(RequestEvidence(record=request))
+        if (
+            allow_unread_disconnect
+            and request.intended_status == 400
+            and request.outcome == "disconnect"
+            and request.body_read_unix_nano is None
+        ):
+            return
         if request.intended_status != 200 or request.outcome != "ok":
             with self.lock:
                 self.request_errors += 1
@@ -1303,7 +1313,12 @@ def run(command: Command, arguments: Sequence[str] | None = None) -> None:
                     assert reader is not None
                     reader.feed(data)
 
-            with collector(cases=cases, request_observer=artifact.request) as served:
+            with collector(
+                cases=cases,
+                request_observer=partial(
+                    artifact.request, allow_unread_disconnect=True
+                ),
+            ) as served:
                 command.with_env(
                     **served.environment(source=command.environment()),
                     RIFT_SCOPED_RECORDER_STREAM="1",
