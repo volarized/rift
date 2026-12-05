@@ -647,7 +647,7 @@ impl<'source> Forwarding<'_, '_, 'source> {
                 let imported = resolver.imported(file, module, work)?;
                 let names = resolver.names(imported, work)?;
                 let default = commonjs.then_some(DEFAULT_NAME);
-                return Some(names.iter().copied().chain(default).collect());
+                return Some(names.written.iter().copied().chain(default).collect());
             }
         } else if binding.source.is_some() || commonjs || local_binding(file, binding) {
             return None;
@@ -690,7 +690,10 @@ impl<'source> Forwarding<'_, '_, 'source> {
             SyntaxExportKind::All => (resolver.imported(file, module, work)?, name),
             SyntaxExportKind::Named | SyntaxExportKind::Default => {
                 let local = file.text(binding.local?)?;
-                (resolver.imported_for(file, module, local, work)?, local)
+                (
+                    resolver.imported_for(file, module, local, ModuleMode::Esm, work)?,
+                    local,
+                )
             }
         };
         let value = own_export(resolver, imported, local, work)?;

@@ -176,6 +176,118 @@ fn javascript_star_reexport_keeps_one_edge_per_written_occurrence_and_target() {
 }
 
 #[test]
+fn javascript_string_selectors_resolve_the_authored_export() {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","exports":"./index.mjs"}"#;
+    const STAR: &str = r#"export * from "./lib.mjs";"#;
+    for (selector, exported, name) in [
+        ("'with-dash'", r#""with-dash""#, "with-dash"),
+        (r#""with-dash""#, r#""with-dash""#, "with-dash"),
+        (r#""with.dot""#, r#""with.dot""#, "with.dot"),
+        ("'with.dot'", r#""with\u002edot""#, "with.dot"),
+        ("'ordinary'", "ordinary", "ordinary"),
+        ("ordinary", r#""ordinary""#, "ordinary"),
+        (r"'with\'quote'", r"'with\'quote'", r"'with\'quote'"),
+        (
+            r#""with\x2ddash""#,
+            r#""with\x2ddash""#,
+            r#""with\x2ddash""#,
+        ),
+    ] {
+        let statement = format!(r#"export {{ {selector} as publicName }} from "./lib.mjs";"#);
+        let entry = format!("{statement}\n{STAR}\n");
+        let lib = format!("function target() {{}}\nexport {{ target as {exported} }};\n");
+        let analysis =
+            internal_modules::analyze(MANIFEST, &[("index.mjs", &entry), ("lib.mjs", &lib)]);
+        let publication = analysis.publication();
+        publication
+            .validate_facts()
+            .expect("valid reexport publication");
+        let target = identity(&publication.namespace, &["beacon/lib.mjs", "target"]);
+        for (alias, written) in [("publicName", statement.as_str()), (name, STAR)] {
+            assert_reexport_binding(publication, "beacon", alias, "index.mjs", written, &target);
+        }
+    }
+}
+
+#[test]
+fn javascript_dotted_string_selector_keeps_the_namespace_export_distinct() {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","exports":"./index.mjs"}"#;
+    const NAMED: &str = r#"export { "bucket.dot" as publicName } from "./lib.mjs";"#;
+    const NAMESPACE: &str = r#"export { bucket as scope } from "./lib.mjs";"#;
+    let entry = format!("{NAMED}\n{NAMESPACE}");
+    let analysis = internal_modules::analyze(
+        MANIFEST,
+        &[
+            ("index.mjs", &entry),
+            (
+                "lib.mjs",
+                "export * as bucket from './members.mjs';\nfunction target() {}\nexport { target as 'bucket.dot' };",
+            ),
+            ("members.mjs", "export function dot() {}"),
+        ],
+    );
+    let publication = analysis.publication();
+    publication
+        .validate_facts()
+        .expect("valid reexport publication");
+    let target = identity(&publication.namespace, &["beacon/lib.mjs", "target"]);
+    assert_reexport_binding(
+        publication,
+        "beacon",
+        "publicName",
+        "index.mjs",
+        NAMED,
+        &target,
+    );
+    let namespace = identity(&publication.namespace, &["beacon", "scope"]);
+    let module = identity(&publication.namespace, &["beacon/members.mjs"]);
+    assert!(publication.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Aliases] && edge.from == namespace && edge.to == module
+    }));
+}
+
+#[test]
+fn javascript_unsupported_escape_does_not_match_the_same_literal_text() {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","exports":"./index.mjs"}"#;
+    const LITERAL: &str = r#"export { "\"with\\x2ddash\"" as publicName } from "./lib.mjs";"#;
+    const UNSUPPORTED: &str = r#"export { "with\x2ddash" as unavailable } from "./lib.mjs";"#;
+    let entry = format!("{LITERAL}\n{UNSUPPORTED}");
+    let analysis = internal_modules::analyze(
+        MANIFEST,
+        &[
+            ("index.mjs", &entry),
+            (
+                "lib.mjs",
+                r#"function target() {} export { target as "\"with\\x2ddash\"" };"#,
+            ),
+        ],
+    );
+    let publication = analysis.publication();
+    publication
+        .validate_facts()
+        .expect("valid reexport publication");
+    let target = identity(&publication.namespace, &["beacon/lib.mjs", "target"]);
+    assert_reexport_binding(
+        publication,
+        "beacon",
+        "publicName",
+        "index.mjs",
+        LITERAL,
+        &target,
+    );
+    let unsupported = identity(&publication.namespace, &["beacon", "unavailable"]);
+    assert!(
+        publication
+            .edges
+            .iter()
+            .all(|edge| edge.from != unsupported)
+    );
+}
+
+#[test]
 fn javascript_star_reexport_does_not_forward_a_quoted_default() {
     const MANIFEST: &str =
         r#"{"name":"beacon","version":"1.0.0","type":"module","exports":"./index.mjs"}"#;
@@ -219,8 +331,19 @@ fn assert_reexport_name(
     path: &str,
     written: &str,
 ) {
-    let alias = identity(&publication.namespace, &[module, name]);
     let target = identity(&publication.namespace, &["beacon/lib.mjs", "edge"]);
+    assert_reexport_binding(publication, module, name, path, written, &target);
+}
+
+fn assert_reexport_binding(
+    publication: &PackagePublication,
+    module: &str,
+    name: &str,
+    path: &str,
+    written: &str,
+    target: &SymbolFqdn,
+) {
+    let alias = identity(&publication.namespace, &[module, name]);
     let unit = publication
         .units
         .iter()
@@ -229,7 +352,7 @@ fn assert_reexport_name(
     let target_declaration = publication
         .declarations
         .iter()
-        .find(|row| row.symbol == target)
+        .find(|row| &row.symbol == target)
         .expect("authored target");
     let object = publication
         .objects
@@ -247,13 +370,18 @@ fn assert_reexport_name(
         panic!("one written alias: {bindings:?}")
     };
     assert!(binding.source_complete);
-    assert_eq!(binding.range.start, 0);
-    assert_eq!(offset_in(binding.range.end), written.len());
+    let start = unit
+        .source
+        .find(written)
+        .expect("written source occurrence");
+    assert_eq!(offset_in(binding.range.start), start);
+    assert_eq!(offset_in(binding.range.end), start + written.len());
     let edges = publication
         .edges
         .iter()
         .filter(|edge| {
-            edge.kinds == [EdgeKind::Aliases]
+            edge.from == alias
+                && edge.kinds == [EdgeKind::Aliases]
                 && edge
                     .occurrence
                     .as_ref()
@@ -263,8 +391,7 @@ fn assert_reexport_name(
     let [edge] = edges.as_slice() else {
         panic!("one written alias edge: {edges:?}")
     };
-    assert_eq!(edge.from, alias);
-    assert_eq!(edge.to, target);
+    assert_eq!(&edge.to, target);
     let facet = edge.target_facet.as_ref().expect("authored target facet");
     assert_eq!(facet.unit, target_declaration.unit);
     assert_eq!(facet.range, target_declaration.range);

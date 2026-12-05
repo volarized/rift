@@ -2,17 +2,69 @@
 
 use super::javascript::{ModuleMode, PackageModes, js_binding};
 use super::{File, Target, Work};
-use crate::analyzer::module::typescript::folder_path;
+use crate::analyzer::module::typescript::{binding_name_from_token, folder_path};
 use rift_syntax::{
     ByteRange, JavaScriptSyntaxProvider, StaticBindingKind, SyntaxExportBinding, SyntaxExportKind,
 };
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ExportSlot<'source> {
     Default,
     Named(&'source str),
     Unknown,
+}
+
+enum ExportName<'source> {
+    Value(Cow<'source, str>),
+    Written(&'source str),
+}
+
+impl<'source> ExportName<'source> {
+    fn selector(name: &'source str, mode: ModuleMode) -> Self {
+        if mode != ModuleMode::Esm {
+            Self::Written(name)
+        } else if name.starts_with(['"', '\'']) {
+            binding_name_from_token(name)
+                .map_or(Self::Written(name), |name| Self::Value(Cow::Owned(name)))
+        } else {
+            Self::Value(Cow::Borrowed(name))
+        }
+    }
+
+    /// A string value that itself starts with a quote can match only a decoded token.
+    fn written(&self) -> Option<&str> {
+        match self {
+            Self::Value(value) => (!value.starts_with(['"', '\''])).then_some(value.as_ref()),
+            Self::Written(name) => Some(name),
+        }
+    }
+
+    fn value(&self) -> Option<&str> {
+        match self {
+            Self::Value(value) => Some(value.as_ref()),
+            Self::Written(_) => None,
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        self.written() == Some("default")
+    }
+}
+
+fn literal_binding_name(
+    file: &File<'_>,
+    binding: &SyntaxExportBinding,
+    name: &str,
+) -> Option<String> {
+    if name.starts_with(['"', '\''])
+        && matches_export_form(file.text(binding.range)?, ModuleMode::Esm)
+    {
+        binding_name_from_token(name)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -57,7 +109,23 @@ pub(super) struct Exports<'index, 'source> {
 /// The names each file exports, read once. `None` for a file whose module value is open.
 pub(super) type NameIndex<'source> =
     std::cell::RefCell<BTreeMap<&'source str, Option<std::rc::Rc<Names<'source>>>>>;
-pub(super) type Names<'source> = std::collections::BTreeSet<&'source str>;
+
+#[derive(Default)]
+pub(super) struct Names<'source> {
+    pub(super) written: BTreeSet<&'source str>,
+    literals: BTreeSet<String>,
+}
+
+impl Names<'_> {
+    fn contains(&self, name: &str, mode: ModuleMode) -> bool {
+        let name = ExportName::selector(name, mode);
+        name.written()
+            .is_some_and(|name| self.written.contains(name))
+            || name
+                .value()
+                .is_some_and(|name| self.literals.contains(name))
+    }
+}
 
 impl<'source> Exports<'_, 'source> {
     pub(super) fn imported(
@@ -97,14 +165,15 @@ impl<'source> Exports<'_, 'source> {
         from: &File<'source>,
         module: &str,
         name: &str,
+        mode: ModuleMode,
         work: &mut Work,
     ) -> Option<&File<'source>> {
         let imported = self.imported(from, module, work);
         let from = from.document.path.as_str();
-        let (name, _) = split_name(name);
+        let (name, _) = split_export_name(name, mode);
         if module.starts_with('#')
             || !is_declaration_file(from)
-            || imported.is_some_and(|imported| self.declares(imported, name, work))
+            || imported.is_some_and(|imported| self.declares(imported, name, mode, work))
         {
             return imported;
         }
@@ -113,11 +182,17 @@ impl<'source> Exports<'_, 'source> {
     }
 
     /// Whether the file exports `name`, itself or through a star.
-    fn declares(&self, file: &File<'source>, name: &str, work: &mut Work) -> bool {
-        if name != "default" {
+    fn declares(
+        &self,
+        file: &File<'source>,
+        name: &str,
+        mode: ModuleMode,
+        work: &mut Work,
+    ) -> bool {
+        if !ExportName::selector(name, mode).is_default() {
             return self
                 .names(file, work)
-                .is_none_or(|names| names.contains(name));
+                .is_none_or(|names| names.contains(name, mode));
         }
         file.document
             .facts
@@ -127,7 +202,15 @@ impl<'source> Exports<'_, 'source> {
             .any(|binding| {
                 binding.container.is_none()
                     && (binding.kind == SyntaxExportKind::Default
-                        || binding.exported.and_then(|range| file.text(range)) == Some(name))
+                        || binding
+                            .exported
+                            .and_then(|range| file.text(range))
+                            .is_some_and(|name| {
+                                name == "default"
+                                    || (mode == ModuleMode::Esm
+                                        && literal_binding_name(file, binding, name).as_deref()
+                                            == Some("default"))
+                            }))
             })
     }
 
@@ -148,7 +231,7 @@ impl<'source> Exports<'_, 'source> {
         } else if mode == ModuleMode::CommonJs && self.modes.exact_import(module) {
             package_import_file(self.files, self.modes, from, module, true, work)?
         } else {
-            self.imported_for(from, module, name, work)?
+            self.imported_for(from, module, name, mode, work)?
         };
         let mode = if mode == ModuleMode::Esm
             && module.starts_with('#')
@@ -180,7 +263,7 @@ impl<'source> Exports<'_, 'source> {
             return false;
         };
         // An ESM import can use a directly written, named CommonJS export at this checked entry.
-        for binding in exports.candidates(ExportSlot::Named(name)) {
+        for binding in exports.candidates(Some(&ExportName::Written(name)), false) {
             if !work.charge() {
                 return false;
             }
@@ -301,7 +384,7 @@ impl<'source> Exports<'_, 'source> {
     ) -> Option<ResolvedExport<'source>> {
         let (name, member) = match slot {
             ExportSlot::Named(name) => {
-                let (head, tail) = split_name(name);
+                let (head, tail) = split_export_name(name, mode);
                 (ExportSlot::Named(head), tail)
             }
             ExportSlot::Default => (ExportSlot::Default, None),
@@ -322,7 +405,11 @@ impl<'source> Exports<'_, 'source> {
             }
             let (direct, stars) = self.export_candidates(file, name, mode, role, work)?;
             let Some(export) = direct else {
-                let default = matches!(name, ExportSlot::Default | ExportSlot::Named("default"));
+                let default = match name {
+                    ExportSlot::Default => true,
+                    ExportSlot::Named(name) => ExportName::selector(name, mode).is_default(),
+                    ExportSlot::Unknown => false,
+                };
                 // A forward another value can replace establishes no target.
                 if stars.iter().any(|star| !star.settled) {
                     return None;
@@ -338,7 +425,9 @@ impl<'source> Exports<'_, 'source> {
                         self.imported(file, star.module, work)
                     };
                     let imported = imported.filter(|imported| match name {
-                        ExportSlot::Named(name) => default || self.supplies(imported, name, work),
+                        ExportSlot::Named(name) => {
+                            default || self.supplies(imported, name, mode, work)
+                        }
                         ExportSlot::Default | ExportSlot::Unknown => true,
                     });
                     pending.extend(imported.map(|imported| (imported, name, member)));
@@ -352,7 +441,7 @@ impl<'source> Exports<'_, 'source> {
                     member,
                 }),
                 Export::Reexport { module, name } => {
-                    if let Some(imported) = self.imported_for(file, module, name, work) {
+                    if let Some(imported) = self.imported_for(file, module, name, mode, work) {
                         pending.push((imported, ExportSlot::Named(name), member));
                     }
                     None
@@ -613,7 +702,13 @@ impl<'source> Exports<'_, 'source> {
         let mut found: Option<Export<'source>> = None;
         let mut stars = Vec::new();
         let mut keys_are_symbols = None;
-        for binding in file.exports.as_ref()?.candidates(name) {
+        let named = match name {
+            ExportSlot::Named(name) => Some(ExportName::selector(name, mode)),
+            ExportSlot::Default | ExportSlot::Unknown => None,
+        };
+        let default =
+            name == ExportSlot::Default || named.as_ref().is_some_and(ExportName::is_default);
+        for binding in file.exports.as_ref()?.candidates(named.as_ref(), default) {
             if !work.charge() {
                 return None;
             }
@@ -643,18 +738,9 @@ impl<'source> Exports<'_, 'source> {
                 });
                 continue;
             }
-            let exported = match binding.kind {
-                SyntaxExportKind::Named | SyntaxExportKind::Namespace => binding
-                    .exported
-                    .and_then(|range| file.text(range))
-                    .map(ExportSlot::Named),
-                SyntaxExportKind::Default if mode == ModuleMode::CommonJs => {
-                    Some(ExportSlot::Default)
-                }
-                SyntaxExportKind::Default => Some(ExportSlot::Named("default")),
-                SyntaxExportKind::All => None,
-            };
-            if exported != Some(name) {
+            if binding.kind == SyntaxExportKind::Default
+                && ((mode == ModuleMode::CommonJs) != (name == ExportSlot::Default))
+            {
                 continue;
             }
             if mode == ModuleMode::CommonJs && role == rift_core::ReferenceRole::Call {
@@ -720,7 +806,7 @@ impl<'source> Exports<'_, 'source> {
     fn collect_names<'index>(
         &'index self,
         file: &File<'source>,
-        names: &mut std::collections::BTreeSet<&'source str>,
+        names: &mut Names<'source>,
         pending: &mut Vec<&'index File<'source>>,
         work: &mut Work,
     ) -> Option<()> {
@@ -742,7 +828,10 @@ impl<'source> Exports<'_, 'source> {
                 .and_then(|range| file.text(range))
                 .filter(|name| *name != "default")
             {
-                names.insert(name);
+                names.written.insert(name);
+                if let Some(name) = literal_binding_name(file, binding, name) {
+                    names.literals.insert(name);
+                }
             }
         }
         Some(())
@@ -770,17 +859,23 @@ impl<'source> Exports<'_, 'source> {
     }
 
     /// Whether the file can export `name`.
-    fn supplies(&self, file: &File<'source>, name: &str, work: &mut Work) -> bool {
+    fn supplies(
+        &self,
+        file: &File<'source>,
+        name: &str,
+        mode: ModuleMode,
+        work: &mut Work,
+    ) -> bool {
         self.names.is_none()
             || self
                 .names(file, work)
-                .is_none_or(|names| names.contains(name))
+                .is_none_or(|names| names.contains(name, mode))
     }
 
     fn read_names(&self, file: &File<'source>, work: &mut Work) -> Option<Names<'source>> {
         let mut pending = vec![file];
         let mut visited = std::collections::BTreeSet::new();
-        let mut names = Names::new();
+        let mut names = Names::default();
         while let Some(file) = pending.pop() {
             if !work.charge() {
                 return None;
@@ -794,6 +889,14 @@ impl<'source> Exports<'_, 'source> {
             self.collect_names(file, &mut names, &mut pending, work)?;
         }
         Some(names)
+    }
+}
+
+fn split_export_name(name: &str, mode: ModuleMode) -> (&str, Option<&str>) {
+    if mode == ModuleMode::Esm && name.starts_with(['"', '\'']) {
+        (name, None)
+    } else {
+        split_name(name)
     }
 }
 
@@ -1173,7 +1276,8 @@ enum Export<'source> {
 
 /// A file's export bindings, read once: a lookup charges only the bindings that can answer.
 pub(super) struct ExportBindings<'source> {
-    named: BTreeMap<&'source str, Vec<&'source rift_syntax::SyntaxExportBinding>>,
+    named: BTreeMap<&'source str, Vec<&'source SyntaxExportBinding>>,
+    literals: BTreeMap<String, Vec<&'source SyntaxExportBinding>>,
     defaults: Vec<&'source rift_syntax::SyntaxExportBinding>,
     stars: Vec<&'source rift_syntax::SyntaxExportBinding>,
 }
@@ -1186,6 +1290,7 @@ impl<'source> ExportBindings<'source> {
     ) -> Option<Self> {
         let mut read = Self {
             named: BTreeMap::new(),
+            literals: BTreeMap::new(),
             defaults: Vec::new(),
             stars: Vec::new(),
         };
@@ -1199,6 +1304,9 @@ impl<'source> ExportBindings<'source> {
                 SyntaxExportKind::Named | SyntaxExportKind::Namespace => {
                     if let Some(name) = binding.exported.and_then(|range| file.text(range)) {
                         read.named.entry(name).or_default().push(binding);
+                        if let Some(value) = literal_binding_name(file, binding, name) {
+                            read.literals.entry(value).or_default().push(binding);
+                        }
                     }
                 }
             }
@@ -1208,16 +1316,19 @@ impl<'source> ExportBindings<'source> {
 
     fn candidates(
         &self,
-        slot: ExportSlot<'source>,
-    ) -> impl Iterator<Item = &'source rift_syntax::SyntaxExportBinding> + '_ {
-        let (name, default) = match slot {
-            ExportSlot::Named(name) => (Some(name), name == "default"),
-            ExportSlot::Default => (None, true),
-            ExportSlot::Unknown => (None, false),
-        };
-        name.and_then(|name| self.named.get(name))
+        name: Option<&ExportName<'_>>,
+        default: bool,
+    ) -> impl Iterator<Item = &'source SyntaxExportBinding> + '_ {
+        let written = name
+            .and_then(ExportName::written)
+            .and_then(|name| self.named.get(name));
+        let literal = name
+            .and_then(ExportName::value)
+            .and_then(|name| self.literals.get(name));
+        written
             .into_iter()
             .flatten()
+            .chain(literal.into_iter().flatten())
             .chain(self.defaults.iter().filter(move |_| default))
             .chain(&self.stars)
             .copied()
