@@ -2047,6 +2047,63 @@ fn rust_scope_preserves_original_root_and_module_children() {
 }
 
 #[test]
+fn rust_scope_and_tokens_skip_one_bom_at_byte_zero() {
+    const STATEMENT: &str = "pub use crate::other::leaf;";
+    let limits = SyntaxLimits::default();
+    for prefix in ["\u{feff}", "\u{feff}\n"] {
+        let source = format!("{prefix}{STATEMENT}\n");
+        let start = u64::try_from(prefix.len()).expect("statement start");
+        let end = u64::try_from(source.len()).expect("source end");
+        let root = ByteRange { start: 0, end };
+        let document = parsed(ShippedLanguage::Rust, &source);
+        assert_eq!(
+            document.facts().scope(),
+            Some(
+                [(
+                    root,
+                    Some(vec![ByteRange {
+                        start,
+                        end: end - 1
+                    }])
+                )]
+                .as_slice()
+            )
+        );
+        let restored = SyntaxFacts::from_parts(&source, limits, parts(document.facts()))
+            .expect("complete BOM-prefixed scope restores");
+        assert_eq!(&restored, document.facts());
+        let mut tokens = Vec::new();
+        assert!(rift_syntax::tokens(&source, root, limits, |range| {
+            tokens.push(range);
+            true
+        }));
+        assert_eq!(
+            tokens[0],
+            ByteRange {
+                start,
+                end: start + 3
+            }
+        );
+        assert_eq!(tokens.last().expect("semicolon").end, end - 1);
+    }
+    for (source, start) in [(" \u{feff}use leaf;", 1), ("\u{feff}\u{feff}use leaf;", 0)] {
+        let end = u64::try_from(source.len()).expect("source end");
+        assert!(!rift_syntax::tokens(
+            source,
+            ByteRange { start, end },
+            limits,
+            |_| true
+        ));
+        let document = parsed(ShippedLanguage::Rust, source);
+        assert!(
+            document.facts().scope().expect("original root")[0]
+                .1
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn rust_scope_omitted_imports_attributes_and_definitions_are_refused() {
     let source = "#![allow(dead_code)]\nextern crate core;\nuse core::fmt;\nmacro_rules! cfg_rt { ($($item:item)*) => { $($item)* }; }\nmod client {}\n";
     let document = parsed(ShippedLanguage::Rust, source);

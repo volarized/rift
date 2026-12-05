@@ -2453,6 +2453,103 @@ fn test_rust_leading_whitespace_keeps_every_row_of_a_reexporting_file() {
 }
 
 #[test]
+fn test_rust_leading_bom_keeps_reexports_and_original_byte_ranges() {
+    const OTHER: &str = "pub struct Item;\nimpl Item { pub fn read(&self) -> u8 { 1 } }\npub fn leaf() {}\npub trait Tr { fn t(&self); }\n";
+    const PUBLIC: &str =
+        "pub use crate::other::{leaf, Item, Tr};\npub use crate::other as renamed;\n";
+    const USER: &str = "use crate::facade::{leaf, Item, Tr};\npub fn run(x: &Item) -> u8 { leaf(); x.read() }\npub fn path() { crate::facade::leaf(); crate::facade::renamed::leaf(); }\npub struct H;\nimpl Tr for H { fn t(&self) {} }\npub fn ty(x: crate::facade::Item) -> u8 { x.read() }\n";
+    let root_library = format!("pub mod other;\npub mod user;\n{PUBLIC}");
+    let root_user = USER.replace("crate::facade::", "crate::");
+    let private = format!(
+        "{}{}",
+        PUBLIC.replace("pub use", "use"),
+        USER[USER.find("pub fn run").expect("first function")..].replace("crate::facade::", "")
+    );
+    let module_files = [
+        (
+            "src/lib.rs",
+            "pub mod other;\npub mod facade;\npub mod user;\n",
+        ),
+        ("src/user.rs", USER),
+    ];
+    let root_files = [("src/user.rs", root_user.as_str())];
+    let private_files = [("src/lib.rs", "pub mod other;\npub mod facade;\n")];
+    for (path, base, files, alias_count) in [
+        ("src/facade.rs", PUBLIC, module_files.as_slice(), 4),
+        (
+            "src/lib.rs",
+            root_library.as_str(),
+            root_files.as_slice(),
+            4,
+        ),
+        (
+            "src/facade.rs",
+            private.as_str(),
+            private_files.as_slice(),
+            0,
+        ),
+    ] {
+        let rows = ["", "\u{feff}", "\u{feff}\n"].map(|prefix| {
+            let source = format!("{prefix}{base}");
+            let mut files = files.to_vec();
+            files.extend([("src/other.rs", OTHER), (path, source.as_str())]);
+            let (_directory, index) = fixture_index(PLAIN_MANIFEST, &files);
+            assert!(index.edges().is_complete());
+            let prefix_bytes = u64::try_from(prefix.len()).expect("prefix bytes");
+            let aliases = index
+                .edges()
+                .edges()
+                .filter(|edge| edge.kind() == EdgeKind::Aliases)
+                .collect::<Vec<_>>();
+            assert_eq!(aliases.len(), alias_count, "{path} {prefix:?}");
+            for alias in aliases {
+                let occurrence = alias.occurrence();
+                assert_eq!(occurrence.unit().key().as_str(), path);
+                let range = occurrence.range();
+                let name = alias
+                    .from()
+                    .as_str()
+                    .rsplit_once('#')
+                    .expect("alias name")
+                    .1;
+                let statement = if name == "renamed" {
+                    "pub use crate::other as renamed;"
+                } else {
+                    "pub use crate::other::{leaf, Item, Tr};"
+                };
+                let start = u64::try_from(source.find(statement).expect("written statement"))
+                    .expect("statement start");
+                assert_eq!(range.start(), start, "{path} {prefix:?} {name}");
+                assert_eq!(
+                    range.end(),
+                    start + u64::try_from(statement.len()).expect("statement length")
+                );
+            }
+            index
+                .edges()
+                .edges()
+                .map(|edge| {
+                    let occurrence = edge.occurrence();
+                    let range = occurrence.range();
+                    let unit = occurrence.unit().key().as_str();
+                    let offset = if unit == path { prefix_bytes } else { 0 };
+                    (
+                        edge.kind(),
+                        edge.from().as_str().to_owned(),
+                        edge.to().as_str().to_owned(),
+                        unit.to_owned(),
+                        range.start().checked_sub(offset),
+                        range.end().checked_sub(offset),
+                    )
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        assert_eq!(rows[1], rows[0], "{path} BOM");
+        assert_eq!(rows[2], rows[0], "{path} BOM and newline");
+    }
+}
+
+#[test]
 fn test_rust_imports_of_a_reexporting_module_start_at_the_module() {
     // #983: the module of a file is the one its placement states, not the common parent of
     // the names it declares.
