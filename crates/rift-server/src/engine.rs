@@ -750,6 +750,14 @@ async fn attempt_within<T>(
         return AttemptEnd::Completed(operation.await);
     };
     match tokio::time::timeout_at(deadline, operation).await {
+        // The session cancels its own unanswered request at the same deadline. If
+        // that timer returns first, the condition this retry was sent for still holds.
+        Ok(Err(error))
+            if error.slug() == errors::lsp::engine_analyzing::SLUG
+                && Instant::now() >= deadline =>
+        {
+            AttemptEnd::Spent(retried)
+        }
         Ok(outcome) => {
             *retrying = Some((deadline, retried));
             AttemptEnd::Completed(outcome)
@@ -1954,25 +1962,21 @@ mod tests {
         assert!(waiting, "the stop waits while the slot is held");
         drop(holding);
         stop.await;
-        let metrics = recorder.metrics();
         drop(recorder);
         pool.shutdown().await;
 
-        let count = |name: &str, labels: &[(&str, &str)]| match metrics
-            .find(name, labels)
-            .map(rift_tracing::MetricSeries::value)
-        {
-            Some(rift_tracing::SeriesValue::Buckets { count, .. }) => *count,
-            _ => 0,
-        };
-        let slot_lock = [("lock.name", ENGINE_SLOT_LOCK), ("lock.mode", "exclusive")];
-        assert_eq!(
-            count("lock.wait.duration", &slot_lock),
-            2,
-            "two acquisitions"
-        );
-        assert_eq!(count("lock.held.duration", &slot_lock), 2, "both released");
         let records = drain.queued_records();
+        let holds = records
+            .iter()
+            .filter(|record| record.message() == "lock.held")
+            .map(fields)
+            .filter(|hold| {
+                hold["span"] == "closed"
+                    && hold["lock.name"] == ENGINE_SLOT_LOCK
+                    && hold["lock.mode"] == "exclusive"
+            })
+            .count();
+        assert_eq!(holds, 2, "both acquisitions were released");
         let wait = records
             .iter()
             .find(|record| {
@@ -2902,7 +2906,6 @@ done
     }
 
     /// One references request against the analyzing engine, counted.
-    #[cfg(unix)]
     fn counted_references(
         attempts: &Arc<std::sync::atomic::AtomicU64>,
     ) -> impl for<'session> FnMut(
@@ -2925,7 +2928,6 @@ done
         }
     }
 
-    #[cfg(unix)]
     fn open_lib(session: &mut EngineSession) -> SessionFuture<'_, Result<(), RiftError>> {
         Box::pin(async move {
             session
@@ -3035,7 +3037,6 @@ done
     }
 
     /// `operation`, with each attempt's start and end pushed to `times`.
-    #[cfg(unix)]
     fn timed<T: Send + 'static>(
         times: &Arc<std::sync::Mutex<Vec<(Instant, Instant)>>>,
         mut operation: impl for<'session> FnMut(
@@ -3253,51 +3254,75 @@ done
         pool.shutdown().await;
     }
 
-    /// A `sh` engine serving references and call hierarchy that refuses every
-    /// later request with JSON-RPC error `code`, as rust-analyzer answers
-    /// `-32801` content modified while it loads. It answers `shutdown` and
-    /// leaves on `exit`, so a pool shutdown ends with the engine.
-    #[cfg(unix)]
-    fn refusing_slot(directory: &Path, code: i64) -> EnginePool {
-        const SCRIPT: &str = r#"frame() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
-while IFS= read -r header; do
-  IFS= read -r blank
-  length=${header%?}; length=${length##*[!0-9]}
-  body=$(dd bs=1 count="$length" 2>/dev/null)
-  case "$body" in *'"id":'*) id=${body#*\"id\":}; id=${id%%[!0-9]*} ;; *) id= ;; esac
-  case "$body" in
-    *'"method":"initialize"'*)
-      frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"referencesProvider\":true,\"callHierarchyProvider\":true}}}" ;;
-    *'"method":"shutdown"'*)
-      frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}" ;;
-    *'"method":"exit"'*)
-      exit 0 ;;
-    *'"id":'*)
-      frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":REFUSAL_CODE,\"message\":\"refused\"}}" ;;
-  esac
-done
-"#;
-        let script = directory.join("engine.sh");
-        std::fs::write(&script, SCRIPT.replace("REFUSAL_CODE", &code.to_string()))
-            .expect("engine script");
-        let mut configuration = table("sh");
-        configuration.command = Some(CommandInput::ProgramAndArguments(vec![
-            "sh".to_owned(),
-            script.display().to_string(),
-            directory.join("notified.log").display().to_string(),
-        ]));
-        configuration.initialization_options = None;
+    /// A running engine that answers each walk request with its next refusal code,
+    /// or leaves the request unanswered when its script gives no code.
+    async fn refusing_slot(
+        directory: &Path,
+        refusals: Vec<Option<i64>>,
+    ) -> (EnginePool, LspProcessKey, tokio::task::JoinHandle<()>) {
+        use rift_lsp::Framing;
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut engine) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move {
+            let mut refusals = refusals.into_iter();
+            let mut framing = Framing::new();
+            let mut buffer = [0; 2048];
+            loop {
+                let size = engine.read(&mut buffer).await.expect("request bytes");
+                assert_ne!(size, 0, "the engine exits on notification");
+                for frame in framing.feed(&buffer[..size]).expect("request frames") {
+                    let request: Value = serde_json::from_slice(&frame).expect("request JSON");
+                    let id = &request["id"];
+                    let mut response = match request["method"].as_str() {
+                        Some("initialize") => json!({"result": {"capabilities": {
+                            "referencesProvider": true, "callHierarchyProvider": true
+                        }}}),
+                        Some("textDocument/references" | "textDocument/prepareCallHierarchy") => {
+                            let Some(code) = refusals.next().expect("scripted walk request") else {
+                                continue;
+                            };
+                            json!({"error": {"code": code, "message": "refused"}})
+                        }
+                        Some("shutdown") => json!({"result": null}),
+                        Some("exit") => return,
+                        _ if id.is_null() => continue,
+                        _ => panic!("unexpected request {request}"),
+                    };
+                    response["jsonrpc"] = json!("2.0");
+                    response["id"] = id.clone();
+                    let bytes = serde_json::to_vec(&response).expect("response JSON");
+                    engine
+                        .write_all(&Framing::frame(&bytes))
+                        .await
+                        .expect("response bytes");
+                }
+            }
+        });
         let key = LspProcessKey::named("rust");
-        EnginePool::new(
+        let configuration = table("refusing-test-engine");
+        let pool = EnginePool::new(
             directory,
             BTreeMap::from([(key.clone(), configuration)]),
-            BTreeMap::from([("rust".to_owned(), key)]),
+            BTreeMap::from([("rust".to_owned(), key.clone())]),
+        );
+        let slot = pool.engine_by_key(&key).expect("slot");
+        let command = slot.configuration.command.as_ref().expect("test command");
+        let session = EngineSession::start_over_transport(
+            slot.launch(command),
+            directory,
+            client,
+            tokio::io::empty(),
         )
+        .await
+        .expect("engine initializes");
+        slot.state.lock().await.session = Some(session);
+        (pool, key, server)
     }
 
     /// One call hierarchy prepare at `lib.rs`'s `beacon`, counted: the item
     /// count, `None` for an empty prepare.
-    #[cfg(unix)]
     fn counted_prepare(
         attempts: &Arc<std::sync::atomic::AtomicU64>,
     ) -> impl for<'session> FnMut(
@@ -3318,105 +3343,99 @@ done
         }
     }
 
-    /// A retryable refusal as the last condition when a walk's wait is
-    /// spent answers like analyzing: an outgoing walk answers `Unsettled`
-    /// and an incoming one an analyzing error, both with the session
-    /// kept. A refusal that is the engine's verdict on the request stays the
-    /// walk's error once the walk's wait is spent. The retryable engine starts
-    /// before the outgoing walk's deadline is taken ([`start_engine`]).
-    #[cfg(unix)]
-    #[tokio::test]
+    /// A spent wait on a retryable refusal answers like analyzing and keeps
+    /// the session for outgoing and incoming walks.
+    #[tokio::test(start_paused = true)]
     async fn a_retryable_refusal_at_a_spent_walk_wait_answers_unsettled() {
         const CONTENT_MODIFIED: i64 = -32_801;
-        const INVALID_REQUEST: i64 = -32_600;
-        let key = LspProcessKey::named("rust");
-
         let directory = tempfile::tempdir().expect("workspace");
-        let pool = refusing_slot(directory.path(), CONTENT_MODIFIED);
+        let mut refusals = vec![Some(CONTENT_MODIFIED); 5];
+        refusals.push(None);
+        let (pool, key, server) = refusing_slot(directory.path(), refusals).await;
         let slot = pool.engine_by_key(&key).expect("slot");
-        start_engine(slot).await;
         let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let started = Instant::now();
         let answer = slot
             .request_outgoing(
                 open_lib,
                 counted_prepare(&attempts),
                 finish_immediately,
-                started + Duration::from_secs(1),
+                Instant::now() + Duration::from_secs(1),
             )
             .await
             .expect("a retryable refusal at the spent wait is an answer");
-        rift_tracing::info!(
-            component = "engine",
-            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            answer = ?answer,
-            "retryable refusal"
-        );
-        assert!(
-            matches!(answer, OutgoingAnswer::Unsettled { attempts } if (2..=3).contains(&attempts)),
-            "{answer:?}"
-        );
-        assert_eq!(
-            attempts.load(std::sync::atomic::Ordering::SeqCst),
-            match answer {
-                OutgoingAnswer::Unsettled { attempts } => attempts,
-                _ => unreachable!("matched above"),
-            }
-        );
+        assert_eq!(answer, OutgoingAnswer::Unsettled { attempts: 3 });
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert!(
             slot.state.lock().await.session.is_some(),
             "the session survives the spent wait"
         );
 
+        let deadline = Instant::now() + Duration::from_secs(1);
         let incoming = slot
             .request_settled(
                 open_lib,
                 counted_references(&attempts),
                 finish_immediately,
                 |_count| (true, false),
-                Instant::now() + Duration::from_secs(1),
-            )
-            .await
-            .expect_err("the incoming walk reports the spent wait");
-        assert!(
-            incoming.slug() == errors::lsp::engine_analyzing::SLUG,
-            "{incoming:?}"
-        );
-        assert!(slot.state.lock().await.session.is_some());
-        pool.shutdown().await;
-
-        let directory = tempfile::tempdir().expect("workspace");
-        let pool = refusing_slot(directory.path(), INVALID_REQUEST);
-        let slot = pool.engine_by_key(&key).expect("slot");
-        let times = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let refused = slot
-            .request_outgoing(
-                open_lib,
-                timed(&times, counted_prepare(&attempts)),
-                finish_immediately,
                 deadline,
             )
             .await
-            .expect_err("the engine's verdict on the request stays the walk's error");
-        let returned = Instant::now();
-        let times = times.lock().expect("attempt times").clone();
-        let retry = table("sh").retry;
-        let made = u64::try_from(times.len()).expect("an attempt count");
-        assert!(
-            made < retry.attempts,
-            "the walk ended inside the retry table, where a verdict waits a walk's waits: \
-             {made} attempts"
-        );
-        assert_waits_under_the_deadline(&retry, deadline, &times, returned);
-        assert!(
-            refused.slug() == errors::lsp::engine_refused_terminal::SLUG
-                && refused
-                    .context()
-                    .any(|(key, value)| key == "code" && value == INVALID_REQUEST.to_string()),
-            "{refused:?}"
-        );
+            .expect_err("the incoming walk reports the spent wait");
+        assert_eq!(incoming.slug(), errors::lsp::engine_analyzing::SLUG);
+        assert_eq!(Instant::now(), deadline, "the last reply was withheld");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 6);
+        assert!(slot.state.lock().await.session.is_some());
         pool.shutdown().await;
+        server.await.expect("engine exits");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_terminal_refusal_stays_terminal_at_a_spent_walk_wait() {
+        const INVALID_REQUEST: i64 = -32_600;
+        const METHOD_NOT_FOUND: i64 = -32_601;
+        for last in [Some(METHOD_NOT_FOUND), None] {
+            let directory = tempfile::tempdir().expect("workspace");
+            let refusals = vec![Some(INVALID_REQUEST), Some(INVALID_REQUEST), last];
+            let (pool, key, server) = refusing_slot(directory.path(), refusals).await;
+            let slot = pool.engine_by_key(&key).expect("slot");
+            let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let answer = slot
+                .request_outgoing(
+                    open_lib,
+                    timed(&times, counted_prepare(&attempts)),
+                    finish_immediately,
+                    deadline,
+                )
+                .await;
+            let times = times.lock().expect("attempt times").clone();
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+            let [first, second, third] = times.as_slice() else {
+                panic!("all three session requests returned: {times:?}");
+            };
+            assert!(first.1 < deadline && second.1 < deadline);
+            if last.is_none() {
+                assert_eq!(
+                    third.1, deadline,
+                    "the session's deadline ended the request"
+                );
+                assert_eq!(Instant::now(), deadline, "the last reply was withheld");
+            } else {
+                assert!(Instant::now() < deadline, "all three replies arrived");
+            }
+            let refused = answer.expect_err("an answered terminal refusal stays an error");
+            assert_eq!(refused.slug(), errors::lsp::engine_refused_terminal::SLUG);
+            let code = last.unwrap_or(INVALID_REQUEST).to_string();
+            assert!(
+                refused
+                    .context()
+                    .any(|(key, value)| key == "code" && value == code)
+            );
+            assert!(slot.state.lock().await.session.is_some());
+            pool.shutdown().await;
+            server.await.expect("engine exits");
+        }
     }
 
     /// A fake engine that announces one begin and end once initialized, then

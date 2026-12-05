@@ -1323,11 +1323,22 @@ fn sigterm_stops_a_foreground_server_through_its_stop() -> TestResult {
 /// flush sends.
 const EXPORT_INTERVAL_PAST_THE_TEST_MS: &str = "600000";
 
-/// The variables that point a server at `endpoint` with no scheduled export.
 #[cfg(unix)]
-fn export_variables(endpoint: &str) -> TestResult<Vec<(String, String)>> {
-    let collector = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")?;
-    Ok(vec![
+fn test_collector_endpoint() -> TestResult<String> {
+    const VARIABLE: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+    std::env::var(VARIABLE).map_err(|error| {
+        let reason = match error {
+            std::env::VarError::NotPresent => "is unset",
+            std::env::VarError::NotUnicode(_) => "contains invalid Unicode",
+        };
+        format!("{VARIABLE} {reason}. Run the suite with `just test`.").into()
+    })
+}
+
+/// Routes traces and metrics to `endpoint` for the final flush and logs to `collector`.
+#[cfg(unix)]
+fn export_variables(endpoint: &str, collector: &str) -> Vec<(String, String)> {
+    vec![
         (
             "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT".to_owned(),
             format!("{}/v1/traces", endpoint.trim_end_matches('/')),
@@ -1348,7 +1359,7 @@ fn export_variables(endpoint: &str) -> TestResult<Vec<(String, String)>> {
             "OTEL_METRIC_EXPORT_INTERVAL".to_owned(),
             EXPORT_INTERVAL_PAST_THE_TEST_MS.to_owned(),
         ),
-    ])
+    ]
 }
 
 #[cfg(unix)]
@@ -1370,13 +1381,13 @@ fn assert_export_stage_outcome(stderr: &str, expected: &[&str]) {
 #[cfg(unix)]
 #[test]
 fn sigterm_flushes_the_otlp_export_before_the_process_exits() -> TestResult {
+    let collector = test_collector_endpoint()?;
     let directory = workspace()?;
     let root = directory.path();
     let _cleanup = StopOnDrop::new(root);
     let failure_window = harness::FailureWindow::begin(root);
-    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")?;
 
-    let server = ListeningForeground::start(root, &export_variables(&endpoint)?)?;
+    let server = ListeningForeground::start(root, &export_variables(&collector, &collector))?;
     let (status, elapsed, stderr) = server.terminate()?;
 
     assert!(
@@ -1399,6 +1410,7 @@ fn sigterm_flushes_the_otlp_export_before_the_process_exits() -> TestResult {
 #[cfg(unix)]
 #[test]
 fn a_stalled_collector_ends_the_export_stage_timeout_inside_the_stop_bound() -> TestResult {
+    let collector = test_collector_endpoint()?;
     let directory = workspace()?;
     let root = directory.path();
     let _cleanup = StopOnDrop::new(root);
@@ -1411,7 +1423,7 @@ fn a_stalled_collector_ends_the_export_stage_timeout_inside_the_stop_bound() -> 
         drop(held);
     });
 
-    let server = ListeningForeground::start(root, &export_variables(&endpoint)?)?;
+    let server = ListeningForeground::start(root, &export_variables(&endpoint, &collector))?;
     let (status, elapsed, stderr) = server.terminate()?;
 
     assert!(
@@ -1434,6 +1446,7 @@ fn a_stalled_collector_ends_the_export_stage_timeout_inside_the_stop_bound() -> 
 #[cfg(unix)]
 #[test]
 fn a_refused_collector_ends_the_export_stage_error_and_the_stop_cleanly() -> TestResult {
+    let collector = test_collector_endpoint()?;
     let directory = workspace()?;
     let root = directory.path();
     let _cleanup = StopOnDrop::new(root);
@@ -1442,7 +1455,7 @@ fn a_refused_collector_ends_the_export_stage_error_and_the_stop_cleanly() -> Tes
     let endpoint = format!("http://127.0.0.1:{}", refused.local_addr()?.port());
     drop(refused);
 
-    let server = ListeningForeground::start(root, &export_variables(&endpoint)?)?;
+    let server = ListeningForeground::start(root, &export_variables(&endpoint, &collector))?;
     let (status, elapsed, stderr) = server.terminate()?;
 
     assert!(

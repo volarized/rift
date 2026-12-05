@@ -25,7 +25,7 @@ import json
 import tempfile
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -128,7 +128,7 @@ def build_server_binary(*, release: bool = False, target: str | None = None) -> 
 @contextmanager
 def started_server(
     binary: Path, root: Path, log_path: Path, telemetry: Collector
-) -> Iterator[Process]:
+) -> Generator[Process, None, None]:
     """A foreground server over `root` with the token check off, owned until the end.
 
     Its output goes to `log_path`. On the way out the server gets the interrupt

@@ -2,7 +2,7 @@
 
 use std::error::Error;
 
-use rift_tracing::{LogDrain, LogFilterError, ScopedRecorder};
+use rift_tracing::{LogDrain, LogFilterError, LogRecord, ScopedRecorder};
 use serde_json::Value;
 
 /// Captures the structured warning records the MCP server logs during reads.
@@ -26,9 +26,11 @@ impl ReadDiagnostics {
     }
 
     pub(crate) fn capture() -> Result<Self, LogFilterError> {
-        let (recorder, drain) = ScopedRecorder::builder()
-            .capture("rift_mcp::output::warnings=warn")
-            .install()?;
+        Self::capture_with("rift_mcp::output::warnings=warn")
+    }
+
+    pub(crate) fn capture_with(filter: &str) -> Result<Self, LogFilterError> {
+        let (recorder, drain) = ScopedRecorder::builder().capture(filter).install()?;
         Ok(Self {
             _recorder: recorder,
             drain,
@@ -36,9 +38,18 @@ impl ReadDiagnostics {
     }
 
     pub(crate) fn take(&mut self) -> Result<Vec<Value>, Box<dyn Error>> {
+        self.take_observing(|_| {})
+    }
+
+    /// Takes read warnings and observes records as it reads them.
+    pub(crate) fn take_observing(
+        &mut self,
+        observe: impl FnMut(&LogRecord),
+    ) -> Result<Vec<Value>, Box<dyn Error>> {
         self.drain
             .queued_records()
             .into_iter()
+            .inspect(observe)
             .filter(|record| record.operation() == "read.warning")
             .map(|record| {
                 let fields: Value = serde_json::from_str(record.fields())?;

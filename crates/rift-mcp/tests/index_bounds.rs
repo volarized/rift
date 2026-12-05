@@ -106,18 +106,24 @@ async fn search_until(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     query: &str,
     what: &str,
-    accept: impl Fn(&Value, &[Value]) -> bool,
+    mut accept: impl FnMut(&Value, &[Value]) -> bool,
 ) -> TestResult<Value> {
     let mut diagnostics = ReadDiagnostics::capture()?;
-    let mut answer = search_page(client, query).await?;
+    let mut answer = search_page(client, query)
+        .await
+        .map_err(|error| format!("{what}. The first search failed with {error}"))?;
+    let mut warnings = diagnostics.take()?;
     for _attempt in 0..ANSWER_ATTEMPTS_MAX {
-        if accept(&answer, &diagnostics.take()?) {
+        if accept(&answer, &warnings) {
             return Ok(answer);
         }
         tokio::time::sleep(ANSWER_POLL).await;
-        answer = search_page(client, query).await?;
+        answer = search_page(client, query).await.map_err(|error| {
+            format!("{what}. Search failed with {error}. Last answer {answer:#}. Last warnings {warnings:?}")
+        })?;
+        warnings = diagnostics.take()?;
     }
-    Err(format!("{what}; the last answer was {answer:#}").into())
+    Err(format!("{what}. Last answer {answer:#}. Last warnings {warnings:?}").into())
 }
 
 #[tokio::test]
@@ -299,6 +305,18 @@ const WORKSPACE_FILE_BYTES: usize = 1 << 20;
 /// The smallest `workspace_size` acceptance admits, on its own table.
 const WORKSPACE_SIZE_CONFIGURATION: &str = "[source]\nworkspace_size = \"16mb\"\n";
 
+/// Writes the phase before awaiting it so an outer test timeout keeps the last step.
+async fn workspace_size_phase<T, E: std::fmt::Display>(
+    phase: &str,
+    observed: &str,
+    action: impl Future<Output = Result<T, E>>,
+) -> TestResult<T> {
+    eprintln!("{phase}. Last observed {observed}");
+    action
+        .await
+        .map_err(|error| format!("{phase}. {error}").into())
+}
+
 /// One normal source file and `WORKSPACE_FILE_COUNT` text files of `WORKSPACE_FILE_BYTES`
 /// each.
 fn workspace_files() -> Vec<(String, String)> {
@@ -365,22 +383,40 @@ async fn a_workspace_past_workspace_size_refuses_to_build_naming_the_key() -> Te
 async fn the_same_workspace_serves_under_the_default_workspace_size_and_a_change_rebuilds()
 -> TestResult {
     let files = workspace_files();
-    let (directory, client, server_task) = served_workspace(&borrowed(&files), None).await?;
+    let (directory, client, server_task) = workspace_size_phase(
+        "Waiting for workspace startup under the default workspace_size",
+        "workspace file contents prepared",
+        Box::pin(served_workspace(&borrowed(&files), None)),
+    )
+    .await?;
 
-    let answer = search_page(&client, "beacon").await?;
+    let answer = workspace_size_phase(
+        "Waiting for search under the default workspace_size",
+        "workspace startup completed",
+        search_page(&client, "beacon"),
+    )
+    .await?;
     assert!(hit_paths(&answer).contains(&"lib.rs"), "{answer:#}");
 
     let mut lowered = hermetic_search::HERMETIC_TABLES.to_owned();
     lowered.push_str(WORKSPACE_SIZE_CONFIGURATION);
-    fs::write(directory.path().join("rift.toml"), lowered)?;
+    let configuration = directory.path().join("rift.toml");
+    eprintln!("Lowering workspace_size in rift.toml. Default search returned lib.rs");
+    fs::write(&configuration, lowered)?;
     // The rebuild under the lowered bound fails, and the read answers from the last
     // snapshot with the failure rather than waiting for a rebuild that cannot land.
     let mut diagnostics = ReadDiagnostics::capture()?;
-    let stale = search_page(&client, "beacon").await?;
+    let stale = workspace_size_phase(
+        "Waiting for search under the lowered workspace_size",
+        "default search returned lib.rs and rift.toml was lowered",
+        search_page(&client, "beacon"),
+    )
+    .await?;
     assert!(hit_paths(&stale).contains(&"lib.rs"), "{stale:#}");
     let warnings = diagnostics.take()?;
-    let detail = warning_detail(&warnings, "stale_index")
-        .ok_or_else(|| format!("the answer carries stale_index: {stale:#}"))?;
+    let detail = warning_detail(&warnings, "stale_index").ok_or_else(|| {
+        format!("Search under the lowered workspace_size must carry stale_index. Last answer {stale:#}. Last warnings {warnings:?}")
+    })?;
     let failed_path = directory.path().canonicalize()?.join("bulk-15.txt");
     assert!(
         detail.ends_with(&format!(
@@ -392,23 +428,46 @@ async fn the_same_workspace_serves_under_the_default_workspace_size_and_a_change
 
     // The restored file reaches the server through the filesystem watcher, so the
     // recovery is polled under a bound rather than asserted on the next request.
-    fs::write(
-        directory.path().join("rift.toml"),
-        hermetic_search::HERMETIC_TABLES,
-    )?;
-    search_until(
-        &client,
-        "beacon",
-        "the restored bound must serve the workspace again without a warning",
-        |answer, warnings| {
-            hit_paths(answer).contains(&"lib.rs")
-                && warning_detail(warnings, "stale_index").is_none()
-        },
+    let lowered_state = format!("search returned lib.rs with stale_index {detail}");
+    eprintln!("Restoring workspace_size in rift.toml. Last observed {lowered_state}");
+    fs::write(&configuration, hermetic_search::HERMETIC_TABLES)?;
+    let mut last_reported = String::new();
+    workspace_size_phase(
+        "Waiting for search after restoring workspace_size",
+        &lowered_state,
+        search_until(
+            &client,
+            "beacon",
+            "the restored workspace must answer with lib.rs and no stale_index",
+            |answer, warnings| {
+                let paths = hit_paths(answer);
+                let stale = warning_detail(warnings, "stale_index");
+                let recovered = paths.contains(&"lib.rs") && stale.is_none();
+                if !recovered {
+                    let observation = format!("search paths {paths:?}, stale_index {stale:?}");
+                    if observation != last_reported {
+                        eprintln!("Waiting for search after restoring workspace_size. Last observed {observation}");
+                        last_reported = observation;
+                    }
+                }
+                recovered
+            },
+        ),
     )
     .await?;
 
-    client.cancel().await?;
-    server_task.await?;
+    workspace_size_phase(
+        "Waiting for the workspace client to cancel",
+        "restored search returned lib.rs without stale_index",
+        client.cancel(),
+    )
+    .await?;
+    workspace_size_phase(
+        "Waiting for the workspace server to stop",
+        "workspace client cancelled",
+        server_task,
+    )
+    .await?;
     Ok(())
 }
 

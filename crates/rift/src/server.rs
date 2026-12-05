@@ -154,12 +154,12 @@ pub(super) enum ServerCommand {
         #[arg(long, hide = true)]
         repository: bool,
     },
-    /// Print this workspace's recorded server diagnostics, oldest first.
+    /// Print this workspace's server diagnostics in the order the store writes them.
     Logs {
         /// Keep printing records as the server writes them.
         #[arg(short, long)]
         follow: bool,
-        /// Print only the newest COUNT records; `all` prints every kept record.
+        /// Print the last COUNT records written, or `all` for every kept record.
         #[arg(short = 'n', long, default_value = "all", value_name = "COUNT")]
         tail: TailCount,
         /// Print only records recorded at or after WHEN: an age such as `10m` or `2h`,
@@ -1773,7 +1773,7 @@ fn restricted_query(
     query
 }
 
-/// Prints this workspace's recorded diagnostics, oldest first.
+/// Prints this workspace's diagnostics in the order the store writes them.
 ///
 /// The metrics database is read directly, so a workspace whose server has stopped still
 /// answers, with no server, no index database, and no valid `rift.toml`. A workspace
@@ -1841,8 +1841,8 @@ async fn read_records(
     })
 }
 
-/// Prints every record after `after`, oldest first, and returns the newest
-/// identity it printed.
+/// Prints records with identities greater than `after`, in identity order, and
+/// returns the greatest identity it printed.
 ///
 /// One read is bounded by the query's own page, itself bounded by
 /// [`LOG_PAGE_RECORDS_MAX`]. The loop repeats only while a page comes back
@@ -1866,8 +1866,8 @@ async fn print_records_after(
     }
 }
 
-/// Prints the newest records the query selects, oldest first, and returns the
-/// newest identity it printed. The read is bounded by the query's own page.
+/// Prints the last records the query selects in identity order and returns the
+/// greatest identity it printed. The read is bounded by the query's own page.
 async fn print_newest_records(
     reader: &LogReader,
     query: &LogQuery,

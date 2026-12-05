@@ -779,7 +779,9 @@ changed-path listing and each side's index (`search.change_paths`, `search.chang
 ## Server logs
 
 The server records diagnostics in the metrics database at `.rift/metrics`. `rift server logs`
-prints them oldest first, with or without a running server:
+prints them in the order the store writes them, with or without a running server. Each timestamp
+records when its event or span close was emitted. A record can reach the store after one with a
+later timestamp.
 
 ```sh
 rift server logs
@@ -788,7 +790,7 @@ rift server logs
 The flags narrow what prints:
 
 - `-f`, `--follow` keeps printing records as the server writes them
-- `-n`, `--tail` prints only the newest records
+- `-n`, `--tail` prints only the last records written
 - `--since` prints records recorded at or after an age such as `10m`, or an RFC 3339 timestamp
   such as `2026-10-04T20:42:58Z`
 - `--until` <VersionBadge version="v0.0.62" inline /> prints records recorded before a bound, in the same two forms. With `--since` it

@@ -33,7 +33,7 @@ use crate::read::{
     source_warnings, wire_index_warning,
 };
 use crate::search::{
-    HitPayloads, bound_hits, build_symbol_hit, order_hits, path_matcher, search_page_limit,
+    HitPayloads, bound_hits, build_symbol_hit, hit_ordering, path_matcher, search_page_limit,
     validate_search,
 };
 
@@ -661,15 +661,19 @@ fn changed_hit(
 
 /// Orders one comparison's hits.
 ///
-/// A comparison ranks nothing, so `relevance` has no score to order by and takes
-/// the path order instead, which already ends in the hit's own identity - within
-/// one path, that identity's last segment is the declaration's qualified name.
+/// A comparison ranks nothing, so `relevance` uses path order. Declarations that
+/// tie on the requested order use their byte ranges, then their paths for equal
+/// ranges in different files under `identity` order.
 fn order_change_hits(results: &mut [SearchHit], order: ResultOrder) {
     let order = match order {
         ResultOrder::Relevance => ResultOrder::Path,
         ResultOrder::Path | ResultOrder::Identity => order,
     };
-    order_hits(results, order);
+    results.sort_by(|left, right| {
+        hit_ordering(left, right, order)
+            .then_with(|| left.range.cmp(&right.range))
+            .then_with(|| left.path.cmp(&right.path))
+    });
 }
 
 /// The warning a comparison that reached its changed-path bound carries, naming
@@ -1370,6 +1374,88 @@ mod tests {
             answer.results[0].path,
             Some(WireProjectPath("src/to.rs".to_owned())),
             "a moved hit reads its head side"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn change_orders_two_moved_declarations_of_one_symbol_before_paging() -> TestResult {
+        let source = "pub struct Task;\nimpl Task {}\n";
+        let fixture = Fixture::revisions(
+            &[("src/task.rs", source)],
+            &[("src/job.rs", source)],
+            &["src/task.rs"],
+        )?;
+        let answer = fixture.baseline_to_head()?;
+        assert_eq!(
+            changes(&answer),
+            vec![row("Task", "moved", Some("src/task.rs"), Some("src/job.rs")); 2]
+        );
+        let starts = |hits: &[SearchHit]| {
+            hits.iter()
+                .map(|hit| hit.range.as_ref().expect("declaration range").start)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(starts(&answer.results), [0, 17]);
+
+        for order in [
+            ResultOrder::Relevance,
+            ResultOrder::Path,
+            ResultOrder::Identity,
+        ] {
+            // Supply the reverse arrival order regardless of how the move groups iterate.
+            let mut hits = answer.results.clone();
+            hits.reverse();
+            order_change_hits(&mut hits, order);
+            assert_eq!(starts(&hits), [0, 17], "{order:?}");
+
+            for (page, start) in [(1, 0), (2, 17)] {
+                let answer = fixture.search(&json!({
+                    "change": {"base": "baseline"},
+                    "order": order,
+                    "max_results": 1,
+                    "page": page
+                }))?;
+                assert_eq!(starts(&answer.results), [start], "{order:?} page {page}");
+            }
+        }
+
+        let limits = WorkspaceIndexLimits::default().with_read_bounds(64, 1)?;
+        let answer = fixture.under(limits).baseline_to_head()?;
+        assert_eq!(starts(&answer.results), [0]);
+        Ok(())
+    }
+
+    #[test]
+    fn change_orders_identical_ranges_in_different_paths_by_path() -> TestResult {
+        let declaration = "pub struct Task;\n";
+        let implementation = "impl Task {    }\n";
+        let fixture = Fixture::revisions(
+            &[
+                ("src/old_type.rs", declaration),
+                ("src/old_impl.rs", implementation),
+            ],
+            &[
+                ("src/new_type.rs", declaration),
+                ("src/new_impl.rs", implementation),
+            ],
+            &["src/old_type.rs", "src/old_impl.rs"],
+        )?;
+        let answer = fixture.baseline_to_head()?;
+        let mut hits = answer.results;
+        let [implementation, declaration] = hits.as_slice() else {
+            panic!("two moved declarations: {hits:#?}");
+        };
+        assert_eq!(implementation.range, declaration.range);
+
+        hits.reverse();
+        order_change_hits(&mut hits, ResultOrder::Identity);
+        assert_eq!(
+            hits.iter().map(|hit| hit.path.as_ref()).collect::<Vec<_>>(),
+            [
+                Some(&WireProjectPath("src/new_impl.rs".to_owned())),
+                Some(&WireProjectPath("src/new_type.rs".to_owned())),
+            ]
         );
         Ok(())
     }
