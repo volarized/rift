@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
 use rift_provider::NormalizedTarget;
+use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::{
     ByteRange, StaticBinding, StaticCall, StaticCallee, StaticFacts, StaticFunctionContext,
     StaticMemberCallback,
@@ -618,7 +619,7 @@ impl<'source> Index<'source> {
     ) {
         let start = result.occurrences.len();
         'files: for file in self.files.values() {
-            if file.document.facts.language().name != "javascript"
+            if !EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
                 || !file.document.facts.declaration_syntax_complete()
             {
                 continue;
@@ -654,7 +655,7 @@ impl<'source> Index<'source> {
             let [Some(object)] = objects else {
                 return None;
             };
-            if declared.document.facts.language().name != "javascript"
+            if !EcmaScriptLanguage::JavaScript.matches(&declared.document.facts.language().name)
                 || !declared.document.facts.declaration_syntax_complete()
                 || !declared.callbacks.plain_return_objects.contains(object)
             {
@@ -740,8 +741,8 @@ impl<'source> Index<'source> {
             let mut pair_target: Option<Target<'source>> = None;
             let mut resolve_pair = pair_unchanged
                 && role == ReferenceRole::Call
-                && file.document.facts.language().name == "javascript"
-                && declared.document.facts.language().name == "javascript";
+                && EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+                && EcmaScriptLanguage::JavaScript.matches(&declared.document.facts.language().name);
             for object in objects {
                 let object = (*object)?;
                 let target = Self::javascript_literal_member(declared, object, member, work)?;

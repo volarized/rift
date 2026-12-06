@@ -6,6 +6,7 @@ use crate::{
     ByteRange, StaticCommonJsExport, SyntaxExportBinding, SyntaxExportKind, SyntaxLimits,
     SyntaxSource, extract,
 };
+use crate::{EcmaScriptKeyword, EcmaScriptNodeKind};
 use rift_error::{RiftError, errors};
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
@@ -51,8 +52,9 @@ pub(crate) fn commonjs_class_export_initializations(
                 && first.end_byte() <= last.start_byte()
                 && pure_placeholder_statement(first, root, source)
                 && direct_expression_statement(last, root)
-                && last.child_by_field_name("right")?.kind() == "identifier")
-                .then_some(later)
+                && last.child_by_field_name("right")?.kind()
+                    == EcmaScriptNodeKind::Identifier.as_str())
+            .then_some(later)
         })
         .collect()
 }
@@ -67,10 +69,10 @@ fn exact_named_node<'tree>(root: Node<'tree>, range: ByteRange, kind: &str) -> O
 fn named_placeholder_member<'source>(node: Node<'_>, source: &'source str) -> Option<&'source str> {
     let receiver = node.child_by_field_name("object")?;
     let property = node.child_by_field_name("property")?;
-    (node.kind() == "member_expression"
-        && receiver.kind() == "identifier"
+    (node.kind() == EcmaScriptNodeKind::MemberExpression.as_str()
+        && receiver.kind() == EcmaScriptNodeKind::Identifier.as_str()
         && text(source, receiver) == "exports"
-        && property.kind() == "property_identifier"
+        && property.kind() == EcmaScriptNodeKind::PropertyIdentifier.as_str()
         && !matches!(text(source, property), "__proto__" | "__esModule"))
     .then(|| text(source, property))
 }
@@ -79,7 +81,7 @@ fn named_placeholder_member<'source>(node: Node<'_>, source: &'source str) -> Op
 fn pure_placeholder_statement(mut node: Node<'_>, root: Node<'_>, source: &str) -> bool {
     while let Some(parent) = node
         .parent()
-        .filter(|node| node.kind() == "assignment_expression")
+        .filter(|node| node.kind() == EcmaScriptNodeKind::AssignmentExpression.as_str())
     {
         if parent.child_by_field_name("right") != Some(node) {
             return false;
@@ -89,7 +91,7 @@ fn pure_placeholder_statement(mut node: Node<'_>, root: Node<'_>, source: &str) 
     if !direct_expression_statement(node, root) {
         return false;
     }
-    while node.kind() == "assignment_expression" {
+    while node.kind() == EcmaScriptNodeKind::AssignmentExpression.as_str() {
         if node
             .child_by_field_name("left")
             .and_then(|left| named_placeholder_member(left, source))
@@ -102,12 +104,13 @@ fn pure_placeholder_statement(mut node: Node<'_>, root: Node<'_>, source: &str) 
         };
         node = value;
     }
-    node.kind() == "unary_expression" && text(source, node) == "void 0"
+    node.kind() == EcmaScriptNodeKind::UnaryExpression.as_str() && text(source, node) == "void 0"
 }
 
 fn direct_expression_statement(node: Node<'_>, root: Node<'_>) -> bool {
     node.parent().is_some_and(|statement| {
-        statement.kind() == "expression_statement" && statement.parent() == Some(root)
+        statement.kind() == EcmaScriptNodeKind::ExpressionStatement.as_str()
+            && statement.parent() == Some(root)
     })
 }
 
@@ -151,10 +154,10 @@ fn placeholder_exports_use(node: Node<'_>, root: Node<'_>, source: &str) -> bool
         (parent.child_by_field_name("object") == Some(node)
             && named_placeholder_member(parent, source).is_some()
             && parent.parent().is_some_and(|assignment| {
-                assignment.kind() == "assignment_expression"
+                assignment.kind() == EcmaScriptNodeKind::AssignmentExpression.as_str()
                     && assignment.child_by_field_name("left") == Some(parent)
             }))
-            || (parent.kind() == "arguments"
+            || (parent.kind() == EcmaScriptNodeKind::Arguments.as_str()
                 && parent
                     .parent()
                     .is_some_and(|call| placeholder_marker(call, root, source)))
@@ -173,7 +176,7 @@ fn placeholder_marker_receiver(node: Node<'_>, root: Node<'_>, source: &str) -> 
 
 /// The boolean module marker gives another named property a value without moving the object.
 fn placeholder_marker(call: Node<'_>, root: Node<'_>, source: &str) -> bool {
-    if call.kind() != "call_expression"
+    if call.kind() != EcmaScriptNodeKind::CallExpression.as_str()
         || !direct_expression_statement(call, root)
         || call
             .child_by_field_name("function")
@@ -187,16 +190,16 @@ fn placeholder_marker(call: Node<'_>, root: Node<'_>, source: &str) -> bool {
     };
     text(source, *receiver) == "exports"
         && matches!(text(source, *property), "\"__esModule\"" | "'__esModule'")
-        && descriptor.kind() == "object"
+        && descriptor.kind() == EcmaScriptNodeKind::Object.as_str()
         && descriptor.named_child_count() == 1
         && descriptor.named_child(0).is_some_and(|pair| {
-            pair.kind() == "pair"
+            pair.kind() == EcmaScriptNodeKind::Pair.as_str()
                 && pair
                     .child_by_field_name("key")
                     .is_some_and(|key| text(source, key) == "value")
                 && pair
                     .child_by_field_name("value")
-                    .is_some_and(|value| value.kind() == "true")
+                    .is_some_and(|value| value.kind() == EcmaScriptKeyword::True.as_str())
         })
 }
 
@@ -324,7 +327,7 @@ pub(super) fn record<'tree>(
 }
 
 fn written_callable_composite(value: Node<'_>, source: &str, kinds: &EcmaScriptKinds) -> bool {
-    if value.kind() != "call_expression"
+    if value.kind() != EcmaScriptNodeKind::CallExpression.as_str()
         || value.child_by_field_name("optional_chain").is_some()
         || value
             .child_by_field_name("function")
@@ -402,7 +405,7 @@ impl<'tree> ModuleBody<'_, 'tree> {
                 && captured.bound.get(name) == Some(&1)
                 && !captured.rebound.contains(name)
                 && named_children(self.root).any(|statement| {
-                    statement.kind() == "function_declaration"
+                    statement.kind() == EcmaScriptNodeKind::FunctionDeclaration.as_str()
                         && statement
                             .child_by_field_name("name")
                             .is_some_and(|written| text(self.source, written) == name)
@@ -424,7 +427,7 @@ impl<'tree> ModuleBody<'_, 'tree> {
             return false;
         };
         binding.kind == SyntaxExportKind::Default
-            && value.kind() == "function_expression"
+            && value.kind() == EcmaScriptNodeKind::FunctionExpression.as_str()
             && value
                 .child_by_field_name("name")
                 .is_some_and(|name| extract::byte_range(name).ok() == binding.local)
@@ -466,7 +469,7 @@ impl<'tree> ModuleBody<'_, 'tree> {
         (binding.kind == SyntaxExportKind::Default
             && extract::byte_range(property).ok() == binding.local
             && self.kinds.child(assignment, EcmaScriptGrammarField::Right) == Some(callable)
-            && callable.kind() == "function_expression"
+            && callable.kind() == EcmaScriptNodeKind::FunctionExpression.as_str()
             && self
                 .kinds
                 .child(callable, EcmaScriptGrammarField::Name)
@@ -474,7 +477,9 @@ impl<'tree> ModuleBody<'_, 'tree> {
             && callable
                 .children(&mut children)
                 .find(|child| !child.is_extra())
-                .is_some_and(|child| child.kind() == "function" && !child.is_missing())
+                .is_some_and(|child| {
+                    child.kind() == EcmaScriptKeyword::Function.as_str() && !child.is_missing()
+                })
             && closed_wrapper_uses(self.root, None, assignment, self.source, self.kinds))
         .then_some(callable)
     }
@@ -522,7 +527,8 @@ impl<'tree> ModuleBody<'_, 'tree> {
 
 fn has_module_statements(root: Node<'_>, kinds: &EcmaScriptKinds) -> bool {
     named_children(root).any(|statement| {
-        statement.kind_id() == kinds.export_statement || statement.kind() == "import_statement"
+        statement.kind_id() == kinds.export_statement
+            || statement.kind() == EcmaScriptNodeKind::ImportStatement.as_str()
     })
 }
 
@@ -831,7 +837,7 @@ fn call_arguments(call: Node<'_>) -> Vec<Node<'_>> {
     call.child_by_field_name("arguments")
         .map(|arguments| {
             named_children(arguments)
-                .filter(|argument| argument.kind() != "comment")
+                .filter(|argument| argument.kind() != EcmaScriptNodeKind::Comment.as_str())
                 .collect()
         })
         .unwrap_or_default()
@@ -856,13 +862,13 @@ fn star_source<'tree>(call: Node<'tree>, source: &str) -> Option<Node<'tree>> {
 
 /// The string literal of a `require("./module")` call.
 fn required_module<'tree>(value: Node<'tree>, source: &str) -> Option<Node<'tree>> {
-    if value.kind() != "call_expression"
+    if value.kind() != EcmaScriptNodeKind::CallExpression.as_str()
         || text(source, value.child_by_field_name("function")?) != "require"
     {
         return None;
     }
     match call_arguments(value).as_slice() {
-        [module] if module.kind() == "string" => Some(*module),
+        [module] if module.kind() == EcmaScriptNodeKind::String.as_str() => Some(*module),
         _ => None,
     }
 }
@@ -882,7 +888,7 @@ fn defined_property<'tree, 'source>(
     };
     let receiver = text(source, *receiver);
     if !matches!(receiver, "exports" | "module.exports")
-        || name.kind() != "string"
+        || name.kind() != EcmaScriptNodeKind::String.as_str()
         || name.named_child_count() != 1
         || descriptor.kind_id() != kinds.object_literal
     {
@@ -890,7 +896,7 @@ fn defined_property<'tree, 'source>(
     }
     let fragment = name
         .named_child(0)
-        .filter(|fragment| fragment.kind() == "string_fragment")?;
+        .filter(|fragment| fragment.kind() == EcmaScriptNodeKind::StringFragment.as_str())?;
     // The interop marker describes the module; it is no export of it.
     (text(source, fragment) != "__esModule").then_some((receiver, fragment))
 }
@@ -936,14 +942,16 @@ fn defined_value<'tree>(
 
 /// The expression a getter body returns, when returning it is all the body does.
 fn returned(body: Node<'_>) -> Option<Node<'_>> {
-    if body.kind() != "statement_block" {
+    if body.kind() != EcmaScriptNodeKind::StatementBlock.as_str() {
         return Some(body);
     }
-    let mut statements = named_children(body).filter(|statement| statement.kind() != "comment");
+    let mut statements = named_children(body)
+        .filter(|statement| statement.kind() != EcmaScriptNodeKind::Comment.as_str());
     let statement = statements.next()?;
-    (statement.kind() == "return_statement" && statements.next().is_none())
-        .then(|| statement.named_child(0))
-        .flatten()
+    (statement.kind() == EcmaScriptNodeKind::ReturnStatement.as_str()
+        && statements.next().is_none())
+    .then(|| statement.named_child(0))
+    .flatten()
 }
 
 /// `void 0` or `undefined`: the export exists and holds no declaration yet.
@@ -1054,7 +1062,7 @@ impl<'tree> CapturedAssignments<'tree> {
         let Some(written) = written else {
             return;
         };
-        let plain = syntax_element.kind() == "assignment_expression";
+        let plain = syntax_element.kind() == EcmaScriptNodeKind::AssignmentExpression.as_str();
         let replaces = match written.kind() {
             "member_expression" => !plain && text(source, written) == "module.exports",
             "subscript_expression" => written
@@ -1118,7 +1126,9 @@ impl<'tree> CapturedAssignments<'tree> {
                     self.direct_default = Some(syntax_element);
                 }
             }
-        } else if syntax_element.kind() == "call_expression" && statement() {
+        } else if syntax_element.kind() == EcmaScriptNodeKind::CallExpression.as_str()
+            && statement()
+        {
             self.calls.push(syntax_element);
         }
         self.aliases
@@ -1459,7 +1469,7 @@ fn lexical_scope(mut syntax_element: Node<'_>) -> Option<Node<'_>> {
                 | "arrow_function"
                 | "generator_function"
                 | "generator_function_declaration"
-        ) || (!function_binding && parent.kind() == "statement_block")
+        ) || (!function_binding && parent.kind() == EcmaScriptNodeKind::StatementBlock.as_str())
         {
             return Some(parent);
         }
@@ -1469,7 +1479,7 @@ fn lexical_scope(mut syntax_element: Node<'_>) -> Option<Node<'_>> {
 }
 
 fn immediate_function(function: Node<'_>) -> bool {
-    if function.kind() != "function_expression"
+    if function.kind() != EcmaScriptNodeKind::FunctionExpression.as_str()
         || function.child_by_field_name("name").is_some()
         || function
             .child_by_field_name("parameters")
@@ -1479,12 +1489,13 @@ fn immediate_function(function: Node<'_>) -> bool {
     }
     let mut called = function;
     while let Some(parent) = called.parent().filter(|parent| {
-        parent.kind() == "parenthesized_expression" && parent.named_child_count() == 1
+        parent.kind() == EcmaScriptNodeKind::ParenthesizedExpression.as_str()
+            && parent.named_child_count() == 1
     }) {
         called = parent;
     }
     called.parent().is_some_and(|call| {
-        call.kind() == "call_expression"
+        call.kind() == EcmaScriptNodeKind::CallExpression.as_str()
             && call.child_by_field_name("function") == Some(called)
             && call
                 .child_by_field_name("arguments")
@@ -1620,7 +1631,7 @@ fn record_conditional_forward(
     let Some(value) = kinds
         .child(assignment, EcmaScriptGrammarField::Right)
         .map(|value| kinds.expression_value(value))
-        .filter(|value| value.kind() == "ternary_expression")
+        .filter(|value| value.kind() == EcmaScriptNodeKind::TernaryExpression.as_str())
     else {
         return Ok(());
     };

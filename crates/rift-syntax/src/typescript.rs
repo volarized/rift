@@ -34,10 +34,12 @@ impl TypeScriptDialect {
 
     fn language(self) -> Language {
         Language {
-            name: "typescript".to_owned(),
+            name: ecmascript::EcmaScriptLanguage::TypeScript
+                .as_str()
+                .to_owned(),
             dialect: match self {
                 Self::TypeScript => None,
-                Self::Tsx => Some("tsx".to_owned()),
+                Self::Tsx => Some(ecmascript::EcmaScriptLanguage::Tsx.as_str().to_owned()),
             },
         }
     }

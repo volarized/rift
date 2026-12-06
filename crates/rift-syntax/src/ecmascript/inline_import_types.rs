@@ -7,6 +7,7 @@ use tree_sitter::{Node, Parser, Tree};
 mod checked_type_aliases;
 pub(super) use checked_type_aliases::recover as recover_type_aliases;
 
+use crate::EcmaScriptNodeKind;
 use crate::{ByteRange, SyntaxLimits, SyntaxSource, failure::RiftError};
 
 use super::parser_for_ranges;
@@ -81,7 +82,7 @@ fn comparison_tree(
     source: SyntaxSource<'_>,
     mut candidates: Vec<Candidate>,
 ) -> Result<Option<(Tree, Vec<Candidate>)>, RiftError> {
-    if root.kind() != "program" || root.is_error() {
+    if root.kind() != EcmaScriptNodeKind::Program.as_str() || root.is_error() {
         return Ok(None);
     }
     candidates.retain(|candidate| original_tokens(root, candidate));
@@ -101,7 +102,10 @@ fn comparison_tree(
         .parse(&comparison, None)
         .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
     let root = tree.root_node();
-    Ok((root.kind() == "program" && !root.is_error()).then_some((tree, candidates)))
+    Ok(
+        (root.kind() == EcmaScriptNodeKind::Program.as_str() && !root.is_error())
+            .then_some((tree, candidates)),
+    )
 }
 
 fn original_tokens(root: Node<'_>, candidate: &Candidate) -> bool {
@@ -116,7 +120,9 @@ fn original_tokens(root: Node<'_>, candidate: &Candidate) -> bool {
         && root
             .named_descendant_for_byte_range(quoted.start, quoted.end)
             .is_some_and(|literal| {
-                literal.kind() == "string" && literal.byte_range() == quoted && !literal.has_error()
+                literal.kind() == EcmaScriptNodeKind::String.as_str()
+                    && literal.byte_range() == quoted
+                    && !literal.has_error()
             })
         && root
             .descendant_for_byte_range(dot, dot + 1)
@@ -217,7 +223,7 @@ fn checked_candidate(
     let qualifier =
         root.named_descendant_for_byte_range(candidate.qualifier, candidate.qualifier + 1)?;
     if qualifier.start_byte() != candidate.qualifier
-        || qualifier.kind() != "type_identifier"
+        || qualifier.kind() != EcmaScriptNodeKind::TypeIdentifier.as_str()
         || qualifier.has_error()
     {
         return None;
@@ -259,8 +265,8 @@ fn checked_owner(qualifier: Node<'_>, depth_max: usize) -> Option<(Node<'_>, &'s
                 }
                 let parameters = parameter.parent()?;
                 let owner = parameters.parent()?;
-                return (parameters.kind() == "formal_parameters"
-                    && owner.kind() == "function_signature"
+                return (parameters.kind() == EcmaScriptNodeKind::FormalParameters.as_str()
+                    && owner.kind() == EcmaScriptNodeKind::FunctionSignature.as_str()
                     && owner.child_by_field_name("parameters") == Some(parameters))
                 .then_some((owner, "function_signature"));
             }

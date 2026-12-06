@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use rift_error::errors;
 use tree_sitter::Node;
 
+use crate::EcmaScriptNodeKind;
 use crate::{ByteRange, StaticBodyMember, SyntaxLimits, SyntaxSource, failure::RiftError};
 
 use super::{complete_region, extract::byte_range, parser_for_ranges};
@@ -29,7 +30,7 @@ pub(crate) fn check(
         .parse(source.text, None)
         .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
     let root = tree.root_node();
-    if root.kind() != "program" || root.has_error() {
+    if root.kind() != EcmaScriptNodeKind::Program.as_str() || root.has_error() {
         return Ok(BTreeSet::new());
     }
     Ok(candidates
@@ -48,8 +49,8 @@ fn checked_member(
 ) -> Option<ByteRange> {
     let member = complete_region(root, candidate.member)?;
     let mut current = member.parent()?;
-    if member.kind() != "property_signature"
-        || current.kind() != "object_type"
+    if member.kind() != EcmaScriptNodeKind::PropertySignature.as_str()
+        || current.kind() != EcmaScriptNodeKind::ObjectType.as_str()
         || byte_range(current).ok()? != candidate.body
     {
         return None;

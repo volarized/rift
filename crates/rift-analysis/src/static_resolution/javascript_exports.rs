@@ -1,8 +1,9 @@
 //! Resolves captured ECMAScript exports without a normalized graph.
 
-use super::javascript::{ModuleMode, PackageModes, js_binding};
+use super::javascript::{ModuleMode, PackageModes, javascript_or_typescript, js_binding};
 use super::{File, Target, Work};
 use crate::analyzer::module::typescript::{binding_name_from_token, folder_path};
+use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::{
     ByteRange, JavaScriptSyntaxProvider, StaticBindingKind, SyntaxExportBinding, SyntaxExportKind,
 };
@@ -235,7 +236,7 @@ impl<'source> Exports<'_, 'source> {
         };
         let mode = if mode == ModuleMode::Esm
             && module.starts_with('#')
-            && from.document.facts.language().name == "javascript"
+            && EcmaScriptLanguage::JavaScript.matches(&from.document.facts.language().name)
             && self.named_private_commonjs_export(imported, module, name, work)
         {
             ModuleMode::CommonJs
@@ -937,7 +938,7 @@ pub(super) fn package_import_file<'index, 'source>(
         return Some(typed);
     }
     files.get(path).filter(|file| {
-        file.document.facts.language().name == "javascript"
+        EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
             && file.document.placement.logical_identity(".").is_some()
     })
 }
@@ -1115,12 +1116,10 @@ pub(super) fn module_file_with_runtime_observations<'index, 'source>(
                 .flatten()
         });
     }
-    if let Some(file) = files.get(path).filter(|file| {
-        matches!(
-            file.document.facts.language().name.as_str(),
-            "javascript" | "typescript"
-        )
-    }) {
+    if let Some(file) = files
+        .get(path)
+        .filter(|file| javascript_or_typescript(&file.document.facts.language().name))
+    {
         return Some(file);
     }
     let stem = path.strip_suffix(".js").unwrap_or(path);
@@ -1228,7 +1227,9 @@ fn folder_file<'index, 'source>(
             observed()
         };
         return entry
-            .filter(|file| file.document.facts.language().name.as_str() == "javascript")
+            .filter(|file| {
+                EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+            })
             .map_or(Candidate::Open, Candidate::File);
     }
     if let Some(file) = files.get(path.as_str()) {
@@ -1574,7 +1575,7 @@ impl<'source> File<'source> {
             return;
         };
         if repeated.is_empty()
-            || facts.language().name != "javascript"
+            || !EcmaScriptLanguage::JavaScript.matches(&facts.language().name)
             || !facts.declaration_syntax_complete()
             || facts.left_out_declaration_count() != 0
             || self.facts.has_javascript_module_syntax()

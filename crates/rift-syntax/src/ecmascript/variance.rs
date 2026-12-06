@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tree_sitter::{Node, Parser};
 
+use crate::EcmaScriptNodeKind;
 use crate::SyntaxLimits;
 
 type Span = (usize, usize);
@@ -49,7 +50,7 @@ pub(super) fn accounts_for_parse_errors(
         {
             return false;
         }
-        if node.kind() == "type_parameters"
+        if node.kind() == EcmaScriptNodeKind::TypeParameters.as_str()
             && is_declaration_parameter_list(node)
             && !parameter_errors(node, source, &mut candidates)
         {
@@ -102,12 +103,15 @@ fn is_parameter_prefix_error(error: Node<'_>) -> bool {
     let Some(parent) = error.parent() else {
         return false;
     };
-    let list = if parent.kind() == "type_parameter" {
+    let list = if parent.kind() == EcmaScriptNodeKind::TypeParameter.as_str() {
         parent.parent()
     } else {
         Some(parent)
     };
-    list.is_some_and(|list| list.kind() == "type_parameters" && is_declaration_parameter_list(list))
+    list.is_some_and(|list| {
+        list.kind() == EcmaScriptNodeKind::TypeParameters.as_str()
+            && is_declaration_parameter_list(list)
+    })
 }
 
 fn parameter_errors(

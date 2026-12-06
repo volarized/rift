@@ -6,6 +6,7 @@ use super::{
     FUNCTION_DECLARATION_KIND, GENERATOR_FUNCTION_DECLARATION_KIND, METHOD_DEFINITION_KIND,
     VARIABLE_DECLARATOR_KIND,
 };
+use crate::EcmaScriptNodeKind;
 use crate::{ByteRange, SyntaxSymbol, extract};
 
 pub(super) fn declared_name(parameter: Node<'_>) -> Option<Node<'_>> {
@@ -36,12 +37,15 @@ fn written_parameter(parameter: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
         "rest_pattern" => parameter.named_child(0),
         _ => None,
     }?;
-    if parameter.has_error() || name.kind() != "identifier" || name.is_missing() {
+    if parameter.has_error()
+        || name.kind() != EcmaScriptNodeKind::Identifier.as_str()
+        || name.is_missing()
+    {
         return None;
     }
     let list = parameter.parent()?;
     let scope = list.parent()?;
-    if list.kind() != "formal_parameters"
+    if list.kind() != EcmaScriptNodeKind::FormalParameters.as_str()
         || scope.child_by_field_name("parameters") != Some(list)
         || scope.child_by_field_name("body").is_none()
     {
@@ -51,15 +55,15 @@ fn written_parameter(parameter: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
 }
 
 fn direct_arrow_holder(scope: Node<'_>) -> Option<Node<'_>> {
-    if scope.kind() != "arrow_function" || scope.has_error() {
+    if scope.kind() != EcmaScriptNodeKind::ArrowFunction.as_str() || scope.has_error() {
         return None;
     }
     let holder = scope.parent()?;
     (holder.kind() == VARIABLE_DECLARATOR_KIND
         && holder.child_by_field_name("value") == Some(scope)
-        && holder
-            .child_by_field_name("name")
-            .is_some_and(|name| name.kind() == "identifier" && !name.is_missing()))
+        && holder.child_by_field_name("name").is_some_and(|name| {
+            name.kind() == EcmaScriptNodeKind::Identifier.as_str() && !name.is_missing()
+        }))
     .then_some(holder)
 }
 

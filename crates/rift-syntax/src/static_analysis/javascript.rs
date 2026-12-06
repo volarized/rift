@@ -14,6 +14,7 @@ use super::{
 };
 use crate::extract::{Visited, byte_range};
 use crate::{ByteRange, SyntaxLimits};
+use crate::{EcmaScriptKeyword, EcmaScriptNodeKind};
 
 mod documentation;
 mod member_callbacks;
@@ -543,10 +544,10 @@ impl Kinds {
         enclosing(visited, &scopes).is_some_and(|scope| {
             let method = scope.syntax_element();
             let mut cursor = method.walk();
-            method.kind() == "method_definition"
+            method.kind() == EcmaScriptNodeKind::MethodDefinition.as_str()
                 && !method
                     .children(&mut cursor)
-                    .any(|child| child.kind() == "static")
+                    .any(|child| child.kind() == EcmaScriptKeyword::Static.as_str())
         })
     }
 
@@ -581,7 +582,7 @@ impl Kinds {
             .filter(|child| !child.is_extra())
             .last();
         let spread = last
-            .filter(|child| child.kind() == "spread_element")
+            .filter(|child| child.kind() == EcmaScriptNodeKind::SpreadElement.as_str())
             .and_then(|child| child.named_child(0))
             .filter(|argument| argument.kind_id() == self.identifier && !argument.is_missing());
         if let Some(spread) = spread {
@@ -629,7 +630,9 @@ impl Kinds {
                 |shapes| element.child_by_field_id(shapes.body),
             );
             match body {
-                Some(body) if body.kind() != "statement_block" => (visited, Some(body)),
+                Some(body) if body.kind() != EcmaScriptNodeKind::StatementBlock.as_str() => {
+                    (visited, Some(body))
+                }
                 _ => return Ok(()),
             }
         } else {
@@ -664,8 +667,9 @@ impl Kinds {
         }
         if self.type_shapes.is_none()
             && self.function.contains(&function_element.kind_id())
-            && let Some(value) =
-                value.filter(|node| node.kind() == "ternary_expression" && !node.has_error())
+            && let Some(value) = value.filter(|node| {
+                node.kind() == EcmaScriptNodeKind::TernaryExpression.as_str() && !node.has_error()
+            })
         {
             let branches = ["consequence", "alternative"].map(|field| {
                 self.written_return_value(value.child_by_field_name(field))
@@ -815,7 +819,7 @@ impl Kinds {
                 "type_arguments" => {
                     expression = parent
                         .parent()
-                        .filter(|node| node.kind() == "generic_type")?;
+                        .filter(|node| node.kind() == EcmaScriptNodeKind::GenericType.as_str())?;
                 }
                 "type_alias_declaration" => {
                     // Existing direct unions keep their original placement proof.
@@ -838,15 +842,15 @@ impl Kinds {
         &self,
         holder: Visited<'walk, 'tree>,
     ) -> Visited<'walk, 'tree> {
-        if holder.syntax_element().kind() != "array" {
+        if holder.syntax_element().kind() != EcmaScriptNodeKind::Array.as_str() {
             return holder;
         }
         if let Some(arguments) = holder.parent().filter(|arguments| {
             let node = arguments.syntax_element();
-            node.kind() == "arguments"
+            node.kind() == EcmaScriptNodeKind::Arguments.as_str()
                 && arguments.parent().is_some_and(|parent| {
                     let call = parent.syntax_element();
-                    call.kind() == "call_expression"
+                    call.kind() == EcmaScriptNodeKind::CallExpression.as_str()
                         && call.child_by_field_name("arguments") == Some(node)
                 })
         }) {
@@ -855,7 +859,7 @@ impl Kinds {
         let mut array = holder;
         while let Some(parent) = array
             .parent()
-            .filter(|parent| parent.syntax_element().kind() == "array")
+            .filter(|parent| parent.syntax_element().kind() == EcmaScriptNodeKind::Array.as_str())
         {
             array = parent;
         }
@@ -1168,7 +1172,7 @@ impl Kinds {
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let element = visited.syntax_element();
-        if element.kind() == "class_static_block" {
+        if element.kind() == EcmaScriptNodeKind::ClassStaticBlock.as_str() {
             facts.static_blocks.push(byte_range(element)?);
         }
         if element.kind_id() != self.arrow
@@ -1264,7 +1268,7 @@ impl Kinds {
             object = inner.named_child(0);
         }
         let asserted = object
-            .filter(|node| node.kind() == "as_expression")
+            .filter(|node| node.kind() == EcmaScriptNodeKind::AsExpression.as_str())
             .and_then(|node| node.named_child(1))
             .map(|written| Self::unparenthesized(written, shapes));
         let Some((asserted, member)) = asserted
@@ -2205,7 +2209,9 @@ impl Kinds {
             StaticBindingKind::JavaScriptInstance { constructor }
                 if parent
                     .child_by_field_id(self.loop_kind)
-                    .is_some_and(|kind| kind.kind() == "const" && !kind.is_missing()) =>
+                    .is_some_and(|kind| {
+                        kind.kind() == EcmaScriptKeyword::Const.as_str() && !kind.is_missing()
+                    }) =>
             {
                 StaticBindingKind::JavaScriptConstInstance { constructor }
             }
@@ -2699,10 +2705,12 @@ impl Kinds {
         }
         let Some(block) = visited
             .parent()
-            .filter(|parent| parent.syntax_element().kind() == "expression_statement")
+            .filter(|parent| {
+                parent.syntax_element().kind() == EcmaScriptNodeKind::ExpressionStatement.as_str()
+            })
             .and_then(Visited::parent)
             .map(Visited::syntax_element)
-            .filter(|block| block.kind() == "statement_block")
+            .filter(|block| block.kind() == EcmaScriptNodeKind::StatementBlock.as_str())
         else {
             return Ok(());
         };
@@ -2945,7 +2953,7 @@ impl Kinds {
 
 /// Whether an `if` statement runs the same source whether its condition holds or not.
 fn same_branches(statement: Node<'_>, source: &str) -> bool {
-    if statement.kind() != "if_statement" {
+    if statement.kind() != EcmaScriptNodeKind::IfStatement.as_str() {
         return false;
     }
     let branch = |element: Node<'_>| {

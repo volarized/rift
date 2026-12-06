@@ -9,6 +9,7 @@
 use rift_core::LoopBudget;
 use tree_sitter::{Node, Parser, Tree};
 
+use crate::EcmaScriptNodeKind;
 use crate::{ByteRange, SyntaxLimits};
 
 /// Most bodies left out of one source before recovery gives up.
@@ -113,16 +114,16 @@ fn contextual_reexports(
         if depth > limits.syntax_depth_max() {
             return None;
         }
-        let reexport = node.kind() == "export_statement"
-            && node
-                .child_by_field_name("source")
-                .is_some_and(|literal| literal.kind() == "string" && !literal.has_error());
+        let reexport = node.kind() == EcmaScriptNodeKind::ExportStatement.as_str()
+            && node.child_by_field_name("source").is_some_and(|literal| {
+                literal.kind() == EcmaScriptNodeKind::String.as_str() && !literal.has_error()
+            });
         for child in node.named_children(&mut cursor) {
             budget.consume().ok()?;
             if !child.has_error() {
                 continue;
             }
-            if reexport && child.kind() == "export_clause" {
+            if reexport && child.kind() == EcmaScriptNodeKind::ExportClause.as_str() {
                 contextual_names(child, source, &mut budget, &mut names, depth + 1, limits)?;
             } else {
                 pending.push((child, depth + 1));

@@ -6,6 +6,7 @@ use rift_core::{ReferenceRole, SourceLocation, SourceRange};
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_provider::NormalizedTarget;
+use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::{
     ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, StaticReference,
     SyntaxExportBinding, SyntaxExportKind, SyntaxSource, SyntaxSymbol, TypeScriptDialect,
@@ -1296,7 +1297,7 @@ impl<'source> Index<'source> {
     ) {
         let start = result.occurrences.len();
         'files: for file in self.files.values().filter(|file| {
-            file.document.facts.language().name == "javascript"
+            EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
                 && self.javascript_has_file_module(file)
                 && file.document.facts.declaration_syntax_complete()
         }) {
@@ -1341,7 +1342,7 @@ impl<'source> Index<'source> {
     ) {
         result.commonjs_export_import_start = Some(result.occurrences.len());
         for file in self.files.values().filter(|file| {
-            file.document.facts.language().name == "javascript"
+            EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
                 && self.javascript_has_file_module(file)
                 && file.document.facts.declaration_syntax_complete()
         }) {
@@ -1572,7 +1573,8 @@ impl Target<'_> {
 
     /// Package declarations admitted through a physical scope with no shared name anchor.
     pub(super) fn is_physical_only_javascript_package_symbol(self) -> bool {
-        self.file.facts.language().name == "javascript" && self.is_physical_only_package_symbol()
+        EcmaScriptLanguage::JavaScript.matches(&self.file.facts.language().name)
+            && self.is_physical_only_package_symbol()
     }
 
     fn is_scoped_typescript_union_property(self) -> bool {

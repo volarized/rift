@@ -2,6 +2,7 @@
 
 use tree_sitter::Node;
 
+use crate::EcmaScriptNodeKind;
 use crate::extract::Visited;
 
 use super::{
@@ -18,7 +19,7 @@ pub(super) fn named_owner<'tree>(
     owns_parameter: impl Fn(&str) -> bool,
 ) -> Option<Node<'tree>> {
     let parameter = visited.syntax_element();
-    if parameter.kind() != "type_parameter" || parameter.has_error() {
+    if parameter.kind() != EcmaScriptNodeKind::TypeParameter.as_str() || parameter.has_error() {
         return None;
     }
     let list = visited.parent()?.syntax_element();
@@ -26,9 +27,9 @@ pub(super) fn named_owner<'tree>(
     if owner.child_by_field_name("type_parameters") != Some(list) || !owns_parameter(owner.kind()) {
         return None;
     }
-    parameter
-        .child_by_field_name("name")
-        .filter(|name| name.kind() == "type_identifier" && !name.is_missing())
+    parameter.child_by_field_name("name").filter(|name| {
+        name.kind() == EcmaScriptNodeKind::TypeIdentifier.as_str() && !name.is_missing()
+    })
 }
 
 pub(super) fn structured(kind: &str) -> bool {
@@ -61,15 +62,15 @@ pub(super) fn declared_signature(kind: &str) -> bool {
 
 /// The inferred name and the true branch that can use it.
 pub(crate) fn inferred_name_and_branch(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
-    if node.kind() != "infer_type" || node.has_error() {
+    if node.kind() != EcmaScriptNodeKind::InferType.as_str() || node.has_error() {
         return None;
     }
-    let name = node
-        .named_child(0)
-        .filter(|name| name.kind() == "type_identifier" && !name.is_missing())?;
+    let name = node.named_child(0).filter(|name| {
+        name.kind() == EcmaScriptNodeKind::TypeIdentifier.as_str() && !name.is_missing()
+    })?;
     let mut contained = node;
     while let Some(parent) = contained.parent() {
-        if parent.kind() == "conditional_type" {
+        if parent.kind() == EcmaScriptNodeKind::ConditionalType.as_str() {
             if parent.child_by_field_name("right") != Some(contained) || parent.has_error() {
                 return None;
             }

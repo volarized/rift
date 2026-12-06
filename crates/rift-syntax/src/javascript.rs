@@ -14,6 +14,7 @@ use crate::document::SyntaxDocument;
 use crate::ecmascript::{self, EcmaScriptKinds};
 use crate::failure::RiftError;
 use crate::provider::{SyntaxLimits, SyntaxProvider, SyntaxSource};
+use crate::{EcmaScriptKeyword, EcmaScriptNodeKind};
 
 /// Bounded Tree-sitter JavaScript fact provider.
 #[derive(Debug, Clone)]
@@ -25,7 +26,9 @@ impl Default for JavaScriptSyntaxProvider {
     fn default() -> Self {
         Self {
             language: Language {
-                name: "javascript".to_owned(),
+                name: ecmascript::EcmaScriptLanguage::JavaScript
+                    .as_str()
+                    .to_owned(),
                 dialect: None,
             },
         }
@@ -84,10 +87,10 @@ impl JavaScriptSyntaxProvider {
     ) -> BTreeSet<ByteRange> {
         let selected = module.len().saturating_add(functions.len());
         module_object_members(source, limits, selected, |root, property, range, _| {
-            if property.kind() != "pair"
+            if property.kind() != EcmaScriptNodeKind::Pair.as_str()
                 || property
                     .child_by_field_name("key")
-                    .is_none_or(|key| key.kind() != "property_identifier")
+                    .is_none_or(|key| key.kind() != EcmaScriptNodeKind::PropertyIdentifier.as_str())
             {
                 return false;
             }
@@ -123,10 +126,10 @@ impl JavaScriptSyntaxProvider {
                         let mut cursor = node.walk();
                         node.children(&mut cursor)
                             .find(|child| !child.is_extra())
-                            .is_some_and(|token| token.kind() == "get")
-                            && node
-                                .child_by_field_name("name")
-                                .is_some_and(|key| key.kind() == "property_identifier")
+                            .is_some_and(|token| token.kind() == EcmaScriptKeyword::Get.as_str())
+                            && node.child_by_field_name("name").is_some_and(|key| {
+                                key.kind() == EcmaScriptNodeKind::PropertyIdentifier.as_str()
+                            })
                             && node
                                 .child_by_field_name("parameters")
                                 .is_some_and(|parameters| {
@@ -140,10 +143,10 @@ impl JavaScriptSyntaxProvider {
                                 == Some(root)
                     }
                     "pair" => {
-                        node.child_by_field_name("key")
-                            .is_some_and(|key| key.kind() == "property_identifier")
-                            && (short_circuited_export_member(node, source)
-                                || direct_arrow_getter(root, node))
+                        node.child_by_field_name("key").is_some_and(|key| {
+                            key.kind() == EcmaScriptNodeKind::PropertyIdentifier.as_str()
+                        }) && (short_circuited_export_member(node, source)
+                            || direct_arrow_getter(root, node))
                     }
                     "shorthand_property_identifier" => short_circuited_export_member(node, source),
                     _ => false,
@@ -213,13 +216,13 @@ fn module_object_members(
 fn direct_arrow_getter(root: tree_sitter::Node<'_>, pair: tree_sitter::Node<'_>) -> bool {
     let Some(arrow) = pair
         .child_by_field_name("value")
-        .filter(|value| value.kind() == "arrow_function")
+        .filter(|value| value.kind() == EcmaScriptNodeKind::ArrowFunction.as_str())
     else {
         return false;
     };
     arrow
         .child_by_field_name("body")
-        .is_some_and(|body| body.kind() == "identifier")
+        .is_some_and(|body| body.kind() == EcmaScriptNodeKind::Identifier.as_str())
         && arrow
             .child_by_field_name("parameters")
             .is_some_and(|formals| {
@@ -232,23 +235,25 @@ fn direct_arrow_getter(root: tree_sitter::Node<'_>, pair: tree_sitter::Node<'_>)
 }
 
 fn direct_argument_statement(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
-    let object = node.parent().filter(|parent| parent.kind() == "object")?;
+    let object = node
+        .parent()
+        .filter(|parent| parent.kind() == EcmaScriptNodeKind::Object.as_str())?;
     let arguments = object
         .parent()
-        .filter(|parent| parent.kind() == "arguments")?;
+        .filter(|parent| parent.kind() == EcmaScriptNodeKind::Arguments.as_str())?;
     let call = arguments
         .parent()
-        .filter(|parent| parent.kind() == "call_expression")?;
+        .filter(|parent| parent.kind() == EcmaScriptNodeKind::CallExpression.as_str())?;
     if call
         .child_by_field_name("function")
-        .is_none_or(|function| function.kind() != "identifier")
+        .is_none_or(|function| function.kind() != EcmaScriptNodeKind::Identifier.as_str())
         || call.child_by_field_name("arguments") != Some(arguments)
         || call.child_by_field_name("optional_chain").is_some()
     {
         return None;
     }
     call.parent()
-        .filter(|statement| statement.kind() == "expression_statement")
+        .filter(|statement| statement.kind() == EcmaScriptNodeKind::ExpressionStatement.as_str())
 }
 
 fn sibling_argument_binding(
@@ -258,7 +263,7 @@ fn sibling_argument_binding(
 ) -> bool {
     let body = direct_argument_statement(property).and_then(|node| node.parent());
     let Some(body) = body.filter(|body| {
-        body.kind() == "statement_block"
+        body.kind() == EcmaScriptNodeKind::StatementBlock.as_str()
             && body.parent().is_some_and(|function| {
                 matches!(
                     function.kind(),
@@ -287,11 +292,14 @@ fn sibling_argument_binding(
 }
 
 fn short_circuited_export_member(node: tree_sitter::Node<'_>, source: &str) -> bool {
-    let Some(object) = node.parent().filter(|parent| parent.kind() == "object") else {
+    let Some(object) = node
+        .parent()
+        .filter(|parent| parent.kind() == EcmaScriptNodeKind::Object.as_str())
+    else {
         return false;
     };
     let Some(assignment) = object.parent().filter(|parent| {
-        parent.kind() == "assignment_expression"
+        parent.kind() == EcmaScriptNodeKind::AssignmentExpression.as_str()
             && parent.child_by_field_name("right") == Some(object)
     }) else {
         return false;
@@ -299,15 +307,16 @@ fn short_circuited_export_member(node: tree_sitter::Node<'_>, source: &str) -> b
     let Some(target) = assignment.child_by_field_name("left") else {
         return false;
     };
-    if target.kind() != "member_expression"
+    if target.kind() != EcmaScriptNodeKind::MemberExpression.as_str()
         || target.child_by_field_name("optional_chain").is_some()
         || target.child_by_field_name("object").is_none_or(|receiver| {
-            receiver.kind() != "identifier" || source.get(receiver.byte_range()) != Some("module")
+            receiver.kind() != EcmaScriptNodeKind::Identifier.as_str()
+                || source.get(receiver.byte_range()) != Some("module")
         })
         || target
             .child_by_field_name("property")
             .is_none_or(|property| {
-                property.kind() != "property_identifier"
+                property.kind() != EcmaScriptNodeKind::PropertyIdentifier.as_str()
                     || source.get(property.byte_range()) != Some("exports")
             })
     {
@@ -315,12 +324,12 @@ fn short_circuited_export_member(node: tree_sitter::Node<'_>, source: &str) -> b
     }
     let Some(wrapped) = assignment
         .parent()
-        .filter(|parent| parent.kind() == "parenthesized_expression")
+        .filter(|parent| parent.kind() == EcmaScriptNodeKind::ParenthesizedExpression.as_str())
     else {
         return false;
     };
     let Some(guard) = wrapped.parent().filter(|parent| {
-        parent.kind() == "binary_expression"
+        parent.kind() == EcmaScriptNodeKind::BinaryExpression.as_str()
             && parent.child_by_field_name("right") == Some(wrapped)
             && parent
                 .child_by_field_name("operator")
@@ -329,13 +338,14 @@ fn short_circuited_export_member(node: tree_sitter::Node<'_>, source: &str) -> b
         return false;
     };
     guard.child_by_field_name("left").is_some_and(|condition| {
-        condition.kind() == "false"
-            || (condition.kind() == "number" && source.get(condition.byte_range()) == Some("0"))
+        condition.kind() == EcmaScriptKeyword::False.as_str()
+            || (condition.kind() == EcmaScriptNodeKind::Number.as_str()
+                && source.get(condition.byte_range()) == Some("0"))
     }) && guard.parent().is_some_and(|statement| {
-        statement.kind() == "expression_statement"
+        statement.kind() == EcmaScriptNodeKind::ExpressionStatement.as_str()
             && statement
                 .parent()
-                .is_some_and(|root| root.kind() == "program")
+                .is_some_and(|root| root.kind() == EcmaScriptNodeKind::Program.as_str())
     })
 }
 

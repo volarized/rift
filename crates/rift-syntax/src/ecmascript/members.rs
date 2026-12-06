@@ -13,6 +13,7 @@ use crate::{
     ByteRange, StaticBinding, StaticBindingKind, StaticFacts, StaticMember, StaticMemberAlias,
     SyntaxSymbol,
 };
+use crate::{EcmaScriptKeyword, EcmaScriptNodeKind};
 
 struct Bindings<'source> {
     scopes: BTreeMap<(ByteRange, &'source str), Option<&'source StaticBinding>>,
@@ -181,7 +182,7 @@ fn member_function<'walk, 'tree>(
         return None;
     }
     let object = kinds.child(left, EcmaScriptGrammarField::Object)?;
-    if object.kind() == "this" {
+    if object.kind() == EcmaScriptKeyword::This.as_str() {
         // Any value declares the member; a function value makes it a method.
         let value = kinds.expression_value(kinds.child(assignment, EcmaScriptGrammarField::Right)?);
         return Some(MemberFunction {
@@ -235,26 +236,28 @@ fn direct_constructor_initializer(
     let name = visits.containing(binding.name)?.syntax_element();
     let declaration = name.parent()?;
     let kinds = rules.kinds;
-    if declaration.kind() != "variable_declarator"
+    if declaration.kind() != EcmaScriptNodeKind::VariableDeclarator.as_str()
         || kinds.child(declaration, EcmaScriptGrammarField::Name) != Some(name)
         || declaration.has_error()
     {
         return None;
     }
     let value = kinds.child(declaration, EcmaScriptGrammarField::Value)?;
-    if value.kind() != "function_expression" {
+    if value.kind() != EcmaScriptNodeKind::FunctionExpression.as_str() {
         return None;
     }
     let mut cursor = value.walk();
     let ordinary = value
         .children(&mut cursor)
         .find(|child| !child.is_extra())
-        .is_some_and(|child| child.kind() == "function" && !child.is_missing());
+        .is_some_and(|child| {
+            child.kind() == EcmaScriptKeyword::Function.as_str() && !child.is_missing()
+        });
     let declaration = declaration.parent()?;
     let assignment = function.assignment.parent()?;
     (ordinary
         && kinds.is_declaration_statement(declaration)
-        && assignment.kind() == "expression_statement"
+        && assignment.kind() == EcmaScriptNodeKind::ExpressionStatement.as_str()
         && declaration.parent()? == assignment.parent()?
         && declaration.end_byte() <= assignment.start_byte())
     .then_some(())

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use tree_sitter::{Node, Parser};
 
+use crate::EcmaScriptNodeKind;
 use crate::{ByteRange, SyntaxLimits, SyntaxSource, SyntaxSymbol, extract, failure::RiftError};
 
 use super::{Candidate, bounded_candidates, checked_owner, comparison_tree};
@@ -87,12 +88,14 @@ fn complete_type_alias(
     let prefix = candidate.prefix.start;
     let keyword_end = prefix.checked_add("import".len())?;
     let keyword = root.named_descendant_for_byte_range(prefix, keyword_end)?;
-    if keyword.kind() != "type_identifier" || keyword.byte_range() != (prefix..keyword_end) {
+    if keyword.kind() != EcmaScriptNodeKind::TypeIdentifier.as_str()
+        || keyword.byte_range() != (prefix..keyword_end)
+    {
         return None;
     }
     let original = keyword.parent()?;
     let name = original.child_by_field_name("name")?;
-    if original.kind() != "type_alias_declaration"
+    if original.kind() != EcmaScriptNodeKind::TypeAliasDeclaration.as_str()
         || original.child_by_field_name("value") != Some(keyword)
         || original.child_by_field_name("type_parameters").is_some()
         || original.end_byte() != keyword_end
@@ -105,7 +108,7 @@ fn complete_type_alias(
         compared.named_descendant_for_byte_range(candidate.qualifier, candidate.qualifier + 1)?;
     let (checked, kind) = checked_owner(qualifier, depth_max)?;
     let value = checked.child_by_field_name("value")?;
-    if qualifier.kind() != "type_identifier"
+    if qualifier.kind() != EcmaScriptNodeKind::TypeIdentifier.as_str()
         || qualifier.start_byte() != candidate.qualifier
         || kind != "type_alias_declaration"
         || value.start_byte() != qualifier.start_byte()
@@ -133,7 +136,7 @@ fn complete_type_alias(
 fn top_level(item: Node<'_>, root: Node<'_>) -> bool {
     item.parent().is_some_and(|parent| {
         parent == root
-            || (parent.kind() == "export_statement"
+            || (parent.kind() == EcmaScriptNodeKind::ExportStatement.as_str()
                 && parent.child_by_field_name("declaration") == Some(item)
                 && parent.parent() == Some(root))
     })

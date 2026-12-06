@@ -95,6 +95,7 @@ pub(crate) mod recovery;
 mod returned_functions;
 mod scoped_function_parameters;
 mod shorthand_parameters;
+mod text;
 pub(crate) mod type_parameters;
 mod type_signature_parameters;
 mod variance;
@@ -105,6 +106,7 @@ pub use inline_import_types::CheckedInlineTypeImport;
 pub(crate) use inline_import_types::check as checked_inline_import_types;
 pub use property_selectors::{CheckedKeyofBound, CheckedPropertySelector};
 pub(crate) use property_selectors::{check as checked_property_selectors, closed_keyof_members};
+pub use text::{EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind};
 pub(crate) use wrapped_parameters::arrow_body_with_wrapped_parameters;
 
 use tree_sitter::{Node, Parser};
@@ -1096,7 +1098,7 @@ impl EcmaScriptKinds {
             return None;
         }
         let list = visited.parent()?;
-        if list.syntax_element().kind() != "formal_parameters" {
+        if list.syntax_element().kind() != EcmaScriptNodeKind::FormalParameters.as_str() {
             return None;
         }
         let function = list.parent()?.syntax_element();
@@ -1314,7 +1316,9 @@ impl<'text> ModuleExports<'text> {
                 _ => None,
             };
             // A spread or a computed key can replace every property written before it.
-            let Some(key) = key.filter(|key| key.kind() != "computed_property_name") else {
+            let Some(key) =
+                key.filter(|key| key.kind() != EcmaScriptNodeKind::ComputedPropertyName.as_str())
+            else {
                 settled = false;
                 continue;
             };
@@ -2350,7 +2354,8 @@ pub(crate) fn global_export_ranges(
             ranges.insert(extract::byte_range(syntax_element)?);
         }
         let global = kinds.is_global_augmentation(syntax_element);
-        let global_body = parent_is_global && syntax_element.kind() == "statement_block";
+        let global_body = parent_is_global
+            && syntax_element.kind() == EcmaScriptNodeKind::StatementBlock.as_str();
         extract::push_named_children(&mut pending, &mut cursor, syntax_element, |child| {
             (child, depth + 1, global, global_body)
         });
@@ -2420,7 +2425,7 @@ pub(crate) fn analyze_included(
     // A host grammar's ranges already select what this parser reads.
     let parsed = if !ranges.is_empty() {
         parser.parse(source.text, None).map(|tree| (tree, false))
-    } else if language.name == "typescript" {
+    } else if EcmaScriptLanguage::TypeScript.matches(&language.name) {
         recovery::parse_typescript(&mut parser, source.text, limits)
     } else {
         recovery::parse(&mut parser, source.text)
@@ -2436,10 +2441,7 @@ pub(crate) fn analyze_included(
         source,
         limits,
         kinds,
-        language.name == "javascript"
-            && ranges.is_empty()
-            && !recovered
-            && !tree.root_node().has_error(),
+        is_javascript(language) && ranges.is_empty() && !recovered && !tree.root_node().has_error(),
         &mut rules.exports.bindings,
     )?;
     rules.exports.add_commonjs(&commonjs, source.text);
@@ -2514,11 +2516,13 @@ fn package_capture<'source>(
     language: &Language,
     text: &'source str,
 ) -> crate::static_analysis::Capture<'source> {
-    if language.name == "typescript" {
+    if EcmaScriptLanguage::TypeScript.matches(&language.name) {
         crate::static_analysis::Capture::for_edge_typescript(
             text,
             match language.dialect.as_deref() {
-                Some("tsx") => crate::typescript::TypeScriptDialect::Tsx,
+                Some(dialect) if EcmaScriptLanguage::Tsx.matches(dialect) => {
+                    crate::typescript::TypeScriptDialect::Tsx
+                }
                 _ => crate::typescript::TypeScriptDialect::TypeScript,
             },
         )
@@ -2536,7 +2540,7 @@ const DECLARATION_MTS_CTS: u8 = 2;
 /// declaration file extensions. Other source paths use mode zero.
 #[must_use]
 pub fn syntax_cache_path_mode(language: &Language, path: &ProjectPath) -> u8 {
-    if language.name != "typescript" {
+    if !EcmaScriptLanguage::TypeScript.matches(&language.name) {
         return 0;
     }
     let path = path.as_str();
@@ -2558,7 +2562,10 @@ fn finish_package_type_recovery(
     original_unit: bool,
     symbols: &mut [crate::SyntaxSymbol],
 ) -> bool {
-    if !original_unit || language.name != "typescript" || !root.has_error() {
+    if !original_unit
+        || !EcmaScriptLanguage::TypeScript.matches(&language.name)
+        || !root.has_error()
+    {
         return false;
     }
     if matches!(
@@ -2607,7 +2614,7 @@ pub(crate) fn checked_local_export_selectors(
         .parse(source.text, None)
         .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
     let root = tree.root_node();
-    if root.kind() != "program" || root.is_error() {
+    if root.kind() != EcmaScriptNodeKind::Program.as_str() || root.is_error() {
         return Ok(BTreeSet::new());
     }
     Ok(candidates
@@ -2631,7 +2638,7 @@ fn complete_local_selector(
     }
     let clause = specifier.parent()?;
     let statement = clause.parent()?;
-    if clause.kind() != "export_clause"
+    if clause.kind() != EcmaScriptNodeKind::ExportClause.as_str()
         || statement.kind() != EXPORT_STATEMENT_KIND
         || statement.parent() != Some(root)
         || statement.has_error()
@@ -2662,6 +2669,11 @@ fn complete_region(root: Node<'_>, range: ByteRange) -> Option<Node<'_>> {
     let end = usize::try_from(range.end).ok()?;
     let node = root.named_descendant_for_byte_range(start, end)?;
     (start < end && node.byte_range() == (start..end) && !node.has_error()).then_some(node)
+}
+
+/// Whether `language` names the JavaScript grammar.
+fn is_javascript(language: &Language) -> bool {
+    EcmaScriptLanguage::JavaScript.matches(&language.name)
 }
 
 fn append_package_declarations(
@@ -2696,12 +2708,12 @@ fn append_package_declarations(
         mapped_types,
         typed_patterns,
     } = candidates;
-    let scoped = if language.name == "typescript" {
+    let scoped = if EcmaScriptLanguage::TypeScript.matches(&language.name) {
         overload_parameters::capture(symbols, &parameters, facts, root)
     } else {
         scoped_function_parameters::capture(symbols, &parameters, facts)
     };
-    let shorthand = if language.name == "javascript" {
+    let shorthand = if is_javascript(language) {
         shorthand_parameters::capture(symbols, &parameters, facts)
     } else {
         Vec::new()
@@ -2709,7 +2721,7 @@ fn append_package_declarations(
     append_parameters(symbols, parameters, facts, None);
     symbols.extend(scoped);
     symbols.extend(shorthand);
-    callback_parameters::append(symbols, facts, source, language.name == "javascript");
+    callback_parameters::append(symbols, facts, source, is_javascript(language));
     checked_parameters::append_under_named_owner(
         symbols,
         type_parameters,
@@ -2769,7 +2781,7 @@ fn append_package_declarations(
     checked_parameters::append_under_checked_owner(symbols, arrow_wrapped, facts, |owner, name| {
         wrapped_parameters::arrow_binding_scope(root, owner, name)
     });
-    if language.name == "javascript" {
+    if is_javascript(language) {
         returned_functions::append(source, language, facts, visits, symbols)?;
     }
     Ok(())
@@ -2901,7 +2913,9 @@ fn complete_declaration_parameter(
     let start = usize::try_from(name.start).ok()?;
     let end = usize::try_from(name.end).ok()?;
     let identifier = root.named_descendant_for_byte_range(start, end)?;
-    if start >= end || identifier.kind() != "identifier" || identifier.byte_range() != (start..end)
+    if start >= end
+        || identifier.kind() != EcmaScriptNodeKind::Identifier.as_str()
+        || identifier.byte_range() != (start..end)
     {
         return None;
     }
@@ -2916,7 +2930,7 @@ fn complete_declaration_parameter(
     }
     let list = parameter.parent()?;
     let signature = list.parent()?;
-    if list.kind() != "formal_parameters"
+    if list.kind() != EcmaScriptNodeKind::FormalParameters.as_str()
         || signature.has_error()
         || extract::byte_range(signature.child_by_field_name("name")?).ok()? != expected_owner
     {
@@ -2931,7 +2945,7 @@ fn complete_declaration_parameter(
             (container == root).then_some(())
         }
         METHOD_SIGNATURE_KIND | ABSTRACT_METHOD_SIGNATURE_KIND
-            if container.kind() == "class_body" =>
+            if container.kind() == EcmaScriptNodeKind::ClassBody.as_str() =>
         {
             let class = container.parent()?;
             (matches!(

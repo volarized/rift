@@ -7,9 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{ProjectPath, ReferenceRole};
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::{DocumentPlacement, StaticBindingKind, SyntaxExportBinding, SyntaxExportKind};
 
-use super::javascript::{ModuleMode, PackageModes, builtin_commonjs_name, js_binding};
+use super::javascript::{
+    ModuleMode, PackageModes, builtin_commonjs_name, javascript_or_typescript, js_binding,
+};
 use super::javascript_exports::{Exports, NameIndex, ResolvedExport, literal_contents};
 use super::{File, StaticSource, Target, Work, admitted_facts};
 use crate::ModulePlacementInput;
@@ -28,12 +31,10 @@ pub(super) fn prepare(
     aliases_max: usize,
     captured: Option<super::ReexportCapture<'_>>,
 ) {
-    if !selected.iter().any(|file| {
-        matches!(
-            file.syntax.language().name.as_str(),
-            "javascript" | "typescript"
-        )
-    }) {
+    if !selected
+        .iter()
+        .any(|file| javascript_or_typescript(&file.syntax.language().name))
+    {
         return;
     }
     let Some(mut documents) = sources(selected, placements, captured) else {
@@ -41,12 +42,7 @@ pub(super) fn prepare(
         return;
     };
     if captured.is_some() {
-        documents.retain(|document| {
-            matches!(
-                document.facts.language().name.as_str(),
-                "javascript" | "typescript"
-            )
-        });
+        documents.retain(|document| javascript_or_typescript(&document.facts.language().name));
     }
     let unresolved = prepared.unresolved_exports;
     if !prepare_directory(input, prepared, &documents, aliases_max, captured) {
@@ -377,7 +373,7 @@ fn commonjs_source(
     facts: &rift_syntax::StaticFacts,
     work: &mut Work,
 ) -> bool {
-    document.facts.language().name == "javascript"
+    EcmaScriptLanguage::JavaScript.matches(&document.facts.language().name)
         && !facts.has_javascript_module_syntax()
         && resolver.modes.mode(document.path.as_str(), work) == ModuleMode::CommonJs
 }
@@ -493,12 +489,10 @@ fn files<'source>(
     work: &mut Work,
 ) -> Option<super::replay::Files<'source>> {
     let mut files = BTreeMap::new();
-    for document in documents.iter().filter(|document| {
-        matches!(
-            document.facts.language().name.as_str(),
-            "javascript" | "typescript"
-        )
-    }) {
+    for document in documents
+        .iter()
+        .filter(|document| javascript_or_typescript(&document.facts.language().name))
+    {
         if !work.charge() {
             return None;
         }
