@@ -129,6 +129,70 @@ fn rust_restricted_visibility_keeps_calls_within_the_named_ancestor() {
 }
 
 #[test]
+fn rust_restricted_visibility_qualified_methods_resolve_from_the_parent_module() {
+    let source = r"
+mod m {
+    pub mod sub {
+        pub struct S;
+        impl S { pub(super) fn b() {} }
+    }
+    fn allowed() { sub::S::b(); }
+}
+fn denied() { m::sub::S::b(); }
+";
+    let result = rust(source);
+    assert!(call(&result, source, "m::sub::S::b()").is_empty());
+    assert_eq!(
+        call(&result, source, "sub::S::b()"),
+        [format!("{ROOT}/m/sub#S/b")]
+    );
+}
+
+#[test]
+fn rust_restricted_visibility_qualified_methods_resolve_from_a_descendant_module() {
+    let source = r"
+mod m {
+    pub mod sub {
+        pub struct S;
+        impl S { pub(in crate::m::sub) fn b() {} }
+        mod inner {
+            use super::S;
+            fn allowed() { S::b(); }
+        }
+    }
+}
+";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "S::b()"),
+        [format!("{ROOT}/m/sub#S/b")]
+    );
+}
+
+#[test]
+fn rust_restricted_visibility_qualified_methods_use_the_impl_module() {
+    let source = r"
+mod m {
+    pub struct S;
+    mod sub {
+        mod inner {
+            use super::super::S;
+            impl S { pub(super) fn b() {} }
+        }
+        fn allowed() { super::S::b(); }
+    }
+    fn denied() { S::b(); }
+}
+";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "super::S::b()"),
+        [format!("{ROOT}/m#S/b")]
+    );
+    assert!(call(&result, source, "S::b()").is_empty());
+}
+
+#[test]
 fn rust_trait_path_calls_select_the_one_implementation_of_the_argument_type() {
     let source = "pub trait Render { fn render(&self) -> u8; }\n\
                   pub struct Page;\n\
