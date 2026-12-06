@@ -9,6 +9,7 @@ mod history;
 mod http;
 mod identity;
 pub mod index_management;
+mod index_sync;
 pub mod logs;
 mod metrics;
 mod output;
@@ -39,6 +40,7 @@ pub use http::{
     request_status, request_stop, serve_http, stop_stage,
 };
 pub use identity::{BuildCheckout, product_identity_of};
+pub use index_sync::{SyncRequestFailure, read_index_sync, request_index_sync};
 pub use logs::logs_configuration;
 pub use output::OutputPolicy;
 pub use proxy::{forward_budget, serve_proxy};

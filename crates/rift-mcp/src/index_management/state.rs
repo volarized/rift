@@ -162,7 +162,7 @@ pub(crate) fn write_counts(directory: &Path, counts: &IndexCounts) -> Result<(),
     Ok(())
 }
 
-pub(super) struct SyncLock {
+pub(crate) struct SyncLock {
     _file: File,
 }
 

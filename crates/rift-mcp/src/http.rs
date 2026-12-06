@@ -48,6 +48,10 @@ pub(crate) const MCP_PATH: &str = api_path!("/mcp");
 pub(crate) const STOP_PATH: &str = api_path!("/stop");
 /// Path an authorized `GET` reads the server's work and memory through.
 pub(crate) const STATUS_PATH: &str = api_path!("/status");
+/// Path an authorized `POST` hands an index sync to the server through.
+pub(crate) const INDEX_SYNC_PATH: &str = api_path!("/index/sync");
+/// Path an authorized `GET` reads one index sync's status through, by its id.
+const INDEX_SYNC_STATUS_PATH: &str = api_path!("/index/sync/{id}");
 /// Room for the status document's fixed fields and their decimal u64 values.
 const STATUS_RESPONSE_BYTES_MAX: usize = 256;
 /// Header selecting one workspace behind a repository server.
@@ -809,6 +813,7 @@ fn authenticated_router(
     stop: &CancellationToken,
     idle: &Arc<IdleTracker>,
 ) -> Router {
+    let syncs = crate::index_sync::ServedSyncs::new(server.clone(), Arc::clone(idle));
     let mcp_service = StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(NeverSessionManager::default()),
@@ -823,6 +828,10 @@ fn authenticated_router(
         idle: Arc::clone(idle),
     };
     let status_idle = Arc::clone(idle);
+    let syncs = Router::new()
+        .route(INDEX_SYNC_PATH, post(crate::index_sync::start_sync))
+        .route(INDEX_SYNC_STATUS_PATH, get(crate::index_sync::sync_status))
+        .with_state(syncs);
     Router::new()
         .nest_service(MCP_PATH, mcp_service)
         .route(STOP_PATH, post(stop_server))
@@ -831,6 +840,7 @@ fn authenticated_router(
             get(move || std::future::ready(status_response(&status_idle))),
         )
         .with_state(stop.clone())
+        .merge(syncs)
         .layer(middleware::from_fn_with_state(gate, authorize_request))
         .layer(middleware::from_fn(guard_loopback_boundary))
         .layer(middleware::from_fn(problem_details))

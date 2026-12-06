@@ -8,6 +8,9 @@ use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rift_error::{RiftError, errors};
 use rift_mcp::index_management::{self, IndexInfo, IndexProgress, SyncMode};
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
+use rift_protocol::lock::{
+    IndexSyncMode, IndexSyncRequest, IndexSyncState, IndexSyncStatus, IndexSyncStep, ServerLock,
+};
 use rift_tracing::Readings;
 
 use crate::style::{
@@ -19,7 +22,8 @@ const SYNC_REVISIONS_DEFAULT: u64 = 3;
 
 #[derive(Debug, clap::Subcommand)]
 pub(super) enum IndexCommand {
-    /// Build source and documentation indexes and analyze recent Git revisions.
+    /// Build source and documentation indexes and analyze recent Git revisions. When a
+    /// server serves the workspace, the sync runs in that server and the command follows it.
     #[command(group(clap::ArgGroup::new("mode").required(true).args(["initial", "full"])))]
     Sync {
         /// Reuse existing rows while building the workspace baseline.
@@ -72,7 +76,13 @@ pub(super) enum IndexOutcome {
         elapsed: Duration,
     },
     /// A background sync started as process `pid`.
-    Launched { pid: u32 },
+    Launched {
+        pid: u32,
+        /// Whether the workspace's server runs the sync, which records its errors in the
+        /// server log rather than `.rift/index-sync.log`.
+        #[serde(skip)]
+        served: bool,
+    },
     /// A prune removed `revisions` and changed the history stores from `bytes_before` to
     /// `bytes_after`.
     Pruned {
@@ -162,12 +172,23 @@ pub(super) async fn run(
                 debug_assert!(initial);
                 SyncMode::Initial
             };
+            if let Some(lock) = rift_mcp::read_serving(root) {
+                let request = IndexSyncRequest {
+                    mode: if full {
+                        IndexSyncMode::Full
+                    } else {
+                        IndexSyncMode::Initial
+                    },
+                    max_revisions,
+                };
+                return served_sync(&lock, request, background, output).await;
+            }
             if background {
                 return super::update::run_blocking(move || {
                     index_management::spawn_sync(root, mode, max_revisions)
                 })
                 .await
-                .map(|pid| IndexOutcome::Launched { pid })
+                .map(|pid| IndexOutcome::Launched { pid, served: false })
                 .map_err(|error| served_refusal(root, error));
             }
             let started = Instant::now();
@@ -225,6 +246,72 @@ pub(super) async fn run(
             .await
             .map(|info| IndexOutcome::Info(info.into())),
     }
+}
+
+/// How often a sync handed to the serving server reads how far it got.
+const SERVED_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Hands the sync to the server `lock` records and follows it until it ends, printing its
+/// steps as a local sync prints them; with `background`, returns once the server took it.
+async fn served_sync(
+    lock: &ServerLock,
+    request: IndexSyncRequest,
+    background: bool,
+    output: &Output,
+) -> Result<IndexOutcome, RiftError> {
+    let started = Instant::now();
+    let refused = |failure: rift_mcp::SyncRequestFailure| {
+        errors::cli::index_sync_served()
+            .listening(format!("127.0.0.1:{}", lock.port))
+            .pid(lock.pid)
+            .detail(failure.to_string())
+            .error()
+    };
+    let mut status = rift_mcp::request_index_sync(lock, request)
+        .await
+        .map_err(refused)?;
+    if background {
+        return Ok(IndexOutcome::Launched {
+            pid: lock.pid,
+            served: true,
+        });
+    }
+    let progress = Arc::new(SyncProgress::new(*output, None));
+    let ticker = progress.tick_every(READING_INTERVAL);
+    let mut reported = 0;
+    let ended = loop {
+        progress.observe(&status, &mut reported);
+        if status.state != IndexSyncState::Running {
+            break status;
+        }
+        tokio::time::sleep(SERVED_POLL_INTERVAL).await;
+        status = match rift_mcp::read_index_sync(lock, status.id).await {
+            Ok(status) => status,
+            Err(failure) => {
+                ticker.abort();
+                return errors::cli::index_sync_failed()
+                    .detail(format!(
+                        "the server stopped answering before the sync ended: {failure}"
+                    ))
+                    .fail();
+            }
+        };
+    };
+    ticker.abort();
+    if let Some(failure) = ended.failure {
+        return errors::cli::index_sync_failed()
+            .server_slug(failure.slug)
+            .detail(failure.message)
+            .fail();
+    }
+    let pages = progress.finish();
+    Ok(IndexOutcome::Synced {
+        symbols: ended.symbols,
+        edges: ended.edges,
+        pages,
+        revisions: ended.revisions,
+        elapsed: started.elapsed(),
+    })
 }
 
 /// Names a sync refused because a server holds the workspace election, with the holder's
@@ -363,6 +450,9 @@ fn stage_line(stage: Stage, stage_state: StageState, counts: Counts) -> StatusLi
 struct SyncProgress {
     output: Output,
     readings: Option<Readings>,
+    /// The counts the serving server reported, read in place of `readings` when the sync
+    /// runs in that server.
+    served: Mutex<Option<Counts>>,
     drawn: Option<(MultiProgress, [ProgressBar; 3])>,
     states: Mutex<[StageState; 3]>,
 }
@@ -395,9 +485,36 @@ impl SyncProgress {
         Self {
             output,
             readings,
+            served: Mutex::new(None),
             drawn,
             states: Mutex::new(states),
         }
+    }
+
+    /// The counts the stage lines show: the server's for a served sync, else this
+    /// process's readings.
+    fn counts(&self) -> Counts {
+        let served = *self.served.lock().unwrap_or_else(PoisonError::into_inner);
+        served.unwrap_or_else(|| Counts::read(self.readings.as_ref()))
+    }
+
+    /// Takes the serving server's counts and reports each step it passed after the first
+    /// `reported`.
+    fn observe(&self, status: &IndexSyncStatus, reported: &mut usize) {
+        *self.served.lock().unwrap_or_else(PoisonError::into_inner) = Some(Counts {
+            symbols: status.symbols,
+            edges: status.edges,
+            pages: status.pages,
+            revisions: status.revisions,
+        });
+        for step in status.reached.iter().skip(*reported) {
+            self.report(match step {
+                IndexSyncStep::SourcePrepared => IndexProgress::SourcePrepared,
+                IndexSyncStep::DocumentationWritten => IndexProgress::DocumentationWritten,
+                IndexSyncStep::SourceIndexed => IndexProgress::SourceIndexed,
+            });
+        }
+        *reported = status.reached.len();
     }
 
     /// Whether the stage lines print at all.
@@ -411,7 +528,7 @@ impl SyncProgress {
         let Some((_, bars)) = &self.drawn else {
             return;
         };
-        let counts = Counts::read(self.readings.as_ref());
+        let counts = self.counts();
         let states = *self.states.lock().unwrap_or_else(PoisonError::into_inner);
         for stage in Stage::ALL {
             if states[stage.index()] != StageState::Finished {
@@ -447,7 +564,7 @@ impl SyncProgress {
             self.redraw();
             return;
         }
-        let line = stage_line(stage, stage_state, Counts::read(self.readings.as_ref()));
+        let line = stage_line(stage, stage_state, self.counts());
         match &self.drawn {
             Some((_, bars)) => {
                 let bar = &bars[stage.index()];
@@ -476,7 +593,7 @@ impl SyncProgress {
     /// Finishes the history line; answers the documentation pages the sync counted.
     fn finish(&self) -> u64 {
         self.advance(Stage::History, StageState::Finished);
-        Counts::read(self.readings.as_ref()).pages
+        self.counts().pages
     }
 }
 
@@ -533,16 +650,24 @@ impl Report for IndexOutcome {
                     .text(". ")
                     .styled(Role::Muted, format!("({:.1}s)", elapsed.as_secs_f64())),
             ],
-            Self::Launched { pid } => vec![
+            Self::Launched { pid, served } => vec![
                 StatusLine::new(Glyph::Start)
                     .text("Started index sync (pid ")
                     .value(pid.to_string())
                     .text(")."),
-                StatusLine::new(Glyph::Hint)
-                    .command("rift index info")
-                    .text(" shows when it finishes; errors land in ")
-                    .value(".rift/index-sync.log")
-                    .text("."),
+                if *served {
+                    StatusLine::new(Glyph::Hint)
+                        .command("rift index info")
+                        .text(" shows when it finishes; ")
+                        .command("rift server logs --level warn")
+                        .text(" shows its errors.")
+                } else {
+                    StatusLine::new(Glyph::Hint)
+                        .command("rift index info")
+                        .text(" shows when it finishes; errors land in ")
+                        .value(".rift/index-sync.log")
+                        .text(".")
+                },
             ],
             Self::Pruned {
                 revisions,
@@ -985,10 +1110,29 @@ mod tests {
             })
         );
         assert_eq!(
-            printed(&IndexOutcome::Launched { pid: 51_234 }, plain),
+            printed(
+                &IndexOutcome::Launched {
+                    pid: 51_234,
+                    served: false
+                },
+                plain
+            ),
             [
                 "🚀 Started index sync (pid 51234).",
                 "💡 rift index info shows when it finishes; errors land in .rift/index-sync.log."
+            ]
+        );
+        assert_eq!(
+            printed(
+                &IndexOutcome::Launched {
+                    pid: 51_234,
+                    served: true
+                },
+                plain
+            ),
+            [
+                "🚀 Started index sync (pid 51234).",
+                "💡 rift index info shows when it finishes; rift server logs --level warn shows its errors."
             ]
         );
     }

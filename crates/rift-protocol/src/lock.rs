@@ -77,6 +77,86 @@ pub struct ServerTasks {
     pub idle: u64,
 }
 
+/// Which rows an index sync refreshes.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexSyncMode {
+    /// Build the baseline while reusing unchanged rows.
+    Initial,
+    /// Rewrite every row of the current baseline.
+    Full,
+}
+
+/// The index sync an authorized `POST /api/index/sync` hands to the serving server.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexSyncRequest {
+    /// Which rows the sync refreshes.
+    pub mode: IndexSyncMode,
+    /// Most Git revisions the sync selects from the default branch or release window.
+    pub max_revisions: u64,
+}
+
+/// Where a server's index sync stands.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexSyncState {
+    /// The sync runs.
+    Running,
+    /// The sync published the workspace index.
+    Succeeded,
+    /// The sync stopped with `failure`.
+    Failed,
+}
+
+/// One step a server's index sync has passed, in the order the sync passes them.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexSyncStep {
+    /// Source analysis and the map are ready.
+    SourcePrepared,
+    /// The source and documentation rows are committed.
+    DocumentationWritten,
+    /// The source text index caught up to the published file rows.
+    SourceIndexed,
+}
+
+/// Why a server's index sync failed, as the error registry names it.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexSyncFailure {
+    /// The registry slug.
+    pub slug: String,
+    /// The registry message with its evidence.
+    pub message: String,
+}
+
+/// How far one of the server's index syncs has got: what `POST /api/index/sync` and `GET
+/// /api/index/sync/{id}` answer.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexSyncStatus {
+    /// The sync's id, counted from 1 within one server process; `GET
+    /// /api/index/sync/{id}` reads this sync.
+    pub id: u64,
+    /// Which rows the sync refreshes.
+    pub mode: IndexSyncMode,
+    /// Where the sync stands.
+    pub state: IndexSyncState,
+    /// The steps the sync has passed, in order.
+    pub reached: Vec<IndexSyncStep>,
+    /// Symbols in the published index, once the sync succeeded.
+    pub symbols: u64,
+    /// Edges in the published index, once the sync succeeded.
+    pub edges: u64,
+    /// Documentation pages in the published index, once the documentation is written.
+    pub pages: u64,
+    /// Git revisions the server's history holds, once the sync succeeded.
+    pub revisions: u64,
+    /// Why the sync failed, present exactly when `state` is `failed`.
+    pub failure: Option<IndexSyncFailure>,
+}
+
 /// Characters a minted bearer token spells: 32 random bytes as unpadded
 /// base64url.
 pub const SERVER_TOKEN_LENGTH: usize = 43;

@@ -3710,9 +3710,12 @@ impl LexicalLane {
     /// stored stamp already names the tree revision `published` answers under. A write
     /// handed while another waits merges into it, and the waiters on [`Self::landed`] are
     /// woken to read the revisions the merged write answers for.
-    pub(crate) fn request(&self, write: LexicalWrite, published: Arc<PublishedWorkspace>) {
+    ///
+    /// Answers `false` when the lane has ended and drops the write; every other case,
+    /// including a write that owes nothing, answers `true`.
+    pub(crate) fn request(&self, write: LexicalWrite, published: Arc<PublishedWorkspace>) -> bool {
         if published.preparation.is_some() {
-            return;
+            return true;
         }
         let tree_revision = published.reads.tree_revision().to_owned();
         let mut backlog = self.queue.locked();
@@ -3724,10 +3727,10 @@ impl LexicalLane {
                 tree_revision,
                 "the lexical lane has ended, so this publication is not committed"
             );
-            return;
+            return false;
         }
         if write.is_empty() && backlog.whole_owed.is_none() {
-            return;
+            return true;
         }
         let released = backlog.hand(LexicalCommit::new(write, published));
         drop(backlog);
@@ -3748,6 +3751,7 @@ impl LexicalLane {
         }
         drop(released);
         self.queue.handed.notify_one();
+        true
     }
 
     /// Where `tree_revision` stands with the lane, for a search that found the store

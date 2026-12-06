@@ -18,6 +18,15 @@ error_namespace! {
         },
     }
 
+    index_sync_failed {
+        message = "the index sync the serving rift server ran failed: {detail}",
+        action = "fix the reported cause and run the sync again; `rift server logs --level error` shows what the server recorded",
+        fields = {
+            detail: required(string),
+            server_slug: optional(string),
+        },
+    }
+
     index_sync_served {
         message = "a rift server serves this workspace and did not take the sync",
         action = "wait until `rift server status` reports serving and retry, or run `rift server stop` and sync again",
