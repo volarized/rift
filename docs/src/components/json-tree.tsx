@@ -10,7 +10,6 @@ export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue
 export type JsonSchema = {
   $defs?: Record<string, JsonSchema>;
   $ref?: string;
-  additionalProperties?: boolean | JsonSchema;
   allOf?: JsonSchema[];
   anyOf?: JsonSchema[];
   const?: JsonValue;
@@ -51,11 +50,6 @@ export function dereference(schema: JsonSchema, root: JsonSchema): JsonSchema {
 
   const { $ref: _reference, ...siblings } = schema;
   return { ...target, ...siblings };
-}
-
-export function schemaType(schema: JsonSchema): string | undefined {
-  if (Array.isArray(schema.type)) return schema.type.find((type) => type !== "null");
-  return schema.type;
 }
 
 function primitiveText(value: JsonPrimitive): string {
