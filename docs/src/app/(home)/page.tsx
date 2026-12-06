@@ -112,11 +112,11 @@ export default function HomePage() {
       <ParticleFlow />
       <section id="overview" className="landing-hero" data-flow-stop="">
         <h1 className="landing-hero__title uppercase">
-          Agentic development
+          Codebase Intelligence
           <br />
-          toolkit
+          Layer
         </h1>
-        <p className="landing-hero__tagline uppercase">For efficient codebase context retrieval</p>
+        <p className="landing-hero__tagline uppercase">For agents and humans</p>
         <LandingPanel className="landing-hero__actions">
           <StartLinks className="landing-hero__links" docsLabel="Docs" />
         </LandingPanel>

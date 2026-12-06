@@ -4267,6 +4267,8 @@ select! {
 
 const GUARDED_CHILD: &str = "pub fn used() -> u8 { leaf() }\nfn leaf() -> u8 { 1 }\n";
 const GUARDED_FEATURE: &[&str] = &["feature=\"checked\""];
+const GUARDED_MANIFEST: &str =
+    "[package]\nname = 'crate-root'\nversion = '1.0.0'\n[features]\nchecked = []\nother = []\n";
 
 #[test]
 fn rust_captured_macro_predicate_places_only_selected_outline_modules() {
@@ -4946,6 +4948,171 @@ fn rust_captured_predicate_keeps_scope_after_a_checked_ordinary_sibling_glob() {
     }
 }
 
+const THREAD_LOCAL_CELL: &str =
+    "pub(crate) static VALUE: std::cell::Cell<u8> = const { std::cell::Cell::new(2) };";
+
+#[test]
+fn rust_captured_predicate_keeps_scope_across_standard_thread_local_statics() {
+    let braced = format!("thread_local! {{ {THREAD_LOCAL_CELL} }}");
+    let imported = format!("use std::thread_local; {braced}");
+    let parenthesized = "pub use ::std::thread_local; thread_local!( /// Count.\n #[allow(dead_code)] static FIRST: std::cell::Cell<u8> = std::cell::Cell::new(1); static SECOND: u8 = const { 2 } );";
+    for (label, root, chosen, ordinary) in [
+        ("imported standard macro", "", imported.as_str(), false),
+        ("ordinary sibling glob", "", &imported, true),
+        (
+            "standard crate under no_std",
+            "#![no_std] extern crate std;",
+            &imported,
+            false,
+        ),
+        (
+            "qualified standard macro",
+            "",
+            &format!("std::{braced}"),
+            false,
+        ),
+        (
+            "absolute standard macro",
+            "",
+            &format!("::std::{braced}"),
+            false,
+        ),
+        ("parenthesized expression statics", "", parenthesized, false),
+        ("standard prelude macro", "", &braced, false),
+        ("standard prelude ordinary glob", "", &braced, true),
+    ] {
+        assert_thread_local_scope(label, GUARDED_MANIFEST, root, chosen, ordinary, true);
+    }
+}
+
+#[test]
+fn rust_captured_predicate_refuses_unverified_thread_local_statics() {
+    let braced = format!("thread_local! {{ {THREAD_LOCAL_CELL} }}");
+    let imported = format!("use std::thread_local; {braced}");
+    let renamed =
+        format!("{GUARDED_MANIFEST}[dependencies]\nstd = {{ package = 'other', version = '1' }}\n");
+    let shadow = "macro_rules! thread_local { ($($rest:tt)*) => {}; }";
+    for (label, manifest, root, chosen, ordinary) in [
+        (
+            "no_std root without import",
+            GUARDED_MANIFEST,
+            "#![no_std] extern crate std;",
+            braced.as_str(),
+            false,
+        ),
+        (
+            "no_std ordinary glob without import",
+            GUARDED_MANIFEST,
+            "#![no_std] extern crate std;",
+            &braced,
+            true,
+        ),
+        (
+            "second macro binding",
+            GUARDED_MANIFEST,
+            "",
+            &format!("{imported} use crate::direct::preserved as thread_local;"),
+            false,
+        ),
+        (
+            "local shadowing",
+            GUARDED_MANIFEST,
+            "",
+            &format!("{shadow} {imported}"),
+            false,
+        ),
+        (
+            "inherited shadowing",
+            GUARDED_MANIFEST,
+            shadow,
+            &imported,
+            false,
+        ),
+        (
+            "local crate name",
+            GUARDED_MANIFEST,
+            "",
+            &format!("use crate::direct as std; std::{braced}"),
+            false,
+        ),
+        (
+            "renamed crate under no_std",
+            GUARDED_MANIFEST,
+            "#![no_std] |extern crate alloc as std;",
+            &imported,
+            false,
+        ),
+        (
+            "custom same-named dependency",
+            &renamed,
+            "",
+            &imported,
+            false,
+        ),
+        (
+            "nested macro argument",
+            GUARDED_MANIFEST,
+            "",
+            "use std::thread_local; thread_local! { static VALUE: u8 = const { line!() as u8 }; }",
+            false,
+        ),
+        (
+            "other declared item",
+            GUARDED_MANIFEST,
+            "",
+            "use std::thread_local; thread_local! { pub struct Hidden; }",
+            false,
+        ),
+        (
+            "unsupported attribute",
+            GUARDED_MANIFEST,
+            "",
+            &format!("use std::thread_local; thread_local! {{ #[cfg(test)] {THREAD_LOCAL_CELL} }}"),
+            false,
+        ),
+    ] {
+        assert_thread_local_scope(label, manifest, root, chosen, ordinary, false);
+    }
+}
+
+/// Checks the module after a glob of a sibling with `chosen` thread-local items. Text of
+/// `root` after `|` follows the module declarations. An `ordinary` glob is written outside
+/// the selecting invocation.
+fn assert_thread_local_scope(
+    label: &str,
+    manifest: &str,
+    root: &str,
+    chosen: &str,
+    ordinary: bool,
+    expected: bool,
+) {
+    let (prefix, suffix) = root.split_once('|').unwrap_or((root, ""));
+    let root = format!("{prefix} {GUARDED_MACRO} pub mod branch; pub mod direct; {suffix}");
+    let glob = if ordinary {
+        "pub mod chosen; pub use self::chosen::*;".to_owned()
+    } else {
+        GUARDED_INVOCATION.replace(
+            "pub mod chosen;",
+            "pub mod chosen; pub use self::chosen::*;",
+        )
+    };
+    let branch = format!("{glob} {}", GUARDED_INVOCATION.replace("chosen", "later"));
+    let chosen = format!("{chosen} #[derive(Debug)] pub struct Work;\n{GUARDED_CHILD}");
+    let publication = guarded_manifest_publication(
+        manifest,
+        &[
+            ("src/lib.rs", &root),
+            ("src/branch.rs", &branch),
+            ("src/branch/chosen.rs", &chosen),
+            ("src/branch/later.rs", GUARDED_CHILD),
+            ("src/direct.rs", "pub fn preserved() -> u8 { 2 }\n"),
+        ],
+        GUARDED_FEATURE,
+        true,
+    );
+    assert_guarded_module(&publication, "src/branch/later.rs", label, expected);
+}
+
 fn assert_guarded_module(
     publication: &rift_protocol::index::PackagePublication,
     path: &str,
@@ -4996,8 +5163,17 @@ fn guarded_macro_publication(
     files: &[(&str, &str)],
     flags: &[&str],
 ) -> rift_protocol::index::PackagePublication {
-    const MANIFEST: &str =
-        "[package]\nname = 'crate-root'\nversion = '1.0.0'\n[features]\nchecked = []\nother = []\n";
+    guarded_manifest_publication(GUARDED_MANIFEST, files, flags, false)
+}
+
+/// The publication of `files`, with the captured library root `src/lib.rs` when
+/// `library` is set.
+fn guarded_manifest_publication(
+    manifest_source: &str,
+    files: &[(&str, &str)],
+    flags: &[&str],
+    library: bool,
+) -> rift_protocol::index::PackagePublication {
     let package = PackageIdentity {
         manager: "cargo".to_owned(),
         registry: "crates.io".to_owned(),
@@ -5011,7 +5187,7 @@ fn guarded_macro_publication(
     )
     .expect("fixture source origin");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(&manifest, MANIFEST)];
+    let metadata = [PackageSource::new(&manifest, manifest_source)];
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let paths = files
         .iter()
@@ -5032,6 +5208,15 @@ fn guarded_macro_publication(
     .expect("authored package")
     .with_framework_context(&metadata, &[])
     .expect("captured manifest");
+    let input = match sources
+        .iter()
+        .find(|source| source.path().as_str() == "src/lib.rs")
+    {
+        Some(root) if library => input
+            .with_library(&owner, metadata[0], *root)
+            .expect("selected library root"),
+        _ => input,
+    };
     let input = if flags.is_empty() {
         input
     } else {

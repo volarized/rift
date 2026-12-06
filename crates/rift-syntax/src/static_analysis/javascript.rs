@@ -432,6 +432,7 @@ impl Kinds {
         self.record_type_union_branch(syntax_element, facts)?;
         self.record_returned_object(visited, facts)?;
         self.record_spread_value(syntax_element, facts)?;
+        self.record_constructed_member(visited, facts)?;
         self.record_module_statement(visited, source, facts)?;
         self.record_module_syntax(visited, source, facts);
         self.record_commonjs_write(visited, source, facts)?;
@@ -482,6 +483,71 @@ impl Kinds {
             self.record_shadow_or_mutation(visited, source, facts)?;
         }
         Ok(())
+    }
+
+    /// Records a class field, or a member written through `this` in an instance method, whose
+    /// value is a `new` expression written in place: the member holds an instance of the
+    /// class it constructs until another write replaces it. Records a field declared without
+    /// a value too, which leaves the value to a write through `this`.
+    fn record_constructed_member(
+        &self,
+        visited: Visited<'_, '_>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        let syntax_element = visited.syntax_element();
+        let (name, value) = match syntax_element.kind() {
+            "field_definition" | "public_field_definition" => (
+                syntax_element
+                    .child_by_field_name("property")
+                    .or_else(|| syntax_element.child_by_field_id(self.name)),
+                syntax_element.child_by_field_id(self.value),
+            ),
+            _ if syntax_element.kind_id() == self.assignment[0] => (
+                syntax_element
+                    .child_by_field_id(self.left)
+                    .filter(|left| {
+                        left.kind_id() == self.member
+                            && left
+                                .child_by_field_id(self.object)
+                                .is_some_and(|object| object.kind_id() == self.receivers[0])
+                    })
+                    .and_then(|left| left.child_by_field_id(self.property)),
+                syntax_element.child_by_field_id(self.right),
+            ),
+            _ => return Ok(()),
+        };
+        if syntax_element.kind_id() == self.assignment[0] {
+            if !self.in_instance_method(visited) {
+                return Ok(());
+            }
+        } else if let Some(name) = name.filter(|_| value.is_none() && !syntax_element.has_error()) {
+            facts.valueless_fields.push(byte_range(name)?);
+        }
+        if let (Some(name), Some(value)) = (name, value)
+            && value.kind_id() == self.new
+            && !syntax_element.has_error()
+        {
+            facts
+                .constructed_members
+                .push((byte_range(name)?, byte_range(value)?));
+        }
+        Ok(())
+    }
+
+    /// Whether `this` at the element is the instance of a class: the nearest function that
+    /// binds `this` is a method that is not static.
+    fn in_instance_method(&self, visited: Visited<'_, '_>) -> bool {
+        let mut scopes = self.function_scopes;
+        // An arrow function takes `this` from where it is written.
+        scopes[5] = self.function_scopes[6];
+        enclosing(visited, &scopes).is_some_and(|scope| {
+            let method = scope.syntax_element();
+            let mut cursor = method.walk();
+            method.kind() == "method_definition"
+                && !method
+                    .children(&mut cursor)
+                    .any(|child| child.kind() == "static")
+        })
     }
 
     /// Records a declared name whose initializer is an object literal that ends in a spread

@@ -2953,6 +2953,194 @@ export class Untyped {
 }
 
 #[test]
+fn test_calls_through_fields_initialized_with_new_target_the_constructed_class() {
+    // A field the class writes once, through `this` in an instance method or as its own
+    // initializer, with `new` of a class holds an instance of that class: a call through it
+    // targets that class's method. A declaration without a value leaves the value to the
+    // constructing write. A later write, a write in a subclass, a second construction and a
+    // constructor that names no class keep the refusal; a lexical instance keeps its call.
+    let bus = "class Remote { pulse() { return 2 } }
+exports.Remote = Remote;
+";
+    let main = "const { Remote } = require('./bus.js');
+class Bus { pulse() { return 1 } }
+class Other { pulse() { return 3 } }
+class Shell {
+  constructor() { this.bus = new Bus(); }
+  run() { return this.bus.pulse(); }
+}
+class Field {
+  bus = new Bus();
+  run() { return this.bus.pulse(); }
+}
+class Imported {
+  constructor() { this.bus = new Remote(); }
+  run() { return this.bus.pulse(); }
+}
+class Later {
+  constructor() { this.bus = new Bus(); }
+  swap() { this.bus = new Other(); }
+  run() { return this.bus.pulse(); }
+}
+class Twice {
+  bus = new Bus();
+  constructor() { this.bus = new Other(); }
+  run() { return this.bus.pulse(); }
+}
+class Unresolved {
+  constructor() { this.bus = new Missing(); }
+  run() { return this.bus.pulse(); }
+}
+class Declared {
+  bus;
+  constructor() { this.bus = new Bus(); }
+  run() { return this.bus.pulse(); }
+}
+class Base {
+  constructor() { this.bus = new Bus(); }
+  run() { return this.bus.pulse(); }
+}
+class Derived extends Base {
+  constructor() { super(); this.bus = new Other(); }
+}
+function lexical() { const bus = new Bus(); return bus.pulse(); }
+exports.Shell = Shell;
+exports.Field = Field;
+exports.Imported = Imported;
+exports.Later = Later;
+exports.Twice = Twice;
+exports.Unresolved = Unresolved;
+exports.lexical = lexical;
+exports.Declared = Declared;
+exports.Derived = Derived;
+";
+    let (_directory, index) = workspace(&[("bus.js", bus), ("main.js", main)]);
+    for (caller, target) in [
+        ("main.js#Shell/run", "main.js#Bus/pulse"),
+        ("main.js#Field/run", "main.js#Bus/pulse"),
+        ("main.js#Imported/run", "bus.js#Remote/pulse"),
+        ("main.js#lexical", "main.js#Bus/pulse"),
+        ("main.js#Declared/run", "main.js#Bus/pulse"),
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, caller, target),
+            "{caller}"
+        );
+    }
+    for caller in [
+        "main.js#Later/run",
+        "main.js#Twice/run",
+        "main.js#Unresolved/run",
+        "main.js#Base/run",
+    ] {
+        assert!(
+            !index.edges().edges().any(|edge| {
+                edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with(caller)
+            }),
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn test_calls_through_static_fields_built_with_new_keep_their_mode() {
+    // A static field built with `new` holds an instance for calls through the class and
+    // through `this` in a static method. An instance method reading it, a static method
+    // reading an instance field, a later write, and a write through `this` in a static
+    // method keep the refusal.
+    let main = "class Bus { pulse() { return 1 } }
+class Other { pulse() { return 3 } }
+class StaticInit {
+  static init() { this.bus = new Bus(); }
+  run() { return this.bus.pulse(); }
+}
+class Static {
+  static bus = new Bus();
+  static run() { return this.bus.pulse(); }
+  read() { return this.bus.pulse(); }
+}
+class InstanceOnly {
+  bus = new Bus();
+  static run() { return this.bus.pulse(); }
+}
+class StaticLater {
+  static bus = new Bus();
+  static swap() { StaticLater.bus = new Other(); }
+  static run() { return this.bus.pulse(); }
+}
+function statically() { return Static.bus.pulse(); }
+function staticLater() { return StaticLater.bus.pulse(); }
+exports.StaticInit = StaticInit;
+exports.Static = Static;
+exports.InstanceOnly = InstanceOnly;
+exports.StaticLater = StaticLater;
+exports.statically = statically;
+exports.staticLater = staticLater;
+";
+    let (_directory, index) = workspace(&[("main.js", main)]);
+    for caller in ["main.js#Static/run", "main.js#statically"] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, caller, "main.js#Bus/pulse"),
+            "{caller}"
+        );
+    }
+    for caller in [
+        "main.js#StaticInit/run",
+        "main.js#Static/read",
+        "main.js#InstanceOnly/run",
+        "main.js#StaticLater/run",
+        "main.js#staticLater",
+    ] {
+        assert!(
+            !index.edges().edges().any(|edge| {
+                edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with(caller)
+            }),
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn test_typescript_fields_built_with_new_keep_the_written_type_and_bare_declarations() {
+    // A written type decides the class of a field whatever constructs it, and a field
+    // written again keeps only that type's member. A declaration without a value or a type
+    // leaves the value to the constructing write.
+    let source = "interface IBus { pulse(): number }
+class Bus implements IBus { pulse() { return 1 } }
+class Other implements IBus { pulse() { return 3 } }
+export class Typed {
+  private bus: IBus = new Bus()
+  swap() { this.bus = new Other() }
+  run() { return this.bus.pulse() }
+}
+export class Declared {
+  private bus
+  constructor() { this.bus = new Bus() }
+  run() { return this.bus.pulse() }
+}
+";
+    let (_directory, index) = workspace_with_manifest(&[("main.ts", source)], module_manifest());
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "main.ts#Typed/run",
+        "main.ts#IBus/pulse"
+    ));
+    assert!(!has_edge(
+        &index,
+        EdgeKind::Calls,
+        "main.ts#Typed/run",
+        "main.ts#Bus/pulse"
+    ));
+    assert!(has_edge(
+        &index,
+        EdgeKind::Calls,
+        "main.ts#Declared/run",
+        "main.ts#Bus/pulse"
+    ));
+}
+
+#[test]
 fn test_written_callable_fields_keep_their_call_and_read_after_assignment() {
     let source = "export type Handler = (value: string) => number
 export class Owner {

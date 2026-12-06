@@ -223,8 +223,9 @@ impl Names<'_> {
     }
 
     /// Binds each deleted name its scope does not bind otherwise: beside another binding a
-    /// `del` statement changes no scope. Keeps the reads of names that the file shares and the
-    /// writes of the names that its module and its classes hold.
+    /// `del` statement changes no scope. Keeps the reads of names that the file shares, or every
+    /// read beside a star import of the module, and the writes of the names that its module and
+    /// its classes hold.
     pub(in crate::static_analysis) fn close(mut self, source: &str, facts: &mut StaticFactsParts) {
         self.close_deleted(source, facts);
         self.close_comprehensions(source, facts);
@@ -235,6 +236,8 @@ impl Names<'_> {
         let held = |scope: &ByteRange| *scope == module || self.classes.contains(scope);
         let mut shared = BTreeSet::new();
         let mut global = BTreeSet::new();
+        // A star import of the module can bind any name it reads.
+        let mut star = false;
         for binding in &facts.bindings {
             let Some(name) = text(source, binding.name) else {
                 continue;
@@ -242,13 +245,14 @@ impl Names<'_> {
             if binding.kind == StaticBindingKind::PythonGlobal {
                 global.insert((binding.scope, name));
             }
+            star |= name == "*" && binding.scope == module;
             if held(&binding.scope) || shares(binding.kind) {
                 shared.insert(name);
             }
         }
         let reads = self.reads.iter().filter(|name| {
             let name = text(source, **name);
-            name.is_some_and(|name| shared.contains(name))
+            name.is_some_and(|name| star || shared.contains(name))
         });
         facts
             .references

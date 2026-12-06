@@ -6,6 +6,7 @@ use rift_core::LoopBudget;
 use rift_protocol::read::SymbolKind;
 
 use super::super::{Binding, File, FileWork, Index, Target, Work};
+use super::star_imports::StarName;
 use super::{Value, edge_python_binding};
 use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind, SyntaxSymbol};
 
@@ -414,13 +415,33 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> bool {
         let mut visited = BTreeSet::new();
-        let mut pending = vec![(file, name, position)];
+        // A name a module re-exports is read once the module has run.
+        let mut pending = vec![(file, name, Some(position))];
         while let Some((file, name, position)) = pending.pop() {
             if !work.charge() || !visited.insert((file.document.path.as_str(), name)) {
                 return false;
             }
-            if file.blocked(position, work) {
+            if file.blocked(position.unwrap_or(0), work) {
                 return false;
+            }
+            // A binding of an inner scope around the read hides the star imports.
+            let inner = position.is_some_and(|position| {
+                file.by_name.get(name).into_iter().flatten().any(|binding| {
+                    binding.scope.contains(position) && !file.python_module_binding(binding)
+                })
+            });
+            let star = match position {
+                _ if inner => StarName::None,
+                Some(position) => self.python_star(file, name, position, work),
+                None => self.python_star_export(file, name, work),
+            };
+            match star {
+                StarName::None => {}
+                StarName::Module(module) => {
+                    pending.push((module, name, None));
+                    continue;
+                }
+                StarName::Unknown => return false,
             }
             let Some(bindings) = file.by_name.get(name) else {
                 // Python resolves a name no scope binds among the builtins.
@@ -435,7 +456,7 @@ impl<'source> Index<'source> {
             for binding in bindings {
                 match self.python_external_binding(file, binding, work) {
                     Some(ExternalBinding::Outside) => {}
-                    Some(ExternalBinding::Reexport(file, name)) => pending.push((file, name, 0)),
+                    Some(ExternalBinding::Reexport(file, name)) => pending.push((file, name, None)),
                     None => return false,
                 }
             }
@@ -857,7 +878,13 @@ impl<'source> Index<'source> {
             .strip_prefix("type[")?
             .strip_suffix(']')?
             .trim();
-        if file.by_name.contains_key("type") || file.blocked(annotation.start, work) {
+        if file.by_name.contains_key("type")
+            || file.blocked(annotation.start, work)
+            || !matches!(
+                self.python_star(file, "type", annotation.start, work),
+                StarName::None
+            )
+        {
             return None;
         }
         let offset = inner.as_ptr() as usize - written.as_ptr() as usize;
@@ -894,7 +921,13 @@ impl<'source> Index<'source> {
         else {
             return None;
         };
-        if file.text(decorator)? != "property" || file.blocked(decorator.start, work) {
+        if file.text(decorator)? != "property"
+            || file.blocked(decorator.start, work)
+            || !matches!(
+                self.python_star(file, "property", decorator.start, work),
+                StarName::None
+            )
+        {
             return None;
         }
         for binding in file.by_name.get("property").into_iter().flatten() {

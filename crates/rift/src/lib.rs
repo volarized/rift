@@ -29,7 +29,7 @@ const BUILD_CHECKOUT: rift_mcp::BuildCheckout =
 #[command(
     name = "rift",
     version = env!("CARGO_PKG_VERSION"),
-    about = "agentic development toolkit"
+    about = "Codebase Intelligence Layer"
 )]
 struct Cli {
     /// When to color output: `auto` follows the terminal, `NO_COLOR`, and `CLICOLOR_FORCE`.
@@ -838,7 +838,7 @@ mod tests {
 
     /// `rift --help` with color off.
     const HELP: &str = concat!(
-        "agentic development toolkit\n",
+        "Codebase Intelligence Layer\n",
         "\n",
         "Usage: rift [OPTIONS] [COMMAND]\n",
         "\n",
@@ -890,7 +890,7 @@ mod tests {
             })
             .collect();
         assert!(
-            printed[0].contains("agentic development toolkit"),
+            printed[0].contains("Codebase Intelligence Layer"),
             "{printed:?}"
         );
         assert!(

@@ -2306,9 +2306,7 @@ impl<'source> File<'source> {
     }
 
     fn blocked(&self, position: u64, work: &mut Work) -> bool {
-        self.facts
-            .unsupported_bindings()
-            .iter()
+        self.unsupported()
             .any(|scope| !work.charge() || scope.contains(position))
     }
 
@@ -3418,7 +3416,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) -> Option<DeferredReferences<'source>> {
-        for range in file.facts.unsupported_bindings() {
+        for range in file.unsupported() {
             if file.inactive(*range, work) {
                 continue;
             }

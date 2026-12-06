@@ -611,6 +611,11 @@ pub struct StaticFactsParts {
     /// Declared names whose initializer is an object literal that ends in a spread of a
     /// name, with that spread name: `const o = { a: 1, ...base }` gives `(o, base)`.
     pub spread_values: Vec<(ByteRange, ByteRange)>,
+    /// Class fields and members written through `this` whose value is a `new` expression
+    /// written in place, with that expression: `this.bus = new Bus()` gives `(bus, new Bus())`.
+    pub constructed_members: Vec<(ByteRange, ByteRange)>,
+    /// Names of class fields declared without a value.
+    pub valueless_fields: Vec<ByteRange>,
     /// Scopes with unsupported binding shapes.
     pub unsupported_bindings: Vec<ByteRange>,
     /// Rust use paths.
@@ -1070,6 +1075,31 @@ impl StaticFacts {
         &self.0.spread_values
     }
 
+    /// Class fields and `this` members written with a `new` expression, with that expression.
+    #[must_use]
+    pub fn constructed_members(&self) -> &[(ByteRange, ByteRange)] {
+        &self.0.constructed_members
+    }
+
+    /// The `new` expression written as the value of the class field or `this` member `name`.
+    #[must_use]
+    pub fn constructed_member(&self, name: ByteRange) -> Option<ByteRange> {
+        let members = self.constructed_members();
+        let position = members
+            .binary_search_by_key(&name.start, |(member, _)| member.start)
+            .ok()?;
+        members
+            .get(position)
+            .filter(|(member, _)| *member == name)
+            .map(|&(_, value)| value)
+    }
+
+    /// Whether `name` names a class field declared without a value.
+    #[must_use]
+    pub fn valueless_field(&self, name: ByteRange) -> bool {
+        self.0.valueless_fields.binary_search(&name).is_ok()
+    }
+
     /// Scopes where an unsupported binding can affect lookup.
     #[must_use]
     pub fn unsupported_bindings(&self) -> &[ByteRange] {
@@ -1282,6 +1312,8 @@ impl StaticFacts {
             vector_capacity(&self.0.plain_return_objects),
             vector_capacity(&self.0.returned_branch_objects),
             vector_capacity(&self.0.spread_values),
+            vector_capacity(&self.0.constructed_members),
+            vector_capacity(&self.0.valueless_fields),
             vector_capacity(&self.0.unsupported_bindings),
             vector_capacity(&self.0.inherent_impls),
             vector_capacity(&self.0.rust_uses),
@@ -1383,6 +1415,8 @@ impl StaticFacts {
             self.plain_return_objects().len(),
             self.returned_branch_objects().len(),
             self.spread_values().len(),
+            self.constructed_members().len(),
+            self.0.valueless_fields.len(),
             self.unsupported_bindings().len(),
             self.inherent_impls().len(),
             self.rust_uses().len(),
@@ -1648,6 +1682,20 @@ impl StaticFacts {
                 .spread_values()
                 .iter()
                 .all(|(name, spread)| valid(*name) && valid(*spread))
+            && self
+                .constructed_members()
+                .iter()
+                .all(|(name, value)| valid(*name) && valid(*value) && name.end <= value.start)
+            && self
+                .constructed_members()
+                .windows(2)
+                .all(|pair| pair[0].0.start < pair[1].0.start)
+            && self.0.valueless_fields.iter().copied().all(valid)
+            && self
+                .0
+                .valueless_fields
+                .windows(2)
+                .all(|pair| pair[0].start < pair[1].start)
     }
 
     fn function_ranges_valid(&self, valid: impl Fn(ByteRange) -> bool + Copy) -> bool {

@@ -8,6 +8,7 @@ use rift_syntax::{
 use super::super::{File, Index, PythonAppends, Target, Work};
 use super::annotations::{annotation_text, slice_range, top_level_parts};
 use super::classes::TYPING_MODULES;
+use super::star_imports::StarName;
 use super::{Value, edge_python_binding};
 
 /// Type arguments a container takes and what iterating it produces.
@@ -537,8 +538,13 @@ impl<'source> Index<'source> {
     ) -> Option<Container> {
         let text = file.text(head)?;
         if let Some((_, container)) = BUILTIN_CONTAINERS.iter().find(|(name, _)| *name == text) {
-            return (!file.by_name.contains_key(text) && !file.blocked(head.start, work))
-                .then_some(*container);
+            return (!file.by_name.contains_key(text)
+                && !file.blocked(head.start, work)
+                && matches!(
+                    self.python_star(file, text, head.start, work),
+                    StarName::None
+                ))
+            .then_some(*container);
         }
         let qualified = self.python_library_name(file, head, work)?;
         let (module, name) = qualified.rsplit_once('.')?;

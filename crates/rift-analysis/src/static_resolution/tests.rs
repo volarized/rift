@@ -994,7 +994,7 @@ fn test_python_property_returns_refuse_descriptors_shadowing_and_ambiguity() {
 }
 
 #[test]
-fn test_python_wildcard_imports_keep_modules_without_resolving_exports() {
+fn test_python_wildcard_imports_keep_modules_and_resolve_exports() {
     let source = "from .leaf import *\ndef use(): return leaf()\n";
     let result = resolution(
         "python",
@@ -1023,7 +1023,12 @@ fn test_python_wildcard_imports_keep_modules_without_resolving_exports() {
             Some("rift://symbol/local/~/python/pkg")
         );
     }
-    assert_eq!(calls(&result, "pkg/__init__.py").count(), 0);
+    assert_eq!(
+        calls(&result, "pkg/__init__.py")
+            .map(target)
+            .collect::<Vec<_>>(),
+        ["rift://symbol/local/~/python/pkg/leaf#leaf"]
+    );
 }
 
 #[test]

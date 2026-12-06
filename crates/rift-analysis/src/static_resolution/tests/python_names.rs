@@ -643,7 +643,8 @@ fn test_python_writes_without_one_declaration_are_counted() {
     for (body, reads, writes) in [
         ("import os\nos += 1\n", 0, 1),
         ("import os\ndef run():\n    global os\n    os = 1\n", 0, 1),
-        ("from x import *\nN = 1\ndel N\n", 0, 1),
+        // A star import after the declaration can bind the name the write deletes.
+        ("N = 1\nfrom x import *\ndel N\n", 0, 1),
     ] {
         let (found, result) = accesses(&[("main.py", body)]);
         assert_eq!(found, Vec::<String>::new(), "{body}");

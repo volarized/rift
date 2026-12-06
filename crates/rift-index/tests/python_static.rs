@@ -286,11 +286,19 @@ fn test_python_wildcard_import_stores_the_module_and_explicit_alias() {
             index.edges()
         );
     }
-    assert!(
-        index
-            .edges()
-            .edges()
-            .all(|edge| edge.kind().as_ref() != "calls")
+    // The star import binds the module's public function.
+    let calls = index
+        .edges()
+        .edges()
+        .filter(|edge| edge.kind().as_ref() == "calls")
+        .map(|edge| (edge.from().as_str(), edge.to().as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [(
+            "rift://symbol/local/~/python/pkg#use",
+            "rift://symbol/local/~/python/pkg/leaf#leaf"
+        )]
     );
     assert!(index.edges().is_complete());
     assert_eq!(index.edges().dropped_edges(), 0);

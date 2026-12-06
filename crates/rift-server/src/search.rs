@@ -3221,14 +3221,14 @@ impl Tower {
     async fn search_returns_a_text_file_hit_alongside_a_provider_claimed_hit_for_one_sentence()
     -> TestResult {
         let directory = tempfile::tempdir()?;
-        let sentence = "agentic development toolkit";
+        let sentence = "Codebase Intelligence Layer";
         fs::write(
             directory.path().join("README.md"),
-            format!("# Rift\n\nRift is an {sentence}.\n"),
+            format!("# Rift\n\nRift is a {sentence}.\n"),
         )?;
         fs::write(
             directory.path().join("guide.txt"),
-            format!("Rift is an {sentence} for editors.\n"),
+            format!("Rift is a {sentence} for editors.\n"),
         )?;
         let service = ReadService::build(
             directory.path(),

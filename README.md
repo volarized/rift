@@ -1,8 +1,8 @@
 # Rift
 
-[![Rift - agentic development toolkit for codebases](docs/public/og.png)](https://volar.sh/rift/)
+[![Rift - Codebase Intelligence Layer for agents and humans](docs/public/og.png)](https://volar.sh/rift/)
 
-Rift is an agentic development toolkit for reading, discovering, and exploring codebases.
+Rift is a Codebase Intelligence Layer for agents and humans.
 
 📖 [Read the documentation](https://volar.sh/rift/docs/)
 

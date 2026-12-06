@@ -32,10 +32,7 @@ const HEIGHT = 640;
 const SUPERSAMPLE = 2;
 
 const TITLE = "rift";
-const TAGLINE = [
-  "Agentic development toolkit for reading,",
-  "discovering, and exploring codebases.",
-];
+const TAGLINE = ["Codebase Intelligence Layer", "For agents and humans"];
 
 /** The four values of the design system. */
 const VOID = "#08080A";

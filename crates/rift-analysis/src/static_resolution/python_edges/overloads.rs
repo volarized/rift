@@ -3,6 +3,7 @@
 use rift_syntax::{PythonOverload, StaticBinding, StaticBindingKind};
 
 use super::super::{Binding, File, Index, Work};
+use super::star_imports::StarName;
 
 impl<'source> Index<'source> {
     pub(super) fn python_binding_group(
@@ -97,6 +98,12 @@ impl<'source> Index<'source> {
         let Binding::Found(selected) = file.binding(name, decorator.start, |_| true, work) else {
             return false;
         };
+        if !matches!(
+            self.python_star(file, name, decorator.start, work),
+            StarName::None
+        ) {
+            return false;
+        }
         selected.name == *binding
             && selected.kind
                 == StaticBindingKind::PythonImport {
