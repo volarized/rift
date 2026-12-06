@@ -452,8 +452,8 @@ fn a_timestamp_prints_utc_with_milliseconds_and_z() {
         "2100-03-01 00:00:00.000Z"
     );
     assert_eq!(
-        rendered_timestamp(253_402_207_200_000),
-        "9999-12-30 22:00:00.000Z"
+        rendered_timestamp(253_402_207_200_999),
+        "9999-12-30 22:00:00.999Z"
     );
 }
 
@@ -461,7 +461,7 @@ fn a_timestamp_prints_utc_with_milliseconds_and_z() {
 #[test]
 fn a_timestamp_outside_the_range_of_jiff_prints_the_count() {
     for count in [
-        253_402_207_200_001,
+        253_402_207_201_000,
         -377_705_023_201_001,
         i64::MIN,
         i64::MAX,
