@@ -63,6 +63,27 @@ impl RiftMcp {
                             }
                             symbols[*position] = Some(answer);
                         }
+                        let found =
+                            symbols
+                                .iter_mut()
+                                .enumerate()
+                                .filter_map(|(position, answer)| match answer {
+                                    Some(SymbolResult::Found(found))
+                                        if group
+                                            .ids
+                                            .iter()
+                                            .any(|(member, _)| *member == position) =>
+                                    {
+                                        Some(&mut **found)
+                                    }
+                                    _ => None,
+                                });
+                        Box::pin(projections::attach_release_symbol_edges(
+                            &lists.client,
+                            lists.deadline,
+                            found,
+                        ))
+                        .await;
                     }
                     Err(_) if several => {
                         for (position, id) in &group.ids {
@@ -785,6 +806,112 @@ mod tests {
                 .iter()
                 .any(|edge| edge.symbol.as_str().ends_with("#caller")),
             "{edges:#?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn each_facet_lists_five_edges_per_direction_with_totals() -> TestResult {
+        use rift_protocol::mcp_symbol::FACET_EDGES_SHOWN_MAX;
+        use rift_protocol::read::TraversalDirection;
+        use std::fmt::Write as _;
+
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        let mut source = String::new();
+        for index in 0..6 {
+            writeln!(
+                source,
+                "export function leaf{index}() {{ return {index}; }}"
+            )?;
+        }
+        source.push_str(
+            "export function hub() { return leaf0() + leaf1() + leaf2() + leaf3() + leaf4() + leaf5(); }\n",
+        );
+        for index in 0..6 {
+            writeln!(
+                source,
+                "export function caller{index}() {{ return hub(); }}"
+            )?;
+        }
+        source.push_str("export function lonely() { return 0; }\n");
+        std::fs::write(directory.path().join("index.ts"), source)?;
+        let server =
+            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let read = |name: &str| {
+            serde_json::from_value::<SymbolsParams>(json!({
+                "fqdn": format!("rift://symbol/local/~/typescript/@file/index.ts#{name}")
+            }))
+        };
+        let answer = read_one(&server, read("hub")?).await?;
+        assert!(answer.is_valid_for(&read("hub")?.fqdn.as_slice()[0]));
+        let SymbolResult::Found(hub) = answer else {
+            return Err("hub is found".into());
+        };
+        let [facet] = hub.declarations.as_slice() else {
+            return Err("hub has one declaration".into());
+        };
+        let [arriving, leaving] = facet.edges.as_slice() else {
+            return Err(format!("both directions: {:#?}", facet.edges).into());
+        };
+        let params: EdgesParams = serde_json::from_value(json!({"fqdn": read("hub")?.fqdn}))?;
+        let Json(mut tool) = server.read_edges(params).await?;
+        let tool = tool.symbols.remove(0);
+        for (edges, direction) in [
+            (arriving, TraversalDirection::In),
+            (leaving, TraversalDirection::Out),
+        ] {
+            let known: Vec<_> = tool
+                .edges()
+                .iter()
+                .filter(|edge| edge.direction == direction)
+                .map(|edge| (edge.kind.0.as_str(), edge.symbol.as_str()))
+                .collect();
+            assert!(known.len() > 6, "{known:#?}");
+            assert_eq!(edges.direction, direction);
+            assert_eq!(
+                (edges.total, edges.shown, edges.edges.len()),
+                (known.len() as u64, FACET_EDGES_SHOWN_MAX, 5),
+                "{facet:#?}"
+            );
+            for edge in &edges.edges {
+                assert!(
+                    known.contains(&(edge.kind.0.as_str(), edge.fqdn.as_str())),
+                    "{edge:#?}"
+                );
+                let name = edge.fqdn.as_str().rsplit('#').next().unwrap_or_default();
+                let declared = match (name.strip_prefix("leaf"), name.strip_prefix("caller")) {
+                    (Some(index), _) => index.parse::<u64>()? + 1,
+                    (_, Some(index)) => index.parse::<u64>()? + 8,
+                    _ => continue,
+                };
+                assert_eq!(
+                    (edge.path.as_ref().map(|path| path.0.as_str()), edge.line),
+                    (Some("index.ts"), Some(declared)),
+                    "{edge:#?}"
+                );
+            }
+        }
+        assert!(
+            arriving.edges.iter().any(|edge| edge.kind.0 == "calls")
+                && leaving.edges.iter().any(|edge| edge.kind.0 == "calls"),
+            "{facet:#?}"
+        );
+
+        let SymbolResult::Found(lonely) = read_one(&server, read("lonely")?).await? else {
+            return Err("lonely is found".into());
+        };
+        // Its module contains it; it calls nothing, so its facet omits the `out` direction.
+        let [facet] = lonely.declarations.as_slice() else {
+            return Err("lonely has one declaration".into());
+        };
+        let [contained] = facet.edges.as_slice() else {
+            return Err(format!("only incoming edges: {facet:#?}").into());
+        };
+        assert_eq!(
+            (contained.direction, contained.total, contained.shown),
+            (TraversalDirection::In, 1, 1),
+            "{facet:#?}"
         );
         Ok(())
     }
