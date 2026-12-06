@@ -363,6 +363,7 @@ fn edit(path: &Path, raw: &str, keys: &[String], value: Value) -> Result<String,
 }
 
 /// Replaces a whole `[table]` with `value`, so a table property is set in one step.
+/// The comment above the replaced header stays above the new key.
 fn replace_table(path: &Path, raw: &str, keys: &[&str], value: Value) -> Result<String, RiftError> {
     let property = keys.join(".");
     let mut document = raw
@@ -378,7 +379,16 @@ fn replace_table(path: &Path, raw: &str, keys: &[&str], value: Value) -> Result<
             .and_then(Item::as_table_like_mut)
             .ok_or_else(|| invalid(path, &property, "configuration key must contain a table"))?;
     }
+    let comment = table
+        .get(last)
+        .and_then(Item::as_table)
+        .and_then(|replaced| replaced.decor().prefix())
+        .and_then(|prefix| prefix.as_str())
+        .map(str::to_owned);
     table.insert(last, Item::Value(value));
+    if let (Some(comment), Some(mut key)) = (comment, table.key_mut(last)) {
+        key.leaf_decor_mut().set_prefix(comment);
+    }
     Ok(document.to_string())
 }
 
@@ -530,6 +540,24 @@ mod tests {
             );
             assert!(changed.contains("# choice") || !original.contains("# choice"));
         }
+    }
+
+    #[test]
+    fn test_table_replacement_keeps_its_leading_comment() -> Result<(), RiftError> {
+        let raw = "[source]\nrespect_gitignore = false # source\n\n# rust server: keep\n[languages.rust.lsp]\ncommand = ['old-server']\n";
+        let keys = ["languages", "rust", "lsp"].map(str::to_owned);
+        let value = "{ package_manager = 'cargo' }"
+            .parse::<Value>()
+            .expect("inline table");
+        let rendered = edit(Path::new("rift.toml"), raw, &keys, value)?;
+        assert!(
+            rendered.starts_with("[source]\nrespect_gitignore = false # source\n"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("# rust server: keep\n"), "{rendered}");
+        assert!(!rendered.contains("old-server"), "{rendered}");
+        assert!(rendered.contains("package_manager = 'cargo'"), "{rendered}");
+        Ok(())
     }
 
     #[test]

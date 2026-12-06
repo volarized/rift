@@ -228,6 +228,7 @@ class TestBashInstaller:
         assert (notice in result.stderr) == (disabled == "false")
         if disabled == "false":
             assert result.stderr.index(notice) < result.stderr.index("fixture missing")
+            assert "rift config set --user telemetry.disabled true" in result.stderr
         assert "Rift collects" not in result.stdout
 
     def test_explicit_and_latest_install(
