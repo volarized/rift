@@ -200,6 +200,40 @@ mod tests {
     }
 
     #[test]
+    fn known_registry_schema_enumerates_every_endpoint() {
+        const ALL: [KnownRegistry; 3] = [
+            KnownRegistry::CratesIo,
+            KnownRegistry::NpmjsOrg,
+            KnownRegistry::PypiOrg,
+        ];
+        // A new variant fails to compile here until `ALL` lists it.
+        let position = |known: KnownRegistry| match known {
+            KnownRegistry::CratesIo => 0,
+            KnownRegistry::NpmjsOrg => 1,
+            KnownRegistry::PypiOrg => 2,
+        };
+        assert!(
+            ALL.iter()
+                .enumerate()
+                .all(|(index, known)| position(*known) == index)
+        );
+        let schema = serde_json::to_value(schemars::schema_for!(KnownRegistry)).expect("schema");
+        let listed: Vec<&str> = schema["enum"]
+            .as_array()
+            .expect("an enum of endpoints")
+            .iter()
+            .map(|value| value.as_str().expect("an endpoint string"))
+            .collect();
+        assert_eq!(listed, ALL.map(KnownRegistry::as_str));
+        for known in ALL {
+            assert_eq!(
+                serde_json::from_value::<KnownRegistry>(known.as_str().into()).expect("accepted"),
+                known
+            );
+        }
+    }
+
+    #[test]
     fn registry_serde_accepts_only_canonical_endpoints() {
         let value = "registry.example:8443/npm";
         let registry = Registry::parse(value).expect("canonical registry");

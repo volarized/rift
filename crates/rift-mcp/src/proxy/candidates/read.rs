@@ -3,9 +3,9 @@ use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SymbolAddressNamespace, SymbolFqdn};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult, SymbolEdges};
 use rift_protocol::mcp_facets::{FacetsEntry, FacetsResult};
-use rift_protocol::mcp_flows::{FlowsParams, FlowsResult};
+use rift_protocol::mcp_flows::{FlowsResult, FlowsToolParams};
 use rift_protocol::mcp_symbol::{SymbolResult, SymbolsParams, SymbolsResult};
-use rift_protocol::read::FacetsParams;
+use rift_protocol::read::FacetsToolParams;
 use rift_protocol::symbol_read::{SymbolFqdns, SymbolUnavailableReason};
 use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::model::{
@@ -165,7 +165,7 @@ impl RiftProxy {
         let arguments = request.arguments.clone().unwrap_or_default();
         super::super::encode_bounded(&arguments, CANDIDATE_BYTES_MAX)
             .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-        let Ok(params) = serde_json::from_value::<FlowsParams>(arguments.clone().into()) else {
+        let Ok(params) = serde_json::from_value::<FlowsToolParams>(arguments.clone().into()) else {
             return Ok(Some(self.forward_read(request.clone()).await?));
         };
         let from = SymbolFqdn::parse(params.from.as_str())?;
@@ -199,7 +199,7 @@ impl RiftProxy {
             })?;
             let mut decoded: FlowsResult = serde_json::from_value(value)
                 .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-            if !decoded.is_valid_for_request(&dispatched) {
+            if !decoded.is_valid_for_request(&dispatched.clone().into()) {
                 return Err(invalid("from", "the project answered another pair"));
             }
             super::super::identity::qualify_flows(&mut decoded, name)?;
@@ -267,7 +267,7 @@ impl RiftProxy {
     }
 }
 
-fn facets_params(request: &CallToolRequestParams) -> serde_json::Result<FacetsParams> {
+fn facets_params(request: &CallToolRequestParams) -> serde_json::Result<FacetsToolParams> {
     serde_json::from_value(request.arguments.clone().unwrap_or_default().into())
 }
 
@@ -448,7 +448,7 @@ impl ListRead for EdgesParams {
     }
 }
 
-impl ListRead for FacetsParams {
+impl ListRead for FacetsToolParams {
     type Answer = FacetsResult;
     type Entry = FacetsEntry;
     const FIELD: &'static str = "symbol";

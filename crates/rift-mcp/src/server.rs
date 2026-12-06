@@ -2570,9 +2570,9 @@ impl RiftMcp {
     #[tool]
     async fn flows(
         &self,
-        Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsParams>,
+        Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsToolParams>,
     ) -> Result<Json<rift_protocol::mcp_flows::FlowsResult>, ToolFailure> {
-        Box::pin(self.read_flows(params)).await
+        Box::pin(self.read_flows(params.into())).await
     }
 
     /// The search tool allows you to query the codebase and find relevant symbols, facets, edges
@@ -3666,11 +3666,12 @@ impl RiftMcp {
     #[tool]
     async fn facets(
         &self,
-        Parameters(params): Parameters<FacetsParams>,
+        Parameters(params): Parameters<rift_protocol::read::FacetsToolParams>,
     ) -> Result<Json<rift_protocol::mcp_facets::FacetsResult>, ToolFailure> {
         use rift_protocol::mcp_facets::{FacetsEntry, FacetsResult};
         use rift_protocol::symbol_read::{SymbolFqdns, SymbolUnavailableReason};
 
+        let params = FacetsParams::from(params);
         let several = params.fqdn.as_slice().len() > 1;
         self.under_one_deadline(Box::pin(async {
             let mut symbols: Vec<Option<FacetsEntry>> = vec![None; params.fqdn.as_slice().len()];

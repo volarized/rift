@@ -936,7 +936,7 @@ mod tests {
         let listed: rift_protocol::read::FacetsParams =
             serde_json::from_value(json!({"fqdn": [id("load")]}))?;
         assert_eq!(one, listed);
-        let params: rift_protocol::read::FacetsParams =
+        let params: rift_protocol::read::FacetsToolParams =
             serde_json::from_value(json!({"fqdn": [id("load"), id("absent"), id("parse")]}))?;
         let Json(answer) = server
             .facets(crate::parameters::Parameters(params))

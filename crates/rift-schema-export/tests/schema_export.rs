@@ -779,6 +779,81 @@ fn selection_list_problems(property: &Value, root: &Value, optional: bool) -> Ve
     problems
 }
 
+/// Every `registry` property of `schema` and the schema it resolves to, named by path.
+fn registry_properties<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    path: &str,
+    seen: &mut Vec<String>,
+    found: &mut Vec<(String, &'a Value)>,
+) {
+    if let Some(reference) = schema["$ref"].as_str() {
+        if seen.iter().any(|visited| visited == reference) {
+            return;
+        }
+        seen.push(reference.to_owned());
+    }
+    let schema = dereference(schema, root);
+    if let Some(properties) = schema["properties"].as_object() {
+        for (name, property) in properties {
+            let path = format!("{path}.{name}");
+            if name == "registry" {
+                found.push((path.clone(), property));
+            }
+            registry_properties(property, root, &path, seen, found);
+        }
+    }
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        for variant in schema[keyword].as_array().into_iter().flatten() {
+            registry_properties(variant, root, path, seen, found);
+        }
+    }
+    if schema.get("items").is_some() {
+        registry_properties(&schema["items"], root, &format!("{path}[]"), seen, found);
+    }
+}
+
+/// Every string a `registry` schema admits is one of an `enum`: no MCP tool accepts a free
+/// registry endpoint.
+#[test]
+fn every_mcp_registry_parameter_is_an_enum() {
+    fn free_strings(schema: &Value, root: &Value) -> bool {
+        let schema = dereference(schema, root);
+        let branches: Vec<&Value> = ["anyOf", "oneOf"]
+            .iter()
+            .flat_map(|keyword| schema[*keyword].as_array().into_iter().flatten())
+            .collect();
+        if !branches.is_empty() {
+            return branches.iter().any(|branch| free_strings(branch, root));
+        }
+        if schema.get("items").is_some() && free_strings(&schema["items"], root) {
+            return true;
+        }
+        let string = schema["type"] == "string"
+            || schema["type"]
+                .as_array()
+                .is_some_and(|kinds| kinds.contains(&Value::from("string")));
+        string && schema.get("enum").is_none() && schema.get("const").is_none()
+    }
+
+    let mut free = Vec::new();
+    for tool in rift_mcp::schema::tool_listing() {
+        let schema = Value::Object(tool.input_schema.as_ref().clone());
+        let mut found = Vec::new();
+        registry_properties(&schema, &schema, &tool.name, &mut Vec::new(), &mut found);
+        free.extend(
+            found
+                .into_iter()
+                .filter(|(_, property)| free_strings(property, &schema))
+                .map(|(path, _)| path),
+        );
+    }
+    assert!(
+        free.is_empty(),
+        "MCP registry parameters accept free strings: {free:#?}"
+    );
+}
+
 /// Every `include` and `exclude` list on an MCP tool input or a global API request body names
 /// its allowed values as an `enum`, and an optional one admits `null`.
 #[test]
