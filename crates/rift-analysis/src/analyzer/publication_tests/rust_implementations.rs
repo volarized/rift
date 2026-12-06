@@ -9,6 +9,106 @@ const PARSE: &str = "use crate::{Parse, Version as Parsed};\nimpl Parse for Pars
 const JOBS: &str = "use super::{leaf, Version};\nimpl Version { pub fn helper(&self) -> u64 { leaf(); self.major } }\n";
 
 #[test]
+fn function_pointer_implementations_establish_member_identities_and_complete_coverage() {
+    for (parameters, self_type) in [
+        ("<T>", "fn() -> T"),
+        ("<A, T>", "fn(A) -> T"),
+        ("", "unsafe fn()"),
+        ("", "extern fn()"),
+        ("", "extern \"C\" fn()"),
+        ("", "unsafe extern fn()"),
+        ("", "unsafe extern \"C\" fn()"),
+    ] {
+        assert_structural_implementation(parameters, self_type);
+    }
+}
+
+#[test]
+fn higher_ranked_function_pointer_implementations_resolve() {
+    assert_structural_implementation("<T>", "for<'a> fn(&'a T)");
+}
+
+#[test]
+fn raw_pointer_implementations_resolve() {
+    assert_structural_implementation("<T>", "*const T");
+}
+
+#[test]
+fn trait_object_implementations_resolve() {
+    assert_structural_implementation("", "dyn A + B");
+}
+
+#[test]
+fn never_implementations_resolve() {
+    assert_structural_implementation("", "!");
+}
+
+fn assert_structural_implementation(parameters: &str, self_type: &str) {
+    let output = if parameters.is_empty() { "()" } else { "T" };
+    let source = format!(
+        "pub trait A {{}} pub trait B {{}}\npub trait Out {{ type Output; fn helper(); fn check(); }}\nimpl{parameters} Out for {self_type} {{ type Output = {output}; fn helper() {{}} fn check() {{ Self::helper(); }} }}\n"
+    );
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::Rust,
+        vec![("src/lib.rs", &source)],
+        None,
+        Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+    )
+    .expect("library with a structural implementation");
+    let publication = analysis.publication();
+    let owner = self_type.split_whitespace().collect::<String>();
+    for (kind, names) in [
+        ("impl_item", vec![owner.clone()]),
+        ("type_item", vec![owner.clone(), "Output".to_owned()]),
+    ] {
+        assert!(
+            publication.declarations.iter().any(|declaration| {
+                declaration.syntax_element_kind.as_deref() == Some(kind)
+                    && SymbolFqdn::parse(declaration.symbol.as_str())
+                        .expect("published identity")
+                        .path()
+                        .declarations()
+                        == names
+            }),
+            "{self_type}: {kind} has no established identity: {:?}",
+            publication.warnings
+        );
+    }
+    let member = |name| {
+        publication
+            .declarations
+            .iter()
+            .find(|declaration| {
+                SymbolFqdn::parse(declaration.symbol.as_str())
+                    .expect("published identity")
+                    .path()
+                    .declarations()
+                    == [owner.as_str(), name]
+            })
+            .expect("structural member identity")
+            .symbol
+            .as_str()
+    };
+    assert!(
+        publication.edges.iter().any(|edge| {
+            edge.kinds.contains(&EdgeKind::Calls)
+                && edge.from.as_str() == member("check")
+                && edge.to.as_str() == member("helper")
+        }),
+        "{self_type}: Self::helper() must resolve to the structural member"
+    );
+    let coverage = publication
+        .coverage
+        .iter()
+        .find(|coverage| coverage.language.name == "rust")
+        .expect("Rust coverage");
+    assert!(
+        coverage.identity_complete,
+        "{self_type}: Rust identity coverage must remain complete"
+    );
+}
+
+#[test]
 fn implementations_are_facets_of_the_imported_type() {
     let analysis = fixture::package_result_with_metadata(
         ShippedLanguage::Rust,

@@ -783,6 +783,18 @@ impl GrammarRules for RustGrammarRules {
         }))
     }
 
+    fn rust_structural_impl(&self, syntax_element: Node<'_>) -> bool {
+        syntax_element.kind() == RustGrammarSyntaxKind::ImplItem.as_str()
+            && syntax_element
+                .child_by_field_name(RustGrammarField::Type.as_str())
+                .is_some_and(|self_type| {
+                    !matches!(
+                        implemented_type(self_type).kind(),
+                        "type_identifier" | "scoped_type_identifier"
+                    )
+                })
+    }
+
     fn container_name(&self, syntax_element: Node<'_>, text: &str) -> Option<String> {
         match RustGrammarSyntaxKind::from_kind(syntax_element.kind())? {
             RustGrammarSyntaxKind::ModItem
@@ -1231,6 +1243,7 @@ pub(crate) fn literal_function(
         documentation_ranges: Vec::new(),
         module_path: None,
         python_overload: None,
+        rust_structural_impl: false,
     })
 }
 
@@ -1628,6 +1641,46 @@ mod tests {
                 Some("Plain::run")
             ]
         );
+    }
+
+    #[test]
+    fn implemented_type_syntax_marks_structural_owners_and_survives_restore() {
+        for (parameters, self_type, structural) in [
+            ("", "Task", false),
+            ("<T>", "Task<T>", false),
+            ("<T>", "module::Task<T>", false),
+            ("<T>", "(module::Task<T>)", false),
+            ("<T>", "&T", true),
+            ("<T>", "&mut T", true),
+            ("<T>", "(T,)", true),
+            ("<T>", "[T]", true),
+            ("<T>", "[T; 2]", true),
+            ("<T>", "fn() -> T", true),
+            ("<T>", "for<'a> fn(&'a T)", true),
+            ("<T>", "*const T", true),
+            ("<T>", "*mut T", true),
+            ("", "dyn A + B", true),
+            ("", "!", true),
+        ] {
+            let source = format!("impl{parameters} Out for {self_type} {{}}");
+            let document = analyze(&source);
+            assert!(!document.has_errors(), "{self_type}: grammar accepts impl");
+            let facts = document.into_facts();
+            let encoded = facts.encode().expect("encoded impl facts");
+            let restored = crate::SyntaxFacts::decode(&source, SyntaxLimits::default(), &encoded)
+                .expect("restored impl facts");
+            for symbols in [facts.symbols(), restored.symbols()] {
+                let implementation = symbols
+                    .iter()
+                    .find(|symbol| symbol.kind == "impl_item")
+                    .expect("impl symbol");
+                assert_eq!(
+                    implementation.is_rust_structural_impl(),
+                    structural,
+                    "{self_type}"
+                );
+            }
+        }
     }
 
     #[test]

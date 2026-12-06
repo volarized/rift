@@ -258,10 +258,16 @@ body > .scalar-app,
 
 /* ---- Inside an operation: two columns. ---- */
 
+/* Scalar 0.9.100 has no option to hide this list. The response card keeps
+   the status tabs, descriptions, examples, and schema view. */
+.rift-scalar .scalar-app .operation-details-card-item:has(.responses-list--tree) {
+  display: none;
+}
+
 /* Scalar lays an open operation out in three columns: its details, the example
    responses, and the request example. Here the request example sits under the
-   details, which end in the list of responses, and the example responses keep
-   the second column. Both conditions are Scalar's own: below either one it
+   details, and the example responses keep the second column.
+   Both conditions are Scalar's own: below either one it
    stacks the three in a single column, and these rules stay out. */
 @media (min-width: 1000px) {
   @container (width > 900px) {

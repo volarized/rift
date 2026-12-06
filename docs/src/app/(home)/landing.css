@@ -158,18 +158,25 @@ html:has(.landing-page) {
   align-items: center;
   justify-content: center;
   padding-inline: 0.625rem;
-  border: 1px solid var(--input);
-  background: var(--secondary);
 }
 
 .landing-header__link {
+  border: 1px solid var(--input);
+  background: var(--secondary);
   color: var(--muted-foreground);
   font-family: var(--font-code);
   font-size: 0.8125rem;
 }
 
-.landing-header__brand:hover,
-.landing-header__brand:focus-visible,
+.landing-header__brand:hover {
+  opacity: 0.75;
+}
+
+.landing-header__brand:focus-visible {
+  outline: 1px solid var(--primary-text);
+  outline-offset: 2px;
+}
+
 .landing-header__link:hover,
 .landing-header__link:focus-visible {
   border-color: var(--primary-text);

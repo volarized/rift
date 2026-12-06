@@ -24,7 +24,8 @@ After creating a named profile, reconnect MCP to use its `local:name` scope. Pro
 | A package version the project does not use, or a package it lacks, is needed. | `search` (with `:packages` and `:scope "global"` or `"all"` in `SERVICE :search`; read the returned symbol FQDN with `symbols`, naming the hit's release as `revision`) |
 | The symbols that one known symbol calls, references, or is referenced by are needed. | `edges` (with `fqdn`; each edge names its direction, `in` or `out`) |
 | The source and syntax structure of a symbol's declarations are needed. | `facets` (with `fqdn`. Send `page` with the same FQDN and revision to continue) |
-| The declarations that reference a symbol, its impact (what changes when it does), or a path between two symbols is needed. | `search` (with SPARQL property paths) |
+| The call path between two known symbols, step by step, is needed. | `flows` (with `from` and `to`) |
+| The declarations that reference a symbol, its impact (what changes when it does), or whether one symbol reaches another is needed. | `search` (with SPARQL property paths) |
 | The declarations two revisions, or a revision and the working tree, hold differently are needed. | `search` (with `:change` in `SERVICE :search`) |
 | The commit that made a change, found by its message, is needed. | `search` (with `:target "commit"` in `SERVICE :search`) |
 
@@ -37,6 +38,7 @@ After creating a named profile, reconnect MCP to use its `local:name` scope. Pro
 - Locations: `SELECT * {<symbol-fqdn> :usages/:range [:unit ?u; :start ?s; :end ?e]}`
 - Distinct callers: `SELECT DISTINCT ?s {?s :references <symbol-fqdn>}`
 - Third-level callees: `SELECT ?s {<symbol-fqdn> :calls/:calls/:calls ?s}`
+- Flows: `SELECT ?flow ?index ?symbol {SERVICE :flows {?flow :query "load_config"; :max_results 2; :steps ?step . ?step :index ?index; :value ?symbol}} ORDER BY ?flow ?index`
 - Regex: `SELECT ?p {SERVICE :search {?h :pattern "TODO|FIXME"; :target "file"; :path ?p}}`
 - Count: `SELECT (COUNT(?u) AS ?n) {<symbol-fqdn> :usages ?u}`
 

@@ -70,6 +70,7 @@ struct CapturedSymbol {
     documentation: Vec<Documentation>,
     documentation_ranges: Vec<[u64; 2]>,
     module_path: Option<CapturedModulePath>,
+    rust_structural_impl: bool,
 }
 
 fn captured_range(range: ByteRange) -> [u64; 2] {
@@ -106,6 +107,7 @@ impl CapturedSymbol {
                 .map(captured_range)
                 .collect(),
             module_path: symbol.module_path.as_ref().map(CapturedModulePath::capture),
+            rust_structural_impl: symbol.rust_structural_impl,
         }
     }
 
@@ -138,6 +140,7 @@ impl CapturedSymbol {
                 .collect(),
             module_path: self.module_path.map(CapturedModulePath::restore),
             python_overload: None,
+            rust_structural_impl: self.rust_structural_impl,
         }
     }
 }

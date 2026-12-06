@@ -3,6 +3,7 @@
 import { type ComponentType, useCallback, useEffect, useState } from "react";
 
 import { globalOpenApiUrl } from "@/components/global/constants";
+import { groupResponseBodies } from "@/components/global/group-response-bodies";
 import { Button } from "@/components/ui/button";
 
 const LABEL = "font-mono text-[0.6875rem] uppercase tracking-[0.16em] text-muted-foreground";
@@ -53,7 +54,7 @@ async function fetchDocument(): Promise<OpenApiDocument> {
   if (!response.ok) throw new Error(`OpenAPI document: HTTP ${response.status}`);
   const document: unknown = await response.json();
   if (!isRecord(document)) throw new Error("OpenAPI document: not an object");
-  return withoutSecurity(document);
+  return groupResponseBodies(withoutSecurity(document));
 }
 
 /**

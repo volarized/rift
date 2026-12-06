@@ -129,8 +129,13 @@ const DECISION_TABLE: &[DecisionRow] = &[
         note: Some("with `fqdn`. Send `page` with the same FQDN and revision to continue"),
     },
     DecisionRow {
+        situation: "The call path between two known symbols, step by step, is needed.",
+        tools: &["flows"],
+        note: Some("with `from` and `to`"),
+    },
+    DecisionRow {
         situation: "The declarations that reference a symbol, its impact (what changes when \
-                    it does), or a path between two symbols is needed.",
+                    it does), or whether one symbol reaches another is needed.",
         tools: &["search"],
         note: Some("with SPARQL property paths"),
     },
@@ -237,6 +242,8 @@ fn skill_markdown(form: SkillForm) -> String {
          - Locations: `SELECT * {<symbol-fqdn> :usages/:range [:unit ?u; :start ?s; :end ?e]}`\n\
          - Distinct callers: `SELECT DISTINCT ?s {?s :references <symbol-fqdn>}`\n\
          - Third-level callees: `SELECT ?s {<symbol-fqdn> :calls/:calls/:calls ?s}`\n\
+         - Flows: `SELECT ?flow ?index ?symbol {SERVICE :flows {?flow :query \"load_config\"; \
+         :max_results 2; :steps ?step . ?step :index ?index; :value ?symbol}} ORDER BY ?flow ?index`\n\
          - Regex: `SELECT ?p {SERVICE :search {?h :pattern \"TODO|FIXME\"; :target \"file\"; :path ?p}}`\n\
          - Count: `SELECT (COUNT(?u) AS ?n) {<symbol-fqdn> :usages ?u}`\n\n\
          Pass `page` and `max_results` to read another page at the same `revision`. Read exact symbols and facets \
@@ -550,6 +557,32 @@ mod tests {
                     "| Every match of a regex in the project's text is needed. | `search` (with \
                      `:pattern` in `SERVICE :search`) |"
                 ),
+                "{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn decision_table_routes_a_call_path_between_two_symbols_to_flows() {
+        for form in [SkillForm::Installed, SkillForm::Plugin] {
+            let rendered = skill_markdown(form);
+            assert!(
+                rendered.contains(
+                    "| The call path between two known symbols, step by step, is needed. | \
+                     `flows` (with `from` and `to`) |"
+                ),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(
+                    "| The declarations that reference a symbol, its impact (what changes when \
+                     it does), or whether one symbol reaches another is needed. | `search` \
+                     (with SPARQL property paths) |"
+                ),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("- Flows: `SELECT ?flow ?index ?symbol {SERVICE :flows {"),
                 "{rendered}"
             );
         }
