@@ -306,25 +306,6 @@ fn shown(path: &Path, home: Option<&Path>) -> String {
 }
 
 impl Listing {
-    /// One server serving the docs fixture, as the CLI reference shows a listing.
-    pub(crate) fn example() -> Self {
-        let root = PathBuf::from("/home/dev/example-project");
-        Self::Servers(vec![ListedServer {
-            state_paths: vec![root.join(rift_core::constants::RIFT_STATE_DIRECTORY)],
-            path: root,
-            repository: false,
-            pid: 51_234,
-            port: 41_873,
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            tasks: Some(ServerTasks {
-                running: 0,
-                idle: 4,
-            }),
-            memory_bytes: Some(81_400_000),
-            disk_bytes: Some(9_800_000),
-        }])
-    }
-
     pub(super) fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
         let servers = match self {
             Self::NoHomeFolder => {

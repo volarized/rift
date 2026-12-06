@@ -11,7 +11,7 @@
 
 mod list;
 
-pub(crate) use list::{ListDocument, Listing};
+pub(crate) use list::ListDocument;
 
 use std::io;
 use std::path::Path;

@@ -263,29 +263,3 @@
 .version-switch-item > div:first-child:empty {
   display: none;
 }
-
-/* Color roles of the CLI reference's terminal blocks, one per role of the output layer. */
-.cli-success {
-  color: var(--positive);
-}
-
-.cli-failure {
-  @apply font-bold;
-  color: var(--destructive);
-}
-
-.cli-warning {
-  color: var(--primary-text);
-}
-
-.cli-value {
-  @apply font-bold;
-}
-
-.cli-command {
-  @apply underline decoration-dotted underline-offset-2;
-}
-
-.cli-muted {
-  @apply text-muted-foreground;
-}
