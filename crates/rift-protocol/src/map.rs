@@ -321,7 +321,7 @@ mod tests {
     #[test]
     fn map_recommendations_round_trip_exact_apply_commands() {
         let mut snapshot = map();
-        let command = "rift config set '--language=typescript' '--lsp-program=typescript-language-server' '--profile=docs' '--profile-root=docs' '--lsp-argument=--stdio'";
+        let command = "rift config set 'profiles.docs' '{ root = \"docs\", languages = { typescript = { lsp = { command = [\"typescript-language-server\", \"--stdio\"] } } } }'";
         snapshot.recommendations.push(MapRecommendation {
             language: Language::from_identity_segment("typescript").expect("language identity"),
             root: "docs".to_owned(),

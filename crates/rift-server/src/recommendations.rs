@@ -412,22 +412,23 @@ enum Selection {
 }
 
 impl Selection {
-    /// The `rift config set` arguments that write this selection.
-    fn arguments(&self) -> Vec<String> {
+    /// The inline `lsp` table that writes this selection.
+    fn lsp(&self) -> String {
         match self {
             Self::Installed { manager, .. } => {
-                vec![format!("--lsp-package-manager={}", manager.as_str())]
+                format!("{{ package_manager = {} }}", toml_string(manager.as_str()))
             }
-            Self::Command { program, arguments } => {
-                std::iter::once(format!("--lsp-program={program}"))
-                    .chain(
-                        arguments
-                            .iter()
-                            .map(|argument| format!("--lsp-argument={argument}")),
-                    )
-                    .collect()
+            Self::Command { program, arguments } => format!(
+                "{{ command = [{}] }}",
+                std::iter::once(program)
+                    .chain(arguments)
+                    .map(|part| toml_string(part))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::Embedded(engine) => {
+                format!("{{ embedded = {} }}", toml_string(embedded_name(*engine)))
             }
-            Self::Embedded(engine) => vec![format!("--lsp-embedded={}", embedded_name(*engine))],
         }
     }
 
@@ -581,15 +582,19 @@ fn decisions(
                     name: profile_name(&relative, &mut registrations),
                 }
             };
-            let mut command = command(
-                &language,
-                &relative,
-                match &scope {
-                    SearchScope::ProfileLocal { name } => Some(name.as_str()),
-                    _ => None,
+            let target = match &scope {
+                SearchScope::ProfileLocal { name }
+                    if registered.contains_key(&format!("#{name}")) =>
+                {
+                    Target::Profile { name }
+                }
+                SearchScope::ProfileLocal { name } => Target::NewProfile {
+                    name,
+                    root: &relative,
                 },
-                selected.arguments(),
-            );
+                _ => Target::Project,
+            };
+            let mut command = command(&language, target, &selected.lsp());
             if extra.is_some() {
                 command = format!("cd {} && {command}", quote(&project.to_string_lossy()));
             }
@@ -687,21 +692,40 @@ fn project_name(root: &Path, project: &Path) -> String {
         .map_or_else(|_| project.to_string_lossy().into_owned(), slash)
 }
 
-fn command(language: &str, root: &str, profile: Option<&str>, selection: Vec<String>) -> String {
-    let mut arguments = vec![format!("--language={language}")];
-    arguments.extend(selection);
-    if let Some(profile) = profile {
-        arguments.push(format!("--profile={profile}"));
-        arguments.push(format!("--profile-root={root}"));
-    }
-    format!(
-        "rift config set {}",
-        arguments
-            .iter()
-            .map(|argument| quote(argument))
-            .collect::<Vec<_>>()
-            .join(" ")
-    )
+/// Where a recommendation writes its language server.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    /// The project's own `languages` table.
+    Project,
+    /// A profile the configuration already registers.
+    Profile { name: &'a str },
+    /// A profile the command registers with its root.
+    NewProfile { name: &'a str, root: &'a str },
+}
+
+/// The single `rift config set <property> <value>` command that writes `lsp` for `language`.
+fn command(language: &str, target: Target<'_>, lsp: &str) -> String {
+    let (property, value) = match target {
+        Target::Project => (format!("languages.{language}.lsp"), lsp.to_owned()),
+        Target::Profile { name } => (
+            format!("profiles.{name}.languages.{language}.lsp"),
+            lsp.to_owned(),
+        ),
+        Target::NewProfile { name, root } => (
+            format!("profiles.{name}"),
+            format!(
+                "{{ root = {}, languages = {{ {} = {{ lsp = {lsp} }} }} }}",
+                toml_string(root),
+                toml_string(language)
+            ),
+        ),
+    };
+    format!("rift config set {} {}", quote(&property), quote(&value))
+}
+
+/// A TOML basic string; JSON string escapes are valid TOML escapes.
+fn toml_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| unreachable!("strings always serialize"))
 }
 
 fn profile_name(root: &str, registrations: &mut BTreeMap<String, String>) -> String {
@@ -1170,7 +1194,8 @@ mod tests {
             batch.items[0].status,
             LspRecommendationStatus::Embedded {
                 engine: EmbeddedEngine::Ty,
-                command: "rift config set '--language=python' '--lsp-embedded=ty'".to_owned(),
+                command: "rift config set 'languages.python.lsp' '{ embedded = \"ty\" }'"
+                    .to_owned(),
                 scope: SearchScope::Local,
             }
         );
@@ -1272,9 +1297,9 @@ mod tests {
             assert_eq!(item.language, server.language_id());
             assert_eq!(program, server.program());
             assert_eq!(scope, SearchScope::Local);
-            assert!(command.contains(&quote(&format!("--lsp-program={program}"))));
+            assert!(command.contains(&toml_string(&program)), "{command}");
             for argument in server.arguments(&path).expect("workspace path is text") {
-                assert!(command.contains(&quote(&format!("--lsp-argument={argument}"))));
+                assert!(command.contains(&toml_string(&argument)), "{command}");
             }
         }
         Ok(())
@@ -1282,20 +1307,30 @@ mod tests {
 
     #[test]
     fn test_recommendation_command_selects_manager_and_profile_root() {
-        let command = command(
-            "typescript:tsx",
-            "docs",
-            Some("docs"),
-            Selection::Installed {
-                manager: LspPackageManager::Bun,
-                program: "bun".to_owned(),
-            }
-            .arguments(),
+        let lsp = Selection::Installed {
+            manager: LspPackageManager::Bun,
+            program: "bun".to_owned(),
+        }
+        .lsp();
+        assert_eq!(
+            command(
+                "typescript:tsx",
+                Target::NewProfile {
+                    name: "docs",
+                    root: "docs"
+                },
+                &lsp
+            ),
+            "rift config set 'profiles.docs' '{ root = \"docs\", languages = { \"typescript:tsx\" = { lsp = { package_manager = \"bun\" } } } }'"
         );
-        assert!(command.contains("'--profile=docs'"));
-        assert!(command.contains("'--profile-root=docs'"));
-        assert!(command.contains("'--language=typescript:tsx'"));
-        assert!(command.contains("'--lsp-package-manager=bun'"));
+        assert_eq!(
+            command("rust", Target::Profile { name: "docs" }, &lsp),
+            "rift config set 'profiles.docs.languages.rust.lsp' '{ package_manager = \"bun\" }'"
+        );
+        assert_eq!(
+            command("rust", Target::Project, &lsp),
+            "rift config set 'languages.rust.lsp' '{ package_manager = \"bun\" }'"
+        );
     }
 
     #[cfg(unix)]

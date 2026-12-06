@@ -70,39 +70,24 @@ frame '{"jsonrpc":"2.0","method":"$/progress","params":{"token":"fake/analysis",
         cwd.display()
     ))
 }
+/// Selects the engine with one `rift config set <property> <value>` command.
 async fn configure_engine(root: &Path, profile: Option<&str>, script: &str) -> TestResult {
-    let script_argument = format!("--lsp-argument={script}");
-    let mut arguments = vec![
-        "config",
-        "set",
-        "--language=rust",
-        "--lsp-program=sh",
-        "--lsp-argument=-c",
-        script_argument.as_str(),
-    ];
-    if profile.is_some() {
-        arguments.extend(["--profile=docs", "--profile-root=docs"]);
-    }
-    let output = run_rift(root, &arguments).await?;
+    let command: toml_edit::Array = ["sh", "-c", script].into_iter().collect();
+    let lsp = format!(
+        "{{ command = {command}, retry = {{ attempts = 3, delay = \"250ms\", delay_limit = \"2s\" }} }}"
+    );
+    let (property, value) = if profile.is_some() {
+        (
+            "profiles.docs",
+            format!(
+                "{{ root = \"docs\", source = {{ include = [\"Cargo.toml\", \"lib.rs\", \"caller.rs\"] }}, languages = {{ rust = {{ lsp = {lsp} }}, toml = {{ enabled = false }} }} }}"
+            ),
+        )
+    } else {
+        ("languages.rust.lsp", lsp)
+    };
+    let output = run_rift(root, &["config", "set", property, value.as_str()]).await?;
     require_success(&output, "configure profile engine")?;
-    let configuration = root.join("rift.toml");
-    let original = fs::read_to_string(&configuration)?;
-    let retry = if profile.is_some() {
-        "profiles.docs.languages.rust.lsp.retry"
-    } else {
-        "languages.rust.lsp.retry"
-    };
-    let source = if profile.is_some() {
-        "\n[profiles.docs.source]\ninclude = [\"Cargo.toml\", \"lib.rs\", \"caller.rs\"]\n[profiles.docs.languages.toml]\nenabled = false\n"
-    } else {
-        ""
-    };
-    fs::write(
-        configuration,
-        format!(
-            "{original}\n[{retry}]\nattempts = 3\ndelay = \"250ms\"\ndelay_limit = \"2s\"\n{source}"
-        ),
-    )?;
     Ok(())
 }
 

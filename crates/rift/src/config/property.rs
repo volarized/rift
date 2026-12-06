@@ -1,0 +1,256 @@
+//! Property paths and values checked against the configuration schema.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use rift_error::RiftError;
+use rift_protocol::configuration::WorkspaceConfiguration;
+use serde_json::Value as Schema;
+use toml_edit::Value;
+
+/// Top-level table the user configuration file holds.
+const USER_TABLE: &str = "telemetry";
+
+/// The keys of `property` and its value typed by the schema, or the refusal naming both.
+pub(super) fn resolve(
+    path: &Path,
+    property: &str,
+    argument: &str,
+    user: bool,
+) -> Result<(Vec<String>, Value), RiftError> {
+    let schema = serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration))
+        .map_err(|error| super::invalid(path, property, &error.to_string()))?;
+    let keys: Vec<String> = property.split('.').map(str::to_owned).collect();
+    if keys.iter().any(String::is_empty) {
+        return Err(super::invalid(
+            path,
+            property,
+            "property path must be dot-separated keys, such as telemetry.disabled",
+        ));
+    }
+    if user && keys[0] != USER_TABLE {
+        return Err(super::invalid(
+            path,
+            property,
+            "the user configuration holds only telemetry properties",
+        ));
+    }
+    let mut node = &schema;
+    for (index, key) in keys.iter().enumerate() {
+        node = child(&schema, node, key).ok_or_else(|| {
+            let known = known_keys(&schema, node);
+            let parent = keys[..index].join(".");
+            let detail = match nearest(key, &known) {
+                Some(nearest) if parent.is_empty() => {
+                    format!("unknown property; did you mean {nearest}?")
+                }
+                Some(nearest) => format!("unknown property; did you mean {parent}.{nearest}?"),
+                None => "unknown property".to_owned(),
+            };
+            super::invalid(path, property, &detail)
+        })?;
+    }
+    let expected = types(&schema, node);
+    let value = if expected.len() == 1 && expected.contains("string") {
+        Value::from(argument)
+    } else {
+        argument.parse::<Value>().map_err(|_| {
+            super::invalid(
+                path,
+                property,
+                &format!(
+                    "expected {}; given {argument:?} is not a TOML value",
+                    describe(&expected)
+                ),
+            )
+        })?
+    };
+    let given = kind(&value);
+    let accepted = expected.is_empty()
+        || expected.contains(given)
+        || (given == "integer" && expected.contains("number"));
+    if !accepted {
+        return Err(super::invalid(
+            path,
+            property,
+            &format!("expected {}; given {given} {argument}", describe(&expected)),
+        ));
+    }
+    if let Some(text) = value.as_str() {
+        let allowed = choices(&schema, node);
+        if !allowed.is_empty() && !allowed.contains(text) {
+            return Err(super::invalid(
+                path,
+                property,
+                &format!(
+                    "expected one of {}; given {text:?}",
+                    allowed.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+            ));
+        }
+    }
+    Ok((keys, value))
+}
+
+/// Follows `$ref` links into the schema's definitions.
+fn target<'a>(root: &'a Schema, mut node: &'a Schema) -> &'a Schema {
+    while let Some(reference) = node.get("$ref").and_then(Schema::as_str) {
+        let Some(next) = reference
+            .strip_prefix("#/$defs/")
+            .and_then(|name| root.get("$defs")?.get(name))
+        else {
+            break;
+        };
+        node = next;
+    }
+    node
+}
+
+/// The branches a value may match: the node itself, or each `anyOf`, `oneOf`, `allOf` member.
+fn branches<'a>(root: &'a Schema, node: &'a Schema) -> Vec<&'a Schema> {
+    let node = target(root, node);
+    let mut found = vec![node];
+    for combinator in ["anyOf", "oneOf", "allOf"] {
+        if let Some(members) = node.get(combinator).and_then(Schema::as_array) {
+            for member in members {
+                found.extend(branches(root, member));
+            }
+        }
+    }
+    found
+}
+
+fn child<'a>(root: &'a Schema, node: &'a Schema, key: &str) -> Option<&'a Schema> {
+    branches(root, node).into_iter().find_map(|branch| {
+        branch
+            .get("properties")
+            .and_then(|properties| properties.get(key))
+            .or_else(|| {
+                branch
+                    .get("additionalProperties")
+                    .filter(|nested| nested.is_object())
+            })
+    })
+}
+
+fn known_keys(root: &Schema, node: &Schema) -> Vec<String> {
+    branches(root, node)
+        .into_iter()
+        .filter_map(|branch| branch.get("properties")?.as_object())
+        .flat_map(|properties| properties.keys().cloned())
+        .collect()
+}
+
+/// JSON types the node accepts; empty when the schema leaves the type open.
+fn types(root: &Schema, node: &Schema) -> BTreeSet<&'static str> {
+    let mut found = BTreeSet::new();
+    for branch in branches(root, node) {
+        match branch.get("type") {
+            Some(Schema::String(name)) => found.extend(json_type(name)),
+            Some(Schema::Array(names)) => {
+                found.extend(
+                    names
+                        .iter()
+                        .filter_map(Schema::as_str)
+                        .filter_map(json_type),
+                );
+            }
+            _ => {}
+        }
+        for allowed in branch
+            .get("enum")
+            .and_then(Schema::as_array)
+            .into_iter()
+            .flatten()
+            .chain(branch.get("const"))
+        {
+            found.extend(match allowed {
+                Schema::String(_) => Some("string"),
+                Schema::Bool(_) => Some("boolean"),
+                Schema::Number(_) => Some("number"),
+                _ => None,
+            });
+        }
+    }
+    found.remove("null");
+    found
+}
+
+/// Allowed strings when every string the node accepts is enumerated.
+fn choices(root: &Schema, node: &Schema) -> BTreeSet<String> {
+    let mut allowed = BTreeSet::new();
+    for branch in branches(root, node) {
+        if branch.get("type").and_then(Schema::as_str) == Some("string")
+            && branch.get("enum").is_none()
+            && branch.get("const").is_none()
+        {
+            return BTreeSet::new();
+        }
+        for value in branch
+            .get("enum")
+            .and_then(Schema::as_array)
+            .into_iter()
+            .flatten()
+            .chain(branch.get("const"))
+        {
+            if let Some(text) = value.as_str() {
+                allowed.insert(text.to_owned());
+            }
+        }
+    }
+    allowed
+}
+
+fn json_type(name: &str) -> Option<&'static str> {
+    [
+        "string", "integer", "number", "boolean", "array", "object", "null",
+    ]
+    .into_iter()
+    .find(|known| *known == name)
+}
+
+fn kind(value: &Value) -> &'static str {
+    match value {
+        Value::String(_) | Value::Datetime(_) => "string",
+        Value::Integer(_) => "integer",
+        Value::Float(_) => "number",
+        Value::Boolean(_) => "boolean",
+        Value::Array(_) => "array",
+        Value::InlineTable(_) => "object",
+    }
+}
+
+fn describe(expected: &BTreeSet<&'static str>) -> String {
+    if expected.is_empty() {
+        "a TOML value".to_owned()
+    } else {
+        expected.iter().copied().collect::<Vec<_>>().join(" or ")
+    }
+}
+
+/// The known key closest to `key` by edit distance, when it is close enough to be a typo.
+fn nearest(key: &str, known: &[String]) -> Option<String> {
+    known
+        .iter()
+        .map(|candidate| (distance(key, candidate), candidate))
+        .filter(|(distance, candidate)| *distance <= candidate.len().max(key.len()) / 2)
+        .min()
+        .map(|(_, candidate)| candidate.clone())
+}
+
+fn distance(left: &str, right: &str) -> usize {
+    let right: Vec<char> = right.chars().collect();
+    let mut row: Vec<usize> = (0..=right.len()).collect();
+    for (index, left) in left.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = index + 1;
+        for (column, right) in right.iter().enumerate() {
+            let above = row[column + 1];
+            row[column + 1] = (above + 1)
+                .min(row[column] + 1)
+                .min(diagonal + usize::from(left != *right));
+            diagonal = above;
+        }
+    }
+    row[right.len()]
+}

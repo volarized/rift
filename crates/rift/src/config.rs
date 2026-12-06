@@ -1,35 +1,34 @@
 //! Workspace configuration writes and language server recommendations.
 
 mod editing;
-mod lsp;
-mod profile;
+mod property;
 mod recommendations;
 
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use clap::{ArgAction, Subcommand};
+use clap::Subcommand;
+use rift_core::acceptance::{ConfigurationEnvironment, accept_configuration};
 use rift_core::constants::WORKSPACE_CONFIGURATION_FILE;
 use rift_core::line::{LineEnding, lines_inclusive};
 use rift_error::{RiftError, errors};
-use rift_protocol::configuration::CONFIGURATION_FILE_BYTES_MAX;
+use rift_protocol::configuration::{CONFIGURATION_FILE_BYTES_MAX, WorkspaceConfiguration};
 use rift_server::{LspRecommendation, LspRecommendationStatus};
-use toml_edit::{Document, Item, Value};
+use toml_edit::{Document, DocumentMut, Item, Value};
 
 use crate::style::{Glyph, OutputStyle, Report, Role, StatusLine, Table};
 
 #[derive(Debug, Subcommand)]
 pub(super) enum ConfigCommand {
-    /// Set request statistics or a language server in this project's rift.toml.
+    /// Set one property of this project's rift.toml, checked against the configuration schema.
     Set {
-        /// Disable request statistics with true, or enable them with false.
-        #[arg(long = "telemetry.disabled", action = ArgAction::Set, require_equals = true, value_name = "BOOL", required_unless_present = "language", conflicts_with = "language")]
-        telemetry_disabled: Option<bool>,
-        #[command(flatten)]
-        lsp: Box<lsp::LspSetOptions>,
-        /// Write ~/.rift/config.toml; a user disable applies to every project.
-        #[arg(long, conflicts_with = "language")]
+        /// Dotted property path, such as telemetry.disabled or languages.rust.lsp.
+        property: String,
+        /// The value: taken as written for a string property, otherwise parsed as a TOML value.
+        value: String,
+        /// Write ~/.rift/config.toml; its telemetry properties apply to every project.
+        #[arg(long)]
         user: bool,
     },
     /// Recommend installed language servers and commands that select them.
@@ -255,16 +254,13 @@ pub(super) fn run(
         return recommendations::recommend(root).map(ConfigOutcome::Recommendations);
     }
     let ConfigCommand::Set {
-        telemetry_disabled,
-        lsp,
+        property,
+        value,
         user,
     } = command
     else {
         unreachable!("recommendation commands return before configuration writes")
     };
-    if lsp.profile.is_some() {
-        return profile::set(root, lsp);
-    }
     let path = if *user {
         home.filter(|path| !path.as_os_str().is_empty())
             .ok_or_else(|| {
@@ -276,27 +272,22 @@ pub(super) fn run(
     } else {
         root.join(WORKSPACE_CONFIGURATION_FILE)
     };
-    if let Some(disabled) = telemetry_disabled {
-        set(&path, *disabled)?;
-    } else {
-        let raw = read(&path).map_err(|source| write_failure(&path, source))?;
-        let rendered = lsp.edit(&path, &raw)?;
-        persist(&path, &rendered).map_err(|source| write_failure(&path, source))?;
-    }
+    let (keys, value) = property::resolve(&path, property, value, *user)?;
+    set(&path, &keys, value)?;
     Ok(ConfigOutcome::Written(path))
 }
 
-fn invalid(path: &Path, detail: &str) -> RiftError {
+pub(super) fn invalid(path: &Path, field: &str, detail: &str) -> RiftError {
     errors::core::configuration_invalid()
         .file(path.display().to_string())
-        .field("telemetry.disabled")
+        .field(field)
         .detail(detail)
         .error()
 }
 
-fn set(path: &Path, disabled: bool) -> Result<(), RiftError> {
+fn set(path: &Path, keys: &[String], value: Value) -> Result<(), RiftError> {
     let raw = read(path).map_err(|source| write_failure(path, source))?;
-    let rendered = edit(path, &raw, disabled)?;
+    let rendered = edit(path, &raw, keys, value)?;
     persist(path, &rendered).map_err(|source| write_failure(path, source))
 }
 
@@ -337,42 +328,58 @@ fn persist(path: &Path, rendered: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn edit(path: &Path, raw: &str, disabled: bool) -> Result<String, RiftError> {
+/// `raw` with the property at `keys` set to `value`, accepted as a whole configuration.
+fn edit(path: &Path, raw: &str, keys: &[String], value: Value) -> Result<String, RiftError> {
+    let property = keys.join(".");
     if raw.len() as u64 > CONFIGURATION_FILE_BYTES_MAX {
-        return Err(invalid(path, "configuration exceeds the file byte limit"));
-    }
-    let document = Document::parse(raw).map_err(|error| invalid(path, &error.to_string()))?;
-    if let Some(telemetry) = document.as_table().get("telemetry") {
-        let table = telemetry
-            .as_table_like()
-            .ok_or_else(|| invalid(path, "telemetry must be a table"))?;
-        if table
-            .get("disabled")
-            .is_some_and(|value| value.as_bool().is_none())
-        {
-            return Err(invalid(path, "telemetry.disabled must be a boolean"));
-        }
-    }
-    let rendered = editing::set(path, raw, &["telemetry", "disabled"], Value::from(disabled))?;
-    if rendered.len() as u64 > CONFIGURATION_FILE_BYTES_MAX {
-        return Err(invalid(path, "configuration exceeds the file byte limit"));
-    }
-    let accepted =
-        Document::parse(rendered.as_str()).map_err(|error| invalid(path, &error.to_string()))?;
-    if accepted
-        .as_table()
-        .get("telemetry")
-        .and_then(Item::as_table_like)
-        .and_then(|table| table.get("disabled"))
-        .and_then(Item::as_bool)
-        != Some(disabled)
-    {
         return Err(invalid(
             path,
-            "configuration edit did not set telemetry.disabled",
+            &property,
+            "configuration exceeds the file byte limit",
         ));
     }
+    let document =
+        Document::parse(raw).map_err(|error| invalid(path, &property, &error.to_string()))?;
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let rendered = match editing::lookup(&document, &keys) {
+        Some(item) if item.as_value().is_none() => replace_table(path, raw, &keys, value)?,
+        _ => editing::set(path, raw, &keys, value)?,
+    };
+    if rendered.len() as u64 > CONFIGURATION_FILE_BYTES_MAX {
+        return Err(invalid(
+            path,
+            &property,
+            "configuration exceeds the file byte limit",
+        ));
+    }
+    accept_configuration::<WorkspaceConfiguration>(
+        Some(&rendered),
+        &ConfigurationEnvironment::default(),
+    )?
+    .configuration()
+    .validate()
+    .map_err(|violation| rift_core::configuration_violation_error(&violation))?;
     Ok(rendered)
+}
+
+/// Replaces a whole `[table]` with `value`, so a table property is set in one step.
+fn replace_table(path: &Path, raw: &str, keys: &[&str], value: Value) -> Result<String, RiftError> {
+    let property = keys.join(".");
+    let mut document = raw
+        .parse::<DocumentMut>()
+        .map_err(|error| invalid(path, &property, &error.to_string()))?;
+    let (last, parents) = keys
+        .split_last()
+        .unwrap_or_else(|| unreachable!("properties carry at least one key"));
+    let mut table = document.as_table_mut() as &mut dyn toml_edit::TableLike;
+    for key in parents {
+        table = table
+            .get_mut(key)
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| invalid(path, &property, "configuration key must contain a table"))?;
+    }
+    table.insert(last, Item::Value(value));
+    Ok(document.to_string())
 }
 
 fn line_ending(raw: &str) -> &'static str {
@@ -386,41 +393,52 @@ fn line_ending(raw: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    fn disable(user: bool) -> ConfigCommand {
+        ConfigCommand::Set {
+            property: "telemetry.disabled".to_owned(),
+            value: "true".to_owned(),
+            user,
+        }
+    }
+
+    fn keys() -> Vec<String> {
+        vec!["telemetry".to_owned(), "disabled".to_owned()]
+    }
+
+    fn edit_disabled(raw: &str, disabled: bool) -> Result<String, RiftError> {
+        edit(Path::new("rift.toml"), raw, &keys(), Value::from(disabled))
+    }
+
+    /// The byte-preserving splice alone, before the whole configuration is accepted.
+    fn splice(raw: &str, disabled: bool) -> Result<String, RiftError> {
+        editing::set(
+            Path::new("rift.toml"),
+            raw,
+            &["telemetry", "disabled"],
+            Value::from(disabled),
+        )
+    }
+
+    fn set_disabled(path: &Path, disabled: bool) -> Result<(), RiftError> {
+        set(path, &keys(), Value::from(disabled))
+    }
+
     #[test]
     fn test_config_write_is_atomic_and_user_scope_requires_home()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("rift.toml");
         fs::write(&path, "# retained\n[source]\nrespect_gitignore = false\n")?;
-        run(
-            &ConfigCommand::Set {
-                telemetry_disabled: Some(true),
-                lsp: Box::default(),
-                user: false,
-            },
-            root.path(),
-            None,
-        )?;
+        run(&disable(false), root.path(), None)?;
         assert!(
             fs::read_to_string(&path)?
                 .starts_with("# retained\n[source]\nrespect_gitignore = false\n")
         );
         fs::write(&path, "[broken")?;
-        assert!(set(&path, true).is_err());
+        assert!(set_disabled(&path, true).is_err());
         assert_eq!(fs::read_to_string(&path)?, "[broken");
         for home in [None, Some(Path::new(""))] {
-            assert!(
-                run(
-                    &ConfigCommand::Set {
-                        telemetry_disabled: Some(true),
-                        lsp: Box::default(),
-                        user: true
-                    },
-                    root.path(),
-                    home
-                )
-                .is_err()
-            );
+            assert!(run(&disable(true), root.path(), home).is_err());
         }
         Ok(())
     }
@@ -430,18 +448,14 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let home = tempfile::tempdir()?;
-        let command = ConfigCommand::Set {
-            telemetry_disabled: Some(true),
-            lsp: Box::default(),
-            user: true,
-        };
+        let command = disable(true);
         let ConfigOutcome::Written(path) = run(&command, root.path(), Some(home.path()))? else {
             panic!("set must return the written path");
         };
         assert_eq!(path, home.path().join(".rift/config.toml"));
         assert_eq!(fs::read_dir(home.path().join(".rift"))?.count(), 1);
         assert!(!root.path().join("rift.toml").exists());
-        set(&path, false)?;
+        set_disabled(&path, false)?;
         assert!(fs::read_to_string(path)?.contains("disabled = false"));
         Ok(())
     }
@@ -455,7 +469,7 @@ mod tests {
         let path = root.path().join("rift.toml");
         fs::write(&target, "# unchanged\n")?;
         std::os::unix::fs::symlink(&target, &path)?;
-        assert!(set(&path, true).is_err());
+        assert!(set_disabled(&path, true).is_err());
         assert!(fs::symlink_metadata(&path)?.file_type().is_symlink());
         assert_eq!(fs::read_to_string(&target)?, "# unchanged\n");
         Ok(())
@@ -468,7 +482,7 @@ mod tests {
             "telemetry = { disabled = false } # choice\n[source]\nrespect_gitignore = false # keep\n",
             "telemetry.disabled = false # choice\n[source]\nrespect_gitignore = false # keep\n",
         ] {
-            let changed = edit(Path::new("rift.toml"), original, true).expect("valid config");
+            let changed = splice(original, true).expect("valid config");
             assert!(changed.contains("respect_gitignore = false # keep"));
             assert!(changed.contains("# choice"));
             assert!(changed.contains("disabled = true"));
@@ -481,7 +495,7 @@ mod tests {
             let original = format!(
                 "# keep{ending}[telemetry]{ending}disabled = false # choice{ending}[source]{ending}respect_gitignore = false"
             );
-            let changed = edit(Path::new("rift.toml"), &original, true).expect("accepted TOML");
+            let changed = splice(&original, true).expect("accepted TOML");
             assert_eq!(
                 changed,
                 original.replacen("disabled = false", "disabled = true", 1)
@@ -493,7 +507,7 @@ mod tests {
     fn test_config_edit_keeps_interleaved_dotted_keys_and_adds_missing_setting() {
         let original = "source.respect_gitignore = false\nserver.num_workers = 4\nsource.excludes = ['skip']\ntelemetry.disabled = false";
         assert_eq!(
-            edit(Path::new("rift.toml"), original, true).expect("accepted document"),
+            splice(original, true).expect("accepted document"),
             original.replacen("disabled = false", "disabled = true", 1)
         );
         for original in [
@@ -502,7 +516,7 @@ mod tests {
             "[telemetry.child]\nvalue = true\n",
             "telemetry.other = true\n",
         ] {
-            let changed = edit(Path::new("rift.toml"), original, true).expect("accepted table");
+            let changed = splice(original, true).expect("accepted table");
             let accepted = Document::parse(changed.as_str()).expect("valid rendered TOML");
             assert_eq!(
                 accepted
@@ -520,10 +534,14 @@ mod tests {
 
     #[test]
     fn test_config_edit_refuses_malformed_wrong_types_and_oversized_documents() {
-        for raw in ["[broken", "telemetry = 1", "[telemetry]\ndisabled = 'true'"] {
-            assert!(edit(Path::new("rift.toml"), raw, true).is_err());
+        for raw in [
+            "[broken",
+            "telemetry = 1",
+            "[source]\nrespect_gitignore = 'yes'",
+        ] {
+            assert!(edit_disabled(raw, true).is_err());
         }
-        assert!(edit(Path::new("rift.toml"), &"x".repeat(256 * 1024 + 1), true).is_err());
+        assert!(edit_disabled(&"x".repeat(256 * 1024 + 1), true).is_err());
     }
 
     #[test]
@@ -531,12 +549,12 @@ mod tests {
         for ending in ["\n", "\r\n"] {
             let header = format!("[telemetry] # retained{ending}");
             assert_eq!(
-                edit(Path::new("rift.toml"), &header, true).expect("accepted table"),
+                splice(&header, true).expect("accepted table"),
                 format!("{header}disabled = true{ending}")
             );
             let original = format!("# retained{ending}[source]{ending}respect_gitignore = false");
             assert_eq!(
-                edit(Path::new("rift.toml"), &original, true).expect("accepted document"),
+                splice(&original, true).expect("accepted document"),
                 format!("{original}{ending}[telemetry]{ending}disabled = true{ending}")
             );
         }
@@ -550,9 +568,9 @@ mod tests {
         let limit = usize::try_from(CONFIGURATION_FILE_BYTES_MAX)?;
         let original = format!("#{}", "x".repeat(limit - 1));
         fs::write(&path, &original)?;
-        assert!(set(&path, true).is_err());
+        assert!(set_disabled(&path, true).is_err());
         assert_eq!(fs::read_to_string(&path)?, original);
-        assert!(set(&path.join("config.toml"), true).is_err());
+        assert!(set_disabled(&path.join("config.toml"), true).is_err());
         assert_eq!(fs::read_to_string(&path)?, original);
         Ok(())
     }
@@ -576,7 +594,7 @@ mod tests {
                 };
                 let expected = original.replacen(target, &target.replace("false", "true"), 1);
                 assert_eq!(
-                    edit(Path::new("rift.toml"), &original, true).expect("accepted document"),
+                    splice(&original, true).expect("accepted document"),
                     expected
                 );
             }
@@ -606,12 +624,7 @@ mod tests {
         for (original, expected) in cases {
             for ending in ["\n", "\r\n"] {
                 assert_eq!(
-                    edit(
-                        Path::new("rift.toml"),
-                        &original.replace('\n', ending),
-                        true
-                    )
-                    .expect("accepted document"),
+                    splice(&original.replace('\n', ending), true).expect("accepted document"),
                     expected.replace('\n', ending)
                 );
             }
