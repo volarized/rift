@@ -71,12 +71,12 @@ pub use generated::{
     PackagePatternHit, PackagePatternPage, PackagePatternRequest, PackagePatternRequestInclude,
     PackageSearchHit, PackageSearchHitContributingField, PackageSearchRequest,
     PackageSearchRequestPhase, PackageSearchRequestTarget, Parameter,
-    PositionEncoding as PackageDeclarationRequestPositionEncoding, ProblemDetails,
-    PublicationFormat, QueryTerm, ReadBounds, ResolvedRequirement, SearchPackagesRequest,
-    SearchPackagesRequestQuery, SearchPackagesResponse, SearchTraversal, SearchUnavailable,
-    Signature, SignatureLink, SourceKind, SourceLocationKind, SourceUnitId, Stats, Symbol,
-    SymbolKind, SymbolOrigin, TextRange, TraversalDirection, TypeBinding, TypeBindingOrigin,
-    TypeBindingRole, TypeExpression, Warning, WarningCode,
+    PositionEncoding as PackageDeclarationRequestPositionEncoding, ProblemDetails, QueryTerm,
+    ReadBounds, ResolvedRequirement, SearchPackagesRequest, SearchPackagesRequestQuery,
+    SearchPackagesResponse, SearchTraversal, SearchUnavailable, Signature, SignatureLink,
+    SourceKind, SourceLocationKind, SourceUnitId, Stats, Symbol, SymbolKind, SymbolOrigin,
+    TextRange, TraversalDirection, TypeBinding, TypeBindingOrigin, TypeBindingRole, TypeExpression,
+    Warning, WarningCode,
 };
 pub mod domain;
 pub use domain::{PackagePatternMatch, PackageSearchCandidate};
@@ -1216,14 +1216,6 @@ fn capabilities_bounds_valid(value: &ContextBounds) -> bool {
 }
 
 fn validate_capabilities(value: &ContextBounds) -> Result<(), RiftError> {
-    if value.publication_format != PublicationFormat::RiftPackageIndexV2 {
-        return Err(failure::response_invalid(
-            "validate_capabilities",
-            "publication_format",
-            "field failed validation",
-            None,
-        ));
-    }
     if value.supported_package_managers.is_empty()
         || value.supported_package_managers.len() > 3
         || value
@@ -1974,7 +1966,6 @@ fn validate_search_page_metadata(
         PackageSearchRequestTarget::Documentation | PackageSearchRequestTarget::All
     );
     PageMetadata {
-        publication_format: &page.publication_format,
         analyzer_revision: &page.analyzer_revision,
         corpus_revision: &page.corpus_revision,
         documentation_revision: page.documentation_revision.as_deref(),
@@ -2239,7 +2230,6 @@ fn validate_documentation_bytes(bytes: usize) -> Result<(), RiftError> {
 }
 
 struct PageMetadata<'a> {
-    publication_format: &'a PublicationFormat,
     analyzer_revision: &'a str,
     corpus_revision: &'a str,
     documentation_revision: Option<&'a str>,
@@ -2252,14 +2242,6 @@ impl PageMetadata<'_> {
         capabilities: &ContextBounds,
         documentation_required: bool,
     ) -> Result<(), RiftError> {
-        if self.publication_format != &capabilities.publication_format {
-            return Err(failure::response_invalid(
-                "validate",
-                "publication_format",
-                "field failed validation",
-                None,
-            ));
-        }
         if !within_characters(self.analyzer_revision, LABEL_CHARS_MAX)
             || self.corpus_revision != capabilities.corpus_revision
         {

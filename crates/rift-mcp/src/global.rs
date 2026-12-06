@@ -1623,7 +1623,6 @@ fn failure_class_label(class: GlobalFailureClass) -> &'static str {
         GlobalFailureClass::NonSuccessResponse => "non_success_response",
         GlobalFailureClass::InvalidResponse => "invalid_response",
         GlobalFailureClass::ResponseTruncated => "response_truncated",
-        GlobalFailureClass::PublicationFormat => "publication_format",
         GlobalFailureClass::CorpusRevision => "corpus_revision",
         GlobalFailureClass::RequiredFieldSet => "required_field_set",
     }
@@ -1773,10 +1772,6 @@ fn failure_state(error: &RiftError) -> RouteState {
             (FailureKind::Response, GlobalFailureClass::ResponseTruncated)
         }
         "rift.client.response_invalid" => match client_field(error, "field") {
-            Some("publication_format") => (
-                FailureKind::Publication,
-                GlobalFailureClass::PublicationFormat,
-            ),
             Some("corpus_revision" | "revision") => {
                 (FailureKind::Publication, GlobalFailureClass::CorpusRevision)
             }
@@ -1825,7 +1820,6 @@ mod tests {
             "supported_package_managers": ["cargo", "npm"],
             "edge_features": [],
             "supported_features": ["context", "search", "symbols"],
-            "publication_format": "rift-package-index-v2",
             "analyzer_revision": "analyzer-v1",
             "corpus_revision": "corpus-v1",
             "required_search_fields": ["name", "qualified_name", "documentation", "signature"],
@@ -1859,14 +1853,14 @@ mod tests {
             failure_state(
                 &errors::client::response_invalid()
                     .operation("global read")
-                    .field("publication_format")
+                    .field("corpus_revision")
                     .violation("field failed validation")
                     .status(200u16)
                     .error()
             ),
             super::RouteState::Unavailable {
                 kind: FailureKind::Publication,
-                class: GlobalFailureClass::PublicationFormat,
+                class: GlobalFailureClass::CorpusRevision,
             }
         );
         assert_eq!(

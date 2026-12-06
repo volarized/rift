@@ -1634,9 +1634,9 @@ only when a named file re-exports it.
 In a paired module the stub defines the public set, and a stub declaration with no implementation
 answers from the stub alone.
 
-Two publications are comparable by their own fields. A stored publication carries no format
-number: one that does not decode into the current shape, or whose `analyzer_revision` differs from
-the current analyzer, is analyzed again.
+Two publications are comparable by their own fields. A stored publication that does not decode
+into the current shape, or whose `analyzer_revision` differs from the current analyzer, is
+analyzed again.
 `analyzer_revision` is the digest of the analyzer manifest, which names each shipped grammar's
 version and checksum and the content digest of every source file that decides what a
 publication holds: all Rust source in `rift-core`, `rift-analysis`, `rift-index`, `rift-provider`,

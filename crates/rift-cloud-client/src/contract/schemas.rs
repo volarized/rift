@@ -31,16 +31,8 @@ pub(super) fn schemas() -> Map<String, Value> {
     clippy::too_many_lines,
     reason = "the schemas list the wire fields and bounds"
 )]
-fn publication() -> [(&'static str, Value); 4] {
+fn publication() -> [(&'static str, Value); 3] {
     [
-        (
-            "PublicationFormat",
-            json!({
-                "description": "Publication format used by the package index.",
-                "type": "string",
-                "enum": ["rift-package-index-v2", "unknown"],
-            }),
-        ),
         (
             "Warning",
             json!({
@@ -205,7 +197,6 @@ fn publication() -> [(&'static str, Value); 4] {
                         "minItems": 1,
                         "maxItems": 32,
                     },
-                    "publication_format": { "$ref": "#/components/schemas/PublicationFormat" },
                     "analyzer_revision": {
                         "description": "Analyzer revision used to produce declarations.",
                         "type": "string",
@@ -248,7 +239,6 @@ fn publication() -> [(&'static str, Value); 4] {
                 "required": [
                     "supported_package_managers",
                     "supported_features",
-                    "publication_format",
                     "analyzer_revision",
                     "corpus_revision",
                     "required_search_fields",
@@ -597,7 +587,6 @@ fn search() -> [(&'static str, Value); 8] {
                         "type": "array",
                         "maxItems": 32,
                     },
-                    "publication_format": { "$ref": "#/components/schemas/PublicationFormat" },
                     "analyzer_revision": {
                         "description": "Analyzer revision used for this page.",
                         "type": "string",
@@ -629,7 +618,6 @@ fn search() -> [(&'static str, Value); 8] {
                 "required": [
                     "items",
                     "warnings",
-                    "publication_format",
                     "analyzer_revision",
                     "corpus_revision",
                     "view",
@@ -842,7 +830,6 @@ fn patterns() -> [(&'static str, Value); 4] {
                         "type": "array",
                         "maxItems": 32,
                     },
-                    "publication_format": { "$ref": "#/components/schemas/PublicationFormat" },
                     "analyzer_revision": {
                         "description": "Analyzer revision used for this page.",
                         "type": "string",
@@ -877,7 +864,6 @@ fn patterns() -> [(&'static str, Value); 4] {
                     "pattern",
                     "items",
                     "warnings",
-                    "publication_format",
                     "analyzer_revision",
                     "corpus_revision",
                     "view",

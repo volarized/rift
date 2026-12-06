@@ -3057,8 +3057,6 @@ pub enum GlobalFailureClass {
     InvalidResponse,
     /// The response exceeded its byte or item bound.
     ResponseTruncated,
-    /// The publication format was not supported.
-    PublicationFormat,
     /// The response named an unsupported corpus revision.
     CorpusRevision,
     /// The response omitted a required field set.
@@ -3075,7 +3073,6 @@ impl core::fmt::Display for GlobalFailureClass {
             Self::NonSuccessResponse => write!(f, "non_success_response"),
             Self::InvalidResponse => write!(f, "invalid_response"),
             Self::ResponseTruncated => write!(f, "response_truncated"),
-            Self::PublicationFormat => write!(f, "publication_format"),
             Self::CorpusRevision => write!(f, "corpus_revision"),
             Self::RequiredFieldSet => write!(f, "required_field_set"),
         }
@@ -3096,7 +3093,6 @@ impl<'de> serde::Deserialize<'de> for GlobalFailureClass {
             "non_success_response" => Ok(GlobalFailureClass::NonSuccessResponse),
             "invalid_response" => Ok(GlobalFailureClass::InvalidResponse),
             "response_truncated" => Ok(GlobalFailureClass::ResponseTruncated),
-            "publication_format" => Ok(GlobalFailureClass::PublicationFormat),
             "corpus_revision" => Ok(GlobalFailureClass::CorpusRevision),
             "required_field_set" => Ok(GlobalFailureClass::RequiredFieldSet),
             _ => {
@@ -3112,7 +3108,6 @@ impl<'de> serde::Deserialize<'de> for GlobalFailureClass {
                             "non_success_response",
                             "invalid_response",
                             "response_truncated",
-                            "publication_format",
                             "corpus_revision",
                             "required_field_set",
                         ],
@@ -4074,34 +4069,6 @@ impl SearchUnavailable {
         })
     }
 }
-/// Publication format used by the package index.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum PublicationFormat {
-    #[default]
-    RiftPackageIndexV2,
-    Unknown,
-}
-impl core::fmt::Display for PublicationFormat {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::RiftPackageIndexV2 => write!(f, "rift-package-index-v2"),
-            Self::Unknown => write!(f, "unknown"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for PublicationFormat {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "rift-package-index-v2" => Ok(PublicationFormat::RiftPackageIndexV2),
-            "unknown" => Ok(PublicationFormat::Unknown),
-            _ => Ok(PublicationFormat::Unknown),
-        }
-    }
-}
 /// One condition the caller must account for.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 pub struct Warning {
@@ -4142,8 +4109,6 @@ pub struct ContextBounds {
     pub supported_package_managers: Vec<String>,
     /// Supported API features.
     pub supported_features: Vec<String>,
-    /// Publication format used by the package index.
-    pub publication_format: PublicationFormat,
     /// Analyzer revision used to produce declarations.
     pub analyzer_revision: String,
     /// Corpus revision used to answer reads.
@@ -4397,8 +4362,6 @@ pub struct PackageSearchPage {
     pub items: Vec<PackageSearchItem>,
     /// Warnings attached to this page.
     pub warnings: Vec<Warning>,
-    /// Publication format used by the package index.
-    pub publication_format: PublicationFormat,
     /// Analyzer revision used for this page.
     pub analyzer_revision: String,
     /// Corpus revision used for this page.
@@ -4541,8 +4504,6 @@ pub struct PackagePatternPage {
     pub items: Vec<PackagePatternHit>,
     /// Warnings attached to this page.
     pub warnings: Vec<Warning>,
-    /// Publication format used by the package index.
-    pub publication_format: PublicationFormat,
     /// Analyzer revision used for this page.
     pub analyzer_revision: String,
     /// Corpus revision used for this page.
