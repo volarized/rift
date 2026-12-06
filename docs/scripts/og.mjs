@@ -39,14 +39,10 @@ const VOID = "#08080A";
 const INK = "#C9C9C4";
 
 /**
- * The mark's plate and strings: the theme's --primary and
- * --primary-foreground, the same pair as the favicon (scripts/logo.mjs).
+ * The mark's strings: the dark theme's --primary-text, the same crimson as the
+ * favicon's strings (scripts/logo.mjs).
  */
-const PLATE = "#BD2418";
-const PLATE_INK = "#FFFFFF";
-
-/** Plate margin around the mark, as a share of the triangle's side, as in the favicon. */
-const PLATE_MARGIN = 40 / 576;
+const MARK_INK = "#F04F38";
 
 /** Strings per side of the mark, matching the <Logo> default. */
 const STITCHES = 26;
@@ -75,11 +71,11 @@ function findChrome() {
  * The mark, as a standalone <svg> string. Same construction as
  * src/components/logo.tsx: an inverted equilateral triangle whose sides are
  * subdivided, every division point joined to its mirror on the next side, so
- * the straight strings envelope a parabola. Printed on a square crimson
- * plate, with the triangle centred.
+ * the straight strings envelope a parabola.
  */
 function mark({ stitches = STITCHES, strokeWidth = 0.25, stringOpacity = 0.62 } = {}) {
   const VIEW_W = 100;
+  const PAD = 2;
   const edgeWidth = strokeWidth * 1.7;
 
   const vertices = [0, 1, 2].map((k) => {
@@ -113,16 +109,11 @@ function mark({ stitches = STITCHES, strokeWidth = 0.25, stringOpacity = 0.62 } 
     }
   }
 
-  const side = round(VIEW_W * (1 + PLATE_MARGIN * 2));
-  const left = round(-VIEW_W * PLATE_MARGIN);
-  const top = round(-(side - viewH) / 2);
-
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" ` +
-    `viewBox="${left} ${top} ${side} ${side}" ` +
+    `viewBox="${-PAD} ${-PAD} ${VIEW_W + PAD * 2} ${round(viewH + PAD * 2)}" ` +
     `role="img" aria-label="rift">` +
-    `<rect x="${left}" y="${top}" width="${side}" height="${side}" fill="${PLATE}"/>` +
-    `<g fill="none" stroke="${PLATE_INK}" stroke-linecap="round">${lines.join("")}</g>` +
+    `<g fill="none" stroke="${MARK_INK}" stroke-linecap="round">${lines.join("")}</g>` +
     `</svg>`
   );
 }

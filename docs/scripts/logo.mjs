@@ -25,14 +25,13 @@ const SIDE = 576;
 const MARGIN = 40;
 
 /**
- * Ink, and the plate it is printed on: the theme's --primary-foreground on
- * --primary (src/app/global.css), the pair a primary button wears. A crimson
- * plate keeps the tab icon legible on light and dark browser chrome alike,
- * where crimson strings alone fade on one of the two. Set BACKGROUND to null
- * for none.
+ * Ink, and the plate it is printed on: crimson strings on a dark plate. The
+ * ink is the dark theme's --primary-text (src/app/global.css), because
+ * --primary (#BD2418) fades into the plate at 16px. The plate keeps the icon
+ * the same on light and dark browser chrome. Set BACKGROUND to null for none.
  */
-const INK = "#FFFFFF";
-const BACKGROUND = "#BD2418";
+const INK = "#F04F38";
+const BACKGROUND = "#09090B";
 const OPACITY = 1;
 
 /**
