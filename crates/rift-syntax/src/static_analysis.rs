@@ -1094,6 +1094,12 @@ impl StaticFacts {
             .map(|&(_, value)| value)
     }
 
+    /// Names of class fields declared without a value, in source order.
+    #[must_use]
+    pub fn valueless_fields(&self) -> &[ByteRange] {
+        &self.0.valueless_fields
+    }
+
     /// Whether `name` names a class field declared without a value.
     #[must_use]
     pub fn valueless_field(&self, name: ByteRange) -> bool {
@@ -2622,5 +2628,29 @@ mod javascript_member_tests {
         let mut oversized = parts(receiver, None);
         oversized.members.push(oversized.members[0]);
         assert!(StaticFacts::from_parts(source, limits, oversized).is_err());
+    }
+
+    #[test]
+    fn test_valueless_fields_read_back_after_restore() {
+        let source = "class Box { store; label; }";
+        let name = |text: &str| {
+            let start = source.find(text).expect("field name");
+            ByteRange {
+                start: u64::try_from(start).expect("start"),
+                end: u64::try_from(start + text.len()).expect("end"),
+            }
+        };
+        let fields = vec![name("store"), name("label")];
+        let restored = StaticFacts::from_parts(
+            source,
+            SyntaxLimits::default(),
+            StaticFactsParts {
+                valueless_fields: fields.clone(),
+                ..StaticFactsParts::default()
+            },
+        )
+        .expect("valueless fields");
+        assert_eq!(restored.valueless_fields(), fields);
+        assert!(restored.valueless_field(fields[1]));
     }
 }
