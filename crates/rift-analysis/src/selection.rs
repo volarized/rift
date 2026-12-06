@@ -10,7 +10,6 @@
 //! Its patterns match through [`PathMatcher`], the matcher the workspace's own `[source]`
 //! table uses, so a pattern selects the same paths in a package as in a workspace.
 
-mod context7;
 mod documentation;
 
 use std::path::Path;
@@ -23,7 +22,6 @@ use crate::analyzer::PackageLanguage;
 use crate::glob::PathMatcher;
 use rift_error::RiftError;
 
-pub use context7::{CONTEXT7_FILE, Context7};
 pub use documentation::{
     DOCUMENTATION_EXCLUDED_FILES, DOCUMENTATION_EXCLUDED_FOLDERS, DocumentationSelection,
     documentation_format,

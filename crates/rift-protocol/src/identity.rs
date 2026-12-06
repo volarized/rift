@@ -13,7 +13,7 @@ mod registry;
 
 pub use origin::ReleaseOrigin;
 pub use path::SymbolPath;
-pub use registry::{Registry, RegistryFilter, SEARCH_REGISTRIES_MAX};
+pub use registry::{KnownRegistry, Registry, RegistryFilter, SEARCH_REGISTRIES_MAX};
 
 /// Maximum encoded size of a symbol FQDN in bytes.
 pub const SYMBOL_FQDN_BYTES_MAX: usize = 8_192;
@@ -470,12 +470,7 @@ impl SymbolNamespace {
     /// Returns the registry selected when a manifest names no registry for this manager.
     #[must_use]
     pub fn default_registry(manager: &str) -> Option<&'static str> {
-        match manager {
-            "cargo" => Some("crates.io"),
-            "npm" => Some("npmjs.org"),
-            "pypi" => Some("pypi.org"),
-            _ => None,
-        }
+        KnownRegistry::default_for(manager).map(KnownRegistry::as_str)
     }
 
     /// Builds the defining namespace of one package in a registry.

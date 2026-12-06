@@ -701,3 +701,234 @@ fn tool_listing_matches_the_exported_document_and_stays_sorted() -> TestResult {
     );
     Ok(())
 }
+
+/// Resolves a local `$ref` against `root`, or returns `schema` itself.
+fn dereference<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
+    match schema["$ref"].as_str() {
+        Some(reference) => reference
+            .trim_start_matches('#')
+            .split('/')
+            .skip(1)
+            .fold(root, |node, segment| &node[segment]),
+        None => schema,
+    }
+}
+
+/// Every `include` or `exclude` list property under `schema`, with its parent's `required`.
+fn selection_lists<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    path: &str,
+    seen: &mut Vec<String>,
+    found: &mut Vec<(String, &'a Value, bool)>,
+) {
+    if let Some(reference) = schema["$ref"].as_str() {
+        if seen.iter().any(|visited| visited == reference) {
+            return;
+        }
+        seen.push(reference.to_owned());
+    }
+    let schema = dereference(schema, root);
+    let required = schema["required"].as_array();
+    if let Some(properties) = schema["properties"].as_object() {
+        for (name, property) in properties {
+            let path = format!("{path}.{name}");
+            if matches!(name.as_str(), "include" | "exclude") {
+                let optional =
+                    !required.is_some_and(|names| names.iter().any(|entry| entry == name));
+                found.push((path.clone(), property, optional));
+            }
+            selection_lists(property, root, &path, seen, found);
+        }
+    }
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        for variant in schema[keyword].as_array().into_iter().flatten() {
+            selection_lists(variant, root, path, seen, found);
+        }
+    }
+    if schema.get("items").is_some() {
+        selection_lists(&schema["items"], root, &format!("{path}[]"), seen, found);
+    }
+}
+
+/// The problems of one `include` or `exclude` list schema; none for an object of flags or a
+/// path-glob list, whose items are free strings by nature.
+fn selection_list_problems(property: &Value, root: &Value, optional: bool) -> Vec<&'static str> {
+    let property = dereference(property, root);
+    let variants: Vec<&Value> = match property["anyOf"].as_array() {
+        Some(variants) => variants.iter().map(|v| dereference(v, root)).collect(),
+        None => vec![property],
+    };
+    let Some(array) = variants.iter().find(|variant| variant["type"] == "array") else {
+        return Vec::new();
+    };
+    if array["items"]["$ref"]
+        .as_str()
+        .is_some_and(|reference| reference.ends_with("/PathPattern"))
+    {
+        return Vec::new();
+    }
+    let mut problems = Vec::new();
+    let items = dereference(&array["items"], root);
+    if items["enum"].as_array().is_none_or(Vec::is_empty) {
+        problems.push("items carry no enum");
+    }
+    if optional && !variants.iter().any(|variant| variant["type"] == "null") {
+        problems.push("optional list is not anyOf [array, null]");
+    }
+    problems
+}
+
+/// Every `registry` property of `schema` and the schema it resolves to, named by path.
+fn registry_properties<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    path: &str,
+    seen: &mut Vec<String>,
+    found: &mut Vec<(String, &'a Value)>,
+) {
+    if let Some(reference) = schema["$ref"].as_str() {
+        if seen.iter().any(|visited| visited == reference) {
+            return;
+        }
+        seen.push(reference.to_owned());
+    }
+    let schema = dereference(schema, root);
+    if let Some(properties) = schema["properties"].as_object() {
+        for (name, property) in properties {
+            let path = format!("{path}.{name}");
+            if name == "registry" {
+                found.push((path.clone(), property));
+            }
+            registry_properties(property, root, &path, seen, found);
+        }
+    }
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        for variant in schema[keyword].as_array().into_iter().flatten() {
+            registry_properties(variant, root, path, seen, found);
+        }
+    }
+    if schema.get("items").is_some() {
+        registry_properties(&schema["items"], root, &format!("{path}[]"), seen, found);
+    }
+}
+
+/// Every string a `registry` schema admits is one of an `enum`: no MCP tool accepts a free
+/// registry endpoint.
+#[test]
+fn every_mcp_registry_parameter_is_an_enum() {
+    fn free_strings(schema: &Value, root: &Value) -> bool {
+        let schema = dereference(schema, root);
+        let branches: Vec<&Value> = ["anyOf", "oneOf"]
+            .iter()
+            .flat_map(|keyword| schema[*keyword].as_array().into_iter().flatten())
+            .collect();
+        if !branches.is_empty() {
+            return branches.iter().any(|branch| free_strings(branch, root));
+        }
+        if schema.get("items").is_some() && free_strings(&schema["items"], root) {
+            return true;
+        }
+        let string = schema["type"] == "string"
+            || schema["type"]
+                .as_array()
+                .is_some_and(|kinds| kinds.contains(&Value::from("string")));
+        string && schema.get("enum").is_none() && schema.get("const").is_none()
+    }
+
+    let mut free = Vec::new();
+    for tool in rift_mcp::schema::tool_listing() {
+        let schema = Value::Object(tool.input_schema.as_ref().clone());
+        let mut found = Vec::new();
+        registry_properties(&schema, &schema, &tool.name, &mut Vec::new(), &mut found);
+        free.extend(
+            found
+                .into_iter()
+                .filter(|(_, property)| free_strings(property, &schema))
+                .map(|(path, _)| path),
+        );
+    }
+    assert!(
+        free.is_empty(),
+        "MCP registry parameters accept free strings: {free:#?}"
+    );
+}
+
+/// Every `include` and `exclude` list on an MCP tool input or a global API request body names
+/// its allowed values as an `enum`, and an optional one admits `null`.
+#[test]
+fn every_include_and_exclude_list_is_a_typed_enum() {
+    let mut problems = Vec::new();
+    for tool in rift_mcp::schema::tool_listing() {
+        let schema = Value::Object(tool.input_schema.as_ref().clone());
+        let mut found = Vec::new();
+        selection_lists(&schema, &schema, &tool.name, &mut Vec::new(), &mut found);
+        for (path, property, optional) in found {
+            for problem in selection_list_problems(property, &schema, optional) {
+                problems.push(format!("MCP {path}: {problem}"));
+            }
+        }
+    }
+    let contract = rift_cloud_client::contract::document();
+    for (route, operations) in contract["paths"].as_object().into_iter().flatten() {
+        for operation in operations
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(_, op)| op)
+        {
+            let body = &operation["requestBody"]["content"]["application/json"]["schema"];
+            let mut found = Vec::new();
+            selection_lists(body, &contract, route, &mut Vec::new(), &mut found);
+            for (path, property, optional) in found {
+                for problem in selection_list_problems(property, &contract, optional) {
+                    problems.push(format!("REST {path}: {problem}"));
+                }
+            }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "untyped selection lists: {problems:#?}"
+    );
+}
+
+/// Package selectors advertise exactly the supported registry endpoints and admit null.
+#[test]
+fn symbols_and_edges_registry_is_a_known_enum() {
+    for tool in rift_mcp::schema::tool_listing()
+        .into_iter()
+        .filter(|tool| matches!(tool.name.as_ref(), "symbols" | "edges"))
+    {
+        let schema = Value::Object(tool.input_schema.as_ref().clone());
+        let registry = dereference(&schema["properties"]["registry"], &schema);
+        let variants = registry["anyOf"]
+            .as_array()
+            .expect("optional registry variants");
+        assert!(variants.iter().any(|variant| variant["type"] == "null"));
+        let endpoint = variants
+            .iter()
+            .map(|variant| dereference(variant, &schema))
+            .find(|variant| variant["type"] == "string")
+            .expect("registry string");
+        assert_eq!(
+            endpoint["enum"],
+            serde_json::json!(["crates.io", "npmjs.org", "pypi.org"]),
+            "{} registry",
+            tool.name
+        );
+    }
+}
+
+#[test]
+fn symbols_and_edges_refuse_unknown_registry_on_deserialization() {
+    let request = serde_json::json!({
+        "fqdn": "rift://symbol/npm/example/~/typescript/example#parse",
+        "registry": "registry.example/team"
+    });
+    assert!(
+        serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsParams>(request.clone())
+            .is_err()
+    );
+    assert!(serde_json::from_value::<rift_protocol::mcp_edges::EdgesParams>(request).is_err());
+}

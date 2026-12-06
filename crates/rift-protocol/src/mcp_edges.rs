@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{Registry, ReleaseOrigin, SymbolFqdn};
+use crate::identity::{KnownRegistry, Registry, ReleaseOrigin, SymbolFqdn};
 use crate::read::{ExactKind, ReadWarning, TraversalDirection};
 use crate::revision::Revision;
 use crate::symbol_read::{SYMBOL_FQDNS_MAX, SymbolFqdns, SymbolUnavailableReason};
@@ -25,7 +25,7 @@ pub struct EdgesParams {
     pub fqdn: SymbolFqdns,
     /// Selects the defining registry of a package symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registry: Option<Registry>,
+    pub registry: Option<KnownRegistry>,
     /// Selects a commit, release, or served tree. Omitted reads the current tree or the package
     /// version pinned by the workspace, when one is pinned. A moved tree revision is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,6 +178,7 @@ impl EdgesResult {
     /// in deterministic order and each edge once.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &EdgesParams) -> bool {
+        let registry = request.registry.map(Registry::from);
         self.symbols.len() == request.fqdn.as_slice().len()
             && self.symbols.iter().zip(&request.fqdn).all(|(entry, fqdn)| {
                 let edges = entry.edges();
@@ -187,11 +188,7 @@ impl EdgesResult {
                 let package = fqdn.namespace().is_package();
                 let selected = match entry {
                     SymbolEdges::Found { origin, .. } | SymbolEdges::Missing { origin, .. } => {
-                        ReleaseOrigin::valid_selection(
-                            package,
-                            origin.as_ref(),
-                            request.registry.as_ref(),
-                        )
+                        ReleaseOrigin::valid_selection(package, origin.as_ref(), registry.as_ref())
                     }
                     SymbolEdges::Unavailable { .. } => package || request.registry.is_none(),
                 };

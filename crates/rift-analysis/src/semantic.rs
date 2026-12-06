@@ -651,7 +651,9 @@ impl WorkspaceSemantics {
     /// identity because the language assigns none there, not because analysis failed.
     ///
     /// A Rust binary, example, integration test, benchmark, or build script, and the
-    /// modules it declares, sits outside every library namespace.
+    /// modules it declares, sits outside every library namespace. Files no Cargo target
+    /// reaches also sit outside every library namespace when the library traversal
+    /// rules out hidden module sources.
     #[must_use]
     pub fn outside_modules(&self, unit: &rift_core::SourceUnitId) -> bool {
         self.outside_modules.contains(unit)

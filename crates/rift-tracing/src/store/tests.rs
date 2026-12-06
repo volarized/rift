@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::{LogStore, METRICS_SCHEMA_VERSION, StoreClose, WalCheckpoint};
+use super::{LogStore, StoreClose, WalCheckpoint};
 use crate::{
     LOG_BATCH_RECORDS_MAX, LOG_MESSAGE_BYTES_MAX, LOG_PAGE_RECORDS_MAX, LogQuery, LogReader,
     LogReads, LogRecord, SeriesValue,
@@ -99,12 +99,6 @@ async fn closed(store: &LogStore) -> Result<WalCheckpoint, Box<dyn std::error::E
         StoreClose::Closed(checkpoint) => Ok(checkpoint),
         timeout @ StoreClose::Timeout { .. } => Err(format!("the close ended: {timeout:?}").into()),
     }
-}
-
-/// The schema version the file at `path` carries, read on a connection of the test's own.
-fn user_version(path: &Path) -> Result<i64, Box<dyn std::error::Error>> {
-    let connection = rusqlite::Connection::open(path)?;
-    Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
 /// The write-ahead log file beside the metrics database at `path`.
@@ -485,11 +479,24 @@ async fn a_reopened_store_keeps_its_records() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_new_file_carries_the_schema_version() -> TestResult {
+async fn a_file_with_stale_tables_is_recreated_and_accepts_writes() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let store = store(&directory).await?;
+    let path = metrics_path(&directory);
+    {
+        let connection = rusqlite::Connection::open(&path)?;
+        connection.execute_batch(
+            "CREATE TABLE log_records(id INTEGER PRIMARY KEY, note TEXT);
+             INSERT INTO log_records(note) VALUES ('discarded');",
+        )?;
+    }
 
-    assert_eq!(user_version(store.path())?, METRICS_SCHEMA_VERSION);
+    let store = LogStore::open(&path, None).await?;
+    let reads = reads(&store)?;
+    assert_eq!(reads.count()?, 0, "recreation discards the stale rows");
+    store.append([record("fresh")], KEEP_EVERY).await?;
+    let records = reads.recent(&LogQuery::newest(10))?;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].record().message(), "fresh");
     Ok(())
 }
 
@@ -543,43 +550,24 @@ fn a_crlf_checkout_of_the_schema_fixture_reads_as_written() {
     assert!(!fixture_text(&crlf).contains('\r'));
 }
 
-#[tokio::test]
-async fn a_file_of_another_version_is_refused_by_a_reader_and_recreated_by_the_writer() -> TestResult
-{
+#[test]
+fn a_reader_reports_missing_record_columns_when_queried() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = metrics_path(&directory);
     {
         let connection = rusqlite::Connection::open(&path)?;
-        connection.execute_batch(
-            "CREATE TABLE log_records(id INTEGER PRIMARY KEY, note TEXT);
-             INSERT INTO log_records(note) VALUES ('kept by an older schema');
-             PRAGMA user_version = 7;",
-        )?;
+        connection.execute_batch("CREATE TABLE log_records(id INTEGER PRIMARY KEY, note TEXT)")?;
     }
 
-    let refusal = LogReader::new(&path)
-        .connect()
-        .expect_err("a reader refuses a schema it does not read");
+    let reads = LogReader::new(&path).connect()?;
+    let refusal = reads
+        .recent(&LogQuery::newest(10))
+        .expect_err("a table without the record columns cannot be read");
     assert_eq!(
         refusal.slug(),
         rift_error::errors::tracing::log_store_failed::SLUG
     );
-    let rendered = refusal.to_string();
-    assert!(
-        rendered.contains("version 7")
-            && rendered.contains(&format!("version {METRICS_SCHEMA_VERSION}")),
-        "{rendered}"
-    );
-
-    let store = LogStore::open(&path, None).await?;
-    assert_eq!(user_version(&path)?, METRICS_SCHEMA_VERSION);
-    let reads = reads(&store)?;
-    assert_eq!(reads.count()?, 0, "recreation discards the older rows");
-    store.append([record("fresh")], KEEP_EVERY).await?;
-    assert_eq!(
-        reads.recent(&LogQuery::newest(10))?[0].record().message(),
-        "fresh"
-    );
+    assert!(refusal.to_string().contains("no such column"), "{refusal}");
     Ok(())
 }
 
@@ -603,7 +591,7 @@ fn a_reader_on_an_absent_path_creates_no_file() {
 fn a_reader_on_a_file_without_a_schema_answers_no_records() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = metrics_path(&directory);
-    assert_eq!(user_version(&path)?, 0);
+    rusqlite::Connection::open(&path)?;
 
     let reads = LogReader::new(&path).connect()?;
 

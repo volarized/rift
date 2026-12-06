@@ -1243,8 +1243,8 @@ fn test_variants_of_a_public_enum_are_public() {
 
 /// Global ingestion reads a registry archive, selects its files, and analyzes them; the same
 /// path runs here over a small package: tests leave through the `[source] exclude` patterns
-/// the caller passes, build output never reaches the analysis, the package's
-/// `context7.json` narrows its documentation, and the stub joins its module.
+/// the caller passes, build output never reaches the analysis, documentation follows the
+/// built-in rules, and the stub joins its module.
 #[cfg(feature = "archive")]
 #[test]
 fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
@@ -1257,12 +1257,12 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
 
     use crate::archive::{ArchiveDigest, ArchiveFormat, ArchiveLimits, read_archive};
     use crate::{
-        CONTEXT7_FILE, Context7, DocumentationSelection, ExactPackageInput, ExactPackageLimits,
-        PackageAnalyzer, PackageFileSelection, PackageImportRoot, PackageImportRootOrigin,
-        PackageLanguage, PackageSource,
+        DocumentationSelection, ExactPackageInput, ExactPackageLimits, PackageAnalyzer,
+        PackageFileSelection, PackageImportRoot, PackageImportRootOrigin, PackageLanguage,
+        PackageSource,
     };
 
-    let entries: [(&str, &str); 10] = [
+    let entries: [(&str, &str); 9] = [
         (
             "beacon-1.0.0/beacon/__init__.pyi",
             "def start(port: int) -> None: ...\n",
@@ -1285,10 +1285,6 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
         (
             "beacon-1.0.0/docs/internal/notes.md",
             "# Notes\n\nInternal.\n",
-        ),
-        (
-            "beacon-1.0.0/context7.json",
-            r#"{"projectTitle": "Beacon", "excludeFolders": ["docs/internal"]}"#,
         ),
         (
             "beacon-1.0.0/pyproject.toml",
@@ -1319,14 +1315,7 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
     )
     .expect("a verified archive");
 
-    let context7 = files
-        .files()
-        .iter()
-        .find(|(path, _)| path.as_str() == CONTEXT7_FILE)
-        .map(|(_, bytes)| Context7::parse(bytes).expect("a valid context7.json"))
-        .expect("the package ships a context7.json");
     let documentation = DocumentationSelection::new(&DocumentationConfiguration::default())
-        .and_then(|selection| selection.narrowed_by(&context7))
         .expect("the documentation selection compiles");
     let selection = PackageFileSelection::new(
         PackageLanguage::Python,
@@ -1343,6 +1332,7 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
             "beacon/__init__.py",
             "beacon/__init__.pyi",
             "docs/guide.md",
+            "docs/internal/notes.md",
         ]
     );
 
@@ -1446,5 +1436,9 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
             .any(|unit| unit.ends_with("/docs/guide.md"))
     );
     assert!(!documented.iter().any(|unit| unit.contains("CHANGELOG")));
-    assert!(!documented.iter().any(|unit| unit.contains("internal")));
+    assert!(
+        documented
+            .iter()
+            .any(|unit| unit.ends_with("/docs/internal/notes.md"))
+    );
 }

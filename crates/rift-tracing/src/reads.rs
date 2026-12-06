@@ -13,10 +13,10 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, Row, params_from_iter};
 
 use crate::record::{LOG_KIND, LOG_PAGE_RECORDS_MAX, LogQuery, LogRecord, StoredLogRecord};
-use crate::store::{METRICS_BUSY_TIMEOUT, METRICS_SCHEMA_VERSION, store_failure, timed};
+use crate::store::{METRICS_BUSY_TIMEOUT, store_failure, timed};
 
 /// The `db.operation.name` of one read connection's open: the file's open, its busy
-/// timeout, its read-only mode, and the read of its schema version.
+/// timeout, its read-only mode, and the check for its record table.
 const CONNECT_OPERATION: &str = "connect";
 /// The `db.operation.name` of one read connection's query: a page or a count.
 const QUERY_OPERATION: &str = "query";
@@ -49,15 +49,15 @@ impl LogReader {
 
     /// Opens one read connection, in read-only query mode, without the create flag.
     ///
-    /// A file at schema version zero holds no table yet and answers no records. The open,
-    /// up to the schema version's read, is one `db.client.operation.duration` point.
+    /// A file without a record table answers no records. The open, including the table
+    /// check, is one `db.client.operation.duration` point.
     ///
     /// # Errors
     ///
-    /// Returns `tracing.log_store_failed` when the file is absent or refused, or when it
-    /// carries a schema version other than [`METRICS_SCHEMA_VERSION`].
+    /// Returns `tracing.log_store_failed` when the file is absent or `SQLite` refuses
+    /// the connection.
     pub fn connect(&self) -> Result<LogReads, RiftError> {
-        let (connection, found) = timed(
+        let (connection, holds_records) = timed(
             CONNECT_OPERATION,
             || {
                 let connection = Connection::open_with_flags(
@@ -71,28 +71,19 @@ impl LogReader {
                 connection
                     .pragma_update(None, "query_only", true)
                     .map_err(|source| ("enter read-only mode", source))?;
-                let found: i64 = connection
-                    .pragma_query_value(None, "user_version", |row| row.get(0))
-                    .map_err(|source| ("read the schema version", source))?;
-                Ok((connection, found))
+                let holds_records = connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema \
+                         WHERE type = 'table' AND name = 'log_records')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|source| ("find the record table", source))?;
+                Ok((connection, holds_records))
             },
             |(_, source)| source,
         )
         .map_err(|(operation, source)| store_failure(operation, &self.path, source))?;
-        let holds_records = match found {
-            0 => false,
-            METRICS_SCHEMA_VERSION => true,
-            other => {
-                return Err(store_failure(
-                    "read the schema version",
-                    &self.path,
-                    std::io::Error::other(format!(
-                        "the file carries schema version {other}, and this build reads \
-                         version {METRICS_SCHEMA_VERSION}"
-                    )),
-                ));
-            }
-        };
         Ok(LogReads {
             connection,
             path: Arc::clone(&self.path),

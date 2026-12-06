@@ -583,8 +583,8 @@ and no lock file.
 
 `rift server logs` opens a `query_only` connection of
 its own through `LogReader`, which never creates the file or a table and never switches the
-journal mode. The file carries its schema version in `PRAGMA user_version`: a writer that finds another version drops
-`log_records` and creates it again, and a reader refuses.
+journal mode. A writer that finds a `log_records` table whose definition differs from the current one
+drops it and creates it again; a reader answers no records while the table is absent.
 
 The metrics database's bounds are compiled: `METRICS_BUSY_TIMEOUT_MS`, 1 s, and a 4 MiB
 write-ahead log limit. A log read therefore never inherits a search wait, and `rift server logs`
@@ -1229,7 +1229,7 @@ store that published it, and deciding which identities win does not.
 ## Error registry
 
 `crates/rift-error/src/errors/<namespace>.rs` declares each error's name, message, action, and
-evidence fields. The namespace and name form a slug such as `rift.analysis.context7_malformed`.
+evidence fields. The namespace and name form a slug such as `rift.analysis.documentation_format_invalid`.
 The declarations supply the error builders and the [error registry](/docs/developer/errors).
 
 Each field reads `name: presence(kind, flags...)`. Presence is `required` or `optional`. The kind
@@ -1578,8 +1578,8 @@ alone. It keeps:
 - the source files the package language's definitions claim: `.rs` for Rust, `.py` and `.pyi` for
   Python, and every JavaScript and TypeScript extension for a TypeScript package, whose builds
   ship `.js`, `.mjs`, and `.cjs` beside their declaration files
-- the documentation files the workspace's own documentation selection keeps, narrowed by a
-  package's `context7.json`
+- the documentation files selected by the `[documentation]` table in `rift.toml` and the
+  built-in rules
 
 It skips `node_modules`, `__pycache__`, `target`, and `.git`, and the files a caller's
 [`[source]`](/docs/developer/configuration#source) `exclude` patterns match, through the matcher

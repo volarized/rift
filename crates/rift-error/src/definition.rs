@@ -23,21 +23,21 @@ mod state;
 /// ```
 /// mod analysis {
 ///     rift_error::__rift_error_definition!(
-///         context7_malformed,
-///         slug = "rift.analysis.context7_malformed",
-///         message = "context7.json has an invalid JSON shape",
-///         action = "correct context7.json shape and retry",
+///         documentation_format_invalid,
+///         slug = "rift.analysis.documentation_format_invalid",
+///         message = "documentation field {field} has an invalid format",
+///         action = "correct documentation field {field} and retry",
 ///         fields = {
-///             file: required(path),
-///             key: optional(string),
+///             field: required(string),
+///             source: optional(source),
 ///         },
 ///     );
 /// }
-/// let error = analysis::context7_malformed()
-///     .file("context7.json")
-///     .maybe_key(None::<&str>)
+/// let error = analysis::documentation_format_invalid()
+///     .field("format")
+///     .maybe_source(None::<std::io::Error>)
 ///     .error();
-/// assert_eq!(error.slug().as_str(), "rift.analysis.context7_malformed");
+/// assert_eq!(error.slug().as_str(), "rift.analysis.documentation_format_invalid");
 /// ```
 ///
 /// Each field reads `name: presence(kind, flags...)`. Presence is `required` or
@@ -58,14 +58,14 @@ mod state;
 /// ```compile_fail,E0599
 /// mod analysis {
 ///     rift_error::__rift_error_definition!(
-///         context7_malformed,
-///         slug = "rift.analysis.context7_malformed",
-///         message = "context7.json has an invalid JSON shape",
-///         action = "correct context7.json shape and retry",
-///         fields = { file: required(path), key: optional(string) },
+///         documentation_format_invalid,
+///         slug = "rift.analysis.documentation_format_invalid",
+///         message = "documentation field {field} has an invalid format",
+///         action = "correct documentation field {field} and retry",
+///         fields = { field: required(string), source: optional(source) },
 ///     );
 /// }
-/// let _ = analysis::context7_malformed().maybe_key(Some("key")).error();
+/// let _ = analysis::documentation_format_invalid().maybe_source(None::<std::io::Error>).error();
 /// ```
 ///
 /// A kind outside the table is rejected:

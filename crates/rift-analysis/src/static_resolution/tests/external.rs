@@ -673,3 +673,54 @@ fn omissions_are_counted_for_each_unit_and_kind() {
         .collect()
     );
 }
+
+#[test]
+fn python_names_a_star_import_reexports_from_a_library_name_its_declarations() {
+    let pyproject = "[project]\nname='pkg'\nversion='1.0.0'\ndependencies=['pyasn1']\n";
+    let calls = |types: &str, head: &str| {
+        let api = format!("{head}\n\ndef make():\n    return univ.Integer(1)\n");
+        let result = resolution(
+            "python",
+            &[
+                ("pkg/__init__.py", ""),
+                ("pkg/_types.py", types),
+                ("pkg/api.py", &api),
+            ],
+            &[("pyproject.toml", pyproject)],
+            WORK_MAX,
+        );
+        result
+            .external
+            .iter()
+            .filter(|occurrence| occurrence.role == ReferenceRole::Call)
+            .map(|occurrence| {
+                (
+                    occurrence.target.as_str().to_owned(),
+                    occurrence
+                        .edge_from
+                        .as_ref()
+                        .map(|from| from.as_str().to_owned()),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let direct = calls("", "from pyasn1.type import univ");
+    assert_eq!(
+        direct,
+        [(
+            "rift://symbol/pypi/pyasn1/~/python/pyasn1/type#univ/Integer".to_owned(),
+            Some("rift://symbol/local/~/python/pkg/api#make".to_owned()),
+        )]
+    );
+    assert_eq!(
+        calls("from pyasn1.type import univ\n", "from ._types import *"),
+        direct
+    );
+    assert_eq!(
+        calls(
+            "from pyasn1.type import univ\n__all__ = ['other']\nother = 1\n",
+            "from ._types import *",
+        ),
+        []
+    );
+}

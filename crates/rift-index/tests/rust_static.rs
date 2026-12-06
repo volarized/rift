@@ -1389,6 +1389,158 @@ fn fixture_index(manifest: &str, files: &[(&str, &str)]) -> (tempfile::TempDir, 
     (directory, index)
 }
 
+#[test]
+fn test_rust_unreached_files_leave_identity_coverage_complete() {
+    let (_directory, index) = fixture_index(
+        PLAIN_MANIFEST,
+        &[
+            ("src/lib.rs", "pub fn finish() {}"),
+            ("fixtures/orphan.rs", "pub fn stray() {}"),
+        ],
+    );
+    let view = index.symbol_view().expect("symbols");
+    let orphan = view
+        .files()
+        .find(|file| file.path().as_str() == "fixtures/orphan.rs")
+        .expect("orphan remains captured");
+    assert_eq!(orphan.syntax().symbols().len(), 1);
+    assert!(view.symbol_fqdn_at(orphan.path(), 0).is_none());
+    assert!(
+        index
+            .identity_coverage_complete(orphan.syntax().language())
+            .expect("coverage"),
+        "an unreached declaration has no library identity to establish"
+    );
+}
+
+#[test]
+fn test_rust_orphan_exemption_preserves_other_language_identity_gaps() {
+    for (path, language, source) in [
+        (
+            "main.cjs",
+            "javascript",
+            "function run() {} exports.run = function run() { run(); }; run();",
+        ),
+        (
+            "index.ts",
+            "typescript",
+            "export const Broken = { value: (globalThis as any)?.value ?? }",
+        ),
+    ] {
+        let (_directory, index) = fixture_index(
+            PLAIN_MANIFEST,
+            &[
+                ("src/lib.rs", "pub fn finish() {}"),
+                ("fixtures/orphan.rs", "pub fn stray() {}"),
+                (path, source),
+            ],
+        );
+        let rust = rift_protocol::read::Language::from_identity_segment("rust").expect("Rust");
+        let language =
+            rift_protocol::read::Language::from_identity_segment(language).expect("language");
+        let view = index.symbol_view().expect("symbols");
+        assert!(index.identity_coverage_complete(&rust).expect("coverage"));
+        assert!(view.identity_coverage_complete(&rust));
+        assert!(
+            !index
+                .identity_coverage_complete(&language)
+                .expect("coverage")
+        );
+        assert!(!view.identity_coverage_complete(&language));
+    }
+}
+
+#[test]
+fn test_rust_unreached_parse_error_keeps_identity_coverage_incomplete() {
+    let (_directory, index) = fixture_index(
+        PLAIN_MANIFEST,
+        &[
+            ("src/lib.rs", "pub fn finish() {}"),
+            ("fixtures/orphan.rs", "pub fn stray( {}"),
+        ],
+    );
+    let rust = rift_protocol::read::Language::from_identity_segment("rust").expect("Rust");
+    assert!(!index.identity_coverage_complete(&rust).expect("coverage"));
+    assert!(
+        !index
+            .symbol_view()
+            .expect("symbols")
+            .identity_coverage_complete(&rust)
+    );
+}
+
+#[test]
+fn test_rust_reached_files_with_unestablished_records_keep_identity_coverage_incomplete() {
+    let (_directory, index) = fixture_index(
+        PLAIN_MANIFEST,
+        &[
+            ("src/lib.rs", "pub fn finish() {} mod reached;"),
+            ("src/reached.rs", "pub fn stray( {}"),
+            ("fixtures/orphan.rs", "pub fn stray() {}"),
+        ],
+    );
+    let view = index.symbol_view().expect("symbols");
+    let reached = view
+        .files()
+        .find(|file| file.path().as_str() == "src/reached.rs")
+        .expect("library module");
+    assert!(!reached.syntax().symbols().is_empty());
+    assert!(reached.syntax().left_out_symbols().is_empty());
+    assert!(
+        index
+            .warnings()
+            .iter()
+            .all(|warning| !warning.leaves_inventory_partial()),
+        "coverage is incomplete because of the record, not missing inventory"
+    );
+    assert!(
+        (0..reached.syntax().symbols().len())
+            .any(|position| view.symbol_fqdn_at(reached.path(), position).is_none()),
+        "the library module retains an unestablished record"
+    );
+    assert!(
+        !index
+            .identity_coverage_complete(reached.syntax().language())
+            .expect("coverage"),
+        "reached declarations still require an established identity"
+    );
+}
+
+#[test]
+fn test_rust_parent_path_modules_keep_identity_coverage_incomplete() {
+    assert_hidden_library_file_keeps_coverage_incomplete("#[path = \"../x.rs\"] mod x;", "x.rs");
+}
+
+#[test]
+fn test_rust_included_files_keep_identity_coverage_incomplete() {
+    assert_hidden_library_file_keeps_coverage_incomplete("include!(\"x.rs\");", "src/x.rs");
+}
+
+#[test]
+fn test_rust_error_subtree_modules_keep_identity_coverage_incomplete() {
+    assert_hidden_library_file_keeps_coverage_incomplete("unknown! { mod x;\n", "src/x.rs");
+}
+
+fn assert_hidden_library_file_keeps_coverage_incomplete(library: &str, path: &str) {
+    let (_directory, index) = fixture_index(
+        PLAIN_MANIFEST,
+        &[("src/lib.rs", library), (path, "pub struct Hidden;")],
+    );
+    let view = index.symbol_view().expect("symbols");
+    let hidden = view
+        .files()
+        .find(|file| file.path().as_str() == path)
+        .expect("hidden library file");
+    assert!(!hidden.syntax().symbols().is_empty());
+    assert!(view.symbol_fqdn_at(hidden.path(), 0).is_none());
+    assert!(
+        !index
+            .identity_coverage_complete(hidden.syntax().language())
+            .expect("coverage"),
+        "a library file hidden by unresolved traversal still requires identities"
+    );
+}
+
 fn has_edge(index: &WorkspaceIndex, kind: EdgeKind, from: &str, to: &str) -> bool {
     index.edges().edges().any(|edge| {
         edge.kind() == kind

@@ -3301,7 +3301,7 @@ fn cold_serde_original_public_reexports_keep_serde_core_owner() {
 }
 
 #[test]
-fn cargo_targets_other_than_the_library_and_their_modules_sit_outside_namespaces() {
+fn files_outside_the_library_and_their_modules_sit_outside_namespaces() {
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Project { package: None }),
         SourceKind::Authored,
@@ -3351,18 +3351,156 @@ fn cargo_targets_other_than_the_library_and_their_modules_sit_outside_namespaces
             .map(String::as_str)
             .collect::<Vec<_>>(),
         [
+            "crates/app/benches/deep/nested/main.rs",
             "crates/app/build.rs",
             "crates/app/checks/all.rs",
             "crates/app/scripts/generate.rs",
             "crates/app/src/bin/named.rs",
             "crates/app/src/bin/tool/helper.rs",
             "crates/app/src/bin/tool/main.rs",
+            "crates/app/src/bin/tool/unused.rs",
             "crates/app/src/cli.rs",
             "crates/app/src/cli/flags.rs",
             "crates/app/src/main.rs",
+            "crates/app/src/orphan.rs",
+            "crates/broken/src/main.rs",
         ]
     );
     assert!(prepared.anchors.contains_key("crates/app/src/shared.rs"));
+}
+
+#[test]
+fn skipped_library_files_do_not_exempt_their_hidden_children() {
+    let paths = ["src/lib.rs", "src/child.rs", "src/child/hidden.rs"]
+        .map(|path| ProjectPath::new(path).expect("source path"));
+    let texts = ["mod child;", "mod hidden;", "pub struct Hidden;"];
+    let files = paths
+        .iter()
+        .zip(texts)
+        .map(|(path, text)| PackageSource::new(path, text))
+        .collect::<Vec<_>>();
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, MANIFEST)];
+    let owner = SymbolNamespace::Local;
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let limits = rift_syntax::SyntaxLimits::default();
+    let input = ModulePlacementInput::workspace(
+        &owner,
+        &language,
+        &files,
+        &metadata,
+        &[],
+        (4, 4096, limits),
+    )
+    .expect("workspace");
+    for (selected_source, syntax_source) in [
+        ("mod hidden; // changed", "mod hidden; // changed"),
+        ("mod hidden;", "mod other;"),
+    ] {
+        let facts = paths
+            .iter()
+            .zip(texts)
+            .enumerate()
+            .map(|(index, (path, text))| {
+                RustSyntaxProvider::default()
+                    .analyze(
+                        SyntaxSource {
+                            path,
+                            text: if index == 1 { syntax_source } else { text },
+                        },
+                        limits,
+                    )
+                    .expect("Rust syntax")
+                    .into_facts()
+            })
+            .collect::<Vec<_>>();
+        let selected = paths
+            .iter()
+            .zip(&facts)
+            .zip(texts)
+            .enumerate()
+            .map(
+                |(index, ((path, syntax), text))| super::super::SelectedFile {
+                    path,
+                    source: if index == 1 { selected_source } else { text },
+                    syntax,
+                },
+            )
+            .collect::<Vec<_>>();
+        let prepared = super::prepare(&input, &selected);
+        assert!(!prepared.anchors.contains_key("src/child.rs"));
+        assert!(!prepared.anchors.contains_key("src/child/hidden.rs"));
+        assert!(!prepared.outside_modules.contains("src/child/hidden.rs"));
+    }
+}
+
+#[test]
+fn non_library_targets_remain_exempt_when_the_library_walk_is_not_closed() {
+    let prepared = prepared_package(&[
+        ("src/lib.rs", "include!(\"hidden.rs\");"),
+        ("src/hidden.rs", "pub struct Hidden;"),
+        ("src/main.rs", "mod cli; fn main() {}"),
+        ("src/cli.rs", "pub fn run() {}"),
+        ("tests/check.rs", "mod helper;"),
+        ("tests/helper.rs", "pub fn check() {}"),
+        ("examples/show.rs", "mod helper; fn main() {}"),
+        ("examples/helper.rs", "pub fn show() {}"),
+        ("benches/measure.rs", "mod helper;"),
+        ("benches/helper.rs", "pub fn measure() {}"),
+        ("build.rs", "mod build_helper; fn main() {}"),
+        ("build_helper.rs", "pub fn generate() {}"),
+        ("fixtures/orphan.rs", "pub struct Orphan;"),
+    ]);
+    assert_eq!(
+        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
+        [
+            "benches/helper.rs",
+            "benches/measure.rs",
+            "build.rs",
+            "build_helper.rs",
+            "examples/helper.rs",
+            "examples/show.rs",
+            "src/cli.rs",
+            "src/main.rs",
+            "tests/check.rs",
+            "tests/helper.rs",
+        ]
+    );
+}
+
+#[test]
+fn unresolved_library_modules_keep_unassigned_files_inside_coverage() {
+    for source in [
+        "#[path = \"../x.rs\"] mod x;",
+        "#[unknown] mod x;",
+        "include!(\"x.rs\");",
+        "mod inline { include!(\"x.rs\"); }",
+        "mod inline { unknown!(); }",
+        "unknown! { mod x; }",
+        "unknown!();",
+        "mod missing;",
+    ] {
+        let prepared = prepared_package(&[
+            ("src/lib.rs", source),
+            ("src/x.rs", "pub struct Hidden;"),
+            ("x.rs", "pub struct Hidden;"),
+        ]);
+        assert!(prepared.outside_modules.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn files_no_target_reaches_sit_outside_namespaces() {
+    let prepared = prepared_package(&[
+        ("src/lib.rs", "pub fn finish() {}"),
+        ("fixtures/orphan.rs", "pub fn stray() {}"),
+    ]);
+    assert_eq!(
+        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
+        ["fixtures/orphan.rs"]
+    );
+    assert!(prepared.anchors.contains_key("src/lib.rs"));
+    assert!(!prepared.anchors.contains_key("fixtures/orphan.rs"));
 }
 
 #[test]
@@ -3459,10 +3597,11 @@ fn modules_inside_error_subtrees_are_not_followed() {
             false,
         );
         assert!(!prepared.anchors.contains_key("src/hidden.rs"));
-        assert!(!prepared.outside_modules.contains("src/hidden.rs"));
         if root == "src/lib.rs" {
+            assert!(!prepared.outside_modules.contains("src/hidden.rs"));
             assert!(prepared.anchors.contains_key("src/a.rs"));
         } else {
+            assert!(prepared.outside_modules.contains("src/hidden.rs"));
             assert!(prepared.outside_modules.contains("src/a.rs"));
         }
     }

@@ -27,7 +27,8 @@ use rift_syntax::{
     ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, SyntaxSymbol,
 };
 
-use self::star_imports::{Read, StarName};
+pub(super) use self::star_imports::Read;
+use self::star_imports::StarName;
 use super::{Binding, File, Index, StaticOccurrence, Target, Work};
 use crate::analyzer::module::python::{importable_namespace, python_import_target};
 

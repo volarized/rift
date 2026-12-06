@@ -20,18 +20,19 @@ const DOCUMENT_DESCRIPTION: &str =
 
 impl RiftMcp {
     /// The tool router the server serves and [`schema_document`] exports: the routes the
-    /// `#[tool]` methods declare, with no optional property advertising a `null` arm.
+    /// `#[tool]` methods declare, with no optional output property advertising a `null` arm.
     ///
     /// rmcp derives every tool schema through its own `SchemaSettings::draft2020_12()`
     /// generator, which takes no transform, and schemars gives each `Option<T>` field a
-    /// `null` arm. The wire models omit an absent optional field, so every served schema
-    /// passes [`rift_protocol::schema::strip_optional_null_arms`] here, the one path from
-    /// the declared routes to a caller.
+    /// `null` arm. An input keeps it: a caller may send `null` for an optional parameter, and
+    /// the arm shows that omitting it is allowed. The wire models omit an absent optional
+    /// answer field, so every served output schema passes
+    /// [`rift_protocol::schema::strip_optional_null_arms`] here, the one path from the
+    /// declared routes to a caller.
     pub(crate) fn tool_router() -> ToolRouter<Self> {
         let mut router = Self::declared_tool_router();
         for route in router.map.values_mut() {
             let tool = &mut route.attr;
-            rift_protocol::schema::strip_optional_null_arms(Arc::make_mut(&mut tool.input_schema));
             if let Some(output) = tool.output_schema.as_mut() {
                 let output = Arc::make_mut(output);
                 rift_protocol::schema::strip_optional_null_arms(output);

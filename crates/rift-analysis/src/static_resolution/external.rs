@@ -14,6 +14,7 @@ use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::read::{EdgeKind, Language};
 use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee};
 
+use super::python_edges::Read;
 use super::{Binding, File, Index, StaticResolution, Work};
 use crate::ModulePlacementInput;
 
@@ -866,7 +867,18 @@ impl<'source> Index<'source> {
         if file.javascript_reassigned(head, None) {
             return None;
         }
-        let (namespace, declarations) = match self.python_binding(file, head, position, work) {
+        let binding = match self.python_read(file, head, position, work) {
+            Read::Binding(binding) => Binding::Found(binding),
+            Read::Missing => Binding::Missing,
+            Read::Blocked => Binding::Blocked,
+            // The name the star import binds is the starred module's own, as it reads once
+            // that module has run.
+            Read::Star(module) => {
+                let read = module.python_star_read(head)?;
+                return work.python_lookup(|work| self.external_python(module, text, read, work));
+            }
+        };
+        let (namespace, declarations) = match binding {
             Binding::Found(binding) => match binding.kind {
                 StaticBindingKind::PythonImport { module, export } => {
                     let mut namespace = identifier_path(file.text(module)?, ".", work)?;

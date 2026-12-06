@@ -276,8 +276,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Code::ContentUnavailable,
             Retry::Never,
             &[
-                "rift.analysis.context7_entry_invalid",
-                "rift.analysis.context7_malformed",
                 "rift.index.workspace_invalid_source",
                 "rift.server.read_engine_answer",
                 "rift.server.read_source_unavailable",
@@ -464,8 +462,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Retry::Never,
             &[
                 "rift.client.body_limit",
-                "rift.analysis.context7_oversized",
-                "rift.analysis.context7_too_many_entries",
                 "rift.analysis.documentation_limit_exceeded",
                 "rift.analysis.package_declarations_exceeded",
                 "rift.analysis.package_input_import_limit_exceeded",

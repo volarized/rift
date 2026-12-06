@@ -26,6 +26,7 @@ impl RiftMcp {
         params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
         let sections = params.selection();
+        let registry = params.registry.map(Registry::from);
         let several = params.fqdn.as_slice().len() > 1;
         self.under_one_deadline(Box::pin(async {
             let mut symbols: Vec<Option<SymbolResult>> = vec![None; params.fqdn.as_slice().len()];
@@ -33,7 +34,7 @@ impl RiftMcp {
                 .release_lists(
                     "symbols",
                     &params.fqdn,
-                    params.registry.as_ref(),
+                    registry.as_ref(),
                     params.revision.as_ref(),
                 )
                 .await?;
@@ -122,6 +123,7 @@ impl RiftMcp {
         &self,
         params: EdgesParams,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
+        let registry = params.registry.map(Registry::from);
         let several = params.fqdn.as_slice().len() > 1;
         self.under_one_deadline(Box::pin(async {
             let mut symbols: Vec<Option<SymbolEdges>> = vec![None; params.fqdn.as_slice().len()];
@@ -129,7 +131,7 @@ impl RiftMcp {
                 .release_lists(
                     "edges",
                     &params.fqdn,
-                    params.registry.as_ref(),
+                    registry.as_ref(),
                     params.revision.as_ref(),
                 )
                 .await?;
@@ -934,7 +936,7 @@ mod tests {
         let listed: rift_protocol::read::FacetsParams =
             serde_json::from_value(json!({"fqdn": [id("load")]}))?;
         assert_eq!(one, listed);
-        let params: rift_protocol::read::FacetsParams =
+        let params: rift_protocol::read::FacetsToolParams =
             serde_json::from_value(json!({"fqdn": [id("load"), id("absent"), id("parse")]}))?;
         let Json(answer) = server
             .facets(crate::parameters::Parameters(params))

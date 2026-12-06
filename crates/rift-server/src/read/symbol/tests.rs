@@ -538,7 +538,7 @@ fn a_rust_miss_with_a_module_its_library_parent_hides_stays_unavailable() -> Tes
 }
 
 #[test]
-fn a_rust_file_no_target_reaches_keeps_a_miss_unavailable() -> TestResult {
+fn a_rust_file_no_target_reaches_leaves_a_definite_miss_with_alternatives() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package(directory.path(), "pub mod config;\n")?;
     std::fs::write(
@@ -546,13 +546,20 @@ fn a_rust_file_no_target_reaches_keeps_a_miss_unavailable() -> TestResult {
         "pub fn unreached() {}\n",
     )?;
     let service = build(directory.path())?;
-    assert!(matches!(
-        rust_miss(&service)?,
-        ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::InsufficientCoverage,
-            ..
-        }
-    ));
+    let ExactSymbolResult::Missing {
+        symbol_not_found, ..
+    } = rust_miss(&service)?
+    else {
+        return Err("an unreached Rust file leaves a definite library miss".into());
+    };
+    assert!(
+        symbol_not_found
+            .alternatives
+            .iter()
+            .any(|alternative| alternative.fqdn.as_str()
+                == "rift://symbol/local/~/rust/beacon/config#load_config"),
+        "{symbol_not_found:?}"
+    );
     Ok(())
 }
 

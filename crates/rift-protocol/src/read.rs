@@ -816,6 +816,57 @@ pub struct FacetRegion {
         ]
     }
 ]))]
+pub struct FacetsToolParams {
+    /// The symbol whose declarations the server reads, or a list of distinct symbols. The
+    /// answer holds one entry per symbol, in request order. A package or runtime symbol is
+    /// read through the global API.
+    pub fqdn: crate::symbol_read::SymbolFqdns,
+    /// Defining registry of a package symbol. A release revision can also select it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<crate::identity::KnownRegistry>,
+    /// Results per page, at most 100.
+    #[serde(default = "default_max_results")]
+    #[schemars(range(min = 1_u64, max = FACETS_MAX_RESULTS))]
+    pub max_results: u64,
+    /// The 1-based page to read.
+    #[serde(default = "default_page")]
+    #[schemars(range(min = 1_u64))]
+    pub page: u64,
+    /// The revision to read. Omitted reads the served working tree, or the selected package
+    /// or runtime release. The server refuses a tree revision once the index serves another tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<crate::revision::Revision>,
+}
+
+impl From<FacetsToolParams> for FacetsParams {
+    fn from(params: FacetsToolParams) -> Self {
+        Self {
+            fqdn: params.fqdn,
+            registry: params.registry.map(crate::identity::Registry::from),
+            max_results: params.max_results,
+            page: params.page,
+            revision: params.revision,
+        }
+    }
+}
+
+// The global API request of a facets read: `registry` also names a configured registry
+// endpoint, which the MCP `facets` tool (`FacetsToolParams`) does not accept.
+/// Reads every declaration of one symbol with its location, source, and syntax structure.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("rift:since" = "v0.0.4"))]
+#[schemars(extend("examples" = [
+    {
+        "fqdn": "rift://symbol/local/~/rust/app/config#load_config"
+    },
+    {
+        "fqdn": [
+            "rift://symbol/local/~/rust/app/config#load_config",
+            "rift://symbol/local/~/rust/app/config#parse_config"
+        ]
+    }
+]))]
 pub struct FacetsParams {
     /// The symbol whose declarations the server reads, or a list of distinct symbols. The
     /// answer holds one entry per symbol, in request order. A package or runtime symbol is

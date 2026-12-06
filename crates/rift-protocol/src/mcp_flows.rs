@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{Registry, SymbolFqdn};
+use crate::identity::{KnownRegistry, Registry, SymbolFqdn};
 use crate::read::ReadWarning;
 use crate::revision::Revision;
 
@@ -14,6 +14,45 @@ pub const FLOWS_MAX_RESULTS_DEFAULT: u64 = 5;
 /// Most steps one flow lists: the call hops a flow walk follows, plus its first symbol.
 pub const FLOW_STEPS_MAX: u64 = 9;
 
+/// Reads the paths of call edges that lead from one symbol to another at a selected revision.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("rift:since" = "v0.0.109"))]
+#[schemars(extend("examples" = [
+    {"from": "rift://symbol/local/~/rust/app#main", "to": "rift://symbol/local/~/rust/app/parser#parse"}
+]))]
+pub struct FlowsToolParams {
+    /// The symbol each flow starts at: the first caller.
+    pub from: SymbolFqdn,
+    /// The symbol each flow ends at: the last callee. It belongs to the owner of `from`.
+    pub to: SymbolFqdn,
+    /// Selects the defining registry of a package pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<KnownRegistry>,
+    /// Selects a commit, release, or served tree. Omitted reads the current tree or the package
+    /// version pinned by the workspace, when one is pinned. A moved tree revision is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+    /// Flows to return, at most 32.
+    #[serde(default = "default_max_results")]
+    #[schemars(range(min = 1_u64, max = FLOWS_MAX_RESULTS))]
+    pub max_results: u64,
+}
+
+impl From<FlowsToolParams> for FlowsParams {
+    fn from(params: FlowsToolParams) -> Self {
+        Self {
+            from: params.from,
+            to: params.to,
+            registry: params.registry.map(Registry::from),
+            revision: params.revision,
+            max_results: params.max_results,
+        }
+    }
+}
+
+// The global API request of a flow read: `registry` also names a configured registry
+// endpoint, which the MCP `flows` tool (`FlowsToolParams`) does not accept.
 /// Reads the paths of call edges that lead from one symbol to another at a selected revision.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

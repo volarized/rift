@@ -1658,18 +1658,16 @@ fn optional_null_properties(syntax_element: &Value, path: &str, found: &mut Vec<
     }
 }
 
-/// A wire model omits an absent optional field, so no property a served schema does not
-/// require accepts `null`: the arm would advertise a value no request needs and no answer
-/// carries. A required property may keep it, the form reserved for a `null` the server
-/// treats apart from absence.
+/// A wire model omits an absent optional answer field, so no output property a served schema
+/// does not require accepts `null`: the arm would advertise a value no answer carries. A
+/// required property may keep it, the form reserved for a `null` the server treats apart from
+/// absence.
 #[tokio::test]
-async fn no_advertised_optional_property_accepts_null() -> TestResult {
+async fn no_advertised_optional_output_property_accepts_null() -> TestResult {
     let (_directory, client, server_task) = served_fixture().await?;
     let tools = client.list_all_tools().await?;
     let mut found = Vec::new();
     for tool in &tools {
-        let input = Value::Object(tool.input_schema.as_ref().clone());
-        optional_null_properties(&input, &format!("{}/input_schema", tool.name), &mut found);
         let output = tool
             .output_schema
             .as_ref()
@@ -1679,7 +1677,44 @@ async fn no_advertised_optional_property_accepts_null() -> TestResult {
     }
     assert!(
         found.is_empty(),
-        "tools/list advertises optional properties that accept null: {found:#?}"
+        "tools/list advertises optional output properties that accept null: {found:#?}"
+    );
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+/// Every optional input parameter shows what omitting it means: a `null` arm, which the
+/// server reads as absence, or the `default` the server applies.
+#[tokio::test]
+async fn every_advertised_optional_input_accepts_null_or_names_its_default() -> TestResult {
+    let (_directory, client, server_task) = served_fixture().await?;
+    let tools = client.list_all_tools().await?;
+    let mut missing = Vec::new();
+    for tool in &tools {
+        let input = tool.input_schema.as_ref();
+        let required = input
+            .get("required")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for (name, property) in input
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            if !required.contains(&json!(name))
+                && !has_null_arm(property)
+                && property.get("default").is_none()
+            {
+                missing.push(format!("{}/input_schema/{name}", tool.name));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "optional inputs that neither accept null nor name a default: {missing:#?}"
     );
     client.cancel().await?;
     server_task.await?;

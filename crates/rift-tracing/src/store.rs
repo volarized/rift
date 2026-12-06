@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use rift_error::{RiftError, errors};
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, timeout_at};
 
@@ -25,12 +25,6 @@ use crate::pages::{PAGE_STATE_FREE, PAGE_STATE_USED, PageCounts};
 use crate::reads::LogReader;
 use crate::record::{LOG_BATCH_RECORDS_MAX, LOG_KIND, LogRecord};
 
-/// The schema version `.rift/metrics` carries in `PRAGMA user_version`.
-///
-/// The file keeps one name across releases, so the version lives in the file. A writer
-/// that finds another version drops `log_records` and creates it again; a reader that
-/// finds one refuses.
-pub const METRICS_SCHEMA_VERSION: i64 = 1;
 /// How long one metrics connection waits for another's lock before `SQLite` reports the
 /// database busy. The wait is compiled rather than configured, so a log read never
 /// inherits a search wait.
@@ -266,8 +260,8 @@ fn observe_page_counts(path: &Path, observation: &Observation<'_, 2>) {
     }
 }
 
-/// The metrics database's tables, created when the file holds no schema version.
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS log_records(
+/// The metrics database's record table, as `SQLite` stores its definition.
+const SCHEMA: &str = "CREATE TABLE log_records(
          id INTEGER PRIMARY KEY,
          kind TEXT NOT NULL,
          recorded_at INTEGER NOT NULL,
@@ -277,8 +271,10 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS log_records(
          operation TEXT NOT NULL,
          message TEXT NOT NULL,
          fields TEXT NOT NULL
-     );
-     CREATE INDEX IF NOT EXISTS log_records_level ON log_records(level);
+     )";
+
+/// The indexes used by record queries.
+const SCHEMA_INDEXES: &str = "CREATE INDEX IF NOT EXISTS log_records_level ON log_records(level);
      CREATE INDEX IF NOT EXISTS log_records_component ON log_records(component);";
 
 /// One append's insert, every value bound.
@@ -961,32 +957,31 @@ impl Drop for TransactionEnd {
     }
 }
 
-/// Brings the file's schema to [`METRICS_SCHEMA_VERSION`] in one immediate transaction.
-///
-/// Version zero is a file with no schema yet: the tables are created. Any other version
-/// is a schema this build does not write: `log_records` is dropped and created again,
-/// discarding what it held.
+/// Creates the record table and indexes, discarding a table whose definition differs.
 fn prepare_schema(connection: &mut Connection, path: &Path) -> Result<(), RiftError> {
     let failure = |operation: &str, source: rusqlite::Error| store_failure(operation, path, source);
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|source| failure("begin schema", source))?;
-    let found: i64 = transaction
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|source| failure("read the schema version", source))?;
-    if found != METRICS_SCHEMA_VERSION {
-        if found != 0 {
-            transaction
-                .execute_batch("DROP TABLE IF EXISTS log_records")
-                .map_err(|source| failure("drop a schema of another version", source))?;
-        }
+    let found: Option<String> = transaction
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'log_records'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| failure("read the table definition", source))?;
+    if found.as_deref() != Some(SCHEMA) {
+        transaction
+            .execute_batch("DROP TABLE IF EXISTS log_records")
+            .map_err(|source| failure("drop the mismatched table", source))?;
         transaction
             .execute_batch(SCHEMA)
             .map_err(|source| failure("create the schema", source))?;
-        transaction
-            .pragma_update(None, "user_version", METRICS_SCHEMA_VERSION)
-            .map_err(|source| failure("set the schema version", source))?;
     }
+    transaction
+        .execute_batch(SCHEMA_INDEXES)
+        .map_err(|source| failure("create the indexes", source))?;
     transaction
         .commit()
         .map_err(|source| failure("commit schema", source))

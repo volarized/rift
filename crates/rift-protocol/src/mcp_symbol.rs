@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::documentation::DocumentationContext;
-use crate::identity::{Registry, SymbolFqdn};
+use crate::identity::{KnownRegistry, Registry, SymbolFqdn};
 use crate::read::{
     ExactKind, MAX_RESULTS_DEFAULT, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination, ProjectPath,
     ReadWarning, SourceExcerpt, SourceUnitId, Symbol, SymbolHistory, SymbolInclude,
@@ -46,7 +46,7 @@ pub struct SymbolsParams {
     pub fqdn: SymbolFqdns,
     /// Selects the defining registry of a package symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registry: Option<Registry>,
+    pub registry: Option<KnownRegistry>,
     /// Sections to add to the default `documentation` and `source` selections. The `edges`
     /// tool reads a symbol's edges.
     #[serde(
@@ -54,6 +54,7 @@ pub struct SymbolsParams {
         deserialize_with = "crate::mcp_projection::deserialize_set",
         skip_serializing_if = "BTreeSet::is_empty"
     )]
+    #[schemars(schema_with = "crate::mcp_projection::optional_set_schema::<SymbolSection>")]
     pub include: BTreeSet<SymbolSection>,
     /// Sections to remove after applying the defaults and `include`.
     #[serde(
@@ -61,6 +62,7 @@ pub struct SymbolsParams {
         deserialize_with = "crate::mcp_projection::deserialize_set",
         skip_serializing_if = "BTreeSet::is_empty"
     )]
+    #[schemars(schema_with = "crate::mcp_projection::optional_set_schema::<SymbolSection>")]
     pub exclude: BTreeSet<SymbolSection>,
     /// Selects a commit, release, or served tree. Omitted reads the current tree or the package
     /// version pinned by the workspace, when one is pinned. A moved tree revision is refused.
@@ -107,7 +109,7 @@ impl SymbolsParams {
     ) -> symbol_read::ExactSymbolParams {
         symbol_read::ExactSymbolParams {
             fqdn: fqdn.clone(),
-            registry: self.registry.clone(),
+            registry: self.registry.map(Registry::from),
             include: SymbolInclude {
                 documentation: sections.contains(&SymbolSection::Documentation),
                 history: sections.contains(&SymbolSection::History),
@@ -288,14 +290,13 @@ impl SymbolsResult {
     /// Checks that a backend answered each requested address, in request order.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &SymbolsParams) -> bool {
+        let registry = request.registry.map(Registry::from);
         self.symbols.len() == request.fqdn.as_slice().len()
             && self
                 .symbols
                 .iter()
                 .zip(&request.fqdn)
-                .all(|(answer, fqdn)| {
-                    answer.is_valid_for_selection(fqdn, request.registry.as_ref())
-                })
+                .all(|(answer, fqdn)| answer.is_valid_for_selection(fqdn, registry.as_ref()))
     }
 }
 
@@ -627,7 +628,7 @@ mod tests {
             return Err("one requested fqdn".into());
         };
         let exact = request.exact(fqdn, &request.selection());
-        assert_eq!(exact.registry, request.registry);
+        assert_eq!(exact.registry, request.registry.map(Registry::from));
         for (registry, answers) in [("npmjs.org", true), ("registry.example", false)] {
             let answer: symbol_read::ExactSymbolResult = serde_json::from_value(json!({
                 "outcome": "missing",

@@ -56,9 +56,8 @@ pub use revision::{
 };
 #[cfg(feature = "collector")]
 pub use selection::{
-    BUILD_OUTPUT_FOLDERS, CONTEXT7_FILE, Context7, DOCUMENTATION_EXCLUDED_FILES,
-    DOCUMENTATION_EXCLUDED_FOLDERS, DocumentationSelection, PackageFileSelection, SelectedFiles,
-    documentation_format,
+    BUILD_OUTPUT_FOLDERS, DOCUMENTATION_EXCLUDED_FILES, DOCUMENTATION_EXCLUDED_FOLDERS,
+    DocumentationSelection, PackageFileSelection, SelectedFiles, documentation_format,
 };
 #[cfg(feature = "collector")]
 pub use semantic::{

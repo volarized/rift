@@ -32,6 +32,7 @@ pub struct FeedbackParams {
     pub text: String,
     /// Diagnostic fields to send alongside `text`. Omitted sends no diagnostic field.
     #[serde(default, deserialize_with = "crate::mcp_projection::deserialize_set")]
+    #[schemars(schema_with = "crate::mcp_projection::optional_set_schema::<FeedbackField>")]
     pub include: BTreeSet<FeedbackField>,
 }
 
@@ -66,7 +67,6 @@ mod tests {
             json!({"text": ""}),
             json!({"text": " \n\t "}),
             json!({"text": "λ".repeat(TEXT_BYTES_MAX / 2 + 1)}),
-            json!({"text": "valid", "include": null}),
             json!({"text": "valid", "include": ["os", "os"]}),
             json!({"text": "valid", "include": ["os", "host"]}),
             json!({"text": "valid", "include": {"os": true}}),
@@ -80,6 +80,10 @@ mod tests {
             serde_json::from_value::<FeedbackParams>(json!({"text": text})).expect("at limit");
         assert_eq!(largest.text, text);
         assert!(largest.include.is_empty());
+        let unselected =
+            serde_json::from_value::<FeedbackParams>(json!({"text": "valid", "include": null}))
+                .expect("null selects no diagnostic field");
+        assert!(unselected.include.is_empty());
 
         let selected = serde_json::from_value::<FeedbackParams>(json!({
             "text": "valid", "include": ["rift_version", "os"]
