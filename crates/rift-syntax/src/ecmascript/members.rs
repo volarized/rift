@@ -275,8 +275,8 @@ fn this_owner(
     while let Some(visited) = ancestor {
         let element = visited.syntax_element();
         let id = element.kind_id();
-        // An arrow function keeps the surrounding `this`, so the walk passes it. A field's
-        // computed name keeps it too; only the initializer value sees the class receiver.
+        // An arrow function keeps the surrounding `this`, so the walk passes it. Computed
+        // field and method names keep it too; their class receiver applies only outside the key.
         let initializer = kinds.symbol_kind(element) == Some(EcmaScriptSymbolKind::Field)
             && kinds
                 .child(element, EcmaScriptGrammarField::Value)
@@ -285,7 +285,15 @@ fn this_owner(
                         .byte_range()
                         .contains(&function.assignment.start_byte())
                 });
-        if initializer || id == kinds.method_definition || id == kinds.class_static_block {
+        let method = id == kinds.method_definition
+            && kinds
+                .child(element, EcmaScriptGrammarField::Name)
+                .is_some_and(|name| {
+                    !name
+                        .byte_range()
+                        .contains(&function.assignment.start_byte())
+                });
+        if initializer || method || id == kinds.class_static_block {
             let class = visited
                 .parent()
                 .filter(|body| body.syntax_element().kind_id() == kinds.class_body)?

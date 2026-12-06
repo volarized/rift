@@ -31,6 +31,91 @@ fn javascript(text: &str) -> SyntaxDocument {
 }
 
 #[test]
+fn test_javascript_this_assignments_in_computed_method_keys_at_top_level() {
+    assert_computed_method_keys_at_top_level(javascript);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_computed_method_keys_at_top_level() {
+    assert_computed_method_keys_at_top_level(typescript);
+}
+
+fn assert_computed_method_keys_at_top_level(parse: fn(&str) -> SyntaxDocument) {
+    for modifier in ["", "static "] {
+        let document = parse(&format!(
+            "class I {{ {modifier}[this.keyWrite = 'a'](value = (this.parameterWrite = 1)) {{
+                this.bodyWrite = 1;
+            }} }}"
+        ));
+        assert!(
+            document
+                .symbols()
+                .iter()
+                .all(|symbol| symbol.name != "keyWrite"),
+            "computed method key must not declare I.keyWrite: {:?}",
+            declared(&document)
+        );
+        for name in ["I.parameterWrite", "I.bodyWrite"] {
+            assert_eq!(
+                symbol(&document, name).kinds.contains(&SymbolKind::Static),
+                !modifier.is_empty(),
+                "{modifier}: {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_javascript_this_assignments_in_computed_method_keys_keep_outer_receiver() {
+    assert_computed_method_keys_keep_outer_receiver(javascript);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_computed_method_keys_keep_outer_receiver() {
+    assert_computed_method_keys_keep_outer_receiver(typescript);
+}
+
+fn assert_computed_method_keys_keep_outer_receiver(parse: fn(&str) -> SyntaxDocument) {
+    for outer_modifier in ["", "static "] {
+        for inner_modifier in ["", "static "] {
+            let document = parse(&format!(
+                "class Outer {{ {outer_modifier}run() {{
+                    class Inner {{
+                        {inner_modifier}[this.keyWrite = 'a'](value = (this.parameterWrite = 1)) {{
+                            this.bodyWrite = 1;
+                        }}
+                    }}
+                }} }}"
+            ));
+            assert_eq!(
+                symbol(&document, "Outer.keyWrite")
+                    .kinds
+                    .contains(&SymbolKind::Static),
+                !outer_modifier.is_empty()
+            );
+            assert_eq!(
+                document
+                    .symbols()
+                    .iter()
+                    .filter(|symbol| symbol.name == "keyWrite")
+                    .count(),
+                1
+            );
+            for name in [
+                "Outer.run.Inner.parameterWrite",
+                "Outer.run.Inner.bodyWrite",
+            ] {
+                assert_eq!(
+                    symbol(&document, name).kinds.contains(&SymbolKind::Static),
+                    !inner_modifier.is_empty(),
+                    "outer {outer_modifier}, inner {inner_modifier}: {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn test_this_assignments_keep_static_method_receivers() {
     let source = "class P {
         static init() { this.cb = () => 1; this.count = 1; (() => { this.arrow = () => 2; })(); }
