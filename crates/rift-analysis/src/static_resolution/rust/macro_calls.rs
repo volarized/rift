@@ -4,7 +4,7 @@ use std::{cmp::Reverse, collections::BTreeMap};
 
 use rift_core::ReferenceRole;
 use rift_protocol::read::EdgeKind;
-use rift_syntax::{ByteRange, StaticRustMacroDefinition};
+use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticRustMacroDefinition};
 
 use super::{Namespaces, namespace_visible};
 use crate::static_resolution::{File, Index, StaticOccurrence, StaticResolution, Target, Work};
@@ -185,7 +185,7 @@ impl<'source> Namespaces<'source> {
             }
         }
         file.target_at(definition.name).filter(|target| {
-            target.symbol.kind == "macro"
+            RustSymbolKind::Macro.matches(target.symbol.kind)
                 && target.symbol.item_range == definition.item
                 && self.available(*target)
         })
@@ -207,7 +207,7 @@ impl<'source> Namespaces<'source> {
         let [head, .., name] = parts.as_slice() else {
             return None;
         };
-        if head != "crate" {
+        if !RustKeyword::Crate.matches(head) {
             return None;
         }
         if parts.len() == 2

@@ -58,6 +58,8 @@ pub enum RustSymbolKind {
     Closure,
     /// A value bound by an ordinary let statement.
     LocalBinding,
+    /// A local binding with an explicit modifier.
+    ExplicitLocalBinding,
     /// A declaration at an authored shorthand field pattern.
     ShorthandBinding,
     /// A value parameter named in a function's signature.
@@ -93,6 +95,7 @@ impl RustSymbolKind {
             Self::Impl => "impl_item",
             Self::Closure => "let_declaration",
             Self::LocalBinding => "local_binding",
+            Self::ExplicitLocalBinding => "explicit_local_binding",
             Self::ShorthandBinding => "shorthand_binding",
             Self::ParameterBinding => "parameter_binding",
             Self::TypeParameter => "type_parameter",
@@ -133,7 +136,11 @@ impl RustSymbolKind {
             Self::TypeAlias => vec![SymbolKind::Type, SymbolKind::Alias],
             Self::Module => vec![SymbolKind::Namespace, SymbolKind::Module],
             Self::Macro => vec![SymbolKind::Macro],
-            Self::Constant | Self::Static | Self::LocalBinding | Self::ShorthandBinding => {
+            Self::Constant
+            | Self::Static
+            | Self::LocalBinding
+            | Self::ExplicitLocalBinding
+            | Self::ShorthandBinding => {
                 vec![SymbolKind::Value]
             }
             Self::ParameterBinding | Self::ConstParameter => {
@@ -165,6 +172,7 @@ impl RustSymbolKind {
             | Self::AssociatedType
             | Self::Closure
             | Self::LocalBinding
+            | Self::ExplicitLocalBinding
             | Self::ShorthandBinding
             | Self::ParameterBinding
             | Self::TypeParameter
@@ -403,6 +411,40 @@ grammar_kinds! {
     AwaitExpression => "await_expression",
     /// An array type.
     ArrayType => "array_type",
+    /// Grammar node `type_arguments`.
+    TypeArguments => "type_arguments",
+    /// Grammar node `trait_bounds`.
+    TraitBounds => "trait_bounds",
+    /// Grammar node `bounded_type`.
+    BoundedType => "bounded_type",
+    /// Grammar node `for_lifetimes`.
+    ForLifetimes => "for_lifetimes",
+    /// Grammar node `higher_ranked_trait_bound`.
+    HigherRankedTraitBound => "higher_ranked_trait_bound",
+    /// Grammar node `attribute`.
+    Attribute => "attribute",
+    /// Grammar node `token_tree`.
+    TokenTree => "token_tree",
+    /// Grammar node `string_literal`.
+    StringLiteral => "string_literal",
+    /// Grammar node `raw_string_literal`.
+    RawStringLiteral => "raw_string_literal",
+    /// Grammar node `string_content`.
+    StringContent => "string_content",
+    /// Grammar node `metavariable`.
+    Metavariable => "metavariable",
+    /// Grammar node `token_repetition`.
+    TokenRepetition => "token_repetition",
+    /// Grammar node `line_comment`.
+    LineComment => "line_comment",
+    /// Grammar node `block_comment`.
+    BlockComment => "block_comment",
+    /// Grammar node `(`.
+    OpenParen => "(",
+    /// Grammar node `)`.
+    CloseParen => ")",
+    /// Grammar node `:`.
+    Colon => ":",
     /// A separator in a tuple type.
     Comma => ",",
 }
@@ -443,78 +485,7 @@ impl RustGrammarSyntaxKind {
             Self::FieldDeclaration => Some(RustSymbolKind::Field),
             Self::UnionItem => Some(RustSymbolKind::Union),
             Self::AssociatedType => Some(RustSymbolKind::AssociatedType),
-            Self::ClosureExpression
-            | Self::VisibilityModifier
-            | Self::DeclarationList
-            | Self::FieldDeclarationList
-            | Self::EnumVariantList
-            | Self::Arguments
-            | Self::AssignmentExpression
-            | Self::AsyncBlock
-            | Self::AttributeItem
-            | Self::Block
-            | Self::CallExpression
-            | Self::ClosureParameters
-            | Self::CompoundAssignmentExpr
-            | Self::ConstBlock
-            | Self::Crate
-            | Self::ExpressionStatement
-            | Self::ExternCrateDeclaration
-            | Self::FieldExpression
-            | Self::FieldIdentifier
-            | Self::FieldInitializer
-            | Self::FieldPattern
-            | Self::ForExpression
-            | Self::ForeignModItem
-            | Self::FunctionType
-            | Self::GenericFunction
-            | Self::GenericPattern
-            | Self::GenericType
-            | Self::Identifier
-            | Self::IfExpression
-            | Self::InnerAttributeItem
-            | Self::LetCondition
-            | Self::Lifetime
-            | Self::MacroInvocation
-            | Self::MatchArm
-            | Self::MatchPattern
-            | Self::MutableSpecifier
-            | Self::OrPattern
-            | Self::OrderedFieldDeclarationList
-            | Self::Parameters
-            | Self::ReferenceType
-            | Self::RemovedTraitBound
-            | Self::ReturnExpression
-            | Self::ScopedIdentifier
-            | Self::ScopedTypeIdentifier
-            | Self::ScopedUseList
-            | Self::SelfValue
-            | Self::ShorthandFieldInitializer
-            | Self::SourceFile
-            | Self::StructExpression
-            | Self::StructPattern
-            | Self::Super
-            | Self::TupleStructPattern
-            | Self::TupleType
-            | Self::TypeIdentifier
-            | Self::TypeParameters
-            | Self::UnitType
-            | Self::UseAsClause
-            | Self::UseDeclaration
-            | Self::UseList
-            | Self::UseWildcard
-            | Self::WherePredicate
-            | Self::BinaryExpression
-            | Self::UnaryExpression
-            | Self::ReferenceExpression
-            | Self::ParenthesizedExpression
-            | Self::TupleExpression
-            | Self::ArrayExpression
-            | Self::IndexExpression
-            | Self::TryExpression
-            | Self::AwaitExpression
-            | Self::ArrayType
-            | Self::Comma => None,
+            _ => None,
         }
     }
 }
@@ -527,8 +498,16 @@ fn grammar_kind_ids() -> &'static (Vec<u16>, Vec<Option<RustGrammarSyntaxKind>>)
         let ids = RustGrammarSyntaxKind::VARIANTS
             .iter()
             .map(|kind| {
-                let id =
-                    grammar.id_for_node_kind(kind.as_str(), *kind != RustGrammarSyntaxKind::Comma);
+                let id = grammar.id_for_node_kind(
+                    kind.as_str(),
+                    !matches!(
+                        kind,
+                        RustGrammarSyntaxKind::Comma
+                            | RustGrammarSyntaxKind::OpenParen
+                            | RustGrammarSyntaxKind::CloseParen
+                            | RustGrammarSyntaxKind::Colon
+                    ),
+                );
                 by_id[usize::from(id)] = Some(*kind);
                 id
             })
@@ -610,8 +589,8 @@ impl RustVisibility {
     /// restricted form verbatim.
     fn authored(&self) -> String {
         match self {
-            Self::Private => "private".into(),
-            Self::Public => "pub".into(),
+            Self::Private => RustKeyword::Private.as_str().into(),
+            Self::Public => RustKeyword::Pub.as_str().into(),
             Self::Restricted(authored) => authored.clone(),
         }
     }
@@ -1013,7 +992,7 @@ impl GrammarRules for RustGrammarRules {
             kind: if kind == RustSymbolKind::LocalBinding
                 && local_bindings::explicit_mut(syntax_element)
             {
-                local_bindings::EXPLICIT_LOCAL_KIND
+                RustSymbolKind::ExplicitLocalBinding.as_str()
             } else {
                 kind.as_str()
             },

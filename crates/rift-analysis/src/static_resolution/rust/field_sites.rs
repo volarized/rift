@@ -2,7 +2,7 @@
 
 use rift_core::ReferenceRole;
 use rift_protocol::read::{EdgeKind, SymbolKind};
-use rift_syntax::{StaticCallee, StaticRustFieldSite};
+use rift_syntax::{RustKeyword, RustSymbolKind, StaticCallee, StaticRustFieldSite};
 
 use super::{Namespace, Namespaces, path_segments};
 use crate::static_resolution::{File, Index, StaticResolution, Target, Work};
@@ -46,7 +46,10 @@ impl<'source> Namespaces<'source> {
         let parts = path_segments(file.text(site.owner)?, work)?;
         let head = *parts.first()?;
         if parts.len() > 1
-            && !matches!(head, "crate" | "self" | "super" | "Self")
+            && !(RustKeyword::Crate.matches(head)
+                || RustKeyword::SelfValue.matches(head)
+                || RustKeyword::Super.matches(head)
+                || RustKeyword::SelfType.matches(head))
             && Self::local_named(file, position, head, work, |target| {
                 target.symbol.kinds.contains(&SymbolKind::Type)
                     || target.symbol.kinds.contains(&SymbolKind::Module)
@@ -60,8 +63,11 @@ impl<'source> Namespaces<'source> {
             if call.callee != StaticCallee::Qualified || call.callee_range != site.owner {
                 return None;
             }
-            self.call(file, call, work)
-                .filter(|owner| matches!(owner.symbol.kind, "struct" | "union_item" | "variant"))?
+            self.call(file, call, work).filter(|owner| {
+                RustSymbolKind::Struct.matches(owner.symbol.kind)
+                    || RustSymbolKind::Union.matches(owner.symbol.kind)
+                    || RustSymbolKind::Variant.matches(owner.symbol.kind)
+            })?
         } else {
             self.pattern_field_owner(file, site, &parts, work)?
         };
@@ -83,7 +89,7 @@ impl<'source> Namespaces<'source> {
             field.file.path == owner.file.path
                 && field.symbol.container.as_deref() == Some(owner.symbol.qualified_name.as_str())
                 && self.available(*field)
-                && (owner.symbol.kind == "variant"
+                && (RustSymbolKind::Variant.matches(owner.symbol.kind)
                     || self.declaration_visible(file, position, *field, work))
         })
     }
@@ -96,7 +102,8 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         if let Some(ty) = self.edge_type_target(file, site.owner, work)
-            && matches!(ty.symbol.kind, "struct" | "union_item")
+            && (RustSymbolKind::Struct.matches(ty.symbol.kind)
+                || RustSymbolKind::Union.matches(ty.symbol.kind))
         {
             return Some(ty);
         }
@@ -105,13 +112,15 @@ impl<'source> Namespaces<'source> {
         let (name, parent) = path.split_last()?;
         let enumeration = self
             .lookup(file, position, parent, Namespace::Type, work)
-            .filter(|target| target.symbol.kind == "enum")?;
+            .filter(|target| RustSymbolKind::Enum.matches(target.symbol.kind))?;
         let mut variant = enumeration.admitted_path()?;
         variant.push(name.clone());
         self.values
             .get(&variant)
             .copied()
             .flatten()
-            .filter(|target| target.symbol.kind == "variant" && self.available(*target))
+            .filter(|target| {
+                RustSymbolKind::Variant.matches(target.symbol.kind) && self.available(*target)
+            })
     }
 }

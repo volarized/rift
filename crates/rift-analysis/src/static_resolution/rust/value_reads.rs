@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rift_core::ReferenceRole;
 use rift_protocol::read::{EdgeKind, SymbolKind};
-use rift_syntax::{ByteRange, StaticBindingKind, StaticRustValueRead};
+use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticRustValueRead};
 
 use super::{Namespace, Namespaces, is_value_binding, path_segments};
 use crate::static_resolution::{Binding, File, Index, StaticResolution, Target, Work};
@@ -131,10 +131,17 @@ impl<'source> Index<'source> {
                         continue;
                     };
                     match value.symbol.kind {
-                        "constant" => Some(value),
-                        "static" if !read.pattern => Some(value),
-                        "struct" if !read.pattern && value_constructor(value) => Some(value),
-                        "function" if !read.pattern => {
+                        text if RustSymbolKind::Constant.matches(text) => Some(value),
+                        text if RustSymbolKind::Static.matches(text) && !read.pattern => {
+                            Some(value)
+                        }
+                        text if RustSymbolKind::Struct.matches(text)
+                            && !read.pattern
+                            && value_constructor(value) =>
+                        {
+                            Some(value)
+                        }
+                        text if RustSymbolKind::Function.matches(text) && !read.pattern => {
                             Namespaces::local_callable(file, binding.name, work)
                         }
                         _ => None,
@@ -194,8 +201,10 @@ impl<'source> Namespaces<'source> {
                 Binding::Blocked => return None,
             }
         } else {
-            if head == "Self"
-                || (!matches!(head, "crate" | "self" | "super")
+            if RustKeyword::SelfType.matches(head)
+                || (!(RustKeyword::Crate.matches(head)
+                    || RustKeyword::SelfValue.matches(head)
+                    || RustKeyword::Super.matches(head))
                     && Self::local_named(file, position, head, work, |target| {
                         target.symbol.kinds.contains(&SymbolKind::Type)
                             || target.symbol.kinds.contains(&SymbolKind::Module)
@@ -208,31 +217,34 @@ impl<'source> Namespaces<'source> {
         };
         if let Some(target) = self.lookup(file, position, &path, Namespace::ConstantOrStatic, work)
         {
-            return (!read.pattern || target.symbol.kind == "constant").then_some(target);
+            return (!read.pattern || RustSymbolKind::Constant.matches(target.symbol.kind))
+                .then_some(target);
         }
         if !read.pattern
             && let Some(target) = self
                 .lookup(file, position, &path, Namespace::Value, work)
-                .filter(|target| target.symbol.kind == "function")
+                .filter(|target| RustSymbolKind::Function.matches(target.symbol.kind))
         {
             return Some(target);
         }
         let (name, prefix) = path.split_last()?;
         if let Some(owner) = self
             .lookup(file, position, prefix, Namespace::Type, work)
-            .filter(|owner| owner.symbol.kind == "enum")
+            .filter(|owner| RustSymbolKind::Enum.matches(owner.symbol.kind))
         {
             let mut member = owner.admitted_path()?;
             member.push(name.clone());
             let variant = self.values.get(&member).copied().flatten()?;
-            return (variant.symbol.kind == "variant"
+            return (RustSymbolKind::Variant.matches(variant.symbol.kind)
                 && self.available(variant)
                 && (read.pattern || value_constructor(variant)))
             .then_some(variant);
         }
         let target = self
             .lookup(file, position, &path, Namespace::Type, work)
-            .filter(|target| target.symbol.kind == "struct" && value_constructor(*target))?;
+            .filter(|target| {
+                RustSymbolKind::Struct.matches(target.symbol.kind) && value_constructor(*target)
+            })?;
         // Tuple fields have their own visibility. Only the containing module and its
         // descendants can name the constructor without proving those fields' visibility.
         if target.symbol.body_range.is_some()

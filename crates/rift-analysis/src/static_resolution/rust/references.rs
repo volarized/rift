@@ -6,7 +6,8 @@ use rift_core::ReferenceRole;
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_syntax::{
-    ByteRange, StaticBindingKind, StaticCall, StaticCallee, StaticRustUse, SyntaxSymbol,
+    ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticCall, StaticCallee,
+    StaticRustUse, SyntaxSymbol,
 };
 
 use super::receivers::split_references;
@@ -109,10 +110,9 @@ impl<'source> Index<'source> {
         range: ByteRange,
         occurrence: &mut StaticOccurrence,
     ) -> bool {
-        let Some(owner) = file
-            .enclosing_callable(range)
-            .filter(|owner| owner.symbol.kind == "function" && owner.symbol.container.is_none())
-        else {
+        let Some(owner) = file.enclosing_callable(range).filter(|owner| {
+            RustSymbolKind::Function.matches(owner.symbol.kind) && owner.symbol.container.is_none()
+        }) else {
             return false;
         };
         let Some(source) = self.occurrence(file, range, range, occurrence.role, owner) else {
@@ -201,10 +201,9 @@ impl<'source> Index<'source> {
             return;
         }
         let references = &file.facts.references()[file.primary_reference_count..];
-        for reference in references
-            .iter()
-            .take_while(|reference| file.text(reference.target) != Some("self"))
-        {
+        for reference in references.iter().take_while(|reference| {
+            file.text(reference.target) != Some(RustKeyword::SelfValue.as_str())
+        }) {
             if !work.charge() {
                 return;
             }
@@ -274,11 +273,9 @@ impl<'source> Index<'source> {
             }
         }
         let references = &file.facts.references()[file.primary_reference_count..];
-        for reference in references
-            .iter()
-            .rev()
-            .take_while(|reference| file.text(reference.target) == Some("self"))
-        {
+        for reference in references.iter().rev().take_while(|reference| {
+            file.text(reference.target) == Some(RustKeyword::SelfValue.as_str())
+        }) {
             if !work.charge() {
                 return;
             }
@@ -371,7 +368,7 @@ impl<'source> Index<'source> {
                 }
                 if symbol.container.is_some()
                     || symbol.is_package_binding()
-                    || symbol.kind == "impl_item"
+                    || RustSymbolKind::Impl.matches(symbol.kind)
                 {
                     continue;
                 }
@@ -410,7 +407,7 @@ impl<'source> Index<'source> {
                 if !work.charge() {
                     break;
                 }
-                if file.text(range) != Some("crate")
+                if file.text(range) != Some(RustKeyword::Crate.as_str())
                     || file.conditional(range, work)
                     || file.blocked(range.start, work)
                     || self
@@ -460,16 +457,18 @@ impl<'source> Index<'source> {
                     .rust_call_parent_sites
                     .get(file.document.placement.unit())
                     .is_some_and(|sites| sites.contains(&range))
-                    || file.text(range) != Some("super")
+                    || file.text(range) != Some(RustKeyword::Super.as_str())
                     || file.conditional(range, work)
                     || file.blocked(range.start, work)
                 {
                     continue;
                 }
-                let Some(path) = self
-                    .rust()
-                    .absolute_path(file, range.start, &["super"], work)
-                else {
+                let Some(path) = self.rust().absolute_path(
+                    file,
+                    range.start,
+                    &[RustKeyword::Super.as_str()],
+                    work,
+                ) else {
                     continue;
                 };
                 let target = root
@@ -478,7 +477,7 @@ impl<'source> Index<'source> {
                         self.rust()
                             .lookup(file, range.start, &path, Namespace::Type, work)
                             .filter(|target| {
-                                target.symbol.kind == "module"
+                                RustSymbolKind::Module.matches(target.symbol.kind)
                                     && target.admitted_path().as_deref() == Some(path.as_slice())
                             })
                     });
@@ -551,7 +550,11 @@ impl<'source> Index<'source> {
                 .filter(|target| qualifier_kind(*target))
                 .or_else(|| {
                     if work.exhausted
-                        || !matches!(prefix.first().copied(), Some("crate" | "self" | "super"))
+                        || !prefix.first().is_some_and(|head| {
+                            RustKeyword::Crate.matches(head)
+                                || RustKeyword::SelfValue.matches(head)
+                                || RustKeyword::Super.matches(head)
+                        })
                     {
                         return None;
                     }
@@ -613,12 +616,14 @@ impl<'source> Index<'source> {
         let head = *parts.first()?;
         // Associated paths through a trait's Self need an implementing type, even when
         // the final name resolves to a trait item.
-        if parts.len() < 2 || head == "Self" {
+        if parts.len() < 2 || RustKeyword::SelfType.matches(head) {
             return None;
         }
         // A body-local item can shadow a module declaration without itself being in the
         // module index. No path through that body-local item is admitted here.
-        if !matches!(head, "crate" | "self" | "super")
+        if !(RustKeyword::Crate.matches(head)
+            || RustKeyword::SelfValue.matches(head)
+            || RustKeyword::Super.matches(head))
             && Namespaces::local_named(file, position, head, work, qualifier_kind).is_some()
         {
             return None;
@@ -658,7 +663,7 @@ impl<'source> Index<'source> {
                     rift_provider::NormalizedTarget::Symbol(_)
                 )
             {
-                if *part == "super" {
+                if RustKeyword::Super.matches(part) {
                     result
                         .rust_call_parent_sites
                         .entry(file.document.placement.unit().clone())
@@ -685,7 +690,7 @@ impl<'source> Index<'source> {
                 .access(file, reference.target, work)
                 .filter(|target| {
                     reference.role != ReferenceRole::Write
-                        || target.symbol.kind == "field_declaration"
+                        || RustSymbolKind::Field.matches(target.symbol.kind)
                 })
         };
         target.and_then(|target| {
@@ -920,7 +925,7 @@ impl<'source> Namespaces<'source> {
                 let mut path = self.field_owner(owner).admitted_path()?;
                 path.push(member.trim().to_owned());
                 self.fields.get(&path).copied().flatten().filter(|target| {
-                    target.symbol.kind == "field_declaration"
+                    RustSymbolKind::Field.matches(target.symbol.kind)
                         && self.available(*target)
                         && self.declaration_visible(file, range.start, *target, work)
                 })
@@ -989,7 +994,7 @@ impl<'source> Namespaces<'source> {
             }
             let owner = self
                 .edge_type_target(file, bound, work)
-                .filter(|owner| owner.symbol.kind == "trait")?;
+                .filter(|owner| RustSymbolKind::Trait.matches(owner.symbol.kind))?;
             let Some(target) = self.inherent_method(file, position, owner, member, work) else {
                 continue;
             };
@@ -1068,9 +1073,12 @@ impl<'source> Namespaces<'source> {
                 }
                 _ => None,
             },
-            Binding::Missing if receiver == "Self" => self
+            Binding::Missing if RustKeyword::SelfType.matches(receiver) => self
                 .edge_type_target(file, range, work)
-                .filter(|owner| owner.symbol.kind == "struct" && owner.symbol.body_range.is_none())
+                .filter(|owner| {
+                    RustSymbolKind::Struct.matches(owner.symbol.kind)
+                        && owner.symbol.body_range.is_none()
+                })
                 .map(ReceiverOwner::Target),
             _ => None,
         }
@@ -1101,7 +1109,7 @@ impl<'source> Namespaces<'source> {
                     self.function_field(file, call.callee_range, work, depth - 1)
                 })?;
             // A struct expression or tuple struct constructor makes a value of that struct.
-            if callable.symbol.kind == "struct" {
+            if RustSymbolKind::Struct.matches(callable.symbol.kind) {
                 return Some(ReceiverOwner::Target(callable));
             }
             return self
@@ -1204,7 +1212,7 @@ impl<'source> Namespaces<'source> {
             return None;
         };
         let written = file.text(call.range)?;
-        if file.text(member)? != "clone"
+        if !RustKeyword::Clone.matches(file.text(member)?)
             || !written
                 .chars()
                 .filter(|character| !character.is_whitespace())
@@ -1219,7 +1227,7 @@ impl<'source> Namespaces<'source> {
             return None;
         };
         let mut path = self.field_owner(owner).admitted_path()?;
-        path.push("clone".to_owned());
+        path.push(RustKeyword::Clone.as_str().to_owned());
         (!self.methods.contains_key(&path) && !self.members.contains_key(&path)).then_some(owner)
     }
 
@@ -1283,7 +1291,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let parent = self.parent(file, symbol, work)?;
-        if symbol.kind != "impl_item" {
+        if !RustSymbolKind::Impl.matches(symbol.kind) {
             return Some(parent);
         }
         let path = Target {
@@ -1509,8 +1517,9 @@ pub(super) fn callee_parameters(
         .collect::<Vec<_>>();
     parameters.sort_by_key(|candidate| candidate.name.start);
     if member {
-        parameters
-            .retain(|candidate| source_text(callee.file.source, candidate.name) != Some("self"));
+        parameters.retain(|candidate| {
+            source_text(callee.file.source, candidate.name) != Some(RustKeyword::SelfValue.as_str())
+        });
     }
     Some(parameters)
 }

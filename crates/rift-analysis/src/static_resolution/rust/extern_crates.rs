@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use rift_core::ReferenceRole;
 use rift_protocol::read::EdgeKind;
 use rift_provider::NormalizedTarget;
-use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind, StaticCall};
+use rift_syntax::{
+    ByteRange, RustKeyword, RustSymbolKind, StaticBinding, StaticBindingKind, StaticCall,
+};
 
 use super::super::external::RUST_RUNTIME_CRATES;
 use super::super::replay::Recovered;
@@ -182,7 +184,12 @@ impl<'source> Namespaces<'source> {
         }
         let parts = super::path_segments(file.text(call.callee_range)?, work)?;
         let (head, tail) = parts.split_first()?;
-        if tail.is_empty() || matches!(*head, "crate" | "self" | "super" | "Self") {
+        if tail.is_empty()
+            || (RustKeyword::Crate.matches(head)
+                || RustKeyword::SelfValue.matches(head)
+                || RustKeyword::Super.matches(head)
+                || RustKeyword::SelfType.matches(head))
+        {
             return None;
         }
         let position = call.range.start;
@@ -205,7 +212,7 @@ impl<'source> Namespaces<'source> {
         }
         let spelling = file.text(crate_name)?;
         let mut path = Vec::with_capacity(parts.len());
-        if spelling == "self" && crate_name != binding.name {
+        if RustKeyword::SelfValue.matches(spelling) && crate_name != binding.name {
             path.push(module.first()?.clone());
             path.extend(tail.iter().map(|part| (*part).to_owned()));
             return self
@@ -307,7 +314,7 @@ impl<'source> Namespaces<'source> {
         self.lookup(file, position, path, Namespace::Value, work)
             .or_else(|| {
                 self.lookup(file, position, path, Namespace::Type, work)
-                    .filter(|target| target.symbol.kind == "struct")
+                    .filter(|target| RustSymbolKind::Struct.matches(target.symbol.kind))
             })
             .or_else(|| {
                 let (member, receiver) = path.split_last()?;

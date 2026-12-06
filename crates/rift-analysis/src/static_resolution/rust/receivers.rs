@@ -7,7 +7,7 @@
 
 mod standard;
 
-use rift_syntax::{ByteRange, StaticBindingKind};
+use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind};
 
 use super::references::split_top_level;
 use super::{
@@ -133,7 +133,7 @@ impl<'source> Namespaces<'source> {
             }
         }
         let target = probe(file, position, &probed, &candidates)?.target;
-        (target.symbol.visibility.as_deref() == Some("pub")
+        (target.symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str())
             || self.declaration_visible(file, position, target, work)
             || target.symbol.visibility.is_none())
         .then_some(target)
@@ -275,7 +275,7 @@ impl<'source> Namespaces<'source> {
         let parts = path_segments(written, work)?;
         let path = self.resolved_path(file, position, &parts, work)?;
         self.lookup(file, position, &path, Namespace::Type, work)
-            .filter(|alias| alias.symbol.kind == "type_alias")
+            .filter(|alias| RustSymbolKind::TypeAlias.matches(alias.symbol.kind))
     }
 
     /// The names under which the standard library declares the methods of a written type;
@@ -387,7 +387,7 @@ fn receiver_references(
         };
         match binding.kind {
             StaticBindingKind::RustValue { initializer } => receiver = initializer,
-            StaticBindingKind::RustReceiver { .. } if name == "self" => {
+            StaticBindingKind::RustReceiver { .. } if RustKeyword::SelfValue.matches(name) => {
                 return match receiver_form(file.document.source, binding)? {
                     SelfKind::Value => Some(Vec::new()),
                     SelfKind::Shared => Some(vec![Reference::Shared]),
@@ -522,7 +522,7 @@ pub(super) fn split_references(mut written: &str) -> (Vec<Reference>, &str) {
         }
         let rest = rest.trim_start();
         let unique = rest
-            .strip_prefix("mut")
+            .strip_prefix(RustKeyword::Mut.as_str())
             .filter(|after| after.is_empty() || after.starts_with(char::is_whitespace));
         references.push(if unique.is_some() {
             Reference::Unique

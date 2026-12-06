@@ -11,8 +11,6 @@ use crate::{
     ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, SyntaxElement, SyntaxSymbol,
 };
 
-pub(super) const EXPLICIT_LOCAL_KIND: &str = "explicit_local_binding";
-
 /// The physical identifier of a supported let statement or value parameter.
 pub(super) fn pattern(item: Node<'_>) -> Option<Node<'_>> {
     if item.has_error() {
@@ -205,7 +203,7 @@ impl SyntaxSymbol {
     pub fn is_rust_local_binding(&self) -> bool {
         RustSymbolKind::LocalBinding.matches(self.kind)
             || RustSymbolKind::ParameterBinding.matches(self.kind)
-            || self.kind == EXPLICIT_LOCAL_KIND
+            || RustSymbolKind::ExplicitLocalBinding.matches(self.kind)
             || RustSymbolKind::ShorthandBinding.matches(self.kind)
             || self.is_rust_generic_parameter()
     }
@@ -231,7 +229,7 @@ impl SyntaxSymbol {
     /// Whether the written modifier establishes a declaration in an opaque scope.
     #[must_use]
     pub fn is_rust_explicit_local_binding(&self) -> bool {
-        self.kind == EXPLICIT_LOCAL_KIND
+        RustSymbolKind::ExplicitLocalBinding.matches(self.kind)
     }
 
     /// Whether this declaration is a shorthand struct field binding.
