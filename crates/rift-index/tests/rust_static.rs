@@ -1450,6 +1450,41 @@ fn test_rust_reached_files_with_unestablished_records_keep_identity_coverage_inc
     );
 }
 
+#[test]
+fn test_rust_parent_path_modules_keep_identity_coverage_incomplete() {
+    assert_hidden_library_file_keeps_coverage_incomplete("#[path = \"../x.rs\"] mod x;", "x.rs");
+}
+
+#[test]
+fn test_rust_included_files_keep_identity_coverage_incomplete() {
+    assert_hidden_library_file_keeps_coverage_incomplete("include!(\"x.rs\");", "src/x.rs");
+}
+
+#[test]
+fn test_rust_error_subtree_modules_keep_identity_coverage_incomplete() {
+    assert_hidden_library_file_keeps_coverage_incomplete("unknown! { mod x;\n", "src/x.rs");
+}
+
+fn assert_hidden_library_file_keeps_coverage_incomplete(library: &str, path: &str) {
+    let (_directory, index) = fixture_index(
+        PLAIN_MANIFEST,
+        &[("src/lib.rs", library), (path, "pub struct Hidden;")],
+    );
+    let view = index.symbol_view().expect("symbols");
+    let hidden = view
+        .files()
+        .find(|file| file.path().as_str() == path)
+        .expect("hidden library file");
+    assert!(!hidden.syntax().symbols().is_empty());
+    assert!(view.symbol_fqdn_at(hidden.path(), 0).is_none());
+    assert!(
+        !index
+            .identity_coverage_complete(hidden.syntax().language())
+            .expect("coverage"),
+        "a library file hidden by unresolved traversal still requires identities"
+    );
+}
+
 fn has_edge(index: &WorkspaceIndex, kind: EdgeKind, from: &str, to: &str) -> bool {
     index.edges().edges().any(|edge| {
         edge.kind() == kind
