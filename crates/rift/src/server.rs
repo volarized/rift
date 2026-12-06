@@ -1790,17 +1790,50 @@ fn is_our_server(pid: u32, written: u64, executable: Option<&std::ffi::OsStr>) -
     let same_executable = process
         .exe()
         .and_then(Path::file_name)
-        .is_some_and(|name| executable_names_match(name, executable));
+        .is_some_and(|name| ExecutableNames::CURRENT.same(name, executable));
     process.start_time() <= written && same_user && same_executable
 }
 
-/// Whether two executable file names name the same program: ASCII case is ignored on
-/// Windows, whose file names are case-insensitive, and kept elsewhere.
-fn executable_names_match(name: &std::ffi::OsStr, expected: &std::ffi::OsStr) -> bool {
-    if cfg!(windows) {
-        name.eq_ignore_ascii_case(expected)
+/// How an operating system names a running process's executable, for comparing it with the
+/// name this CLI runs as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecutableNames {
+    /// Case-insensitive file names: ASCII case is ignored.
+    Windows,
+    /// Linux names an executable replaced on disk since the process started `<name> (deleted)`,
+    /// as an upgrade of `rift` under a running server leaves it; that suffix is dropped.
+    Linux,
+    /// Exact file names.
+    Other,
+}
+
+impl ExecutableNames {
+    /// The rules of the system this CLI runs on.
+    const CURRENT: Self = if cfg!(windows) {
+        Self::Windows
+    } else if cfg!(target_os = "linux") {
+        Self::Linux
     } else {
-        name == expected
+        Self::Other
+    };
+
+    /// The suffix Linux appends to the executable of a process whose file was replaced.
+    const LINUX_DELETED_SUFFIX: &'static str = " (deleted)";
+
+    /// Whether the running process's executable file name `name` names the program
+    /// `expected` names.
+    fn same(self, name: &std::ffi::OsStr, expected: &std::ffi::OsStr) -> bool {
+        match self {
+            Self::Windows => name.eq_ignore_ascii_case(expected),
+            Self::Linux => {
+                name == expected
+                    || name
+                        .to_str()
+                        .and_then(|name| name.strip_suffix(Self::LINUX_DELETED_SUFFIX))
+                        .is_some_and(|name| std::ffi::OsStr::new(name) == expected)
+            }
+            Self::Other => name == expected,
+        }
     }
 }
 
@@ -2249,7 +2282,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        AuthMode, ChildWatch, LogLevel, LogQuery, LogsBound, LogsMode, LogsWindow,
+        AuthMode, ChildWatch, ExecutableNames, LogLevel, LogQuery, LogsBound, LogsMode, LogsWindow,
         PRESENCE_POLL_INTERVAL, PROCESS_END_WAIT, ProcessExit, RunningLogDrain,
         SERVER_DATABASE_STOP_RESERVE, SERVER_EXPORT_STOP_RESERVE, SERVER_LOG_FLUSH_RESERVE,
         SERVER_STOP_DEADLINE, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX, STOP_POLL_ATTEMPT_COUNT,
@@ -4084,6 +4117,33 @@ mod tests {
             "the recorded process is left running"
         );
         Ok(())
+    }
+
+    /// A replaced executable keeps its name on Linux only, and no rule widens past it.
+    #[test]
+    fn executable_names_compare_by_each_systems_rules() {
+        use std::ffi::OsStr;
+        let same = |rules: ExecutableNames, name: &str, expected: &str| {
+            rules.same(OsStr::new(name), OsStr::new(expected))
+        };
+        assert!(same(ExecutableNames::Linux, "rift", "rift"));
+        assert!(same(ExecutableNames::Linux, "rift (deleted)", "rift"));
+        assert!(!same(ExecutableNames::Linux, "sh (deleted)", "rift"));
+        assert!(!same(
+            ExecutableNames::Linux,
+            "rift (deleted) (deleted)",
+            "rift"
+        ));
+        assert!(!same(ExecutableNames::Linux, "rift(deleted)", "rift"));
+        assert!(!same(ExecutableNames::Linux, "RIFT", "rift"));
+        assert!(!same(ExecutableNames::Other, "rift (deleted)", "rift"));
+        assert!(same(ExecutableNames::Other, "rift", "rift"));
+        assert!(!same(
+            ExecutableNames::Windows,
+            "rift.exe (deleted)",
+            "rift.exe"
+        ));
+        assert!(same(ExecutableNames::Windows, "RIFT.EXE", "rift.exe"));
     }
 
     #[test]
