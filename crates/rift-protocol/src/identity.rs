@@ -33,9 +33,6 @@ const LOCAL_SCOPE_PREFIX: &str = "local";
 /// Separator between `local` and an extra project's registration name.
 const REGISTRATION_SEPARATOR: char = '@';
 
-/// The canonical namespace and logical path format this codec accepts.
-pub const SYMBOL_FQDN_FORMAT_REVISION: u32 = 2;
-
 /// Prefix shared by canonical symbol addresses.
 pub const SYMBOL_URI_PREFIX: &str = "rift://symbol/";
 

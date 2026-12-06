@@ -18,6 +18,7 @@ use super::{
 };
 use crate::ByteRange;
 use crate::extract::{Visited, byte_range};
+use crate::{PythonKeyword, PythonNodeKind};
 
 /// Where a target stands in the target of its statement.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,56 +83,65 @@ pub(super) fn edge_python_kinds() -> &'static EdgePythonKinds {
     static KINDS: OnceLock<EdgePythonKinds> = OnceLock::new();
     KINDS.get_or_init(|| {
         let grammar = tree_sitter_python::LANGUAGE.into();
-        let id = |name| kind(&grammar, name);
+        let id = |name: PythonNodeKind| kind(&grammar, name.as_str());
         let field = |name| field(&grammar, name);
-        let definitions = [id("function_definition"), id("class_definition")];
+        let definitions = [
+            id(PythonNodeKind::FunctionDefinition),
+            id(PythonNodeKind::ClassDefinition),
+        ];
         EdgePythonKinds {
-            identifier: id("identifier"),
-            none: id("none"),
-            list: id("list"),
-            argument_list: id("argument_list"),
-            keyword_argument: id("keyword_argument"),
-            call: id("call"),
-            attribute: id("attribute"),
+            identifier: id(PythonNodeKind::Identifier),
+            none: id(PythonNodeKind::None),
+            list: id(PythonNodeKind::List),
+            argument_list: id(PythonNodeKind::ArgumentList),
+            keyword_argument: id(PythonNodeKind::KeywordArgument),
+            call: id(PythonNodeKind::Call),
+            attribute: id(PythonNodeKind::Attribute),
             definitions,
             scopes: [
-                id("module"),
+                id(PythonNodeKind::Module),
                 definitions[0],
                 definitions[1],
-                id("lambda"),
-                id("list_comprehension"),
-                id("dictionary_comprehension"),
-                id("set_comprehension"),
-                id("generator_expression"),
+                id(PythonNodeKind::Lambda),
+                id(PythonNodeKind::ListComprehension),
+                id(PythonNodeKind::DictionaryComprehension),
+                id(PythonNodeKind::SetComprehension),
+                id(PythonNodeKind::GeneratorExpression),
             ],
             // The first three unpack a value into every target they hold.
             patterns: [
-                id("pattern_list"),
-                id("tuple_pattern"),
-                id("list_pattern"),
-                id("list_splat_pattern"),
-                id("dictionary_splat_pattern"),
+                id(PythonNodeKind::PatternList),
+                id(PythonNodeKind::TuplePattern),
+                id(PythonNodeKind::ListPattern),
+                id(PythonNodeKind::ListSplatPattern),
+                id(PythonNodeKind::DictionarySplatPattern),
             ],
-            annotation: id("type"),
-            member_type: id("member_type"),
-            string_content: id("string_content"),
+            annotation: id(PythonNodeKind::Type),
+            member_type: id(PythonNodeKind::MemberType),
+            string_content: id(PythonNodeKind::StringContent),
             superclasses: field("superclasses"),
-            augmented: id("augmented_assignment"),
-            named: id("named_expression"),
-            decorated: id("decorated_definition"),
-            decorator: id("decorator"),
-            imports: [id("import_statement"), id("import_from_statement")],
-            aliased: id("aliased_import"),
-            parameters: [id("parameters"), id("lambda_parameters")],
-            assignment: [
-                id("assignment"),
-                id("augmented_assignment"),
-                id("for_statement"),
-                id("for_in_clause"),
+            augmented: id(PythonNodeKind::AugmentedAssignment),
+            named: id(PythonNodeKind::NamedExpression),
+            decorated: id(PythonNodeKind::DecoratedDefinition),
+            decorator: id(PythonNodeKind::Decorator),
+            imports: [
+                id(PythonNodeKind::ImportStatement),
+                id(PythonNodeKind::ImportFromStatement),
             ],
-            unsupported: id("wildcard_import"),
-            global: id("global_statement"),
-            nonlocal: id("nonlocal_statement"),
+            aliased: id(PythonNodeKind::AliasedImport),
+            parameters: [
+                id(PythonNodeKind::Parameters),
+                id(PythonNodeKind::LambdaParameters),
+            ],
+            assignment: [
+                id(PythonNodeKind::Assignment),
+                id(PythonNodeKind::AugmentedAssignment),
+                id(PythonNodeKind::ForStatement),
+                id(PythonNodeKind::ForInClause),
+            ],
+            unsupported: id(PythonNodeKind::WildcardImport),
+            global: id(PythonNodeKind::GlobalStatement),
+            nonlocal: id(PythonNodeKind::NonlocalStatement),
             name: grammar
                 .field_id_for_name("name")
                 .unwrap_or_else(|| panic!("the pinned Python grammar must define field name")),
@@ -149,17 +159,20 @@ pub(super) fn edge_python_kinds() -> &'static EdgePythonKinds {
             return_type: field("return_type"),
             parameter_list: field("parameters"),
             default_value: field("value"),
-            type_parameter_default: id("type_parameter_default"),
-            loops: [id("for_statement"), id("while_statement")],
-            conditional: [
-                id("if_statement"),
-                id("elif_clause"),
-                id("else_clause"),
-                id("try_statement"),
-                id("except_clause"),
-                id("finally_clause"),
+            type_parameter_default: id(PythonNodeKind::TypeParameterDefault),
+            loops: [
+                id(PythonNodeKind::ForStatement),
+                id(PythonNodeKind::WhileStatement),
             ],
-            block: id("block"),
+            conditional: [
+                id(PythonNodeKind::IfStatement),
+                id(PythonNodeKind::ElifClause),
+                id(PythonNodeKind::ElseClause),
+                id(PythonNodeKind::TryStatement),
+                id(PythonNodeKind::ExceptClause),
+                id(PythonNodeKind::FinallyClause),
+            ],
+            block: id(PythonNodeKind::Block),
         }
     })
 }
@@ -286,7 +299,9 @@ impl EdgePythonKinds {
             // type variables has the starred default form.
             names.invalid_type_parameter_default |= source.as_bytes().get(value.start_byte())
                 == Some(&b'*')
-                && parameter.child(0).is_none_or(|prefix| prefix.kind() != "*");
+                && parameter.child(0).is_none_or(|prefix| {
+                    PythonNodeKind::from_kind(prefix.kind()) != Some(PythonNodeKind::Star)
+                });
         }
         Ok(())
     }
@@ -634,7 +649,13 @@ impl EdgePythonKinds {
                 .filter(|item| item.kind_id() == self.decorator)
             {
                 let expression = decorator.named_child(0)?;
-                if source.get(expression.byte_range())?.rsplit('.').next() == Some("staticmethod") {
+                if source
+                    .get(expression.byte_range())?
+                    .rsplit('.')
+                    .next()
+                    .and_then(PythonKeyword::parse)
+                    == Some(PythonKeyword::Staticmethod)
+                {
                     return None;
                 }
             }
@@ -699,9 +720,10 @@ impl EdgePythonKinds {
             }
             if id == self.string_content
                 && let Some(base) = item.named_child(0)
-                && source
-                    .get(base.byte_range())
-                    .is_some_and(|name| name.rsplit('.').next() == Some("Literal"))
+                && source.get(base.byte_range()).is_some_and(|name| {
+                    name.rsplit('.').next().and_then(PythonKeyword::parse)
+                        == Some(PythonKeyword::Literal)
+                })
             {
                 return Ok(());
             }

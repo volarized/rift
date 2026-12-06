@@ -51,7 +51,6 @@ pub(super) fn pattern_page_json(page: Option<&str>) -> Value {
         "pattern": PATTERN,
         "view": {"id":"b".repeat(64),"expires_at":"2099-10-10T12:00:00Z"},
         "items": [pattern_hit_json(UNIT, start)], "warnings": [],
-        "publication_format": "rift-package-index-v2",
         "analyzer_revision": "analyzer-v1", "corpus_revision": "corpus-v1",
         "revision":"corpus-v1", "pagination":{"page":1,"pages":1,"max_results":20,"total":1}
     })

@@ -31,6 +31,370 @@ fn javascript(text: &str) -> SyntaxDocument {
 }
 
 #[test]
+fn test_javascript_this_assignments_in_decorators_at_top_level() {
+    assert_decorator_assignments(javascript, false);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_decorators_at_top_level() {
+    assert_decorator_assignments(typescript, false);
+}
+
+#[test]
+fn test_javascript_this_assignments_in_decorators_keep_outer_receiver() {
+    assert_decorator_assignments(javascript, true);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_decorators_keep_outer_receiver() {
+    assert_decorator_assignments(typescript, true);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_method_parameter_decorators_at_top_level() {
+    assert_parameter_decorator_assignments("run", "", false);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_static_method_parameter_decorators_at_top_level() {
+    assert_parameter_decorator_assignments("run", "static ", false);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_method_parameter_decorators_keep_outer_receiver() {
+    assert_parameter_decorator_assignments("run", "", true);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_static_method_parameter_decorators_keep_outer_receiver() {
+    assert_parameter_decorator_assignments("run", "static ", true);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_constructor_parameter_decorators_at_top_level() {
+    assert_parameter_decorator_assignments("constructor", "", false);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_constructor_parameter_decorators_keep_outer_receiver() {
+    assert_parameter_decorator_assignments("constructor", "", true);
+}
+
+fn assert_parameter_decorator_assignments(method: &str, modifier: &str, nested: bool) {
+    for outer_modifier in ["", "static "] {
+        let declaration = format!(
+            "class Inner {{ {modifier}{method}(@d(this.decoratorWrite = 1) value = (this.parameterWrite = 1)) {{ this.bodyWrite = 1; }} }}"
+        );
+        let source = if nested {
+            format!("class Outer {{ {outer_modifier}run() {{ {declaration} }} }}")
+        } else {
+            declaration
+        };
+        let document = typescript(&source);
+        let writes = document
+            .symbols()
+            .iter()
+            .filter(|symbol| symbol.name == "decoratorWrite")
+            .collect::<Vec<_>>();
+        if nested {
+            assert_eq!(writes.len(), 1, "{source}: {:?}", declared(&document));
+            assert_eq!(writes[0].qualified_name, "Outer.decoratorWrite", "{source}");
+            assert_eq!(
+                writes[0].kinds.contains(&SymbolKind::Static),
+                !outer_modifier.is_empty(),
+                "{source}"
+            );
+        } else {
+            assert!(writes.is_empty(), "{source}: {:?}", declared(&document));
+        }
+        for name in ["bodyWrite", "parameterWrite"] {
+            let qualified = if nested {
+                format!("Outer.run.Inner.{name}")
+            } else {
+                format!("Inner.{name}")
+            };
+            assert_eq!(
+                symbol(&document, &qualified)
+                    .kinds
+                    .contains(&SymbolKind::Static),
+                !modifier.is_empty(),
+                "{source}: {qualified}"
+            );
+        }
+    }
+}
+
+fn assert_decorator_assignments(parse: fn(&str) -> SyntaxDocument, nested: bool) {
+    for modifier in ["", "static "] {
+        for declaration in [
+            "@d(this.decoratorWrite = 1) class Inner {}".to_owned(),
+            "const Inner = @d(this.decoratorWrite = 1) class {};".to_owned(),
+            "const Inner = class { @d(this.decoratorWrite = 1) field; };".to_owned(),
+            format!(
+                "class Inner {{ @d(this.decoratorWrite = 1) {modifier}run(value = (this.parameterWrite = 1)) {{ this.bodyWrite = 1; }} }}"
+            ),
+            format!(
+                "class Inner {{ @d(this.decoratorWrite = 1) {modifier}field = (this.bodyWrite = 1); }}"
+            ),
+            format!(
+                "class Inner {{ @d(this.decoratorWrite = 1) {modifier}get value() {{ this.bodyWrite = 1; return 0; }} }}"
+            ),
+            format!(
+                "class Inner {{ @d(this.decoratorWrite = 1) {modifier}set value(value) {{ this.bodyWrite = 1; }} }}"
+            ),
+        ] {
+            let source = if nested {
+                format!("class Outer {{ {modifier}run() {{ {declaration} }} }}")
+            } else {
+                declaration.clone()
+            };
+            let document = parse(&source);
+            let writes = document
+                .symbols()
+                .iter()
+                .filter(|symbol| symbol.name == "decoratorWrite")
+                .collect::<Vec<_>>();
+            if nested {
+                assert_eq!(writes.len(), 1, "{source}: {:?}", declared(&document));
+                assert_eq!(writes[0].qualified_name, "Outer.decoratorWrite", "{source}");
+                assert_eq!(
+                    writes[0].kinds.contains(&SymbolKind::Static),
+                    !modifier.is_empty(),
+                    "{source}"
+                );
+            } else {
+                assert!(writes.is_empty(), "{source}: {:?}", declared(&document));
+            }
+            for name in ["bodyWrite", "parameterWrite"] {
+                if declaration.contains(name) {
+                    let qualified = if nested {
+                        format!("Outer.run.Inner.{name}")
+                    } else {
+                        format!("Inner.{name}")
+                    };
+                    assert_eq!(
+                        symbol(&document, &qualified)
+                            .kinds
+                            .contains(&SymbolKind::Static),
+                        !modifier.is_empty(),
+                        "{source}: {qualified}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_javascript_this_assignments_in_computed_method_keys_at_top_level() {
+    assert_computed_method_keys_at_top_level(javascript);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_computed_method_keys_at_top_level() {
+    assert_computed_method_keys_at_top_level(typescript);
+}
+
+fn assert_computed_method_keys_at_top_level(parse: fn(&str) -> SyntaxDocument) {
+    for modifier in ["", "static "] {
+        let document = parse(&format!(
+            "class I {{ {modifier}[this.keyWrite = 'a'](value = (this.parameterWrite = 1)) {{
+                this.bodyWrite = 1;
+            }} }}"
+        ));
+        assert!(
+            document
+                .symbols()
+                .iter()
+                .all(|symbol| symbol.name != "keyWrite"),
+            "computed method key must not declare I.keyWrite: {:?}",
+            declared(&document)
+        );
+        for name in ["I.parameterWrite", "I.bodyWrite"] {
+            assert_eq!(
+                symbol(&document, name).kinds.contains(&SymbolKind::Static),
+                !modifier.is_empty(),
+                "{modifier}: {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_javascript_this_assignments_in_computed_method_keys_keep_outer_receiver() {
+    assert_computed_method_keys_keep_outer_receiver(javascript);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_computed_method_keys_keep_outer_receiver() {
+    assert_computed_method_keys_keep_outer_receiver(typescript);
+}
+
+fn assert_computed_method_keys_keep_outer_receiver(parse: fn(&str) -> SyntaxDocument) {
+    for outer_modifier in ["", "static "] {
+        for inner_modifier in ["", "static "] {
+            let document = parse(&format!(
+                "class Outer {{ {outer_modifier}run() {{
+                    class Inner {{
+                        {inner_modifier}[this.keyWrite = 'a'](value = (this.parameterWrite = 1)) {{
+                            this.bodyWrite = 1;
+                        }}
+                    }}
+                }} }}"
+            ));
+            assert_eq!(
+                symbol(&document, "Outer.keyWrite")
+                    .kinds
+                    .contains(&SymbolKind::Static),
+                !outer_modifier.is_empty()
+            );
+            assert_eq!(
+                document
+                    .symbols()
+                    .iter()
+                    .filter(|symbol| symbol.name == "keyWrite")
+                    .count(),
+                1
+            );
+            for name in [
+                "Outer.run.Inner.parameterWrite",
+                "Outer.run.Inner.bodyWrite",
+            ] {
+                assert_eq!(
+                    symbol(&document, name).kinds.contains(&SymbolKind::Static),
+                    !inner_modifier.is_empty(),
+                    "outer {outer_modifier}, inner {inner_modifier}: {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_this_assignments_keep_static_method_receivers() {
+    let source = "class P {
+        static init() { this.cb = () => 1; this.count = 1; (() => { this.arrow = () => 2; })(); }
+        constructor() { this.own = () => 3; }
+        run() { this.instance = () => 4; (() => { this.nested = () => 5; })(); return this.cb(); }
+    }
+    function Constructor() { this.member = () => 6; }
+    exports.P = P;";
+    for document in [javascript(source), typescript(source)] {
+        for name in ["P.cb", "P.count", "P.arrow"] {
+            assert!(
+                symbol(&document, name).kinds.contains(&SymbolKind::Static),
+                "{name} must be static"
+            );
+        }
+        for name in ["P.own", "P.instance", "P.nested", "Constructor.member"] {
+            assert!(
+                !symbol(&document, name).kinds.contains(&SymbolKind::Static),
+                "{name} must be an instance member"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_this_assignments_follow_the_nearest_receiver_inside_static_methods() {
+    let source = "class Q {
+        static get g() { this.getter = 1; return 1; }
+        static *gen() { this.generated = 1; }
+        static f() {
+            (function () { this.plain = 1; })();
+            const o = { m() { this.literal = 1; } };
+            class Inner { run() { this.inner = 1; } }
+        }
+        static() { this.named = 1; }
+    }
+    exports.Q = Q;";
+    for document in [javascript(source), typescript(source)] {
+        for (name, static_member) in [
+            ("Q.getter", true),
+            ("Q.generated", true),
+            ("Q.f.Inner.inner", false),
+            ("Q.named", false),
+        ] {
+            assert_eq!(
+                symbol(&document, name).kinds.contains(&SymbolKind::Static),
+                static_member,
+                "{name}"
+            );
+        }
+        let names = declared(&document);
+        for name in ["Q.plain", "Q.literal", "Q.f.plain", "Q.f.o.literal"] {
+            assert!(
+                !names.iter().any(|(qualified, _, _)| *qualified == name),
+                "{name}"
+            );
+        }
+    }
+    let document = typescript(
+        "class R { public static f(this: typeof R): void { this.typed = 1; } }
+        export { R };",
+    );
+    assert!(
+        symbol(&document, "R.typed")
+            .kinds
+            .contains(&SymbolKind::Static)
+    );
+}
+
+#[test]
+fn test_this_assignments_in_static_blocks_and_arrow_fields() {
+    for initializer in ["static { BODY }", "static init = () => { BODY };"] {
+        let source = format!(
+            "class P {{ {} }} exports.P = P;",
+            initializer.replace(
+                "BODY",
+                "this.cb = () => 1; this.count = 1;
+                (() => { this.arrow = () => 2; })();
+                (function () { this.plain = () => 3; })();
+                const object = { method() { this.literal = () => 4; } };
+                class Inner {
+                    [(() => { this.outerKey = () => 8; })()] = 0;
+                    static { this.innerStatic = () => 5; }
+                    static init = () => { this.innerArrow = () => 6; };
+                    run = () => { this.innerInstance = () => 7; };
+                }",
+            )
+        );
+        for document in [javascript(&source), typescript(&source)] {
+            for name in ["P.cb", "P.count", "P.arrow", "P.outerKey"] {
+                assert!(
+                    symbol(&document, name).kinds.contains(&SymbolKind::Static),
+                    "{initializer}: {name}"
+                );
+            }
+            for (name, static_member) in [
+                ("innerStatic", true),
+                ("innerArrow", true),
+                ("innerInstance", false),
+            ] {
+                let member = document
+                    .symbols()
+                    .iter()
+                    .find(|symbol| symbol.name == name)
+                    .expect("nested class member");
+                assert!(
+                    member
+                        .container
+                        .as_deref()
+                        .is_some_and(|c| c.ends_with("Inner"))
+                );
+                assert_eq!(member.kinds.contains(&SymbolKind::Static), static_member);
+            }
+            assert!(
+                document
+                    .symbols()
+                    .iter()
+                    .all(|symbol| { !matches!(symbol.name.as_str(), "plain" | "literal") })
+            );
+        }
+    }
+}
+
+#[test]
 fn test_commonjs_local_object_members_distinguish_receiver_declarations_from_body_aliases() {
     for (source, method, alias) in [
         (

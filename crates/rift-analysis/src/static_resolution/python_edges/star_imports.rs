@@ -4,7 +4,7 @@
 //! name of the module without a leading underscore. A binding of the name after the star import
 //! replaces it, and the star import replaces a binding before it.
 
-use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind};
+use rift_syntax::{ByteRange, PythonKeyword, StaticBinding, StaticBindingKind};
 
 use super::super::{Binding, File, Index, Work};
 use super::{EdgePythonModules, Scope};
@@ -178,7 +178,10 @@ impl<'source> Index<'source> {
                     .is_some_and(|exported| module.text(exported) == Some(name))
             }));
         }
-        if !module.python_held_bindings("__all__").is_empty() {
+        if !module
+            .python_held_bindings(PythonKeyword::All.as_str())
+            .is_empty()
+        {
             return None;
         }
         if name.starts_with('_') {
@@ -221,7 +224,7 @@ impl<'source> File<'source> {
         &self,
     ) -> impl Iterator<Item = &'source StaticBinding> {
         self.by_name
-            .get("*")
+            .get(PythonKeyword::Star.as_str())
             .into_iter()
             .flatten()
             .copied()

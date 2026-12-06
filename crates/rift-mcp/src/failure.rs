@@ -372,7 +372,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.mcp.proxy_identity_failed",
                 "rift.mcp.proxy_task_failed",
                 "rift.mcp.proxy_unexpected_quit",
-                "rift.ranking.capabilities_incompatible",
                 "rift.ranking.document_field_length",
                 "rift.ranking.document_identity_empty",
                 "rift.search.encode_failed",

@@ -212,6 +212,8 @@ const PROPERTY_SIGNATURE_KIND: &str = "property_signature";
 const INTERFACE_BODY_KIND: &str = "interface_body";
 /// Grammar spelling of a `class_body`.
 const CLASS_BODY_KIND: &str = "class_body";
+/// Grammar spelling of a class `static { ... }` block.
+const CLASS_STATIC_BLOCK_KIND: &str = "class_static_block";
 /// Grammar spelling of the root `program`, whose statements sit at module
 /// scope.
 const PROGRAM_KIND: &str = "program";
@@ -493,6 +495,15 @@ pub(crate) struct EcmaScriptKinds {
     enum_body: Option<u16>,
     property_identifier: u16,
     method_definition: u16,
+    /// The body a class member sits in.
+    class_body: u16,
+    /// A class `static { ... }` block, where `this` is the class.
+    class_static_block: u16,
+    /// A function declaration, where `this` is an instance of the function.
+    function_declaration: u16,
+    /// Non-arrow function expressions and generator declarations: each binds its own
+    /// `this`.
+    receiver_resets: Vec<u16>,
     /// Constructor parameters that can declare a property; empty on the
     /// JavaScript grammar.
     formal_parameter_kinds: Vec<u16>,
@@ -629,6 +640,16 @@ impl EcmaScriptKinds {
             enum_body: None,
             property_identifier: kind_id(language, PROPERTY_IDENTIFIER_KIND),
             method_definition: kind_id(language, METHOD_DEFINITION_KIND),
+            class_body: kind_id(language, CLASS_BODY_KIND),
+            class_static_block: kind_id(language, CLASS_STATIC_BLOCK_KIND),
+            function_declaration: kind_id(language, FUNCTION_DECLARATION_KIND),
+            receiver_resets: [
+                FUNCTION_EXPRESSION_KIND,
+                GENERATOR_FUNCTION_KIND,
+                GENERATOR_FUNCTION_DECLARATION_KIND,
+            ]
+            .map(|kind| kind_id(language, kind))
+            .to_vec(),
             formal_parameter_kinds: Vec::new(),
             readonly_token: None,
             pattern: None,

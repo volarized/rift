@@ -1624,7 +1624,6 @@ mod tests {
             "bounds": {
             "supported_package_managers": managers,
                     "supported_features": ["context", "search", "symbols", "edges", "facets"],
-                    "publication_format": "rift-package-index-v2",
                     "analyzer_revision": "analyzer-v1",
                     "corpus_revision": "corpus-v1",
                     "required_search_fields": ["name","qualified_name","documentation","signature"],

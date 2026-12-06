@@ -9,7 +9,7 @@ use rift_protocol::{
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::generated::{PackageDocumentationHit, PackageSearchHit, PublicationFormat, Warning};
+use crate::generated::{PackageDocumentationHit, PackageSearchHit, Warning};
 
 /// One symbol or documentation result from the global index.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,8 +57,6 @@ pub struct PackageSearchPage {
     pub revision: String,
     /// Warnings attached to this page.
     pub warnings: Vec<Warning>,
-    /// Publication format used by the package index.
-    pub publication_format: PublicationFormat,
     /// Analyzer revision shared by this view.
     pub analyzer_revision: String,
     /// Corpus revision shared by this view.
@@ -185,7 +183,6 @@ mod tests {
     #[test]
     fn empty_page_requires_original_captured_view() {
         let mut value = json!({"items": [], "warnings": [], "pagination":{"page":1,"pages":0,"max_results":10,"total":0}, "revision":"corpus",
-            "publication_format": "rift-package-index-v2",
             "analyzer_revision": "analyzer", "corpus_revision": "corpus"});
         assert!(serde_json::from_value::<PackageSearchPage>(value.clone()).is_err());
         value["view"] = json!({"id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",

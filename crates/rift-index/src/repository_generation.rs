@@ -171,7 +171,7 @@ impl RepositoryView {
         let owner = serde_json::to_vec(owner)
             .map_err(|error| storage_error(&store.path, "open generation", error))?;
         let mut scope = Sha256::new();
-        field(&mut scope, b"rift-index-generation-1");
+        field(&mut scope, b"rift-index-generation");
         field(&mut scope, store.analyzer.as_str().as_bytes());
         field(&mut scope, location.relative.as_os_str().as_encoded_bytes());
         field(&mut scope, &owner);

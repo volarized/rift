@@ -1,4 +1,4 @@
-use rift_protocol::index::{PACKAGE_PUBLICATION_FORMAT_REVISION, PackagePublication};
+use rift_protocol::index::PackagePublication;
 use serde_json::{Value, json};
 
 use super::{decode_package_publication, encode_package_publication, record_digest};
@@ -36,8 +36,6 @@ fn publication() -> PackagePublication {
     };
     let call = SOURCE.find("len").expect("call occurrence");
     let mut publication = serde_json::from_value(json!({
-        "format_revision": PACKAGE_PUBLICATION_FORMAT_REVISION,
-        "identity_format": rift_protocol::identity::SYMBOL_FQDN_FORMAT_REVISION,
         "analyzer_revision": "00000000", "namespace": owner, "source_digest": "00000000",
         "revision": "rift://revision/pypi/demo@1.0.0",
         "units": [{
@@ -520,11 +518,17 @@ fn package_records_conform_to_the_publication_schema() {
 }
 
 #[test]
-fn package_records_accept_only_the_current_revision_and_shape() {
-    let mut expected = publication();
+fn package_records_refuse_a_file_that_is_not_the_current_shape() {
+    let expected = publication();
     let flat = rift_protocol::canonical::canonical_json(&expected).expect("flat artifact");
     assert!(decode_package_publication(flat.as_bytes()).is_err());
 
-    expected.format_revision = PACKAGE_PUBLICATION_FORMAT_REVISION - 1;
-    assert!(encode_package_publication(&expected).is_err());
+    let encoded = encode_package_publication(&expected).expect("encode publication");
+    let mut frame: Value = serde_json::from_str(&encoded).expect("record frame");
+    frame["header"]
+        .as_object_mut()
+        .expect("header")
+        .insert("unknown_field".to_owned(), json!(1));
+    let bytes = rift_protocol::canonical::canonical_json(&frame).expect("encode extra field");
+    assert!(decode_package_publication(bytes.as_bytes()).is_err());
 }

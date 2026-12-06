@@ -6,13 +6,22 @@ use rift_error::RiftError;
 use tree_sitter::Node;
 
 use super::EdgePythonKinds;
+use crate::PythonKeyword;
 use crate::extract::byte_range;
 use crate::static_analysis::StaticFactsParts;
 use crate::{ByteRange, StaticBinding, StaticBindingKind};
 
 /// List methods after which the elements are the ones appended so far.
-const METHODS: [&str; 9] = [
-    "append", "clear", "copy", "count", "index", "pop", "remove", "reverse", "sort",
+const METHODS: [PythonKeyword; 9] = [
+    PythonKeyword::Append,
+    PythonKeyword::Clear,
+    PythonKeyword::Copy,
+    PythonKeyword::Count,
+    PythonKeyword::Index,
+    PythonKeyword::Pop,
+    PythonKeyword::Remove,
+    PythonKeyword::Reverse,
+    PythonKeyword::Sort,
 ];
 
 /// The empty lists of one name, by the start of the scope each is bound in.
@@ -116,11 +125,17 @@ impl EdgePythonKinds {
                     && holder
                         .child_by_field_id(self.member)
                         .and_then(|method| source.get(method.byte_range()))
+                        .and_then(PythonKeyword::parse)
                         .is_some_and(|method| METHODS.contains(&method)));
         }
         id == self.argument_list
             && holder.named_child_count() == 1
-            && function.is_some_and(|function| source.get(function.byte_range()) == Some("len"))
+            && function.is_some_and(|function| {
+                source
+                    .get(function.byte_range())
+                    .and_then(PythonKeyword::parse)
+                    == Some(PythonKeyword::Len)
+            })
     }
 }
 

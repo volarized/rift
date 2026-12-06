@@ -1,12 +1,6 @@
 error_namespace! {
     ranking;
 
-    capabilities_incompatible {
-        message = "index capabilities cannot be combined for ranking",
-        action = "report this internal failure with its full context",
-        fields = {},
-    }
-
     document_field_length {
         message = "document field {subject} exceeds its accepted byte limit of {limit} bytes",
         action = "report this internal failure with its full context",

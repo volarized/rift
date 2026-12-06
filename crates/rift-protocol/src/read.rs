@@ -1936,8 +1936,6 @@ pub enum GlobalFailureClass {
     InvalidResponse,
     /// The response exceeded its byte or item bound.
     ResponseTruncated,
-    /// The publication format was not supported.
-    PublicationFormat,
     /// The response named an unsupported corpus revision.
     CorpusRevision,
     /// The response omitted a required field set.
@@ -4068,11 +4066,11 @@ mod tests {
             ),
             (
                 ReadWarning::GlobalPublicationIncompatible {
-                    failure_class: GlobalFailureClass::PublicationFormat,
+                    failure_class: GlobalFailureClass::CorpusRevision,
                 },
                 json!({
                     "code": "global_publication_incompatible",
-                    "failure_class": "publication_format",
+                    "failure_class": "corpus_revision",
                 }),
             ),
             (
@@ -4458,7 +4456,6 @@ mod tests {
                 json!("non_success_response"),
                 json!("invalid_response"),
                 json!("response_truncated"),
-                json!("publication_format"),
                 json!("corpus_revision"),
                 json!("required_field_set"),
             ]

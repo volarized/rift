@@ -1114,6 +1114,56 @@ fn test_typescript_base_members_exclude_locals_in_a_same_named_function() {
 }
 
 #[test]
+fn test_ecmascript_static_method_this_members_stay_off_instances() {
+    let source = "class P { static init() { this.cb = () => 1; } run() { return this.cb(); } }";
+    for (language, path) in [("javascript", "main.js"), ("typescript", "main.ts")] {
+        let result = resolution(language, &[(path, source)], &[], WORK_MAX);
+        assert_eq!(
+            calls(&result, path)
+                .filter(|call| target_path_ends_with(call, &["cb"]))
+                .count(),
+            0,
+            "{language}"
+        );
+    }
+}
+
+#[test]
+fn test_ecmascript_static_blocks_and_arrow_fields_declare_class_members() {
+    for initializer in ["static { BODY }", "static init = () => { BODY };"] {
+        let source = format!(
+            "class P {{ {} run() {{ this.cb(); this.arrow(); }} }}
+            P.cb(); P.arrow(); P.plain(); P.literal(); P.inner();",
+            initializer.replace(
+                "BODY",
+                "this.cb = () => 1;
+                (() => { this.arrow = () => 2; })();
+                (function () { this.plain = () => 3; })();
+                const object = { method() { this.literal = () => 4; } };
+                class Inner { static { this.inner = () => 5; } }
+                Inner.inner();",
+            )
+        );
+        for (language, path) in [("javascript", "main.js"), ("typescript", "main.ts")] {
+            let result = resolution(language, &[(path, &source)], &[], WORK_MAX);
+            let found = calls(&result, path)
+                .filter(|call| {
+                    ["cb", "arrow", "plain", "literal", "inner"]
+                        .iter()
+                        .any(|name| target_path_ends_with(call, &[name]))
+                })
+                .map(|call| source_of(call, &source))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                found,
+                ["Inner.inner()", "P.cb()", "P.arrow()"],
+                "{language}: {initializer}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_typescript_static_blocks_and_nested_headers_keep_their_receivers() {
     let source = "class Base { static leaf() {} static make() { return Base; } static init() { class Nested extends this.make() {} } static { this.leaf(); } }";
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);

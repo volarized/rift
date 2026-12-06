@@ -24,7 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, SyntaxSymbol,
+    ByteRange, PythonKeyword, StaticBinding, StaticBindingKind, StaticCall, StaticCallee,
+    SyntaxSymbol,
 };
 
 pub(super) use self::star_imports::Read;
@@ -353,13 +354,18 @@ impl<'source> Index<'source> {
         member: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        for binding in file.by_name.get("super").into_iter().flatten() {
+        for binding in file
+            .by_name
+            .get(PythonKeyword::Super.as_str())
+            .into_iter()
+            .flatten()
+        {
             if !work.charge() || binding.scope.contains(receiver.start) {
                 return None;
             }
         }
         if !matches!(
-            self.python_read(file, "super", receiver.start, work),
+            self.python_read(file, PythonKeyword::Super.as_str(), receiver.start, work),
             Read::Missing
         ) {
             return None;
@@ -539,7 +545,8 @@ impl<'source> Index<'source> {
                 else {
                     continue;
                 };
-                if file.text(binding.name) != Some("*")
+                if file.text(binding.name).and_then(PythonKeyword::parse)
+                    != Some(PythonKeyword::Star)
                     || file
                         .text(module)
                         .is_none_or(|name| name.bytes().all(|byte| byte == b'.'))
@@ -938,7 +945,7 @@ impl<'source> File<'source> {
 }
 
 fn is_super(text: &str) -> bool {
-    text.strip_prefix("super")
+    text.strip_prefix(PythonKeyword::Super.as_str())
         .and_then(|rest| rest.trim().strip_prefix('('))
         .and_then(|rest| rest.trim().strip_suffix(')'))
         .is_some_and(|arguments| arguments.trim().is_empty())
@@ -1099,7 +1106,7 @@ impl<'source> Index<'source> {
             && file.python_guard_available(selected, position, work)
             && (!guard
                 || matches!(
-                    self.python_star(file, "isinstance", position, work),
+                    self.python_star(file, PythonKeyword::Isinstance.as_str(), position, work),
                     StarName::None
                 )))
         .then_some(selected)
@@ -1319,7 +1326,7 @@ impl File<'_> {
         }
         let shadowed = self
             .by_name
-            .get("isinstance")
+            .get(PythonKeyword::Isinstance.as_str())
             .into_iter()
             .flatten()
             .any(|binding| !work.charge() || binding.scope.contains(selected.name.start));

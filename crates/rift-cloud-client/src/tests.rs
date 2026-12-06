@@ -119,7 +119,6 @@ enum OperationFixture {
     RepeatedPage,
     PageRevisionChange,
     UnrequestedPackage,
-    InvalidPublication,
     MissingRequiredField,
     TightBounds,
     TightRequestBound,
@@ -572,9 +571,6 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
                 value["bounds"]["source_bytes_max"] = serde_json::json!(source_bytes_max);
             }
         }
-        OperationFixture::InvalidPublication => {
-            value["publication_format"] = serde_json::json!("other");
-        }
         OperationFixture::MissingRequiredField => {
             value["required_search_fields"] = serde_json::json!(["name"]);
         }
@@ -939,7 +935,7 @@ fn search_page_json(
     serde_json::json!({
         "items":[search_hit_json(package, suffix)],
         "revision":"corpus-v1", "pagination":{"page":1,"pages":1,"max_results":20,"total":1},
-        "warnings":[], "publication_format":"rift-package-index-v2",
+        "warnings":[],
         "analyzer_revision":analyzer, "corpus_revision":"corpus-v1",
         "view":{"id":"a".repeat(64),"expires_at":"2026-10-10T10:05:00Z"}
     })
@@ -972,7 +968,6 @@ fn capabilities_json() -> String {
         "supported_package_managers": ["cargo"],
         "edge_features": [],
         "supported_features": ["context", "search", "symbols"],
-        "publication_format": "rift-package-index-v2",
         "analyzer_revision": "analyzer-v1",
         "corpus_revision": "corpus-v1",
         "required_search_fields": [
@@ -1403,9 +1398,9 @@ fn test_generated_values_allow_response_additions_and_reject_request_additions()
         Some(&serde_json::json!("ignored by this client"))
     );
     assert_eq!(
-        serde_json::from_value::<PublicationFormat>(serde_json::json!("future-format"))
+        serde_json::from_value::<WarningCode>(serde_json::json!("future-code"))
             .expect("extensible response enum must decode"),
-        PublicationFormat::Unknown
+        WarningCode::Unknown
     );
 
     let mut request = serde_json::json!({
@@ -3091,13 +3086,6 @@ fn test_package_selection_distinguishes_exact_registry_owners() {
 
 #[tokio::test]
 async fn test_fixture_rejects_invalid_capabilities() {
-    let (_server, client) = operation_client(OperationFixture::InvalidPublication).await;
-    assert_registered_field(
-        &(client.capabilities().await).expect_err("registered refusal"),
-        "rift.client.response_invalid",
-        "publication_format",
-    );
-
     let (_server, client) = operation_client(OperationFixture::MissingRequiredField).await;
     assert_registered_field(
         &(client.capabilities().await).expect_err("registered refusal"),

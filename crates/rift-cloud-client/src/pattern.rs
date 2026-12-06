@@ -167,7 +167,6 @@ pub(crate) struct PatternPageCheck<'a> {
 impl PatternPageCheck<'_> {
     pub(crate) fn validate(&self, page: &PackagePatternPage) -> Result<(), RiftError> {
         PageMetadata {
-            publication_format: &page.publication_format,
             analyzer_revision: &page.analyzer_revision,
             corpus_revision: &page.corpus_revision,
             documentation_revision: None,

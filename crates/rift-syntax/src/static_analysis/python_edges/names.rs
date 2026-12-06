@@ -7,11 +7,11 @@ use rift_error::RiftError;
 use tree_sitter::{Language, Node};
 
 use super::{EdgePythonKinds, edge_enclosing};
-use crate::ByteRange;
 use crate::extract::{Visited, byte_range};
 use crate::static_analysis::{
     PythonDeletion, StaticBinding, StaticBindingKind, StaticFactsParts, StaticReference, kind,
 };
+use crate::{ByteRange, PythonKeyword, PythonNodeKind};
 
 /// Syntax elements around a name that state its use.
 pub(super) struct NameKinds {
@@ -38,43 +38,46 @@ pub(super) struct NameKinds {
 
 impl NameKinds {
     pub(super) fn new(grammar: &Language) -> Self {
-        let id = |name| kind(grammar, name);
+        let id = |name: PythonNodeKind| kind(grammar, name.as_str());
         Self {
             containers: [
-                id("pattern_list"),
-                id("tuple_pattern"),
-                id("list_pattern"),
-                id("list_splat_pattern"),
-                id("dictionary_splat_pattern"),
-                id("tuple"),
-                id("list"),
-                id("list_splat"),
-                id("parenthesized_expression"),
-                id("expression_list"),
+                id(PythonNodeKind::PatternList),
+                id(PythonNodeKind::TuplePattern),
+                id(PythonNodeKind::ListPattern),
+                id(PythonNodeKind::ListSplatPattern),
+                id(PythonNodeKind::DictionarySplatPattern),
+                id(PythonNodeKind::Tuple),
+                id(PythonNodeKind::List),
+                id(PythonNodeKind::ListSplat),
+                id(PythonNodeKind::ParenthesizedExpression),
+                id(PythonNodeKind::ExpressionList),
             ],
-            as_target: id("as_pattern_target"),
-            as_pattern: id("as_pattern"),
-            except: id("except_clause"),
-            delete: id("delete_statement"),
-            case: id("case_pattern"),
+            as_target: id(PythonNodeKind::AsPatternTarget),
+            as_pattern: id(PythonNodeKind::AsPattern),
+            except: id(PythonNodeKind::ExceptClause),
+            delete: id(PythonNodeKind::DeleteStatement),
+            case: id(PythonNodeKind::CasePattern),
             captures: [
-                id("case_pattern"),
-                id("union_pattern"),
-                id("keyword_pattern"),
-                id("dict_pattern"),
+                id(PythonNodeKind::CasePattern),
+                id(PythonNodeKind::UnionPattern),
+                id(PythonNodeKind::KeywordPattern),
+                id(PythonNodeKind::DictPattern),
             ],
-            class_pattern: id("class_pattern"),
-            splat: id("splat_pattern"),
-            dotted: id("dotted_name"),
-            type_alias: id("type_alias_statement"),
-            expression_statement: id("expression_statement"),
-            parenthesized: id("parenthesized_expression"),
+            class_pattern: id(PythonNodeKind::ClassPattern),
+            splat: id(PythonNodeKind::SplatPattern),
+            dotted: id(PythonNodeKind::DottedName),
+            type_alias: id(PythonNodeKind::TypeAliasStatement),
+            expression_statement: id(PythonNodeKind::ExpressionStatement),
+            parenthesized: id(PythonNodeKind::ParenthesizedExpression),
             named: [
-                id("keyword_argument"),
-                id("default_parameter"),
-                id("typed_default_parameter"),
+                id(PythonNodeKind::KeywordArgument),
+                id(PythonNodeKind::DefaultParameter),
+                id(PythonNodeKind::TypedDefaultParameter),
             ],
-            stated: [id("typed_parameter"), id("keyword_pattern")],
+            stated: [
+                id(PythonNodeKind::TypedParameter),
+                id(PythonNodeKind::KeywordPattern),
+            ],
         }
     }
 }
@@ -245,7 +248,8 @@ impl Names<'_> {
             if binding.kind == StaticBindingKind::PythonGlobal {
                 global.insert((binding.scope, name));
             }
-            star |= name == "*" && binding.scope == module;
+            star |=
+                PythonKeyword::parse(name) == Some(PythonKeyword::Star) && binding.scope == module;
             if held(&binding.scope) || shares(binding.kind) {
                 shared.insert(name);
             }

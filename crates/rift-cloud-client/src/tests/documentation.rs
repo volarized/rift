@@ -323,11 +323,6 @@ fn documentation_pages_refuse_foreign_packages_and_invalid_metadata() {
         ),
         ("/analyzer_revision", json!(""), "revision"),
         (
-            "/publication_format",
-            json!("rift-package-index-v1"),
-            "publication_format",
-        ),
-        (
             "/warnings",
             json!([{"code":"source_unavailable","detail":""}]),
             "warnings",

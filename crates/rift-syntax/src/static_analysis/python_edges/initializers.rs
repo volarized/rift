@@ -11,6 +11,7 @@ use crate::extract::{Visited, byte_range};
 use crate::static_analysis::{
     StaticCall, StaticFactsParts, StaticPythonInitializer, StaticPythonInitializerField, kind,
 };
+use crate::{PythonKeyword, PythonNodeKind};
 
 struct InitializerKinds {
     statement: u16,
@@ -24,16 +25,22 @@ fn kinds() -> &'static InitializerKinds {
     static KINDS: OnceLock<InitializerKinds> = OnceLock::new();
     KINDS.get_or_init(|| {
         let grammar = tree_sitter_python::LANGUAGE.into();
-        let id = |name| kind(&grammar, name);
+        let id = |name: PythonNodeKind| kind(&grammar, name.as_str());
         InitializerKinds {
-            statement: id("expression_statement"),
-            pass: id("pass_statement"),
-            string: id("string"),
+            statement: id(PythonNodeKind::ExpressionStatement),
+            pass: id(PythonNodeKind::PassStatement),
+            string: id(PythonNodeKind::String),
             literals: [
-                "none", "true", "false", "string", "integer", "float", "ellipsis",
+                PythonNodeKind::None,
+                PythonNodeKind::True,
+                PythonNodeKind::False,
+                PythonNodeKind::String,
+                PythonNodeKind::Integer,
+                PythonNodeKind::Float,
+                PythonNodeKind::Ellipsis,
             ]
             .map(id),
-            splats: ["dictionary_splat", "list_splat"].map(id),
+            splats: [PythonNodeKind::DictionarySplat, PythonNodeKind::ListSplat].map(id),
         }
     })
 }
@@ -161,11 +168,15 @@ impl EdgePythonKinds {
             }
             let name = source.get(option.child_by_field_id(self.name.get())?.byte_range())?;
             let value = source.get(option.child_by_field_id(self.default_value)?.byte_range())?;
-            match (name, value) {
-                ("kw_only", "True" | "False") if keyword_only.is_none() => {
-                    keyword_only = Some(value == "True");
+            match (PythonKeyword::parse(name), PythonKeyword::parse(value)) {
+                (Some(PythonKeyword::KwOnly), Some(PythonKeyword::True | PythonKeyword::False))
+                    if keyword_only.is_none() =>
+                {
+                    keyword_only = Some(PythonKeyword::parse(value) == Some(PythonKeyword::True));
                 }
-                ("init", "True") if init.is_none() => init = Some(true),
+                (Some(PythonKeyword::Init), Some(PythonKeyword::True)) if init.is_none() => {
+                    init = Some(true);
+                }
                 _ => return None,
             }
         }
@@ -207,8 +218,13 @@ impl EdgePythonKinds {
                     return Ok(None);
                 };
                 if matches!(
-                    name,
-                    "__init__" | "__new__" | "__attrs_init_subclass__" | "__init_subclass__"
+                    PythonKeyword::parse(name),
+                    Some(
+                        PythonKeyword::DunderInit
+                            | PythonKeyword::DunderNew
+                            | PythonKeyword::AttrsInitSubclass
+                            | PythonKeyword::InitSubclass
+                    )
                 ) || !names.insert(name)
                 {
                     return Ok(None);

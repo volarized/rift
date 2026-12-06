@@ -489,7 +489,6 @@ fn capabilities(options: &FixtureOptions) -> Value {
         "supported_package_managers": ["cargo"],
         "edge_features": [],
         "supported_features": features,
-        "publication_format": "rift-package-index-v2",
         "analyzer_revision": "analyzer-v1",
         "corpus_revision": "corpus-v1",
         "documentation_revision": "0123abcd",
@@ -748,7 +747,6 @@ fn page(items: &[Value], warnings: &Value) -> Value {
     json!({
         "items": items,
         "warnings": warnings,
-        "publication_format": "rift-package-index-v2",
         "analyzer_revision": "analyzer-v1",
         "corpus_revision": "corpus-v1",
         "documentation_revision": "0123abcd",

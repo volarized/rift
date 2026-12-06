@@ -880,7 +880,6 @@ fn bounds_value() -> Value {
             "facets",
             "edges",
         ],
-        "publication_format": "rift-package-index-v2",
         "analyzer_revision": "8f3371e3",
         "corpus_revision": "9ed97ad7",
         "required_search_fields": ["name", "qualified_name", "documentation", "signature"],
@@ -1267,7 +1266,6 @@ fn search_200_valid_value() -> Value {
     json!({
         "items": search_200_valid_value_items(),
         "warnings": [],
-        "publication_format": "rift-package-index-v2",
         "analyzer_revision": "8f3371e3",
         "corpus_revision": "9ed97ad7",
         "documentation_revision": "8f3371e3",
@@ -1521,7 +1519,6 @@ fn search_200_documentation_value() -> Value {
     json!({
         "items": search_200_documentation_value_items(),
         "warnings": [],
-        "publication_format": "rift-package-index-v2",
         "analyzer_revision": "8f3371e3",
         "corpus_revision": "9ed97ad7",
         "documentation_revision": "8f3371e3",
@@ -2178,7 +2175,6 @@ fn patterns_200_valid_value() -> Value {
         "pattern": "pub fn format",
         "items": patterns_200_valid_value_items(),
         "warnings": [],
-        "publication_format": "rift-package-index-v2",
         "analyzer_revision": "8f3371e3",
         "corpus_revision": "9ed97ad7",
         "view": {
