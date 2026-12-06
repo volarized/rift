@@ -292,7 +292,7 @@ const WINDOW_SOURCE_BYTES_MAX: u64 = 64 << 10;
 const WINDOW_LAUNCH_ALLOWANCE: Duration = Duration::from_secs(8);
 /// Longest one `rift server logs` read of a failure window waits: its launch, and one
 /// [`rift_tracing::METRICS_BUSY_TIMEOUT_MS`] for each statement of the read that can meet
-/// another connection's lock on `.rift/metrics` (the schema version read and the page
+/// another connection's lock on `.rift/metrics` (the record table check and the page
 /// query). The command installs no log sink, so it waits for no settlement of a server.
 const WINDOW_READ_SHARE: Duration = WINDOW_LAUNCH_ALLOWANCE.saturating_add(Duration::from_millis(
     2 * rift_tracing::METRICS_BUSY_TIMEOUT_MS,

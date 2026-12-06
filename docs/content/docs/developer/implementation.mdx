@@ -583,8 +583,8 @@ and no lock file.
 
 `rift server logs` opens a `query_only` connection of
 its own through `LogReader`, which never creates the file or a table and never switches the
-journal mode. The file carries its schema version in `PRAGMA user_version`: a writer that finds another version drops
-`log_records` and creates it again, and a reader refuses.
+journal mode. A writer that finds a `log_records` table whose definition differs from the current one
+drops it and creates it again; a reader answers no records while the table is absent.
 
 The metrics database's bounds are compiled: `METRICS_BUSY_TIMEOUT_MS`, 1 s, and a 4 MiB
 write-ahead log limit. A log read therefore never inherits a search wait, and `rift server logs`
