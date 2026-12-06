@@ -11,6 +11,7 @@ mod rebinding;
 mod receiver_guards;
 mod references;
 mod slots;
+mod star_imports;
 
 pub(super) use aliases::{ClassAliases, ModuleAliases};
 pub(super) use annotations::quoted_type_text;
@@ -26,6 +27,7 @@ use rift_syntax::{
     ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, SyntaxSymbol,
 };
 
+use self::star_imports::{Read, StarName};
 use super::{Binding, File, Index, StaticOccurrence, Target, Work};
 use crate::analyzer::module::python::{importable_namespace, python_import_target};
 
@@ -355,6 +357,12 @@ impl<'source> Index<'source> {
                 return None;
             }
         }
+        if !matches!(
+            self.python_read(file, "super", receiver.start, work),
+            Read::Missing
+        ) {
+            return None;
+        }
         let caller = file.enclosing_callable(call.range)?;
         let receivers = file.python_receivers.get(&caller.symbol.item_range)?;
         for &binding in receivers {
@@ -443,8 +451,11 @@ impl<'source> Index<'source> {
         }
         let mut names = file.text(range)?.splitn(2, '.').map(str::trim);
         let name = names.next()?;
-        let binding = edge_python_binding(self, file, name, range.start, work)?;
-        let value = self.binding_value(file, binding, work)?;
+        let value = match self.python_read(file, name, range.start, work) {
+            Read::Binding(binding) => self.binding_value(file, binding, work)?,
+            Read::Star(module) => self.export_value(module, name, work)?,
+            Read::Missing | Read::Blocked => return None,
+        };
         Some((value, names.next().unwrap_or("")))
     }
 
@@ -811,6 +822,10 @@ impl<'source> Index<'source> {
         if implementation.document.facts.has_errors()
             || implementation.python_globals.contains_key(name)
             || implementation.blocked(0, work)
+            || !matches!(
+                self.python_star_export(implementation, name, work),
+                StarName::None
+            )
         {
             return Some(implementation);
         }
@@ -975,8 +990,24 @@ enum ScopeLookup {
 
 impl<'source> Index<'source> {
     /// The binding a read of `name` at `position` selects; missing when no scope the read
-    /// reaches binds the name.
+    /// reaches binds the name, and blocked when a star import binds it.
     pub(super) fn python_binding(
+        &self,
+        file: &File<'source>,
+        name: &str,
+        position: u64,
+        work: &mut Work,
+    ) -> Binding<'source> {
+        match self.python_read(file, name, position, work) {
+            Read::Binding(binding) => Binding::Found(binding),
+            Read::Missing => Binding::Missing,
+            Read::Star(_) | Read::Blocked => Binding::Blocked,
+        }
+    }
+
+    /// The binding of the scopes a read of `name` at `position` reaches, without the names
+    /// star imports bind.
+    fn python_scope_read(
         &self,
         file: &File<'source>,
         name: &str,
@@ -1061,8 +1092,15 @@ impl<'source> Index<'source> {
                     self.python_guarded_receiver(file, name, scope, position, candidates, work)
                 })?,
         };
+        // A star import can bind the `isinstance` a guard reads.
+        let guard = matches!(selected.kind, StaticBindingKind::PythonGuard { .. });
         (selected.available_from <= position
-            && file.python_guard_available(selected, position, work))
+            && file.python_guard_available(selected, position, work)
+            && (!guard
+                || matches!(
+                    self.python_star(file, "isinstance", position, work),
+                    StarName::None
+                )))
         .then_some(selected)
     }
 }

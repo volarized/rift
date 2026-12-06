@@ -1184,7 +1184,9 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
     let tight_incumbents = prior
         .iter()
         .filter(|edge| {
-            edge.kinds == [EdgeKind::Contains] || target(edge, "/demo/named.py", "/demo/leaf#Item")
+            edge.kinds == [EdgeKind::Contains]
+                || target(edge, "/demo/named.py", "/demo/leaf#Item")
+                || target(edge, "/demo/relative.py", "/demo")
         })
         .cloned()
         .collect::<Vec<_>>();

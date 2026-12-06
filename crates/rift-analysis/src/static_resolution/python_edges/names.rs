@@ -9,6 +9,7 @@ use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind, SyntaxSymbol};
 use super::super::{
     ExternalOccurrence, File, Index, StaticOccurrence, StaticResolution, Target, Work,
 };
+use super::star_imports::StarName;
 use super::{EdgePythonModules, ModuleName, Scope, ScopeLookup};
 use crate::analyzer::module::python::is_scoped_alias;
 
@@ -515,6 +516,14 @@ impl<'source> Index<'source> {
                 .into_iter()
                 .filter(|binding| Scope::of(file, binding) == scope)
                 .collect(),
+            // A write replaces what a star import binds, like an import.
+            None if !matches!(
+                self.python_star(file, name, range.start, work),
+                StarName::None
+            ) =>
+            {
+                return Name::Refused;
+            }
             None => file.python_held_bindings(name),
         };
         if held.iter().copied().any(imports) {
@@ -606,10 +615,21 @@ impl<'source> Index<'source> {
     fn python_module_name(
         &self,
         file: &File<'source>,
-        name: &str,
+        name: &'source str,
         position: u64,
         work: &mut Work,
     ) -> Name<'source> {
+        match self.python_star(file, name, position, work) {
+            StarName::None => {}
+            StarName::Module(module) => {
+                let Some(selected) = self.python_export_file(module, name, work) else {
+                    return Name::Refused;
+                };
+                let name = (selected.document.path.as_str(), name);
+                return self.python_exported_name(name, &mut ImportedNames::new(), work);
+            }
+            StarName::Unknown => return Name::Refused,
+        }
         let module = file.python_module_bindings(name);
         let global = file.python_globals.get(name).into_iter().flatten();
         let mut reached = global.copied().collect::<Vec<_>>();
@@ -1081,7 +1101,7 @@ impl<'source> File<'source> {
     }
 
     /// The bindings of a name in module statements.
-    fn python_module_bindings(&self, name: &str) -> Vec<&'source StaticBinding> {
+    pub(super) fn python_module_bindings(&self, name: &str) -> Vec<&'source StaticBinding> {
         let bindings = self.by_name.get(name).into_iter().flatten().copied();
         bindings
             .filter(|binding| {
@@ -1092,7 +1112,7 @@ impl<'source> File<'source> {
     }
 
     /// The bindings of a name in module statements, then under `global`.
-    fn python_held_bindings(&self, name: &str) -> Vec<&'source StaticBinding> {
+    pub(super) fn python_held_bindings(&self, name: &str) -> Vec<&'source StaticBinding> {
         let mut bindings = self.python_module_bindings(name);
         let global = self.python_globals.get(name).into_iter().flatten();
         bindings.extend(global.copied());
@@ -1128,7 +1148,7 @@ impl<'source> File<'source> {
     /// Whether the code at `position` runs in the order of the statements of `scope`: no
     /// function, lambda, comprehension or generator expression of the scope holds it, and no
     /// annotation, which can be evaluated later.
-    fn python_ordered(&self, scope: Scope, position: u64) -> bool {
+    pub(super) fn python_ordered(&self, scope: Scope, position: u64) -> bool {
         let end = position.saturating_add(1);
         let inside = |range: ByteRange| {
             scope.module || (scope.range != range && scope.range.encloses(range))
