@@ -53,3 +53,20 @@ A symbol can be a class or function from a local or remote library. Looking it u
 details such as its source code, documentation, and signature.
 
 The agent retrieves this information through the [`symbols`](/docs/mcp#tool-symbols) MCP tool.
+
+### Edges
+
+An edge connects one symbol to another, such as a call from a function to its callee.
+When an agent needs to know which symbols call a function or which functions it calls, it can
+inspect that symbol's edges.
+
+The agent retrieves this information through the [`edges`](/docs/mcp#tool-edges) MCP tool.
+
+### Flows
+
+A flow is a path of edges. When an agent needs to follow calls from one symbol to another,
+the [`flows`](/docs/mcp#tool-flows) MCP tool takes a `from` and a `to` symbol and returns the
+call paths between them, step by step.
+
+Inside search, the agent writes its own query with `SERVICE :flows` to match symbols through
+ranked text retrieval and follow call edges into and out of them.
