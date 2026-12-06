@@ -6,8 +6,8 @@ use rift_error::RiftError;
 use tree_sitter::Node;
 
 use super::{Kinds, StaticBindingKind, StaticFactsParts, binding, enclosing};
-use crate::ByteRange;
 use crate::extract::{Visited, byte_range};
+use crate::{ByteRange, RustKeyword};
 
 #[derive(Default)]
 pub(in crate::static_analysis) struct Macros<'source>(BTreeMap<&'source str, Vec<Definition>>);
@@ -69,7 +69,7 @@ impl Kinds {
         let Some(parent) = visited.parent() else {
             return Ok(());
         };
-        let statement = if parent.syntax_element().kind() == "expression_statement" {
+        let statement = if parent.syntax_element().kind_id() == self.value_path_statements[1] {
             parent
         } else {
             visited
@@ -134,11 +134,12 @@ fn simple_binding(definition: Node<'_>, source: &str) -> Option<()> {
     }
     let argument = pattern.child(1)?;
     let variable = written(argument.child_by_field_name("name")?, source)?;
-    (written(argument.child_by_field_name("type")?, source) == Some("ident")
-        && written(expansion.child(1)?, source) == Some("let")
+    (written(argument.child_by_field_name("type")?, source)
+        .is_some_and(|text| RustKeyword::Ident.matches(text))
+        && written(expansion.child(1)?, source).is_some_and(|text| RustKeyword::Let.matches(text))
         && written(expansion.child(2)?, source) == Some(variable)
         && written(expansion.child(3)?, source) == Some("=")
-        && expansion.child(4)?.kind() == "identifier"
+        && expansion.child(4)?.kind_id() == crate::RustGrammarSyntaxKind::Identifier.id()
         && written(expansion.child(5)?, source) == Some(";"))
     .then_some(())
 }

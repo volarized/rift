@@ -56,7 +56,10 @@ pub use markdown::{
 };
 pub use provider::{SyntaxBound, SyntaxLimits, SyntaxProvider, SyntaxSource};
 pub use python::{PythonKeyword, PythonNodeKind, PythonSyntaxProvider};
-pub use rust::{RustQuery, RustQueryCapture, RustSyntaxProvider};
+pub use rust::{
+    RustGrammarSyntaxKind, RustKeyword, RustQuery, RustQueryCapture, RustSymbolKind,
+    RustSyntaxProvider,
+};
 pub use static_analysis::{
     HeritageEdge, PythonDeletion, PythonPosition, StaticAssignedCall, StaticAssignedObject,
     StaticBinding, StaticBindingKind, StaticBodyMember, StaticCall, StaticCallLookup,

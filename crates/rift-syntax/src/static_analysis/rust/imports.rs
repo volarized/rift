@@ -56,7 +56,7 @@ impl Kinds {
         let mut declaration_cursor = element.walk();
         let visibility = element
             .named_children(&mut declaration_cursor)
-            .find(|child| child.kind() == "visibility_modifier")
+            .find(|child| child.kind_id() == self.visibility_modifier)
             .map(byte_range)
             .transpose()?;
         let mut pending = vec![(argument, Vec::new())];

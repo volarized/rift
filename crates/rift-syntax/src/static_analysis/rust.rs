@@ -12,10 +12,10 @@ use tree_sitter::Node;
 
 use super::{
     StaticBindingKind, StaticCallee, StaticFactsParts, StaticInherentImpl, binding, call,
-    enclosing, field, identifier, kind,
+    enclosing, field, identifier,
 };
-use crate::ByteRange;
 use crate::extract::{Visited, byte_range};
+use crate::{ByteRange, RustGrammarSyntaxKind as K, RustKeyword};
 
 /// Most names one unread place can bind; a place with more costs its scope.
 const UNREAD_NAMES_MAX: usize = 64;
@@ -24,6 +24,10 @@ const UNREAD_NAMES_MAX: usize = 64;
 const UNREAD_PLACES_MAX: usize = 1024;
 
 pub(super) struct Kinds {
+    crate_value: u16,
+    super_value: u16,
+    visibility_modifier: u16,
+    arguments_node: u16,
     identifier: u16,
     field_identifier: u16,
     type_identifier: u16,
@@ -100,104 +104,109 @@ pub(super) struct Kinds {
 
 pub(super) fn kinds() -> &'static Kinds {
     static KINDS: OnceLock<Kinds> = OnceLock::new();
-    KINDS.get_or_init(|| {
-        let grammar = crate::rust::rust_grammar();
-        let id = |name| kind(&grammar, name);
-        let field = |name| field(&grammar, name);
-        Kinds {
-            identifier: id("identifier"),
-            field_identifier: id("field_identifier"),
-            type_identifier: id("type_identifier"),
-            generic_type: id("generic_type"),
-            reference_type: id("reference_type"),
-            tuple_type: id("tuple_type"),
-            unit_type: id("unit_type"),
-            self_parameter: id("self_parameter"),
-            self_value: id("self"),
-            scoped_identifier: id("scoped_identifier"),
-            scoped_type_identifier: id("scoped_type_identifier"),
-            call: id("call_expression"),
-            generic_function: id("generic_function"),
-            field_expression: id("field_expression"),
-            field_declaration: id("field_declaration"),
-            value_items: [id("const_item"), id("static_item")],
-            struct_item: id("struct_item"),
-            tuple_fields: id("ordered_field_declaration_list"),
-            foreign_item: id("foreign_mod_item"),
-            function_type: id("function_type"),
-            struct_expression: id("struct_expression"),
-            field_initializers: [id("field_initializer"), id("shorthand_field_initializer")],
-            struct_pattern: id("struct_pattern"),
-            use_declaration: id("use_declaration"),
-            extern_crate: id("extern_crate_declaration"),
-            use_alias: id("use_as_clause"),
-            use_list: [id("use_list"), id("scoped_use_list"), id("use_wildcard")],
-            let_declaration: id("let_declaration"),
-            value_path_statements: [id("return_expression"), id("expression_statement")],
-            local_value_struct: id("struct_item"),
-            ordered_value_fields: id("ordered_field_declaration_list"),
-            local_type_items: [id("enum_item"), id("union_item"), id("mod_item")],
-            named_value_patterns: [id("tuple_struct_pattern"), id("struct_pattern")],
-            parameter: id("parameter"),
-            closure_parameters: id("closure_parameters"),
-            parameters: id("parameters"),
-            conditional: [
-                id("let_condition"),
-                id("match_arm"),
-                id("for_expression"),
-                id("if_expression"),
-            ],
-            attribute: id("attribute_item"),
-            inner_attribute: id("inner_attribute_item"),
-            impl_item: id("impl_item"),
-            trait_item: id("trait_item"),
-            type_item: id("type_item"),
-            block_type_items: [
-                id("struct_item"),
-                id("enum_item"),
-                id("union_item"),
-                id("trait_item"),
-                id("type_item"),
-            ],
-            type_parameter: id("type_parameter"),
-            where_predicate: id("where_predicate"),
-            non_method_bounds: [id("lifetime"), id("removed_trait_bound")],
-            bounds: field("bounds"),
-            edge_macro: id("macro_invocation"),
-            macro_definition: id("macro_definition"),
-            macro_name: field("macro"),
-            assignment: [id("assignment_expression"), id("compound_assignment_expr")],
-            scopes: [id("source_file"), id("block"), id("declaration_list")],
-            functions: [
-                id("function_item"),
-                id("function_signature_item"),
-                id("closure_expression"),
-            ],
-            function: field("function"),
-            value: field("value"),
-            member: field("field"),
-            argument: field("argument"),
-            arguments: field("arguments"),
-            name: field("name"),
-            alias: field("alias"),
-            path: field("path"),
-            pattern: field("pattern"),
-            match_pattern: id("match_pattern"),
-            condition: field("condition"),
-            type_arguments: field("type_arguments"),
-            named_patterns: [
-                id("struct_pattern"),
-                id("tuple_struct_pattern"),
-                id("generic_pattern"),
-            ],
-            field_pattern: id("field_pattern"),
-            shorthand_field: id("shorthand_field_identifier"),
-            value_type: field("type"),
-            return_type: field("return_type"),
-            left: field("left"),
-            body: field("body"),
-        }
-    })
+    KINDS.get_or_init(resolve_kinds)
+}
+
+fn resolve_kinds() -> Kinds {
+    let grammar = crate::rust::rust_grammar();
+    let id = K::id;
+    let field = |name| field(&grammar, name);
+    Kinds {
+        crate_value: id(K::Crate),
+        super_value: id(K::Super),
+        visibility_modifier: id(K::VisibilityModifier),
+        arguments_node: id(K::Arguments),
+        identifier: id(K::Identifier),
+        field_identifier: id(K::FieldIdentifier),
+        type_identifier: id(K::TypeIdentifier),
+        generic_type: id(K::GenericType),
+        reference_type: id(K::ReferenceType),
+        tuple_type: id(K::TupleType),
+        unit_type: id(K::UnitType),
+        self_parameter: id(K::SelfParameter),
+        self_value: id(K::SelfValue),
+        scoped_identifier: id(K::ScopedIdentifier),
+        scoped_type_identifier: id(K::ScopedTypeIdentifier),
+        call: id(K::CallExpression),
+        generic_function: id(K::GenericFunction),
+        field_expression: id(K::FieldExpression),
+        field_declaration: id(K::FieldDeclaration),
+        value_items: [id(K::ConstItem), id(K::StaticItem)],
+        struct_item: id(K::StructItem),
+        tuple_fields: id(K::OrderedFieldDeclarationList),
+        foreign_item: id(K::ForeignModItem),
+        function_type: id(K::FunctionType),
+        struct_expression: id(K::StructExpression),
+        field_initializers: [id(K::FieldInitializer), id(K::ShorthandFieldInitializer)],
+        struct_pattern: id(K::StructPattern),
+        use_declaration: id(K::UseDeclaration),
+        extern_crate: id(K::ExternCrateDeclaration),
+        use_alias: id(K::UseAsClause),
+        use_list: [K::UseList, K::ScopedUseList, K::UseWildcard].map(K::id),
+        let_declaration: id(K::LetDeclaration),
+        value_path_statements: [id(K::ReturnExpression), id(K::ExpressionStatement)],
+        local_value_struct: id(K::StructItem),
+        ordered_value_fields: id(K::OrderedFieldDeclarationList),
+        local_type_items: [K::EnumItem, K::UnionItem, K::ModItem].map(K::id),
+        named_value_patterns: [id(K::TupleStructPattern), id(K::StructPattern)],
+        parameter: id(K::Parameter),
+        closure_parameters: id(K::ClosureParameters),
+        parameters: id(K::Parameters),
+        conditional: [
+            K::LetCondition,
+            K::MatchArm,
+            K::ForExpression,
+            K::IfExpression,
+        ]
+        .map(K::id),
+        attribute: id(K::AttributeItem),
+        inner_attribute: id(K::InnerAttributeItem),
+        impl_item: id(K::ImplItem),
+        trait_item: id(K::TraitItem),
+        type_item: id(K::TypeItem),
+        block_type_items: [
+            K::StructItem,
+            K::EnumItem,
+            K::UnionItem,
+            K::TraitItem,
+            K::TypeItem,
+        ]
+        .map(K::id),
+        type_parameter: id(K::TypeParameter),
+        where_predicate: id(K::WherePredicate),
+        non_method_bounds: [id(K::Lifetime), id(K::RemovedTraitBound)],
+        bounds: field("bounds"),
+        edge_macro: id(K::MacroInvocation),
+        macro_definition: id(K::MacroDefinition),
+        macro_name: field("macro"),
+        assignment: [id(K::AssignmentExpression), id(K::CompoundAssignmentExpr)],
+        scopes: [K::SourceFile, K::Block, K::DeclarationList].map(K::id),
+        functions: [
+            K::FunctionItem,
+            K::FunctionSignatureItem,
+            K::ClosureExpression,
+        ]
+        .map(K::id),
+        function: field("function"),
+        value: field("value"),
+        member: field("field"),
+        argument: field("argument"),
+        arguments: field("arguments"),
+        name: field("name"),
+        alias: field("alias"),
+        path: field("path"),
+        pattern: field("pattern"),
+        match_pattern: id(K::MatchPattern),
+        condition: field("condition"),
+        type_arguments: field("type_arguments"),
+        named_patterns: [K::StructPattern, K::TupleStructPattern, K::GenericPattern].map(K::id),
+        field_pattern: id(K::FieldPattern),
+        shorthand_field: id(K::ShorthandFieldIdentifier),
+        value_type: field("type"),
+        return_type: field("return_type"),
+        left: field("left"),
+        body: field("body"),
+    }
 }
 
 impl Kinds {
@@ -430,11 +439,20 @@ impl Kinds {
             .named_child(0)
             .and_then(|attribute| attribute.named_child(0));
         let name = name.and_then(|name| source.get(name.byte_range()));
-        let conditional_attribute = name == Some("cfg")
-            || (name == Some("cfg_attr") && self.contains_cfg(syntax_element, source));
+        let conditional_attribute = name.is_some_and(|name| RustKeyword::Cfg.matches(name))
+            || (name.is_some_and(|name| RustKeyword::CfgAttr.matches(name))
+                && self.contains_cfg(syntax_element, source));
         let opaque_macro_attribute = !matches!(
-            name,
-            Some("allow" | "cfg" | "deny" | "doc" | "forbid" | "macro_export" | "warn")
+            name.and_then(RustKeyword::parse),
+            Some(
+                RustKeyword::Allow
+                    | RustKeyword::Cfg
+                    | RustKeyword::Deny
+                    | RustKeyword::Doc
+                    | RustKeyword::Forbid
+                    | RustKeyword::MacroExport
+                    | RustKeyword::Warn
+            )
         );
         if !conditional_attribute && !opaque_macro_attribute {
             return Ok(());
@@ -475,7 +493,9 @@ impl Kinds {
         let mut cursor = element.walk();
         while let Some(element) = pending.pop() {
             if element.kind_id() == self.identifier
-                && source.get(element.byte_range()) == Some("cfg")
+                && source
+                    .get(element.byte_range())
+                    .is_some_and(|text| RustKeyword::Cfg.matches(text))
             {
                 return true;
             }
@@ -712,7 +732,9 @@ impl Kinds {
                 continue;
             }
             if element.kind_id() == self.type_identifier {
-                return element.utf8_text(source.as_bytes()) == Ok("Self");
+                return element
+                    .utf8_text(source.as_bytes())
+                    .is_ok_and(|text| RustKeyword::SelfType.matches(text));
             }
             if element.kind_id() != self.generic_type {
                 return false;
@@ -724,8 +746,16 @@ impl Kinds {
                 return false;
             };
             let name = name.rsplit("::").next().unwrap_or(name).trim();
-            if !["Box", "Rc", "Arc", "Pin"].contains(&name)
-                || (reference_implementation && matches!(name, "Box" | "Pin"))
+            if ![
+                RustKeyword::Box,
+                RustKeyword::Rc,
+                RustKeyword::Arc,
+                RustKeyword::Pin,
+            ]
+            .iter()
+            .any(|keyword| keyword.matches(name))
+                || (reference_implementation
+                    && (RustKeyword::Box.matches(name) || RustKeyword::Pin.matches(name)))
             {
                 return false;
             }
