@@ -27,17 +27,14 @@ pub struct EdgeReadLimits {
 
 impl GlobalClient {
     /// Reads the exact direction and kinds supported by the advertised reader.
-    /// Older metadata without this optional field establishes no edge operation.
     ///
     /// # Errors
     /// Returns invalid response metadata for duplicate directions, empty or repeated kinds.
     pub fn edge_features(
         capabilities: &crate::ContextBounds,
     ) -> Result<Vec<EdgeFeature>, RiftError> {
-        let Some(operations) = capabilities.edge_features.as_ref() else {
-            return Ok(Vec::new());
-        };
-        let supported = operations
+        let supported = capabilities
+            .edge_features
             .iter()
             .map(|operation| {
                 serde_json::from_value::<EdgeFeature>(serde_json::json!({

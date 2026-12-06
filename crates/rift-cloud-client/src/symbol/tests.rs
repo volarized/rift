@@ -201,7 +201,7 @@ fn request_rejects_local_owners_revision_and_malformed_continuation() {
 }
 
 #[test]
-fn exact_response_refuses_legacy_hit_pages() {
+fn exact_response_refuses_hit_pages() {
     let meta = crate::ResponseMeta {
         status: 200,
         content_type: Some("application/json".to_owned()),
@@ -220,7 +220,7 @@ fn exact_response_refuses_legacy_hit_pages() {
     };
     let error = crate::response::exact_symbols(response)
         .err()
-        .expect("legacy page");
+        .expect("hit page");
     assert_eq!(error.slug().as_str(), "rift.client.response_invalid");
     assert_eq!(error_field(&error, "status"), Some("200"));
     assert_eq!(error_field(&error, "field"), Some("body"));

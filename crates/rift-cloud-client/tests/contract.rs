@@ -615,7 +615,7 @@ fn collection_schema_ceilings_do_not_revert_to_runtime_defaults() -> TestResult 
 }
 
 #[test]
-fn exact_symbol_contract_rejects_name_selectors_and_legacy_pages() -> TestResult {
+fn exact_symbol_contract_rejects_name_selectors_and_hit_pages() -> TestResult {
     let mut document = contract();
     document["paths"]["/v1/symbols"]["post"]["requestBody"]["content"]["application/json"]["schema"] =
         json!({"$ref": "#/components/schemas/PackageSymbolRequest"});

@@ -970,6 +970,7 @@ fn capabilities_response() -> Response {
 fn capabilities_json() -> String {
     serde_json::json!({
         "supported_package_managers": ["cargo"],
+        "edge_features": [],
         "supported_features": ["context", "search", "symbols"],
         "publication_format": "rift-package-index-v2",
         "analyzer_revision": "analyzer-v1",
@@ -1444,7 +1445,7 @@ async fn test_fixture_accepts_additive_nested_symbol_field() {
         .expect("additive symbol field");
     assert_eq!(page.items.len(), 1);
     let PackageSearchItem::Search(hit) = &page.items[0] else {
-        panic!("legacy search item must remain symbol hit");
+        panic!("lexical search item must remain symbol hit");
     };
     assert_eq!(hit.symbol.name, "demo");
 }
@@ -3378,4 +3379,17 @@ fn declaration_page(mut value: serde_json::Value, request_body: &[u8]) -> serde_
     let pagination = rift_protocol::read::Pagination::new(page, max_results, items.len() as u64);
     value["pagination"] = serde_json::to_value(pagination).expect("pagination");
     value
+}
+
+#[test]
+fn capabilities_require_edge_features() {
+    let mut value: serde_json::Value =
+        serde_json::from_str(&capabilities_json()).expect("capabilities");
+    value
+        .as_object_mut()
+        .expect("capabilities")
+        .remove("edge_features");
+    let error = serde_json::from_value::<ContextBounds>(value)
+        .expect_err("capabilities require edge_features");
+    assert!(error.to_string().contains("edge_features"), "{error}");
 }

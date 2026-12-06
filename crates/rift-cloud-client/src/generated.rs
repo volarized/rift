@@ -4154,8 +4154,8 @@ pub struct ContextBounds {
     pub bounds: ReadBounds,
     /// Documentation revision used for documentation reads.
     pub documentation_revision: Option<String>,
-    /// Complete edge operations supported by existing collected facts. Absence establishes no supported operation.
-    pub edge_features: Option<Vec<EdgeFeature>>,
+    /// Complete edge operations supported by existing collected facts. An empty list establishes no supported operation.
+    pub edge_features: Vec<EdgeFeature>,
     /// Additional properties not defined in the schema.
     #[serde(flatten)]
     pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
@@ -4548,7 +4548,7 @@ pub struct PackagePatternPage {
     /// Corpus revision used for this page.
     pub corpus_revision: String,
     /// The immutable serving view and the expiry promised by its namespace.
-    pub view: Option<CapturedView>,
+    pub view: CapturedView,
     /// The `pattern` of the request this page answers, unchanged. A ranked declaration page never carries it.
     pub pattern: String,
     /// The requested page and the size of its complete result set.

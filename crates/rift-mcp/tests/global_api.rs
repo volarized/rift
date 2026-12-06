@@ -487,6 +487,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
     .collect();
     let mut advertised = json!({
         "supported_package_managers": ["cargo"],
+        "edge_features": [],
         "supported_features": features,
         "publication_format": "rift-package-index-v2",
         "analyzer_revision": "analyzer-v1",

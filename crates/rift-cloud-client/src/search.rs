@@ -137,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_shared_hit_never_falls_back_to_permissive_legacy_branch() {
+    fn malformed_shared_hit_refuses_lexical_fields() {
         for hit in [Value::Null, json!({}), json!({"target": "documentation"})] {
             let value = json!({"hit": hit, "target": "documentation"});
             assert!(serde_json::from_value::<PackageSearchItem>(value).is_err());
@@ -150,7 +150,7 @@ mod tests {
             "target",
         ] {
             let mut mixed = runtime_hit();
-            mixed[field] = json!("legacy");
+            mixed[field] = json!("lexical");
             assert!(
                 serde_json::from_value::<PackageSearchItem>(mixed).is_err(),
                 "{field}"
@@ -159,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_lexical_branches_preserve_ranking_fields() {
+    fn lexical_branches_preserve_ranking_fields() {
         let value = json!({
             "package": {"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"},
             "symbol": {"fqdn": "rift://symbol/local/~/rust/demo/parse", "language": "rust",
@@ -169,16 +169,16 @@ mod tests {
             "contributing_fields": ["qualified_name"], "match_class": "qualified_exact",
             "qualified_name": "demo"
         });
-        let legacy: crate::generated::PackageSearchHit =
-            serde_json::from_value(value.clone()).expect("legacy fixture");
-        let item: PackageSearchItem = serde_json::from_value(value).expect("legacy fixture");
-        assert_eq!(item, PackageSearchItem::Search(Box::new(legacy)));
+        let lexical: crate::generated::PackageSearchHit =
+            serde_json::from_value(value.clone()).expect("lexical fixture");
+        let item: PackageSearchItem = serde_json::from_value(value).expect("lexical fixture");
+        assert_eq!(item, PackageSearchItem::Search(Box::new(lexical)));
         let documentation = json!({"target": "documentation"});
-        let legacy: crate::generated::PackageDocumentationHit =
-            serde_json::from_value(documentation.clone()).expect("legacy defaults");
+        let lexical: crate::generated::PackageDocumentationHit =
+            serde_json::from_value(documentation.clone()).expect("lexical defaults");
         assert_eq!(
-            serde_json::from_value::<PackageSearchItem>(documentation).expect("legacy defaults"),
-            PackageSearchItem::Documentation(Box::new(legacy))
+            serde_json::from_value::<PackageSearchItem>(documentation).expect("lexical defaults"),
+            PackageSearchItem::Documentation(Box::new(lexical))
         );
     }
 

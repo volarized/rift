@@ -20,15 +20,15 @@ pub const PATTERN_PAGE_FILES_MAX: usize = 500;
 impl PackagePatternPage {
     /// Returns the original captured view, checking its identity and expiry.
     ///
-    /// Older responses can omit the view. A continuation with `previous` must
-    /// preserve that view and its original expiry, including on an empty page.
+    /// A continuation with `previous` must preserve that view and its original expiry,
+    /// including on an empty page.
     ///
     /// # Errors
     /// Returns an invalid-response error for a malformed, expired or changed view.
     pub fn captured_view(
         &self,
         previous: Option<&rift_protocol::symbol_read::CapturedView>,
-    ) -> Result<Option<rift_protocol::symbol_read::CapturedView>, RiftError> {
+    ) -> Result<rift_protocol::symbol_read::CapturedView, RiftError> {
         let invalid = || {
             failure::response_invalid(
                 "validate_pattern_view",
@@ -37,13 +37,7 @@ impl PackagePatternPage {
                 None,
             )
         };
-        let Some(view) = &self.view else {
-            return if previous.is_some() {
-                Err(invalid())
-            } else {
-                Ok(None)
-            };
-        };
+        let view = &self.view;
         let id =
             rift_protocol::symbol_read::CapturedViewId::parse(&view.id).map_err(|_| invalid())?;
         if view.expires_at <= chrono::Utc::now() {
@@ -56,10 +50,10 @@ impl PackagePatternPage {
                 return Err(invalid());
             }
         }
-        Ok(Some(rift_protocol::symbol_read::CapturedView {
+        Ok(rift_protocol::symbol_read::CapturedView {
             id,
             expires_at: view.expires_at.to_rfc3339(),
-        }))
+        })
     }
 }
 
