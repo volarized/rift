@@ -26,8 +26,7 @@ pub const SKILL_DESCRIPTION: &str = "Use when preparing a workspace for Rift or 
     through Rift: check the map and configuration, search declarations and source text, read \
     exact symbol FQDNs, and inspect facets.";
 /// The plugin manifest's `description`: the canonical product sentence.
-const PLUGIN_DESCRIPTION: &str =
-    "Rift is an agentic development toolkit for reading, discovering, and exploring codebases.";
+const PLUGIN_DESCRIPTION: &str = "Rift is a Codebase Intelligence Layer for agents and humans.";
 /// POSIX installer command, verbatim from the docs landing page.
 const INSTALL_COMMAND_POSIX: &str =
     "curl --proto '=https' --tlsv1.2 -fsSL https://volar.sh/rift/install.sh | bash";
@@ -645,12 +644,16 @@ mod tests {
     }
 
     #[test]
-    fn plugin_manifest_carries_this_builds_version() {
+    fn plugin_manifest_carries_this_builds_version_and_tagline() {
         let manifest = plugin_manifest();
         let document: Value =
             serde_json::from_str(&manifest).expect("the manifest must parse as JSON");
         assert_eq!(document["name"], "rift");
         assert_eq!(document["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            document["description"],
+            "Rift is a Codebase Intelligence Layer for agents and humans."
+        );
         assert!(manifest.ends_with('\n'));
         assert_eq!(manifest, plugin_manifest());
     }

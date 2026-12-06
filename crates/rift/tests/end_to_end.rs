@@ -76,11 +76,11 @@ async fn search_reaches_the_mdx_file_and_the_extensionless_justfile() -> TestRes
         &[
             (
                 "README.md",
-                "# agentic development toolkit\n\nThis is the readme.\n",
+                "# Codebase Intelligence Layer\n\nThis is the readme.\n",
             ),
             (
                 "docs/content/docs/index.mdx",
-                "# agentic development toolkit\n\nSame phrase in mdx.\n",
+                "# Codebase Intelligence Layer\n\nSame phrase in mdx.\n",
             ),
             ("justfile", "build:\n\tcargo fmt --all --check\n"),
         ],
@@ -95,7 +95,7 @@ async fn search_reaches_the_mdx_file_and_the_extensionless_justfile() -> TestRes
         (
             r#"SELECT ?path ?target ?matched_by {
           SERVICE :search {
-            ?hit :query "agentic development toolkit"; :target "file";
+            ?hit :query "Codebase Intelligence Layer"; :target "file";
               :path ?path; :hit ?record; :matched_by ?lane .
             ?record :target ?target . ?lane :value ?matched_by .
             FILTER(?matched_by = "content")

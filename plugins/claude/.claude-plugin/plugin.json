@@ -2,7 +2,7 @@
   "name": "rift",
   "displayName": "Rift",
   "version": "0.0.111",
-  "description": "Rift is an agentic development toolkit for reading, discovering, and exploring codebases.",
+  "description": "Rift is a Codebase Intelligence Layer for agents and humans.",
   "author": {
     "name": "volar.sh",
     "email": "contact@volar.sh",

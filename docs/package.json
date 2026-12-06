@@ -1,5 +1,6 @@
 {
   "name": "docs",
+  "description": "Codebase Intelligence Layer for agents and humans.",
   "version": "0.0.0",
   "private": true,
   "scripts": {
