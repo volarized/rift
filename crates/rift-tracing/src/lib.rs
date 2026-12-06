@@ -51,6 +51,7 @@ extern crate self as rift_tracing;
 mod capture;
 mod drain;
 mod flight;
+mod identity;
 mod lock;
 mod measurement;
 mod metrics;
@@ -76,6 +77,7 @@ pub use capture::{
 };
 pub use drain::{LogDrain, LogLane, RunningLogDrain};
 pub use flight::{OPERATIONS_IN_FLIGHT_MAX, publish_in_flight, warn_in_flight};
+pub use identity::{ProcessIdentities, ProcessIdentity, ProcessUser, process_identities};
 pub use lock::{Acquire, Held, Lock, Refusal, lock};
 pub use measurement::{ClockRegression, PerformanceMeasurement};
 pub use metrics::{

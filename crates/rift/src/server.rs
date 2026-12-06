@@ -1762,34 +1762,19 @@ fn current_executable() -> Option<std::ffi::OsString> {
 
 /// Whether the process `pid` names is a server this user started from this executable:
 /// it started no later than `written`, in whole seconds since the epoch, its executable's
-/// file name is `executable` (ignoring ASCII case on Windows), and it runs as the user
+/// file name is `executable` by this system's [`ExecutableNames`], and it runs as the user
 /// this process runs as. Any value that cannot be read fails the check.
 fn is_our_server(pid: u32, written: u64, executable: Option<&std::ffi::OsStr>) -> bool {
     let Some(executable) = executable else {
         return false;
     };
-    let Ok(ours) = sysinfo::get_current_pid() else {
+    let Some(identities) = rift_tracing::process_identities(pid) else {
         return false;
     };
-    let pid = sysinfo::Pid::from_u32(pid);
-    let mut system = sysinfo::System::new();
-    system.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::Some(&[pid, ours]),
-        false,
-        sysinfo::ProcessRefreshKind::nothing()
-            .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
-            .with_user(sysinfo::UpdateKind::OnlyIfNotSet),
-    );
-    let (Some(process), Some(this)) = (system.process(pid), system.process(ours)) else {
-        return false;
-    };
-    let same_user = matches!(
-        (process.user_id(), this.user_id()),
-        (Some(theirs), Some(mine)) if theirs == mine
-    );
+    let process = &identities.process;
+    let same_user = process.same_user(&identities.current);
     let same_executable = process
-        .exe()
-        .and_then(Path::file_name)
+        .executable()
         .is_some_and(|name| ExecutableNames::CURRENT.same(name, executable));
     process.start_time() <= written && same_user && same_executable
 }
