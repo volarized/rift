@@ -51,6 +51,87 @@ fn call(result: &StaticResolution, source: &str, site: &str) -> Vec<String> {
 }
 
 #[test]
+fn rust_enum_variant_calls_inherit_the_enum_visibility() {
+    for visibility in ["", "pub(self)", "pub(super)", "pub(crate)", "pub"] {
+        for module in [false, true] {
+            let body = format!(
+                r"
+{visibility} enum Re {{ Sy(u8) }}
+struct St(u8);
+fn k(x: u8) {{ Re::Sy(x); }}
+fn s(x: u8) {{ St(x); }}
+impl Re {{
+    fn i(x: u8) {{ Self::Sy(x); Re::Sy(x); }}
+    fn m() {{}}
+    fn n() {{ Re::m(); }}
+}}
+fn imported(x: u8) {{ use self::Re::Sy; Sy(x); }}
+fn aliased(x: u8) {{ use self::Re::Sy as Variant; Variant(x); }}
+mod child {{
+    fn k(x: u8) {{ super::Re::Sy(x); }}
+    fn imported(x: u8) {{ use super::Re::Sy; Sy(x); }}
+}}
+"
+            );
+            let source = if module {
+                format!(
+                    "mod a {{ {body} }} fn parent(x: u8) {{ a::Re::Sy(x); }} fn imported_parent(x: u8) {{ use a::Re::Sy; Sy(x); }}"
+                )
+            } else {
+                body
+            };
+            let result = rust(&source);
+            let namespace = if module {
+                format!("{ROOT}/a")
+            } else {
+                ROOT.to_owned()
+            };
+            let variant = format!("{namespace}#Re/Sy");
+            let context = format!("visibility={visibility:?}, module={module}");
+            for (site, count) in [
+                ("Re::Sy(x)", 2),
+                ("Self::Sy(x)", 1),
+                ("Variant(x)", 1),
+                ("super::Re::Sy(x)", 1),
+            ] {
+                assert_eq!(
+                    call(&result, &source, site),
+                    vec![variant.clone(); count],
+                    "{site}: {context}"
+                );
+            }
+            let parent_visible = module && !matches!(visibility, "" | "pub(self)");
+            assert_eq!(
+                call(&result, &source, "Sy(x)"),
+                vec![variant.clone(); 2 + usize::from(parent_visible)],
+                "imported: {context}"
+            );
+            if module {
+                assert_eq!(
+                    call(&result, &source, "a::Re::Sy(x)"),
+                    if parent_visible {
+                        vec![variant]
+                    } else {
+                        vec![]
+                    },
+                    "parent: {context}"
+                );
+            }
+            assert_eq!(
+                call(&result, &source, "St(x)"),
+                [format!("{namespace}#St")],
+                "{context}"
+            );
+            assert_eq!(
+                call(&result, &source, "Re::m()"),
+                [format!("{namespace}#Re/m")],
+                "{context}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rust_self_method_calls_inside_arguments_resolve_across_impl_modules() {
     let source = "mod server;";
     let server = "mod methods; #[derive(Clone)] pub struct S; #[tool_router] impl S { #[tool] async fn a(&self) { Box::pin(self.b()).await } }";
