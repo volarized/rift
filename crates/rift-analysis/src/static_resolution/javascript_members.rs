@@ -45,6 +45,19 @@ impl<'source> Index<'source> {
                 )?;
                 continue;
             }
+            // A member without a written type, written once with `new`, holds an instance of
+            // the class it constructs.
+            if role == ReferenceRole::Call
+                && let Some(value) = owner
+                    .symbol
+                    .name_range
+                    .and_then(|name| source.facts.constructed_member(name))
+            {
+                let class = self.javascript_call_result(source, value, work)?;
+                owner =
+                    self.javascript_class_member(class, member, MemberMode::Instance, role, work)?;
+                continue;
+            }
             let file = self.files.get(owner.file.path.as_str())?;
             let declared =
                 file.qualified_target(&format!("{}.{}", owner.symbol.qualified_name, member));
@@ -367,19 +380,29 @@ impl<'source> Index<'source> {
                 continue;
             }
             let file = self.files.get(class.file.path.as_str())?;
-            let target = file.javascript_declared_member(
-                &format!("{}.{}", class.symbol.qualified_name, member),
-                class.symbol.range,
-                mode,
-                role,
-                work,
-            );
+            let target = file
+                .javascript_declared_member(
+                    &format!("{}.{}", class.symbol.qualified_name, member),
+                    class.symbol.range,
+                    mode,
+                    role,
+                    work,
+                )
+                .map(|target| {
+                    tail.and_then(|_| file.javascript_constructing_write(target, class, work))
+                        .unwrap_or(target)
+                });
             if role == ReferenceRole::Call && class.symbol.kind != "interface" {
                 let field = target.filter(|target| {
                     tail.is_none()
                         && target.symbol.syntax_element_kind == Some("public_field_definition")
                 });
-                if self.javascript_member_replaced(file, class, member, field, work) {
+                // The write of a member constructed through `this` is its own declaration.
+                let constructed = target
+                    .filter(|_| tail.is_some())
+                    .and_then(|target| target.symbol.name_range)
+                    .filter(|&name| file.facts.constructed_member(name).is_some());
+                if self.javascript_member_replaced(file, class, member, field, constructed, work) {
                     tail?;
                     replaced = true;
                 }
@@ -435,13 +458,15 @@ impl<'source> Index<'source> {
     /// that object as this class through `this` inside the class, the class name, its
     /// `prototype`, or a binding declared or constructed as the class. Any other receiver
     /// names another object, whatever property it writes. A member stored back bound to its
-    /// own receiver is the same member.
+    /// own receiver is the same member. The write that constructs the member, named by
+    /// `constructed`, declares it.
     fn javascript_member_replaced(
         &self,
         file: &File<'source>,
         class: Target<'source>,
         member: &str,
         field: Option<Target<'source>>,
+        constructed: Option<rift_syntax::ByteRange>,
         work: &mut Work,
     ) -> bool {
         for &(start, target) in &file.assignments.member_writes {
@@ -460,7 +485,8 @@ impl<'source> Index<'source> {
             }
             let end = start.saturating_add(target.len() as u64);
             if property == member
-                && super::rebinds_itself(file.document.source, target, receiver, end)
+                && (super::rebinds_itself(file.document.source, target, receiver, end)
+                    || constructed.is_some_and(|name| name.end == end))
             {
                 continue;
             }
@@ -473,7 +499,14 @@ impl<'source> Index<'source> {
             {
                 continue;
             }
-            if !self.javascript_receiver_denotes(file, class, receiver, start, work) {
+            // A subclass that writes the member through `this` gives its instances another
+            // value than the one the class constructs.
+            let subclass_write = constructed.is_some()
+                && receiver.trim() == "this"
+                && self.javascript_subclass_receiver(file, class, start, work);
+            if !(subclass_write
+                || self.javascript_receiver_denotes(file, class, receiver, start, work))
+            {
                 continue;
             }
             // The written signature establishes a direct call after a write through
@@ -498,6 +531,37 @@ impl<'source> Index<'source> {
                 continue;
             }
             return true;
+        }
+        false
+    }
+
+    /// Whether `this` at `position` is an instance of a class that extends `class`. An
+    /// exhausted budget answers yes, which keeps the refusal.
+    fn javascript_subclass_receiver(
+        &self,
+        file: &File<'source>,
+        class: Target<'source>,
+        position: u64,
+        work: &mut Work,
+    ) -> bool {
+        let Some((owner, _)) = self.javascript_class_receiver(file, position, work) else {
+            return false;
+        };
+        let mut pending = vec![owner];
+        let mut visited = BTreeSet::new();
+        while let Some(current) = pending.pop() {
+            if !work.charge() {
+                return true;
+            }
+            if !visited.insert((current.file.path, current.symbol.qualified_name.as_str())) {
+                continue;
+            }
+            for base in self.javascript_bases(current, work).unwrap_or_default() {
+                if base.file.path == class.file.path && std::ptr::eq(base.symbol, class.symbol) {
+                    return true;
+                }
+                pending.push(base);
+            }
         }
         false
     }
@@ -761,6 +825,35 @@ impl<'source> File<'source> {
             }
         }
         found
+    }
+
+    /// The `this` write of `class` that constructs the member `field` declares without a
+    /// value or a written type: the declaration leaves the value to that write.
+    fn javascript_constructing_write(
+        &self,
+        field: Target<'source>,
+        class: Target<'source>,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let name = field.symbol.name_range?;
+        if !self.facts.valueless_field(name) || self.declared_types.contains_key(&name) {
+            return None;
+        }
+        let static_field = field.symbol.kinds.contains(&SymbolKind::Static);
+        self.named(&field.symbol.qualified_name)
+            .take_while(|_| work.charge())
+            .find(|symbol| {
+                symbol.syntax_element_kind == Some("assignment_expression")
+                    && class.symbol.range.encloses(symbol.range)
+                    && symbol.kinds.contains(&SymbolKind::Static) == static_field
+                    && symbol
+                        .name_range
+                        .is_some_and(|name| self.facts.constructed_member(name).is_some())
+            })
+            .map(|symbol| Target {
+                file: self.document,
+                symbol,
+            })
     }
 
     fn javascript_declared_member(
