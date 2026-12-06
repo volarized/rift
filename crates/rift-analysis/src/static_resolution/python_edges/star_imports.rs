@@ -10,7 +10,7 @@ use super::super::{Binding, File, Index, Work};
 use super::{EdgePythonModules, Scope};
 
 /// What a read of a Python name selects once the star imports of its scope are weighed.
-pub(super) enum Read<'index, 'source> {
+pub(in crate::static_resolution) enum Read<'index, 'source> {
     /// A binding of the scope binds the name last.
     Binding(&'source StaticBinding),
     /// The star import of this selected module binds the name last.
@@ -33,7 +33,7 @@ pub(super) enum StarName<'index, 'source> {
 
 impl<'source> Index<'source> {
     /// The binding or star import a read of `name` at `position` selects.
-    pub(super) fn python_read<'index>(
+    pub(in crate::static_resolution) fn python_read<'index>(
         &'index self,
         file: &File<'source>,
         name: &str,
@@ -209,6 +209,13 @@ impl<'source> Index<'source> {
 }
 
 impl<'source> File<'source> {
+    /// Where a read of the module's `name` sees what a star import of the module binds to it:
+    /// once the last module statement that binds the name has run.
+    pub(in crate::static_resolution) fn python_star_read(&self, name: &str) -> Option<u64> {
+        let bindings = self.python_module_bindings(name);
+        bindings.iter().map(|binding| binding.available_from).max()
+    }
+
     /// The star imports of a Python file.
     pub(in crate::static_resolution) fn python_star_imports(
         &self,
