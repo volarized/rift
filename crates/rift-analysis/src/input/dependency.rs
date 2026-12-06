@@ -108,10 +108,6 @@ impl<'input> PackageDependency<'input> {
             || self.manifest.origin() != admitted.origin()
             || input.language().name != "rust"
             || input.language().dialect.is_some()
-            || self.publication.format_revision
-                != rift_protocol::index::PACKAGE_PUBLICATION_FORMAT_REVISION
-            || self.publication.identity_format
-                != rift_protocol::identity::SYMBOL_FQDN_FORMAT_REVISION
             || self.publication.analyzer_revision != crate::analyzer_revision()
         {
             return Err(invalid());

@@ -1,7 +1,7 @@
 //! Writes a [`PackagePublication`] as a [`PackageRecordFile`] and reads it back.
 //!
 //! The artifact is RFC 8785 canonical JSON, so `header` precedes `records`: a reader checks
-//! the format revision and the record counts before it decodes a record, then decodes one
+//! the record counts before it decodes a record, then decodes one
 //! unit block or object at a time. Each unit record carries one digest over its stored
 //! content, its rows included, so unit records stay byte-identical across releases that do
 //! not change them. The reader checks it, then computes each restored record's digest once.
@@ -16,14 +16,13 @@ use rift_protocol::identity::{
     SymbolNamespace, parse_source_unit_identity, released_source_identity,
 };
 use rift_protocol::index::{
-    NamespaceSymbolPath, PACKAGE_DOCUMENTS_CEILING, PACKAGE_PUBLICATION_FORMAT_REVISION,
-    PACKAGE_SOURCE_BYTES_CEILING, PACKAGE_SYMBOLS_CEILING, PACKAGE_UNITS_CEILING,
-    PackageDeclarationRecord, PackageDocument, PackageDocumentKind, PackageDocumentRecord,
-    PackageEdgeRecord, PackageObjectRecord, PackageOccurrence, PackageOccurrenceRecord,
-    PackagePublication, PackageRecordCounts, PackageRecordFile, PackageRecordHeader,
-    PackageRecordLists, PackageSourceUnit, PackageSymbol, PackageUnitRecord, RecordRange,
-    RecordSymbol, RecordTargetRevision, StoredEdge, UnitRecordSymbol, UnitSourceContent,
-    UnitSymbolSuffix,
+    NamespaceSymbolPath, PACKAGE_DOCUMENTS_CEILING, PACKAGE_SOURCE_BYTES_CEILING,
+    PACKAGE_SYMBOLS_CEILING, PACKAGE_UNITS_CEILING, PackageDeclarationRecord, PackageDocument,
+    PackageDocumentKind, PackageDocumentRecord, PackageEdgeRecord, PackageObjectRecord,
+    PackageOccurrence, PackageOccurrenceRecord, PackagePublication, PackageRecordCounts,
+    PackageRecordFile, PackageRecordHeader, PackageRecordLists, PackageSourceUnit, PackageSymbol,
+    PackageUnitRecord, RecordRange, RecordSymbol, RecordTargetRevision, StoredEdge,
+    UnitRecordSymbol, UnitSourceContent, UnitSymbolSuffix,
 };
 use rift_protocol::read::{
     Digest, PackageIdentity, RuntimeIdentity, SourceKind, SourceLocationKind, SourceUnitId,
@@ -58,13 +57,10 @@ pub fn record_digest<T: Serialize>(record: &T) -> Result<Digest, serde_json::Err
 /// [`PackageRecordFile`]: rift_protocol::index::PackageRecordFile
 ///
 /// # Errors
-/// Refuses another format revision, edges out of [`StoredEdge::stored_order`], a row that
+/// Refuses edges out of [`StoredEdge::stored_order`], a row that
 /// names an absent source unit, a unit identity its path contradicts, or counts beyond
 /// their bounds.
 pub fn encode_package_publication(publication: &PackagePublication) -> Result<String, RiftError> {
-    if publication.format_revision != PACKAGE_PUBLICATION_FORMAT_REVISION {
-        return Err(invalid("publication record format revision differs"));
-    }
     if !publication
         .edges
         .is_sorted_by(|left, right| left.stored_order(right).is_le())
@@ -106,8 +102,6 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
     validate_counts(&counts)?;
     let file = PackageRecordFile {
         header: PackageRecordHeader {
-            format_revision: PACKAGE_PUBLICATION_FORMAT_REVISION,
-            identity_format: publication.identity_format,
             analyzer_revision: publication.analyzer_revision.clone(),
             namespace: publication.namespace.clone(),
             revision: publication.revision.clone(),
@@ -141,18 +135,17 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
 /// [`PackageRecordFile`]: rift_protocol::index::PackageRecordFile
 ///
 /// # Errors
-/// Refuses another format revision, counts beyond their bounds or other than the records,
+/// Refuses a file without a leading header, counts beyond their bounds or other than the records,
 /// a unit record whose content has another digest, and a record whose symbol, unit, range,
 /// or source the publication cannot restore.
 pub fn decode_package_publication(bytes: &[u8]) -> Result<PackagePublication, RiftError> {
     if !bytes.starts_with(b"{\"header\":") {
-        return Err(invalid("publication record format revision differs"));
+        return Err(invalid(
+            "publication record file does not start with its header",
+        ));
     }
     let FrameInput { header, records } =
         serde_json::from_slice(bytes).map_err(|error| json_error(&error))?;
-    if header.format_revision != PACKAGE_PUBLICATION_FORMAT_REVISION {
-        return Err(invalid("publication record format revision differs"));
-    }
     validate_counts(&header.counts)?;
     let context = Context::new(&header.namespace, &header.revision)?;
     let lists: ListsInput<'_> =
@@ -964,8 +957,6 @@ impl Restored {
 
     fn publication(mut self, header: PackageRecordHeader) -> PackagePublication {
         let PackageRecordHeader {
-            format_revision,
-            identity_format,
             analyzer_revision,
             namespace: owner,
             revision,
@@ -990,8 +981,6 @@ impl Restored {
         self.documents
             .sort_by(|left, right| (left.kind, &left.identity).cmp(&(right.kind, &right.identity)));
         PackagePublication {
-            format_revision,
-            identity_format,
             analyzer_revision,
             namespace: owner,
             revision,

@@ -42,8 +42,8 @@ use rift_protocol::configuration::{
 use rift_ranking::{
     BodyTerms, CorpusRevision, DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation,
     FieldSet, FileRowFrequencies, IndexCapabilities, IndexDocument, IndexReader, ParsedQuery,
-    Prefilter, PublicationFormat, QueryPhase, RankRequest, RankedIdentity, RankingInput,
-    RankingInputKind, RankingInputSet, ReaderFuture, SearchableField,
+    Prefilter, QueryPhase, RankRequest, RankedIdentity, RankingInput, RankingInputKind,
+    RankingInputSet, ReaderFuture, SearchableField,
 };
 use std::sync::Arc;
 
@@ -2199,7 +2199,6 @@ impl<'a> PublishedIndex<'a> {
 impl IndexReader for PublishedIndex<'_> {
     fn capabilities(&self) -> IndexCapabilities {
         IndexCapabilities::new(
-            PublicationFormat::CURRENT,
             self.analyzer_revision.clone(),
             CorpusRevision::current(),
             // The corpus declares every column. Which of them one document filled is

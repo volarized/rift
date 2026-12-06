@@ -43,10 +43,7 @@ pub use query::{
     PARSED_QUERY_MEMBERS_MAX, ParsedQuery, QUERY_BYTES_MAX, QUERY_BYTES_MIN,
     QUERY_PREFIX_ALPHANUMERIC_MIN, QUERY_TERM_BYTES_MAX, QueryMember, QueryPhase,
 };
-pub use reader::{
-    CapabilityMismatch, IndexCapabilities, IndexReader, PublicationFormat, RankRequest,
-    ReaderFuture,
-};
+pub use reader::{IndexCapabilities, IndexReader, RankRequest, ReaderFuture};
 pub use tokenizer::tokenize;
 pub use trigram::{TRIGRAM_TOKENIZER, fold, trigram_set, trigrams};
 

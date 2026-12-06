@@ -24,7 +24,7 @@ use crate::revision::Revision;
 /// [`PackageRecordLists`].
 ///
 /// The artifact is RFC 8785 canonical JSON, which orders `header` before `records`, so a
-/// reader checks the header's revision and counts before it allocates any record.
+/// reader checks the header's counts before it allocates any record.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageRecordFile {
@@ -38,15 +38,6 @@ pub struct PackageRecordFile {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageRecordHeader {
-    /// [`PACKAGE_PUBLICATION_FORMAT_REVISION`](super::PACKAGE_PUBLICATION_FORMAT_REVISION). A
-    /// reader refuses any other value.
-    #[schemars(range(
-        min = super::PACKAGE_PUBLICATION_FORMAT_REVISION,
-        max = super::PACKAGE_PUBLICATION_FORMAT_REVISION
-    ))]
-    pub format_revision: u32,
-    /// The FQDN format the records use.
-    pub identity_format: u32,
     /// The digest of the analyzer manifest that produced the publication.
     pub analyzer_revision: Digest,
     /// The package or runtime the publication belongs to.

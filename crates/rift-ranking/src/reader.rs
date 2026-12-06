@@ -11,7 +11,7 @@ use std::pin::Pin;
 use crate::document::{CorpusRevision, DocumentIdentity, FieldSet, IndexDocument};
 use crate::fusion::{RankingInput, RankingInputKind, RankingInputSet};
 use crate::query::{ParsedQuery, QueryPhase};
-use rift_error::{ErrorContext, RiftError, errors};
+use rift_error::RiftError;
 
 /// A future a reader returns. Readers are asynchronous because some of them
 /// hold a database; declaring the future here keeps the contract usable
@@ -19,36 +19,9 @@ use rift_error::{ErrorContext, RiftError, errors};
 /// selected indexes.
 pub type ReaderFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// The shape a publication was written in.
-///
-/// The format changes when the stored columns, the identity spelling, or the
-/// document shape change in a way an older reader cannot answer from. A
-/// reader meeting another format refuses rather than ranking rows it would
-/// read wrong.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct PublicationFormat(u32);
-
-impl PublicationFormat {
-    /// The format this build publishes and reads.
-    pub const CURRENT: Self = Self(2);
-
-    /// Reads a format a store already holds.
-    #[must_use]
-    pub const fn stored(value: u32) -> Self {
-        Self(value)
-    }
-
-    /// The format as stored and compared.
-    #[must_use]
-    pub const fn value(self) -> u32 {
-        self.0
-    }
-}
-
 /// What one index can answer, and what its rows mean.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexCapabilities {
-    publication_format: PublicationFormat,
     analyzer_revision: String,
     corpus_revision: CorpusRevision,
     available_fields: FieldSet,
@@ -59,25 +32,17 @@ impl IndexCapabilities {
     /// States what one index publishes and which inputs it can run.
     #[must_use]
     pub fn new(
-        publication_format: PublicationFormat,
         analyzer_revision: impl Into<String>,
         corpus_revision: CorpusRevision,
         available_fields: FieldSet,
         ranking_inputs: RankingInputSet,
     ) -> Self {
         Self {
-            publication_format,
             analyzer_revision: analyzer_revision.into(),
             corpus_revision,
             available_fields,
             ranking_inputs,
         }
-    }
-
-    /// The shape this index's rows were written in.
-    #[must_use]
-    pub const fn publication_format(&self) -> PublicationFormat {
-        self.publication_format
     }
 
     /// The analyzer revision that derived the documents.
@@ -102,84 +67,6 @@ impl IndexCapabilities {
     #[must_use]
     pub const fn ranking_inputs(&self) -> RankingInputSet {
         self.ranking_inputs
-    }
-
-    /// Whether this index can rank alongside `other`.
-    ///
-    /// A field `other` filled and this one did not is accepted: a provider
-    /// that started publishing signatures extends the same corpus rather than
-    /// defining another one. A different publication format or corpus
-    /// revision is refused, because the two indexes' ranks would be derived
-    /// from different column shapes or different weights and could not be
-    /// fused.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] naming the mismatch.
-    pub fn accepts(&self, other: &Self) -> Result<(), RiftError> {
-        if let Some(mismatch) = self.mismatch(other) {
-            return errors::ranking::capabilities_incompatible()
-                .with(ErrorContext::new("mismatch", mismatch.subject()))
-                .fail();
-        }
-        Ok(())
-    }
-
-    /// Classifies the first incompatibility between two publications, or
-    /// `None` when they can rank together.
-    #[must_use]
-    pub fn mismatch(&self, other: &Self) -> Option<CapabilityMismatch> {
-        if self.publication_format != other.publication_format {
-            return Some(CapabilityMismatch::PublicationFormat {
-                held: self.publication_format,
-                offered: other.publication_format,
-            });
-        }
-        (self.corpus_revision != other.corpus_revision).then(|| {
-            CapabilityMismatch::CorpusRevision {
-                held: self.corpus_revision.clone(),
-                offered: other.corpus_revision.clone(),
-            }
-        })
-    }
-}
-
-/// Why two publications cannot rank together.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CapabilityMismatch {
-    /// The two were written in different publication formats.
-    PublicationFormat {
-        /// The format the reading index holds.
-        held: PublicationFormat,
-        /// The format the other publication carries.
-        offered: PublicationFormat,
-    },
-    /// The two were built under different corpus revisions, so their columns,
-    /// derivation, tokenizer, or weights differ.
-    CorpusRevision {
-        /// The revision the reading index holds.
-        held: CorpusRevision,
-        /// The revision the other publication carries.
-        offered: CorpusRevision,
-    },
-}
-
-impl CapabilityMismatch {
-    /// The value the refusal names.
-    #[must_use]
-    pub fn subject(&self) -> String {
-        match self {
-            Self::PublicationFormat { held, offered } => {
-                format!(
-                    "publication_format held={} offered={}",
-                    held.value(),
-                    offered.value()
-                )
-            }
-            Self::CorpusRevision { held, offered } => {
-                format!("corpus_revision held={held} offered={offered}")
-            }
-        }
     }
 }
 
@@ -260,98 +147,21 @@ pub trait IndexReader: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::{CapabilityMismatch, IndexCapabilities, PublicationFormat};
+    use super::IndexCapabilities;
     use crate::document::{CorpusRevision, FieldSet, SearchableField};
     use crate::fusion::{RankingInputKind, RankingInputSet};
-    use rift_error::ErrorSlug;
-
-    fn capabilities(format: PublicationFormat, revision: CorpusRevision) -> IndexCapabilities {
-        IndexCapabilities::new(
-            format,
-            "analyzer-0",
-            revision,
-            FieldSet::of(SearchableField::Name),
-            RankingInputSet::of(RankingInputKind::Lexical),
-        )
-    }
-
-    #[test]
-    fn test_one_publication_format_round_trips_through_its_stored_value() {
-        assert_eq!(PublicationFormat::stored(2), PublicationFormat::CURRENT);
-        assert_eq!(PublicationFormat::CURRENT.value(), 2);
-    }
 
     #[test]
     fn test_capabilities_report_what_they_were_built_with() {
-        let held = capabilities(PublicationFormat::CURRENT, CorpusRevision::current());
-        assert_eq!(held.publication_format(), PublicationFormat::CURRENT);
+        let held = IndexCapabilities::new(
+            "analyzer-0",
+            CorpusRevision::current(),
+            FieldSet::of(SearchableField::Name),
+            RankingInputSet::of(RankingInputKind::Lexical),
+        );
         assert_eq!(held.analyzer_revision(), "analyzer-0");
         assert_eq!(held.corpus_revision(), &CorpusRevision::current());
         assert!(held.available_fields().holds(SearchableField::Name));
         assert!(held.ranking_inputs().holds(RankingInputKind::Lexical));
-    }
-
-    #[test]
-    fn test_a_newly_filled_field_is_accepted() {
-        let held = capabilities(PublicationFormat::CURRENT, CorpusRevision::current());
-        let richer = IndexCapabilities::new(
-            PublicationFormat::CURRENT,
-            "analyzer-1",
-            CorpusRevision::current(),
-            FieldSet::of(SearchableField::Name).with(SearchableField::Signature),
-            RankingInputSet::of(RankingInputKind::Lexical),
-        );
-        assert_eq!(held.mismatch(&richer), None);
-        assert!(held.accepts(&richer).is_ok());
-    }
-
-    #[test]
-    fn test_another_publication_format_is_refused() {
-        let held = capabilities(PublicationFormat::CURRENT, CorpusRevision::current());
-        let other = capabilities(PublicationFormat::stored(3), CorpusRevision::current());
-        assert_eq!(
-            held.mismatch(&other),
-            Some(CapabilityMismatch::PublicationFormat {
-                held: PublicationFormat::CURRENT,
-                offered: PublicationFormat::stored(3),
-            })
-        );
-        assert_eq!(
-            held.accepts(&other)
-                .expect_err("another format must be refused")
-                .slug(),
-            ErrorSlug::new("rift.ranking.capabilities_incompatible")
-        );
-    }
-
-    #[test]
-    fn test_another_corpus_revision_is_refused() {
-        let held = capabilities(PublicationFormat::CURRENT, CorpusRevision::current());
-        let other = capabilities(
-            PublicationFormat::CURRENT,
-            CorpusRevision::stored("00000000"),
-        );
-        assert!(matches!(
-            held.mismatch(&other),
-            Some(CapabilityMismatch::CorpusRevision { .. })
-        ));
-        assert!(held.accepts(&other).is_err());
-    }
-
-    #[test]
-    fn test_a_mismatch_names_the_two_values_it_compared() {
-        let format = CapabilityMismatch::PublicationFormat {
-            held: PublicationFormat::CURRENT,
-            offered: PublicationFormat::stored(3),
-        };
-        assert_eq!(format.subject(), "publication_format held=2 offered=3");
-        let revision = CapabilityMismatch::CorpusRevision {
-            held: CorpusRevision::stored("aaaaaaaa"),
-            offered: CorpusRevision::stored("bbbbbbbb"),
-        };
-        assert_eq!(
-            revision.subject(),
-            "corpus_revision held=aaaaaaaa offered=bbbbbbbb"
-        );
     }
 }

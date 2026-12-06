@@ -37,14 +37,6 @@ use crate::read::{
 };
 use crate::revision::Revision;
 
-/// The publication shape this revision of the analyzer emits.
-///
-/// Every publication carries it, and the header of a [`PackageRecordFile`] states it. It
-/// changes whenever the publication shape, the stored record form, or a record identity
-/// changes. A reader refuses any other value, so a publication stored under another
-/// revision is analyzed again rather than migrated.
-pub const PACKAGE_PUBLICATION_FORMAT_REVISION: u32 = 7;
-
 /// Source units one publication may carry.
 pub const PACKAGE_UNITS_MAX: u32 = 100_000;
 /// Symbols one publication may carry.
@@ -77,12 +69,6 @@ pub const PACKAGE_IDENTIFIER_TERMS_CEILING: u32 = 65_536;
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackagePublication {
-    /// The publication shape this document follows. A consumer refuses a revision it does
-    /// not know.
-    #[schemars(range(min = 1_u32))]
-    pub format_revision: u32,
-    /// Canonical symbol FQDN format supported by this publication.
-    pub identity_format: u32,
     /// The analyzer that produced it: the digest of the grammar versions and extraction
     /// source the run depended on. Two publications with equal package bytes and equal
     /// `analyzer_revision` are equal.
@@ -444,7 +430,6 @@ mod tests {
         for (field, found, expected) in cases {
             assert_eq!(*found, json!(expected), "{field}");
         }
-        assert_eq!(properties["format_revision"]["minimum"], json!(1));
         for (record, field) in [
             ("PackageSourceUnit", "source"),
             ("PackageSymbol", "source"),

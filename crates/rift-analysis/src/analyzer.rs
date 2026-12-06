@@ -36,9 +36,8 @@ use rift_protocol::documentation::{
 };
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::{
-    PACKAGE_PUBLICATION_FORMAT_REVISION, PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning,
-    PackageCoverage, PackageDocument, PackageDocumentKind, PackageOccurrence, PackagePublication,
-    PackageSourceUnit, PackageSymbol,
+    PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageCoverage, PackageDocument,
+    PackageDocumentKind, PackageOccurrence, PackagePublication, PackageSourceUnit, PackageSymbol,
 };
 use rift_protocol::producer::{FactCoverage, FactKind};
 use rift_protocol::read::{
@@ -1506,8 +1505,6 @@ fn publish(
     Ok((
         PackagePublication {
             occurrences: records.occurrences,
-            format_revision: PACKAGE_PUBLICATION_FORMAT_REVISION,
-            identity_format: rift_protocol::identity::SYMBOL_FQDN_FORMAT_REVISION,
             analyzer_revision: analyzer_revision(),
             namespace: package.clone(),
             revision,
@@ -3994,8 +3991,8 @@ mod tests {
         DocumentationWarningKind,
     };
     use rift_protocol::index::{
-        PACKAGE_IDENTIFIER_TERMS_MAX, PACKAGE_PUBLICATION_FORMAT_REVISION,
-        PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageDocumentKind,
+        PACKAGE_IDENTIFIER_TERMS_MAX, PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning,
+        PackageDocumentKind,
     };
     use rift_protocol::schema::package_index_schema_document;
     use rift_syntax::{ShippedLanguage, SyntaxLimits};
@@ -4290,16 +4287,38 @@ mod tests {
     }
 
     #[test]
+    fn test_a_publication_that_does_not_decode_is_analyzed_again() {
+        let files = vec![("src/lib.rs", "pub fn spawn() {}\n")];
+        let publication = analyzed(ShippedLanguage::Rust, files.clone());
+        let stored = rift_core::package_records::encode_package_publication(&publication)
+            .expect("publication encodes");
+        let mut frame: serde_json::Value =
+            serde_json::from_str(&stored).expect("stored record file");
+        frame["header"]
+            .as_object_mut()
+            .expect("record header")
+            .insert("retired".to_owned(), serde_json::json!(1));
+        let stale = canonical_json(&frame).expect("stale record file");
+        assert!(rift_core::package_records::decode_package_publication(stale.as_bytes()).is_err());
+
+        let again = analyzed(ShippedLanguage::Rust, files);
+        assert_eq!(again, publication);
+        let restored = rift_core::package_records::decode_package_publication(
+            rift_core::package_records::encode_package_publication(&again)
+                .expect("publication encodes")
+                .as_bytes(),
+        )
+        .expect("a fresh publication decodes");
+        assert_eq!(restored, publication);
+    }
+
+    #[test]
     fn test_rust_package_publishes_units_symbols_and_public_documents() {
         let publication = analyzed(
             ShippedLanguage::Rust,
             vec![("src/lib.rs", "pub fn spawn() {}\nfn hidden() {}\n")],
         );
 
-        assert_eq!(
-            publication.format_revision,
-            PACKAGE_PUBLICATION_FORMAT_REVISION
-        );
         assert_eq!(publication.units.len(), 1);
         assert_eq!(publication.units[0].path.0, "src/lib.rs");
         assert!(publication.units[0].source_complete);
