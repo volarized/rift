@@ -88,6 +88,21 @@ fn every_command_and_argument_appears_once() {
 }
 
 #[test]
+fn config_recommend_has_one_description() {
+    let reference = rift::reference::reference();
+    let command = reference
+        .commands
+        .iter()
+        .find(|command| command.path == ["config", "recommend"])
+        .expect("config recommend");
+    assert_eq!(
+        command.about,
+        "Recommend installed language servers and commands that select them"
+    );
+    assert!(command.long_about.is_none());
+}
+
+#[test]
 fn the_reference_lists_commands_arguments_and_descriptions_only() -> TestResult {
     let document = serde_json::to_value(rift::reference::reference())?;
     for member in ["glyphs", "roles", "exit_codes"] {

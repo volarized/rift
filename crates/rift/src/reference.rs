@@ -388,6 +388,31 @@ pub fn document(value: &impl Serialize) -> Result<String, serde_json::Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn command_descriptions_come_from_clap() {
+        let mut tree = <crate::Cli as clap::CommandFactory>::command();
+        tree.build();
+        for command in super::reference().commands {
+            let source = command.path.iter().fold(&tree, |parent, name| {
+                parent.find_subcommand(name).expect("command in clap")
+            });
+            assert_eq!(
+                command.about,
+                source
+                    .get_about()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+                "{}",
+                command.path.join(" ")
+            );
+            assert_eq!(
+                command.long_about,
+                source.get_long_about().map(ToString::to_string),
+                "{}",
+                command.path.join(" ")
+            );
+        }
+    }
 
     #[test]
     fn the_environment_names_the_constants_the_code_reads() {
