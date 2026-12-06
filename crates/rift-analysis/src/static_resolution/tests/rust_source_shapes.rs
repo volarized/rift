@@ -51,6 +51,84 @@ fn call(result: &StaticResolution, source: &str, site: &str) -> Vec<String> {
 }
 
 #[test]
+fn rust_self_method_calls_inside_arguments_resolve_across_impl_modules() {
+    let source = "mod server;";
+    let server = "mod methods; #[derive(Clone)] pub struct S; #[tool_router] impl S { #[tool] async fn a(&self) { Box::pin(self.b()).await } }";
+    let methods = "use super::S; impl S { pub(in crate::server) async fn b(&self) { outer(self.c()).await } async fn c(&self) {} } fn outer<T>(value: T) -> T { value }";
+    let result = resolution(
+        "rust",
+        &[
+            ("src/lib.rs", source),
+            ("src/server.rs", server),
+            ("src/server/methods.rs", methods),
+        ],
+        &[MANIFEST],
+        WORK_MAX,
+    );
+    assert!(!result.exhausted);
+    for (path, text, site, method) in [
+        ("src/server.rs", server, "self.b()", "b"),
+        ("src/server/methods.rs", methods, "self.c()", "c"),
+    ] {
+        let found = super::calls(&result, path)
+            .filter(|occurrence| source_of(occurrence, text) == site)
+            .map(target)
+            .collect::<Vec<_>>();
+        assert_eq!(found, [format!("{ROOT}/server#S/{method}")]);
+    }
+}
+
+#[test]
+fn rust_restricted_visibility_reexports_resolve_within_the_named_ancestor() {
+    let source = r"
+mod graph_query {
+    pub mod edges {
+        pub(super) use flows::f;
+        mod flows {
+            pub(in super::super) fn f() {}
+        }
+    }
+    fn allowed() { edges::f(); }
+}
+fn denied() { graph_query::edges::f(); }
+";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "edges::f()"),
+        [format!("{ROOT}/graph_query/edges/flows#f")]
+    );
+    assert!(call(&result, source, "graph_query::edges::f()").is_empty());
+}
+
+#[test]
+fn rust_restricted_visibility_keeps_calls_within_the_named_ancestor() {
+    for visibility in [
+        "pub(in crate::server)",
+        "pub(in super)",
+        "pub(in super::super::server)",
+    ] {
+        let source = format!(
+            "mod server {{ pub struct S; impl S {{ fn allowed(&self) {{ self.b(); self.private(); methods::helper(); }} }} mod methods {{ use super::S; impl S {{ {visibility} fn b(&self) {{}} pub(in self) fn private(&self) {{}} }} {visibility} fn helper() {{}} }} }} fn denied(value: server::S) {{ value.b(); }}"
+        );
+        let result = rust(&source);
+        assert_eq!(
+            call(&result, &source, "self.b()"),
+            [format!("{ROOT}/server#S/b")],
+            "{visibility}"
+        );
+        assert!(
+            call(&result, &source, "value.b()").is_empty(),
+            "{visibility}"
+        );
+        assert!(call(&result, &source, "self.private()").is_empty());
+        assert_eq!(
+            call(&result, &source, "methods::helper()"),
+            [format!("{ROOT}/server/methods#helper")]
+        );
+    }
+}
+
+#[test]
 fn rust_trait_path_calls_select_the_one_implementation_of_the_argument_type() {
     let source = "pub trait Render { fn render(&self) -> u8; }\n\
                   pub struct Page;\n\

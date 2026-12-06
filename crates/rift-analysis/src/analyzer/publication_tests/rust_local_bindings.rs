@@ -344,6 +344,24 @@ fn package_rust_parameter_leaves_the_existing_let_slot_available() {
 }
 
 #[test]
+fn package_rust_self_method_calls_inside_arguments_keep_restricted_call_edges() {
+    for expression in ["Box::pin(self.b()).await", "outer(self.b()).await"] {
+        let source = format!(
+            "mod server {{ pub struct S; impl S {{ async fn a(&self) {{ {expression}; }} }} mod methods {{ use super::S; impl S {{ pub(in crate::server) async fn b(&self) {{}} }} }} fn outer<T>(value: T) -> T {{ value }} }}"
+        );
+        let result = analyze(&source);
+        assert!(
+            result.edges.iter().any(|edge| {
+                edge.kinds == [EdgeKind::Calls]
+                    && edge.from.as_str().ends_with("/server#S/a")
+                    && edge.to.as_str().ends_with("/server#S/b")
+            }),
+            "missing a -> b restricted call edge for {expression}"
+        );
+    }
+}
+
+#[test]
 fn package_rust_receiver_parameters_keep_their_method_and_physical_reads() {
     let source = r"
 mod support { pub const ZERO: u8 = 0; }

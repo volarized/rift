@@ -1404,6 +1404,9 @@ impl<'source> Namespaces<'source> {
                 .split_last()
                 .is_some_and(|(_, parent)| source.starts_with(parent)),
             Some("pub(self)" | "private") => source.starts_with(target_namespace),
+            Some(visibility) if visibility.starts_with("pub(in ") => {
+                namespace_visible(source, target_namespace, Some(visibility))
+            }
             _ => false,
         };
         visibility == Some("pub")
@@ -2213,6 +2216,44 @@ fn namespace_visible(source: &[String], namespace: &[String], visibility: Option
         Some("pub(super)") => namespace
             .split_last()
             .is_some_and(|(_, parent)| source.starts_with(parent)),
+        Some(visibility) if visibility.starts_with("pub(in ") => {
+            let Some(path) = visibility
+                .strip_prefix("pub(in ")
+                .and_then(|path| path.strip_suffix(')'))
+            else {
+                return false;
+            };
+            let mut parts = path.split("::").map(str::trim).peekable();
+            let mut length = match parts.next() {
+                Some("crate") => 1,
+                Some("self") => namespace.len(),
+                Some("super") => {
+                    let mut length = namespace.len();
+                    loop {
+                        if length <= 1 {
+                            return false;
+                        }
+                        length -= 1;
+                        if parts.peek() != Some(&"super") {
+                            break;
+                        }
+                        parts.next();
+                    }
+                    length
+                }
+                _ => return false,
+            };
+            // A restricted visibility path must name an ancestor of its declaration.
+            for part in parts {
+                if namespace.get(length).map(String::as_str) != Some(part) {
+                    return false;
+                }
+                length += 1;
+            }
+            namespace
+                .get(..length)
+                .is_some_and(|scope| source.starts_with(scope))
+        }
         _ => source.starts_with(namespace),
     }
 }
