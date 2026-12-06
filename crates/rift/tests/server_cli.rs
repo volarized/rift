@@ -2274,8 +2274,16 @@ fn an_index_sync_beside_a_server_runs_in_that_server() -> TestResult {
             harness::bounded_tail(&stderr)
         );
     }
+    // The success glyph is `✅` on a terminal that draws emoji and `[ok]` on one that
+    // does not, such as a Windows console; the outcome line is the same after it.
     let stdout = stdout_of(&synced);
-    assert!(stdout.starts_with("✅ Indexed "), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains(" Indexed ")),
+        "the command ends with the server's outcome: {stdout}"
+    );
     let followed = rift(root, &["index", "sync", "--initial", "--json"])?;
     require_success(&followed, "the second served sync")?;
     let document: serde_json::Value = serde_json::from_str(&stdout_of(&followed))?;
