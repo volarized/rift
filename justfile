@@ -1,6 +1,8 @@
 set dotenv-load := false
 
 rift_dev := "uv run --locked --project dev rift-dev"
+# The Trivy release `just trivy` and CI run.
+trivy_version := "0.76.1"
 
 # Rust formatting, then ruff on the development tooling. Ruff runs from `dev/`, the
 # project root its import sorting reads.
@@ -51,6 +53,21 @@ audit:
 # `bun audit` in every bun package with a tracked lockfile; a high or critical advisory fails.
 bun-audit:
     for dir in $(git ls-files '*bun.lock' | xargs -n 1 dirname); do (cd "$dir" && bun audit --audit-level=high) || exit 1; done
+
+# Trivy skips any directory named `dev`, so the development tooling is scanned on its own.
+# Trivy over the repository with `trivy.yaml`: vulnerabilities, secrets and misconfiguration.
+trivy: trivy-version
+    trivy fs .
+    trivy fs dev
+
+# Trivy's secret scan alone; it needs no vulnerability database, so it runs offline.
+trivy-secrets: trivy-version
+    trivy fs --scanners secret .
+    trivy fs --scanners secret dev
+
+[private]
+trivy-version:
+    trivy --version | grep -qx 'Version: {{ trivy_version }}' || { echo 'Trivy {{ trivy_version }} is required' >&2; exit 1; }
 
 clean:
     {{ rift_dev }} clean

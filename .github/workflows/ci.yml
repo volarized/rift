@@ -133,6 +133,23 @@ jobs:
         working-directory: .
         run: just bun-audit
 
+  # Trivy over the repository: vulnerabilities in every lockfile, secrets and
+  # misconfiguration, at the version `just trivy` pins.
+  trivy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aquasecurity/setup-trivy@v0.3.1
+        with:
+          version: v0.76.1
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: just
+      - run: just trivy
+
   # Formatting, crate boundaries, Clippy, Rust documentation and its examples,
   # and dependency policy. Clippy compiles every target with every feature and
   # reports every error `cargo check` does, so `just check`'s compile is not run
@@ -830,6 +847,7 @@ jobs:
       - docs
       - generate
       - lint
+      - trivy
       - test-linux
       - test-macos
       - test-windows
