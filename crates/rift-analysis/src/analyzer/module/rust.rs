@@ -73,13 +73,15 @@ pub(super) fn prepare(
         return super::PreparedModule::default();
     }
     let originals = original_sources(input);
-    let Some((mut assigned, mut pending, root)) = library_roots_pending(input, &inventory) else {
+    let configurations = configuration::Configurations::new(input);
+    let Some((mut assigned, mut pending, root)) =
+        library_roots_pending(input, &inventory, &configurations)
+    else {
         return super::PreparedModule::default();
     };
     let mut anchors = BTreeMap::new();
     let mut requested = Vec::new();
     let mut routes = shared::Routes::default();
-    let configurations = configuration::Configurations::new(input);
     let mut declaring = BTreeMap::<String, Vec<(String, Declaring)>>::new();
     while let Some((path, namespace, directory, scope, library)) = pending.pop_front() {
         let Some(file) = inventory.get(path.as_str()) else {
@@ -514,6 +516,7 @@ type LibraryRoots = (BTreeMap<String, Vec<String>>, Pending, Option<String>);
 fn library_roots_pending(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
+    configurations: &configuration::Configurations<'_>,
 ) -> Option<LibraryRoots> {
     let mut assigned = BTreeMap::new();
     let mut pending = VecDeque::new();
@@ -524,13 +527,12 @@ fn library_roots_pending(
         if assigned.insert(root.clone(), namespace.clone()).is_some() {
             return None;
         }
-        pending.push_back((
-            root,
-            namespace,
-            directory,
-            macros::Scope::default(),
-            library,
-        ));
+        let scope = inventory
+            .get(root.as_str())
+            .map_or_else(macros::Scope::default, |file| {
+                macros::Scope::crate_root(file, &configurations.file(root.as_str()))
+            });
+        pending.push_back((root, namespace, directory, scope, library));
     }
     let package_root = pending
         .front()

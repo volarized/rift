@@ -16,6 +16,9 @@ pub(super) struct Tokens<'a> {
     inert_items: BTreeSet<ByteRange>,
     bindings: BTreeSet<String>,
     pub(super) complete: bool,
+    /// Thread-local invocations that left `complete` false until the outward pass checks
+    /// them, and the value `complete` takes once it has.
+    pending: (Vec<ByteRange>, bool),
     depth: usize,
     work: Cell<usize>,
     work_max: usize,
@@ -55,6 +58,7 @@ impl<'a> Tokens<'a> {
             inert_items: BTreeSet::new(),
             bindings: BTreeSet::new(),
             complete: true,
+            pending: (Vec::new(), false),
             depth: limits.syntax_depth_max(),
             work: Cell::new(0),
             work_max: limits
@@ -99,10 +103,18 @@ impl<'a> Tokens<'a> {
                 continue;
             }
             if children.is_none() {
-                result.complete = false;
+                if thread_local_statics(&result.range(*range)?, result.depth).is_some() {
+                    result.pending.0.push(*range);
+                } else {
+                    result.complete = false;
+                }
                 continue;
             }
             result.invocation_names(*range, selected)?;
+        }
+        if !result.pending.0.is_empty() {
+            result.pending.1 = result.complete;
+            result.complete = false;
         }
         Some(result)
     }
@@ -249,21 +261,26 @@ impl<'a> Tokens<'a> {
     }
 
     pub(super) fn outward_bindings(
-        &self,
+        &mut self,
         child: &SelectedFile<'_>,
         name: Option<&str>,
         scope: &Scope,
         library: bool,
     ) -> Option<BTreeSet<String>> {
         let (_, children) = child.syntax.scope()?.first()?;
+        let children = children.as_ref()?;
+        let (imported, invoked) = self.standard_thread_locals(child, children, scope, library)?;
         let mut bindings = BTreeSet::new();
-        for &range in children.as_ref()? {
+        for &range in children {
             if super::macro_export_attribute(child, range) {
                 self.charge(child.syntax.symbols().len())?;
                 continue;
             }
             let input = self.range(range)?;
-            if self.inert_item(range) {
+            if self.inert_item(range) || invoked.contains(&range) {
+                continue;
+            }
+            if imported && standard_thread_local_import(&input) {
                 continue;
             }
             if name.is_some() && super::invocation_name(child.source, range) == name {
@@ -278,7 +295,67 @@ impl<'a> Tokens<'a> {
                 self.outward_item(&input, scope, library, &mut bindings)?;
             }
         }
+        if imported {
+            // The checked import must be the only `thread_local` binding of the module.
+            if !invoked.is_empty() && bindings.contains("thread_local") {
+                return None;
+            }
+            bindings.insert("thread_local".to_owned());
+        }
         (!name.is_some_and(|name| bindings.contains(name))).then_some(bindings)
+    }
+
+    /// Whether the top-level items of `child` import the standard `thread_local` macro,
+    /// and the `thread_local` invocations it checked. Each invocation must resolve to the
+    /// standard library macro and declare only statics, which bind no macro name.
+    fn standard_thread_locals(
+        &mut self,
+        child: &SelectedFile<'_>,
+        children: &[ByteRange],
+        scope: &Scope,
+        library: bool,
+    ) -> Option<(bool, BTreeSet<ByteRange>)> {
+        let mut imported = false;
+        let mut bare = false;
+        let mut invoked = BTreeSet::new();
+        for &range in children {
+            if self.inert_item(range) {
+                continue;
+            }
+            let input = self.range(range)?;
+            if standard_thread_local_import(&input) {
+                imported = true;
+            } else if let Some(name) = thread_local_statics(&input, self.depth) {
+                bare |= name;
+                invoked.insert(range);
+            }
+        }
+        if invoked.is_empty() {
+            return Some((imported, invoked));
+        }
+        if !scope.complete
+            || scope.standard < super::Standard::Crate
+            || self.bindings.contains("std")
+            || child
+                .syntax
+                .symbols()
+                .iter()
+                .any(|symbol| symbol.container.is_none() && symbol.name == "std")
+        {
+            return None;
+        }
+        // The checked invocations were the only unknown names of the module.
+        if self.pending.0.iter().all(|range| invoked.contains(range)) {
+            self.complete |= self.pending.1;
+        }
+        if bare
+            && !imported
+            && !(scope.standard == super::Standard::Prelude
+                && self.implicit_prelude("thread_local", scope, library))
+        {
+            return None;
+        }
+        (!bare || !scope.contains_key("thread_local")).then_some((imported, invoked))
     }
 
     fn outward_item(
@@ -1215,6 +1292,74 @@ impl<'a> Tokens<'a> {
             self.item_tokens(item, scope, library, depth - 1, validate, modules)
         })
     }
+}
+
+/// Whether one module item only imports the standard library `thread_local` macro.
+fn standard_thread_local_import(mut input: &[&str]) -> bool {
+    visibility(&mut input).is_some()
+        && consume(&mut input, &["use"])
+        && (consume(&mut input, &[":", ":", "std"]) || consume(&mut input, &["std"]))
+        && input == [":", ":", "thread_local", ";"]
+}
+
+/// The static declarations of one `thread_local` invocation item, in the forms the
+/// standard library macro accepts. `Some(true)` when the item names the macro without a
+/// path, `Some(false)` through the `std` crate.
+pub(super) fn thread_local_statics(mut input: &[&str], depth: usize) -> Option<bool> {
+    let bare = !consume(&mut input, &[":", ":", "std", ":", ":"])
+        && !consume(&mut input, &["std", ":", ":"]);
+    if !consume(&mut input, &["thread_local", "!"]) {
+        return None;
+    }
+    let close = match *input.first()? {
+        "{" => "}",
+        "(" => ")",
+        "[" => "]",
+        _ => return None,
+    };
+    let open = *input.first()?;
+    let body = group(&mut input, open, close)?;
+    if !input.is_empty() && input != [";"] {
+        return None;
+    }
+    // Nested macro calls and metavariables could produce other items.
+    if body.iter().any(|token| ["!", "$"].contains(token)) {
+        return None;
+    }
+    items(body, depth, |mut declaration| {
+        while consume(&mut declaration, &["#"]) {
+            let supported = match group(&mut declaration, "[", "]")? {
+                ["doc", ..] => true,
+                [lint, "(", .., ")"] => {
+                    ["allow", "warn", "deny", "forbid", "expect"].contains(lint)
+                }
+                _ => false,
+            };
+            if !supported {
+                return None;
+            }
+        }
+        visibility(&mut declaration)?;
+        if !consume(&mut declaration, &["static"]) {
+            return None;
+        }
+        identifier(&mut declaration)?;
+        if !consume(&mut declaration, &[":"]) {
+            return None;
+        }
+        let declaration = declaration.strip_suffix(&[";"]).unwrap_or(declaration);
+        let equals = declaration.iter().position(|token| *token == "=")?;
+        let mut initializer = &declaration[equals + 1..];
+        if equals == 0 || initializer.is_empty() {
+            return None;
+        }
+        if consume(&mut initializer, &["const"]) {
+            group(&mut initializer, "{", "}")?;
+            return initializer.is_empty().then_some(());
+        }
+        Some(())
+    })?;
+    Some(bare)
 }
 
 fn compile_error_tokens(mut input: &[&str]) -> bool {

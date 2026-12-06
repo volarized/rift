@@ -17,6 +17,17 @@ pub(super) struct Scope {
     symbols: Arc<BTreeMap<String, Binding>>,
     complete: bool,
     registry_cfg_if: bool,
+    standard: Standard,
+}
+
+/// What a crate root leaves to the standard library.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Standard {
+    Unknown,
+    /// The extern prelude name `std` names the standard library across the crate.
+    Crate,
+    /// The root also keeps the standard library prelude macros.
+    Prelude,
 }
 
 impl Default for Scope {
@@ -25,11 +36,59 @@ impl Default for Scope {
             symbols: Arc::default(),
             complete: true,
             registry_cfg_if: false,
+            standard: Standard::Unknown,
         }
     }
 }
 
 impl Scope {
+    /// The scope at a crate root that neither its manifest nor its own items give
+    /// another crate the name `std`, and whether the root keeps the standard prelude
+    /// macros: no `no_std`, `no_implicit_prelude`, or `macro_use` anywhere in it.
+    pub(super) fn crate_root(
+        file: &SelectedFile<'_>,
+        configuration: &super::configuration::Configuration<'_>,
+    ) -> Self {
+        let standard_crate = configuration.standard_crate()
+            && !file.syntax.has_errors()
+            && file.syntax.left_out_declaration_count() == 0
+            && !file
+                .syntax
+                .symbols()
+                .iter()
+                .any(|symbol| symbol.container.is_none() && symbol.name == "std")
+            && file.syntax.static_facts().is_some_and(|facts| {
+                facts.bindings().iter().all(|binding| {
+                    text_range(file.source, binding.name) != Some("std")
+                        || matches!(
+                            binding.kind,
+                            rift_syntax::StaticBindingKind::RustExternCrate { crate_name }
+                                if text_range(file.source, crate_name) == Some("std")
+                        )
+                })
+            });
+        let prelude = u64::try_from(file.source.len())
+            .ok()
+            .zip(file.syntax.syntax_limits())
+            .is_some_and(|(end, limits)| {
+                let whole = ByteRange { start: 0, end };
+                chain::token_texts(file.source, whole, limits).is_some_and(|tokens| {
+                    !tokens
+                        .iter()
+                        .any(|token| ["no_std", "no_implicit_prelude", "macro_use"].contains(token))
+                })
+            });
+        let standard = match (standard_crate, prelude) {
+            (false, _) => Standard::Unknown,
+            (true, false) => Standard::Crate,
+            (true, true) => Standard::Prelude,
+        };
+        Self {
+            standard,
+            ..Self::default()
+        }
+    }
+
     fn get(&self, name: &str) -> Option<&bool> {
         self.symbols.get(name).map(|(transparent, _)| transparent)
     }
@@ -1231,7 +1290,8 @@ impl Context<'_, '_> {
             }
             if globs.contains(*module) {
                 let configuration = self.configurations.file(child.path.as_str());
-                let tokens = scope::Tokens::with_capture(child, Some(name), Some(&configuration))?;
+                let mut tokens =
+                    scope::Tokens::with_capture(child, Some(name), Some(&configuration))?;
                 bindings.extend(tokens.outward_bindings(child, Some(name), scope, self.library)?);
             }
         }
@@ -1268,20 +1328,28 @@ impl Context<'_, '_> {
         let child =
             self.ordinary_glob_target((file, configuration), ordinary, range, module, tokens)?;
         let child_configuration = self.configurations.file(child.path.as_str());
-        let invocations = child.syntax.macro_invocations()?;
+        let limits = child.syntax.syntax_limits()?;
+        let mut captured = Vec::new();
         let mut selected = None;
-        for (invocation, _, items) in invocations {
+        for (invocation, _, items) in child.syntax.macro_invocations()? {
+            // The outward pass below checks the standard `thread_local` macro.
+            if chain::token_texts(child.source, *invocation, limits).is_some_and(|tokens| {
+                scope::thread_local_statics(&tokens, self.depth_max).is_some()
+            }) {
+                continue;
+            }
             items.as_ref()?;
             let name = invocation_name(child.source, *invocation)?;
             if selected.is_some_and(|prior| prior != name) {
                 return None;
             }
             selected = Some(name);
+            captured.push(*invocation);
         }
-        let child_tokens =
+        let mut child_tokens =
             scope::Tokens::with_capture(child, selected, Some(&child_configuration))?;
         if let Some(name) = selected {
-            for (invocation, _, _) in invocations {
+            for invocation in &captured {
                 let original = child_tokens.range(*invocation)?;
                 let body = chain::invocation_body(&original)?;
                 let (predicate, _) = chain::captured_predicate_body(body)?;

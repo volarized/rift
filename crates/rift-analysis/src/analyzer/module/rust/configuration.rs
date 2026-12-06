@@ -40,6 +40,7 @@ pub(crate) struct Configurations<'input> {
 pub(crate) struct Configuration<'input> {
     features: Option<&'input Features>,
     registry_cfg_if: bool,
+    standard_crate: bool,
     flags: Option<&'input BTreeSet<&'input str>>,
     target: Option<RustTarget>,
     depth: usize,
@@ -61,6 +62,7 @@ struct Manifest {
 struct ManifestConfiguration {
     features: Features,
     registry_cfg_if: bool,
+    standard_crate: bool,
 }
 
 impl Manifest {
@@ -101,6 +103,23 @@ impl Manifest {
                     semver::Op::Exact | semver::Op::Caret | semver::Op::Tilde | semver::Op::Wildcard
                 ))
         })
+    }
+
+    /// Whether no dependency takes the extern prelude name `std`, so it stays the
+    /// standard library.
+    fn standard_crate(&self) -> bool {
+        let free = |dependencies: Option<&toml::Value>| {
+            dependencies.is_none_or(|dependencies| {
+                dependencies
+                    .as_table()
+                    .is_some_and(|dependencies| !dependencies.contains_key("std"))
+            })
+        };
+        !self.dependencies.contains_key("std")
+            && self
+                .target
+                .values()
+                .all(|target| free(target.get("dependencies")))
     }
 
     /// Declared features plus the implicit feature of each optional dependency that no
@@ -193,6 +212,7 @@ impl<'input> Configurations<'input> {
                     rift_protocol::identity::SymbolNamespace::Package { manager, registry, .. }
                         if manager == "cargo" && registry == "crates.io"
                 ) && metadata.registry_cfg_if(),
+                standard_crate: metadata.standard_crate(),
                 features: Features::new(metadata.declared_features()),
             });
             manifests
@@ -225,6 +245,8 @@ impl<'input> Configurations<'input> {
                     features: configuration.map(|configuration| &configuration.features),
                     registry_cfg_if: configuration
                         .is_some_and(|configuration| configuration.registry_cfg_if),
+                    standard_crate: configuration
+                        .is_some_and(|configuration| configuration.standard_crate),
                     flags: self
                         .captured
                         .as_ref()
@@ -238,6 +260,7 @@ impl<'input> Configurations<'input> {
                 return Configuration {
                     features: None,
                     registry_cfg_if: false,
+                    standard_crate: false,
                     flags: None,
                     target: self.target,
                     depth: self.depth,
@@ -256,6 +279,11 @@ pub(super) enum SelectedModulePath {
 impl Configuration<'_> {
     pub(super) const fn captured_registry_cfg_if(&self) -> bool {
         self.registry_cfg_if && self.flags.is_some()
+    }
+
+    /// Whether the manifest leaves the extern prelude name `std` to the standard library.
+    pub(super) const fn standard_crate(&self) -> bool {
+        self.standard_crate
     }
 
     pub(super) fn module_path(
@@ -505,6 +533,7 @@ mod tests {
         let configuration = Configuration {
             features: Some(&features),
             registry_cfg_if: false,
+            standard_crate: false,
             flags: None,
             target: Some(crate::RustTarget::PACKAGE),
             depth: 32,
