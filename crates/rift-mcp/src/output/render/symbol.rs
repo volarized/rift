@@ -3,9 +3,10 @@
 use rift_protocol::documentation::{
     DocumentationContext, DocumentationHit, DocumentationReferenceHit,
 };
-use rift_protocol::mcp_symbol::{FoundSymbol, SymbolFacet, SymbolResult};
+use rift_protocol::mcp_symbol::{FacetEdges, FoundSymbol, SymbolFacet, SymbolResult};
 use rift_protocol::read::{
     CoChangeTruncation, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory, SymbolLookupHit,
+    TraversalDirection,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
 
@@ -354,6 +355,42 @@ fn declaration_section(
             lines.line(0, "doc:")?;
         }
         lines.verbatim(1, &documentation.text)?;
+    }
+    for direction in &declaration.edges {
+        facet_edges(lines, direction)?;
+    }
+    Ok(())
+}
+
+/// The closing line of a symbols answer that lists fewer edges than some direction holds.
+pub(super) const EDGES_NOTE: &str = "note: to show more edges, use search or edges tool.";
+
+/// Whether some facet of `result` lists fewer edges than its direction holds.
+pub(super) fn omits_edges(result: &SymbolResult) -> bool {
+    match result {
+        SymbolResult::Found(found) => found
+            .declarations
+            .iter()
+            .flat_map(|declaration| &declaration.edges)
+            .any(|direction| direction.shown < direction.total),
+        SymbolResult::Missing { .. } | SymbolResult::Unavailable { .. } => false,
+    }
+}
+
+/// Writes one direction of a facet's edges as `in: shown/total`, then one line per edge:
+/// kind, the other symbol, and where it is declared.
+fn facet_edges(lines: &mut Lines<'_>, edges: &FacetEdges) -> Result<(), TextError> {
+    let name = match edges.direction {
+        TraversalDirection::In => "in",
+        TraversalDirection::Out => "out",
+    };
+    lines.line(0, &format!("{name}: {}/{}", edges.shown, edges.total))?;
+    for edge in &edges.edges {
+        let mut facts = Facts::default();
+        facts.push_value(&edge.kind.0);
+        facts.push_value(edge.fqdn.as_str());
+        facts.push(&location(edge.path.as_ref(), edge.unit.as_ref(), edge.line));
+        lines.line(1, facts.as_str())?;
     }
     Ok(())
 }
