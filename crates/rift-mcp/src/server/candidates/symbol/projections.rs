@@ -340,33 +340,69 @@ impl<Unit: Ord> FacetScopes<Unit> {
 /// Where a symbol is declared: its path or released unit, and its first line.
 type Place = (Option<ProjectPath>, Option<SourceUnitId>, u64);
 
-/// The edges of each declaration of a symbol: every incoming edge of the symbol, since a
-/// reference names the symbol and not one declaration, and the outgoing edges that occur in
-/// the declaration.
-fn select_symbol_facet_edges<'a, Unit: Ord + 'a>(
-    scopes: &FacetScopes<Unit>,
-    count: usize,
-    incoming: impl Iterator<Item = EdgeEndpoint<'a>>,
-    outgoing: impl Iterator<Item = (EdgeEndpoint<'a>, &'a Unit, TextRange)>,
-) -> Vec<BTreeSet<EdgeEndpoint<'a>>> {
-    let mut budget = EdgeBudget::default();
-    let mut arriving = BTreeSet::new();
-    for edge in incoming {
-        if !budget.admit(&mut arriving, edge) {
-            section_warning("edges", "the selected facet edge bound omits some edges");
-            break;
-        }
-    }
-    let mut selected = vec![arriving; count];
-    'records: for (edge, unit, occurrence) in outgoing {
-        for position in scopes.holding(unit, &occurrence) {
-            if !budget.admit(&mut selected[position], edge) {
+/// The edges the declarations of one symbol list: every incoming edge of the symbol, since a
+/// reference names the symbol and not one declaration, and for each declaration the outgoing
+/// edges that occur in it.
+struct SymbolFacetEdges<'a> {
+    incoming: BTreeSet<EdgeEndpoint<'a>>,
+    outgoing: Vec<BTreeSet<EdgeEndpoint<'a>>>,
+}
+
+impl<'a> SymbolFacetEdges<'a> {
+    /// Selects the edges of `count` declarations in `scopes`; each direction spends its own
+    /// edge budget.
+    fn select<Unit: Ord + 'a>(
+        scopes: &FacetScopes<Unit>,
+        count: usize,
+        incoming: impl Iterator<Item = EdgeEndpoint<'a>>,
+        outgoing: impl Iterator<Item = (EdgeEndpoint<'a>, &'a Unit, TextRange)>,
+    ) -> Self {
+        let mut arriving = BTreeSet::new();
+        let mut budget = EdgeBudget::default();
+        for edge in incoming {
+            if !budget.admit(&mut arriving, edge) {
                 section_warning("edges", "the selected facet edge bound omits some edges");
-                break 'records;
+                break;
             }
         }
+        let mut leaving = vec![BTreeSet::new(); count];
+        let mut budget = EdgeBudget::default();
+        'records: for (edge, unit, occurrence) in outgoing {
+            for position in scopes.holding(unit, &occurrence) {
+                if !budget.admit(&mut leaving[position], edge) {
+                    section_warning("edges", "the selected facet edge bound omits some edges");
+                    break 'records;
+                }
+            }
+        }
+        Self {
+            incoming: arriving,
+            outgoing: leaving,
+        }
     }
-    selected
+
+    /// The symbols [`Self::attach`] lists.
+    fn shown_symbols(&self) -> impl Iterator<Item = &'a str> + '_ {
+        std::iter::once(&self.incoming)
+            .chain(&self.outgoing)
+            .flat_map(|edges| edges.iter().take(shown_max()).map(|edge| edge.2))
+    }
+
+    /// Lists the edges of each declaration, every listed symbol placed by `locate`.
+    fn attach(
+        &self,
+        declarations: &mut [SymbolFacet],
+        locate: &mut impl FnMut(&SymbolFqdn) -> Option<Place>,
+    ) {
+        let arriving = direction_edges(TraversalDirection::In, &self.incoming, locate);
+        for (declaration, leaving) in declarations.iter_mut().zip(&self.outgoing) {
+            declaration.edges = arriving
+                .iter()
+                .cloned()
+                .chain(direction_edges(TraversalDirection::Out, leaving, locate))
+                .collect();
+        }
+    }
 }
 
 /// [`FACET_EDGES_SHOWN_MAX`] as a count of listed edges.
@@ -374,43 +410,40 @@ fn shown_max() -> usize {
     usize::try_from(FACET_EDGES_SHOWN_MAX).unwrap_or(usize::MAX)
 }
 
-/// The first [`FACET_EDGES_SHOWN_MAX`] edges of each direction of `edges` with the total of
-/// each, every listed symbol placed by `locate`. A direction without edges is omitted.
-fn facet_edges(
+/// The first [`FACET_EDGES_SHOWN_MAX`] of `edges`, all in `direction`, with their total, every
+/// listed symbol placed by `locate`. `None` when there are none.
+fn direction_edges(
+    direction: TraversalDirection,
     edges: &BTreeSet<EdgeEndpoint<'_>>,
     locate: &mut impl FnMut(&SymbolFqdn) -> Option<Place>,
-) -> Vec<FacetEdges> {
-    [TraversalDirection::In, TraversalDirection::Out]
-        .into_iter()
-        .filter_map(|direction| {
-            let mut matching = edges.iter().filter(|edge| edge.0 == direction).peekable();
-            matching.peek()?;
-            let total = u64::try_from(matching.clone().count()).unwrap_or(u64::MAX);
-            let listed: Vec<FacetEdge> = matching
-                .take(shown_max())
-                .map(|&(_, kind, symbol)| {
-                    let fqdn = SymbolFqdn::parse(symbol).expect("canonical symbol FQDN");
-                    let (path, unit, line) = match locate(&fqdn) {
-                        Some((path, unit, line)) => (path, unit, Some(line)),
-                        None => (None, None, None),
-                    };
-                    FacetEdge {
-                        kind: ExactKind(kind.to_owned()),
-                        fqdn,
-                        path,
-                        unit,
-                        line,
-                    }
-                })
-                .collect();
-            Some(FacetEdges {
-                direction,
-                total,
-                shown: u64::try_from(listed.len()).unwrap_or(FACET_EDGES_SHOWN_MAX),
-                edges: listed,
-            })
+) -> Option<FacetEdges> {
+    if edges.is_empty() {
+        return None;
+    }
+    let listed: Vec<FacetEdge> = edges
+        .iter()
+        .take(shown_max())
+        .map(|&(_, kind, symbol)| {
+            let fqdn = SymbolFqdn::parse(symbol).expect("canonical symbol FQDN");
+            let (path, unit, line) = match locate(&fqdn) {
+                Some((path, unit, line)) => (path, unit, Some(line)),
+                None => (None, None, None),
+            };
+            FacetEdge {
+                kind: ExactKind(kind.to_owned()),
+                fqdn,
+                path,
+                unit,
+                line,
+            }
         })
-        .collect()
+        .collect();
+    Some(FacetEdges {
+        direction,
+        total: u64::try_from(edges.len()).unwrap_or(u64::MAX),
+        shown: u64::try_from(listed.len()).unwrap_or(FACET_EDGES_SHOWN_MAX),
+        edges: listed,
+    })
 }
 
 /// Attaches to each declaration of the project symbol `params` reads its first incoming and
@@ -452,7 +485,7 @@ fn project_facet_edges(
             },
         )
     });
-    let selected = select_symbol_facet_edges(&scopes, declarations.len(), incoming, outgoing);
+    let selected = SymbolFacetEdges::select(&scopes, declarations.len(), incoming, outgoing);
     let owner = id.namespace();
     let mut places: BTreeMap<SymbolFqdn, Option<Place>> = BTreeMap::new();
     let mut locate = |fqdn: &SymbolFqdn| {
@@ -479,9 +512,7 @@ fn project_facet_edges(
             })
             .clone()
     };
-    for (declaration, edges) in declarations.iter_mut().zip(&selected) {
-        declaration.edges = facet_edges(edges, &mut locate);
-    }
+    selected.attach(declarations, &mut locate);
 }
 
 /// The place of one declaration.
@@ -778,7 +809,8 @@ pub(super) async fn attach_release_symbol_edges<'a>(
 ) {
     let mut releases: Vec<(Revision, Option<Registry>, Vec<&mut FoundSymbol>)> = Vec::new();
     for symbol in found {
-        if symbol.declarations.is_empty() {
+        // An unnamed symbol has no edge read; skipping it keeps members and inventories aligned.
+        if symbol.declarations.is_empty() || symbol.symbol.fqdn.is_none() {
             continue;
         }
         let registry = symbol.symbol.registry.clone();
@@ -827,38 +859,22 @@ pub(super) async fn attach_release_symbol_edges<'a>(
                         occurrence.range.clone(),
                     ))
                 });
-                select_symbol_facet_edges(&scopes, symbol.declarations.len(), incoming, outgoing)
+                SymbolFacetEdges::select(&scopes, symbol.declarations.len(), incoming, outgoing)
             })
             .collect();
         let owner = revision.point();
         let listed: BTreeSet<SymbolFqdn> = selections
             .iter()
-            .flatten()
-            .flat_map(shown_symbols)
+            .flat_map(SymbolFacetEdges::shown_symbols)
             .filter_map(|symbol| SymbolFqdn::parse(symbol).ok())
             .filter(|fqdn| matches!(owner, RevisionPoint::Release(namespace, _) if fqdn.namespace() == *namespace))
             .collect();
         let places = release_places(client, deadline, listed, &revision, registry.as_ref()).await;
         let mut locate = |fqdn: &SymbolFqdn| places.get(fqdn).cloned();
         for (symbol, selected) in members.into_iter().zip(&selections) {
-            for (declaration, edges) in symbol.declarations.iter_mut().zip(selected) {
-                declaration.edges = facet_edges(edges, &mut locate);
-            }
+            selected.attach(&mut symbol.declarations, &mut locate);
         }
     }
-}
-
-/// The symbols [`facet_edges`] lists from `edges`.
-fn shown_symbols<'a>(edges: &BTreeSet<EdgeEndpoint<'a>>) -> impl Iterator<Item = &'a str> {
-    [TraversalDirection::In, TraversalDirection::Out]
-        .into_iter()
-        .flat_map(move |direction| {
-            edges
-                .iter()
-                .filter(move |edge| edge.0 == direction)
-                .take(shown_max())
-                .map(|edge| edge.2)
-        })
 }
 
 /// The first declaration of each of `fqdns` at one release, read in requests of at most
@@ -1092,19 +1108,48 @@ mod tests {
     #[test]
     fn a_declaration_without_edges_lists_no_direction() {
         let mut locate = |_: &SymbolFqdn| -> Option<Place> { None };
-        assert!(facet_edges(&BTreeSet::new(), &mut locate).is_empty());
+        let empty = BTreeSet::new();
+        assert!(direction_edges(TraversalDirection::In, &empty, &mut locate).is_none());
         let scopes = FacetScopes::<String>::new(std::iter::once(None));
-        let selected =
-            select_symbol_facet_edges(&scopes, 1, std::iter::empty(), std::iter::empty());
-        assert_eq!(selected, vec![BTreeSet::new()]);
+        let selected = SymbolFacetEdges::select(&scopes, 1, std::iter::empty(), std::iter::empty());
+        assert!(selected.incoming.is_empty());
+        assert_eq!(selected.outgoing, vec![BTreeSet::new()]);
         let edges = BTreeSet::from([(TraversalDirection::Out, "calls", NEIGHBOR)]);
-        let [only] = facet_edges(&edges, &mut locate)
-            .try_into()
-            .expect("one direction");
+        let only =
+            direction_edges(TraversalDirection::Out, &edges, &mut locate).expect("one direction");
         assert_eq!(
             (only.direction, only.total, only.shown, only.edges[0].line),
             (TraversalDirection::Out, 1, 1, None)
         );
+    }
+
+    #[test]
+    fn each_direction_spends_its_own_edge_budget() {
+        let callers: Vec<String> = (0..=SYMBOL_EDGES_MAX)
+            .map(|index| format!("{NEIGHBOR}{index}"))
+            .collect();
+        let unit = "unit".to_owned();
+        let scopes = FacetScopes::new(std::iter::once(Some((
+            unit.clone(),
+            TextRange { start: 0, end: 10 },
+        ))));
+        let selected = SymbolFacetEdges::select(
+            &scopes,
+            1,
+            callers
+                .iter()
+                .map(|caller| (TraversalDirection::In, "calls", caller.as_str())),
+            std::iter::once((
+                (TraversalDirection::Out, "calls", NEIGHBOR),
+                &unit,
+                TextRange { start: 1, end: 2 },
+            )),
+        );
+        assert!(
+            selected.incoming.len() < callers.len(),
+            "the bound stops `in`"
+        );
+        assert_eq!(selected.outgoing[0].len(), 1);
     }
 
     #[test]
