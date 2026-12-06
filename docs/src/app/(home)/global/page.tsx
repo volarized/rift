@@ -2,13 +2,13 @@ import { ArrowSquareOutIcon } from "@phosphor-icons/react/dist/ssr";
 import type { Metadata } from "next";
 import Link from "next/link";
 
-import { Command } from "@/components/command";
 import {
   GLOBAL_MCP_ENDPOINT,
   GLOBAL_REST_ENDPOINT,
   globalOpenApiUrl,
 } from "@/components/global/constants";
 import { GlobalConsole } from "@/components/global/global-console";
+import { CODE, CopyButton, LABEL } from "@/components/global/mcp/ui";
 
 export const metadata: Metadata = {
   title: "Global",
@@ -24,19 +24,28 @@ export default function GlobalPage() {
         title="Global"
         info={
           <>
-            {/* One outlined region, two rows: the second box sits on the first one's rule.
-                The MCP prompt is padded so both URLs start in the same column. */}
-            <div className="grid">
-              <Command prompt="REST" copyLabel="Copy the REST endpoint">
-                {GLOBAL_REST_ENDPOINT}
-              </Command>
-              <Command prompt="MCP " copyLabel="Copy the MCP endpoint" className="-mt-px">
-                {GLOBAL_MCP_ENDPOINT}
-              </Command>
-            </div>
+            <dl className="divide-y divide-border border border-border">
+              {[
+                { label: "REST", endpoint: GLOBAL_REST_ENDPOINT },
+                { label: "MCP", endpoint: GLOBAL_MCP_ENDPOINT },
+              ].map(({ label, endpoint }) => (
+                <div
+                  key={label}
+                  className="grid grid-cols-[3rem_minmax(0,1fr)_auto] items-center gap-3 px-3 py-2"
+                >
+                  <dt className={LABEL}>{label}</dt>
+                  <dd className={`min-w-0 overflow-x-auto ${CODE}`}>
+                    <code className="whitespace-nowrap">{endpoint}</code>
+                  </dd>
+                  <dd>
+                    <CopyButton label={`Copy the ${label} endpoint`} value={endpoint} />
+                  </dd>
+                </div>
+              ))}
+            </dl>
             <p className="text-muted-foreground">
               The API accepts anonymous requests and records daily request counts. A{" "}
-              <code className="font-mono text-[13px]">DNT: 1</code> header opts out - see{" "}
+              <code className="font-mono text-[13px]">DNT: 1</code> header opts out; see{" "}
               <Link
                 className="underline underline-offset-2 hover:text-foreground"
                 href="/docs/privacy"
