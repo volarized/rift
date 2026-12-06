@@ -1414,6 +1414,62 @@ fn test_rust_unreached_files_leave_identity_coverage_complete() {
 }
 
 #[test]
+fn test_rust_orphan_exemption_preserves_other_language_identity_gaps() {
+    for (path, language, source) in [
+        (
+            "main.cjs",
+            "javascript",
+            "function run() {} exports.run = function run() { run(); }; run();",
+        ),
+        (
+            "index.ts",
+            "typescript",
+            "export const Broken = { value: (globalThis as any)?.value ?? }",
+        ),
+    ] {
+        let (_directory, index) = fixture_index(
+            PLAIN_MANIFEST,
+            &[
+                ("src/lib.rs", "pub fn finish() {}"),
+                ("fixtures/orphan.rs", "pub fn stray() {}"),
+                (path, source),
+            ],
+        );
+        let rust = rift_protocol::read::Language::from_identity_segment("rust").expect("Rust");
+        let language =
+            rift_protocol::read::Language::from_identity_segment(language).expect("language");
+        let view = index.symbol_view().expect("symbols");
+        assert!(index.identity_coverage_complete(&rust).expect("coverage"));
+        assert!(view.identity_coverage_complete(&rust));
+        assert!(
+            !index
+                .identity_coverage_complete(&language)
+                .expect("coverage")
+        );
+        assert!(!view.identity_coverage_complete(&language));
+    }
+}
+
+#[test]
+fn test_rust_unreached_parse_error_keeps_identity_coverage_incomplete() {
+    let (_directory, index) = fixture_index(
+        PLAIN_MANIFEST,
+        &[
+            ("src/lib.rs", "pub fn finish() {}"),
+            ("fixtures/orphan.rs", "pub fn stray( {}"),
+        ],
+    );
+    let rust = rift_protocol::read::Language::from_identity_segment("rust").expect("Rust");
+    assert!(!index.identity_coverage_complete(&rust).expect("coverage"));
+    assert!(
+        !index
+            .symbol_view()
+            .expect("symbols")
+            .identity_coverage_complete(&rust)
+    );
+}
+
+#[test]
 fn test_rust_reached_files_with_unestablished_records_keep_identity_coverage_incomplete() {
     let (_directory, index) = fixture_index(
         PLAIN_MANIFEST,

@@ -445,9 +445,11 @@ fn target_paths(
 ) -> std::collections::BTreeSet<String> {
     if closed {
         return inventory
-            .keys()
-            .filter(|path| !assigned.contains_key(**path))
-            .map(|path| (*path).to_owned())
+            .iter()
+            .filter(|(path, file)| {
+                !assigned.contains_key(**path) && original_source_is_valid(file, originals)
+            })
+            .map(|(path, _)| (*path).to_owned())
             .collect();
     }
     let mut reached = std::collections::BTreeSet::new();

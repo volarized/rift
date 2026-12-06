@@ -5555,9 +5555,9 @@ impl WorkspaceIndex {
                 .is_some_and(|(_, identity)| identity.is_none())
             {
                 for (binding, facts) in graph.record_member_facts(position) {
-                    // A declaration no namespace reaches has no identity to establish, so
-                    // it leaves exact absence decidable.
-                    if binding.is_some_and(|source| self.semantics.outside_modules(source.unit())) {
+                    // An error-free file no Rust namespace reaches has no identity to
+                    // establish, so it leaves exact absence decidable.
+                    if binding.is_some_and(|source| self.exempts_missing_identity(source.unit())) {
                         continue;
                     }
                     if let Some(facts) = facts {
@@ -5640,6 +5640,14 @@ impl WorkspaceIndex {
             }
         }
         Ok(declarations)
+    }
+
+    fn exempts_missing_identity(&self, unit: &rift_core::SourceUnitId) -> bool {
+        self.semantics.outside_modules(unit)
+            && self
+                .files
+                .get(unit.key().as_str())
+                .is_some_and(|file| !file.syntax().has_errors())
     }
 
     /// Finds lexical source lines containing query.
