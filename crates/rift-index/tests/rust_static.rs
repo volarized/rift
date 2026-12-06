@@ -1389,6 +1389,67 @@ fn fixture_index(manifest: &str, files: &[(&str, &str)]) -> (tempfile::TempDir, 
     (directory, index)
 }
 
+#[test]
+fn test_rust_unreached_files_leave_identity_coverage_complete() {
+    let (_directory, index) = fixture_index(
+        PLAIN_MANIFEST,
+        &[
+            ("src/lib.rs", "pub fn finish() {}"),
+            ("fixtures/orphan.rs", "pub fn stray() {}"),
+        ],
+    );
+    let view = index.symbol_view().expect("symbols");
+    let orphan = view
+        .files()
+        .find(|file| file.path().as_str() == "fixtures/orphan.rs")
+        .expect("orphan remains captured");
+    assert_eq!(orphan.syntax().symbols().len(), 1);
+    assert!(view.symbol_fqdn_at(orphan.path(), 0).is_none());
+    assert!(
+        index
+            .identity_coverage_complete(orphan.syntax().language())
+            .expect("coverage"),
+        "an unreached declaration has no library identity to establish"
+    );
+}
+
+#[test]
+fn test_rust_reached_files_with_unestablished_records_keep_identity_coverage_incomplete() {
+    let (_directory, index) = fixture_index(
+        PLAIN_MANIFEST,
+        &[
+            ("src/lib.rs", "pub fn finish() {} mod reached;"),
+            ("src/reached.rs", "pub fn stray( {}"),
+            ("fixtures/orphan.rs", "pub fn stray() {}"),
+        ],
+    );
+    let view = index.symbol_view().expect("symbols");
+    let reached = view
+        .files()
+        .find(|file| file.path().as_str() == "src/reached.rs")
+        .expect("library module");
+    assert!(!reached.syntax().symbols().is_empty());
+    assert!(reached.syntax().left_out_symbols().is_empty());
+    assert!(
+        index
+            .warnings()
+            .iter()
+            .all(|warning| !warning.leaves_inventory_partial()),
+        "coverage is incomplete because of the record, not missing inventory"
+    );
+    assert!(
+        (0..reached.syntax().symbols().len())
+            .any(|position| view.symbol_fqdn_at(reached.path(), position).is_none()),
+        "the library module retains an unestablished record"
+    );
+    assert!(
+        !index
+            .identity_coverage_complete(reached.syntax().language())
+            .expect("coverage"),
+        "reached declarations still require an established identity"
+    );
+}
+
 fn has_edge(index: &WorkspaceIndex, kind: EdgeKind, from: &str, to: &str) -> bool {
     index.edges().edges().any(|edge| {
         edge.kind() == kind

@@ -3301,7 +3301,7 @@ fn cold_serde_original_public_reexports_keep_serde_core_owner() {
 }
 
 #[test]
-fn cargo_targets_other_than_the_library_and_their_modules_sit_outside_namespaces() {
+fn files_outside_the_library_and_their_modules_sit_outside_namespaces() {
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Project { package: None }),
         SourceKind::Authored,
@@ -3351,18 +3351,36 @@ fn cargo_targets_other_than_the_library_and_their_modules_sit_outside_namespaces
             .map(String::as_str)
             .collect::<Vec<_>>(),
         [
+            "crates/app/benches/deep/nested/main.rs",
             "crates/app/build.rs",
             "crates/app/checks/all.rs",
             "crates/app/scripts/generate.rs",
             "crates/app/src/bin/named.rs",
             "crates/app/src/bin/tool/helper.rs",
             "crates/app/src/bin/tool/main.rs",
+            "crates/app/src/bin/tool/unused.rs",
             "crates/app/src/cli.rs",
             "crates/app/src/cli/flags.rs",
             "crates/app/src/main.rs",
+            "crates/app/src/orphan.rs",
+            "crates/broken/src/main.rs",
         ]
     );
     assert!(prepared.anchors.contains_key("crates/app/src/shared.rs"));
+}
+
+#[test]
+fn files_no_target_reaches_sit_outside_namespaces() {
+    let prepared = prepared_package(&[
+        ("src/lib.rs", "pub fn finish() {}"),
+        ("fixtures/orphan.rs", "pub fn stray() {}"),
+    ]);
+    assert_eq!(
+        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
+        ["fixtures/orphan.rs"]
+    );
+    assert!(prepared.anchors.contains_key("src/lib.rs"));
+    assert!(!prepared.anchors.contains_key("fixtures/orphan.rs"));
 }
 
 #[test]
@@ -3459,7 +3477,7 @@ fn modules_inside_error_subtrees_are_not_followed() {
             false,
         );
         assert!(!prepared.anchors.contains_key("src/hidden.rs"));
-        assert!(!prepared.outside_modules.contains("src/hidden.rs"));
+        assert!(prepared.outside_modules.contains("src/hidden.rs"));
         if root == "src/lib.rs" {
             assert!(prepared.anchors.contains_key("src/a.rs"));
         } else {
