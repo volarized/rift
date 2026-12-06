@@ -184,8 +184,9 @@ git config --local core.hooksPath .githooks
 
 The local Git setting keeps this hook inside the repository. The hook runs `pre-commit`, which
 applies `just quick-gate` and `just trivy-secrets` from `.pre-commit-config.yaml` on every commit.
-A commit that changes a Cargo manifest, `Cargo.lock` or `deny.toml` also runs `just audit`, and one
-that changes any lockfile or package manifest runs `just trivy`. Both Trivy recipes scan a copy of
+A commit that changes a Cargo manifest, `Cargo.lock` or `deny.toml` also runs `just audit`. One
+that changes a `package.json` or `bun.lock` runs `just bun-audit`, and one that changes any
+lockfile or package manifest runs `just trivy`. Both Trivy recipes scan a copy of
 the staged files. `just rust-gate` adds Rust documentation, doctests, dependency audit, unit tests,
 release tests, installer tests, and developer tooling checks. CI splits the same recipes over two
 jobs, one step each: `lint` runs formatting, the lock and crate-boundary checks, Clippy, Rust
