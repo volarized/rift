@@ -5479,6 +5479,20 @@ impl WorkspaceIndex {
         Ok((page, total))
     }
 
+    /// Whether a left-out file leaves the captured object inventory short. Only a file a
+    /// syntax provider claims holds declarations: a text file left out, binary or not, takes
+    /// none with it.
+    fn inventory_partial(&self) -> bool {
+        self.warnings.iter().any(|warning| {
+            warning.leaves_inventory_partial()
+                && !matches!(
+                    self.language
+                        .classifies(&self.root.join(warning.path().as_str())),
+                    Ok(Some(ClassifiedPath::Text))
+                )
+        })
+    }
+
     /// Whether retained declarations establish exact identity coverage for this language.
     ///
     /// # Errors
@@ -5489,10 +5503,7 @@ impl WorkspaceIndex {
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
             .as_ref()
             .map_err(Clone::clone)?;
-        Ok(!self
-            .warnings
-            .iter()
-            .any(WorkspaceIndexWarning::leaves_inventory_partial)
+        Ok(!self.inventory_partial()
             && !declarations
                 .incomplete_languages
                 .contains(&language.identity_segment()))

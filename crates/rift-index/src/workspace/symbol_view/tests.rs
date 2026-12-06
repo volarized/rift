@@ -612,3 +612,55 @@ fn a_build_names_the_files_a_bound_left_out_up_to_a_bound_and_counts_the_rest() 
         assert!(records.len() <= named_max + 1, "oversized={oversized}");
     }
 }
+
+/// A binary file no syntax provider claims holds no declarations, so leaving it out keeps
+/// every language's inventory complete; a binary file a provider claims still leaves it
+/// partial.
+#[test]
+fn a_binary_file_of_no_declaration_language_keeps_the_inventory_complete() {
+    let root = tempfile::tempdir().expect("workspace");
+    fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+    )
+    .expect("captured metadata");
+    fs::write(root.path().join("lib.rs"), "pub fn finish() {}\n").expect("captured source");
+    fs::write(root.path().join("parser.c.gz"), b"\x1f\x8b\0archive").expect("binary text");
+    let build = || {
+        WorkspaceIndex::build(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("index")
+    };
+    let index = build();
+    assert!(
+        index
+            .warnings()
+            .iter()
+            .any(|warning| warning.path().as_str() == "parser.c.gz"),
+        "{:?}",
+        index.warnings()
+    );
+    let rust = index
+        .file(&rift_core::ProjectPath::new("lib.rs").expect("path"))
+        .expect("indexed source")
+        .syntax()
+        .language()
+        .clone();
+    assert!(index.symbol_view().expect("view").objects_complete());
+    assert!(
+        index
+            .symbol_view()
+            .expect("view")
+            .identity_coverage_complete(&rust)
+    );
+    assert!(index.identity_coverage_complete(&rust).expect("coverage"));
+
+    fs::write(root.path().join("blob.rs"), "pub fn held() {}\0\n").expect("binary source");
+    let partial = build();
+    assert!(!partial.symbol_view().expect("view").objects_complete());
+    assert!(!partial.identity_coverage_complete(&rust).expect("coverage"));
+}
