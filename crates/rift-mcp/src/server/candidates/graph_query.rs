@@ -1721,7 +1721,7 @@ mod tests {
                     let sources = seed_source.into_iter().chain(next_source).collect::<Vec<_>>();
                     let mut result = json!({
                         "groups": [{"seed":seed,"complete":complete,"edges":[{
-                            "id": format!("{number:064x}"),
+                            "id": format!("{number:08x}"),
                             "edge":{"from":seed,"to":next,"kind":facet,"kinds":[facet],"providers": ["static"], "derivation":"resolution"}
                         }]}],
                         "symbols":[seed_symbol,next_symbol],
@@ -1775,7 +1775,7 @@ mod tests {
                 });
                 json_response(&json!({
                     "groups": [{"seed":seed,"complete":true,"edges":[{
-                        "id": format!("{id:064x}"),
+                        "id": format!("{id:08x}"),
                         "edge":{"from":caller,"to":seed,"kind":"calls",
                             "kinds":["calls"],"providers": ["static"], "derivation":"resolution"}
                     }]}],

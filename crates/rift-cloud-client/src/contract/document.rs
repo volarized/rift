@@ -1713,7 +1713,7 @@ fn edges_200_value() -> Value {
                 "seed": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
                 "edges": [
                     {
-                        "id": "63d8dd9d4533c338f4f1d9953fad4eab6b92b5723a55f88b888fe9abfca1d9dd",
+                        "id": "158b56c8",
                         "edge": {
                             "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
                             "kind": "contains",
@@ -1727,7 +1727,7 @@ fn edges_200_value() -> Value {
                         },
                     },
                     {
-                        "id": "b883e8af769222c814e984fc66de5d04385b52127d77e0953d48fdae4837048f",
+                        "id": "31fe0ffe",
                         "edge": {
                             "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
                             "kind": "contains",

@@ -566,7 +566,7 @@ fn symbol_edges(request: &Value) -> Value {
                 edge["occurrence"] = json!({"unit": hit["unit"], "range": hit["range"]});
             }
             json!({"seed": seed, "complete": true, "edges": [{
-                "id": index.to_string().repeat(64), "edge": edge
+                "id": index.to_string().repeat(8), "edge": edge
             }]})
         })
         .collect::<Vec<_>>();

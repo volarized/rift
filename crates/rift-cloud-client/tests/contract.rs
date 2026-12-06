@@ -680,7 +680,7 @@ fn merged_edges_validate_with_optional_provider_sets() -> TestResult {
         let mut edge = serde_json::to_value(&edges[0])?;
         assert!(validator.is_valid(&edge), "{edge}");
         let page: rift_cloud_client::EdgeSearchPage = serde_json::from_value(json!({
-            "groups": [{"seed":edge["from"], "complete":true, "edges":[{"id":"a".repeat(64), "edge":edge}]}],
+            "groups": [{"seed":edge["from"], "complete":true, "edges":[{"id":"a".repeat(8), "edge":edge}]}],
             "analyzer_revision":"fixture", "corpus_revision":"fixture",
             "view":{"id":"fixture.view", "expires_at":"2099-01-01T00:00:00Z"}
         }))?;

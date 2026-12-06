@@ -261,7 +261,7 @@ impl GlobalClient {
         admit()?;
         let result = self.edge_page(request, limit).await?;
         if let EdgeSearchResult::Page(page) = &result {
-            let records = page_record_ids(page)?.len() as u64;
+            let records = page_record_count(page)? as u64;
             if records > limits.records_max {
                 return Err(invalid(
                     "edge acquisition exceeds the accepted record bound",
@@ -446,7 +446,7 @@ fn validate_page(
     }) {
         return Err(invalid("edge page reports incomplete coverage"));
     }
-    let count = page_record_ids(page)?.len();
+    let count = page_record_count(page)?;
     for (seed, group) in request.edges.fqdn.iter().zip(&page.groups) {
         if seed != &group.seed {
             return Err(invalid(
@@ -555,23 +555,19 @@ fn count_within(count: usize, maximum: u64) -> bool {
     u64::try_from(count).is_ok_and(|count| count <= maximum)
 }
 
-fn page_record_ids(page: &EdgeSearchPage) -> Result<HashSet<&str>, RiftError> {
-    let mut ids = HashSet::new();
-    for record in page.groups.iter().flat_map(|group| &group.edges) {
-        if !ids.insert(record.id.as_str()) {
-            return Err(invalid("edge record identity repeats within a page"));
-        }
-    }
+/// Counts the page's records by content: each merged edge once, and each usage once across
+/// its projections. Short record identities can collide, so they decide nothing here.
+fn page_record_count(page: &EdgeSearchPage) -> Result<usize, RiftError> {
+    let edges: usize = page.groups.iter().map(|group| group.edges.len()).sum();
     let mut usages = std::collections::BTreeMap::new();
     for record in page.groups.iter().flat_map(|group| &group.occurrences) {
-        if let Some(previous) = usages.insert(record.id.as_str(), record.edge.as_ref())
+        if let Some(previous) = usages.insert(record.occurrence.identity(), record.edge.as_ref())
             && previous != record.edge.as_ref()
         {
             return Err(invalid("original usage record changed its edge link"));
         }
     }
-    ids.extend(usages.into_keys());
-    Ok(ids)
+    Ok(edges + usages.len())
 }
 
 fn invalid(detail: &str) -> RiftError {

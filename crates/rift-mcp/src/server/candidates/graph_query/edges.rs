@@ -174,7 +174,7 @@ impl AcquiredAdjacency {
                 )?;
             }
             if required.edges.metadata {
-                dataset.insert_edge(&edge.to_protocol().into(), None)?;
+                dataset.insert_edge(&edge.to_protocol().into())?;
             }
             let source = SymbolFqdn::parse(edge.from().as_str())?;
             let target = SymbolFqdn::parse(edge.to().as_str())?;
@@ -322,7 +322,7 @@ impl AcquiredAdjacency {
         }
         if edges.metadata {
             for edge in &self.edge_facts {
-                dataset.insert_edge(&edge.clone().into(), None)?;
+                dataset.insert_edge(&edge.clone().into())?;
             }
         }
         if edges.relations {
@@ -351,21 +351,7 @@ impl AcquiredAdjacency {
     ) -> Result<(), RiftError> {
         let range = &occurrence.source.range;
         let unit = &occurrence.source.unit;
-        // Equal locations can carry records with different kinds or enclosing symbols.
-        let key = format!(
-            "{} {} {} {} {} {} {}",
-            occurrence.target.as_str(),
-            unit.as_str(),
-            range.start,
-            range.end,
-            occurrence.kind.as_ref(),
-            occurrence.enclosing.as_ref().map_or("", SymbolFqdn::as_str),
-            occurrence
-                .target_revision
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-        );
+        let key = occurrence_key(occurrence);
         let source = if required.source {
             let text = if let Some(installed) = occurrence
                 .enclosing
@@ -495,7 +481,7 @@ impl AcquiredAdjacency {
                     if let Some(precision) = &precision {
                         precision.project(&record.edge, *relation, reification, input, dataset)?;
                     }
-                    dataset.insert_edge(&record.edge, Some(&record.id))?;
+                    dataset.insert_edge(&record.edge)?;
                     dataset.insert(GraphFact::Relation {
                         source: &record.edge.from,
                         relation: *relation,
@@ -521,7 +507,7 @@ impl AcquiredAdjacency {
                             None
                         };
                         dataset.insert(GraphFact::Occurrence {
-                            key: record.id.as_str(),
+                            key: &occurrence_key(occurrence),
                             occurrence,
                             source,
                         })?;
@@ -583,13 +569,14 @@ impl AcquiredAdjacency {
                     return Err(coverage_failure());
                 }
             }
-            let records: BTreeSet<_> = group
-                .edges
+            // Short record identities can collide; count by content instead. Merged edges
+            // are content-unique within a group, and a usage's projections share its content.
+            let usages: BTreeSet<_> = group
+                .occurrences
                 .iter()
-                .map(|record| &record.id)
-                .chain(group.occurrences.iter().map(|record| &record.id))
+                .map(|record| occurrence_key(&record.occurrence))
                 .collect();
-            charge_records(remaining, reached, records.len())?;
+            charge_records(remaining, reached, group.edges.len() + usages.len())?;
             frontier.extend(group.edges.iter().map(|record| {
                 endpoint((&record.edge.from, &record.edge.to), step.direction).clone()
             }));
@@ -1671,6 +1658,26 @@ fn seed_ids(seeds: &[SymbolFqdn]) -> Result<rift_protocol::symbol_read::SymbolFq
             .violation(violation.to_string())
             .error()
     })
+}
+
+/// Usage content that tells one usage apart from every other of an answer. Equal locations
+/// can carry records with different kinds or enclosing symbols.
+fn occurrence_key(occurrence: &QueryOccurrence) -> String {
+    let range = &occurrence.source.range;
+    format!(
+        "{} {} {} {} {} {} {}",
+        occurrence.target.as_str(),
+        occurrence.source.unit.as_str(),
+        range.start,
+        range.end,
+        occurrence.kind.as_ref(),
+        occurrence.enclosing.as_ref().map_or("", SymbolFqdn::as_str),
+        occurrence
+            .target_revision
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]

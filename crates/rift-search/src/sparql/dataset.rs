@@ -202,9 +202,9 @@ pub enum GraphFact<'a> {
     },
     /// A workspace manifest's declared package namespace.
     PackageNamespace(&'a SymbolAddressNamespace),
-    /// One physical usage, preserving the identity the provider gave this occurrence.
+    /// One physical usage.
     Occurrence {
-        /// The original record key within the selected provider and revision.
+        /// Usage content that tells this usage apart from every other of the answer.
         key: &'a str,
         /// Target, enclosing symbol and source span.
         occurrence: &'a rift_protocol::edge_read::QueryOccurrence,
