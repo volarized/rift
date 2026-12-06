@@ -306,14 +306,21 @@ The hook puts the search in a SPARQL `query` that calls `SERVICE :search`.
   equivalent `Grep` or `Glob` request. It translates basic and extended grep syntax into
   the regex syntax Rift reads.
 
-For `grep -rn "cfg(test)" src/` at the workspace root, the hook suggests these `search`
-arguments.
+For `grep -rn "cfg(test)" src/` at the workspace root, the hook suggests a `search`
+call with `language: "sparql"` and this `query`:
 
-```json
-{
-  "query": "SELECT ?path ?symbol ?line ?start ?end ?source { SERVICE :search { ?hit :pattern \"cfg\\\\(test\\\\)\"; :index ?index; :path ?path; :paths '{\"include\":[\"src/**\"]}'^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> . OPTIONAL { ?hit :symbol ?symbol } OPTIONAL { ?hit :line ?line } OPTIONAL { ?hit :start ?start; :end ?end } OPTIONAL { ?hit :source ?source } } } ORDER BY ?index",
-  "language": "sparql"
+```sparql
+SELECT ?path ?line ?source {
+  SERVICE :search {
+    ?hit :pattern "cfg\\(test\\)";
+         :index ?index;
+         :path ?path;
+         :paths '{"include":["src/**"]}'^^rdf:JSON;
+         :line ?line;
+         :source ?source
+  }
 }
+ORDER BY ?index
 ```
 
 A call with a part `search` has no form for passes without a deny: context lines, `multiline`,

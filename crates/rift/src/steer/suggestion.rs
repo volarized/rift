@@ -197,21 +197,14 @@ impl GrepRequest {
         if !include.is_empty() {
             let paths = serde_json::json!({"include": include}).to_string();
             let paths = paths.replace('\\', "\\\\").replace('\'', "\\'");
-            write!(
-                selection,
-                "; :paths '{paths}'^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON>"
-            )
-            .ok()?;
+            write!(selection, "; :paths '{paths}'^^rdf:JSON").ok()?;
         }
         let projection = if self.files_only {
             selection.push_str("; :target 'file' .");
             "?path"
         } else {
-            selection.push_str(
-                " . OPTIONAL { ?hit :symbol ?symbol } OPTIONAL { ?hit :line ?line } \
-                 OPTIONAL { ?hit :start ?start; :end ?end } OPTIONAL { ?hit :source ?source }",
-            );
-            "?path ?symbol ?line ?start ?end ?source"
+            selection.push_str("; :line ?line; :source ?source");
+            "?path ?line ?source"
         };
         let query =
             format!("SELECT {projection} {{ SERVICE :search {{ {selection} }} }} ORDER BY ?index");
@@ -413,6 +406,22 @@ pub(super) mod tests {
         let request = GrepRequest::from_input(input)?;
         let suggestion = request.suggestion(std::slice::from_ref(path))?;
         Some(served_search_call(&suggestion))
+    }
+
+    #[test]
+    fn a_line_suggestion_projects_only_the_grep_answer() {
+        let suggestion = GrepRequest::lines(r"cfg\(test\)".to_owned())
+            .suggestion(&[GrepPath::Directory("src".to_owned())])
+            .expect("the grep maps");
+        let arguments: Value = serde_json::from_str(&suggestion).expect("arguments are JSON");
+        assert_eq!(
+            arguments["query"],
+            r#"SELECT ?path ?line ?source { SERVICE :search { ?hit :pattern "cfg\\(test\\)"; :index ?index; :path ?path; :paths '{"include":["src/**"]}'^^rdf:JSON; :line ?line; :source ?source } } ORDER BY ?index"#
+        );
+        assert_eq!(
+            served_search_call(&suggestion),
+            json!({"pattern": r"cfg\(test\)", "paths": {"include": ["src/**"]}})
+        );
     }
 
     #[test]
