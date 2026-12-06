@@ -17,9 +17,6 @@ use crate::read::{
     SymbolFqdn, TextRange,
 };
 
-/// Format of the [`ProducerFacts`] input this build imports.
-pub const PRODUCER_FACTS_FORMAT_REVISION: u32 = 1;
-
 /// Longest producer name, in bytes.
 pub const PRODUCER_NAME_BYTES_MAX: usize = 64;
 
@@ -259,9 +256,6 @@ pub struct FactCoverage {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProducerFacts {
-    /// The input format the producer wrote. The importer accepts
-    /// [`PRODUCER_FACTS_FORMAT_REVISION`] alone.
-    pub format: u32,
     /// The producer that emitted every fact here.
     pub producer: FactProducer,
     /// The language whose source the producer read.

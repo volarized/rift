@@ -1705,7 +1705,6 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
 
 ```json
 {
-  "format": 1,
   "producer": { "name": "demo-indexer", "revision": "0.6.1" },
   "language": "python",
   "kinds": ["edges", "occurrences"],
@@ -1735,8 +1734,6 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
 }
 ```
 
-- `format` is the input format the producer wrote. The importer accepts
-  `PRODUCER_FACTS_FORMAT_REVISION`, which is `1`, and refuses any other value.
 - `kinds` names the fact kinds the producer emitted for `language`. A kind may carry no fact.
 - An edge names its `from` symbol, or only its `occurrence`, and its `provider` and `derivation`. A
   `heuristic` edge may carry a `confidence` from 0 to 1.
@@ -1756,7 +1753,6 @@ index of the unit.
 An edge that names only its `occurrence` starts at the symbol whose declaration
 encloses that range. The importer refuses with `producer_fact_invalid`, naming the field:
 
-- a `format` other than `PRODUCER_FACTS_FORMAT_REVISION`
 - a language the publication has no coverage for
 - a kind the same producer already covers
 - a fact of a kind `kinds` does not name

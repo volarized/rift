@@ -13,8 +13,7 @@ use rift_protocol::index::{
     PACKAGE_SYMBOLS_CEILING, PackageOccurrence, PackagePublication, StoredEdge,
 };
 use rift_protocol::producer::{
-    FactCoverage, FactKind, FactProducer, PRODUCER_FACTS_FORMAT_REVISION, ProducerEdge,
-    ProducerFacts, ProducerOccurrence,
+    FactCoverage, FactKind, FactProducer, ProducerEdge, ProducerFacts, ProducerOccurrence,
 };
 use rift_protocol::read::{SourceUnitId, SourceUnitSpan, SymbolFqdn};
 use rift_syntax::{ByteRange, SyntaxDocument, SyntaxLimits, SyntaxMatch, SyntaxSource};
@@ -184,8 +183,7 @@ impl<'publication> PublicationSyntax<'publication> {
 /// [`PackagePublication::validate_facts`] before it is returned.
 ///
 /// # Errors
-/// Returns `producer_fact_invalid` for a `format` other than
-/// [`PRODUCER_FACTS_FORMAT_REVISION`], more than [`PRODUCER_FACTS_MAX`] facts, a language
+/// Returns `producer_fact_invalid` for more than [`PRODUCER_FACTS_MAX`] facts, a language
 /// the publication has no coverage for, a fact of a kind `facts.kinds` does not name, a kind
 /// already covered by this producer, an edge naming neither `from` nor `occurrence`,
 /// or one naming only an `occurrence` outside every declaration; `producer_range_unresolved`
@@ -196,16 +194,12 @@ pub fn accept_producer_facts(
     limits: SyntaxLimits,
 ) -> Result<PackagePublication, RiftError> {
     let ProducerFacts {
-        format,
         producer,
         language,
         kinds,
         edges,
         occurrences,
     } = facts;
-    if format != PRODUCER_FACTS_FORMAT_REVISION {
-        return Err(invalid("format", "unsupported"));
-    }
     let (coverage, kinds) = admitted_kinds(&publication, &producer, &language, kinds)?;
     admit_counts(&kinds, edges.len(), occurrences.len())?;
     let (mut edges, occurrences) = {

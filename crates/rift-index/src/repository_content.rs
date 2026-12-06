@@ -133,7 +133,6 @@ impl RepositoryContent {
     ) -> Key {
         let mut hasher = Sha256::new();
         hasher.update(self.analyzer.as_str());
-        hasher.update(rift_syntax::SYNTAX_FACTS_FORMAT_REVISION.to_le_bytes());
         hasher.update(digest.as_bytes());
         hasher.update([path_mode]);
         for bound in [
@@ -592,6 +591,33 @@ mod tests {
         store
             .restore(digest, source, (SyntaxLimits::default(), 0), provider)
             .is_some()
+    }
+
+    #[test]
+    fn an_undecodable_record_is_rebuilt_from_source() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let store = RepositoryContent::open(directory.path().canonicalize()?.join("index.db"))?;
+        let source = "pub fn beacon() {}\n";
+        let (digest, facts) = analyzed(source)?;
+        remember(&store, digest, &facts);
+        store.flush()?;
+        let mut incomplete: serde_json::Value = serde_json::from_slice(&facts.encode()?)?;
+        incomplete.as_array_mut().ok_or("record")?.pop();
+        let db = Connection::open(&store.path)?;
+        db.execute(
+            "UPDATE source_syntax SET facts = ?1",
+            [serde_json::to_vec(&incomplete)?],
+        )?;
+        assert!(!restored(&store, digest, source));
+
+        let (_, rebuilt) = analyzed(source)?;
+        remember(&store, digest, &rebuilt);
+        store.flush()?;
+        assert!(restored(&store, digest, source));
+        let bytes: Vec<u8> =
+            db.query_row("SELECT facts FROM source_syntax", [], |row| row.get(0))?;
+        assert_eq!(bytes, rebuilt.encode()?);
+        Ok(())
     }
 
     /// Runs one scheduled flush and waits for its blocking task: dropping the runtime
