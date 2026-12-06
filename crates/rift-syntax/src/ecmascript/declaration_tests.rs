@@ -31,6 +31,76 @@ fn javascript(text: &str) -> SyntaxDocument {
 }
 
 #[test]
+fn test_this_assignments_keep_static_method_receivers() {
+    let source = "class P {
+        static init() { this.cb = () => 1; this.count = 1; (() => { this.arrow = () => 2; })(); }
+        constructor() { this.own = () => 3; }
+        run() { this.instance = () => 4; (() => { this.nested = () => 5; })(); return this.cb(); }
+    }
+    function Constructor() { this.member = () => 6; }
+    exports.P = P;";
+    for document in [javascript(source), typescript(source)] {
+        for name in ["P.cb", "P.count", "P.arrow"] {
+            assert!(
+                symbol(&document, name).kinds.contains(&SymbolKind::Static),
+                "{name} must be static"
+            );
+        }
+        for name in ["P.own", "P.instance", "P.nested", "Constructor.member"] {
+            assert!(
+                !symbol(&document, name).kinds.contains(&SymbolKind::Static),
+                "{name} must be an instance member"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_this_assignments_follow_the_nearest_receiver_inside_static_methods() {
+    let source = "class Q {
+        static get g() { this.getter = 1; return 1; }
+        static *gen() { this.generated = 1; }
+        static f() {
+            (function () { this.plain = 1; })();
+            const o = { m() { this.literal = 1; } };
+            class Inner { run() { this.inner = 1; } }
+        }
+        static() { this.named = 1; }
+    }
+    exports.Q = Q;";
+    for document in [javascript(source), typescript(source)] {
+        for (name, static_member) in [
+            ("Q.getter", true),
+            ("Q.generated", true),
+            ("Q.f.Inner.inner", false),
+            ("Q.named", false),
+        ] {
+            assert_eq!(
+                symbol(&document, name).kinds.contains(&SymbolKind::Static),
+                static_member,
+                "{name}"
+            );
+        }
+        let names = declared(&document);
+        for name in ["Q.plain", "Q.literal", "Q.f.plain", "Q.f.o.literal"] {
+            assert!(
+                !names.iter().any(|(qualified, _, _)| *qualified == name),
+                "{name}"
+            );
+        }
+    }
+    let document = typescript(
+        "class R { public static f(this: typeof R): void { this.typed = 1; } }
+        export { R };",
+    );
+    assert!(
+        symbol(&document, "R.typed")
+            .kinds
+            .contains(&SymbolKind::Static)
+    );
+}
+
+#[test]
 fn test_commonjs_local_object_members_distinguish_receiver_declarations_from_body_aliases() {
     for (source, method, alias) in [
         (

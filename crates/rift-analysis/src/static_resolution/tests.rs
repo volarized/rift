@@ -1114,6 +1114,21 @@ fn test_typescript_base_members_exclude_locals_in_a_same_named_function() {
 }
 
 #[test]
+fn test_ecmascript_static_method_this_members_stay_off_instances() {
+    let source = "class P { static init() { this.cb = () => 1; } run() { return this.cb(); } }";
+    for (language, path) in [("javascript", "main.js"), ("typescript", "main.ts")] {
+        let result = resolution(language, &[(path, source)], &[], WORK_MAX);
+        assert_eq!(
+            calls(&result, path)
+                .filter(|call| target_path_ends_with(call, &["cb"]))
+                .count(),
+            0,
+            "{language}"
+        );
+    }
+}
+
+#[test]
 fn test_typescript_static_blocks_and_nested_headers_keep_their_receivers() {
     let source = "class Base { static leaf() {} static make() { return Base; } static init() { class Nested extends this.make() {} } static { this.leaf(); } }";
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);

@@ -261,13 +261,15 @@ fn direct_constructor_initializer(
 }
 
 /// The declaration `this` names at a `this.name = value` assignment: the class whose
-/// method or constructor holds it, or the function declaration that holds it. Arrow
-/// functions keep the surrounding `this`; any other function binds its own, and then the
-/// assignment declares nothing.
+/// method or constructor holds it, or the function declaration that holds it, and whether
+/// the member is static: in a static method `this` is the class itself. Arrow functions keep
+/// the surrounding `this`; any other function binds its own, and then the assignment declares
+/// nothing.
 fn this_owner(
+    rules: &EcmaScriptRules<'_>,
     function: MemberFunction<'_, '_>,
     symbols: &BTreeMap<ByteRange, Option<usize>>,
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     let mut ancestor = function.visited.parent();
     // The shared walk has admitted the source depth before this lookup.
     while let Some(visited) = ancestor {
@@ -284,14 +286,21 @@ fn this_owner(
                 return symbols
                     .get(&extract::byte_range(name).ok()?)
                     .copied()
-                    .flatten();
+                    .flatten()
+                    .map(|owner| {
+                        (
+                            owner,
+                            EcmaScriptRules::has_token(element, &[rules.kinds.static_token]),
+                        )
+                    });
             }
             "function_declaration" => {
                 let name = element.child_by_field_name("name")?;
                 return symbols
                     .get(&extract::byte_range(name).ok()?)
                     .copied()
-                    .flatten();
+                    .flatten()
+                    .map(|owner| (owner, false));
             }
             "function_expression"
             | "function"
@@ -339,11 +348,18 @@ pub(super) fn record<'tree>(
     for function in functions {
         let assignment = function.assignment;
         let owner = if function.this_member {
-            this_owner(function, &bindings.symbols)
+            this_owner(rules, function, &bindings.symbols)
         } else {
-            bindings.owner(function, source, rules, visits, symbols)
+            bindings
+                .owner(function, source, rules, visits, symbols)
+                .map(|owner| {
+                    (
+                        owner,
+                        !function.prototype && matches!(symbols[owner].kind, "function" | "class"),
+                    )
+                })
         };
-        let Some(owner) = owner else {
+        let Some((owner, static_member)) = owner else {
             continue;
         };
         if (function.this_member && !matches!(symbols[owner].kind, "function" | "class"))
@@ -370,9 +386,7 @@ pub(super) fn record<'tree>(
             source,
             function,
             name,
-            !function.prototype
-                && !function.this_member
-                && matches!(symbols[owner].kind, "function" | "class"),
+            static_member,
             target.is_some(),
         )?;
         let parent = qualification(rules, function.visited, source, &containers);
