@@ -145,7 +145,7 @@ mod tests {
                 row.confidence = Some(0.5);
             }
             let edge: Edge = row.into();
-            builder.insert_edge(&edge, None)?;
+            builder.insert_edge(&edge)?;
         }
         let dataset = builder.build();
         for statement in [

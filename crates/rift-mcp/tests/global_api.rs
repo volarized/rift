@@ -487,6 +487,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
     .collect();
     let mut advertised = json!({
         "supported_package_managers": ["cargo"],
+        "edge_features": [],
         "supported_features": features,
         "publication_format": "rift-package-index-v2",
         "analyzer_revision": "analyzer-v1",
@@ -565,7 +566,7 @@ fn symbol_edges(request: &Value) -> Value {
                 edge["occurrence"] = json!({"unit": hit["unit"], "range": hit["range"]});
             }
             json!({"seed": seed, "complete": true, "edges": [{
-                "id": index.to_string().repeat(64), "edge": edge
+                "id": index.to_string().repeat(8), "edge": edge
             }]})
         })
         .collect::<Vec<_>>();

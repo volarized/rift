@@ -6,21 +6,21 @@ use toasty::{Db, db::Connection};
 use toasty_driver_sqlite::Sqlite;
 
 use crate::{
-    Batch, CONTRACT_VERSION, Category, CollectionInput, CollectionSource, Collector, Coverage,
-    Error, Inventory, MESSAGE_BYTES_MAX, Producer,
+    Batch, Category, CollectionInput, CollectionSource, Collector, Coverage, Error, Inventory,
+    MESSAGE_BYTES_MAX, Producer,
 };
 
 // A source whose dependencies have changed many times may fall out of the reuse window.
 const CHECKPOINT_CANDIDATES_MAX: usize = 16;
 
-const CREATE_CHECKPOINTS: &str = "CREATE TABLE IF NOT EXISTS collection_checkpoints (
+// The cache's layout. A file whose stored statements differ is dropped and created again.
+const CREATE_CHECKPOINTS: &str = "CREATE TABLE collection_checkpoints (
     sequence INTEGER PRIMARY KEY,
     producer TEXT NOT NULL,
     category TEXT NOT NULL,
     unit TEXT NOT NULL,
     release TEXT NOT NULL,
     origin BLOB NOT NULL,
-    contract INTEGER NOT NULL,
     revision BLOB NOT NULL,
     context BLOB NOT NULL,
     source BLOB NOT NULL,
@@ -28,10 +28,12 @@ const CREATE_CHECKPOINTS: &str = "CREATE TABLE IF NOT EXISTS collection_checkpoi
     dependencies BLOB NOT NULL,
     checksum BLOB NOT NULL,
     record BLOB NOT NULL,
-    UNIQUE (producer, category, unit, release, origin, contract, revision, context, source, witness)
+    UNIQUE (producer, category, unit, release, origin, revision, context, source, witness)
 )";
-const CREATE_LOOKUP: &str = "CREATE INDEX IF NOT EXISTS collection_checkpoint_lookup
-    ON collection_checkpoints (producer, category, unit, release, origin, contract, revision, context, source, sequence DESC)";
+const CREATE_LOOKUP: &str = "CREATE INDEX collection_checkpoint_lookup
+    ON collection_checkpoints (producer, category, unit, release, origin, revision, context, source, sequence DESC)";
+const STORED_LAYOUT: &str = "SELECT sql FROM sqlite_schema \
+    WHERE name IN ('collection_checkpoints', 'collection_checkpoint_lookup') ORDER BY name";
 
 mod model;
 
@@ -58,7 +60,6 @@ impl CheckpointKey<'_> {
             .filter(fields.unit().eq(unit))
             .filter(fields.release().eq(self.release.as_str()))
             .filter(fields.origin().eq(self.origin.clone()))
-            .filter(fields.contract().eq(i64::from(CONTRACT_VERSION)))
             .filter(fields.revision().eq(revision.as_bytes().to_vec()))
             .filter(fields.context().eq(context.as_bytes().to_vec()))
             .filter(fields.source().eq(source.as_bytes().to_vec()))
@@ -84,6 +85,9 @@ pub struct CollectionCache {
 impl CollectionCache {
     /// Opens or creates a checkpoint database.
     ///
+    /// A file whose checkpoint table differs from the current layout is dropped and
+    /// created again: its checkpoints are collected anew.
+    ///
     /// # Errors
     ///
     /// Returns an error when SQLite cannot open or initialize the database.
@@ -103,12 +107,31 @@ impl CollectionCache {
             let mut connection = cache.database.connection().await?;
             configure(&mut connection).await?;
             let mut transaction = connection.transaction().await?;
-            toasty::sql::query(CREATE_CHECKPOINTS)
+            let stored = toasty::sql::query(STORED_LAYOUT)
+                .column_types([toasty::stmt::Type::String])
                 .exec(&mut transaction)
                 .await?;
-            toasty::sql::query(CREATE_LOOKUP)
-                .exec(&mut transaction)
-                .await?;
+            let stored: Vec<&str> = stored
+                .iter()
+                .filter_map(|row| match row {
+                    toasty::stmt::Value::Record(record) => match record.as_slice() {
+                        [toasty::stmt::Value::String(sql)] => Some(sql.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            if stored != [CREATE_LOOKUP, CREATE_CHECKPOINTS] {
+                toasty::sql::query("DROP TABLE IF EXISTS collection_checkpoints")
+                    .exec(&mut transaction)
+                    .await?;
+                toasty::sql::query(CREATE_CHECKPOINTS)
+                    .exec(&mut transaction)
+                    .await?;
+                toasty::sql::query(CREATE_LOOKUP)
+                    .exec(&mut transaction)
+                    .await?;
+            }
             transaction.commit().await?;
         }
         Ok(cache)
@@ -264,7 +287,6 @@ impl CollectionCache {
             unit,
             release: key.release.as_str(),
             origin: key.origin.clone(),
-            contract: i64::from(CONTRACT_VERSION),
             revision,
             context,
             source,

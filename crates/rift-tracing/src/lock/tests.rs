@@ -361,7 +361,7 @@ async fn without_a_subscriber_a_lock_still_locks_and_records_nothing() {
 async fn a_fallible_wait_refused_at_its_first_poll_ends_refused_and_holds_nothing() -> TestResult {
     let (recorder, mut drain) = ScopedRecorder::builder().install()?;
     let refused = crate::traced!("database.open", async {
-        lock("index.migration")
+        lock("index.open")
             .acquire_fallible(async { Err::<(), _>(Refusal::Refused("locked elsewhere")) })
             .await
     })
@@ -378,12 +378,12 @@ async fn a_fallible_wait_refused_at_its_first_poll_ends_refused_and_holds_nothin
     assert_eq!(wait["waiter"], "database.open");
     assert!(closed(&records, "lock.held").is_empty(), "no hold");
     let refused = [
-        ("lock.name", "index.migration"),
+        ("lock.name", "index.open"),
         ("lock.mode", "exclusive"),
         ("error.type", "refused"),
     ];
     assert_eq!(count(&metrics, "lock.wait.duration", &refused), 1);
-    let labels = [("lock.name", "index.migration"), ("lock.mode", "exclusive")];
+    let labels = [("lock.name", "index.open"), ("lock.mode", "exclusive")];
     assert_eq!(count(&metrics, "lock.held.duration", &labels), 0);
     Ok(())
 }
@@ -394,7 +394,7 @@ async fn a_fallible_wait_that_runs_out_its_budget_ends_timeout_at_the_budget() -
     let budget = Duration::from_millis(1_000);
     let started = tokio::time::Instant::now();
     let mut attempts = 0_u32;
-    let timed_out = lock("index.migration")
+    let timed_out = lock("index.open")
         .acquire_fallible(async {
             let deadline = started + budget;
             loop {
@@ -422,7 +422,7 @@ async fn a_fallible_wait_that_runs_out_its_budget_ends_timeout_at_the_budget() -
     assert_eq!(fields(waits[0])?["outcome"], "timeout");
     assert!(closed(&records, "lock.held").is_empty(), "no hold");
     let timeout = [
-        ("lock.name", "index.migration"),
+        ("lock.name", "index.open"),
         ("lock.mode", "exclusive"),
         ("error.type", "timeout"),
     ];

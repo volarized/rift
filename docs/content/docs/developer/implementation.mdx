@@ -568,10 +568,10 @@ Each queue uses the accepted [`[search]`](/docs/developer/configuration#search) 
 `busy_timeout` bounds.
 
 Every process that opens `.rift/index` or `.rift/vectors` holds an exclusive lock on
-`.rift/index.lock` or `.rift/vectors.lock` while it switches the file to WAL and applies that
-database's migration set. SQLite refuses a second process's WAL switch at once, without waiting
-for the first, and Toasty applies every migration it read as missing, so two processes preparing
-one new file side by side leave one of them without the database. A process that meets the lock
+`.rift/index.lock` or `.rift/vectors.lock` while it switches the file to WAL and creates that
+database's tables. SQLite refuses a second process's WAL switch at once, without waiting
+for the first, and two processes that both find the file without tables would both create them,
+so two processes preparing one new file side by side leave one of them without the database. A process that meets the lock
 waits for it up to [`[search]`](/docs/developer/configuration#search) `busy_timeout`.
 
 <VersionBadge version="v0.0.62" />
@@ -685,7 +685,7 @@ its connection and closes it after reading the frames, and the stop records the 
 past the deadline, `database close outlasted the shutdown deadline; the write-ahead log stays for
 the next open` at `warn`, naming the close `stage`, `queued` or `close`, and its `elapsed_ms`.
 
-Every open runs `PRAGMA wal_checkpoint(TRUNCATE)` after its migrations, where no stop deadline
+Every open runs `PRAGMA wal_checkpoint(TRUNCATE)` after it prepares the layout, where no stop deadline
 runs: SQLite reads the log the last process left ("the WAL file might be retained on disk after
 all connections to the database have been closed"), and the checkpoint moves it into the
 database and empties the file. The index and vectors open records `database checkpointed its
@@ -750,8 +750,10 @@ The vectors database holds `semantic_vectors`, one row per embedding space and d
 digest. The metrics database holds `log_records`, the bounded server diagnostics
 `rift server logs` reads.
 
-The index and vectors databases each apply a Toasty migration set numbered from 1 and record it
-in the file's own `__toasty_migrations` table.
+The index and vectors databases carry no schema version and no migrations. Opening a file
+creates its tables with plain `CREATE` statements; tables whose stored statements differ from
+the current layout are dropped and created again, and the index rebuilds their rows. Tables
+other stores keep in the same file stay.
 
 A rebuild that named its files deletes and reinserts exactly those paths, which is why
 `lexical_documents` carries an index on `path`: the index finds a path's rows and their index
@@ -1189,7 +1191,7 @@ runs and a killed server leaves it behind. `lexical.commit` opens this way.
 stay its own. A wait that does not acquire at its first poll opens a `lock.wait` span naming
 `lock.name`, `lock.mode`, the `waiter` operation, and the `holder` operation, and closes it with
 `outcome` `acquired`, `refused`, `timeout`, or `cancelled`. An acquisition that can fail, such as
-the migration lock's attempts within the busy-wait budget, goes through `acquire_fallible`, whose
+the open lock's attempts within the busy-wait budget, goes through `acquire_fallible`, whose
 future answers the guard or a `Refusal`: `Refusal::Refused` ends the wait `refused`,
 `Refusal::Timeout` ends it `timeout`, and neither opens a hold. The returned guard dereferences to
 the wrapped guard and keeps a `lock.held` span open until it drops. Both feed `lock.wait.duration`
@@ -1341,11 +1343,6 @@ rather than reading it as noise.
 Two sweeps keep the table bounded: one drops what the previous model wrote when
 [`model`](/docs/developer/configuration#search) changes, the other drops digests no live declaration
 addresses. [`max_vectors`](/docs/developer/configuration#search) bounds what the table may hold at all.
-
-The vector table joins the lexical index's migration set rather than opening a second database
-handle with its own. Toasty records applied migrations in one `__toasty_migrations` table per
-file, so two independent sets on one file would interleave their ids. One set covers both
-tiers, and each store applies the same idempotent set whatever order the two open in.
 
 ## Language providers
 
@@ -1708,7 +1705,6 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
 
 ```json
 {
-  "format": 1,
   "producer": { "name": "demo-indexer", "revision": "0.6.1" },
   "language": "python",
   "kinds": ["edges", "occurrences"],
@@ -1724,7 +1720,7 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
       "provider": "static",
       "derivation": "resolution",
       "extensions": {
-        "dev.demo-indexer.precision": { "version": 1, "data": { "class": "compiler binding" } }
+        "dev.demo-indexer.precision": { "data": { "class": "compiler binding" } }
       }
     }
   ],
@@ -1738,8 +1734,6 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
 }
 ```
 
-- `format` is the input format the producer wrote. The importer accepts
-  `PRODUCER_FACTS_FORMAT_REVISION`, which is `1`, and refuses any other value.
 - `kinds` names the fact kinds the producer emitted for `language`. A kind may carry no fact.
 - An edge names its `from` symbol, or only its `occurrence`, and its `provider` and `derivation`. A
   `heuristic` edge may carry a `confidence` from 0 to 1.
@@ -1759,7 +1753,6 @@ index of the unit.
 An edge that names only its `occurrence` starts at the symbol whose declaration
 encloses that range. The importer refuses with `producer_fact_invalid`, naming the field:
 
-- a `format` other than `PRODUCER_FACTS_FORMAT_REVISION`
 - a language the publication has no coverage for
 - a kind the same producer already covers
 - a fact of a kind `kinds` does not name

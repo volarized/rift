@@ -1054,7 +1054,7 @@ async fn test_lexical_search_index_open_at_unusable_path_refuses_with_storage_fa
     let outcome = WorkspaceDatabase::open(&path, DatabaseName::Index, database_pool()).await;
     let error = outcome.expect_err("opening under a missing parent directory must refuse");
     assert_eq!(error.slug(), errors::index::database_failed::SLUG);
-    // The open creates the migration lock file beside the database first, so the refusal
+    // The open creates the open lock file beside the database first, so the refusal
     // names that file, in the same missing directory.
     let lock_path = path.with_file_name("lexical.db.lock");
     assert!(
@@ -1065,9 +1065,9 @@ async fn test_lexical_search_index_open_at_unusable_path_refuses_with_storage_fa
     Ok(())
 }
 
-/// Table shape mirroring the first migration's `lexical_documents` so a raw connection can
-/// create a conflicting table before the adapter ever opens the path: same table name,
-/// incompatible columns.
+/// Table shape of another layout's `lexical_documents`, so a raw connection can create a
+/// conflicting table before the adapter ever opens the path: same table name, other
+/// columns.
 #[derive(Debug, toasty::Model)]
 #[table = "lexical_documents"]
 struct ConflictingUnitRecord {
@@ -1084,17 +1084,13 @@ async fn open_conflicting_schema_probe(path: &Path) -> toasty::Result<Db> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_lexical_search_index_open_migration_apply_conflict_refuses_distinct_from_build_failure()
--> TestResult {
+async fn test_lexical_search_index_open_rebuilds_a_file_of_another_layout() -> TestResult {
     let directory = TempDir::new()?;
     let path = database_path(&directory);
 
     // Pre-create a `lexical_documents` table with the wrong shape through a raw
-    // connection, bypassing the adapter's own migrations entirely. `open`'s
-    // own build step succeeds (the file and a connection are perfectly
-    // usable); only the later migration apply fails, since the first
-    // migration's `CREATE TABLE lexical_documents` collides with the one already
-    // present.
+    // connection. `open` finds `lexical_documents` differing from its layout, drops the
+    // layout's tables, and creates them again.
     let probe_database = open_conflicting_schema_probe(&path).await?;
     let mut probe_connection = probe_database.connection().await?;
     toasty::sql::statement("CREATE TABLE lexical_documents(id INTEGER PRIMARY KEY)")
@@ -1103,20 +1099,19 @@ async fn test_lexical_search_index_open_migration_apply_conflict_refuses_distinc
     drop(probe_connection);
     drop(probe_database);
 
-    let outcome = WorkspaceDatabase::open(&path, DatabaseName::Index, database_pool()).await;
-    let error =
-        outcome.expect_err("migration apply against a pre-existing conflicting table must refuse");
-    assert_eq!(error.slug(), errors::index::database_failed::SLUG);
-    assert!(
-        error
-            .context()
-            .any(|(key, value)| key == "path" && value == path.display().to_string())
-    );
-    assert!(
-        std::error::Error::source(&error)
-            .is_some_and(|source| source.to_string().contains("lexical_documents")),
-        "migration failure must preserve the underlying SQL conflict, not just a build failure"
-    );
+    let database = WorkspaceDatabase::open(&path, DatabaseName::Index, database_pool()).await?;
+    database
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
+        .await?;
+    drop(database);
+
+    let connection = rusqlite::Connection::open(&path)?;
+    let columns: i64 = connection.query_row(
+        "SELECT count(*) FROM pragma_table_info('lexical_documents') WHERE name = 'file_content'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(columns, 1, "the rebuilt table holds the current columns");
     Ok(())
 }
 

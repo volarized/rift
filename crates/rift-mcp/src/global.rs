@@ -1823,6 +1823,7 @@ mod tests {
     fn context_answer(mut resolution: serde_json::Value) -> serde_json::Value {
         resolution["bounds"] = serde_json::json!({
             "supported_package_managers": ["cargo", "npm"],
+            "edge_features": [],
             "supported_features": ["context", "search", "symbols"],
             "publication_format": "rift-package-index-v2",
             "analyzer_revision": "analyzer-v1",

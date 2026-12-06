@@ -63,7 +63,7 @@ const FIELD_SEPARATOR: u8 = 0xff;
 ///
 /// The corpus revision carries this, so widening the split rule invalidates
 /// stored rows rather than leaving half the corpus on the old derivation.
-const IDENTIFIER_DERIVATION: &str = "case-acronym-underscore-1";
+const IDENTIFIER_DERIVATION: &str = "case-acronym-underscore";
 
 /// One searchable field of an index document.
 ///
@@ -683,7 +683,7 @@ impl CorpusRevision {
         hasher.update(IDENTIFIER_DERIVATION.as_bytes());
         // Required documentation sources, derived notebook cells, and block projection
         // change the corpus while preserving existing symbol and regular file identities.
-        hasher.update(b"\ndocumentation-blocks-v1\n");
+        hasher.update(b"\ndocumentation-blocks\n");
         hasher.update(b"\n");
         for field in SearchableField::ALL {
             hasher.update(field.column().as_bytes());

@@ -153,8 +153,8 @@ export async function serve(extract, input = process.stdin, output = process.std
     return response.result;
   };
   for (let request; (request = await frames.read()) !== null;) {
-    if (request.jsonrpc !== "2.0" || request.method !== "extractor/extract" || request.params?.version !== 1) {
-      throw new Error("invalid extraction request or contract version");
+    if (request.jsonrpc !== "2.0" || request.method !== "extractor/extract") {
+      throw new Error("invalid extraction request");
     }
     const result = await extract(request.params, readSource);
     await send(output, { jsonrpc: "2.0", id: request.id, result });

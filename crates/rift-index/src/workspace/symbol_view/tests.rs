@@ -251,7 +251,6 @@ fn captured_symbol_material_refuses_unmeasured_portable_facts_without_overflow()
     signatures[0].extensions = rift_protocol::read::Extensions(BTreeMap::from([(
         rift_protocol::read::ExtensionKey("example.org.fact".to_owned()),
         rift_protocol::read::ExtensionValue {
-            version: 1,
             data: serde_json::json!({"held": "value"}),
         },
     )]));

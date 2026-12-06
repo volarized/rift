@@ -1513,7 +1513,7 @@ fn restored_signatures_keep_syntax_shape() {
         ("effects", serde_json::json!(["async"])),
         (
             "extensions",
-            serde_json::json!({"org.rift.fixture":{"version":1,"data":{"value":"x"}}}),
+            serde_json::json!({"org.rift.fixture":{"data":{"value":"x"}}}),
         ),
     ] {
         let mut invalid = original.clone();

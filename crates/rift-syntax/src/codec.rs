@@ -14,9 +14,6 @@ use crate::{
     SyntaxLimits, SyntaxNames, SyntaxOrigin, SyntaxSymbol,
 };
 
-/// Storage format for captured per-file syntax facts.
-pub const SYNTAX_FACTS_FORMAT_REVISION: u32 = 1;
-
 /// Maximum encoded bytes for one cached file. Larger entries can be parsed from source.
 pub const SYNTAX_FACTS_BYTES_MAX: usize = 16 << 20;
 
@@ -127,16 +124,8 @@ impl SyntaxFacts {
         let digest = self.source_digest().ok_or_else(invalid)?;
         let limits = self.syntax_limits().ok_or_else(invalid)?;
         let mut output = FactBytes(Vec::new());
-        serde_json::to_writer(
-            &mut output,
-            &(
-                SYNTAX_FACTS_FORMAT_REVISION,
-                digest.as_bytes(),
-                bounds(limits),
-                self,
-            ),
-        )
-        .map_err(|_| errors::syntax::facts_count_exceeded().error())?;
+        serde_json::to_writer(&mut output, &(digest.as_bytes(), bounds(limits), self))
+            .map_err(|_| errors::syntax::facts_count_exceeded().error())?;
         Ok(output.0)
     }
 
@@ -145,7 +134,7 @@ impl SyntaxFacts {
     ///
     /// # Errors
     ///
-    /// Returns an error for incompatible source, bounds or format, an oversized entry,
+    /// Returns an error for incompatible source or bounds, malformed facts, an oversized entry,
     /// or any fact refused by [`Self::from_parts`].
     pub fn decode(source: &str, limits: SyntaxLimits, bytes: &[u8]) -> Result<Self, RiftError> {
         if bytes.len() > SYNTAX_FACTS_BYTES_MAX {
@@ -154,10 +143,10 @@ impl SyntaxFacts {
         if source.len() > limits.source_bytes_max() {
             return errors::syntax::facts_source_too_large().fail();
         }
-        let (version, digest, captured_bounds, facts): (u32, [u8; 32], [usize; 3], CapturedFacts) =
+        let (digest, captured_bounds, facts): ([u8; 32], [usize; 3], CapturedFacts) =
             serde_json::from_slice(bytes)
                 .map_err(|_| errors::syntax::facts_structure_invalid().error())?;
-        if version != SYNTAX_FACTS_FORMAT_REVISION || captured_bounds != bounds(limits) {
+        if captured_bounds != bounds(limits) {
             return errors::syntax::facts_structure_invalid().fail();
         }
         let names = SyntaxNames::new(&facts.language)
@@ -227,7 +216,7 @@ mod tests {
     use crate::{RustSyntaxProvider, SyntaxProvider, SyntaxSource};
 
     #[test]
-    fn stored_facts_refuse_another_source_bound_format_or_declaration() {
+    fn stored_facts_refuse_another_source_bound_or_declaration() {
         let path = rift_core::ProjectPath::new("src/lib.rs").expect("path");
         let empty =
             crate::SyntaxDocument::empty(crate::ShippedLanguage::Rust.language(), path.clone());
@@ -245,14 +234,28 @@ mod tests {
         assert!(SyntaxFacts::decode(text, changed, &bytes).is_err());
         assert!(decode(&bytes[..bytes.len() - 1]).is_err());
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).expect("record");
-        value[0] = serde_json::json!(0);
+        value[2]["symbols"][0]["kind"] = serde_json::json!("unknown");
         assert!(decode(&serde_json::to_vec(&value).expect("record")).is_err());
-        value[0] = serde_json::json!(SYNTAX_FACTS_FORMAT_REVISION);
-        value[3]["symbols"][0]["kind"] = serde_json::json!("unknown");
+        value[2]["symbols"][0]["kind"] = serde_json::json!("function");
+        value[2]["symbols"][0]["range"]["end"] = serde_json::json!(100_000);
         assert!(decode(&serde_json::to_vec(&value).expect("record")).is_err());
-        value[3]["symbols"][0]["kind"] = serde_json::json!("function");
-        value[3]["symbols"][0]["range"]["end"] = serde_json::json!(100_000);
-        assert!(decode(&serde_json::to_vec(&value).expect("record")).is_err());
+    }
+
+    #[test]
+    fn stored_facts_carry_the_source_bounds_and_declarations() {
+        let path = rift_core::ProjectPath::new("src/lib.rs").expect("path");
+        let text = "pub fn beacon() {}\n";
+        let limits = SyntaxLimits::default();
+        let document = RustSyntaxProvider::default()
+            .analyze(SyntaxSource { path: &path, text }, limits)
+            .expect("document");
+        let bytes = document.facts().encode().expect("encoded");
+        let (digest, captured_bounds, facts): ([u8; 32], [usize; 3], serde_json::Value) =
+            serde_json::from_slice(&bytes).expect("source, bounds and facts");
+        assert_eq!(digest, *FileDigest::of(text.as_bytes()).as_bytes());
+        assert_eq!(captured_bounds, bounds(limits));
+        assert_eq!(facts["symbols"][0]["name"], "beacon");
+        assert!(SyntaxFacts::decode(text, limits, &bytes).is_ok());
     }
 
     #[test]

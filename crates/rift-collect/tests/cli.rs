@@ -66,7 +66,6 @@ async fn schema_and_manifest_failures_are_visible_at_the_cli() {
     let output = run(schema).await;
     assert!(output.status.success());
     let schema: Value = serde_json::from_slice(&output.stdout).expect("schema");
-    assert_eq!(schema["version"], 1);
     assert!(schema["extract_result"]["properties"]["observations"].is_object());
 
     let empty = run(command()).await;

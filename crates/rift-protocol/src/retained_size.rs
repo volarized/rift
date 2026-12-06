@@ -626,7 +626,6 @@ mod tests {
         unmeasured.edge.extensions = Extensions(std::collections::BTreeMap::from([(
             ExtensionKey("example.org.fact".to_owned()),
             crate::read::ExtensionValue {
-                version: 1,
                 data: serde_json::json!({"held": true}),
             },
         )]));
@@ -718,7 +717,6 @@ mod tests {
         let extensions = Extensions(std::collections::BTreeMap::from([(
             ExtensionKey("example.org.fact".to_owned()),
             crate::read::ExtensionValue {
-                version: 1,
                 data: serde_json::json!({"held": "value"}),
             },
         )]));
@@ -809,7 +807,6 @@ mod tests {
                 extensions: Extensions(std::collections::BTreeMap::from([(
                     ExtensionKey("example.org.fact".to_owned()),
                     crate::read::ExtensionValue {
-                        version: 1,
                         data: serde_json::json!({"held": true}),
                     },
                 )])),

@@ -1810,10 +1810,7 @@ fn append(
         documentation: Vec::new(),
         extensions: Extensions(BTreeMap::from([(
             ExtensionKey("org.lsp.rust-macro-name".to_owned()),
-            ExtensionValue {
-                version: 1,
-                data: provenance,
-            },
+            ExtensionValue { data: provenance },
         )])),
         document_local: false,
     });

@@ -63,7 +63,7 @@ async fn missing_edge_coverage_keeps_its_typed_reason() {
 }
 
 fn page(start: u64, complete: bool, _next: Option<&str>) -> Value {
-    json!({"groups":[{"seed":SEED,"complete":complete,"edges":[{"id":format!("{start:064x}"),"edge":{"from":SEED,"to":TARGET,"kind":"call","kinds":["calls"],"derivation":"resolution","occurrence":{"unit":"rift://source/cargo/demo/~/src/lib.rs","range":{"start":start,"end":start+1}}}}]}],
+    json!({"groups":[{"seed":SEED,"complete":complete,"edges":[{"id":format!("{start:08x}"),"edge":{"from":SEED,"to":TARGET,"kind":"call","kinds":["calls"],"derivation":"resolution","occurrence":{"unit":"rift://source/cargo/demo/~/src/lib.rs","range":{"start":start,"end":start+1}}}}]}],
         "symbols":[symbol(SEED,"entry"),symbol(TARGET,"helper")],
         "sources":[{"unit":"rift://source/cargo/demo/~/src/lib.rs","digest":full_digest("...")}],
         "analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1","view":{"id":"a".repeat(64),"expires_at":"2099-01-01T00:00:00Z"}})
@@ -129,6 +129,38 @@ async fn raw_edge_pages_preserve_parallel_records_and_original_selection() {
             .iter()
             .any(|request| request.path.ends_with("/symbols") || request.path.ends_with("/source"))
     );
+}
+
+#[tokio::test]
+async fn edge_ids_are_eight_hex_characters_and_may_collide_within_a_page() {
+    let full = "1".repeat(64);
+    for (second, accepted) in [
+        ("00000001", true),
+        ("000000001", false),
+        ("0000001", false),
+        (full.as_str(), false),
+        ("0000000A", false),
+        ("00000000", true),
+    ] {
+        let mut selected = page(0, true, None);
+        let mut other = selected["groups"][0]["edges"][0].clone();
+        other["id"] = json!(second);
+        other["edge"]["occurrence"]["range"] = json!({"start":1,"end":2});
+        selected["groups"][0]["edges"]
+            .as_array_mut()
+            .expect("edges")
+            .push(other);
+        let (_server, client) = operation_client(OperationFixture::Edges {
+            pages: vec![selected],
+            advertised: true,
+        })
+        .await;
+        assert_eq!(
+            client.edge_pages(&request(), limits()).await.is_ok(),
+            accepted,
+            "{second}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -302,7 +334,7 @@ async fn complete_empty_subject_is_authoritative_and_file_level_occurrence_survi
     assert!(result.groups[0].edges.is_empty());
     let mut occurrence = page(0, true, None);
     occurrence["groups"][0]["edges"] = json!([]);
-    occurrence["groups"][0]["occurrences"] = json!([{"id":"1".repeat(64),"occurrence":{"target":SEED,"source":{"unit":"rift://source/cargo/demo/~/src/lib.rs","range":{"start":0,"end":1}},"kind":"references"}}]);
+    occurrence["groups"][0]["occurrences"] = json!([{"id":"1".repeat(8),"occurrence":{"target":SEED,"source":{"unit":"rift://source/cargo/demo/~/src/lib.rs","range":{"start":0,"end":1}},"kind":"references"}}]);
     let mut incoming = request();
     incoming.edges.direction = rift_protocol::read::TraversalDirection::In;
     incoming.edges.kinds = vec![rift_protocol::read::EdgeKind::References];
@@ -418,7 +450,7 @@ async fn assert_edge_page_window(local: usize, remote: u64, expected: i64, occur
 }
 
 fn located_projection(identity: u64, edge: Option<u64>, start: u64) -> Value {
-    json!({"id":format!("{identity:064x}"), "edge":edge.map(|id|format!("{id:064x}")),
+    json!({"id":format!("{identity:08x}"), "edge":edge.map(|id|format!("{id:08x}")),
         "occurrence":{"target":TARGET,"enclosing":SEED,
         "source":{"unit":"rift://source/cargo/demo/~/src/lib.rs","range":{"start":start,"end":start+1}},"kind":"calls"}})
 }
@@ -475,7 +507,7 @@ async fn raw_edge_pages_refuse_unmerged_edges_and_singular_wire_provider() {
             selected["groups"][0]["edges"][0]["edge"]["provider"] = json!("static");
         } else {
             let mut duplicate = selected["groups"][0]["edges"][0].clone();
-            duplicate["id"] = json!("b".repeat(64));
+            duplicate["id"] = json!("b".repeat(8));
             selected["groups"][0]["edges"]
                 .as_array_mut()
                 .expect("edges")

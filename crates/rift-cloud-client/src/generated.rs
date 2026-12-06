@@ -3959,21 +3959,21 @@ pub struct EdgeGroup {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeRecord {
-    /// Opaque full identity of one merged edge or physical usage within its selected publication.
+    /// Stable identity of one merged edge or physical usage: 8 lowercase hex characters of a SHA-256 digest of the record's source, kind, target, physical location, target release and publication revisions. The same record has the same identity in every answer and page.
     pub id: String,
     /// One directed edge between two symbols. Its occurrence is where it was read from, and its
     /// derivation is how much the provider knew when it was read.
     pub edge: Edge,
 }
-/// Opaque full identity of one merged edge or physical usage within its selected publication.
+/// Stable identity of one merged edge or physical usage: 8 lowercase hex characters of a SHA-256 digest of the record's source, kind, target, physical location, target release and publication revisions. The same record has the same identity in every answer and page.
 pub type EdgeRecordId = String;
 /// One physical usage projected from an original selected-publication record.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeOccurrence {
-    /// Opaque full identity of one merged edge or physical usage within its selected publication.
+    /// Stable identity of one merged edge or physical usage: 8 lowercase hex characters of a SHA-256 digest of the record's source, kind, target, physical location, target release and publication revisions. The same record has the same identity in every answer and page.
     pub id: String,
-    /// Opaque full identity of one merged edge or physical usage within its selected publication.
+    /// Stable identity of one merged edge or physical usage: 8 lowercase hex characters of a SHA-256 digest of the record's source, kind, target, physical location, target release and publication revisions. The same record has the same identity in every answer and page.
     pub edge: Option<String>,
     /// One physical reference or call supplied by a selected provider.
     pub occurrence: QueryOccurrence,
@@ -4154,8 +4154,8 @@ pub struct ContextBounds {
     pub bounds: ReadBounds,
     /// Documentation revision used for documentation reads.
     pub documentation_revision: Option<String>,
-    /// Complete edge operations supported by existing collected facts. Absence establishes no supported operation.
-    pub edge_features: Option<Vec<EdgeFeature>>,
+    /// Complete edge operations supported by existing collected facts. An empty list establishes no supported operation.
+    pub edge_features: Vec<EdgeFeature>,
     /// Additional properties not defined in the schema.
     #[serde(flatten)]
     pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
@@ -4548,7 +4548,7 @@ pub struct PackagePatternPage {
     /// Corpus revision used for this page.
     pub corpus_revision: String,
     /// The immutable serving view and the expiry promised by its namespace.
-    pub view: Option<CapturedView>,
+    pub view: CapturedView,
     /// The `pattern` of the request this page answers, unchanged. A ranked declaration page never carries it.
     pub pattern: String,
     /// The requested page and the size of its complete result set.

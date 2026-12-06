@@ -13,11 +13,11 @@
 //! waits for a free connection at most the pool's busy-wait budget, the same
 //! budget a connection waits for a lock another process holds.
 //!
-//! Opening a file switches it to WAL and applies its database's migration set
-//! under the file's migration lock, so processes opening one new file prepare
-//! it one after the other. Toasty reads and records applied migrations in the
-//! `__toasty_migrations` table of the file it opened, so each database carries
-//! a migration set of its own, numbered from 1.
+//! Opening a file switches it to WAL and prepares its layout under the file's
+//! open lock, so processes opening one new file prepare it one after the other.
+//! A file holding none of the layout's tables gets them created; a file whose
+//! layout tables differ from the layout has them dropped and created again, never
+//! altered.
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -32,7 +32,6 @@ use rift_core::constants::{
 use rift_error::{RiftError, errors};
 use rift_tracing::Refusal;
 use toasty::db::{Connection, Transaction};
-use toasty::migration::MigrationSet;
 use toasty::stmt::{Type, Value};
 use toasty::{Db, ModelSet};
 use toasty_core::driver::operation::TransactionMode;
@@ -43,9 +42,9 @@ use crate::database_thread::{DatabaseThread, SCOPE, ShutdownFailure, SqliteThrea
 use crate::documentation_store::{
     DocumentationManifestRecord, DocumentationReferenceRecord, DocumentationSourceRecord,
 };
-use crate::lexical::{INDEX_MIGRATIONS, bound_as_usize, require_pragma_row};
+use crate::lexical::{INDEX_LAYOUT, bound_as_usize, require_pragma_row};
 use crate::lexical::{LexicalDocumentRecord, LexicalFileRecord, LexicalIndexStateRecord};
-use crate::vector::{VECTORS_MIGRATIONS, VectorRecord};
+use crate::vector::{VECTORS_LAYOUT, VectorRecord};
 
 /// `db.client.connection.count`: the pool's connections, by `idle` or `used`.
 static CONNECTION_COUNT: rift_tracing::Gauge<u64, 2> = rift_tracing::Gauge::declare(
@@ -104,13 +103,13 @@ static PAGE_COUNT: rift_tracing::ObservableUpDownCounter<2> =
         &["db.namespace", "sqlite.page.state"],
     );
 
-/// Suffix the migration lock file appends to the database file's whole name: the
+/// Suffix the open lock file appends to the database file's whole name: the
 /// database `.rift/index` is prepared under `.rift/index.lock`.
-const MIGRATION_LOCK_SUFFIX: &str = ".lock";
+const OPEN_LOCK_SUFFIX: &str = ".lock";
 
 /// One of the two databases `rift-index` owns below the workspace state directory.
 ///
-/// The name decides the file, the models a pool registers, the migration set it
+/// The name decides the file, the models a pool registers, the layout it
 /// applies, and the worker thread's name. Its label equals its file name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DatabaseName {
@@ -143,10 +142,10 @@ impl DatabaseName {
         appended(&self.path(state_directory), WRITE_AHEAD_LOG_SUFFIX)
     }
 
-    /// The migration lock file beside the database file below `state_directory`.
+    /// The open lock file beside the database file below `state_directory`.
     #[must_use]
-    pub fn migration_lock_path(self, state_directory: &Path) -> PathBuf {
-        migration_lock_path(&self.path(state_directory))
+    pub fn open_lock_path(self, state_directory: &Path) -> PathBuf {
+        open_lock_path(&self.path(state_directory))
     }
 
     /// The name the database's write turn is recorded under, waits and holds alike.
@@ -158,11 +157,11 @@ impl DatabaseName {
         }
     }
 
-    /// The name the database's migration lock is recorded under, waits and holds alike.
-    const fn migration_lock_name(self) -> &'static str {
+    /// The name the database's open lock is recorded under, waits and holds alike.
+    const fn open_lock_name(self) -> &'static str {
         match self {
-            Self::Index => "index.migration",
-            Self::Vectors => "vectors.migration",
+            Self::Index => "index.open",
+            Self::Vectors => "vectors.open",
         }
     }
 
@@ -205,11 +204,11 @@ impl DatabaseName {
         }
     }
 
-    /// The migration set this database applies at open.
-    const fn migrations(self) -> MigrationSet {
+    /// The statements that create this database's tables and indexes, in order.
+    const fn layout(self) -> &'static [&'static str] {
         match self {
-            Self::Index => INDEX_MIGRATIONS,
-            Self::Vectors => VECTORS_MIGRATIONS,
+            Self::Index => INDEX_LAYOUT,
+            Self::Vectors => VECTORS_LAYOUT,
         }
     }
 
@@ -242,11 +241,11 @@ impl std::fmt::Display for DatabaseName {
     }
 }
 
-/// Wall-clock span between two attempts at a migration lock another process holds.
+/// Wall-clock span between two attempts at an open lock another process holds.
 ///
 /// Preparing a new file takes a few milliseconds, so a process that meets the lock
 /// takes it at most one span after the holder releases it.
-const MIGRATION_LOCK_POLL: Duration = Duration::from_millis(10);
+const OPEN_LOCK_POLL: Duration = Duration::from_millis(10);
 
 /// Connection count, wait bounds, memory map size, and write-ahead log size limit for one
 /// database file.
@@ -262,7 +261,7 @@ impl DatabasePool {
     /// Builds the pool's bounds: connection slots, and the busy-wait budget
     /// that bounds a caller's wait for a free slot, the wait `SQLite` grants a
     /// connection for another process's lock before it refuses, and an open's
-    /// wait for another process's migration lock. Connections read through
+    /// wait for another process's open lock. Connections read through
     /// `SQLite`'s page cache alone until [`Self::memory_mapped`] sets a map, and
     /// keep `SQLite`'s unlimited write-ahead log until [`Self::journal_size_limited`]
     /// sets a limit.
@@ -426,24 +425,25 @@ impl WalCheckpoint {
 }
 
 impl WorkspaceDatabase {
-    /// Opens (creating if absent) the database `name` at `database_path` and applies
-    /// that database's migration set.
+    /// Opens (creating if absent) the database `name` at `database_path` and prepares
+    /// that database's layout.
     ///
-    /// The WAL switch and the migrations run under the file's migration lock, so a
-    /// process that opens a new file while another prepares it waits, then finds WAL
-    /// on and every migration recorded.
+    /// The WAL switch and the layout run under the file's open lock, so a process
+    /// that opens a new file while another prepares it waits, then finds WAL on and
+    /// every table created. A file whose layout tables differ from the layout has them
+    /// dropped and created again.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when the database cannot be opened, another
-    /// process holds its migration lock past the pool's busy-wait budget, or its
-    /// schema migration fails.
+    /// process holds its open lock past the pool's busy-wait budget, or its
+    /// layout cannot be created.
     ///
     /// # Cancel safety
     ///
     /// Cancellation may leave the database file created without its schema
-    /// applied. Reopening retries safely: schema migrations are idempotent, and
-    /// the migration lock releases with the dropped future.
+    /// created. Reopening retries safely: the layout is created in one transaction,
+    /// and the open lock releases with the dropped future.
     pub async fn open(
         database_path: &Path,
         name: DatabaseName,
@@ -468,7 +468,7 @@ impl WorkspaceDatabase {
         let pool = name.pool(pool);
         // Boxed: the recorded hold stays alive across every await below, and would otherwise
         // sit inline in every future that opens a database.
-        let migration_lock = Box::new(MigrationLock::acquire(database_path, name, pool).await?);
+        let open_lock = Box::new(OpenLock::acquire(database_path, name, pool).await?);
         let mut builder = Db::builder();
         builder
             .models(name.models())
@@ -512,13 +512,9 @@ impl WorkspaceDatabase {
             ConnectionAccess::Write,
         )
         .await?;
+        prepare_layout(&mut connection, name, database_path).await?;
         drop(connection);
-        let _migration_report = name
-            .migrations()
-            .apply(&database)
-            .await
-            .map_err(|source| name.failed(database_path, source))?;
-        drop(migration_lock);
+        drop(open_lock);
         checkpoint_at_open(&database, name, database_path, pool).await;
         let queue_length = thread.observe_queue_length();
         let transactions_active = thread.observe_transactions_active();
@@ -1007,34 +1003,33 @@ enum ConnectionAccess {
     Write,
 }
 
-/// The database file's migration lock: an exclusive lock on a companion file, held
-/// while one process switches the file to WAL and applies the schema migrations.
+/// The database file's open lock: an exclusive lock on a companion file, held
+/// while one process switches the file to WAL and prepares its layout.
 ///
 /// `SQLite` cannot make either step wait for another process running it. On a new
 /// file, `PRAGMA journal_mode = WAL` rewrites the file header in a read transaction it
 /// then upgrades to a write transaction, and `SQLite` refuses that upgrade with
 /// `SQLITE_BUSY` at once, without calling the busy handler, while another connection
-/// holds the write lock. Toasty reads the applied migrations once and applies each
-/// missing one in a transaction of its own, so two processes that both read an empty
-/// set both apply the first migration.
+/// holds the write lock. Two processes that both read a file without tables would
+/// both create them, and the second would fail on the tables the first created.
 ///
 /// The lock lives on a companion file because an exclusive lock on Windows blocks
 /// other processes' reads of the locked file itself. It releases when the value drops,
 /// and with the process when the process exits.
 #[derive(Debug)]
-struct MigrationLock {
+struct OpenLock {
     /// The locked file: it closes, releasing the lock, before the hold is recorded.
     _file: rift_tracing::Held<File>,
 }
 
-impl MigrationLock {
-    /// Takes the migration lock of the database at `database_path`, waiting at most the
+impl OpenLock {
+    /// Takes the open lock of the database at `database_path`, waiting at most the
     /// pool's busy-wait budget for another process to release it.
     ///
-    /// The wait tries the lock once every [`MIGRATION_LOCK_POLL`], so it makes at most
+    /// The wait tries the lock once every [`OPEN_LOCK_POLL`], so it makes at most
     /// the budget divided by that span, plus one, attempts; the last one runs at the first
     /// poll at or past the budget. The whole wait is recorded once as the lock
-    /// [`DatabaseName::migration_lock_name`], and the hold stays in the table of operations
+    /// [`DatabaseName::open_lock_name`], and the hold stays in the table of operations
     /// in flight until the value drops. The wait ends `acquired` with the lock, `timeout`
     /// when another process still holds it once the budget has passed, and `refused` when
     /// the lock file cannot be locked; a wait that ends without the lock records no hold.
@@ -1052,7 +1047,7 @@ impl MigrationLock {
         name: DatabaseName,
         pool: DatabasePool,
     ) -> Result<Self, RiftError> {
-        let lock_path = migration_lock_path(database_path);
+        let lock_path = open_lock_path(database_path);
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -1069,14 +1064,14 @@ impl MigrationLock {
                         return Err(Refusal::Refused(name.failed(&lock_path, source)));
                     }
                     Err(TryLockError::WouldBlock) if tokio::time::Instant::now() >= deadline => {
-                        let held = migration_lock_held(pool.busy_timeout_ms());
+                        let held = open_lock_held(pool.busy_timeout_ms());
                         return Err(Refusal::Timeout(name.failed(&lock_path, held)));
                     }
-                    Err(TryLockError::WouldBlock) => tokio::time::sleep(MIGRATION_LOCK_POLL).await,
+                    Err(TryLockError::WouldBlock) => tokio::time::sleep(OPEN_LOCK_POLL).await,
                 }
             }
         };
-        let held = rift_tracing::lock(name.migration_lock_name())
+        let held = rift_tracing::lock(name.open_lock_name())
             .acquire_fallible(attempts)
             .await?;
         Ok(Self {
@@ -1106,10 +1101,10 @@ fn is_pool_wait_timeout(failure: &toasty::Error) -> bool {
             .is_some_and(|pool| pool.source().is_none())
 }
 
-/// The migration lock file of the database at `database_path`: the suffix appended to
+/// The open lock file of the database at `database_path`: the suffix appended to
 /// the whole file name, beside the database.
-fn migration_lock_path(database_path: &Path) -> PathBuf {
-    appended(database_path, MIGRATION_LOCK_SUFFIX)
+fn open_lock_path(database_path: &Path) -> PathBuf {
+    appended(database_path, OPEN_LOCK_SUFFIX)
 }
 
 /// Reports the size of the database file `path` of `name` and of its write-ahead log: two
@@ -1176,16 +1171,141 @@ fn appended(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(appended)
 }
 
-/// The cause an open reports when another process kept the migration lock for the
+/// The cause an open reports when another process kept the open lock for the
 /// whole budget.
-fn migration_lock_held(busy_timeout_ms: u32) -> std::io::Error {
+fn open_lock_held(busy_timeout_ms: u32) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         format!(
-            "another process held the migration lock for the whole busy-wait budget of \
+            "another process held the open lock for the whole busy-wait budget of \
              {busy_timeout_ms}ms; retry once that process has opened the database"
         ),
     )
+}
+
+/// The objects of a file, as `(type, name, tbl_name, sql)` in name order: every table,
+/// index, view, and trigger except `SQLite`'s own. The caller keeps its layout's objects
+/// and their attached indexes and triggers: other stores keep tables of their own.
+const LAYOUT_OBJECTS: &str = "SELECT type, name, tbl_name, sql FROM sqlite_schema \
+    WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND sql IS NOT NULL ORDER BY name";
+
+/// Creates the layout of `name` in the file at `path`.
+///
+/// A file whose layout objects and attached indexes and triggers are exactly the layout's
+/// statements is left as it is, read without a write transaction. Otherwise one write
+/// transaction drops those objects and runs every statement in order, so the rows are
+/// rebuilt rather than altered. Other stores keep their tables and attached objects.
+///
+/// # Errors
+///
+/// Returns [`RiftError`] when the schema cannot be read, an object cannot be dropped, or a
+/// layout statement fails.
+async fn prepare_layout(
+    connection: &mut Connection,
+    name: DatabaseName,
+    path: &Path,
+) -> Result<(), RiftError> {
+    // Only an open changes the schema, and every open runs under the open lock, so the
+    // objects read here stay the file's objects until the transaction below.
+    let rows = toasty::sql::query(LAYOUT_OBJECTS)
+        .column_types([Type::String, Type::String, Type::String, Type::String])
+        .exec(&mut *connection)
+        .await
+        .map_err(|source| name.failed(path, source))?;
+    let mut expected: Vec<(&str, &str)> = name
+        .layout()
+        .iter()
+        .map(|statement| (layout_object_name(statement), *statement))
+        .collect();
+    expected.sort_unstable();
+    let stored: Vec<(String, String, String, String)> = layout_objects(&rows)
+        .map_err(|source| name.failed(path, source))?
+        .into_iter()
+        .filter(|(_, object, table, _)| {
+            expected
+                .iter()
+                .any(|(named, _)| named == object || named == table)
+        })
+        .collect();
+    let current: Vec<(&str, &str)> = stored
+        .iter()
+        .map(|(_, object, _, sql)| (object.as_str(), sql.as_str()))
+        .collect();
+    if current == expected {
+        return Ok(());
+    }
+    let mut transaction = connection
+        .transaction_builder()
+        .mode(TransactionMode::Immediate)
+        .begin()
+        .await
+        .map_err(|source| name.failed(path, source))?;
+    // Virtual tables go first: dropping one drops its shadow tables, and a vocabulary
+    // table may name another. `IF EXISTS` skips indexes their table already took along.
+    let mut drops: Vec<&(String, String, String, String)> = stored.iter().collect();
+    drops.sort_by_key(|(kind, _, _, sql)| {
+        (
+            !sql.starts_with("CREATE VIRTUAL TABLE"),
+            kind.as_str() == "index",
+        )
+    });
+    for (kind, object, _, _) in drops {
+        let quoted = object.replace('"', "\"\"");
+        toasty::sql::statement(format!("DROP {kind} IF EXISTS \"{quoted}\""))
+            .exec(&mut transaction)
+            .await
+            .map_err(|source| name.failed(path, source))?;
+    }
+    for statement in name.layout() {
+        toasty::sql::statement(*statement)
+            .exec(&mut transaction)
+            .await
+            .map_err(|source| name.failed(path, source))?;
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|source| name.failed(path, source))
+}
+
+/// The `(type, name, tbl_name, sql)` rows [`LAYOUT_OBJECTS`] answered; a row of another
+/// shape is the cause the caller's database failure carries.
+fn layout_objects(rows: &[Value]) -> Result<Vec<(String, String, String, String)>, std::io::Error> {
+    rows.iter()
+        .map(|row| {
+            if let Value::Record(record) = row
+                && let [
+                    Value::String(kind),
+                    Value::String(object),
+                    Value::String(table),
+                    Value::String(sql),
+                ] = record.as_slice()
+            {
+                return Ok((kind.clone(), object.clone(), table.clone(), sql.clone()));
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unexpected sqlite_schema row: {row:?}"),
+            ))
+        })
+        .collect()
+}
+
+/// The name of the object a layout statement creates: the word after its `CREATE` clause,
+/// up to the column list or the next space.
+fn layout_object_name(statement: &str) -> &str {
+    let rest = [
+        "CREATE VIRTUAL TABLE ",
+        "CREATE TABLE ",
+        "CREATE INDEX ",
+        "CREATE UNIQUE INDEX ",
+        "CREATE TRIGGER ",
+    ]
+    .iter()
+    .find_map(|clause| statement.strip_prefix(clause))
+    .unwrap_or(statement);
+    let rest = rest.strip_prefix("IF NOT EXISTS ").unwrap_or(rest);
+    rest.split(['(', ' ']).next().unwrap_or(rest)
 }
 
 /// Selects WAL once for the database file `name` at `path`.
@@ -1298,9 +1418,7 @@ mod tests {
     use toasty::stmt::{Type, Value};
     use toasty_driver_sqlite::Sqlite;
 
-    use super::{
-        DatabaseName, DatabasePool, MIGRATION_LOCK_POLL, MigrationLock, WorkspaceDatabase, errors,
-    };
+    use super::{DatabaseName, DatabasePool, OPEN_LOCK_POLL, OpenLock, WorkspaceDatabase, errors};
     use crate::lexical::{LexicalIndexLimits, LexicalSearchIndex};
     use crate::vector::VectorRecord;
 
@@ -1641,15 +1759,6 @@ mod tests {
         fixture.replace("\r\n", "\n")
     }
 
-    /// The migrations the file at `path` recorded, as `(id, name)` in id order.
-    fn recorded_migrations(path: &Path) -> Result<Vec<(i64, String)>, Box<dyn std::error::Error>> {
-        let connection = rusqlite::Connection::open(path)?;
-        let mut statement =
-            connection.prepare("SELECT id, name FROM __toasty_migrations ORDER BY id")?;
-        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
-
     /// Each new database holds exactly its recorded tables, indexes, and triggers: the
     /// index database every lexical and documentation table, the vectors database
     /// `semantic_vectors` alone, and neither a log table.
@@ -1682,28 +1791,139 @@ mod tests {
         assert!(!fixture_text(&crlf).contains('\r'));
     }
 
-    /// Toasty records a migration set per file: two databases opened in one directory
-    /// each apply their own migration 1 and record it in their own table.
-    #[tokio::test]
-    async fn each_database_records_its_own_migration_set() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let index_path = DatabaseName::Index.path(directory.path());
-        let vectors_path = DatabaseName::Vectors.path(directory.path());
-        let index = WorkspaceDatabase::open(&index_path, DatabaseName::Index, pool()).await?;
-        let vectors = WorkspaceDatabase::open(&vectors_path, DatabaseName::Vectors, pool()).await?;
-        let reopened = WorkspaceDatabase::open(&index_path, DatabaseName::Index, pool()).await?;
+    /// Every layout statement names its object and is stored as written, so a file of the
+    /// current layout compares equal and opens without a rebuild. `SQLite` stores a
+    /// statement without its `IF NOT EXISTS` clause, so a layout must not use one.
+    #[test]
+    fn every_layout_statement_yields_its_object_name() -> TestResult {
+        for name in [DatabaseName::Index, DatabaseName::Vectors] {
+            let connection = rusqlite::Connection::open_in_memory()?;
+            for statement in name.layout() {
+                connection.execute_batch(statement)?;
+                let stored: String = connection.query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name = ?1",
+                    [super::layout_object_name(statement)],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(stored, *statement, "layout statement: {statement}");
+            }
+        }
+        Ok(())
+    }
 
-        assert_eq!(index.name(), DatabaseName::Index);
-        assert_eq!(vectors.name(), DatabaseName::Vectors);
+    #[test]
+    fn layout_object_names_cover_create_clauses() {
+        for clause in [
+            "CREATE TABLE",
+            "CREATE VIRTUAL TABLE",
+            "CREATE INDEX",
+            "CREATE UNIQUE INDEX",
+            "CREATE TRIGGER",
+        ] {
+            for optional in ["", "IF NOT EXISTS "] {
+                for tail in ["(value)", " ON layout_table(value)"] {
+                    let statement = format!("{clause} {optional}layout_object{tail}");
+                    assert_eq!(
+                        super::layout_object_name(&statement),
+                        "layout_object",
+                        "layout statement: {statement}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An undeclared index or trigger on a layout table makes the layout differ,
+    /// while another store keeps its table, rows, index, and trigger.
+    #[tokio::test]
+    async fn an_extra_layout_object_rebuilds_only_its_store() -> TestResult {
+        for extra in [
+            "CREATE INDEX extra_layout_object ON semantic_vectors(digest)",
+            "CREATE TRIGGER extra_layout_object AFTER INSERT ON semantic_vectors \
+             BEGIN SELECT 1; END",
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = DatabaseName::Vectors.path(directory.path());
+            {
+                let connection = rusqlite::Connection::open(&path)?;
+                for statement in DatabaseName::Vectors.layout() {
+                    connection.execute_batch(statement)?;
+                }
+                connection.execute_batch(
+                    "INSERT INTO semantic_vectors VALUES ('dropped', 'model', 'digest', 1, x'00');
+                     CREATE TABLE other_store(value TEXT);
+                     INSERT INTO other_store VALUES ('kept');
+                     CREATE INDEX other_store_index ON other_store(value);
+                     CREATE TRIGGER other_store_trigger AFTER INSERT ON other_store
+                     BEGIN SELECT 1; END;",
+                )?;
+                connection.execute_batch(extra)?;
+            }
+
+            let database = WorkspaceDatabase::open(&path, DatabaseName::Vectors, pool()).await?;
+            database
+                .shutdown(tokio::time::Instant::now() + HELD_POOL_READ_MAX)
+                .await?;
+
+            let reader = rusqlite::Connection::open(&path)?;
+            let count = |sql: &str| reader.query_row(sql, [], |row| row.get::<_, i64>(0));
+            assert_eq!(
+                count("SELECT count(*) FROM sqlite_schema WHERE name = 'extra_layout_object'")?,
+                0,
+                "the rebuild drops the undeclared object: {extra}"
+            );
+            assert_eq!(count("SELECT count(*) FROM semantic_vectors")?, 0);
+            let kept: String =
+                reader.query_row("SELECT value FROM other_store", [], |row| row.get(0))?;
+            assert_eq!(kept, "kept");
+            assert_eq!(
+                count("SELECT count(*) FROM sqlite_schema WHERE tbl_name = 'other_store'")?,
+                3,
+                "another store keeps its table and attached objects"
+            );
+        }
+        Ok(())
+    }
+
+    /// A layout table of another shape, as an earlier layout left it, is dropped and
+    /// created again: it ends with the current columns and none of the earlier rows,
+    /// while a table another store keeps in the file stays with its rows.
+    #[tokio::test]
+    async fn a_file_of_another_layout_is_rebuilt() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = DatabaseName::Vectors.path(directory.path());
+        {
+            let connection = rusqlite::Connection::open(&path)?;
+            connection.execute_batch(
+                "CREATE TABLE semantic_vectors(identity TEXT PRIMARY KEY, model TEXT);
+                 INSERT INTO semantic_vectors VALUES ('dropped', 'model');
+                 CREATE TABLE other_store(value TEXT);
+                 INSERT INTO other_store VALUES ('kept');",
+            )?;
+        }
+
+        let database = WorkspaceDatabase::open(&path, DatabaseName::Vectors, pool()).await?;
+        database
+            .shutdown(tokio::time::Instant::now() + HELD_POOL_READ_MAX)
+            .await?;
+
+        let reader = rusqlite::Connection::open(&path)?;
+        let count = |sql: &str| reader.query_row(sql, [], |row| row.get::<_, i64>(0));
         assert_eq!(
-            recorded_migrations(&index_path)?,
-            [(1, "index_schema".to_owned())]
+            count("SELECT count(*) FROM pragma_table_info('semantic_vectors')")?,
+            5,
+            "the rebuilt table holds the current columns"
         );
         assert_eq!(
-            recorded_migrations(&vectors_path)?,
-            [(1, "semantic_vectors".to_owned())]
+            count("SELECT count(*) FROM semantic_vectors")?,
+            0,
+            "a rebuilt table keeps no row of the earlier layout"
         );
-        drop(reopened);
+        assert_eq!(
+            count("SELECT count(*) FROM other_store")?,
+            1,
+            "another store's table stays"
+        );
         Ok(())
     }
 
@@ -1737,7 +1957,7 @@ mod tests {
         let _store = LexicalSearchIndex::attached(database, LexicalIndexLimits::default());
     }
 
-    /// Each name answers its file, write-ahead log, and migration lock below the state
+    /// Each name answers its file, write-ahead log, and open lock below the state
     /// directory, labelled as its file is named.
     #[test]
     fn each_database_name_answers_its_own_files() {
@@ -1753,7 +1973,7 @@ mod tests {
             Path::new("/workspace/.rift/vectors-wal")
         );
         assert_eq!(
-            DatabaseName::Index.migration_lock_path(state),
+            DatabaseName::Index.open_lock_path(state),
             Path::new("/workspace/.rift/index.lock")
         );
         assert_eq!(
@@ -1853,10 +2073,11 @@ mod tests {
         );
         let queued = series(&metrics, "sqlite.queue.wait.duration", &per_transaction)?;
         assert_eq!(observations(queued), observations(operation));
+        // The open's layout transaction on the new file, then the write.
         let begun = series(&metrics, "sqlite.write_lock.wait.duration", &[vectors])?;
-        assert_eq!(observations(begun), 1, "one BEGIN IMMEDIATE");
+        assert_eq!(observations(begun), 2, "two BEGIN IMMEDIATE");
         let committed = series(&metrics, "sqlite.commit.duration", &[vectors])?;
-        assert_eq!(observations(committed), 1, "one COMMIT");
+        assert_eq!(observations(committed), 2, "two COMMIT");
         let active = series(&metrics, "sqlite.transaction.active", &[vectors])?;
         assert_eq!(active.unit(), "{transaction}");
         assert_eq!(
@@ -1866,15 +2087,15 @@ mod tests {
         );
         let result = ("sqlite.transaction.result", "commit");
         let lasted = series(&metrics, "sqlite.transaction.duration", &[vectors, result])?;
-        assert_eq!(observations(lasted), 1, "one committed transaction");
+        assert_eq!(observations(lasted), 2, "two committed transactions");
         let statements = series(&metrics, "sqlite.transaction.statement.count", &[vectors])?;
         assert_eq!(statements.unit(), "{statement}");
         assert!(
             matches!(
                 statements.value(),
-                rift_tracing::SeriesValue::Buckets { count: 1, sum, .. } if *sum >= 1.0
+                rift_tracing::SeriesValue::Buckets { count: 2, sum, .. } if *sum >= 1.0
             ),
-            "the transaction ran its insert: {statements:?}"
+            "the transactions ran their statements: {statements:?}"
         );
 
         let pool_name = ("db.client.connection.pool.name", "vectors");
@@ -2210,17 +2431,17 @@ mod tests {
     /// A first open that meets another process preparing the same new file waits for it
     /// and then finds the file prepared.
     ///
-    /// The test stands in for that process: it holds the migration lock, and `SQLite`'s
+    /// The test stands in for that process: it holds the open lock, and `SQLite`'s
     /// write lock on the file, the state the process is in while its WAL switch rewrites
     /// the header. A second open whose own WAL switch met that write lock is refused
     /// `database is locked` at once, because `SQLite` calls no busy handler for the
-    /// upgrade the switch makes. Poll the open once before waiting half a migration-lock
+    /// upgrade the switch makes. Poll the open once before waiting half an open-lock
     /// interval, so the first attempt reaches the held lock before the test releases it.
     #[tokio::test]
     async fn a_first_open_waits_while_another_process_prepares_the_file() -> TestResult {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("db");
-        let preparing = MigrationLock::acquire(&path, DatabaseName::Index, pool()).await?;
+        let preparing = OpenLock::acquire(&path, DatabaseName::Index, pool()).await?;
         let (writer, mut writing) = hold_write_lock(&path).await?;
         let contender = WorkspaceDatabase::open(&path, DatabaseName::Index, pool());
         tokio::pin!(contender);
@@ -2229,7 +2450,7 @@ mod tests {
             result = &mut contender => panic!(
                 "the second open completed while another process prepares the file: {result:?}"
             ),
-            () = tokio::time::sleep(MIGRATION_LOCK_POLL / 2) => {}
+            () = tokio::time::sleep(OPEN_LOCK_POLL / 2) => {}
         }
         toasty::sql::statement("ROLLBACK")
             .exec(&mut writing)
@@ -2249,12 +2470,12 @@ mod tests {
         .exec(&mut connection)
         .await?;
         crate::lexical::require_pragma_row(&tables, &[Value::I64(3)])?;
-        let released = std::fs::File::open(super::migration_lock_path(&path))?;
+        let released = std::fs::File::open(super::open_lock_path(&path))?;
         released.try_lock()?;
         Ok(())
     }
 
-    /// A repository adapter can hold the new file without the Toasty migration lock.
+    /// A repository adapter can hold the new file without the open lock.
     /// Its rollback releases the journal switch for the pending workspace opener.
     #[tokio::test]
     async fn a_first_open_retries_the_journal_switch_while_a_repository_writer_finishes()
@@ -2295,18 +2516,18 @@ mod tests {
         Ok(())
     }
 
-    /// A migration lock another process keeps past the busy-wait budget refuses the open,
+    /// An open lock another process keeps past the busy-wait budget refuses the open,
     /// naming the lock file and the budget, and leaves no database file behind.
     #[tokio::test(start_paused = true)]
-    async fn a_migration_lock_held_past_the_budget_refuses_the_open() -> TestResult {
+    async fn an_open_lock_held_past_the_budget_refuses_the_open() -> TestResult {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("db");
-        let held = MigrationLock::acquire(&path, DatabaseName::Index, pool()).await?;
+        let held = OpenLock::acquire(&path, DatabaseName::Index, pool()).await?;
         let started = tokio::time::Instant::now();
 
         let refused = WorkspaceDatabase::open(&path, DatabaseName::Index, pool())
             .await
-            .expect_err("a held migration lock refuses the open once the budget passes");
+            .expect_err("a held open lock refuses the open once the budget passes");
 
         let waited = started.elapsed();
         assert!(
@@ -2337,32 +2558,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_open_waiting_for_the_migration_lock_names_the_operation_that_holds_it() -> TestResult
-    {
+    async fn an_open_waiting_for_the_open_lock_names_the_operation_that_holds_it() -> TestResult {
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("db");
         let holder = rift_tracing::traced!("search.open", async {
-            MigrationLock::acquire(&path, DatabaseName::Index, pool()).await
+            OpenLock::acquire(&path, DatabaseName::Index, pool()).await
         })
         .await?;
         let mut waiter = std::pin::pin!(rift_tracing::traced!(
             component = "storage",
             operation = "database.open",
-            async { MigrationLock::acquire(&path, DatabaseName::Index, pool()).await }
+            async { OpenLock::acquire(&path, DatabaseName::Index, pool()).await }
         ));
         let pending = tokio::select! {
             biased;
             _ = waiter.as_mut() => false,
             () = std::future::ready(()) => true,
         };
-        assert!(pending, "the holder keeps the migration lock");
+        assert!(pending, "the holder keeps the open lock");
         drop(holder);
         drop(waiter.await?);
         drop(recorder);
 
         let wait = lock_wait(&drain.queued_records())?;
-        assert_eq!(wait["lock.name"], "index.migration");
+        assert_eq!(wait["lock.name"], "index.open");
         assert_eq!(wait["lock.mode"], "exclusive");
         assert_eq!(wait["waiter"], "database.open");
         assert_eq!(wait["holder"], "search.open");
@@ -2375,22 +2595,22 @@ mod tests {
     /// is the holder's. The refusal reaches the caller as the error at the budget exactly,
     /// the attempt at the first poll at or past it.
     #[tokio::test(start_paused = true)]
-    async fn a_migration_lock_wait_past_the_budget_ends_timeout_and_holds_nothing() -> TestResult {
+    async fn an_open_lock_wait_past_the_budget_ends_timeout_and_holds_nothing() -> TestResult {
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("db");
         let holder = rift_tracing::traced!("search.open", async {
-            MigrationLock::acquire(&path, DatabaseName::Vectors, pool()).await
+            OpenLock::acquire(&path, DatabaseName::Vectors, pool()).await
         })
         .await?;
         let started = tokio::time::Instant::now();
 
         let refused =
             rift_tracing::traced!(component = "storage", operation = "database.open", async {
-                MigrationLock::acquire(&path, DatabaseName::Vectors, pool()).await
+                OpenLock::acquire(&path, DatabaseName::Vectors, pool()).await
             })
             .await
-            .expect_err("a held migration lock refuses once the budget passes");
+            .expect_err("a held open lock refuses once the budget passes");
         let waited = started.elapsed();
         drop(holder);
         let metrics = recorder.metrics();
@@ -2405,7 +2625,7 @@ mod tests {
         assert!(causes.contains("busy-wait budget"), "{causes}");
         let records = drain.queued_records();
         let wait = lock_wait(&records)?;
-        assert_eq!(wait["lock.name"], "vectors.migration");
+        assert_eq!(wait["lock.name"], "vectors.open");
         assert_eq!(wait["waiter"], "database.open");
         assert_eq!(wait["holder"], "search.open");
         assert_eq!(wait["outcome"], "timeout");
@@ -2419,7 +2639,7 @@ mod tests {
         let timeout = metrics.find(
             "lock.wait.duration",
             &[
-                ("lock.name", "vectors.migration"),
+                ("lock.name", "vectors.open"),
                 ("lock.mode", "exclusive"),
                 ("error.type", "timeout"),
             ],
@@ -2432,15 +2652,15 @@ mod tests {
     /// released after the budget passed but before that poll is still taken. A budget of
     /// 995 ms puts the attempts at 990 ms and 1,000 ms, and the holder releases at 996 ms.
     #[tokio::test(start_paused = true)]
-    async fn the_last_migration_lock_attempt_runs_after_the_budget_passes() -> TestResult {
+    async fn the_last_open_lock_attempt_runs_after_the_budget_passes() -> TestResult {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("db");
         let budget_off_the_poll = DatabasePool::new(4, 995);
-        let holder = MigrationLock::acquire(&path, DatabaseName::Index, pool()).await?;
+        let holder = OpenLock::acquire(&path, DatabaseName::Index, pool()).await?;
         let started = tokio::time::Instant::now();
         let waiter_path = path.clone();
         let waiter = tokio::spawn(async move {
-            MigrationLock::acquire(&waiter_path, DatabaseName::Index, budget_off_the_poll)
+            OpenLock::acquire(&waiter_path, DatabaseName::Index, budget_off_the_poll)
                 .await
                 .map(drop)
         });
@@ -2464,7 +2684,7 @@ mod tests {
     /// The lock file for a database under a directory that does not exist cannot be
     /// created, and the open refuses naming it.
     #[tokio::test]
-    async fn a_missing_database_directory_refuses_at_the_migration_lock() -> TestResult {
+    async fn a_missing_database_directory_refuses_at_the_open_lock() -> TestResult {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("missing").join("db");
 
@@ -2478,26 +2698,41 @@ mod tests {
     }
 
     #[test]
-    fn the_migration_lock_path_appends_to_the_whole_file_name() {
+    fn the_open_lock_path_appends_to_the_whole_file_name() {
         assert_eq!(
-            super::migration_lock_path(Path::new("/workspace/.rift/index")),
+            super::open_lock_path(Path::new("/workspace/.rift/index")),
             Path::new("/workspace/.rift/index.lock")
         );
         assert_eq!(
-            super::migration_lock_path(Path::new("state/db.sqlite")),
+            super::open_lock_path(Path::new("state/db.sqlite")),
             Path::new("state/db.sqlite.lock")
         );
     }
 
+    /// A file that already holds the current layout opens as it is, rows and all.
     #[tokio::test]
-    async fn a_reopened_database_applies_no_migration_twice() -> TestResult {
+    async fn a_reopened_database_keeps_its_rows() -> TestResult {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("db");
-        let _first = WorkspaceDatabase::open(&path, DatabaseName::Index, pool()).await?;
+        let first = WorkspaceDatabase::open(&path, DatabaseName::Index, pool()).await?;
+        first
+            .shutdown(tokio::time::Instant::now() + HELD_POOL_READ_MAX)
+            .await?;
+        drop(first);
+        rusqlite::Connection::open(&path)?
+            .execute("INSERT INTO lexical_files VALUES ('kept.rs', x'00')", [])?;
 
-        let reopened = WorkspaceDatabase::open(&path, DatabaseName::Index, pool()).await;
+        let reopened = WorkspaceDatabase::open(&path, DatabaseName::Index, pool()).await?;
+        reopened
+            .shutdown(tokio::time::Instant::now() + HELD_POOL_READ_MAX)
+            .await?;
 
-        assert!(reopened.is_ok(), "reopening must be idempotent");
+        let rows: i64 = rusqlite::Connection::open(&path)?.query_row(
+            "SELECT count(*) FROM lexical_files",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(rows, 1, "a file of the current layout keeps its rows");
         Ok(())
     }
 
@@ -2886,15 +3121,38 @@ mod tests {
 
     /// Commits [`WAL_TEST_ROWS`] blobs of the limit's size into a scratch table through the
     /// write turn.
+    /// The layout table of `name` the log tests fill, and the row values one number `i`
+    /// and one blob `payload` become in it.
+    const fn scratch_table(name: DatabaseName) -> (&'static str, &'static str) {
+        match name {
+            DatabaseName::Index => ("lexical_files", "'scratch-' || i, payload"),
+            DatabaseName::Vectors => (
+                "semantic_vectors",
+                "'scratch-' || i, 'model', 'digest', 0, payload",
+            ),
+        }
+    }
+
+    /// Counts the rows of `name`'s scratch table through `connection`.
+    fn scratch_rows(
+        connection: &rusqlite::Connection,
+        name: DatabaseName,
+    ) -> rusqlite::Result<i64> {
+        let (table, _) = scratch_table(name);
+        connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+    }
+
     async fn write_past_the_limit(database: &WorkspaceDatabase) -> TestResult {
+        let (table, values) = scratch_table(database.name());
         let mut writing = database.writing().await?;
         let mut transaction = writing.transaction().await?;
-        toasty::sql::statement("CREATE TABLE IF NOT EXISTS wal_scratch(payload BLOB)")
-            .exec(&mut transaction)
-            .await?;
         toasty::sql::statement(format!(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {WAL_TEST_ROWS}) \
-             INSERT INTO wal_scratch SELECT randomblob({WAL_TEST_LIMIT_BYTES}) FROM n"
+            "WITH RECURSIVE n(i, payload) AS \
+             (SELECT 1, randomblob({WAL_TEST_LIMIT_BYTES}) UNION ALL \
+             SELECT i + 1, randomblob({WAL_TEST_LIMIT_BYTES}) FROM n WHERE i < {WAL_TEST_ROWS}) \
+             INSERT INTO {table} SELECT {values} FROM n"
         ))
         .exec(&mut transaction)
         .await?;
@@ -2941,8 +3199,7 @@ mod tests {
                 "the {name} open's checkpoint empties the log"
             );
             let reader = rusqlite::Connection::open(&path)?;
-            let rows: i64 =
-                reader.query_row("SELECT COUNT(*) FROM wal_scratch", [], |row| row.get(0))?;
+            let rows: i64 = scratch_rows(&reader, name)?;
             assert_eq!(
                 rows, WAL_TEST_ROWS,
                 "the {name} open reads every committed row"
@@ -2970,8 +3227,7 @@ mod tests {
                 .shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
                 .await?;
 
-            let rows: i64 =
-                other.query_row("SELECT COUNT(*) FROM wal_scratch", [], |row| row.get(0))?;
+            let rows: i64 = scratch_rows(&other, name)?;
             assert_eq!(
                 rows, WAL_TEST_ROWS,
                 "the other connection reads the {name} rows"
@@ -3009,9 +3265,12 @@ mod tests {
 
             let mut writing = database.writing().await?;
             let mut transaction = writing.transaction().await?;
-            toasty::sql::statement("INSERT INTO wal_scratch VALUES (x'00')")
-                .exec(&mut transaction)
-                .await?;
+            let (table, values) = scratch_table(name);
+            toasty::sql::statement(format!(
+                "INSERT INTO {table} SELECT {values} FROM (SELECT 0 AS i, x'00' AS payload)"
+            ))
+            .exec(&mut transaction)
+            .await?;
             transaction.commit().await?;
             drop(writing);
 
@@ -3292,15 +3551,13 @@ mod tests {
         let main_alone = copies.path().join("main-alone");
         std::fs::copy(&left, &main_alone)?;
         let without_log = rusqlite::Connection::open(&main_alone)?;
-        let tables: i64 = without_log.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'wal_scratch'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(tables, 0, "the committed rows live in the log alone");
+        assert_eq!(
+            scratch_rows(&without_log, DatabaseName::Index)?,
+            0,
+            "the committed rows live in the log alone"
+        );
         let recovered = rusqlite::Connection::open(&left)?;
-        let rows: i64 =
-            recovered.query_row("SELECT COUNT(*) FROM wal_scratch", [], |row| row.get(0))?;
+        let rows: i64 = scratch_rows(&recovered, DatabaseName::Index)?;
         assert_eq!(
             rows, WAL_TEST_ROWS,
             "the next open recovers every committed row"
@@ -3455,7 +3712,7 @@ mod tests {
         release()?;
         tokio::time::timeout(HELD_POOL_READ_MAX, async {
             while contender.try_lock().is_err() {
-                tokio::time::sleep(MIGRATION_LOCK_POLL).await;
+                tokio::time::sleep(OPEN_LOCK_POLL).await;
             }
         })
         .await

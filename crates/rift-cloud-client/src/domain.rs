@@ -886,24 +886,16 @@ fn convert_extensions(value: Option<&Value>) -> Result<rift_protocol::read::Exte
         let Value::Object(fields) = value else {
             return Err(invalid("extensions"));
         };
-        let version = fields
-            .get("version")
-            .and_then(Value::as_u64)
-            .filter(|version| *version > 0)
-            .ok_or_else(|| invalid("extensions"))?;
         let data = fields
             .get("data")
             .cloned()
             .ok_or_else(|| invalid("extensions"))?;
-        if fields
-            .keys()
-            .any(|field| field != "version" && field != "data")
-        {
+        if fields.keys().any(|field| field != "data") {
             return Err(invalid("extensions"));
         }
         extensions.insert(
             rift_protocol::read::ExtensionKey(key.clone()),
-            rift_protocol::read::ExtensionValue { version, data },
+            rift_protocol::read::ExtensionValue { data },
         );
     }
     Ok(rift_protocol::read::Extensions(extensions))
@@ -1248,7 +1240,7 @@ mod tests {
         let package = package();
         let mut symbol = symbol(&package);
         symbol.extensions = Some(serde_json::json!({
-            "org.example.fact": {"version": 1, "data": {"stable": true}}
+            "org.example.fact": {"data": {"stable": true}}
         }));
         symbol.signatures = Some(vec![crate::generated::Signature {
             display: "helper_beacon(value: Value)".to_owned(),

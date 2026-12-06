@@ -39,7 +39,7 @@ impl WorkspaceStorage {
     /// # Cancel safety
     ///
     /// Cancellation may leave the state directory or database file created. A later open
-    /// retries the idempotent schema migrations and never removes the existing file.
+    /// prepares the layout again and never removes the existing file.
     pub async fn open(root: &Path) -> Self {
         Self::open_with_owner(root, None).await
     }

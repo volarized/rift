@@ -13,8 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::{
-    Batch, CONTRACT_VERSION, Category, CollectionInput, CollectionSource, Collector, Error,
-    MESSAGE_BYTES_MAX,
+    Batch, Category, CollectionInput, CollectionSource, Collector, Error, MESSAGE_BYTES_MAX,
 };
 
 const SUPPORT_REQUESTS_MAX: usize = DEPENDENCIES_MAX;
@@ -142,7 +141,6 @@ impl<'a> From<&'a CollectionSource> for SourceInput<'a> {
 #[derive(JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ExtractParams<'a> {
-    version: u32,
     category: Category,
     observations_max: usize,
     source: SourceInput<'a>,
@@ -152,7 +150,6 @@ struct ExtractParams<'a> {
 #[must_use]
 pub fn contract_schema() -> Value {
     json!({
-        "version": CONTRACT_VERSION,
         "extract_params": schema_for!(ExtractParams),
         "extract_result": schema_for!(Batch),
         "support_params": schema_for!(SupportRequest),
@@ -216,7 +213,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Exchange<R, W> {
         self.send(&json!({
             "jsonrpc": "2.0", "id": self.id, "method": "extractor/extract",
             "params": ExtractParams {
-                version: CONTRACT_VERSION, category,
+                category,
                 observations_max: OBSERVATIONS_MAX, source: SourceInput::from(input.selected()),
             }
         }))
@@ -344,7 +341,6 @@ mod tests {
             let request = peer.receive().await.expect("extract request");
             assert_eq!(request["method"], "extractor/extract");
             assert_eq!(request["params"]["source"]["text"], "élan()");
-            assert_eq!(request["params"]["version"], CONTRACT_VERSION);
             peer.send(&json!({
                 "jsonrpc": "2.0", "id": "support", "method": "facts/request",
                 "params": { "unit": dependency_unit },

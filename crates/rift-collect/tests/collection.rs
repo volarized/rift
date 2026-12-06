@@ -777,3 +777,52 @@ async fn released_checkpoints_keep_one_unit_under_distinct_origins() {
         assert_eq!(stats.reused, 1);
     }
 }
+
+/// A checkpoint table of another layout: same name, other columns.
+#[derive(Debug, toasty::Model)]
+#[table = "collection_checkpoints"]
+struct OtherLayoutCheckpoint {
+    #[key]
+    #[auto]
+    sequence: i64,
+    producer: String,
+}
+
+#[tokio::test]
+async fn a_cache_of_another_layout_is_dropped_and_collected_again() {
+    let directory = tempdir().expect("fixture directory");
+    let path = directory.path().join("facts.sqlite");
+    {
+        let database = toasty::Db::builder()
+            .models(toasty::models!(OtherLayoutCheckpoint))
+            .max_pool_size(1)
+            .build(toasty_driver_sqlite::Sqlite::open(&path))
+            .await
+            .expect("other layout");
+        let mut connection = database.connection().await.expect("connection");
+        toasty::sql::query(
+            "CREATE TABLE collection_checkpoints (sequence INTEGER PRIMARY KEY, producer TEXT NOT NULL)",
+        )
+        .exec(&mut connection)
+        .await
+        .expect("other table");
+    }
+    let selected = [unit("entry.py")];
+    let inventory = inventory(None, "entry.py");
+    let id = producer(b"one", b"context");
+    let mut worker = Fixture::default();
+
+    let cache = CollectionCache::open(&path).await.expect("open");
+    let (cold, _) = collect(
+        &cache,
+        &id,
+        &mut worker,
+        &inventory,
+        &selected,
+        Category::Calls,
+    )
+    .await
+    .expect("cold");
+
+    assert_eq!(cold.collected, 1);
+}

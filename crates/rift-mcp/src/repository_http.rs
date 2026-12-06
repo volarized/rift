@@ -1415,7 +1415,7 @@ mod tests {
 
     /// A stop whose vectors database is still in its first open when the deadline passes
     /// fails as a SQLite worker shutdown, and keeps the store lease. The open is polled once
-    /// and never again, and the test holds the migration lock it waits on, so the open stays
+    /// and never again, and the test holds the open lock it waits on, so the open stays
     /// in flight past the deadline on every run.
     #[tokio::test]
     async fn a_workspace_stop_that_outlasts_the_vectors_first_open_keeps_the_lease()
@@ -1431,13 +1431,13 @@ mod tests {
             .map_err(|error| format!("{error:?}"))?;
         let supervisor_deadline = tokio::time::Instant::now() + STEP_MAX;
         workspace.supervisor.shutdown(supervisor_deadline).await?;
-        let lock_path = rift_index::DatabaseName::Vectors.migration_lock_path(&root.join(".rift"));
-        let migration_lock = std::fs::OpenOptions::new()
+        let lock_path = rift_index::DatabaseName::Vectors.open_lock_path(&root.join(".rift"));
+        let open_lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(lock_path)?;
-        migration_lock.try_lock()?;
+        open_lock.try_lock()?;
         let vectors = workspace
             .vectors
             .as_ref()
@@ -1447,7 +1447,7 @@ mod tests {
             std::future::Future::poll(opening.as_mut(), &mut Context::from_waker(Waker::noop()));
         assert!(
             first_poll.is_pending(),
-            "the held migration lock keeps the open waiting"
+            "the held open lock keeps the open waiting"
         );
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
@@ -1466,7 +1466,7 @@ mod tests {
             "a failed stop keeps the store lease"
         );
         drop(opening);
-        drop(migration_lock);
+        drop(open_lock);
         Ok(())
     }
 

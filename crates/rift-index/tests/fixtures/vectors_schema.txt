@@ -1,13 +1,4 @@
 type: table
-name: __toasty_migrations
-tbl_name: __toasty_migrations
-sql: CREATE TABLE __toasty_migrations (
-                id INTEGER PRIMARY KEY,
-                name TEXT NOT NULL,
-                applied_at TEXT NOT NULL
-            )
-
-type: table
 name: semantic_vectors
 tbl_name: semantic_vectors
 sql: CREATE TABLE semantic_vectors(

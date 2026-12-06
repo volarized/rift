@@ -1354,7 +1354,6 @@ mod tests {
             SymbolAssembler::assemble(&graph, record, &[]).expect("assembled symbol");
         let key = rift_core::ExtensionKey("org.rift.history".to_owned());
         let value = rift_core::ExtensionValue {
-            version: 1,
             data: serde_json::json!({"commit": "abc123"}),
         };
         assembled.namespaced.push((
@@ -1380,7 +1379,6 @@ mod tests {
         let namespaced = Extensions(BTreeMap::from([(
             rift_core::ExtensionKey("org.rift.history".to_owned()),
             rift_core::ExtensionValue {
-                version: 1,
                 data: serde_json::json!({"commit": "abc123"}),
             },
         )]));

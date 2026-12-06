@@ -30,7 +30,7 @@ mod web_component;
 mod yaml;
 
 pub use angular::{AngularComponent, AngularTemplate, angular_components};
-pub use codec::{SYNTAX_FACTS_BYTES_MAX, SYNTAX_FACTS_FORMAT_REVISION};
+pub use codec::SYNTAX_FACTS_BYTES_MAX;
 pub use contribution::{
     DocumentPlacement, LogicalDeclaration, PackageBindingSlots, PlacedAlias, SYNTAX_PROVIDER_ID,
     ScopedIdentityAnchors, SyntaxPublicationBuilder, source_unit, source_unit_for_path,

@@ -49,6 +49,7 @@ pub(super) fn pattern_page_json(page: Option<&str>) -> Value {
     let start = if page.is_none() { 10 } else { 20 };
     json!({
         "pattern": PATTERN,
+        "view": {"id":"b".repeat(64),"expires_at":"2099-10-10T12:00:00Z"},
         "items": [pattern_hit_json(UNIT, start)], "warnings": [],
         "publication_format": "rift-package-index-v2",
         "analyzer_revision": "analyzer-v1", "corpus_revision": "corpus-v1",
@@ -57,30 +58,28 @@ pub(super) fn pattern_page_json(page: Option<&str>) -> Value {
 }
 
 #[test]
-fn pattern_pages_preserve_optional_original_views_including_complete_empty() {
+fn pattern_page_requires_captured_view() {
+    let mut value = pattern_page_json(None);
+    value.as_object_mut().expect("pattern page").remove("view");
+    let error = serde_json::from_value::<crate::PackagePatternPage>(value)
+        .expect_err("pattern page requires view");
+    assert!(error.to_string().contains("view"), "{error}");
+}
+
+#[test]
+fn pattern_pages_preserve_original_views_including_complete_empty() {
     let mut value = pattern_page_json(None);
     value["items"] = serde_json::json!([]);
-    let older: crate::PackagePatternPage =
-        serde_json::from_value(value.clone()).expect("older page");
-    assert!(older.captured_view(None).expect("optional view").is_none());
-    value["view"] = serde_json::json!({"id":"b".repeat(64),"expires_at":"2099-10-10T12:00:00Z"});
     let page: crate::PackagePatternPage =
         serde_json::from_value(value.clone()).expect("captured page");
-    let original = page
-        .captured_view(None)
-        .expect("checked view")
-        .expect("captured view");
+    let original = page.captured_view(None).expect("checked view");
     assert!(page.items.is_empty());
     assert_eq!(original.id.as_str(), "b".repeat(64));
     assert_eq!(
         page.captured_view(Some(&original)).expect("same view"),
-        Some(original.clone())
+        original
     );
-    assert_eq!(
-        page.captured_view(None).expect("stable expiry"),
-        Some(original.clone())
-    );
-    assert!(older.captured_view(Some(&original)).is_err());
+    assert_eq!(page.captured_view(None).expect("stable expiry"), original);
     for change in ["identity", "expiry", "expired", "malformed"] {
         let mut changed = value.clone();
         match change {
@@ -97,11 +96,13 @@ fn pattern_pages_preserve_optional_original_views_including_complete_empty() {
     value["view"]["id"] = serde_json::json!("claims.signature");
     let opaque: crate::PackagePatternPage =
         serde_json::from_value(value.clone()).expect("opaque view");
-    assert!(
+    assert_eq!(
         opaque
             .captured_view(None)
             .expect("existing view codec")
-            .is_some()
+            .id
+            .as_str(),
+        "claims.signature"
     );
     value["view"]["expires_at"] = serde_json::json!("not a date");
     assert!(serde_json::from_value::<crate::PackagePatternPage>(value).is_err());

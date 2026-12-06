@@ -239,7 +239,7 @@ fn publication() -> [(&'static str, Value); 4] {
                         "description": "Documentation revision used for documentation reads.",
                     },
                     "edge_features": {
-                        "description": "Complete edge operations supported by existing collected facts. Absence establishes no supported operation.",
+                        "description": "Complete edge operations supported by existing collected facts. An empty list establishes no supported operation.",
                         "type": "array",
                         "maxItems": 2,
                         "items": { "$ref": "#/components/schemas/EdgeFeature" },
@@ -253,6 +253,7 @@ fn publication() -> [(&'static str, Value); 4] {
                     "corpus_revision",
                     "required_search_fields",
                     "bounds",
+                    "edge_features",
                 ],
                 "type": "object",
             }),
@@ -856,7 +857,7 @@ fn patterns() -> [(&'static str, Value); 4] {
                     },
                     "view": {
                         "$ref": "#/components/schemas/CapturedView",
-                        "description": "The original immutable serving view and expiry. Older responses can omit it; reads requiring captured source context return unavailable.",
+                        "description": "The original immutable serving view and expiry.",
                     },
                     "pattern": {
                         "description": "The `pattern` of the request this page answers, unchanged. A ranked declaration page never carries it.",
@@ -879,6 +880,7 @@ fn patterns() -> [(&'static str, Value); 4] {
                     "publication_format",
                     "analyzer_revision",
                     "corpus_revision",
+                    "view",
                     "pagination",
                     "revision",
                 ],

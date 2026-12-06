@@ -81,7 +81,6 @@ fn unit(publication: &PackagePublication) -> SourceUnitId {
 
 fn facts(publication: &PackagePublication, body: Value) -> ProducerFacts {
     let mut facts = json!({
-        "format": 1,
         "producer": {"name": "demo-indexer", "revision": "0.6.1"},
         "language": "python",
         "kinds": ["edges", "occurrences"],
@@ -403,23 +402,19 @@ fn producer_facts_outside_their_coverage_or_address_are_refused() {
 }
 
 #[test]
-fn producer_facts_require_a_format() {
-    let mut wire = serde_json::to_value(call_facts(&click())).expect("serialize");
-    assert_eq!(wire["format"], json!(1));
-    wire.as_object_mut().expect("object").remove("format");
-    let refused = serde_json::from_value::<ProducerFacts>(wire).expect_err("no format");
-    assert!(refused.to_string().contains("format"), "{refused}");
-}
-
-#[test]
-fn accept_producer_facts_refuses_another_format() {
-    let publication = click();
-    let facts = facts(&publication, json!({"format": 2}));
-    let message = refusal(publication, facts);
-    assert!(
-        message.contains("field format, violation unsupported"),
-        "{message}"
-    );
+fn producer_facts_require_their_inputs() {
+    let wire = json!({
+        "producer": {"name": "demo-indexer", "revision": "0.6.1"},
+        "language": "python",
+        "kinds": ["edges"],
+    });
+    let facts = serde_json::from_value::<ProducerFacts>(wire.clone()).expect("producer facts");
+    assert_eq!(serde_json::to_value(facts).expect("serialize"), wire);
+    for field in ["producer", "language", "kinds"] {
+        let mut incomplete = wire.clone();
+        incomplete.as_object_mut().expect("object").remove(field);
+        assert!(serde_json::from_value::<ProducerFacts>(incomplete).is_err());
+    }
 }
 
 #[test]
@@ -448,7 +443,6 @@ fn producer_extensions_reach_the_stored_edge() {
     let publication = click();
     let before = publication.edges.len();
     let extension = json!({"dev.demo-indexer.precision": {
-        "version": 1,
         "data": {"class": "compiler binding", "observation": 17},
     }});
     let facts = facts(
@@ -557,7 +551,6 @@ impl FactExtractor for DemoExtractor {
             })
             .collect::<Vec<_>>();
         let mut wire = json!({
-            "format": 1,
             "producer": self.producer,
             "language": input.language().name,
             "kinds": ["occurrences"],
@@ -607,7 +600,7 @@ fn an_extractor_output_naming_another_producer_or_language_is_refused() {
             "field language, violation mismatch",
         ),
         (
-            json!({"format": "one"}),
+            json!({"kinds": "edges"}),
             "field extractor, violation output",
         ),
     ] {

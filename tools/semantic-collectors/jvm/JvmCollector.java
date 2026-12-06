@@ -16,7 +16,6 @@ import java.util.TreeSet;
 import javax.lang.model.SourceVersion;
 
 public final class JvmCollector {
-    private static final int VERSION = 1;
     private static final int SOURCE_BYTES_MAX = 1 << 20;
     private static final int SUPPORT_BYTES_MAX = 4 << 20;
     private static final int SUPPORT_COUNT_MAX = 512;
@@ -90,7 +89,7 @@ public final class JvmCollector {
 
     private Batch extract(CollectorProtocol.Extraction request) throws Exception {
         Integer limit = request.observationsMax();
-        if (request.version() != VERSION || request.category() == null || limit == null
+        if (request.category() == null || limit == null
             || limit < 0 || limit > OBSERVATIONS_MAX || request.source() == null) {
             throw new IOException("invalid extraction parameters");
         }

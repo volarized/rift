@@ -1217,7 +1217,7 @@ mod tests {
     {
         let outgoing: EdgeSearchPage = serde_json::from_value(json!({
             "groups":[{"seed":SYMBOL,"complete":true,"edges":[
-                {"id":"a".repeat(64),"edge":{"from":SYMBOL,"to":NEIGHBOR,
+                {"id":"a".repeat(8),"edge":{"from":SYMBOL,"to":NEIGHBOR,
                     "kind":"calls","kinds":["calls"],"derivation":"resolution"}}
             ]}],
             "analyzer_revision":"analyzer-v1",

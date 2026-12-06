@@ -2489,7 +2489,7 @@ mod tests {
 
     /// A search index whose vectors database is still in its first open at the deadline
     /// fails `close_search` as a SQLite worker shutdown, and records the failure as a
-    /// `database.close` warning. The test holds the migration lock the open waits on, so
+    /// `database.close` warning. The test holds the open lock the open waits on, so
     /// the open stays in flight past the deadline on every run.
     #[tokio::test]
     async fn a_search_close_that_outlasts_the_vectors_first_open_fails_and_records_it()
@@ -2510,18 +2510,18 @@ mod tests {
             DatabaseName::Vectors,
             None,
         ));
-        let migration_lock = std::fs::OpenOptions::new()
+        let open_lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(DatabaseName::Vectors.migration_lock_path(&state_directory))?;
-        migration_lock.try_lock()?;
+            .open(DatabaseName::Vectors.open_lock_path(&state_directory))?;
+        open_lock.try_lock()?;
         let mut opening = Box::pin(vectors.resolve(pool));
         let first_poll =
             std::future::Future::poll(opening.as_mut(), &mut Context::from_waker(Waker::noop()));
         assert!(
             first_poll.is_pending(),
-            "the held migration lock keeps the open waiting"
+            "the held open lock keeps the open waiting"
         );
         let limits = rift_search::SearchIndexLimits::default();
         let search = rift_search::SearchIndex::attached(database, Arc::clone(&vectors), limits)?;
@@ -2547,7 +2547,7 @@ mod tests {
         assert_eq!(failed.level(), "warn");
         assert_eq!(failed.operation(), "database.close");
         drop(opening);
-        drop(migration_lock);
+        drop(open_lock);
         Ok(())
     }
 

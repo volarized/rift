@@ -218,6 +218,14 @@ mod tests {
         );
         assert_eq!(projected[1].target_revision, second.target_revision);
         assert!(projected[1].target_facet.is_none());
+        let id = |edge| {
+            crate::edge_read::EdgeRecordId::derive(
+                crate::edge_read::EdgeRecordIdentity::edge(edge),
+                "analyzer",
+                "corpus",
+            )
+        };
+        assert_ne!(id(&projected[0]), id(&projected[1]));
         assert!(
             projected
                 .iter()

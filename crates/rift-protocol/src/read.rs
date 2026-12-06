@@ -238,17 +238,13 @@ pub struct ExtensionKey(
     pub  String,
 );
 
-/// Versioned extension value. data is validated against the schema advertised for its key
-/// and version.
+/// Extension value shaped by the schema advertised for its key.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionValue {
-    /// Which version of the key's advertised schema shaped `data`. A consumer skips a value
-    /// whose version it does not implement.
-    #[schemars(range(min = 1_u64))]
-    pub version: u64,
-    /// The value itself, shaped by whatever that key and version advertise. Rift carries it
+    /// The value itself, shaped by whatever that key advertises. Rift carries it
     /// and never interprets it.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub data: serde_json::Value,
 }
 
@@ -3182,6 +3178,16 @@ mod tests {
     use schemars::schema_for;
     use serde_json::json;
     use strum::VariantArray;
+
+    #[test]
+    fn extension_data_is_required_and_carried_by_its_key() {
+        let value = serde_json::from_value::<super::ExtensionValue>(serde_json::json!({
+            "data": {"precision": "compiler"}
+        }))
+        .expect("extension data");
+        assert_eq!(value.data, serde_json::json!({"precision": "compiler"}));
+        assert!(serde_json::from_value::<super::ExtensionValue>(serde_json::json!({})).is_err());
+    }
 
     /// A project file is a source unit of the `project` resolver: its path round-trips through
     /// the source unit codec, and a path no project file can have refuses.

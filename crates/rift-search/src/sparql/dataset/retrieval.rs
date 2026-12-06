@@ -15,11 +15,7 @@ impl GraphDatasetBuilder {
     ///
     /// # Errors
     /// Refuses an edge that exceeds the dataset bounds or fails its RDF projection.
-    pub fn insert_edge(
-        &mut self,
-        edge: &rift_protocol::read::Edge,
-        _record: Option<&rift_protocol::edge_read::EdgeRecordId>,
-    ) -> Result<(), RiftError> {
+    pub fn insert_edge(&mut self, edge: &rift_protocol::read::Edge) -> Result<(), RiftError> {
         let identity = serde_json::to_string(&(&edge.from, &edge.kind, &edge.to, &edge.occurrence))
             .map_err(|_| projection_failure())?;
         let id = content_blank_node(&["edge", &identity]);

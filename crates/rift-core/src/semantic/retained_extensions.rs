@@ -116,7 +116,6 @@ mod tests {
         let mut extensions = Extensions(std::collections::BTreeMap::from([(
             ExtensionKey("org.rift.history".to_owned()),
             ExtensionValue {
-                version: 1,
                 data: serde_json::json!({"commit": "abc123"}),
             },
         )]));

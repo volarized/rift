@@ -56,5 +56,3 @@ pub enum Error {
 
 #[cfg(feature = "runtime")]
 const MESSAGE_BYTES_MAX: usize = 8 << 20;
-#[cfg(feature = "runtime")]
-const CONTRACT_VERSION: u32 = 1;
