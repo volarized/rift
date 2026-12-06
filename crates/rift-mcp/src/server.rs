@@ -2575,8 +2575,9 @@ impl RiftMcp {
         Box::pin(self.read_flows(params)).await
     }
 
-    /// Performs search across the index using a query language. `language` names the query
-    /// language and defaults to `sparql`.
+    /// The search tool allows you to query the codebase and find relevant symbols, facets, edges
+    /// and flows between them. Search supports queries in SPARQL language, and follows the
+    /// [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) specification.
     ///
     /// A query over the captured inventory answers from partly covered facts. A query whose
     /// answer needs every fact answers `unavailable` with `insufficient_coverage` when the

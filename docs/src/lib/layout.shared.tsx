@@ -1,9 +1,15 @@
+import { buttonVariants } from "fumadocs-ui/components/ui/button";
 import type { BaseLayoutProps } from "fumadocs-ui/layouts/shared";
 
-import { ThemeTogglerButton } from "@/components/animate-ui/components/buttons/theme-toggler";
+import {
+  ThemeTogglerButton,
+  type ThemeTogglerButtonProps,
+} from "@/components/animate-ui/components/buttons/theme-toggler";
 import { Logo } from "@/components/logo";
+import { cn } from "@/lib/utils";
 
 type LinkItems = NonNullable<BaseLayoutProps["links"]>;
+type ThemeSwitch = NonNullable<BaseLayoutProps["themeSwitch"]>;
 
 const globalLink: LinkItems[number] = { text: "Global", url: "/global", active: "nested-url" };
 
@@ -16,6 +22,35 @@ const globalLink: LinkItems[number] = { text: "Global", url: "/global", active: 
  * stays.
  */
 export const docsLinks: LinkItems = [globalLink];
+
+/**
+ * Replaces fumadocs' built-in switch with the animate-ui one, which wipes the new theme across
+ * the page via a View Transition. Fumadocs renders a custom component as given and passes it no
+ * class of its own, so each placement styles it here.
+ */
+function themeSwitch(props: ThemeTogglerButtonProps): ThemeSwitch {
+  return {
+    component: (
+      <ThemeTogglerButton direction="ltr" modes={["light", "dark", "system"]} {...props} />
+    ),
+  };
+}
+
+/**
+ * Theme switch of the docs layout.
+ *
+ * The sidebar sets it beside the GitHub link, which fumadocs draws as a ghost `icon-sm` button,
+ * padded to `p-2` in the mobile drawer. The toggle takes the same fumadocs classes, the same
+ * drawer padding, and an 18px icon to match, so both share one size, hover and focus ring.
+ */
+export const docsThemeSwitch = themeSwitch({
+  variant: null,
+  size: null,
+  className: cn(
+    buttonVariants({ variant: "ghost", size: "icon-sm" }),
+    "in-[#nd-sidebar-mobile]:p-2 [&_svg:not([class*='size-'])]:size-4.5",
+  ),
+});
 
 /**
  * Shared layout configuration.
@@ -37,19 +72,11 @@ export function baseOptions(): BaseLayoutProps {
       ),
       transparentMode: "top",
     },
-    // Replaces fumadocs' built-in switch with the animate-ui one, which wipes
-    // the new theme across the page via a View Transition.
-    themeSwitch: {
-      component: (
-        <ThemeTogglerButton
-          variant="outline"
-          size="sm"
-          direction="ltr"
-          modes={["light", "dark", "system"]}
-          className="text-muted-foreground"
-        />
-      ),
-    },
+    themeSwitch: themeSwitch({
+      variant: "outline",
+      size: "sm",
+      className: "text-muted-foreground",
+    }),
     links: [
       // A shortcut into the docs section: Docs alone carries the active state there.
       { text: "Install", url: "/docs/installation", active: "none" },

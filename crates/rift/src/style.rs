@@ -73,6 +73,7 @@ pub(crate) struct OutputStyle {
 
 impl OutputStyle {
     /// A style with no color, emoji glyphs, and no redraws, as a pipe reads it.
+    #[cfg(test)]
     pub(crate) const fn plain() -> Self {
         Self {
             color: false,
@@ -203,6 +204,7 @@ pub(crate) enum Glyph {
 
 impl Glyph {
     /// Every glyph, in the order of the vocabulary.
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 14] = [
         Self::Wait,
         Self::Info,
@@ -260,26 +262,6 @@ impl Glyph {
         }
     }
 
-    /// What a line starting with this glyph reports.
-    pub(crate) const fn meaning(self) -> &'static str {
-        match self {
-            Self::Wait => "waiting on work in progress",
-            Self::Info => "read-only inspection",
-            Self::Data => "index or archive content being built or unpacked",
-            Self::Get => "bytes arriving over the network",
-            Self::Check => "verification",
-            Self::Write => "a file was created or rewritten",
-            Self::Clean => "something was removed or folded away",
-            Self::Start => "a process was started and now runs",
-            Self::Stop => "a process was stopped",
-            Self::Idle => "nothing to do, nothing running",
-            Self::Ok => "the command reached the state it was asked for",
-            Self::Warn => "warning: the command continues",
-            Self::Error => "the command failed",
-            Self::Hint => "a next step the operator can run",
-        }
-    }
-
     /// The role text after this glyph takes when a span names none.
     const fn text_role(self) -> Option<Role> {
         match self {
@@ -326,6 +308,7 @@ pub(crate) enum Role {
 
 impl Role {
     /// Every role, in the order of the vocabulary.
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 6] = [
         Self::Success,
         Self::Failure,
@@ -345,22 +328,6 @@ impl Role {
             Self::Value => "value",
             Self::Command => "command",
             Self::Muted => "muted",
-        }
-    }
-
-    /// What spans in this role mark.
-    pub(crate) const fn meaning(self) -> &'static str {
-        match self {
-            Self::Success => "the text after the ok glyph",
-            Self::Failure => "the error code of a failure",
-            Self::Warning => "the text after the warn glyph",
-            Self::Value => {
-                "the one or two values a line reports: address, pid, path, count, version"
-            }
-            Self::Command => "a command the operator can copy",
-            Self::Muted => {
-                "causes, table headers, units, elapsed time, and hint text around a command"
-            }
         }
     }
 
@@ -717,7 +684,7 @@ impl Table {
 /// The prefix of a stage line written where spinners cannot run, so a log of the run reads
 /// in order: `[rift][12:04:31] `.
 pub(crate) fn log_prefix() -> String {
-    let now = jiff::Zoned::now();
+    let now = jiff::ZonedDateTime::now();
     format!("[rift][{}] ", now.strftime("%H:%M:%S"))
 }
 

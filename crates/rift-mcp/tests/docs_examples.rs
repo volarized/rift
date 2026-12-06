@@ -90,8 +90,12 @@ const QUERIES: &[(&str, &str)] = &[
         "SELECT ?symbol ?name { ?symbol a :Symbol; :name ?name } ORDER BY ?name ?symbol LIMIT 5",
     ),
     (
-        "empty-search",
-        "SELECT ?symbol { ?symbol a :Symbol; :name \"load_configs\" }",
+        "name-prefix",
+        r#"SELECT ?symbol ?name {
+  ?symbol a :Symbol; :name ?name .
+  FILTER(STRSTARTS(?name, "load"))
+}
+ORDER BY ?name"#,
     ),
     (
         "symbol-name",
@@ -286,15 +290,12 @@ fn check_search_examples(examples: &Map<String, Value>) -> TestResult<()> {
         assert_eq!(revision_cell, format!("\"{}\"", &revision[..8]), "{row}");
     }
 
-    let empty = &examples["empty-search"];
-    assert!(
-        workspace_client::query::rows(&empty["json"])?.is_empty(),
-        "{empty}"
-    );
-    assert_eq!(
-        empty["text"],
-        "No results were found. Please check the query examples to build it correctly.\n"
-    );
+    let prefixed = &examples["name-prefix"];
+    let names = workspace_client::query::rows(&prefixed["json"])?
+        .iter()
+        .map(|row| workspace_client::query::literal(row, "name"))
+        .collect::<TestResult<Vec<_>>>()?;
+    assert_eq!(names, ["load_config", "load_default_config"], "{prefixed}");
     Ok(())
 }
 

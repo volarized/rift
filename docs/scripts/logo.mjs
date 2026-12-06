@@ -24,8 +24,13 @@ const STITCHES = Number(process.argv[2] ?? 68);
 const SIDE = 576;
 const MARGIN = 40;
 
-/** Ink, and the plate it is printed on. Set BACKGROUND to null for none. */
-const INK = "#C9C9C4";
+/**
+ * Ink, and the plate it is printed on: crimson strings on a dark plate. The
+ * ink is the dark theme's --primary-text (src/app/global.css), because
+ * --primary (#BD2418) fades into the plate at 16px. The plate keeps the icon
+ * the same on light and dark browser chrome. Set BACKGROUND to null for none.
+ */
+const INK = "#F04F38";
 const BACKGROUND = "#09090B";
 const OPACITY = 1;
 
@@ -35,7 +40,12 @@ const OPACITY = 1;
  * to the gap between neighbouring strings instead.
  */
 const WEIGHT_RATIO = 4 / (SIDE / 24);
-const EDGE_RATIO = 2;
+
+/**
+ * At 16px the mesh blurs into a tint, and the outline is what is left to read
+ * as a triangle, so it carries far more weight than the strings.
+ */
+const EDGE_RATIO = 8;
 
 if (!Number.isInteger(STITCHES) || STITCHES < 2) {
   throw new Error(`STITCHES must be an integer >= 2, got ${process.argv[2]}`);
@@ -44,13 +54,18 @@ if (!Number.isInteger(STITCHES) || STITCHES < 2) {
 const round = (n) => Number(n.toFixed(3));
 
 const HEIGHT = (SIDE * Math.sqrt(3)) / 2;
-const A = { x: MARGIN, y: MARGIN };
+
+/**
+ * A square canvas, so a browser scales the plate to the whole favicon box
+ * instead of letterboxing it. The mark sits centred in it.
+ */
+const WIDTH = SIDE + MARGIN * 2;
+const VIEW_H = WIDTH;
+const TOP = (VIEW_H - HEIGHT) / 2;
+
+const A = { x: MARGIN, y: TOP };
 const B = { x: A.x + SIDE, y: A.y };
 const C = { x: A.x + SIDE / 2, y: A.y + HEIGHT };
-
-/** The mark's own bounds, padded equally on every side. */
-const WIDTH = SIDE + MARGIN * 2;
-const VIEW_H = Math.ceil(HEIGHT + MARGIN * 2);
 
 const lerp = (p, q, t) => ({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t });
 

@@ -502,16 +502,14 @@ impl HttpServer {
     /// authorized `POST /api/stop`, or the idle timeout cancels this server's
     /// token - or after the serve loop ended on its own I/O failure, which
     /// cancels nothing. The deadline is derived there, so the span the server
-    /// spent listening never spends it. The serving task's drain of the
-    /// requests still in flight, the engines' shutdown, and the index
-    /// supervisor's join all run under that one deadline: each stage takes
-    /// only what the one before it left, and a stage that outlasts it is not
-    /// waited on. The drain takes its share of the same budget because the
-    /// process leaves either way; reported unfinished, it tells the caller
-    /// that requests were still running when the budget ran out and that
-    /// those callers get no answer, while the election releases and the
-    /// process exits on time. The returned deadline is that same instant, so
-    /// the caller's later stop stages share it.
+    /// spent listening never spends it. The stop waits on no client: it
+    /// cancels the serve loop, which closes the listener and tells every open
+    /// connection to close, and a connection a client still holds ends with
+    /// the process. The engines' shutdown and the index supervisor's join run
+    /// under that one deadline: each stage takes only what the one before it
+    /// left, and a stage that outlasts it is not waited on. The returned
+    /// deadline is that same instant, so the caller's later stop stages share
+    /// it.
     ///
     /// The retired supervisor's published index is released on the blocking
     /// pool after shutdown. Its data can take longer to free than serving took
@@ -523,8 +521,9 @@ impl HttpServer {
     ///
     /// # Errors
     ///
-    /// The second tuple element carries [`RiftError`] when the drain outlasted
-    /// the deadline, or a serving task or the supervisor failed.
+    /// The second tuple element carries [`RiftError`] when the serve loop ended
+    /// on its own failure before the stop, or a serving task or the supervisor
+    /// failed.
     ///
     /// # Cancel safety
     ///
@@ -576,8 +575,7 @@ impl HttpServer {
         // cancelled the token yet; cancelling here unblocks the idle watch
         // on every path.
         self.stop.cancel();
-        let serve_result =
-            stopped_serving(ended_before_the_stop, &mut serving, stages_deadline).await;
+        let serve_result = stopped_serving(ended_before_the_stop, serving, stages_deadline).await;
         let idle_outcome = stop_stage("idle watch task", stages_deadline, async {
             self.idle_watch.await.map_err(|error| {
                 errors::mcp::http_serve_failed()
@@ -661,23 +659,24 @@ impl HttpServer {
 }
 
 /// The serving stage of a stop: the serve loop's own outcome when it ended before the
-/// stop, or the drain of the requests still in flight, by `deadline`.
+/// stop, or else the serve loop cancelled at once.
+///
+/// The cancel waits on no connected client, so no client can fail or hold the stop. The
+/// listener closes with the loop, every open connection is told to close, and a
+/// connection a client still holds ends with the process.
 async fn stopped_serving(
     ended_before_the_stop: Option<Result<Result<(), std::io::Error>, tokio::task::JoinError>>,
-    serving: &mut JoinHandle<Result<(), std::io::Error>>,
+    serving: JoinHandle<Result<(), std::io::Error>>,
     deadline: Instant,
 ) -> Result<(), RiftError> {
-    if let Some(outcome) = ended_before_the_stop {
-        return stop_stage("http serve loop", deadline, async {
+    stop_stage("http serve loop", deadline, async {
+        if let Some(outcome) = ended_before_the_stop {
             classify_serve_outcome(outcome)
-        })
-        .await;
-    }
-    stop_stage(
-        "http serve drain",
-        deadline,
-        drained_serve_outcome(serving, deadline),
-    )
+        } else {
+            serving.abort();
+            Ok(())
+        }
+    })
     .await
 }
 
@@ -719,27 +718,6 @@ fn classify_serve_outcome(
         Err(error) => errors::mcp::http_serve_failed()
             .operation("http serve task")
             .source(error)
-            .fail(),
-    }
-}
-
-/// Joins the serving task by `deadline`, the stop's shared deadline.
-///
-/// The drain runs the requests still in flight when the stop began, so it
-/// takes only what `deadline` leaves it: the process exits whether or not
-/// those requests finished, and every later stage of the stop - the engines,
-/// the index supervisor, the log drain, and the election's release - waits
-/// behind this one. A drain that outlasts the deadline is reported unfinished
-/// and left to the process's own exit.
-async fn drained_serve_outcome(
-    serving: &mut JoinHandle<Result<(), std::io::Error>>,
-    deadline: Instant,
-) -> Result<(), RiftError> {
-    match tokio::time::timeout_at(deadline, serving).await {
-        Ok(joined) => classify_serve_outcome(joined),
-        Err(elapsed) => errors::mcp::http_serve_failed()
-            .operation("http serve drain")
-            .source(elapsed)
             .fail(),
     }
 }
@@ -1330,6 +1308,7 @@ pub(crate) async fn watch_idle(
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use axum::http::{StatusCode, header};
@@ -1870,14 +1849,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_serving_drain_that_never_ends_still_returns_by_the_deadline() {
+    async fn a_serve_loop_a_client_holds_is_cancelled_without_failing_the_stop() {
         /// The budget every stage of the stop shares.
         const STOP_BUDGET: Duration = Duration::from_secs(8);
+
+        /// Records that the serve loop holding it was dropped.
+        struct Held(Arc<AtomicBool>);
+
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
 
         let directory = tempfile::tempdir().expect("the fixture root must be created");
         let (validation, _invalidations) =
             IndexValidation::new(WorkspaceIndexLimits::default().files_max());
         let stop = CancellationToken::new();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let held = Held(Arc::clone(&cancelled));
         let server = HttpServer {
             port: SERVER_PORT_MIN,
             token: mint_token().expect("token must mint"),
@@ -1887,9 +1877,11 @@ mod tests {
             },
             server_configuration: ServerConfiguration::default(),
             stop: stop.clone(),
-            // A request the stop never finishes draining: axum's graceful
-            // shutdown holds the serving task until it completes.
-            serving: tokio::spawn(std::future::pending::<Result<(), std::io::Error>>()),
+            // A serve loop a connected client never lets finish.
+            serving: tokio::spawn(async move {
+                let _held = held;
+                std::future::pending::<Result<(), std::io::Error>>().await
+            }),
             idle_watch: tokio::spawn(std::future::ready(())),
             repository_idle_watch: None,
             supervisor: Some(IndexSupervisor { validation }),
@@ -1906,20 +1898,18 @@ mod tests {
         let started = Instant::now();
         stop.cancel();
         let (deadline, stopped) = server.stopped(STOP_BUDGET).await;
-        assert_eq!(
-            deadline,
-            started + STOP_BUDGET,
-            "the stop's deadline starts where the stop began: started={started:?}, \
-             budget={STOP_BUDGET:?}, deadline={deadline:?}"
+        assert_eq!(deadline, started + STOP_BUDGET);
+        assert!(
+            Instant::now() < deadline,
+            "the stop must not wait on the client: now={:?}, deadline={deadline:?}",
+            Instant::now()
         );
-        assert_eq!(
-            Instant::now(),
-            deadline,
-            "an unfinished drain must give up exactly at the deadline"
+        stopped.expect("a client holding the serve loop must not fail the stop");
+        tokio::task::yield_now().await;
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "the stop cancels the serve loop"
         );
-        let error = stopped.expect_err("a drain that never ends must report the stop unfinished");
-        let rendered = error.to_string();
-        assert!(rendered.contains("http serve drain"), "{rendered}");
     }
 
     #[test]

@@ -347,4 +347,22 @@ mod tests {
             Some(std::io::ErrorKind::NotFound)
         );
     }
+
+    /// The MCP tool reference shows each tool's example requests and responses and no
+    /// argument or result schema tables (#1523).
+    #[test]
+    fn mcp_tool_reference_renders_examples_without_schema_tables() {
+        let component =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/src/components/mcp-tool.tsx");
+        let source = std::fs::read_to_string(component).expect("the MCP tool component");
+        assert!(source.contains("<PayloadTree"), "the examples render");
+        for table in [
+            "SchemaProperties",
+            "Result properties",
+            "\"Arguments\"",
+            "<table",
+        ] {
+            assert!(!source.contains(table), "mcp-tool.tsx renders {table}");
+        }
+    }
 }

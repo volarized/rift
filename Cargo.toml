@@ -66,12 +66,12 @@ getrandom = { version = "0.4.3", features = ["std"] }
 get-size2 = "=0.11.1"
 flate2 = "1.1.9"
 fs4 = "1.1.0"
-gix = { version = "0.90.0", default-features = false, features = ["revision", "sha1", "status"] }
+gix = { version = "0.91.0", default-features = false, features = ["revision", "sha1", "status"] }
 globset = { version = "0.4.20", default-features = false }
 http = "1.4"
 ignore = { version = "0.4.23", default-features = false }
 indicatif = { version = "0.18.6", default-features = false, features = ["unicode-width"] }
-jiff = { version = "0.2.35", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 lsp-types = "0.97.0"
 mimalloc = { version = "=0.1.52", features = ["v2", "override"] }
 nix = { version = "0.32.0", features = ["signal"] }

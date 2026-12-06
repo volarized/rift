@@ -34,9 +34,15 @@ const SUPERSAMPLE = 2;
 const TITLE = "rift";
 const TAGLINE = ["Codebase Intelligence Layer", "For agents and humans"];
 
-/** The four values of the design system. */
+/** The card's ground and type. */
 const VOID = "#08080A";
 const INK = "#C9C9C4";
+
+/**
+ * The mark's strings: the dark theme's --primary-text, the same crimson as the
+ * favicon's strings (scripts/logo.mjs).
+ */
+const MARK_INK = "#F04F38";
 
 /** Strings per side of the mark, matching the <Logo> default. */
 const STITCHES = 26;
@@ -107,7 +113,7 @@ function mark({ stitches = STITCHES, strokeWidth = 0.25, stringOpacity = 0.62 } 
     `<svg xmlns="http://www.w3.org/2000/svg" ` +
     `viewBox="${-PAD} ${-PAD} ${VIEW_W + PAD * 2} ${round(viewH + PAD * 2)}" ` +
     `role="img" aria-label="rift">` +
-    `<g fill="none" stroke="${INK}" stroke-linecap="round">${lines.join("")}</g>` +
+    `<g fill="none" stroke="${MARK_INK}" stroke-linecap="round">${lines.join("")}</g>` +
     `</svg>`
   );
 }

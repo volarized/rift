@@ -7,3 +7,12 @@ repos:
         language: system
         pass_filenames: false
         always_run: true
+      # RustSec advisories, bans, licenses and sources. Scoped to commits that change the
+      # dependency graph or its policy, so other commits stay fast and offline; CI runs the
+      # same recipe on every pull request.
+      - id: rust-audit
+        name: Rust dependency audit
+        entry: just audit
+        language: system
+        pass_filenames: false
+        files: (^|/)(Cargo\.(toml|lock)|deny\.toml)$

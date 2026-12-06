@@ -1,20 +1,9 @@
-//! The CLI reference: the command tree's checks, and the ignored capture `cargo xtask
-//! cli-reference` runs to write `docs/public/cli.json` and `docs/public/cli.schema.json`.
-//!
-//! The capture runs each declared example in a fresh copy of the docs fixture with `CI=1`,
-//! so only finished stage lines exist, and fixes what varies between runs: the workspace
-//! path becomes `example-project`, pids `51234`, loopback ports `41873`, elapsed times
-//! `0.0s`, and stage timestamps `12:04:31`. Running it twice yields the
-//! same bytes, which `check` mode proves.
+//! The CLI reference: the command tree's checks, and the ignored test `cargo xtask
+//! cli-reference` runs to write or check `docs/public/cli.json` and
+//! `docs/public/cli.schema.json`.
 
 use std::collections::BTreeSet;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-
-use rift::reference::{
-    CliExample, CliExampleSource, CliReference, EXAMPLES, ExampleDeclaration, FixtureState,
-};
+use std::path::PathBuf;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -99,6 +88,33 @@ fn every_command_and_argument_appears_once() {
 }
 
 #[test]
+fn the_reference_lists_commands_arguments_and_descriptions_only() -> TestResult {
+    let document = serde_json::to_value(rift::reference::reference())?;
+    for member in ["glyphs", "roles", "exit_codes"] {
+        assert!(
+            document.get(member).is_none(),
+            "the reference holds `{member}`"
+        );
+    }
+    for command in document["commands"].as_array().ok_or("a command list")? {
+        for member in ["errors", "examples"] {
+            assert!(
+                command.get(member).is_none(),
+                "`rift {}` holds `{member}`",
+                command["path"]
+            );
+        }
+    }
+    let page = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/content/docs/cli.mdx"),
+    )?;
+    for component in ["<CliGlyphs", "<CliExitCodes"] {
+        assert!(!page.contains(component), "cli.mdx renders {component}");
+    }
+    Ok(())
+}
+
+#[test]
 fn the_reference_validates_against_its_schema() -> TestResult {
     let schema = serde_json::to_value(rift::reference::schema())?;
     let document = serde_json::to_value(rift::reference::reference())?;
@@ -109,52 +125,6 @@ fn the_reference_validates_against_its_schema() -> TestResult {
         .collect();
     assert!(errors.is_empty(), "{errors:?}");
     Ok(())
-}
-
-#[test]
-fn every_visible_leaf_has_a_declared_or_rendered_example() -> TestResult {
-    let reference = rift::reference::reference();
-    let rendered = rift::reference::rendered_examples()?;
-    for command in &reference.commands {
-        let leaf = !command.group && !command.path.is_empty() && !command.hidden;
-        let declared = EXAMPLES.iter().any(|example| {
-            example
-                .path
-                .iter()
-                .copied()
-                .eq(command.path.iter().map(String::as_str))
-        });
-        let rendered = rendered.iter().any(|(path, _)| path == &command.path);
-        assert!(
-            !leaf || declared || rendered,
-            "`rift {}` has no example",
-            command.path.join(" ")
-        );
-    }
-    let mut ids: Vec<(String, &str)> = EXAMPLES
-        .iter()
-        .map(|example| (example.path.join(" "), example.id))
-        .collect();
-    ids.sort_unstable();
-    let count = ids.len();
-    ids.dedup();
-    assert_eq!(ids.len(), count, "example ids are unique within a command");
-    Ok(())
-}
-
-#[test]
-fn rendered_examples_match_their_outcome_schemas() -> TestResult {
-    let mut reference = rift::reference::reference();
-    for (path, example) in rift::reference::rendered_examples()? {
-        reference
-            .commands
-            .iter_mut()
-            .find(|command| command.path == path)
-            .ok_or_else(|| format!("a rendered example names no command: {path:?}"))?
-            .examples
-            .push(example);
-    }
-    validate_examples(&reference)
 }
 
 #[test]
@@ -198,442 +168,13 @@ fn public_leaves_carry_an_outcome_schema_except_mcp_and_steer() {
     }
 }
 
-/// The docs fixture's files, the workspace the MCP examples use too.
-const FIXTURE: &[(&str, &str)] = &[
-    (
-        "Cargo.toml",
-        include_str!("../../rift-mcp/tests/fixtures/docs-example/Cargo.toml"),
-    ),
-    (
-        "README.md",
-        include_str!("../../rift-mcp/tests/fixtures/docs-example/README.md"),
-    ),
-    (
-        "rift.toml",
-        include_str!("../../rift-mcp/tests/fixtures/docs-example/rift.toml"),
-    ),
-    (
-        "src/config.rs",
-        include_str!("../../rift-mcp/tests/fixtures/docs-example/src/config.rs"),
-    ),
-    (
-        "src/error.rs",
-        include_str!("../../rift-mcp/tests/fixtures/docs-example/src/error.rs"),
-    ),
-    (
-        "src/lib.rs",
-        include_str!("../../rift-mcp/tests/fixtures/docs-example/src/lib.rs"),
-    ),
-    (
-        "src/main.rs",
-        include_str!("../../rift-mcp/tests/fixtures/docs-example/src/main.rs"),
-    ),
-];
-
-/// Variables a Git hook exports that would point fixture commands at the checkout
-/// running the hook.
-const GIT_VARIABLES: [&str; 6] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_PREFIX",
-];
-
-/// A proxy address nothing listens on, so `rift update` fails fast with no network.
-const DEAD_PROXY: &str = "http://127.0.0.1:9";
-/// The pid every captured line names.
-const PID: &str = "51234";
-/// The loopback port every captured line names.
-const PORT: &str = "41873";
-
-/// One fresh copy of the docs fixture, committed twice, with its own home folder.
-struct Workspace {
-    _directory: tempfile::TempDir,
-    root: PathBuf,
-    home: tempfile::TempDir,
-    /// The pid and port of the server a pass left serving, read from its lock document.
-    served: std::cell::Cell<Option<(u32, u16)>>,
-}
-
-impl Workspace {
-    fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path().join("example-project");
-        for (path, content) in FIXTURE {
-            let file = root.join(path);
-            std::fs::create_dir_all(file.parent().ok_or("fixture file has a parent")?)?;
-            std::fs::write(file, content)?;
-        }
-        let root = root.canonicalize()?;
-        git(&root, &["init", "-q", "-b", "main"], None)?;
-        let config = root.join("src/config.rs");
-        let source = std::fs::read_to_string(&config)?;
-        std::fs::write(
-            &config,
-            source.replace("Loads the workspace", "Reads the workspace"),
-        )?;
-        git(&root, &["add", "."], None)?;
-        git(
-            &root,
-            &["commit", "-qm", "Add workspace configuration reader"],
-            Some("2024-01-01T00:00:00Z"),
-        )?;
-        std::fs::write(&config, source)?;
-        git(&root, &["add", "."], None)?;
-        git(
-            &root,
-            &["commit", "-qm", "Document configuration loading"],
-            Some("2024-01-02T00:00:00Z"),
-        )?;
-        Ok(Self {
-            _directory: directory,
-            root,
-            home: tempfile::tempdir()?,
-            served: std::cell::Cell::new(None),
-        })
-    }
-
-    /// `rift` in this workspace, with the capture's environment.
-    fn rift(&self, arguments: &[&str]) -> Command {
-        let binary =
-            std::env::var_os("CARGO_BIN_EXE_rift").expect("test runner provides rift binary");
-        let mut command = Command::new(binary);
-        for variable in GIT_VARIABLES {
-            command.env_remove(variable);
-        }
-        command
-            .args(arguments)
-            .current_dir(&self.root)
-            .env("HOME", self.home.path())
-            .env("USERPROFILE", self.home.path())
-            .env("CI", "1")
-            .env("LANG", "C.UTF-8")
-            .env("RUST_LOG", "warn")
-            .env("HTTP_PROXY", DEAD_PROXY)
-            .env("HTTPS_PROXY", DEAD_PROXY)
-            .env_remove("NO_PROXY")
-            .env_remove("no_proxy")
-            .env_remove("NO_COLOR")
-            .env_remove("CLICOLOR_FORCE")
-            .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT");
-        // Recommendations read installed executables; a fixed search path fixes them.
-        if arguments.starts_with(&["config", "recommend"]) {
-            command.env("PATH", "/usr/bin:/bin");
-        }
-        command
-    }
-
-    /// Brings the workspace to `state`.
-    fn prepare(&self, state: FixtureState) -> TestResult {
-        match state {
-            FixtureState::NoIndex => Ok(()),
-            FixtureState::Indexed => succeed(&mut self.rift(&["index", "sync", "--initial"])),
-            FixtureState::ServerRunning => {
-                succeed(&mut self.rift(&["server", "start"]))?;
-                for _ in 0..600 {
-                    let status = self.rift(&["server", "status", "--json"]).output()?;
-                    let document: serde_json::Value = serde_json::from_slice(&status.stdout)?;
-                    if document["outcome"] == "serving" {
-                        return Ok(());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                Err("the fixture server never served".into())
-            }
-        }
-    }
-
-    /// Runs one pass of `example` and stops any server it left behind.
-    fn pass(
-        &self,
-        example: &ExampleDeclaration,
-        extra: &[&str],
-    ) -> Result<std::process::Output, Box<dyn std::error::Error>> {
-        let arguments: Vec<&str> = example
-            .arguments
-            .iter()
-            .copied()
-            .chain(extra.iter().copied())
-            .collect();
-        let mut command = self.rift(&arguments);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(example.stdin.unwrap_or_default().as_bytes())?;
-        }
-        let output = child.wait_with_output()?;
-        let lock = self.root.join(".rift").join("server.json");
-        if let Ok(document) = std::fs::read(&lock)
-            && let Ok(document) = serde_json::from_slice::<serde_json::Value>(&document)
-            && let (Some(pid), Some(port)) = (document["pid"].as_u64(), document["port"].as_u64())
-        {
-            self.served.set(Some((
-                u32::try_from(pid).unwrap_or_default(),
-                u16::try_from(port).unwrap_or_default(),
-            )));
-        }
-        let _ = self.rift(&["server", "stop"]).output();
-        Ok(output)
-    }
-
-    /// `text` with this workspace's paths, pids, ports, times, and timestamps fixed.
-    fn normalized(&self, text: &str) -> String {
-        let root = self.root.display().to_string();
-        let mut text = realigned(text, &root).replace(&root, "example-project");
-        if let Ok(home) = self.home.path().canonicalize() {
-            text = text.replace(&home.display().to_string(), "/home/dev");
-        }
-        text = text.replace(&self.home.path().display().to_string(), "/home/dev");
-        if let Some((pid, port)) = self.served.get() {
-            for (value, replacement) in [(pid.to_string(), PID), (port.to_string(), PORT)] {
-                let pattern = regex::Regex::new(&format!(r"(^|[^0-9]){value}([^0-9]|$)"))
-                    .expect("a number pattern");
-                text = pattern
-                    .replace_all(&text, format!("${{1}}{replacement}${{2}}").as_str())
-                    .into_owned();
-            }
-        }
-        for (pattern, replacement) in [
-            (
-                r"pid ((?:\x1b\[[0-9;]*m)*)[0-9]+",
-                format!("pid ${{1}}{PID}"),
-            ),
-            (r"\+[0-9a-f]{40}(\.dirty\.[0-9]+\.[0-9]+)?", String::new()),
-            (r"127\.0\.0\.1:[0-9]+", format!("127.0.0.1:{PORT}")),
-            (r"\([0-9]+\.[0-9]s\)", "(0.0s)".to_owned()),
-            (
-                r"\[rift\]\[[0-9]{2}:[0-9]{2}:[0-9]{2}\]",
-                "[rift][12:04:31]".to_owned(),
-            ),
-        ] {
-            let pattern = regex::Regex::new(pattern).expect("a normalization pattern");
-            text = pattern
-                .replace_all(&text, replacement.as_str())
-                .into_owned();
-        }
-        text
-    }
-
-    /// `value` with its pids and ports fixed, and its strings normalized.
-    fn normalized_json(&self, value: serde_json::Value) -> serde_json::Value {
-        use serde_json::Value;
-        match value {
-            Value::Object(fields) => Value::Object(
-                fields
-                    .into_iter()
-                    .map(|(key, value)| {
-                        let value = match (key.as_str(), &value) {
-                            ("pid", Value::Number(_)) => Value::from(51_234),
-                            ("port", Value::Number(_)) => Value::from(41_873),
-                            _ => self.normalized_json(value),
-                        };
-                        (key, value)
-                    })
-                    .collect(),
-            ),
-            Value::Array(items) => Value::Array(
-                items
-                    .into_iter()
-                    .map(|item| self.normalized_json(item))
-                    .collect(),
-            ),
-            Value::String(text) => Value::String(self.normalized(&text)),
-            other => other,
-        }
-    }
-}
-
-/// `text` with the table rows that start with `root`, and the header above them, narrowed
-/// by the width `root` loses when it reads `example-project`.
-fn realigned(text: &str, root: &str) -> String {
-    let delta = root.chars().count().saturating_sub("example-project".len());
-    if delta == 0 {
-        return text.to_owned();
-    }
-    let gap = " ".repeat(delta);
-    let narrowed = |line: &str| -> String {
-        match line.find(&format!("{gap}  ")) {
-            Some(start) => format!("{}{}", &line[..start], &line[start + delta..]),
-            None => line.to_owned(),
-        }
-    };
-    let lines: Vec<&str> = text.split('\n').collect();
-    let mut output: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
-    // A row's path cell is the widest of its column; the header above the rows carries the
-    // padding.
-    for (index, line) in lines.iter().enumerate() {
-        if line.starts_with(root) && index > 0 && !lines[index - 1].starts_with(root) {
-            output[index - 1] = narrowed(lines[index - 1]);
-        }
-    }
-    output.join("\n")
-}
-
-/// One git command in `root` with a fixed identity, signing off, and an optional date.
-fn git(root: &Path, arguments: &[&str], date: Option<&str>) -> TestResult {
-    let mut command = Command::new("git");
-    for variable in GIT_VARIABLES {
-        command.env_remove(variable);
-    }
-    command.current_dir(root).args([
-        "-c",
-        "commit.gpgsign=false",
-        "-c",
-        "user.name=Rift Fixture",
-        "-c",
-        "user.email=fixture@rift.invalid",
-    ]);
-    if let Some(date) = date {
-        command
-            .env("GIT_AUTHOR_DATE", date)
-            .env("GIT_COMMITTER_DATE", date);
-    }
-    let status = command.args(arguments).status()?;
-    if !status.success() {
-        return Err(format!("git {arguments:?}: {status}").into());
-    }
-    Ok(())
-}
-
-fn succeed(command: &mut Command) -> TestResult {
-    let output = command.output()?;
-    if !output.status.success() {
-        return Err(format!("{command:?}: {output:?}").into());
-    }
-    Ok(())
-}
-
-/// Runs `example` three times, each in a fresh workspace: the terminal view with `--color
-/// always`, the piped stdout, and the `--json` document.
-fn capture(example: &ExampleDeclaration) -> Result<CliExample, Box<dyn std::error::Error>> {
-    let terminal_workspace = Workspace::new()?;
-    terminal_workspace.prepare(example.state)?;
-    let terminal = terminal_workspace.pass(example, &["--color", "always"])?;
-    let exit_code = u8::try_from(terminal.status.code().unwrap_or(-1)).unwrap_or(u8::MAX);
-    if exit_code != example.exit_code {
-        return Err(format!("{:?} exited {exit_code}: {terminal:?}", example.arguments).into());
-    }
-    let stderr = terminal_workspace.normalized(&String::from_utf8(terminal.stderr)?);
-    let stdout = terminal_workspace.normalized(&String::from_utf8(terminal.stdout)?);
-    let terminal = rift::reference::terminal(&stderr, &stdout)?;
-    drop(terminal_workspace);
-
-    let piped_workspace = Workspace::new()?;
-    piped_workspace.prepare(example.state)?;
-    let piped = piped_workspace.pass(example, &[])?;
-    let piped_stdout = piped_workspace.normalized(&String::from_utf8(piped.stdout)?);
-    drop(piped_workspace);
-
-    let json = if example.json {
-        let json_workspace = Workspace::new()?;
-        json_workspace.prepare(example.state)?;
-        let answered = json_workspace.pass(example, &["--json"])?;
-        let stream = if example.exit_code == 0 {
-            answered.stdout
-        } else {
-            answered.stderr
-        };
-        let document: serde_json::Value = serde_json::from_slice(&stream)?;
-        Some(json_workspace.normalized_json(document))
-    } else {
-        None
-    };
-    Ok(CliExample {
-        id: example.id.to_owned(),
-        title: example.title.to_owned(),
-        arguments: example
-            .arguments
-            .iter()
-            .map(|argument| (*argument).to_owned())
-            .collect(),
-        source: CliExampleSource::Process,
-        exit_code,
-        terminal,
-        piped_stdout,
-        json,
-    })
-}
-
-/// The reference with every declared example captured and every rendered one added.
-fn captured_reference() -> Result<CliReference, Box<dyn std::error::Error>> {
-    let mut reference = rift::reference::reference();
-    let mut examples: Vec<(Vec<String>, CliExample)> = Vec::new();
-    for example in EXAMPLES {
-        let path = example.path.iter().map(|part| (*part).to_owned()).collect();
-        examples.push((path, capture(example)?));
-    }
-    examples.extend(rift::reference::rendered_examples()?);
-    for (path, example) in examples {
-        let command = reference
-            .commands
-            .iter_mut()
-            .find(|command| command.path == path)
-            .ok_or_else(|| format!("an example names no command: {path:?}"))?;
-        command.examples.push(example);
-    }
-    for command in &reference.commands {
-        let leaf = !command.group && !command.path.is_empty() && !command.hidden;
-        if leaf && command.examples.is_empty() {
-            return Err(format!("`rift {}` has no example", command.path.join(" ")).into());
-        }
-    }
-    Ok(reference)
-}
-
 /// Writes or checks `docs/public/cli.json` and `docs/public/cli.schema.json`; `cargo
 /// xtask cli-reference <generate|check>` runs it with `RIFT_CLI_REFERENCE` set.
-/// Checks every example's JSON against the schema of its command's outcome, or against the
-/// error schema for an example that fails.
-fn validate_examples(reference: &rift::reference::CliReference) -> TestResult {
-    let error = jsonschema::validator_for(&serde_json::to_value(&reference.error_schema)?)?;
-    for command in &reference.commands {
-        let outcome = command
-            .outcome_schema
-            .as_ref()
-            .map(|schema| {
-                serde_json::to_value(schema).map(|schema| jsonschema::validator_for(&schema))
-            })
-            .transpose()?
-            .transpose()?;
-        for example in &command.examples {
-            let Some(document) = &example.json else {
-                continue;
-            };
-            let validator = if example.exit_code == 0 {
-                outcome.as_ref().ok_or_else(|| {
-                    format!("`rift {}` has JSON and no schema", command.path.join(" "))
-                })?
-            } else {
-                &error
-            };
-            let errors: Vec<String> = validator
-                .iter_errors(document)
-                .map(|error| error.to_string())
-                .collect();
-            if !errors.is_empty() {
-                return Err(format!(
-                    "`rift {}` example `{}` breaks its schema: {errors:?}",
-                    command.path.join(" "),
-                    example.id
-                )
-                .into());
-            }
-        }
-    }
-    Ok(())
-}
-
 #[test]
 #[ignore = "run by cargo xtask cli-reference"]
 fn capture_cli_reference() -> TestResult {
     let mode = std::env::var("RIFT_CLI_REFERENCE")?;
-    let reference = captured_reference()?;
-    validate_examples(&reference)?;
+    let reference = rift::reference::reference();
     let generated = rift::reference::document(&reference)?;
     let schema = rift::reference::document(&rift::reference::schema())?;
     assert!(
