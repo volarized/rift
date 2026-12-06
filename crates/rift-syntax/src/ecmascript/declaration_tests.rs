@@ -31,6 +31,161 @@ fn javascript(text: &str) -> SyntaxDocument {
 }
 
 #[test]
+fn test_javascript_this_assignments_in_decorators_at_top_level() {
+    assert_decorator_assignments(javascript, false);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_decorators_at_top_level() {
+    assert_decorator_assignments(typescript, false);
+}
+
+#[test]
+fn test_javascript_this_assignments_in_decorators_keep_outer_receiver() {
+    assert_decorator_assignments(javascript, true);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_decorators_keep_outer_receiver() {
+    assert_decorator_assignments(typescript, true);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_method_parameter_decorators_at_top_level() {
+    assert_parameter_decorator_assignments("run", "", false);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_static_method_parameter_decorators_at_top_level() {
+    assert_parameter_decorator_assignments("run", "static ", false);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_method_parameter_decorators_keep_outer_receiver() {
+    assert_parameter_decorator_assignments("run", "", true);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_static_method_parameter_decorators_keep_outer_receiver() {
+    assert_parameter_decorator_assignments("run", "static ", true);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_constructor_parameter_decorators_at_top_level() {
+    assert_parameter_decorator_assignments("constructor", "", false);
+}
+
+#[test]
+fn test_typescript_this_assignments_in_constructor_parameter_decorators_keep_outer_receiver() {
+    assert_parameter_decorator_assignments("constructor", "", true);
+}
+
+fn assert_parameter_decorator_assignments(method: &str, modifier: &str, nested: bool) {
+    for outer_modifier in ["", "static "] {
+        let declaration = format!(
+            "class Inner {{ {modifier}{method}(@d(this.decoratorWrite = 1) value = (this.parameterWrite = 1)) {{ this.bodyWrite = 1; }} }}"
+        );
+        let source = if nested {
+            format!("class Outer {{ {outer_modifier}run() {{ {declaration} }} }}")
+        } else {
+            declaration
+        };
+        let document = typescript(&source);
+        let writes = document
+            .symbols()
+            .iter()
+            .filter(|symbol| symbol.name == "decoratorWrite")
+            .collect::<Vec<_>>();
+        if nested {
+            assert_eq!(writes.len(), 1, "{source}: {:?}", declared(&document));
+            assert_eq!(writes[0].qualified_name, "Outer.decoratorWrite", "{source}");
+            assert_eq!(
+                writes[0].kinds.contains(&SymbolKind::Static),
+                !outer_modifier.is_empty(),
+                "{source}"
+            );
+        } else {
+            assert!(writes.is_empty(), "{source}: {:?}", declared(&document));
+        }
+        for name in ["bodyWrite", "parameterWrite"] {
+            let qualified = if nested {
+                format!("Outer.run.Inner.{name}")
+            } else {
+                format!("Inner.{name}")
+            };
+            assert_eq!(
+                symbol(&document, &qualified)
+                    .kinds
+                    .contains(&SymbolKind::Static),
+                !modifier.is_empty(),
+                "{source}: {qualified}"
+            );
+        }
+    }
+}
+
+fn assert_decorator_assignments(parse: fn(&str) -> SyntaxDocument, nested: bool) {
+    for modifier in ["", "static "] {
+        for declaration in [
+            "@d(this.decoratorWrite = 1) class Inner {}".to_owned(),
+            "const Inner = @d(this.decoratorWrite = 1) class {};".to_owned(),
+            "const Inner = class { @d(this.decoratorWrite = 1) field; };".to_owned(),
+            format!(
+                "class Inner {{ @d(this.decoratorWrite = 1) {modifier}run(value = (this.parameterWrite = 1)) {{ this.bodyWrite = 1; }} }}"
+            ),
+            format!(
+                "class Inner {{ @d(this.decoratorWrite = 1) {modifier}field = (this.bodyWrite = 1); }}"
+            ),
+            format!(
+                "class Inner {{ @d(this.decoratorWrite = 1) {modifier}get value() {{ this.bodyWrite = 1; return 0; }} }}"
+            ),
+            format!(
+                "class Inner {{ @d(this.decoratorWrite = 1) {modifier}set value(value) {{ this.bodyWrite = 1; }} }}"
+            ),
+        ] {
+            let source = if nested {
+                format!("class Outer {{ {modifier}run() {{ {declaration} }} }}")
+            } else {
+                declaration.clone()
+            };
+            let document = parse(&source);
+            let writes = document
+                .symbols()
+                .iter()
+                .filter(|symbol| symbol.name == "decoratorWrite")
+                .collect::<Vec<_>>();
+            if nested {
+                assert_eq!(writes.len(), 1, "{source}: {:?}", declared(&document));
+                assert_eq!(writes[0].qualified_name, "Outer.decoratorWrite", "{source}");
+                assert_eq!(
+                    writes[0].kinds.contains(&SymbolKind::Static),
+                    !modifier.is_empty(),
+                    "{source}"
+                );
+            } else {
+                assert!(writes.is_empty(), "{source}: {:?}", declared(&document));
+            }
+            for name in ["bodyWrite", "parameterWrite"] {
+                if declaration.contains(name) {
+                    let qualified = if nested {
+                        format!("Outer.run.Inner.{name}")
+                    } else {
+                        format!("Inner.{name}")
+                    };
+                    assert_eq!(
+                        symbol(&document, &qualified)
+                            .kinds
+                            .contains(&SymbolKind::Static),
+                        !modifier.is_empty(),
+                        "{source}: {qualified}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_javascript_this_assignments_in_computed_method_keys_at_top_level() {
     assert_computed_method_keys_at_top_level(javascript);
 }

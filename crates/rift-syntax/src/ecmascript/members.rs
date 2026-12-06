@@ -271,10 +271,26 @@ fn this_owner(
 ) -> Option<(usize, bool)> {
     let kinds = rules.kinds;
     let mut ancestor = function.visited.parent();
+    let mut decorator = false;
     // The shared walk has admitted the source depth before this lookup.
     while let Some(visited) = ancestor {
         let element = visited.syntax_element();
         let id = element.kind_id();
+        // Decorators, including parameter decorators, use the enclosing receiver.
+        if id == kinds.decorator {
+            decorator = true;
+        }
+        if id == kinds.method_definition && decorator {
+            decorator = false;
+            ancestor = visited.parent();
+            continue;
+        }
+        // Class and field decorators must not skip a method outside their class.
+        if kinds.symbol_kind(element) == Some(EcmaScriptSymbolKind::Class)
+            || id == kinds.class_expression
+        {
+            decorator = false;
+        }
         // An arrow function keeps the surrounding `this`, so the walk passes it. Computed
         // field and method names keep it too; their class receiver applies only outside the key.
         let initializer = kinds.symbol_kind(element) == Some(EcmaScriptSymbolKind::Field)
