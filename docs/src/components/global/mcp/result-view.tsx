@@ -151,7 +151,7 @@ function Body({ outcome, tool, view }: { outcome: CallOutcome; tool?: ToolInfo; 
         {message}
         {result?.structuredContent === undefined ? (
           <EmptyState>
-            {result ? "The result carries no structuredContent" : "No result arrived"}
+            {result ? "The result carries no structured content" : "No result arrived"}
           </EmptyState>
         ) : (
           <PayloadTree
