@@ -163,12 +163,23 @@ Zed also reads [project instructions](https://zed.dev/docs/ai/instructions) from
 
 <Tab value="VS Code">
 
-VS Code reads workspace [MCP servers](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)
-from `.vscode/mcp.json`:
+The Copilot agent reads workspace [MCP servers](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)
+from `.mcp.json` in the workspace root, the file `rift install claude` writes, and loads
+[skills](https://code.visualstudio.com/docs/agents/reference/agent-skills-reference) from
+`.github/skills/`. Generate both and copy the skill:
+
+```sh
+rift install claude
+mkdir -p .github/skills
+cp -R .claude/skills/rift .github/skills/
+```
+
+Add `"type": "stdio"`, the field VS Code reads to pick the transport, to the `rift` entry in
+`.mcp.json`. Rerunning `rift install claude` keeps the edited entry as written:
 
 ```json
 {
-  "servers": {
+  "mcpServers": {
     "rift": {
       "type": "stdio",
       "command": "rift",
@@ -178,23 +189,11 @@ from `.vscode/mcp.json`:
 }
 ```
 
-For every project, add the server to the user profile:
+For every project, add the same entry under `mcpServers` in `~/.copilot/mcp-config.json`, or in
+`$COPILOT_HOME/mcp-config.json` when `COPILOT_HOME` is set. **MCP: Add Server** writes there when
+you choose **Global** > **Copilot Global**. Copy the skill to `~/.copilot/skills/` for the same
+scope.
 
-```sh
-code --add-mcp '{"name":"rift","type":"stdio","command":"rift","args":["mcp"]}'
-```
-
-The Copilot agent loads [skills](https://code.visualstudio.com/docs/agents/reference/agent-skills-reference) from `.github/skills/` and `~/.copilot/skills/`. Generate the skill
-and copy it into the workspace:
-
-```sh
-rift install claude
-mkdir -p .github/skills
-cp -R .claude/skills/rift .github/skills/
-```
-
-`rift install claude` also writes a `rift` entry to `.mcp.json`. VS Code reads that file only when
-the `chat.mcp.workspaceRootConfig.enabled` setting is on; with it on, keep one of the two entries.
 Copilot reads project instructions from `.github/copilot-instructions.md` or `AGENTS.md`.
 
 </Tab>

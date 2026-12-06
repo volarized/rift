@@ -16,4 +16,5 @@ The Claude Code, Codex, Zed, and VS Code logos come from
 
 `omnigent.svg` is not part of SVGL. It is `editors/vscode/media/omnigent-icon.svg` from
 [Omnigent revision 9aa56f46](https://github.com/omnigent-ai/omnigent/tree/9aa56f46d7a084ad8f2e4961dd8c3c636fae0929),
-unchanged, under the Apache License 2.0; see [LICENSE-omnigent](LICENSE-omnigent).
+unchanged, under the Apache License 2.0; see [LICENSE-omnigent](LICENSE-omnigent) and the upstream
+attribution notice in [NOTICE-omnigent](NOTICE-omnigent).
