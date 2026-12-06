@@ -90,7 +90,7 @@ a fork, compiles everything.
 ## Unit tests
 
 Install the pinned Rust toolchain, `uv`, `just`, `cargo-audit`, `cargo-deny`, `cargo-llvm-cov`,
-`cargo-nextest`, and `oas3-gen 0.28.0`. Run the unit suite from the repository root:
+`cargo-nextest`, `oas3-gen 0.28.0`, `bun`, and Trivy (`brew install trivy`). Run the unit suite from the repository root:
 
 ```sh
 just test
@@ -182,13 +182,16 @@ git config --local core.hooksPath .githooks
 ```
 
 The local Git setting keeps this hook inside the repository. The hook runs `pre-commit`, which
-applies `just quick-gate` from `.pre-commit-config.yaml`. `just rust-gate` adds Rust documentation,
-doctests, dependency audit, unit tests, release tests, installer tests, and developer tooling checks.
-CI splits the same recipes over two jobs, one step each: `lint` runs formatting, the lock and
-crate-boundary checks, Clippy, Rust documentation and its examples, and dependency policy;
-`generate` runs dashes, the development tooling tests in `dev/tests`, generated files, and the
-release and installer tests. Clippy compiles
-every target with every feature, so CI does not repeat `just check`'s compile.
+applies `just quick-gate` and `just trivy-secrets` from `.pre-commit-config.yaml` on every commit.
+A commit that changes a Cargo manifest, `Cargo.lock` or `deny.toml` also runs `just audit`, and one
+that changes any lockfile or package manifest runs `just trivy`. Both Trivy recipes scan a copy of
+the staged files. `just rust-gate` adds Rust documentation, doctests, dependency audit, unit tests,
+release tests, installer tests, and developer tooling checks. CI splits the same recipes over two
+jobs, one step each: `lint` runs formatting, the lock and crate-boundary checks, Clippy, Rust
+documentation and its examples, and dependency policy; `generate` runs dashes, the development
+tooling tests in `dev/tests`, generated files, and the release and installer tests. The `trivy` job
+runs `just trivy` at a pinned Trivy release. Clippy compiles every target with every feature, so
+CI does not repeat `just check`'s compile.
 
 The hook sets `CARGO_PROFILE_DEV_DEBUG=0` when that variable is unset and keeps any value already
 supplied.

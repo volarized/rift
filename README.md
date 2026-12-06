@@ -81,8 +81,8 @@ just generate-check
 ## Rust development
 
 Rust uses the toolchain pinned by `rust-toolchain.toml`. Install `uv`, `just`, `cargo-audit`,
-`cargo-deny`, `cargo-llvm-cov`, `cargo-nextest`, and `oas3-gen 0.28.0`, then run checks from the
-repository root.
+`cargo-deny`, `cargo-llvm-cov`, `cargo-nextest`, `oas3-gen 0.28.0`, `bun`, and Trivy
+(`brew install trivy`), then run checks from the repository root.
 Python developer tooling lives in the locked `rift-dev` package under `dev/`:
 
 | Command | Check |
@@ -130,8 +130,10 @@ uv sync --locked --project dev --group dev
 git config --local core.hooksPath .githooks
 ```
 
-The hook runs `just quick-gate`. [Testing](docs/content/docs/developer/testing.mdx) covers its
-checks and the full `just rust-gate`.
+The hook runs `just quick-gate` and the Trivy secret scan of the staged files on every commit.
+A commit that changes a lockfile or a package manifest also runs the dependency audit and the
+full Trivy scan. [Testing](docs/content/docs/developer/testing.mdx) covers these checks and the
+full `just rust-gate`.
 
 ## Rift releases
 

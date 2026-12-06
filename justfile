@@ -1,8 +1,6 @@
 set dotenv-load := false
 
 rift_dev := "uv run --locked --project dev rift-dev"
-# The Trivy release `just trivy` and CI run.
-trivy_version := "0.76.1"
 
 # Rust formatting, then ruff on the development tooling. Ruff runs from `dev/`, the
 # project root its import sorting reads.
@@ -54,20 +52,27 @@ audit:
 bun-audit:
     for dir in $(git ls-files '*bun.lock' | xargs -n 1 dirname); do (cd "$dir" && bun audit --audit-level=high) || exit 1; done
 
-# Trivy skips any directory named `dev`, so the development tooling is scanned on its own.
-# Trivy over the repository with `trivy.yaml`: vulnerabilities, secrets and misconfiguration.
-trivy: trivy-version
-    trivy fs .
-    trivy fs dev
+# Trivy over the staged tree with `trivy.yaml`: vulnerabilities, secrets and misconfiguration.
+trivy: trivy-index
 
-# Trivy's secret scan alone; it needs no vulnerability database, so it runs offline.
-trivy-secrets: trivy-version
-    trivy fs --scanners secret .
-    trivy fs --scanners secret dev
+# Trivy's secret scan of the staged tree alone; it needs no vulnerability database.
+trivy-secrets: (trivy-index "--scanners secret")
 
+# Trivy over a copy of the index, so ignored and unstaged files stay out of the scan. Trivy
+# skips any directory named `dev`, so the development tooling is scanned on its own.
 [private]
-trivy-version:
-    trivy --version | grep -qx 'Version: {{ trivy_version }}' || { echo 'Trivy {{ trivy_version }} is required' >&2; exit 1; }
+trivy-index *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v trivy > /dev/null; then
+        echo 'Trivy is missing: run `brew install trivy`, or see https://trivy.dev/latest/getting-started/installation/' >&2
+        exit 1
+    fi
+    tree=$(mktemp -d)
+    trap 'rm -rf "$tree"' EXIT
+    git checkout-index -a --prefix="$tree/"
+    trivy fs --config trivy.yaml {{ args }} "$tree"
+    trivy fs --config trivy.yaml {{ args }} "$tree/dev"
 
 clean:
     {{ rift_dev }} clean

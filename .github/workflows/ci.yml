@@ -134,7 +134,7 @@ jobs:
         run: just bun-audit
 
   # Trivy over the repository: vulnerabilities in every lockfile, secrets and
-  # misconfiguration, at the version `just trivy` pins.
+  # misconfiguration, at a pinned Trivy release.
   trivy:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -144,7 +144,7 @@ jobs:
           persist-credentials: false
       - uses: aquasecurity/setup-trivy@v0.3.1
         with:
-          version: v0.76.1
+          version: v0.77.0
       - uses: taiki-e/install-action@v2.90.6
         with:
           tool: just

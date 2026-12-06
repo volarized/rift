@@ -125,3 +125,17 @@ updates:
     groups:
       dev-minor-patch:
         update-types: [minor, patch]
+
+  - package-ecosystem: uv
+    directory: /tools/rift-release
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    rebase-strategy: "disabled"
+    commit-message:
+      prefix: "🤖 build"
+      prefix-development: "🤖 build"
+      include: scope
+    groups:
+      release-tools-minor-patch:
+        update-types: [minor, patch]
