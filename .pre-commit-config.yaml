@@ -16,3 +16,11 @@ repos:
         language: system
         pass_filenames: false
         files: (^|/)(Cargo\.(toml|lock)|deny\.toml)$
+      # Bun advisories for every bun package, on commits that change a package manifest or
+      # lockfile; CI runs the same recipe on every pull request that does.
+      - id: bun-audit
+        name: Bun dependency audit
+        entry: just bun-audit
+        language: system
+        pass_filenames: false
+        files: (^|/)(package\.json|bun\.lock)$

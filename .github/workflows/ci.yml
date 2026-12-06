@@ -36,7 +36,7 @@ jobs:
     timeout-minutes: 3
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
-      docs_dependencies: ${{ steps.paths.outputs.docs_dependencies }}
+      bun_dependencies: ${{ steps.paths.outputs.bun_dependencies }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -123,10 +123,15 @@ jobs:
 
       # Dependabot supports version updates for bun but NOT security updates,
       # so nothing else would *block* a vulnerable JS dependency from landing.
-      # Baseline is clean as of the dependency upgrade PR; `--audit-level=high`
-      # keeps moderates visible in the log without failing the build.
-      - if: needs.changes.outputs.docs_dependencies == 'true'
-        run: bun audit --audit-level=high
+      # `just bun-audit` audits every bun package; `--audit-level=high` keeps
+      # moderates visible in the log without failing the build.
+      - if: needs.changes.outputs.bun_dependencies == 'true'
+        uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: just
+      - if: needs.changes.outputs.bun_dependencies == 'true'
+        working-directory: .
+        run: just bun-audit
 
   # Formatting, crate boundaries, Clippy, Rust documentation and its examples,
   # and dependency policy. Clippy compiles every target with every feature and

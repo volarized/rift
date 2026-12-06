@@ -5,8 +5,8 @@ than the two installer scripts, or is a Markdown file at the repository root. Th
 so a file moved out of `crates/` names its old path as well as its new one. Every
 failure to read the change decides that the Rust jobs run.
 
-The documentation dependency audit runs on every run but a pull request that leaves
-`docs/package.json` and `docs/bun.lock` alone; a failure to read the change runs it.
+The bun dependency audit runs on every run but a pull request that leaves every
+`package.json` and `bun.lock` alone; a failure to read the change runs it.
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ from pathlib import Path
 from rift_dev.commands import REPOSITORY, CommandFailed, GitCommand
 
 DOCUMENTATION = re.compile(r"docs/.+|[^/]+\.md")
+BUN_DEPENDENCIES = re.compile(r"(?:.+/)?(?:package\.json|bun\.lock)")
 # The installers ship from `docs/public`, and the installer tests read them.
-DOCUMENTATION_DEPENDENCIES = frozenset({"docs/package.json", "docs/bun.lock"})
 INSTALLERS = frozenset({"docs/public/install.sh", "docs/public/install.ps1"})
 
 
@@ -76,17 +76,17 @@ def rust_needed(event: str, repository: Path = REPOSITORY) -> bool:
     return paths is None or not documentation_only(paths)
 
 
-def docs_dependencies_changed(event: str, repository: Path = REPOSITORY) -> bool:
-    """Whether `ci` audits the documentation dependencies for a run started by `event`."""
+def bun_dependencies_changed(event: str, repository: Path = REPOSITORY) -> bool:
+    """Whether `ci` audits the bun dependencies for a run started by `event`."""
     paths = pull_request_paths(event, repository)
-    return paths is None or not DOCUMENTATION_DEPENDENCIES.isdisjoint(paths)
+    return paths is None or any(BUN_DEPENDENCIES.fullmatch(path) for path in paths)
 
 
 def main(event: str) -> None:
     """Print the decisions and write them to the step's `GITHUB_OUTPUT`."""
     decisions = {
         "rust": rust_needed(event),
-        "docs_dependencies": docs_dependencies_changed(event),
+        "bun_dependencies": bun_dependencies_changed(event),
     }
     lines = [f"{name}={str(value).lower()}" for name, value in decisions.items()]
     print("\n".join(lines))

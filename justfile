@@ -48,6 +48,10 @@ audit:
     cargo audit
     cargo deny check
 
+# `bun audit` in every bun package with a tracked lockfile; a high or critical advisory fails.
+bun-audit:
+    for dir in $(git ls-files '*bun.lock' | xargs -n 1 dirname); do (cd "$dir" && bun audit --audit-level=high) || exit 1; done
+
 clean:
     {{ rift_dev }} clean
 
