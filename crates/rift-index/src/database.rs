@@ -1183,19 +1183,18 @@ fn open_lock_held(busy_timeout_ms: u32) -> std::io::Error {
     )
 }
 
-/// The objects of a file, as `(type, name, sql)` in name order: every table, index, view,
-/// and trigger except `SQLite`'s own. The caller keeps those its layout names: other
-/// stores keep tables of their own in the index database.
-const LAYOUT_OBJECTS: &str = "SELECT type, name, sql FROM sqlite_schema \
+/// The objects of a file, as `(type, name, tbl_name, sql)` in name order: every table,
+/// index, view, and trigger except `SQLite`'s own. The caller keeps its layout's objects
+/// and their attached indexes and triggers: other stores keep tables of their own.
+const LAYOUT_OBJECTS: &str = "SELECT type, name, tbl_name, sql FROM sqlite_schema \
     WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND sql IS NOT NULL ORDER BY name";
 
 /// Creates the layout of `name` in the file at `path`.
 ///
-/// A file whose objects of the layout's names are exactly the layout's statements is
-/// left as it is, read without a write transaction. Otherwise one write transaction
-/// drops every object of those names, such as a table of an earlier layout, and runs
-/// every statement in order, so the rows are rebuilt rather than altered. Objects of
-/// other names belong to other stores and stay.
+/// A file whose layout objects and attached indexes and triggers are exactly the layout's
+/// statements is left as it is, read without a write transaction. Otherwise one write
+/// transaction drops those objects and runs every statement in order, so the rows are
+/// rebuilt rather than altered. Other stores keep their tables and attached objects.
 ///
 /// # Errors
 ///
@@ -1209,7 +1208,7 @@ async fn prepare_layout(
     // Only an open changes the schema, and every open runs under the open lock, so the
     // objects read here stay the file's objects until the transaction below.
     let rows = toasty::sql::query(LAYOUT_OBJECTS)
-        .column_types([Type::String, Type::String, Type::String])
+        .column_types([Type::String, Type::String, Type::String, Type::String])
         .exec(&mut *connection)
         .await
         .map_err(|source| name.failed(path, source))?;
@@ -1219,14 +1218,18 @@ async fn prepare_layout(
         .map(|statement| (layout_object_name(statement), *statement))
         .collect();
     expected.sort_unstable();
-    let stored: Vec<(String, String, String)> = layout_objects(&rows)
+    let stored: Vec<(String, String, String, String)> = layout_objects(&rows)
         .map_err(|source| name.failed(path, source))?
         .into_iter()
-        .filter(|(_, object, _)| expected.iter().any(|(named, _)| named == object))
+        .filter(|(_, object, table, _)| {
+            expected
+                .iter()
+                .any(|(named, _)| named == object || named == table)
+        })
         .collect();
     let current: Vec<(&str, &str)> = stored
         .iter()
-        .map(|(_, object, sql)| (object.as_str(), sql.as_str()))
+        .map(|(_, object, _, sql)| (object.as_str(), sql.as_str()))
         .collect();
     if current == expected {
         return Ok(());
@@ -1239,14 +1242,14 @@ async fn prepare_layout(
         .map_err(|source| name.failed(path, source))?;
     // Virtual tables go first: dropping one drops its shadow tables, and a vocabulary
     // table may name another. `IF EXISTS` skips indexes their table already took along.
-    let mut drops: Vec<&(String, String, String)> = stored.iter().collect();
-    drops.sort_by_key(|(kind, _, sql)| {
+    let mut drops: Vec<&(String, String, String, String)> = stored.iter().collect();
+    drops.sort_by_key(|(kind, _, _, sql)| {
         (
             !sql.starts_with("CREATE VIRTUAL TABLE"),
             kind.as_str() == "index",
         )
     });
-    for (kind, object, _) in drops {
+    for (kind, object, _, _) in drops {
         let quoted = object.replace('"', "\"\"");
         toasty::sql::statement(format!("DROP {kind} IF EXISTS \"{quoted}\""))
             .exec(&mut transaction)
@@ -1265,19 +1268,20 @@ async fn prepare_layout(
         .map_err(|source| name.failed(path, source))
 }
 
-/// The `(type, name, sql)` rows [`LAYOUT_OBJECTS`] answered; a row of another shape is the
-/// cause the caller's database failure carries.
-fn layout_objects(rows: &[Value]) -> Result<Vec<(String, String, String)>, std::io::Error> {
+/// The `(type, name, tbl_name, sql)` rows [`LAYOUT_OBJECTS`] answered; a row of another
+/// shape is the cause the caller's database failure carries.
+fn layout_objects(rows: &[Value]) -> Result<Vec<(String, String, String, String)>, std::io::Error> {
     rows.iter()
         .map(|row| {
             if let Value::Record(record) = row
                 && let [
                     Value::String(kind),
                     Value::String(object),
+                    Value::String(table),
                     Value::String(sql),
                 ] = record.as_slice()
             {
-                return Ok((kind.clone(), object.clone(), sql.clone()));
+                return Ok((kind.clone(), object.clone(), table.clone(), sql.clone()));
             }
             Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1290,10 +1294,17 @@ fn layout_objects(rows: &[Value]) -> Result<Vec<(String, String, String)>, std::
 /// The name of the object a layout statement creates: the word after its `CREATE` clause,
 /// up to the column list or the next space.
 fn layout_object_name(statement: &str) -> &str {
-    let rest = ["CREATE VIRTUAL TABLE ", "CREATE TABLE ", "CREATE INDEX "]
-        .iter()
-        .find_map(|clause| statement.strip_prefix(clause))
-        .unwrap_or(statement);
+    let rest = [
+        "CREATE VIRTUAL TABLE ",
+        "CREATE TABLE ",
+        "CREATE INDEX ",
+        "CREATE UNIQUE INDEX ",
+        "CREATE TRIGGER ",
+    ]
+    .iter()
+    .find_map(|clause| statement.strip_prefix(clause))
+    .unwrap_or(statement);
+    let rest = rest.strip_prefix("IF NOT EXISTS ").unwrap_or(rest);
     rest.split(['(', ' ']).next().unwrap_or(rest)
 }
 
@@ -1778,6 +1789,100 @@ mod tests {
         let crlf = INDEX_SCHEMA.replace("\r\n", "\n").replace('\n', "\r\n");
         assert_eq!(fixture_text(&crlf), fixture_text(INDEX_SCHEMA));
         assert!(!fixture_text(&crlf).contains('\r'));
+    }
+
+    /// Every layout statement names its object and is stored as written, so a file of the
+    /// current layout compares equal and opens without a rebuild. `SQLite` stores a
+    /// statement without its `IF NOT EXISTS` clause, so a layout must not use one.
+    #[test]
+    fn every_layout_statement_yields_its_object_name() -> TestResult {
+        for name in [DatabaseName::Index, DatabaseName::Vectors] {
+            let connection = rusqlite::Connection::open_in_memory()?;
+            for statement in name.layout() {
+                connection.execute_batch(statement)?;
+                let stored: String = connection.query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name = ?1",
+                    [super::layout_object_name(statement)],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(stored, *statement, "layout statement: {statement}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn layout_object_names_cover_create_clauses() {
+        for clause in [
+            "CREATE TABLE",
+            "CREATE VIRTUAL TABLE",
+            "CREATE INDEX",
+            "CREATE UNIQUE INDEX",
+            "CREATE TRIGGER",
+        ] {
+            for optional in ["", "IF NOT EXISTS "] {
+                for tail in ["(value)", " ON layout_table(value)"] {
+                    let statement = format!("{clause} {optional}layout_object{tail}");
+                    assert_eq!(
+                        super::layout_object_name(&statement),
+                        "layout_object",
+                        "layout statement: {statement}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An undeclared index or trigger on a layout table makes the layout differ,
+    /// while another store keeps its table, rows, index, and trigger.
+    #[tokio::test]
+    async fn an_extra_layout_object_rebuilds_only_its_store() -> TestResult {
+        for extra in [
+            "CREATE INDEX extra_layout_object ON semantic_vectors(digest)",
+            "CREATE TRIGGER extra_layout_object AFTER INSERT ON semantic_vectors \
+             BEGIN SELECT 1; END",
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = DatabaseName::Vectors.path(directory.path());
+            {
+                let connection = rusqlite::Connection::open(&path)?;
+                for statement in DatabaseName::Vectors.layout() {
+                    connection.execute_batch(statement)?;
+                }
+                connection.execute_batch(
+                    "INSERT INTO semantic_vectors VALUES ('dropped', 'model', 'digest', 1, x'00');
+                     CREATE TABLE other_store(value TEXT);
+                     INSERT INTO other_store VALUES ('kept');
+                     CREATE INDEX other_store_index ON other_store(value);
+                     CREATE TRIGGER other_store_trigger AFTER INSERT ON other_store
+                     BEGIN SELECT 1; END;",
+                )?;
+                connection.execute_batch(extra)?;
+            }
+
+            let database = WorkspaceDatabase::open(&path, DatabaseName::Vectors, pool()).await?;
+            database
+                .shutdown(tokio::time::Instant::now() + HELD_POOL_READ_MAX)
+                .await?;
+
+            let reader = rusqlite::Connection::open(&path)?;
+            let count = |sql: &str| reader.query_row(sql, [], |row| row.get::<_, i64>(0));
+            assert_eq!(
+                count("SELECT count(*) FROM sqlite_schema WHERE name = 'extra_layout_object'")?,
+                0,
+                "the rebuild drops the undeclared object: {extra}"
+            );
+            assert_eq!(count("SELECT count(*) FROM semantic_vectors")?, 0);
+            let kept: String =
+                reader.query_row("SELECT value FROM other_store", [], |row| row.get(0))?;
+            assert_eq!(kept, "kept");
+            assert_eq!(
+                count("SELECT count(*) FROM sqlite_schema WHERE tbl_name = 'other_store'")?,
+                3,
+                "another store keeps its table and attached objects"
+            );
+        }
+        Ok(())
     }
 
     /// A layout table of another shape, as an earlier layout left it, is dropped and
