@@ -8,14 +8,22 @@ use rift_error::RiftError;
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::identity::SymbolNamespace;
 
-use super::{AssembleOptions, RiftMcp, absolute_root};
-use crate::index_management::{IndexCounts, IndexProgress, SyncMode, unavailable};
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+
+use super::{AssembleOptions, BlockingExecutor, RiftMcp, absolute_root};
+use crate::index_management::{
+    IndexCounts, IndexProgress, SyncMode, SyncResult, accept_revisions, unavailable,
+};
 use crate::validation::{
-    LexicalCommitState, LexicalLane, LexicalWrite, prepare_initial_workspace, unwatched,
+    IndexState, LexicalCommitState, LexicalLane, LexicalWrite, PublishedWorkspace,
+    prepare_initial_workspace, unwatched,
 };
 use crate::{BuildCheckout, WorkspaceStorage};
 
 const SYNC_WRITE_TIMEOUT: Duration = Duration::from_secs(3_600);
+/// How often a served sync reads whether the server's workspace preparation finished.
+const PREPARATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How often a sync reads the published snapshot to advance its symbol and edge counters
 /// while the preparation runs.
 const COUNT_INTERVAL: Duration = Duration::from_millis(250);
@@ -78,7 +86,7 @@ pub(crate) async fn sync_workspace(
     mode: SyncMode,
     max_revisions: u64,
     progress: &(impl Fn(IndexProgress) + Sync),
-) -> Result<IndexCounts, RiftError> {
+) -> Result<(IndexCounts, u64), RiftError> {
     let mut assembled = RiftMcp::assemble_with_executor(
         absolute_root(root)?,
         WorkspaceIndexLimits::default(),
@@ -112,20 +120,130 @@ pub(crate) async fn sync_workspace(
     }
     count_published(&published, &counted);
     progress(IndexProgress::SourcePrepared);
-    let content_cache = assembled.context.blocking.content_cache();
+    let index = assembled
+        .server
+        .search_index_handle()
+        .ok_or_else(|| unavailable("sync index", "the source index did not open"))?;
+    let (pages, published) = write_publication(
+        &published,
+        (
+            &assembled.context.blocking,
+            assembled.context.validation.cancellation.clone(),
+        ),
+        (&lane, &index),
+        (mode, max_revisions),
+        None,
+        progress,
+    )
+    .await?;
+    crate::metrics::INDEX_PAGES.add(pages);
+    Ok((IndexCounts::capture(&published.reads), pages))
+}
+
+impl RiftMcp {
+    /// Runs a sync in this serving process over the publication it serves: waits for its
+    /// preparation, commits the publication's rows in `mode`, and catches the source text
+    /// index up. The history lane this server runs keeps the Git revisions, so the answer
+    /// names the revisions its store holds.
+    ///
+    /// # Errors
+    ///
+    /// Reports an invalid revision limit, another sync holding the workspace, a server
+    /// with no index open, or a failed write.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops the sync between its steps; committed rows stay, and a
+    /// later sync resumes from them.
+    pub(crate) async fn sync_served(
+        &self,
+        mode: SyncMode,
+        max_revisions: u64,
+        progress: &(impl Fn(IndexProgress) + Sync),
+    ) -> Result<SyncResult, RiftError> {
+        accept_revisions(max_revisions)?;
+        let root = self.root.clone();
+        let _sync_lock =
+            tokio::task::spawn_blocking(move || crate::index_management::claim_sync(&root))
+                .await
+                .map_err(|error| unavailable("prepare index sync", error))??;
+        let cancellation = self.validation.cancellation.clone();
+        let published = tokio::time::timeout(SYNC_WRITE_TIMEOUT, async {
+            loop {
+                let (published, _) = self.published.read().await.snapshot();
+                if published.preparation.is_none() {
+                    return Ok(published);
+                }
+                tokio::select! {
+                    () = cancellation.cancelled() => return Err(stopped()),
+                    () = tokio::time::sleep(PREPARATION_POLL_INTERVAL) => {}
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            unavailable(
+                "sync index",
+                "the workspace preparation did not finish in one hour",
+            )
+        })??;
+        progress(IndexProgress::SourcePrepared);
+        let (Some(lane), Some(index)) = (self.lexical.as_ref(), self.search_index_handle()) else {
+            return Err(unavailable(
+                "sync index",
+                "the server's index database did not open",
+            ));
+        };
+        let (pages, published) = write_publication(
+            &published,
+            (&self.blocking, cancellation),
+            (lane, &index),
+            (mode, max_revisions),
+            Some(&*self.published),
+            progress,
+        )
+        .await?;
+        let revisions = self
+            .history
+            .as_ref()
+            .and_then(|history| history.stored().progress().counts())
+            .map_or(0, rift_server::FillCounts::analyzed);
+        Ok(SyncResult {
+            counts: IndexCounts::capture(&published.reads),
+            revisions_written: usize::try_from(revisions).unwrap_or(usize::MAX),
+            pages,
+        })
+    }
+}
+
+/// Seeds the repository generations of the selected revisions from `published`, commits a
+/// publication's rows through `lane` in `mode`, seeds the syntax facts, and catches
+/// `index`'s source text up. Answers the documentation pages the committed publication
+/// holds, and that publication.
+///
+/// With `current`, the publication a serving process publishes into, the write goes to
+/// the publication current when it is handed, under the read guard every publisher hands
+/// its own write under, so the lane runs the writes in publication order. Without it, the
+/// one-shot sync's `published` is the only publication.
+async fn write_publication(
+    published: &Arc<PublishedWorkspace>,
+    (blocking, cancellation): (&BlockingExecutor, CancellationToken),
+    (lane, index): (&LexicalLane, &Arc<rift_search::SearchIndex>),
+    (mode, max_revisions): (SyncMode, u64),
+    current: Option<&RwLock<IndexState>>,
+    progress: &(impl Fn(IndexProgress) + Sync),
+) -> Result<(u64, Arc<PublishedWorkspace>), RiftError> {
+    let content_cache = blocking.content_cache();
     let commits_max = usize::try_from(max_revisions).unwrap_or(usize::MAX);
     let visibility = published.configuration.source_visibility();
     let derivation = crate::validation::derivation_revision(
         &rift_analysis::analyzer_digest(),
         &published.configuration,
     );
-    let cancellation = assembled.context.validation.cancellation.clone();
     let seed_cache = content_cache.clone();
     let seed_reads = Arc::clone(&published.reads);
     let seed_visibility = visibility.clone();
-    assembled
-        .context
-        .blocking
+    blocking
         .run_with_cancellation(
             "seed repository generations",
             cancellation.clone(),
@@ -144,26 +262,27 @@ pub(crate) async fn sync_workspace(
         SyncMode::Initial => LexicalWrite::Whole,
         SyncMode::Full => LexicalWrite::Refresh,
     };
+    let published = match current {
+        Some(state) => hand_current(state, lane, write, &cancellation).await?,
+        None if lane.request(write, Arc::clone(published)) => Arc::clone(published),
+        None => return Err(stopped()),
+    };
     let revision = published.reads.tree_revision().to_owned();
-    lane.request(write, Arc::clone(&published));
-    wait_for_publication(&lane, &revision).await?;
+    wait_for_publication(lane, &revision).await?;
+    // A lane that ended while the write waited answers it settled without committing it.
+    if cancellation.is_cancelled() {
+        return Err(stopped());
+    }
     let pages = published
         .reads
         .documentation_snapshot()
         .index()
         .sources
         .len();
-    crate::metrics::INDEX_PAGES.add(u64::try_from(pages).unwrap_or(u64::MAX));
     progress(IndexProgress::DocumentationWritten);
-    let index = assembled
-        .server
-        .search_index_handle()
-        .ok_or_else(|| unavailable("sync index", "the source index did not open"))?;
-    finish_trigrams(&index).await?;
+    finish_trigrams(index).await?;
     let reads = Arc::clone(&published.reads);
-    assembled
-        .context
-        .blocking
+    blocking
         .run_with_cancellation(
             "write repository syntax facts",
             cancellation,
@@ -176,7 +295,45 @@ pub(crate) async fn sync_workspace(
         )
         .await?;
     progress(IndexProgress::SourceIndexed);
-    Ok(IndexCounts::capture(&published.reads))
+    Ok((u64::try_from(pages).unwrap_or(u64::MAX), published))
+}
+
+/// Hands `write` for the publication current in `state`, holding its read guard so no
+/// publisher hands a newer tree's write between the read and the hand. Waits while that
+/// publication is still being prepared. Answers the publication the write was handed for.
+pub(super) async fn hand_current(
+    state: &RwLock<IndexState>,
+    lane: &LexicalLane,
+    write: LexicalWrite,
+    cancellation: &CancellationToken,
+) -> Result<Arc<PublishedWorkspace>, RiftError> {
+    let deadline = tokio::time::Instant::now() + SYNC_WRITE_TIMEOUT;
+    loop {
+        {
+            let held = state.read().await;
+            let (current, _) = held.snapshot();
+            if current.preparation.is_none() {
+                let handed = lane.request(write, Arc::clone(&current));
+                drop(held);
+                return if handed { Ok(current) } else { Err(stopped()) };
+            }
+        }
+        tokio::select! {
+            () = cancellation.cancelled() => return Err(stopped()),
+            () = tokio::time::sleep_until(deadline) => {
+                return Err(unavailable(
+                    "sync index",
+                    "the workspace preparation did not finish in one hour",
+                ));
+            }
+            () = tokio::time::sleep(PREPARATION_POLL_INTERVAL) => {}
+        }
+    }
+}
+
+/// The refusal of a sync whose server stopped before the sync's write was committed.
+fn stopped() -> RiftError {
+    unavailable("sync index", "the server stopped")
 }
 
 async fn wait_for_publication(lane: &LexicalLane, revision: &str) -> Result<(), RiftError> {

@@ -1,4 +1,4 @@
-//! Real-binary checks of telemetry configuration writes.
+//! Real-binary checks of `rift config set <property> <value>`.
 
 use crate::test_case;
 
@@ -30,7 +30,7 @@ fn test_config_cli_project_and_global_preserve_content_without_reporting() -> Te
     let output = run(
         root.path(),
         home.path(),
-        &["config", "set", "--telemetry.disabled=true"],
+        &["config", "set", "telemetry.disabled", "true"],
     )?;
     assert!(output.status.success(), "{output:?}");
     let changed = fs::read_to_string(&path)?;
@@ -44,7 +44,7 @@ fn test_config_cli_project_and_global_preserve_content_without_reporting() -> Te
     let output = run(
         root.path(),
         home.path(),
-        &["config", "set", "--telemetry.disabled=false"],
+        &["config", "set", "telemetry.disabled", "false"],
     )?;
     assert!(output.status.success(), "{output:?}");
     assert!(fs::read_to_string(&path)?.contains("disabled = false"));
@@ -52,7 +52,7 @@ fn test_config_cli_project_and_global_preserve_content_without_reporting() -> Te
     let output = run(
         root.path(),
         home.path(),
-        &["config", "set", "--user", "--telemetry.disabled=true"],
+        &["config", "set", "--user", "telemetry.disabled", "true"],
     )?;
     assert!(output.status.success(), "{output:?}");
     assert!(fs::read_to_string(home.path().join(".rift/config.toml"))?.contains("disabled = true"));
@@ -66,18 +66,108 @@ fn test_config_cli_refuses_invalid_value_document_and_unknown_key() -> TestResul
     let home = tempfile::tempdir()?;
     let path = root.path().join("rift.toml");
     fs::write(&path, "[broken")?;
-    for option in [
-        "--telemetry.disabled=true",
-        "--telemetry.disabled=maybe",
-        "--telemetry.unknown=true",
+    for arguments in [
+        ["telemetry.disabled", "true"],
+        ["telemetry.disabled", "maybe"],
+        ["telemetry.unknown", "true"],
     ] {
         assert!(
-            !run(root.path(), home.path(), &["config", "set", option])?
-                .status
-                .success()
+            !run(
+                root.path(),
+                home.path(),
+                &["config", "set", arguments[0], arguments[1]]
+            )?
+            .status
+            .success()
         );
         assert_eq!(fs::read_to_string(&path)?, "[broken");
     }
+    Ok(())
+}
+
+/// One accepted write per value kind: boolean, integer, array, table, enumerated string.
+#[test]
+fn test_config_cli_sets_each_value_type_from_the_schema() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let path = root.path().join("rift.toml");
+    let kept = "# keep\n[source]\nrespect_gitignore = false # choice\n";
+    fs::write(
+        &path,
+        format!("{kept}[languages.rust.lsp]\ncommand = ['old-server']\n"),
+    )?;
+    for arguments in [
+        ["telemetry.disabled", "true"],
+        ["server.num_workers", "3"],
+        ["languages.rust.include", "['src/**/*.rs']"],
+        ["languages.rust.lsp", "{ command = ['rust-analyzer'] }"],
+        ["languages.rust.lsp", "{ package_manager = 'cargo' }"],
+        ["languages.rust.lsp.package_manager", "cargo"],
+    ] {
+        let output = run(
+            root.path(),
+            home.path(),
+            &["config", "set", arguments[0], arguments[1]],
+        )?;
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+    }
+    let changed = fs::read_to_string(&path)?;
+    assert!(changed.starts_with(kept), "{changed}");
+    assert!(!changed.contains("old-server"), "{changed}");
+    let configuration = rift_server::load_configuration(root.path())?;
+    assert!(configuration.telemetry.disabled);
+    assert_eq!(configuration.server.num_workers, 3);
+    assert!(changed.contains("package_manager = \"cargo\""), "{changed}");
+    assert!(!changed.contains("rust-analyzer"), "{changed}");
+    assert!(changed.contains("src/**/*.rs"), "{changed}");
+    Ok(())
+}
+
+/// Unknown paths, wrong types, values outside an enumeration, and the removed per-feature
+/// options are refused, and the file stays byte for byte.
+#[test]
+fn test_config_cli_refusals_name_the_property_and_keep_the_file() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let path = root.path().join("rift.toml");
+    let original = "# keep\n[telemetry]\ndisabled = false\n";
+    fs::write(&path, original)?;
+    let cases: [(&[&str], &str); 12] = [
+        (&["languages.rustt.lsp", "{ command = ['x'] }"], "rustt"),
+        (
+            &["profiles.docs", "{ root = 'nonexist' }"],
+            "field profiles",
+        ),
+        (&["profiles.docs.root", "true"], "field profiles"),
+        (&["server.num_workers", "-1"], "num_workers"),
+        (&["telemetry.disable", "true"], "telemetry.disabled"),
+        (&["telemetry.disabled", "1"], "boolean"),
+        (&["server.num_workers", "many"], "integer"),
+        (&["languages.rust.lsp.package_manager", "pip"], "cargo"),
+        (&["--telemetry.disabled=true"], "--telemetry.disabled"),
+        (
+            &["--language=rust", "--lsp-package-manager=cargo"],
+            "--language",
+        ),
+        (&["telemetry.disabled"], "<VALUE>"),
+        (&["telemetry.disabled", "true", "extra"], "extra"),
+    ];
+    for (arguments, named) in cases {
+        let mut command = vec!["config", "set"];
+        command.extend_from_slice(arguments);
+        let output = run(root.path(), home.path(), &command)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{arguments:?} must be refused");
+        assert!(stderr.contains(named), "{arguments:?}: {stderr}");
+        assert_eq!(fs::read_to_string(&path)?, original, "{arguments:?}");
+    }
+    let output = run(
+        root.path(),
+        home.path(),
+        &["config", "set", "--user", "server.num_workers", "3"],
+    )?;
+    assert!(!output.status.success());
+    assert!(!home.path().join(".rift/config.toml").exists());
     Ok(())
 }
 
@@ -91,7 +181,7 @@ fn test_config_cli_preserves_inline_comments_crlf_and_table_order() -> TestResul
     let output = run(
         root.path(),
         home.path(),
-        &["config", "set", "--telemetry.disabled=true"],
+        &["config", "set", "telemetry.disabled", "true"],
     )?;
     assert!(output.status.success(), "{output:?}");
     assert_eq!(

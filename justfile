@@ -48,6 +48,32 @@ audit:
     cargo audit
     cargo deny check
 
+# `bun audit` in every bun package with a tracked lockfile; a high or critical advisory fails.
+bun-audit:
+    for dir in $(git ls-files '*bun.lock' | xargs -n 1 dirname); do (cd "$dir" && bun audit --audit-level=high) || exit 1; done
+
+# Trivy over the staged tree with `trivy.yaml`: vulnerabilities, secrets and misconfiguration.
+trivy: trivy-index
+
+# Trivy's secret scan of the staged tree alone; it needs no vulnerability database.
+trivy-secrets: (trivy-index "--scanners secret")
+
+# Trivy over a copy of the index, so ignored and unstaged files stay out of the scan. Trivy
+# skips any directory named `dev`, so the development tooling is scanned on its own.
+[private]
+trivy-index *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v trivy > /dev/null; then
+        echo 'Trivy is missing: run `brew install trivy`, or see https://trivy.dev/docs/latest/getting-started/installation/' >&2
+        exit 1
+    fi
+    tree=$(mktemp -d)
+    trap 'rm -rf "$tree"' EXIT
+    git checkout-index -a --prefix="$tree/"
+    trivy fs --config trivy.yaml {{ args }} "$tree"
+    trivy fs --config trivy.yaml {{ args }} "$tree/dev"
+
 clean:
     {{ rift_dev }} clean
 

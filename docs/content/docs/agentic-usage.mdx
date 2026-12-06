@@ -10,6 +10,14 @@ Without one naming Rift's tools, an agent falls back to grepping the repository 
 
 ## Install
 
+Each tab registers `rift mcp` as a stdio MCP server in the agent's own configuration and gives the
+agent Rift's skill. `rift install claude` generates that skill under `.claude/skills/rift/`. Agents
+that read skills from another folder get a copy of it there:
+
+<AgentTabs>
+
+<Tab value="Claude Code">
+
 Run this from a codebase Rift serves:
 
 ```sh
@@ -39,7 +47,7 @@ rift install claude --remove
 rift install claude --user --remove
 ```
 
-## Install as a plugin
+### Install as a plugin
 
 <VersionBadge version="v0.0.31" />
 
@@ -64,6 +72,136 @@ The steering hook stays with `rift install claude`: the plugin carries the skill
 entry alone. A workspace already carrying a `rift` entry written by `rift install claude` runs a
 second proxy beside the plugin's. Both reach the same workspace server. Keep one: remove the
 project entry or disable the plugin for that project.
+
+</Tab>
+
+<Tab value="Codex">
+
+Codex reads [MCP servers](https://developers.openai.com/codex/mcp) from `config.toml`. Add the `rift` entry to `.codex/config.toml` in the
+workspace root, which Codex loads for trusted projects:
+
+```toml
+[mcp_servers.rift]
+command = "rift"
+args = ["mcp"]
+```
+
+For every project, register the server in the user scope, `~/.codex/config.toml`:
+
+```sh
+codex mcp add rift -- rift mcp
+```
+
+Codex loads [skills](https://developers.openai.com/codex/skills) from `.agents/skills/` in each folder between the working directory and the
+repository root, and from `~/.agents/skills/`. Generate the skill and copy it into the workspace:
+
+```sh
+rift install claude
+mkdir -p .agents/skills
+cp -R .claude/skills/rift .agents/skills/
+```
+
+For the user scope, run `rift install claude --user` and copy `~/.claude/skills/rift` to
+`~/.agents/skills/` instead. Codex also reads `AGENTS.md`, including nested ones, for project
+instructions.
+
+</Tab>
+
+<Tab value="Omnigent">
+
+Omnigent runs agents you define in [YAML](https://github.com/omnigent-ai/omnigent/blob/main/docs/AGENT_YAML_SPEC.md) and harnesses such as Claude Code and Codex. A Claude Code
+or Codex session that Omnigent launches loads the MCP servers from that agent's own configuration,
+so set it up through the agent's tab.
+
+A YAML agent registers `rift mcp` as a tool:
+
+```yaml
+tools:
+  rift:
+    type: mcp
+    command: rift
+    args:
+      - mcp
+```
+
+The agent's `instructions` field takes inline text or a file path, such as `AGENTS.md`, resolved
+from the YAML file's directory. An agent on the `pi` harness loads bundled skills from
+`skills/<name>/SKILL.md`, so copy `.claude/skills/rift` into the bundle's `skills/` folder.
+
+</Tab>
+
+<Tab value="Zed">
+
+Zed reads [MCP servers](https://zed.dev/docs/ai/mcp) from the `context_servers` key of its settings file. Open it with the
+`zed: open settings file` action and add the `rift` entry:
+
+```json
+{
+  "context_servers": {
+    "rift": {
+      "command": "rift",
+      "args": ["mcp"],
+      "env": {}
+    }
+  }
+}
+```
+
+Zed loads [skills](https://zed.dev/docs/ai/skills) from `.agents/skills/` in a trusted project and from `~/.agents/skills/` for every
+project. Generate the skill and copy it into the workspace:
+
+```sh
+rift install claude
+mkdir -p .agents/skills
+cp -R .claude/skills/rift .agents/skills/
+```
+
+Zed also reads [project instructions](https://zed.dev/docs/ai/instructions) from the first file it finds among `.rules`, `AGENTS.md`,
+`CLAUDE.md`, and the other names its documentation lists.
+
+</Tab>
+
+<Tab value="VS Code">
+
+The Copilot agent reads workspace [MCP servers](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)
+from `.mcp.json` in the workspace root, the file `rift install claude` writes, and loads
+[skills](https://code.visualstudio.com/docs/agents/reference/agent-skills-reference) from
+`.github/skills/`. Generate both and copy the skill:
+
+```sh
+rift install claude
+mkdir -p .github/skills
+cp -R .claude/skills/rift .github/skills/
+```
+
+Add `"type": "stdio"`, the field VS Code reads to pick the transport, to the `rift` entry in
+`.mcp.json`. Rerunning `rift install claude` keeps the edited entry as written:
+
+```json
+{
+  "mcpServers": {
+    "rift": {
+      "type": "stdio",
+      "command": "rift",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+For every project, add the same entry under `mcpServers` in `~/.copilot/mcp-config.json`, or in
+`$COPILOT_HOME/mcp-config.json` when `COPILOT_HOME` is set. **MCP: Add Server** writes there when
+you choose **Global** > **Copilot Global**. Copy the skill to `~/.copilot/skills/` for the same
+scope.
+
+Copilot reads project instructions from `.github/copilot-instructions.md` or `AGENTS.md`.
+
+</Tab>
+
+</AgentTabs>
+
+A copied skill does not follow upgrades. Copy it again after rerunning `rift install claude`, as
+[Regeneration](#regeneration) describes.
 
 ## Index maintenance
 
@@ -158,8 +296,8 @@ and [`rift://map`](/docs/mcp#resource-map) for orientation.
 The hook puts the search in a SPARQL `query` that calls `SERVICE :search`.
 
 - For `Grep`, the hook passes the same [regex](/docs/mcp#search-pattern) as `:pattern`. It
-  maps `path`, `glob`, and `type` to the `include` list in `:paths`, and adds `(?i)` for
-  `-i`. The hook maps `head_limit` to `:max_results` and an `offset` at a page boundary to
+  maps `path`, `glob`, and `type` to `:paths`: one glob as a plain string, several as an
+  `rdf:JSON` `include` list. It adds `(?i)` for `-i`. The hook maps `head_limit` to `:max_results` and an `offset` at a page boundary to
   `:page`.
 - For `Glob`, the hook selects `:target "file"` and passes the regex `\A` as `:pattern`.
   The pattern matches once per indexed file selected by `:paths`, and the query returns
@@ -168,14 +306,21 @@ The hook puts the search in a SPARQL `query` that calls `SERVICE :search`.
   equivalent `Grep` or `Glob` request. It translates basic and extended grep syntax into
   the regex syntax Rift reads.
 
-For `grep -rn "cfg(test)" src/` at the workspace root, the hook suggests these `search`
-arguments.
+For `grep -rn "cfg(test)" src/` at the workspace root, the hook suggests a `search`
+call with `language: "sparql"` and this `query`:
 
-```json
-{
-  "query": "SELECT ?path ?symbol ?line ?start ?end ?source { SERVICE :search { ?hit :pattern \"cfg\\\\(test\\\\)\"; :index ?index; :path ?path; :paths '{\"include\":[\"src/**\"]}'^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> . OPTIONAL { ?hit :symbol ?symbol } OPTIONAL { ?hit :line ?line } OPTIONAL { ?hit :start ?start; :end ?end } OPTIONAL { ?hit :source ?source } } } ORDER BY ?index",
-  "language": "sparql"
+```sparql
+SELECT ?path ?line ?source {
+  SERVICE :search {
+    ?hit :pattern "cfg\\(test\\)";
+         :index ?index;
+         :path ?path;
+         :paths "src/**";
+         :line ?line;
+         :source ?source
+  }
 }
+ORDER BY ?index
 ```
 
 A call with a part `search` has no form for passes without a deny: context lines, `multiline`,

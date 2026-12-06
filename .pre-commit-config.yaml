@@ -16,3 +16,27 @@ repos:
         language: system
         pass_filenames: false
         files: (^|/)(Cargo\.(toml|lock)|deny\.toml)$
+      # Bun advisories for every bun package, on commits that change a package manifest or
+      # lockfile; CI runs the same recipe on every pull request that does.
+      - id: bun-audit
+        name: Bun dependency audit
+        entry: just bun-audit
+        language: system
+        pass_filenames: false
+        files: (^|/)(package\.json|bun\.lock)$
+      # Both Trivy hooks scan the staged tree. The secret scan runs on every commit, offline. The
+      # full scan needs the vulnerability database, so it runs on commits that change a
+      # lockfile, a manifest, a Dockerfile or the Trivy configuration; CI runs it on every pull
+      # request.
+      - id: trivy-secrets
+        name: Trivy secret scan
+        entry: just trivy-secrets
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: trivy
+        name: Trivy scan
+        entry: just trivy
+        language: system
+        pass_filenames: false
+        files: (^|/)(Cargo\.(toml|lock)|package\.json|bun\.lock|pyproject\.toml|uv\.lock|go\.(mod|sum)|Dockerfile[^/]*|trivy\.yaml|\.trivyignore)$

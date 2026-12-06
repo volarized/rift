@@ -74,6 +74,8 @@ pub struct SyncResult {
     pub counts: IndexCounts,
     /// Git revisions written during this sync.
     pub revisions_written: usize,
+    /// Documentation pages the publication holds.
+    pub pages: u64,
 }
 
 /// Builds the workspace index and analyzes the selected Git revisions in one pass.
@@ -139,7 +141,7 @@ pub async fn sync(
     };
     let logs_shutdown = crate::http::close_logs(storage.logs().as_deref(), deadline).await;
     drop(storage);
-    let counts = counts?;
+    let (counts, pages) = counts?;
     index_shutdown.and(logs_shutdown)?;
     let revisions_written =
         revisions_written.map_err(|error| unavailable("sync index history", error))??;
@@ -147,6 +149,7 @@ pub async fn sync(
     Ok(SyncResult {
         counts,
         revisions_written,
+        pages,
     })
 }
 
@@ -160,13 +163,25 @@ pub fn spawn_sync(root: &Path, mode: SyncMode, max_revisions: u64) -> Result<u32
     if let Err(error) = crate::validation::ConfigurationState::accept(root).accepted {
         return Err((*error).clone());
     }
-    if state::sync_running(&directory)? || crate::election_claim_blocked(&directory) {
+    if state::sync_running(&directory)? {
         return Err(unavailable(
             "sync index",
             "another process holds the workspace index",
         ));
     }
+    if crate::election_claim_blocked(&directory) {
+        return errors::mcp::election_already_serving().fail();
+    }
     state::spawn(root, &directory, mode.argument(), max_revisions)
+}
+
+/// Claims the workspace's sync lock for a sync this process runs, so `rift index info`
+/// reads the workspace as syncing until the lock drops.
+///
+/// # Errors
+/// Reports another sync holding the lock or an unreadable state directory.
+pub(crate) fn claim_sync(root: &Path) -> Result<state::SyncLock, RiftError> {
+    state::SyncLock::claim(&state::state_directory(root)?)
 }
 
 /// What a prune removed, and the size of the history stores it visited before and after.
@@ -236,7 +251,7 @@ pub async fn compact(root: &Path) -> Result<bool, RiftError> {
     compacted.and(closed).map(|()| false)
 }
 
-fn accept_revisions(revisions: u64) -> Result<(), RiftError> {
+pub(crate) fn accept_revisions(revisions: u64) -> Result<(), RiftError> {
     if !(1..=HISTORY_REVISIONS_MAX).contains(&revisions) {
         return Err(unavailable(
             "select Git revisions",

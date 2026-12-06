@@ -539,7 +539,8 @@ fn requested_ids(selection: &Value) -> Vec<Value> {
         .unwrap_or_else(|| vec![selection.clone()])
 }
 
-/// One group per requested subject, each with one `contains` edge to `helper_beacon`.
+/// One group per requested subject, each with one `contains` edge to `helper_beacon` that
+/// occurs in the subject's collected declaration.
 fn symbol_edges(request: &Value) -> Value {
     let seeds = requested_ids(&request["edges"]["fqdn"]);
     let target = collected_identity(SymbolFixture::Valid, "helper_beacon");
@@ -554,9 +555,17 @@ fn symbol_edges(request: &Value) -> Value {
         .iter()
         .enumerate()
         .map(|(index, seed)| {
+            let mut edge = json!({"from": seed, "to": target,
+                "kind": "contains", "kinds": ["contains"], "derivation": "resolution"});
+            if let Some(name) = DECLARATIONS
+                .iter()
+                .find(|name| json!(collected_identity(SymbolFixture::Valid, name)) == *seed)
+            {
+                let hit = collected_hit(SymbolFixture::Valid, name, false);
+                edge["occurrence"] = json!({"unit": hit["unit"], "range": hit["range"]});
+            }
             json!({"seed": seed, "complete": true, "edges": [{
-                "id": index.to_string().repeat(64), "edge": {"from": seed, "to": target,
-                    "kind": "contains", "kinds": ["contains"], "derivation": "resolution"}
+                "id": index.to_string().repeat(64), "edge": edge
             }]})
         })
         .collect::<Vec<_>>();
@@ -576,6 +585,7 @@ fn symbol_edges(request: &Value) -> Value {
     json!({
         "groups": groups,
         "symbols": symbols,
+        "sources": [{"unit": COLLECTED_UNIT, "digest": "c".repeat(64)}],
         "analyzer_revision": "analyzer-v1", "corpus_revision": "corpus-v1",
         "view": {"id": "a".repeat(64), "expires_at": "2099-10-10T10:05:00Z"}
     })
@@ -1281,7 +1291,7 @@ pub(crate) fn collected_identity(fixture: SymbolFixture, declaration: &str) -> S
 }
 
 /// One original declaration with its canonical package identity and physical source unit.
-fn collected_hit(fixture: SymbolFixture, declaration: &str, with_source: bool) -> Value {
+pub(crate) fn collected_hit(fixture: SymbolFixture, declaration: &str, with_source: bool) -> Value {
     let source = match fixture {
         SymbolFixture::CasePairs => CASE_SOURCE,
         SymbolFixture::Valid | SymbolFixture::InvalidIdentity => COLLECTED_SOURCE,

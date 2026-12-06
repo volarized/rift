@@ -2245,6 +2245,66 @@ fn concurrent_starts_agree_on_one_elected_server() -> TestResult {
     Ok(())
 }
 
+/// `rift index sync --full` beside a serving server hands the sync to that server and
+/// follows it to its end: each stage line prints as the server passes it, the command
+/// succeeds with the server's counts, and the same server keeps serving.
+#[test]
+fn an_index_sync_beside_a_server_runs_in_that_server() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let started = rift(root, &["server", "start"])?;
+    require_success(&started, "the server's start")?;
+    let (_, pid) = listening_facts(&stdout_of(&started))?;
+
+    let synced = rift(root, &["index", "sync", "--full"])?;
+
+    let stderr = String::from_utf8_lossy(&synced.stderr);
+    assert!(
+        synced.status.success(),
+        "the serving server runs the sync: {}",
+        harness::bounded_tail(&stderr)
+    );
+    let stages = ["source  indexed", "docs    indexed", "history analyzed"];
+    for stage in stages {
+        assert!(
+            stderr.lines().any(|line| line.contains(stage)),
+            "the command prints the {stage:?} line as the server passes it: {}",
+            harness::bounded_tail(&stderr)
+        );
+    }
+    // The success glyph is `✅` on a terminal that draws emoji and `[ok]` on one that
+    // does not, such as a Windows console; the outcome line is the same after it.
+    let stdout = stdout_of(&synced);
+    assert!(
+        stdout
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains(" Indexed ")),
+        "the command ends with the server's outcome: {stdout}"
+    );
+    let followed = rift(root, &["index", "sync", "--initial", "--json"])?;
+    require_success(&followed, "the second served sync")?;
+    let document: serde_json::Value = serde_json::from_str(&stdout_of(&followed))?;
+    assert_eq!(document["outcome"], "synced", "{document}");
+    assert!(
+        document["symbols"].as_u64().unwrap_or_default() >= 1,
+        "the outcome carries the server's counts: {document}"
+    );
+    let background = rift(root, &["index", "sync", "--initial", "--background"])?;
+    require_success(&background, "the background served sync")?;
+    let hint = stdout_of(&background);
+    assert!(
+        hint.contains(&format!("(pid {pid})")) && hint.contains("rift server logs --level warn"),
+        "a background sync names the server that runs it and the log its errors land in: {hint}"
+    );
+    let serving = serving_document(root).ok_or("the server keeps serving")?;
+    assert_eq!(serving.pid, pid);
+    failure_window.passed();
+    Ok(())
+}
+
 /// A refused election names its outcome and the holder's process once `server.json`
 /// publishes it: a foreground start beside a published server leaves with
 /// `server_already_serving`, and its refusal names the holder's pid and address.

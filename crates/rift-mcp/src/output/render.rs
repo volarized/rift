@@ -245,13 +245,18 @@ impl Render for rift_protocol::mcp_symbol::SymbolsResult {
         }
     }
 
-    /// Writes each requested symbol in request order, a blank line between two symbols.
+    /// Writes each requested symbol in request order, a blank line between two symbols, and
+    /// one closing note when some facet lists fewer edges than it holds.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         for (index, symbol) in self.symbols.iter().enumerate() {
             if index > 0 {
                 out.blank_line()?;
             }
             symbol.render(out)?;
+        }
+        if self.symbols.iter().any(symbol::omits_edges) {
+            out.blank_line()?;
+            out.raw_line(0, symbol::EDGES_NOTE)?;
         }
         Ok(())
     }

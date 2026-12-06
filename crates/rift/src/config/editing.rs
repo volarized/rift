@@ -13,8 +13,8 @@ pub(super) fn set(
     keys: &[&str],
     value: Value,
 ) -> Result<String, RiftError> {
-    let document =
-        Document::parse(raw).map_err(|error| super::lsp::invalid(path, &error.to_string()))?;
+    let document = Document::parse(raw)
+        .map_err(|error| super::invalid(path, &keys.join("."), &error.to_string()))?;
     let (range, replacement) = replacement(path, &document, keys, value)?;
     let mut rendered = raw.to_owned();
     rendered.replace_range(range, &replacement);
@@ -48,15 +48,22 @@ fn replacement(
             return insert(path, document.raw(), parent, keys, index, &replacement);
         };
         if index + 1 == keys.len() {
-            let range = item
-                .as_value()
-                .and_then(Value::span)
-                .ok_or_else(|| super::lsp::invalid(path, "configuration target must be a value"))?;
+            let range = item.as_value().and_then(Value::span).ok_or_else(|| {
+                super::invalid(
+                    path,
+                    &keys.join("."),
+                    "configuration target must be a value",
+                )
+            })?;
             return Ok((range, replacement));
         }
-        table = item
-            .as_table_like()
-            .ok_or_else(|| super::lsp::invalid(path, "configuration key must contain a table"))?;
+        table = item.as_table_like().ok_or_else(|| {
+            super::invalid(
+                path,
+                &keys.join("."),
+                "configuration key must contain a table",
+            )
+        })?;
         parent = Some(item);
     }
     unreachable!("configuration edits always carry at least one key")
@@ -73,7 +80,11 @@ fn insert(
     match parent {
         Some(Item::Value(Value::InlineTable(table))) => {
             let range = table.span().ok_or_else(|| {
-                super::lsp::invalid(path, "configuration inline table has no parsed span")
+                super::invalid(
+                    path,
+                    &keys.join("."),
+                    "configuration inline table has no parsed span",
+                )
             })?;
             let position = range.start + 1;
             let separator = if table.is_empty() { "" } else { "," };
@@ -100,7 +111,11 @@ fn insert(
         )),
         Some(Item::Table(table)) if !table.is_implicit() && missing + 1 == keys.len() => {
             let header = table.span().ok_or_else(|| {
-                super::lsp::invalid(path, "configuration table has no parsed span")
+                super::invalid(
+                    path,
+                    &keys.join("."),
+                    "configuration table has no parsed span",
+                )
             })?;
             let line = lines_inclusive(&raw[header.start..])
                 .next()
@@ -147,36 +162,4 @@ fn key_path(keys: &[&str]) -> String {
         .map(|key| Key::new(*key).to_string())
         .collect::<Vec<_>>()
         .join(".")
-}
-
-pub(super) fn remove(path: &Path, raw: &str, keys: &[&str]) -> Result<String, RiftError> {
-    let document =
-        Document::parse(raw).map_err(|error| super::lsp::invalid(path, &error.to_string()))?;
-    let Some(range) = lookup(&document, keys)
-        .and_then(Item::as_value)
-        .and_then(Value::span)
-    else {
-        return Ok(raw.to_owned());
-    };
-    let mut offset = 0;
-    let mut start = None;
-    for line in lines_inclusive(raw) {
-        let end = offset + line.len();
-        if offset <= range.start && range.start < end {
-            start = Some(offset);
-        }
-        if end >= range.end {
-            let start = start.ok_or_else(|| {
-                super::lsp::invalid(path, "configuration value has no source line")
-            })?;
-            let mut rendered = raw.to_owned();
-            rendered.replace_range(start..end, "");
-            return Ok(rendered);
-        }
-        offset = end;
-    }
-    Err(super::lsp::invalid(
-        path,
-        "configuration value exceeds its source",
-    ))
 }

@@ -2578,6 +2578,9 @@ impl RiftMcp {
     /// The search tool allows you to query the codebase and find relevant symbols, facets, edges
     /// and flows between them. Search supports queries in SPARQL language, and follows the
     /// [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) specification.
+    /// In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
+    /// `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
+    /// `exclude` lists for several globs.
     ///
     /// A query over the captured inventory answers from partly covered facts. A query whose
     /// answer needs every fact answers `unavailable` with `insufficient_coverage` when the
@@ -10651,6 +10654,93 @@ done
         let answer = run_search(&server, "--- ...").await?;
         assert!(answer.results.is_empty());
         assert!(store_ranked(&answer));
+        Ok(())
+    }
+
+    /// A sync served beside a watcher that published a newer tree after the sync read its
+    /// snapshot hands its write for the newer tree, the one current when it hands, never
+    /// for the snapshot it read first; so the store is not set back to a stale tree.
+    #[tokio::test(start_paused = true)]
+    async fn a_served_sync_hands_its_write_for_the_tree_current_at_the_hand() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let (server, double) = server_over_gated_store(root, "").await?;
+        let stale = current_publication(&server).await;
+        double.release_one();
+        fs::write(
+            root.join("lib.rs"),
+            "pub fn beacon() {}\npub fn lantern() {}\n",
+        )?;
+        let mut newer = current_publication(&server).await;
+        for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
+            if newer.reads.tree_revision() != stale.reads.tree_revision()
+                && newer.preparation.is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(SEARCH_TIER_POLL).await;
+            newer = current_publication(&server).await;
+        }
+        assert_ne!(
+            newer.reads.tree_revision(),
+            stale.reads.tree_revision(),
+            "the watcher publishes the edited tree"
+        );
+        let lane = server
+            .lexical
+            .clone()
+            .ok_or("the server opened its lexical lane")?;
+
+        let handed = super::maintenance::hand_current(
+            &server.published,
+            &lane,
+            crate::validation::LexicalWrite::Refresh,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await?;
+
+        assert_eq!(
+            handed.reads.tree_revision(),
+            current_publication(&server).await.reads.tree_revision()
+        );
+        assert_ne!(handed.reads.tree_revision(), stale.reads.tree_revision());
+        Ok(())
+    }
+
+    /// A served sync whose lexical lane ended with the server answers that the server
+    /// stopped, instead of reporting a write the lane dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_served_sync_after_the_lane_ended_answers_that_the_server_stopped() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (server, double) = server_over_gated_store(directory.path(), "").await?;
+        double.release_one();
+        let lane = server
+            .lexical
+            .clone()
+            .ok_or("the server opened its lexical lane")?;
+        server.validation.cancellation.cancel();
+        for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
+            if lane.has_ended() {
+                break;
+            }
+            tokio::time::sleep(SEARCH_TIER_POLL).await;
+        }
+        assert!(lane.has_ended(), "a cancelled server ends its lexical lane");
+
+        let refused = super::maintenance::hand_current(
+            &server.published,
+            &lane,
+            crate::validation::LexicalWrite::Refresh,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .err()
+        .ok_or("a write the ended lane dropped is refused")?;
+
+        assert!(
+            refused.to_string().contains("the server stopped"),
+            "{refused}"
+        );
         Ok(())
     }
 

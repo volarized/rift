@@ -121,8 +121,9 @@ fn render(root: &Path, recommendations: Vec<LspRecommendation>) -> Result<String
             }
         }
         if output.len() as u64 > CONFIGURATION_FILE_BYTES_MAX {
-            return Err(super::lsp::invalid(
+            return Err(super::invalid(
                 &root.join("rift.toml"),
+                "languages",
                 "recommendations exceed the configuration byte limit; narrow source.include and retry",
             ));
         }
@@ -236,7 +237,7 @@ mod tests {
         );
         assert!(output.contains("scope: local:docs"), "{output}");
         assert!(output.contains("scope: local:project-1"), "{output}");
-        assert!(output.contains("'--profile-root=docs space'"), "{output}");
+        assert!(output.contains("root = \"docs space\""), "{output}");
         let commands: Vec<_> = output
             .lines()
             .map(str::trim)
@@ -367,6 +368,44 @@ mod tests {
         Ok(())
     }
 
+    /// A new profile with two recommended languages prints the same profile command on both
+    /// rows, so applying every printed command keeps both languages.
+    #[cfg(unix)]
+    #[test]
+    fn test_new_profile_with_two_languages_applies_both() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        let docs = root.path().join("docs");
+        std::fs::create_dir(&docs)?;
+        std::fs::write(docs.join("package.json"), "{}")?;
+        std::fs::write(docs.join("page.ts"), "export const page = 1;")?;
+        std::fs::write(docs.join("pyproject.toml"), "")?;
+        std::fs::write(docs.join("main.py"), "answer = 1\n")?;
+        let _marker = local_executable(&docs, "node_modules/.bin/typescript-language-server")?;
+        let output = recommend(root.path())?.blocks;
+        let commands: Vec<_> = output
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("rift config set 'profiles."))
+            .collect();
+        assert_eq!(commands.len(), 2, "{output}");
+        assert_eq!(commands[0], commands[1], "{output}");
+        for command in commands {
+            apply_recommendation(root.path(), command)?;
+        }
+        let profile = rift_server::load_configuration(&docs)?;
+        for language in ["python", "typescript"] {
+            assert!(
+                profile
+                    .languages
+                    .get(language)
+                    .is_some_and(|entry| entry.lsp.is_some()),
+                "{language}: {output}"
+            );
+        }
+        Ok(())
+    }
+
     /// The embedded engine recommendation prints the engine, not an executable to install,
     /// and its command writes `embedded` through `rift config set`. Regression for
     /// "executable unavailable: ty; install it" beside the engine this build embeds.
@@ -376,7 +415,7 @@ mod tests {
         use clap::Parser as _;
         let root = tempfile::tempdir()?;
         std::fs::write(root.path().join("main.py"), "answer = 1\n")?;
-        let command = "rift config set '--language=python' '--lsp-embedded=ty'";
+        let command = "rift config set 'languages.python.lsp' '{ embedded = \"ty\" }'";
         let output = render(
             root.path(),
             vec![rift_server::LspRecommendation {
@@ -399,8 +438,8 @@ mod tests {
             "rift",
             "config",
             "set",
-            "--language=python",
-            "--lsp-embedded=ty",
+            "languages.python.lsp",
+            "{ embedded = \"ty\" }",
         ])?;
         let Some(crate::CliCommand::Config { command }) = cli.command else {
             panic!("config set command expected");
@@ -425,10 +464,28 @@ mod tests {
                 "set",
                 "--language=python",
                 "--lsp-embedded=ty",
-                "--lsp-package-manager=uv",
             ])
             .is_err(),
+            "per-feature options are gone"
+        );
+        let cli = crate::Cli::try_parse_from([
+            "rift",
+            "config",
+            "set",
+            "languages.python.lsp",
+            "{ embedded = \"ty\", package_manager = \"uv\" }",
+        ])?;
+        let Some(crate::CliCommand::Config { command }) = cli.command else {
+            panic!("config set command expected");
+        };
+        let before = std::fs::read_to_string(root.path().join("rift.toml"))?;
+        assert!(
+            super::super::run(&command, root.path(), None).is_err(),
             "one selection per language"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("rift.toml"))?,
+            before
         );
         Ok(())
     }
@@ -440,12 +497,8 @@ mod tests {
         let root = tempfile::tempdir()?;
         std::fs::create_dir(root.path().join("docs"))?;
         let arguments = [
-            "--language=typescript",
-            "--profile=docs",
-            "--profile-root=docs",
-            "--lsp-program=node_modules/.bin/typescript-language-server",
-            "--lsp-argument=--stdio",
-            "--lsp-argument=argument's value",
+            "profiles.docs",
+            "{ root = \"docs\", languages = { typescript = { lsp = { command = [\"node_modules/.bin/typescript-language-server\", \"--stdio\", \"argument's value\"] } } } }",
         ]
         .map(str::to_owned);
         let cli = crate::Cli::try_parse_from(
@@ -494,7 +547,7 @@ mod tests {
             .map(str::trim)
             .find(|line| line.starts_with("cd "))
             .ok_or("extra recommendation missing")?;
-        assert!(!command.contains("--profile"), "{command}");
+        assert!(!command.contains("profiles."), "{command}");
         let parsed = std::process::Command::new("sh")
             .args([
                 "-c",

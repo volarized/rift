@@ -98,8 +98,10 @@ remain in effect. A truncated acquisition cannot establish a complete SPARQL ans
 ### Paths and package scope [#search-scope]
 
 A service can select `:scope "global"` for collected dependency facts, or `:scope "all"`
-for the accepted project and dependency contexts. `:paths`, `:packages`, and `:change`
-carry their existing structured values as `rdf:JSON` literals. `:rev` selects a supported
+for the accepted project and dependency contexts. `:paths "src/**"` selects one include
+glob, equivalent to `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts
+`include` and `exclude` lists for several globs. `:packages` and `:change` carry their
+structured values as `rdf:JSON` literals. `:rev` selects a supported
 committed revision. Accepted `local@name` and `local@name:profile` contexts select an extra
 project or profile. `SERVICE :flows` reads `local`.
 
@@ -240,8 +242,15 @@ This request excludes source.
 
 <ReadExample name="local-symbol-selection" />
 
+Each declaration lists its known edges under `in` and `out`, at most 5 per direction, with the
+number shown and the total, such as `in: 2/5`. An edge line names the edge kind, the symbol at the
+other end, and the path and line where that symbol is declared. Outgoing edges occur in the
+declaration; incoming edges name the symbol, so each declaration lists the same ones. A direction
+without edges is left out. When some direction shows fewer edges than its total, the answer ends
+with a note.
+
 Use [`facets`](#tool-facets) to read a declaration with its own source range and edges, and
-[`edges`](#tool-edges) to read the edges of a symbol.
+[`edges`](#tool-edges) to read every edge of a symbol.
 
 `history` answers edges from the symbol. The commit edges come first, newest first, each naming
 its commit as a `rift://revision/git/<commit>` revision with the commit's author and the path the

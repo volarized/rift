@@ -194,24 +194,20 @@ impl GrepRequest {
         let (limit, page) = paging(self.head_limit, self.offset)?;
         let pattern = serde_json::to_string(&pattern).ok()?;
         let mut selection = format!("?hit :pattern {pattern}; :index ?index; :path ?path");
-        if !include.is_empty() {
+        if let [glob] = include.as_slice() {
+            let glob = serde_json::to_string(glob).ok()?;
+            write!(selection, "; :paths {glob}").ok()?;
+        } else if !include.is_empty() {
             let paths = serde_json::json!({"include": include}).to_string();
             let paths = paths.replace('\\', "\\\\").replace('\'', "\\'");
-            write!(
-                selection,
-                "; :paths '{paths}'^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON>"
-            )
-            .ok()?;
+            write!(selection, "; :paths '{paths}'^^rdf:JSON").ok()?;
         }
         let projection = if self.files_only {
             selection.push_str("; :target 'file' .");
             "?path"
         } else {
-            selection.push_str(
-                " . OPTIONAL { ?hit :symbol ?symbol } OPTIONAL { ?hit :line ?line } \
-                 OPTIONAL { ?hit :start ?start; :end ?end } OPTIONAL { ?hit :source ?source }",
-            );
-            "?path ?symbol ?line ?start ?end ?source"
+            selection.push_str("; :line ?line; :source ?source");
+            "?path ?line ?source"
         };
         let query =
             format!("SELECT {projection} {{ SERVICE :search {{ {selection} }} }} ORDER BY ?index");
@@ -416,6 +412,22 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_line_suggestion_projects_only_the_grep_answer() {
+        let suggestion = GrepRequest::lines(r"cfg\(test\)".to_owned())
+            .suggestion(&[GrepPath::Directory("src".to_owned())])
+            .expect("the grep maps");
+        let arguments: Value = serde_json::from_str(&suggestion).expect("arguments are JSON");
+        assert_eq!(
+            arguments["query"],
+            r#"SELECT ?path ?line ?source { SERVICE :search { ?hit :pattern "cfg\\(test\\)"; :index ?index; :path ?path; :paths "src/**"; :line ?line; :source ?source } } ORDER BY ?index"#
+        );
+        assert_eq!(
+            served_search_call(&suggestion),
+            json!({"pattern": r"cfg\(test\)", "paths": {"include": ["src/**"]}})
+        );
+    }
+
+    #[test]
     fn the_recorded_grep_calls_map_to_their_pattern() {
         for pattern in ["tokenize\\(", "ParsedQuery", "TODO|FIXME"] {
             let input = json!({"pattern": pattern, "output_mode": "content", "-n": true});
@@ -558,6 +570,13 @@ pub(super) mod tests {
         let joined = request
             .suggestion(&[src.clone(), examples, src.clone()])
             .expect("directories map");
+        let arguments: Value = serde_json::from_str(&joined).expect("arguments are JSON");
+        assert!(
+            arguments["query"]
+                .as_str()
+                .expect("query is a string")
+                .contains("^^rdf:JSON")
+        );
         assert_eq!(
             served_search_call(&joined),
             json!({"pattern": "x", "paths": {"include": ["src/**", "examples/**"]}})

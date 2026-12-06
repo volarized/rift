@@ -112,7 +112,12 @@ when its 30-second wait for publication ends with that same server still serving
 The server is an [Axum](https://docs.rs/axum) application on the [Tokio](https://tokio.rs)
 runtime. MCP clients use its `/api/mcp` route, which serves Streamable HTTP through
 [rmcp](https://github.com/modelcontextprotocol/rust-sdk)'s service layer. `/api/stop` serves
-`rift server stop`.
+`rift server stop`. `/api/index/sync` serves `rift index sync` while the server holds the
+workspace: a `POST` starts a sync over the publication the server serves and answers its id,
+and `GET /api/index/sync/{id}` reads the steps that sync passed and how it ended. A request
+beside a running sync follows that sync, except a full one beside an initial one, which the
+server refuses until the running sync ends. The server's history lane keeps the Git
+revisions, so a sync in the server analyzes none itself.
 
 <VersionBadge version="v0.0.62" />
 
@@ -1116,7 +1121,8 @@ reuse but leaves the retained entry counted until replacement, clearing, or drop
 analysis is ready, `index.pages` once the documentation pages are written, and
 `history.revisions` for each Git revision it analyzes and writes. The command reads these
 counters in its own process every 100 ms and shows them on its stage lines, so the terminal and
-an OTLP collector read one instrument.
+an OTLP collector read one instrument. When a server serves the workspace, the command hands the
+sync to that server, reads its status every 250 ms, and shows the counts the server reports.
 
 The Tokio readings load the counters of Tokio's stable `RuntimeMetrics` for the runtime that
 installed the subscriber: `tokio.runtime.worker.count`, `tokio.runtime.task.count`,

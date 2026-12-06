@@ -137,7 +137,7 @@ async fn map_profile_advice_requires_reconnect_before_named_project_reads() -> T
     let client = proxy_client(root).await?;
     await_workspace_ready(&client).await?;
     let recommendation = recommendation(&map(&client).await?, "docs");
-    assert!(recommendation.command.contains("--profile=docs"));
+    assert!(recommendation.command.contains("'profiles.docs'"));
     apply(root, &recommendation).await?;
     assert!(
         !docs.join("rift.toml").exists(),

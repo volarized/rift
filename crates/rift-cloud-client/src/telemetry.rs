@@ -12,7 +12,7 @@ use serde::Deserialize;
 pub const USER_CONFIGURATION_FILE: &str = ".rift/config.toml";
 
 /// Notice shown before counted archive requests.
-pub const REQUEST_STATISTICS_NOTICE: &str = "Rift collects aggregate download and cloud request statistics by default to measure adoption and improve the service.\nYou can disable cloud and update statistics: rift config set --telemetry.disabled=true --user\nFor installation, set RIFT_TELEMETRY_DISABLED=true before running the installer.\nDetails: https://volar.sh/rift/docs/privacy";
+pub const REQUEST_STATISTICS_NOTICE: &str = "Rift collects aggregate download and cloud request statistics by default to measure adoption and improve the service.\nYou can disable cloud and update statistics: rift config set --user telemetry.disabled true\nFor installation, set RIFT_TELEMETRY_DISABLED=true before running the installer.\nDetails: https://volar.sh/rift/docs/privacy";
 
 /// Project, user, and environment opt-out settings for existing network requests.
 #[derive(Clone, Debug, Eq, PartialEq)]

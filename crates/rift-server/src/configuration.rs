@@ -35,21 +35,17 @@ pub fn load_configuration(root: &Path) -> Result<WorkspaceConfiguration, RiftErr
     let file = configuration_file(root);
     let configuration_root = file.parent().unwrap_or(root);
     let document = read_document(configuration_root)?;
+    if configuration_root == root {
+        return accept_root(
+            root,
+            document.as_deref(),
+            &ConfigurationEnvironment::from_process(),
+        );
+    }
     let configuration = accept_workspace(
         document.as_deref(),
         &ConfigurationEnvironment::from_process(),
     )?;
-    if configuration_root == root {
-        validate_profile_roots(root, &configuration)?;
-        let nested = nested_extra_folders(root, &configuration);
-        let configuration = configuration
-            .with_profile_exclusions()
-            .with_folder_exclusions(&nested);
-        configuration
-            .validate()
-            .map_err(|violation| rift_core::configuration_violation_error(&violation))?;
-        return Ok(configuration);
-    }
     let selected =
         std::fs::canonicalize(root).map_err(|error| profile_invalid("", &error.to_string()))?;
     let profiles = profile_roots(configuration_root, &configuration)?;
@@ -61,6 +57,48 @@ pub fn load_configuration(root: &Path) -> Result<WorkspaceConfiguration, RiftErr
             || accept_workspace(None, &ConfigurationEnvironment::from_process()),
             Ok,
         )
+}
+
+/// Accepts `document` as the `rift.toml` of the project at `root` with every check
+/// [`load_configuration`] and the index's language policy apply to that file, without
+/// `RIFT_*` overrides, so a writer refuses a document the next load or index would refuse.
+///
+/// # Errors
+///
+/// Returns [`RiftError`] for an undocumented shape, an unshipped language without an include
+/// list, an unavailable, escaping, or overlapping profile root, or a value outside a
+/// documented bound.
+pub fn accept_root_document(root: &Path, document: &str) -> Result<(), RiftError> {
+    let normalized = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let configuration = accept_root(
+        &normalized,
+        Some(document),
+        &ConfigurationEnvironment::default(),
+    )?;
+    rift_index::WorkspaceLanguagePolicy::build(
+        &normalized,
+        &rift_core::LanguageFileSelections::from(&configuration),
+        &rift_core::TextFileInclusion::from(&configuration),
+    )
+    .map(drop)
+}
+
+/// The root project's configuration: shape, profile roots, exclusions, and bounds.
+fn accept_root(
+    root: &Path,
+    document: Option<&str>,
+    environment: &ConfigurationEnvironment,
+) -> Result<WorkspaceConfiguration, RiftError> {
+    let configuration = accept_workspace(document, environment)?;
+    validate_profile_roots(root, &configuration)?;
+    let nested = nested_extra_folders(root, &configuration);
+    let configuration = configuration
+        .with_profile_exclusions()
+        .with_folder_exclusions(&nested);
+    configuration
+        .validate()
+        .map_err(|violation| rift_core::configuration_violation_error(&violation))?;
+    Ok(configuration)
 }
 
 /// Returns the repository root configuration file for one selected project.

@@ -981,9 +981,28 @@ async fn a_package_list_reads_each_release_with_one_request() -> TestResult {
         Some(2),
         "{answer:#}"
     );
+    let helper = &ids[1];
+    let place = global_api::collected_hit(SymbolFixture::Valid, "helper_beacon", false);
+    for entry in answer["symbols"]
+        .as_array()
+        .ok_or("the answer lists entries")?
+    {
+        assert_eq!(
+            entry["declarations"][0]["edges"],
+            json!([{"direction": "out", "total": 1, "shown": 1, "edges": [{
+                "kind": "contains", "fqdn": helper, "unit": place["unit"], "line": place["line"]
+            }]}]),
+            "{answer:#}"
+        );
+    }
+    // One list read, one read placing the listed symbols, and one edge read: the fixture
+    // serves `out` alone, so the client refuses `in` before sending it.
     let symbols = bodies("/v1/symbols").await;
-    assert_eq!(symbols.len(), 1, "{symbols:#?}");
+    assert_eq!(symbols.len(), 2, "{symbols:#?}");
     assert_eq!(symbols[0]["fqdn"], listed);
+    assert_eq!(symbols[1]["fqdn"], json!(helper));
+    let edges = bodies("/v1/edges").await;
+    assert_eq!(edges.len(), 1, "{edges:#?}");
 
     let answer = workspace_client::call_retrying_acceptance(
         &client,
@@ -998,13 +1017,10 @@ async fn a_package_list_reads_each_release_with_one_request() -> TestResult {
         .collect::<Vec<_>>();
     assert_eq!(outcomes, [json!("found"), json!("found")], "{answer:#}");
     let symbols = bodies("/v1/symbols").await;
-    assert_eq!(symbols.len(), 2, "{symbols:#?}");
-    assert_eq!(symbols[1]["fqdn"], listed);
+    assert_eq!(symbols.len(), 3, "{symbols:#?}");
+    assert_eq!(symbols[2]["fqdn"], listed);
     let edges = bodies("/v1/edges").await;
-    assert!(
-        (1..=2).contains(&edges.len()),
-        "one request per direction: {edges:#?}"
-    );
+    assert_eq!(edges.len(), 2, "one more `out` request: {edges:#?}");
     assert!(
         edges.iter().all(|body| body["edges"]["fqdn"] == listed),
         "{edges:#?}"
@@ -1073,11 +1089,13 @@ async fn a_refused_release_keeps_other_symbols_and_edges_in_list_order() -> Test
         .filter_map(|request| request.body)
         .map(|body| body["fqdn"].clone())
         .collect::<Vec<_>>();
+    // The `symbols` read places the symbol its facet's edge lists, `helper`, in one more read.
     assert_eq!(
         exact,
         [
             json!(refused),
             json!(beacon),
+            json!(helper),
             json!(refused),
             json!(beacon),
             json!(refused),

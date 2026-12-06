@@ -18,6 +18,25 @@ error_namespace! {
         },
     }
 
+    index_sync_failed {
+        message = "the index sync the serving rift server ran failed: {detail}",
+        action = "fix the reported cause and run the sync again; `rift server logs --level error` shows what the server recorded",
+        fields = {
+            detail: required(string),
+            server_slug: optional(string),
+        },
+    }
+
+    index_sync_served {
+        message = "a rift server serves this workspace and did not take the sync",
+        action = "wait until `rift server status` reports serving and retry, or run `rift server stop` and sync again",
+        fields = {
+            detail: optional(string),
+            listening: optional(string),
+            pid: optional(pid),
+        },
+    }
+
     install_home_unresolved {
         message = "the operator's home directory could not be resolved",
         action = "set HOME (or USERPROFILE on Windows) and retry `rift install claude --user`",

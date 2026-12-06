@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::documentation::DocumentationContext;
 use crate::identity::{Registry, SymbolFqdn};
 use crate::read::{
-    MAX_RESULTS_DEFAULT, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination, ReadWarning, SourceExcerpt,
-    SourceUnitId, Symbol, SymbolHistory, SymbolInclude,
+    ExactKind, MAX_RESULTS_DEFAULT, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination, ProjectPath,
+    ReadWarning, SourceExcerpt, SourceUnitId, Symbol, SymbolHistory, SymbolInclude,
+    TraversalDirection,
 };
 use crate::revision::Revision;
 use crate::symbol_read::{
@@ -118,7 +119,10 @@ impl SymbolsParams {
     }
 }
 
-/// One returned declaration with its selected exact source.
+/// Most edges a declaration lists in one direction.
+pub const FACET_EDGES_SHOWN_MAX: u64 = 5;
+
+/// One returned declaration with its selected exact source and its edges.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolFacet {
@@ -128,11 +132,84 @@ pub struct SymbolFacet {
     /// Exact bytes of the declaration when selected and available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceExcerpt>,
+    /// The known edges of the declaration, `in` before `out`; a direction without edges is
+    /// omitted. Outgoing edges occur in this declaration. Incoming edges name the symbol, not
+    /// one declaration, so each declaration lists the same ones. The `edges` tool lists every
+    /// edge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 2))]
+    pub edges: Vec<FacetEdges>,
+}
+
+/// The edges of a declaration in one direction: the first ones and the total.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FacetEdges {
+    /// Whether the edges arrive at (`in`) or leave (`out`) the symbol.
+    pub direction: TraversalDirection,
+    /// The number of known edges in this direction.
+    #[schemars(range(min = 1_u64))]
+    pub total: u64,
+    /// The number of edges listed, at most 5.
+    #[schemars(range(min = 1_u64, max = FACET_EDGES_SHOWN_MAX))]
+    pub shown: u64,
+    /// The listed edges, in deterministic order.
+    #[schemars(length(min = 1, max = FACET_EDGES_SHOWN_MAX))]
+    pub edges: Vec<FacetEdge>,
+}
+
+impl FacetEdges {
+    fn is_valid(&self) -> bool {
+        u64::try_from(self.edges.len()).is_ok_and(|listed| listed == self.shown)
+            && self.shown > 0
+            && self.shown <= self.total.min(FACET_EDGES_SHOWN_MAX)
+            && self.edges.iter().all(FacetEdge::is_valid)
+    }
+}
+
+/// One listed edge: its kind and the symbol at the other end, with where that symbol is
+/// declared.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FacetEdge {
+    /// The edge kind from its provider.
+    pub kind: ExactKind,
+    /// The symbol FQDN at the other end of the edge.
+    pub fqdn: SymbolFqdn,
+    /// Repository-relative path of the other symbol's declaration. At most one of `path` and
+    /// `unit` is present; neither when the declaration is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<ProjectPath>,
+    /// Released source unit of the other symbol's declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<SourceUnitId>,
+    /// One-based line where the other symbol's declaration begins, beside its `path` or `unit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_u64))]
+    pub line: Option<u64>,
+}
+
+impl FacetEdge {
+    fn is_valid(&self) -> bool {
+        self.kind.is_valid()
+            && !(self.path.is_some() && self.unit.is_some())
+            && (self.path.is_some() || self.unit.is_some()) == self.line.is_some()
+            && self.line.is_none_or(|line| line > 0)
+    }
 }
 
 impl SymbolFacet {
     fn is_valid_for(&self, symbol: &Symbol) -> bool {
         self.binding.is_valid_for(symbol)
+            && self.edges.iter().all(FacetEdges::is_valid)
+            && match self.edges.as_slice() {
+                [] | [_] => true,
+                [first, second] => {
+                    first.direction == TraversalDirection::In
+                        && second.direction == TraversalDirection::Out
+                }
+                _ => false,
+            }
             && self.source.as_ref().is_none_or(|source| {
                 source.span.range == self.binding.range
                     && u64::try_from(source.text.len()).is_ok_and(|bytes| {
@@ -288,6 +365,7 @@ impl SymbolResult {
                         .map(|binding| SymbolFacet {
                             binding,
                             source: None,
+                            edges: Vec::new(),
                         })
                         .collect(),
                     pagination,
@@ -447,6 +525,94 @@ mod tests {
         for invalid in [json!({}), json!({"outcome":"missing"}), json!({"fqdn":ID})] {
             assert!(!validator.is_valid(&invalid), "{invalid}");
             assert!(serde_json::from_value::<SymbolResult>(invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn facet_edges_round_trip_with_direction_totals_and_locations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const MAIN: &str = "rift://symbol/local/~/rust/app#main";
+        const NEXT: &str = "rift://symbol/local/~/rust/app/lexer#next";
+        let facet = |edges: serde_json::Value| {
+            json!({
+                "symbol":{"fqdn":ID,"language":"rust","name":"parse","kind":"function"},
+                "revision":REVISION,
+                "declarations":[{
+                    "origin": {"location": "project", "source_kind": "authored"},
+                    "path": "src/parser.rs", "range": {"start": 0, "end": 12}, "line": 1,
+                    "signature_indices": [], "type_indices": [], "documentation_indices": [],
+                    "edges": edges
+                }],
+                "pagination":{"page":1,"pages":1,"max_results":10,"total":1}
+            })
+        };
+        let edge_in = json!({"direction": "in", "total": 7, "shown": 1, "edges": [
+            {"kind": "calls", "fqdn": MAIN, "path": "src/main.rs", "line": 18}
+        ]});
+        let edge_out = json!({"direction": "out", "total": 1, "shown": 1, "edges": [
+            {"kind": "calls", "fqdn": NEXT}
+        ]});
+        let schema = serde_json::to_value(schemars::schema_for!(SymbolResult))?;
+        let validator = jsonschema::validator_for(&schema)?;
+        let requested = SymbolFqdn::parse(ID)?;
+        let value = facet(json!([edge_in, edge_out]));
+        assert!(validator.is_valid(&value), "{value}");
+        let answer: SymbolResult = serde_json::from_value(value.clone())?;
+        assert!(answer.is_valid_for(&requested), "{answer:?}");
+        let SymbolResult::Found(found) = &answer else {
+            return Err("a found answer".into());
+        };
+        let [in_edges, out_edges] = found.declarations[0].edges.as_slice() else {
+            return Err("two directions".into());
+        };
+        assert_eq!(
+            (in_edges.direction, in_edges.total, in_edges.shown),
+            (TraversalDirection::In, 7, 1)
+        );
+        assert_eq!(in_edges.edges[0].line, Some(18));
+        assert_eq!(out_edges.edges[0].path, None);
+        assert_eq!(serde_json::to_value(&answer)?, value);
+
+        let six = (0..6)
+            .map(|index| json!({"kind": "calls", "fqdn": format!("{MAIN}{index}")}))
+            .collect::<Vec<_>>();
+        for (refused, by_schema) in [
+            (json!([edge_out, edge_in]), false),
+            (json!([edge_in, edge_in]), false),
+            (
+                json!([{"direction": "in", "total": 1, "shown": 2, "edges": [
+                    {"kind": "calls", "fqdn": MAIN}, {"kind": "calls", "fqdn": NEXT}
+                ]}]),
+                false,
+            ),
+            (
+                json!([{"direction": "in", "total": 2, "shown": 1, "edges": [
+                    {"kind": "calls", "fqdn": MAIN}, {"kind": "calls", "fqdn": NEXT}
+                ]}]),
+                false,
+            ),
+            (
+                json!([{"direction": "in", "total": 9, "shown": 6, "edges": six}]),
+                true,
+            ),
+            (
+                json!([{"direction": "in", "total": 1, "shown": 1, "edges": [
+                    {"kind": "calls", "fqdn": MAIN, "path": "src/main.rs"}
+                ]}]),
+                false,
+            ),
+            (
+                json!([{"direction": "in", "total": 0, "shown": 0, "edges": []}]),
+                true,
+            ),
+        ] {
+            let value = facet(refused);
+            if by_schema {
+                assert!(!validator.is_valid(&value), "{value}");
+            }
+            let answer: SymbolResult = serde_json::from_value(value.clone())?;
+            assert!(!answer.is_valid_for(&requested), "{value}");
         }
         Ok(())
     }

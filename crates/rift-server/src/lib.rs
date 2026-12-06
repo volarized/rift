@@ -21,7 +21,8 @@ mod traversal;
 pub use callee::{CalleeDeclaration, CalleePackage, CalleeRoots, PackageCallee};
 pub use change::search_change;
 pub use configuration::{
-    CONFIGURATION_FILE_BYTES_MAX, configuration_file, load_configuration, profile_roots,
+    CONFIGURATION_FILE_BYTES_MAX, accept_root_document, configuration_file, load_configuration,
+    profile_roots,
 };
 pub use engine::{EnginePool, EngineSlot, EngineWalkDeadline, LspProcessKey};
 pub use engine_read::{

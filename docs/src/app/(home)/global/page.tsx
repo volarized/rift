@@ -58,8 +58,8 @@ export default function GlobalPage() {
         }
       >
         <p className="text-muted-foreground">
-          The global index holds facts about top-used OSS dependencies. This page sends each request
-          from your browser straight to the global API.
+          Rift provides detailed codebase intelligence about most popular OSS libraries. You can
+          take a look at the collected information via API and MCP interfaces below.
         </p>
       </GlobalConsole>
     </main>

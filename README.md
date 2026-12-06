@@ -1,8 +1,8 @@
 # Rift
 
-[![Rift - Codebase Intelligence Layer for agents and humans](docs/public/og.png)](https://volar.sh/rift/)
+[![Rift - Codebase intelligence layer for agents and humans](docs/public/og.png)](https://volar.sh/rift/)
 
-Rift is a Codebase Intelligence Layer for agents and humans.
+Rift is a codebase intelligence layer for agents and humans.
 
 📖 [Read the documentation](https://volar.sh/rift/docs/)
 
@@ -81,8 +81,8 @@ just generate-check
 ## Rust development
 
 Rust uses the toolchain pinned by `rust-toolchain.toml`. Install `uv`, `just`, `cargo-audit`,
-`cargo-deny`, `cargo-llvm-cov`, `cargo-nextest`, and `oas3-gen 0.28.0`, then run checks from the
-repository root.
+`cargo-deny`, `cargo-llvm-cov`, `cargo-nextest`, `oas3-gen 0.28.0`, `bun`, and Trivy
+(`brew install trivy`), then run checks from the repository root.
 Python developer tooling lives in the locked `rift-dev` package under `dev/`:
 
 | Command | Check |
@@ -93,6 +93,7 @@ Python developer tooling lives in the locked `rift-dev` package under `dev/`:
 | `just clippy` | Strict Clippy policy |
 | `just docs` | Warning-free Rust documentation |
 | `just audit` | Advisory, license, ban, and source policy |
+| `just bun-audit` | High and critical advisories in every bun package |
 | `just test` | Unit tests without model downloads or corpus checkouts |
 | `just doctest` | Rust documentation examples |
 | `just release-test` | Release archive contract |
@@ -130,8 +131,12 @@ uv sync --locked --project dev --group dev
 git config --local core.hooksPath .githooks
 ```
 
-The hook runs `just quick-gate`. [Testing](docs/content/docs/developer/testing.mdx) covers its
-checks and the full `just rust-gate`.
+The hook runs `just quick-gate` and the Trivy secret scan of the staged files on every commit.
+A commit that changes a Cargo manifest, `Cargo.lock` or `deny.toml` also runs `just audit`. One
+that changes a `package.json` or `bun.lock` runs `just bun-audit`, and one that changes any
+lockfile or package manifest runs the full Trivy scan.
+[Testing](docs/content/docs/developer/testing.mdx) covers these checks and the full
+`just rust-gate`.
 
 ## Rift releases
 

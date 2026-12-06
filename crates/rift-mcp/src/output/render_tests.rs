@@ -3579,6 +3579,7 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
                 },
                 text: source.to_owned(),
             }),
+            edges: Vec::new(),
         }],
         symbol: Box::new(logical),
         revision: tree_revision(),
@@ -3594,6 +3595,132 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
             source.len()
         )
     );
+}
+
+/// Asserts that `text` holds each edge direction and edge line the JSON of `answer` carries.
+fn assert_text_carries_each_json_edge(
+    text: &str,
+    answer: &rift_protocol::mcp_symbol::SymbolsResult,
+) {
+    let json = serde_json::to_value(answer).expect("answer serializes");
+    for direction in json["symbols"][0]["declarations"][0]["edges"]
+        .as_array()
+        .expect("edge directions")
+    {
+        let name = direction["direction"].as_str().expect("direction");
+        assert!(text.contains(&format!(
+            "\t{name}: {}/{}\n",
+            direction["shown"], direction["total"]
+        )));
+        for edge in direction["edges"].as_array().expect("edges") {
+            let line = format!(
+                "\t\t{} | {} | {}:{}\n",
+                edge["kind"].as_str().expect("kind"),
+                edge["fqdn"].as_str().expect("fqdn"),
+                edge["path"].as_str().expect("path"),
+                edge["line"]
+            );
+            assert!(text.contains(&line), "{line}");
+        }
+    }
+}
+
+#[test]
+fn symbols_render_each_facet_edge_direction_with_shown_and_total() {
+    use rift_protocol::mcp_symbol::{
+        FacetEdge, FacetEdges, FoundSymbol, SymbolFacet, SymbolResult, SymbolsResult,
+    };
+    use rift_protocol::read::TraversalDirection;
+    let id = "rift://symbol/local/~/rust/example_project/config#load_config";
+    let main = "rift://symbol/local/~/rust/example_project#main";
+    let init = "rift://symbol/local/~/rust/example_project#init";
+    let parse = "rift://symbol/local/~/rust/example_project/config#parse_config";
+    let edge = |fqdn: &str, path: &str, line| FacetEdge {
+        kind: ExactKind("calls".to_owned()),
+        fqdn: SymbolFqdn::parse(fqdn).expect("canonical symbol FQDN"),
+        path: Some(project_path(path)),
+        unit: None,
+        line: Some(line),
+    };
+    let mut logical = symbol(Some(id), "load_config");
+    logical.documentation.push(Documentation {
+        format: DocumentationFormat::Plain,
+        text: "Loads the workspace configuration from `rift.toml`.".to_owned(),
+    });
+    let facet = |edges| SymbolFacet {
+        binding: rift_protocol::symbol_read::SymbolFacet {
+            origin: logical.origin.clone(),
+            path: Some(project_path("src/config.rs")),
+            unit: None,
+            range: range(218, 361),
+            line: 11,
+            signature_indices: Vec::new(),
+            type_indices: Vec::new(),
+            documentation_indices: vec![0],
+        },
+        source: None,
+        edges,
+    };
+    let found = |edges| {
+        SymbolResult::Found(Box::new(FoundSymbol {
+            declarations: vec![facet(edges)],
+            symbol: Box::new(logical.clone()),
+            revision: tree_revision(),
+            pagination: Pagination::new(1, 10, 1),
+            history: None,
+            documentation: None,
+            warnings: Vec::new(),
+        }))
+    };
+    let answer = SymbolsResult {
+        symbols: vec![found(vec![
+            FacetEdges {
+                direction: TraversalDirection::In,
+                total: 5,
+                shown: 2,
+                edges: vec![edge(main, "src/main.rs", 18), edge(init, "src/lib.rs", 32)],
+            },
+            FacetEdges {
+                direction: TraversalDirection::Out,
+                total: 1,
+                shown: 1,
+                edges: vec![edge(parse, "src/config.rs", 24)],
+            },
+        ])],
+    };
+    let text = rendered(&answer);
+    assert_eq!(
+        text,
+        format!(
+            "{id}\nfacet:\n\tsrc/config.rs:11 | bytes 218..361\n\tdoc:\n\t\tLoads the workspace configuration from `rift.toml`.\n\
+             \tin: 2/5\n\t\tcalls | {main} | src/main.rs:18\n\t\tcalls | {init} | src/lib.rs:32\n\
+             \tout: 1/1\n\t\tcalls | {parse} | src/config.rs:24\n\
+             \nnote: to show more edges, use search or edges tool.\n"
+        )
+    );
+    assert_no_trailing_space(&text);
+    assert_text_carries_each_json_edge(&text, &answer);
+
+    let complete = SymbolsResult {
+        symbols: vec![found(vec![FacetEdges {
+            direction: TraversalDirection::Out,
+            total: 1,
+            shown: 1,
+            edges: vec![edge(parse, "src/config.rs", 24)],
+        }])],
+    };
+    let text = rendered(&complete);
+    assert!(
+        text.ends_with(&format!(
+            "\tout: 1/1\n\t\tcalls | {parse} | src/config.rs:24\n"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("in:") && !text.contains("note:"), "{text}");
+    let bare = rendered(&SymbolsResult {
+        symbols: vec![found(Vec::new())],
+    });
+    assert!(!bare.contains("in:") && !bare.contains("out:"), "{bare}");
 }
 
 #[test]

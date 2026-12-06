@@ -591,6 +591,11 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             ],
         ),
         (
+            Code::TemporarilyUnavailable,
+            Retry::OperatorAction,
+            &["rift.cli.index_sync_failed", "rift.cli.index_sync_served"],
+        ),
+        (
             Code::UnsupportedPath,
             Retry::Never,
             &[

@@ -29,7 +29,7 @@ const BUILD_CHECKOUT: rift_mcp::BuildCheckout =
 #[command(
     name = "rift",
     version = env!("CARGO_PKG_VERSION"),
-    about = "Codebase Intelligence Layer"
+    about = "Codebase intelligence layer"
 )]
 struct Cli {
     /// When to color output: `auto` follows the terminal, `NO_COLOR`, and `CLICOLOR_FORCE`.
@@ -520,6 +520,8 @@ fn report_error(output: &Output, path: &str, error: &CliError) {
 
 fn cli_code(error: &rift_error::RiftError) -> String {
     match error.slug().as_str() {
+        "rift.cli.index_sync_failed" => "index_sync_failed",
+        "rift.cli.index_sync_served" => "index_sync_served",
         "rift.cli.server_already_serving" => "server_already_serving",
         "rift.cli.server_spawn_failed" | "rift.cli.server_start_exited" => "server_start_failed",
         "rift.cli.server_start_timed_out" => "server_start_timed_out",
@@ -838,7 +840,7 @@ mod tests {
 
     /// `rift --help` with color off.
     const HELP: &str = concat!(
-        "Codebase Intelligence Layer\n",
+        "Codebase intelligence layer\n",
         "\n",
         "Usage: rift [OPTIONS] [COMMAND]\n",
         "\n",
@@ -890,7 +892,7 @@ mod tests {
             })
             .collect();
         assert!(
-            printed[0].contains("Codebase Intelligence Layer"),
+            printed[0].contains("Codebase intelligence layer"),
             "{printed:?}"
         );
         assert!(

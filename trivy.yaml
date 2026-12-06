@@ -1,0 +1,18 @@
+# Trivy filesystem scan for `just trivy`, the pre-commit hook and CI: vulnerabilities in every
+# lockfile, secrets and misconfiguration. Build output and installed packages are skipped.
+exit-code: 1
+quiet: true
+pkg:
+  include-dev-deps: true
+scan:
+  scanners:
+    - vuln
+    - secret
+    - misconfig
+  skip-dirs:
+    - "**/target"
+    - "**/node_modules"
+    - "**/.venv"
+    - "**/.next"
+    - ".rift"
+    - "docs/out"
