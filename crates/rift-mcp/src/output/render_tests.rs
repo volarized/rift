@@ -3579,6 +3579,7 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
                 },
                 text: source.to_owned(),
             }),
+            edges: Vec::new(),
         }],
         symbol: Box::new(logical),
         revision: tree_revision(),
