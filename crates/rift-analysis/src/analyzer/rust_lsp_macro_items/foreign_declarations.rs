@@ -7,7 +7,9 @@ use rift_protocol::{
     index::{PackagePublication, PackageSourceUnit, PackageSymbol},
     read::{SourceKind, SymbolFqdn, SymbolKind},
 };
-use rift_syntax::{ByteRange, SyntaxElement, SyntaxLimits};
+use rift_syntax::{
+    ByteRange, RustAttribute, RustGrammarSyntaxKind as K, SyntaxElement, SyntaxLimits,
+};
 
 use super::{
     Candidate, Definition, ItemKind, RustLspMacroSite, parse, range, same_source, text_at,
@@ -203,7 +205,7 @@ fn signature<'source>(
         .find(|el| el.kind == "visibility_modifier")
         .and_then(|el| text_at(source, range(el.range)?))
         .map(str::to_owned);
-    let mut words = Vec::new();
+    let mut words = link_name(source, index, elements, children, limits)?;
     if !rift_syntax::tokens(source, item.range, limits, |token| {
         let Some(text) = range(token).and_then(|span| text_at(source, span)) else {
             return false;
@@ -246,6 +248,69 @@ fn signature<'source>(
         parameters,
         visibility,
     })
+}
+
+/// Tokens of at most one checked `#[link_name = "..."]` before a signature.
+/// Doc attributes represent authored comments (rust-analyzer renders them as raw
+/// strings) and contribute no matched tokens.
+/// Any other attribute is opaque and refuses the signature.
+fn link_name<'source>(
+    source: &'source str,
+    index: usize,
+    elements: &[SyntaxElement],
+    children: &[Vec<usize>],
+    limits: SyntaxLimits,
+) -> Option<Vec<(ByteRange, &'source str)>> {
+    let siblings = &children[elements[index].parent?];
+    let position = siblings.iter().position(|&sibling| sibling == index)?;
+    let attributes = siblings[..position]
+        .iter()
+        .rev()
+        .take_while(|&&sibling| K::AttributeItem.matches(elements[sibling].kind));
+    let mut words = Vec::new();
+    for &attribute in attributes {
+        let mut tokens = Vec::new();
+        if !rift_syntax::tokens(source, elements[attribute].range, limits, |token| {
+            let Some(text) = range(token).and_then(|span| text_at(source, span)) else {
+                return false;
+            };
+            tokens.push((token, text));
+            true
+        }) {
+            return None;
+        }
+        let [
+            (_, "#"),
+            (_, "["),
+            (_, name),
+            (_, "="),
+            (value, _),
+            (_, "]"),
+        ] = tokens.as_slice()
+        else {
+            return None;
+        };
+        if !children[attribute]
+            .iter()
+            .flat_map(|&node| &children[node])
+            .map(|&node| &elements[node])
+            .any(|node| {
+                node.range == *value
+                    && matches!(
+                        K::parse(node.kind),
+                        Some(K::StringLiteral | K::RawStringLiteral)
+                    )
+            })
+        {
+            return None;
+        }
+        match RustAttribute::parse(name)? {
+            RustAttribute::Doc => {}
+            RustAttribute::LinkName if words.is_empty() => words = tokens,
+            _ => return None,
+        }
+    }
+    Some(words)
 }
 
 pub(super) fn confirm(
@@ -485,6 +550,78 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             if visible.len() == 5 {
                 assert_eq!(parents.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_signatures_keep_rust_names_after_checked_link_names() {
+        let path = ProjectPath::new("src/lib.rs").expect("source path");
+        let attributed = "imports! { #[link_name = \"native_value\"] pub fn written_func(argument: u32) -> i32; }";
+        let plain = "imports! { pub fn written_func(argument: u32) -> i32; }";
+        let opaque = "imports! { #[cfg(unix)] pub fn written_func(argument: u32) -> i32; }";
+        let linked = "unsafe extern \"C\" { #[link_name = \"native_value\"] pub fn written_func(argument:u32)->i32; }";
+        for (source, expansion, expected) in [
+            (attributed, linked, vec!["written_func", "argument"]),
+            (
+                "imports! { /// Reads.\n pub fn written_func(argument: u32) -> i32; }",
+                "unsafe extern \"C\" { #[doc = r\" Reads.\"] pub fn written_func(argument:u32)->i32; }",
+                vec!["written_func", "argument"],
+            ),
+            (
+                "imports! { /// Reads.\n #[link_name = \"native_value\"] pub fn written_func(argument: u32) -> i32; }",
+                "unsafe extern \"C\" { #[doc = r\" Reads.\"] #[link_name = \"native_value\"] pub fn written_func(argument:u32)->i32; }",
+                vec!["written_func", "argument"],
+            ),
+            (
+                "imports! { #[link_name = \"native_value\"] /// Reads.\n pub fn written_func(argument: u32) -> i32; }",
+                "unsafe extern \"C\" { #[link_name = \"native_value\"] #[doc = r\" Reads.\"] pub fn written_func(argument:u32)->i32; }",
+                vec!["written_func", "argument"],
+            ),
+            (
+                plain,
+                "unsafe extern \"C\" { pub fn written_func(argument:u32)->i32; }",
+                vec!["written_func", "argument"],
+            ),
+            (plain, linked, vec![]),
+            (
+                attributed,
+                "unsafe extern \"C\" { #[link_name = \"other_value\"] pub fn written_func(argument:u32)->i32; }",
+                vec![],
+            ),
+            (
+                attributed,
+                "unsafe extern \"C\" { #[link_name = \"native_value\"] pub fn written_func(argument:u64)->i32; }",
+                vec![],
+            ),
+            (
+                opaque,
+                "unsafe extern \"C\" { #[cfg(unix)] pub fn written_func(argument:u32)->i32; }",
+                vec![],
+            ),
+            (
+                plain,
+                "unsafe extern \"C\" { #[cfg(unix)] pub fn written_func(argument:u32)->i32; }",
+                vec![],
+            ),
+            (
+                attributed,
+                "unsafe extern \"C\" { #[link_name = \"native_value\"] #[link_name = \"native_value\"] pub fn written_func(argument:u32)->i32; }",
+                vec![],
+            ),
+        ] {
+            let outer = SourceRange::new(0, source.len() as u64).expect("full invocation");
+            let matching = candidates(&path, source, outer, expansion, SyntaxLimits::DEFAULT);
+            let visible = matching
+                .keys()
+                .filter_map(|&span| text_at(source, span))
+                .collect::<Vec<_>>();
+            assert_eq!(visible, expected, "{source} => {expansion}");
+            for (role, candidate) in matching.values() {
+                assert_eq!(candidate.relative[0], "written_func");
+                if *role == Role::Parameter {
+                    assert!(candidate.member_owner.is_some());
+                }
             }
         }
     }
