@@ -57,6 +57,7 @@ struct CapturedSymbol {
     documentation_ranges: Vec<ByteRange>,
     module_path: Option<RustModulePath>,
     python_overload: Option<PythonOverload>,
+    rust_structural_impl: bool,
 }
 
 impl CapturedSymbol {
@@ -83,6 +84,7 @@ impl CapturedSymbol {
             documentation_ranges: self.documentation_ranges,
             module_path: self.module_path,
             python_overload: self.python_overload,
+            rust_structural_impl: self.rust_structural_impl,
         })
     }
 }

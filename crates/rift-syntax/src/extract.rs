@@ -208,6 +208,11 @@ pub(crate) trait GrammarRules {
         Ok(None)
     }
 
+    /// Whether the visited Rust impl has a structural self type.
+    fn rust_structural_impl(&self, _syntax_element: Node<'_>) -> bool {
+        false
+    }
+
     /// Captured Python import and overload decorator association.
     fn python_overload(
         &self,
@@ -491,6 +496,7 @@ fn qualified_symbol(
         documentation_ranges: declaration.documentation_ranges,
         module_path: rules.module_path(visited, text)?,
         python_overload: rules.python_overload(visited, text)?,
+        rust_structural_impl: rules.rust_structural_impl(syntax_element),
     })
 }
 

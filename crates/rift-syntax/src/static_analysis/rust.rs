@@ -29,7 +29,6 @@ pub(super) struct Kinds {
     type_identifier: u16,
     generic_type: u16,
     reference_type: u16,
-    array_type: u16,
     tuple_type: u16,
     unit_type: u16,
     self_parameter: u16,
@@ -111,7 +110,6 @@ pub(super) fn kinds() -> &'static Kinds {
             type_identifier: id("type_identifier"),
             generic_type: id("generic_type"),
             reference_type: id("reference_type"),
-            array_type: id("array_type"),
             tuple_type: id("tuple_type"),
             unit_type: id("unit_type"),
             self_parameter: id("self_parameter"),
@@ -663,7 +661,7 @@ impl Kinds {
             } else {
                 self.value_type
             })
-            .and_then(|value_type| self.implementation_type(value_type))
+            .and_then(Self::implementation_type)
         else {
             return Ok(());
         };
@@ -800,7 +798,7 @@ impl Kinds {
     ) -> Result<(), RiftError> {
         if let Some(value_type) = syntax_element
             .child_by_field_id(self.value_type)
-            .and_then(|value_type| self.implementation_type(value_type))
+            .and_then(Self::implementation_type)
         {
             facts.inherent_impls.push(StaticInherentImpl {
                 range: byte_range(syntax_element)?,
@@ -827,22 +825,9 @@ impl Kinds {
         .then_some(element)
     }
 
-    fn implementation_type<'tree>(&self, element: Node<'tree>) -> Option<Node<'tree>> {
+    fn implementation_type(element: Node<'_>) -> Option<Node<'_>> {
         let element = crate::rust::implemented_type(element);
-        if element.kind_id() == self.generic_type {
-            return element.child_by_field_id(self.value_type);
-        }
-        ([
-            self.type_identifier,
-            self.scoped_type_identifier,
-            self.reference_type,
-            self.array_type,
-            self.tuple_type,
-            self.unit_type,
-        ]
-        .contains(&element.kind_id())
-            && !element.is_missing())
-        .then_some(element)
+        (!element.is_missing()).then_some(element)
     }
 
     fn struct_value<'tree>(&self, syntax_element: Node<'tree>) -> Option<Node<'tree>> {

@@ -599,6 +599,7 @@ fn symbol(name: &str, kind: &'static str, range: ByteRange) -> SyntaxSymbol {
         documentation_ranges: Vec::new(),
         module_path: None,
         python_overload: None,
+        rust_structural_impl: false,
     }
 }
 

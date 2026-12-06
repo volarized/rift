@@ -2087,7 +2087,7 @@ fn callable_value(target: &Target<'_>) -> bool {
 }
 
 fn structural_owner(target: Target<'_>) -> bool {
-    target.symbol.kind == "impl_item" && target.symbol.name.starts_with(['&', '[', '('])
+    target.symbol.is_rust_structural_impl()
 }
 
 fn insert<T>(index: &mut BTreeMap<Vec<String>, Option<T>>, path: Vec<String>, target: T) {

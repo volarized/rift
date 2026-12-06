@@ -140,9 +140,17 @@ pub struct SyntaxSymbol {
     pub module_path: Option<RustModulePath>,
     /// Captured Python overload state; absent for older or other language facts.
     pub python_overload: Option<PythonOverload>,
+    /// Whether a Rust impl self type has a structural, rather than path, syntax.
+    pub rust_structural_impl: bool,
 }
 
 impl SyntaxSymbol {
+    /// Whether this Rust impl owns a structural self type captured from syntax.
+    #[must_use]
+    pub fn is_rust_structural_impl(&self) -> bool {
+        self.kind == "impl_item" && self.rust_structural_impl
+    }
+
     /// Whether this is the physical name of a Python parameter.
     #[must_use]
     pub fn is_python_parameter(&self) -> bool {
@@ -1032,6 +1040,7 @@ impl SyntaxFacts {
             documentation_ranges: Vec::new(),
             module_path: None,
             python_overload: None,
+            rust_structural_impl: false,
         })
     }
 
@@ -1349,6 +1358,7 @@ mod tests {
             documentation_ranges: Vec::new(),
             module_path: None,
             python_overload: None,
+            rust_structural_impl: false,
         }
     }
 

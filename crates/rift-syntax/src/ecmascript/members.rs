@@ -810,6 +810,7 @@ fn method(
         documentation_ranges: declaration.documentation_ranges,
         module_path: None,
         python_overload: None,
+        rust_structural_impl: false,
     })
 }
 

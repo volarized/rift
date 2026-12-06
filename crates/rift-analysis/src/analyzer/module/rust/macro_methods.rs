@@ -552,6 +552,7 @@ fn retain_methods<'source>(
                     documentation_ranges: Vec::new(),
                     module_path: None,
                     python_overload: None,
+                    rust_structural_impl: false,
                 },
                 identity,
             );
