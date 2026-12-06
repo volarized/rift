@@ -54,6 +54,7 @@ pub struct SymbolsParams {
         deserialize_with = "crate::mcp_projection::deserialize_set",
         skip_serializing_if = "BTreeSet::is_empty"
     )]
+    #[schemars(schema_with = "crate::mcp_projection::optional_set_schema::<SymbolSection>")]
     pub include: BTreeSet<SymbolSection>,
     /// Sections to remove after applying the defaults and `include`.
     #[serde(
@@ -61,6 +62,7 @@ pub struct SymbolsParams {
         deserialize_with = "crate::mcp_projection::deserialize_set",
         skip_serializing_if = "BTreeSet::is_empty"
     )]
+    #[schemars(schema_with = "crate::mcp_projection::optional_set_schema::<SymbolSection>")]
     pub exclude: BTreeSet<SymbolSection>,
     /// Selects a commit, release, or served tree. Omitted reads the current tree or the package
     /// version pinned by the workspace, when one is pinned. A moved tree revision is refused.

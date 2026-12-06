@@ -701,3 +701,119 @@ fn tool_listing_matches_the_exported_document_and_stays_sorted() -> TestResult {
     );
     Ok(())
 }
+
+/// Resolves a local `$ref` against `root`, or returns `schema` itself.
+fn dereference<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
+    match schema["$ref"].as_str() {
+        Some(reference) => reference
+            .trim_start_matches('#')
+            .split('/')
+            .skip(1)
+            .fold(root, |node, segment| &node[segment]),
+        None => schema,
+    }
+}
+
+/// Every `include` or `exclude` list property under `schema`, with its parent's `required`.
+fn selection_lists<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    path: &str,
+    seen: &mut Vec<String>,
+    found: &mut Vec<(String, &'a Value, bool)>,
+) {
+    if let Some(reference) = schema["$ref"].as_str() {
+        if seen.iter().any(|visited| visited == reference) {
+            return;
+        }
+        seen.push(reference.to_owned());
+    }
+    let schema = dereference(schema, root);
+    let required = schema["required"].as_array();
+    if let Some(properties) = schema["properties"].as_object() {
+        for (name, property) in properties {
+            let path = format!("{path}.{name}");
+            if matches!(name.as_str(), "include" | "exclude") {
+                let optional =
+                    !required.is_some_and(|names| names.iter().any(|entry| entry == name));
+                found.push((path.clone(), property, optional));
+            }
+            selection_lists(property, root, &path, seen, found);
+        }
+    }
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        for variant in schema[keyword].as_array().into_iter().flatten() {
+            selection_lists(variant, root, path, seen, found);
+        }
+    }
+    if schema.get("items").is_some() {
+        selection_lists(&schema["items"], root, &format!("{path}[]"), seen, found);
+    }
+}
+
+/// The problems of one `include` or `exclude` list schema; none for an object of flags or a
+/// path-glob list, whose items are free strings by nature.
+fn selection_list_problems(property: &Value, root: &Value, optional: bool) -> Vec<&'static str> {
+    let property = dereference(property, root);
+    let variants: Vec<&Value> = match property["anyOf"].as_array() {
+        Some(variants) => variants.iter().map(|v| dereference(v, root)).collect(),
+        None => vec![property],
+    };
+    let Some(array) = variants.iter().find(|variant| variant["type"] == "array") else {
+        return Vec::new();
+    };
+    if array["items"]["$ref"]
+        .as_str()
+        .is_some_and(|reference| reference.ends_with("/PathPattern"))
+    {
+        return Vec::new();
+    }
+    let mut problems = Vec::new();
+    let items = dereference(&array["items"], root);
+    if items["enum"].as_array().is_none_or(Vec::is_empty) {
+        problems.push("items carry no enum");
+    }
+    if optional && !variants.iter().any(|variant| variant["type"] == "null") {
+        problems.push("optional list is not anyOf [array, null]");
+    }
+    problems
+}
+
+/// Every `include` and `exclude` list on an MCP tool input or a global API request body names
+/// its allowed values as an `enum`, and an optional one admits `null`.
+#[test]
+fn every_include_and_exclude_list_is_a_typed_enum() {
+    let mut problems = Vec::new();
+    for tool in rift_mcp::schema::tool_listing() {
+        let schema = Value::Object(tool.input_schema.as_ref().clone());
+        let mut found = Vec::new();
+        selection_lists(&schema, &schema, &tool.name, &mut Vec::new(), &mut found);
+        for (path, property, optional) in found {
+            for problem in selection_list_problems(property, &schema, optional) {
+                problems.push(format!("MCP {path}: {problem}"));
+            }
+        }
+    }
+    let contract = rift_cloud_client::contract::document();
+    for (route, operations) in contract["paths"].as_object().into_iter().flatten() {
+        for operation in operations
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(_, op)| op)
+        {
+            let body = &operation["requestBody"]["content"]["application/json"]["schema"];
+            let mut found = Vec::new();
+            selection_lists(body, &contract, route, &mut Vec::new(), &mut found);
+            for (path, property, optional) in found {
+                for problem in selection_list_problems(property, &contract, optional) {
+                    problems.push(format!("REST {path}: {problem}"));
+                }
+            }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "untyped selection lists: {problems:#?}"
+    );
+}

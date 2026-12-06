@@ -46,6 +46,7 @@ pub struct QueryParams {
         deserialize_with = "crate::mcp_projection::deserialize_set",
         skip_serializing_if = "QueryInclude::is_empty"
     )]
+    #[schemars(schema_with = "crate::mcp_projection::optional_set_schema::<QuerySection>")]
     pub include: QueryInclude,
     /// Query text in `language`. A SPARQL query uses `SERVICE :search` for text and regex
     /// retrieval and `SERVICE :flows` for call paths around ranked symbols.
