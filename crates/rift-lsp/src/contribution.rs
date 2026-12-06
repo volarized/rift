@@ -197,10 +197,7 @@ impl LspContributionAdapter {
             let mut extensions = BTreeMap::new();
             extensions.insert(
                 ExtensionKey("org.lsp.symbol".to_owned()),
-                ExtensionValue {
-                    version: 1,
-                    data: symbol.data,
-                },
+                ExtensionValue { data: symbol.data },
             );
             let mut builder = Contribution::builder(
                 ContributionKey::new(

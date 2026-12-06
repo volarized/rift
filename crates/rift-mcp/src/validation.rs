@@ -3140,7 +3140,7 @@ pub(crate) fn derivation_revision(
     configuration: &ConfigurationState,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"lexical-projection-context-v1\0");
+    hasher.update(b"lexical-projection-context\0");
     hasher.update(analyzer_revision.as_bytes());
     hasher.update([0]);
     hasher.update(rift_ranking::CorpusRevision::current().as_str().as_bytes());

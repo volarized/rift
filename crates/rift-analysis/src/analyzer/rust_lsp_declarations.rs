@@ -385,7 +385,6 @@ impl<'a> Supplement<'a> {
         extensions.insert(
             ExtensionKey("org.lsp.rust-declaration".to_owned()),
             ExtensionValue {
-                version: 1,
                 data: serde_json::json!(self.producer),
             },
         );

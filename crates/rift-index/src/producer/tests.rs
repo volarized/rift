@@ -443,7 +443,6 @@ fn producer_extensions_reach_the_stored_edge() {
     let publication = click();
     let before = publication.edges.len();
     let extension = json!({"dev.demo-indexer.precision": {
-        "version": 1,
         "data": {"class": "compiler binding", "observation": 17},
     }});
     let facts = facts(

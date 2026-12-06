@@ -880,7 +880,6 @@ mod tests {
             extensions: Extensions(std::collections::BTreeMap::from([(
                 ExtensionKey("example.org.fact".to_owned()),
                 ExtensionValue {
-                    version: 1,
                     data: serde_json::json!({"held": "value"}),
                 },
             )])),
@@ -936,7 +935,6 @@ mod tests {
         let namespaced = Extensions(std::collections::BTreeMap::from([(
             ExtensionKey("example.org.fact".to_owned()),
             ExtensionValue {
-                version: 1,
                 data: serde_json::json!({"first": {"nested": ["held", 1]}, "last": true}),
             },
         )]));

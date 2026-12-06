@@ -409,7 +409,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.core.contribution_invalid_language",
                 "rift.core.contribution_invalid_name",
                 "rift.core.contribution_invalid_namespace",
-                "rift.core.contribution_invalid_namespace_version",
                 "rift.core.contribution_invalid_origin",
                 "rift.core.contribution_invalid_record",
                 "rift.core.contribution_invalid_reference",

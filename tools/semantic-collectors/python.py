@@ -113,8 +113,6 @@ def serve(extract=collect, reader=None, writer=None):
         if request.get("jsonrpc") != "2.0" or request.get("method") != "extractor/extract":
             raise ValueError("invalid extraction request")
         params = request["params"]
-        if params.get("version") != 1:
-            raise ValueError("unsupported extraction contract version")
         batch = extract(params, read_source)
         send_message(writer, {"jsonrpc": "2.0", "id": request["id"], "result": batch})
 

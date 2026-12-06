@@ -68,7 +68,6 @@ impl HistoryContributionAdapter {
                 let namespaced = Extensions(BTreeMap::from([(
                     ExtensionKey("org.rift.history".to_owned()),
                     ExtensionValue {
-                        version: 1,
                         data: json!({
                             "blob": blob,
                             "commit_id": item.commit_id(),

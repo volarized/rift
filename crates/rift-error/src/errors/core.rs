@@ -430,14 +430,6 @@ error_namespace! {
         },
     }
 
-    contribution_invalid_namespace_version {
-        message = "contribution field {field} violates rule: provider-specific fact version is zero",
-        action = "correct the reported field and resend the request",
-        fields = {
-            field: required(string),
-        },
-    }
-
     contribution_invalid_origin {
         message = "contribution field {field} violates rule: source location and source kind disagree",
         action = "correct the reported field and resend the request",

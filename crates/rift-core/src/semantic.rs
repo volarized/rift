@@ -1035,8 +1035,6 @@ pub enum ContributionViolation {
     TooManyNamespacedFacts,
     /// Provider-specific fact key is not reverse-domain syntax.
     InvalidNamespace,
-    /// Provider-specific fact version is zero.
-    InvalidNamespaceVersion,
     /// Reference targets are empty, duplicated, or oversized.
     InvalidReference,
     /// Portable kinds contain duplicates.
@@ -1154,11 +1152,6 @@ fn validate_namespaced(namespaced: &Extensions) -> Result<(), RiftError> {
     }
     for (key, value) in &namespaced.0 {
         validate_namespace(key)?;
-        if value.version == 0 {
-            return errors::core::contribution_invalid_namespace_version()
-                .field("namespaced.version")
-                .fail();
-        }
         let bytes = serde_json::to_vec(value).map_err(|_| {
             errors::core::contribution_too_many_namespaced_facts()
                 .field("namespaced.data")
@@ -1611,7 +1604,6 @@ mod tests {
         let namespaced = Extensions(BTreeMap::from([(
             ExtensionKey("org.rift.history".to_owned()),
             ExtensionValue {
-                version: 1,
                 data: json!({"commit": "abc123"}),
             },
         )]));
@@ -1732,7 +1724,7 @@ mod tests {
     }
 
     #[test]
-    fn namespace_keys_versions_counts_and_bytes_are_validated() {
+    fn namespace_keys_counts_and_bytes_are_validated() {
         let build = |map| {
             Contribution::builder(
                 ContributionKey::new(provider("docs"), publication(1), provider_symbol("Beacon")),
@@ -1748,7 +1740,6 @@ mod tests {
         invalid_key.insert(
             ExtensionKey("Bad".to_owned()),
             ExtensionValue {
-                version: 1,
                 data: json!({"value": true}),
             },
         );
@@ -1758,25 +1749,10 @@ mod tests {
             "rift.core.contribution_invalid_namespace"
         );
 
-        let mut zero_version = BTreeMap::new();
-        zero_version.insert(
-            ExtensionKey("com.example.field".to_owned()),
-            ExtensionValue {
-                version: 0,
-                data: json!(null),
-            },
-        );
-        let error = build(zero_version).expect_err("zero namespace version");
-        assert_eq!(
-            error.slug().as_str(),
-            "rift.core.contribution_invalid_namespace_version"
-        );
-
         let mut oversized = BTreeMap::new();
         oversized.insert(
             ExtensionKey("com.example.field".to_owned()),
             ExtensionValue {
-                version: 1,
                 data: json!("x".repeat(CONTRIBUTION_NAMESPACE_BYTES_MAX)),
             },
         );
@@ -1790,10 +1766,7 @@ mod tests {
             .map(|index| {
                 (
                     ExtensionKey(format!("com.example.field{index}")),
-                    ExtensionValue {
-                        version: 1,
-                        data: json!(null),
-                    },
+                    ExtensionValue { data: json!(null) },
                 )
             })
             .collect();

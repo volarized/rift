@@ -199,11 +199,7 @@ fn macro_targets<'a>(
                     object.kind.0.as_str(),
                     "enum" | "variant" | "field_declaration" | "constant"
                 )
-                && object
-                    .extensions
-                    .0
-                    .get(&proof)
-                    .is_some_and(|extension| extension.version == 1))
+                && object.extensions.0.contains_key(&proof))
             .then_some((identity, object))
         })
         .collect::<BTreeMap<_, _>>();
