@@ -4909,8 +4909,10 @@ impl ServerHandler for RiftMcp {
 }
 
 /// The `initialize` instructions of a server reading its workspace.
-const WORKSPACE_INSTRUCTIONS: &str = "Read the current workspace: symbols and search find \
-     declarations, facets reads every declaration of a symbol with its source and syntax structure. \
+const WORKSPACE_INSTRUCTIONS: &str = "Read the current workspace: `symbols` and `search` find \
+     declarations, `facets` reads every declaration of a symbol with its source and syntax \
+     structure, `edges` reads the direct edges of one symbol, and `flows` reads the call paths \
+     from one symbol to another. \
      The rift://map resource reports effective language settings \
      and project layout. `rift server logs` reads the server's recorded diagnostics, \
      including while a tool refuses.";
@@ -5068,6 +5070,24 @@ mod tests {
             preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
         })
         .await
+    }
+
+    /// The workspace instructions name every read tool, so a client learns `edges` and
+    /// `flows` exist before it lists the tools.
+    #[test]
+    fn workspace_instructions_name_every_read_tool() {
+        let tools = RiftMcp::tool_router().list_all();
+        for name in ["symbols", "search", "facets", "edges", "flows"] {
+            assert!(
+                tools.iter().any(|tool| tool.name == name),
+                "the served surface must carry {name}"
+            );
+            assert!(
+                super::WORKSPACE_INSTRUCTIONS.contains(&format!("`{name}`")),
+                "{name}: {}",
+                super::WORKSPACE_INSTRUCTIONS
+            );
+        }
     }
 
     /// Opens a client with `lifecycle` against a workspace reading its index by default and
