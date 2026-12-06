@@ -98,8 +98,10 @@ remain in effect. A truncated acquisition cannot establish a complete SPARQL ans
 ### Paths and package scope [#search-scope]
 
 A service can select `:scope "global"` for collected dependency facts, or `:scope "all"`
-for the accepted project and dependency contexts. `:paths`, `:packages`, and `:change`
-carry their existing structured values as `rdf:JSON` literals. `:rev` selects a supported
+for the accepted project and dependency contexts. `:paths "src/**"` selects one include
+glob, equivalent to `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts
+`include` and `exclude` lists for several globs. `:packages` and `:change` carry their
+structured values as `rdf:JSON` literals. `:rev` selects a supported
 committed revision. Accepted `local@name` and `local@name:profile` contexts select an extra
 project or profile. `SERVICE :flows` reads `local`.
 

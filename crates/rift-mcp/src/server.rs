@@ -2578,6 +2578,9 @@ impl RiftMcp {
     /// The search tool allows you to query the codebase and find relevant symbols, facets, edges
     /// and flows between them. Search supports queries in SPARQL language, and follows the
     /// [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) specification.
+    /// In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
+    /// `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
+    /// `exclude` lists for several globs.
     ///
     /// A query over the captured inventory answers from partly covered facts. A query whose
     /// answer needs every fact answers `unavailable` with `insufficient_coverage` when the

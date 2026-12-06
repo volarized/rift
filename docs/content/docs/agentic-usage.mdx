@@ -296,8 +296,8 @@ and [`rift://map`](/docs/mcp#resource-map) for orientation.
 The hook puts the search in a SPARQL `query` that calls `SERVICE :search`.
 
 - For `Grep`, the hook passes the same [regex](/docs/mcp#search-pattern) as `:pattern`. It
-  maps `path`, `glob`, and `type` to the `include` list in `:paths`, and adds `(?i)` for
-  `-i`. The hook maps `head_limit` to `:max_results` and an `offset` at a page boundary to
+  maps `path`, `glob`, and `type` to `:paths`: one glob as a plain string, several as an
+  `rdf:JSON` `include` list. It adds `(?i)` for `-i`. The hook maps `head_limit` to `:max_results` and an `offset` at a page boundary to
   `:page`.
 - For `Glob`, the hook selects `:target "file"` and passes the regex `\A` as `:pattern`.
   The pattern matches once per indexed file selected by `:paths`, and the query returns
@@ -315,7 +315,7 @@ SELECT ?path ?line ?source {
     ?hit :pattern "cfg\\(test\\)";
          :index ?index;
          :path ?path;
-         :paths '{"include":["src/**"]}'^^rdf:JSON;
+         :paths "src/**";
          :line ?line;
          :source ?source
   }

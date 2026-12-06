@@ -194,7 +194,10 @@ impl GrepRequest {
         let (limit, page) = paging(self.head_limit, self.offset)?;
         let pattern = serde_json::to_string(&pattern).ok()?;
         let mut selection = format!("?hit :pattern {pattern}; :index ?index; :path ?path");
-        if !include.is_empty() {
+        if let [glob] = include.as_slice() {
+            let glob = serde_json::to_string(glob).ok()?;
+            write!(selection, "; :paths {glob}").ok()?;
+        } else if !include.is_empty() {
             let paths = serde_json::json!({"include": include}).to_string();
             let paths = paths.replace('\\', "\\\\").replace('\'', "\\'");
             write!(selection, "; :paths '{paths}'^^rdf:JSON").ok()?;
@@ -416,7 +419,7 @@ pub(super) mod tests {
         let arguments: Value = serde_json::from_str(&suggestion).expect("arguments are JSON");
         assert_eq!(
             arguments["query"],
-            r#"SELECT ?path ?line ?source { SERVICE :search { ?hit :pattern "cfg\\(test\\)"; :index ?index; :path ?path; :paths '{"include":["src/**"]}'^^rdf:JSON; :line ?line; :source ?source } } ORDER BY ?index"#
+            r#"SELECT ?path ?line ?source { SERVICE :search { ?hit :pattern "cfg\\(test\\)"; :index ?index; :path ?path; :paths "src/**"; :line ?line; :source ?source } } ORDER BY ?index"#
         );
         assert_eq!(
             served_search_call(&suggestion),
@@ -567,6 +570,13 @@ pub(super) mod tests {
         let joined = request
             .suggestion(&[src.clone(), examples, src.clone()])
             .expect("directories map");
+        let arguments: Value = serde_json::from_str(&joined).expect("arguments are JSON");
+        assert!(
+            arguments["query"]
+                .as_str()
+                .expect("query is a string")
+                .contains("^^rdf:JSON")
+        );
         assert_eq!(
             served_search_call(&joined),
             json!({"pattern": "x", "paths": {"include": ["src/**", "examples/**"]}})

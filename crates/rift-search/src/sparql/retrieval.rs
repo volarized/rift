@@ -256,9 +256,8 @@ fn decode_request(
 
 /// Inputs that carry a structured value, written as an `rdf:JSON` literal, each with the
 /// value its refusal shows.
-const JSON_FIELDS: [(&str, &str); 4] = [
+const JSON_FIELDS: [(&str, &str); 3] = [
     ("include", r#"["source"]"#),
-    ("paths", r#"{"include":["src/**"]}"#),
     (
         "packages",
         r#"[{"manager":"cargo","registry":"crates.io","name":"serde"}]"#,
@@ -267,6 +266,19 @@ const JSON_FIELDS: [(&str, &str); 4] = [
 ];
 
 fn input(key: &str, object: &TermPattern) -> Result<Value, RiftError> {
+    if key == "paths" {
+        match object {
+            TermPattern::Literal(value) if *value.datatype() == xsd::STRING => {
+                return Ok(serde_json::json!({"include": [value.value()]}));
+            }
+            TermPattern::Literal(value) if value.datatype().as_str() == RDF_JSON => {}
+            _ => {
+                return Err(invalid(
+                    "`:paths` takes a string glob or an `rdf:JSON` selector",
+                ));
+            }
+        }
+    }
     if matches!(key, "query" | "pattern")
         && !matches!(object, TermPattern::Literal(value) if *value.datatype() == xsd::STRING)
     {
@@ -573,6 +585,86 @@ mod tests {
             "SELECT ?hit { SERVICE :search { ?hit :query 'parse'; :scope 'local'; :registry 'npmjs.org' } }",
         ).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn paths_plain_glob_and_json_select_the_same_single_include()
+    -> Result<(), rift_error::RiftError> {
+        for paths in [
+            r#""src/**""#,
+            r#""src/**"^^xsd:string"#,
+            r#"'{"include":["src/**"]}'^^rdf:JSON"#,
+            r#"'{"include":["src/**"]}'^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON>"#,
+        ] {
+            let query = parsed(&format!(
+                "SELECT ?hit {{ SERVICE :search {{ ?hit :pattern 'beacon'; :paths {paths} }} }}"
+            ))?;
+            assert_eq!(
+                serde_json::to_value(&query.retrieval_requests()[0].request.paths)
+                    .expect("paths serialize"),
+                serde_json::json!({"include": ["src/**"], "exclude": [], "force_include": []}),
+                "{paths}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paths_json_keeps_include_and_exclude_lists() -> Result<(), rift_error::RiftError> {
+        let query = parsed(
+            r#"SELECT ?hit { SERVICE :search { ?hit :pattern 'beacon'; :paths '{"include":["src/**","tests/**"],"exclude":["src/generated/**"]}'^^rdf:JSON } }"#,
+        )?;
+        assert_eq!(
+            serde_json::to_value(&query.retrieval_requests()[0].request.paths)
+                .expect("paths serialize"),
+            serde_json::json!({
+                "include": ["src/**", "tests/**"],
+                "exclude": ["src/generated/**"],
+                "force_include": []
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn paths_invalid_glob_string_is_refused_by_the_glob_compiler()
+    -> Result<(), rift_error::RiftError> {
+        for paths in [r#""[""#, r#"'{"include":["["]}'^^rdf:JSON"#] {
+            let query = parsed(&format!(
+                "SELECT ?hit {{ SERVICE :search {{ ?hit :pattern 'beacon'; :paths {paths} }} }}"
+            ))?;
+            let selector = query.retrieval_requests()[0]
+                .request
+                .paths
+                .as_ref()
+                .expect("paths selector");
+            let include: Vec<_> = selector
+                .include
+                .iter()
+                .map(|pattern| pattern.0.clone())
+                .collect();
+            let error =
+                rift_index::PathMatcher::build(std::path::Path::new("/workspace"), &include, &[])
+                    .expect_err("an invalid glob must refuse");
+            assert_eq!(error.slug(), errors::analysis::source_pattern_invalid::SLUG);
+            assert!(
+                error
+                    .context()
+                    .any(|(key, value)| key == "pattern" && value == "[")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paths_refuse_inputs_that_are_neither_strings_nor_json() {
+        for paths in ["42", "true", "'src/**'@en", ":src"] {
+            let error = parsed(&format!(
+                "SELECT ?hit {{ SERVICE :search {{ ?hit :pattern 'beacon'; :paths {paths} }} }}"
+            ))
+            .expect_err("paths takes a string glob or JSON selector");
+            assert_eq!(error.slug(), errors::search::query_syntax_invalid::SLUG);
+        }
     }
 
     /// The query every `:packages` test sends, with `packages` as the service's object.
