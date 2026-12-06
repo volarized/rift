@@ -2,10 +2,10 @@
   "pages": [
     "index",
     "installation",
-    "vision",
+    "agentic-usage",
     "mcp",
     "cli",
-    "agentic-usage",
+    "vision",
     "developer",
     "privacy"
   ]
