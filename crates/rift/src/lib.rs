@@ -29,7 +29,7 @@ const BUILD_CHECKOUT: rift_mcp::BuildCheckout =
 #[command(
     name = "rift",
     version = env!("CARGO_PKG_VERSION"),
-    about = "Codebase Intelligence Layer"
+    about = "Codebase intelligence layer"
 )]
 struct Cli {
     /// When to color output: `auto` follows the terminal, `NO_COLOR`, and `CLICOLOR_FORCE`.
@@ -838,7 +838,7 @@ mod tests {
 
     /// `rift --help` with color off.
     const HELP: &str = concat!(
-        "Codebase Intelligence Layer\n",
+        "Codebase intelligence layer\n",
         "\n",
         "Usage: rift [OPTIONS] [COMMAND]\n",
         "\n",
@@ -890,7 +890,7 @@ mod tests {
             })
             .collect();
         assert!(
-            printed[0].contains("Codebase Intelligence Layer"),
+            printed[0].contains("Codebase intelligence layer"),
             "{printed:?}"
         );
         assert!(

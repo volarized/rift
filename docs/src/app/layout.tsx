@@ -7,8 +7,8 @@ import "@fontsource-variable/jetbrains-mono";
 import { RootProvider } from "fumadocs-ui/provider/next";
 import type { Metadata } from "next";
 
-const TITLE = "rift - Codebase Intelligence Layer";
-const DESCRIPTION = "Codebase Intelligence Layer for agents and humans.";
+const TITLE = "rift - Codebase intelligence layer";
+const DESCRIPTION = "Codebase intelligence layer for agents and humans.";
 
 // Next does not apply next.config `basePath` to metadata URLs, so every one of
 // them has to be prefixed by hand or it 404s under /rift.

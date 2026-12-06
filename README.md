@@ -1,8 +1,8 @@
 # Rift
 
-[![Rift - Codebase Intelligence Layer for agents and humans](docs/public/og.png)](https://volar.sh/rift/)
+[![Rift - Codebase intelligence layer for agents and humans](docs/public/og.png)](https://volar.sh/rift/)
 
-Rift is a Codebase Intelligence Layer for agents and humans.
+Rift is a codebase intelligence layer for agents and humans.
 
 📖 [Read the documentation](https://volar.sh/rift/docs/)
 

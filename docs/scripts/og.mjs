@@ -32,7 +32,7 @@ const HEIGHT = 640;
 const SUPERSAMPLE = 2;
 
 const TITLE = "rift";
-const TAGLINE = ["Codebase Intelligence Layer", "For agents and humans"];
+const TAGLINE = ["Codebase intelligence layer", "For agents and humans"];
 
 /** The card's ground and type. */
 const VOID = "#08080A";

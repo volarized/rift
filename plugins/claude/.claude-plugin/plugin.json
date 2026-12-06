@@ -2,7 +2,7 @@
   "name": "rift",
   "displayName": "Rift",
   "version": "0.0.111",
-  "description": "Rift is a Codebase Intelligence Layer for agents and humans.",
+  "description": "Rift is a codebase intelligence layer for agents and humans.",
   "author": {
     "name": "volar.sh",
     "email": "contact@volar.sh",
