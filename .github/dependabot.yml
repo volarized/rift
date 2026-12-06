@@ -64,6 +64,24 @@ updates:
       conformance-major:
         update-types: [major]
 
+  # The TypeScript language server the rift-lsp tests start, with the compiler it
+  # serves.
+  - package-ecosystem: bun
+    directory: /crates/rift-lsp/tests/fixtures/typescript
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    rebase-strategy: "disabled"
+    commit-message:
+      prefix: "🤖 build"
+      prefix-development: "🤖 build"
+      include: scope
+    groups:
+      lsp-fixture-minor-patch:
+        update-types: [minor, patch]
+      lsp-fixture-major:
+        update-types: [major]
+
   - package-ecosystem: cargo
     directory: /
     schedule:
