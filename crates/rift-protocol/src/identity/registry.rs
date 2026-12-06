@@ -7,6 +7,62 @@ use super::{SymbolFqdnViolation, valid_registry};
 
 pub(super) const REGISTRY_BYTES_MAX: usize = 4_096;
 
+/// A shipped package registry accepted by MCP symbol and edge selectors.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum KnownRegistry {
+    /// The public registry for Cargo packages.
+    #[serde(rename = "crates.io")]
+    CratesIo,
+    /// The public registry for npm packages.
+    #[serde(rename = "npmjs.org")]
+    NpmjsOrg,
+    /// The Python Package Index.
+    #[serde(rename = "pypi.org")]
+    PypiOrg,
+}
+
+impl KnownRegistry {
+    /// The shipped registry for an ecosystem with an official collector.
+    #[must_use]
+    pub fn default_for(manager: &str) -> Option<Self> {
+        match manager {
+            "cargo" => Some(Self::CratesIo),
+            "npm" => Some(Self::NpmjsOrg),
+            "pypi" => Some(Self::PypiOrg),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical registry endpoint.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CratesIo => "crates.io",
+            Self::NpmjsOrg => "npmjs.org",
+            Self::PypiOrg => "pypi.org",
+        }
+    }
+}
+
+impl From<KnownRegistry> for Registry {
+    fn from(value: KnownRegistry) -> Self {
+        Self(value.as_str().to_owned())
+    }
+}
+
+impl schemars::JsonSchema for KnownRegistry {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "KnownRegistry".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "enum": [Self::CratesIo, Self::NpmjsOrg, Self::PypiOrg]
+        })
+    }
+}
+
 /// The canonical authority and optional path of a package registry.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(try_from = "String")]
@@ -16,13 +72,7 @@ impl Registry {
     /// The shipped registry for an ecosystem with an official collector.
     #[must_use]
     pub fn default_for(manager: &str) -> Option<Self> {
-        let endpoint = match manager {
-            "cargo" => "crates.io",
-            "npm" => "npmjs.org",
-            "pypi" => "pypi.org",
-            _ => return None,
-        };
-        Some(Self(endpoint.to_owned()))
+        KnownRegistry::default_for(manager).map(Self::from)
     }
 
     /// Accepts the canonical registry endpoint, such as `npmjs.org`.
@@ -129,6 +179,25 @@ impl<'de> Deserialize<'de> for RegistryFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_registries_serialize_as_the_shipped_defaults() {
+        for (manager, known) in [
+            ("cargo", KnownRegistry::CratesIo),
+            ("npm", KnownRegistry::NpmjsOrg),
+            ("pypi", KnownRegistry::PypiOrg),
+        ] {
+            let registry = Registry::from(known);
+            assert_eq!(Registry::default_for(manager), Some(registry.clone()));
+            let value = serde_json::to_value(known).expect("known registry value");
+            assert_eq!(value, registry.as_str());
+            assert_eq!(
+                serde_json::from_value::<KnownRegistry>(value).expect("known registry"),
+                known
+            );
+        }
+        assert_eq!(Registry::default_for("unknown"), None);
+    }
 
     #[test]
     fn registry_serde_accepts_only_canonical_endpoints() {

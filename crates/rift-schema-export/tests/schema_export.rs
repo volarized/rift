@@ -817,3 +817,43 @@ fn every_include_and_exclude_list_is_a_typed_enum() {
         "untyped selection lists: {problems:#?}"
     );
 }
+
+/// Package selectors advertise exactly the supported registry endpoints and admit null.
+#[test]
+fn symbols_and_edges_registry_is_a_known_enum() {
+    for tool in rift_mcp::schema::tool_listing()
+        .into_iter()
+        .filter(|tool| matches!(tool.name.as_ref(), "symbols" | "edges"))
+    {
+        let schema = Value::Object(tool.input_schema.as_ref().clone());
+        let registry = dereference(&schema["properties"]["registry"], &schema);
+        let variants = registry["anyOf"]
+            .as_array()
+            .expect("optional registry variants");
+        assert!(variants.iter().any(|variant| variant["type"] == "null"));
+        let endpoint = variants
+            .iter()
+            .map(|variant| dereference(variant, &schema))
+            .find(|variant| variant["type"] == "string")
+            .expect("registry string");
+        assert_eq!(
+            endpoint["enum"],
+            serde_json::json!(["crates.io", "npmjs.org", "pypi.org"]),
+            "{} registry",
+            tool.name
+        );
+    }
+}
+
+#[test]
+fn symbols_and_edges_refuse_unknown_registry_on_deserialization() {
+    let request = serde_json::json!({
+        "fqdn": "rift://symbol/npm/example/~/typescript/example#parse",
+        "registry": "registry.example/team"
+    });
+    assert!(
+        serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsParams>(request.clone())
+            .is_err()
+    );
+    assert!(serde_json::from_value::<rift_protocol::mcp_edges::EdgesParams>(request).is_err());
+}

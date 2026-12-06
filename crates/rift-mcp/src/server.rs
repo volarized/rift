@@ -7958,6 +7958,32 @@ done
         Ok(())
     }
 
+    #[tokio::test]
+    async fn symbols_and_edges_refuse_unknown_registry_as_invalid_params() -> TestResult {
+        for tool in ["symbols", "edges"] {
+            let result = failing_call(
+                &json!({
+                    "fqdn": "rift://symbol/npm/example/~/typescript/example#parse",
+                    "registry": "registry.example/team"
+                }),
+                tool,
+            )
+            .await?;
+            let text = assert_error_result(&result, "invalid_request")?;
+            assert_eq!(
+                result
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.0.get("rift/error"))
+                    .and_then(|failure| failure["identity"].as_str()),
+                Some("rift.mcp.parameter_invalid")
+            );
+            assert!(text.contains("field registry"), "{text}");
+            assert!(text.contains(&format!("tool {tool}")), "{text}");
+        }
+        Ok(())
+    }
+
     /// A tool name the router does not hold is a protocol failure: the JSON-RPC error stays.
     #[tokio::test]
     async fn an_unknown_tool_stays_a_json_rpc_error() -> TestResult {
