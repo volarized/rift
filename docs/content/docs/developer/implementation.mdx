@@ -1229,7 +1229,7 @@ store that published it, and deciding which identities win does not.
 ## Error registry
 
 `crates/rift-error/src/errors/<namespace>.rs` declares each error's name, message, action, and
-evidence fields. The namespace and name form a slug such as `rift.analysis.context7_malformed`.
+evidence fields. The namespace and name form a slug such as `rift.analysis.documentation_format_invalid`.
 The declarations supply the error builders and the [error registry](/docs/developer/errors).
 
 Each field reads `name: presence(kind, flags...)`. Presence is `required` or `optional`. The kind
@@ -1578,8 +1578,8 @@ alone. It keeps:
 - the source files the package language's definitions claim: `.rs` for Rust, `.py` and `.pyi` for
   Python, and every JavaScript and TypeScript extension for a TypeScript package, whose builds
   ship `.js`, `.mjs`, and `.cjs` beside their declaration files
-- the documentation files the workspace's own documentation selection keeps, narrowed by a
-  package's `context7.json`
+- the documentation files selected by the `[documentation]` table in `rift.toml` and the
+  built-in rules
 
 It skips `node_modules`, `__pycache__`, `target`, and `.git`, and the files a caller's
 [`[source]`](/docs/developer/configuration#source) `exclude` patterns match, through the matcher

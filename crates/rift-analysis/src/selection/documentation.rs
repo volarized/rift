@@ -4,17 +4,14 @@
 //! One selection serves a workspace's own files and a package's. A file is documentation
 //! when its extension names a documentation format, and the selection then leaves out change
 //! logs, licenses, codes of conduct, and archived, deprecated, or translated copies. The
-//! `[documentation]` table overrides these defaults for a workspace; a package's own
-//! `context7.json` narrows them for that package.
+//! `[documentation]` table in `rift.toml` overrides these defaults.
 
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use rift_protocol::documentation::{DocumentationConfiguration, DocumentationSourceFormat};
 use rift_protocol::read::PathPattern;
 
 use super::PACKAGE_ROOT;
-use super::context7::Context7;
 use crate::glob::{PathMatcher, PathVerdict};
 use rift_error::RiftError;
 
@@ -68,10 +65,6 @@ pub const DOCUMENTATION_EXCLUDED_FOLDERS: [&str; 31] = [
     "zh-sg",
 ];
 
-/// Extensions a root-level file keeps its place under when a `context7.json` names the
-/// folders its documentation lives in: a package's own README stays.
-const ROOT_DOCUMENTATION_EXTENSIONS: [&str; 3] = ["md", "mdx", "markdown"];
-
 /// Returns the documentation format selected by a supported file extension.
 #[must_use]
 pub fn documentation_format(file_name: &str) -> Option<DocumentationSourceFormat> {
@@ -94,19 +87,14 @@ pub fn documentation_format(file_name: &str) -> Option<DocumentationSourceFormat
 /// 1. `enabled = false` collects nothing.
 /// 2. A `[documentation] exclude` match is left out.
 /// 3. A `[documentation] force_include` match is collected.
-/// 4. A default or `context7.json` excluded file name, or a file under an excluded folder,
-///    is left out.
-/// 5. When a `context7.json` names the folders its documentation lives in, a file outside
-///    them is left out, unless it is a Markdown file at the root.
-/// 6. Everything else is collected.
+/// 4. A default excluded file name, or a file under an excluded folder, is left out.
+/// 5. Everything else is collected.
 #[derive(Debug)]
 pub struct DocumentationSelection {
     enabled: bool,
     exclude: GlobList,
     force_include: GlobList,
-    excluded_files: BTreeSet<String>,
     excluded_folders: GlobList,
-    folders: Option<GlobList>,
 }
 
 impl DocumentationSelection {
@@ -121,40 +109,10 @@ impl DocumentationSelection {
             enabled: configuration.enabled,
             exclude: GlobList::compile(&pattern_strings(&configuration.exclude))?,
             force_include: GlobList::compile(&pattern_strings(&configuration.force_include))?,
-            excluded_files: DOCUMENTATION_EXCLUDED_FILES
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect(),
             excluded_folders: GlobList::compile(&folder_patterns(
                 DOCUMENTATION_EXCLUDED_FOLDERS.iter().copied(),
             ))?,
-            folders: None,
         })
-    }
-
-    /// This selection narrowed by a package's own `context7.json`: its excluded files and
-    /// folders join the defaults, its folders name where the package's documentation lives,
-    /// and a file that disallows indexing leaves no documentation selected.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when a folder the file names is not a valid glob.
-    pub fn narrowed_by(mut self, context7: &Context7) -> Result<Self, RiftError> {
-        if context7.disallows() {
-            self.enabled = false;
-        }
-        self.excluded_files
-            .extend(context7.excluded_files().iter().cloned());
-        let excluded = DOCUMENTATION_EXCLUDED_FOLDERS
-            .iter()
-            .copied()
-            .chain(context7.excluded_folders().iter().map(String::as_str));
-        self.excluded_folders = GlobList::compile(&folder_patterns(excluded))?;
-        if !context7.folders().is_empty() {
-            let folders = folder_patterns(context7.folders().iter().map(String::as_str));
-            self.folders = Some(GlobList::compile(&folders)?);
-        }
-        Ok(self)
     }
 
     /// The documentation format `path` is collected under, or `None` when the file is not
@@ -172,29 +130,13 @@ impl DocumentationSelection {
         if self.force_include.matches(path) {
             return true;
         }
-        !self.excluded_by_default(path) && self.within_folders(path)
+        !self.excluded_by_default(path)
     }
 
     fn excluded_by_default(&self, path: &str) -> bool {
         let name = path.rsplit('/').next().unwrap_or(path);
-        self.excluded_files.contains(name) || self.excluded_folders.matches(path)
+        DOCUMENTATION_EXCLUDED_FILES.contains(&name) || self.excluded_folders.matches(path)
     }
-
-    fn within_folders(&self, path: &str) -> bool {
-        let Some(folders) = &self.folders else {
-            return true;
-        };
-        is_root_documentation(path) || folders.matches(path)
-    }
-}
-
-/// Whether `path` is a Markdown file at the package root, such as `README.md`.
-fn is_root_documentation(path: &str) -> bool {
-    !path.contains('/')
-        && Path::new(path)
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| ROOT_DOCUMENTATION_EXTENSIONS.contains(&extension))
 }
 
 /// The `[source]` glob patterns one folder value names: a value without `/` names a folder
@@ -244,7 +186,6 @@ mod tests {
     use rift_protocol::read::PathPattern;
 
     use super::{DOCUMENTATION_EXCLUDED_FOLDERS, DocumentationSelection, documentation_format};
-    use crate::selection::context7::Context7;
 
     fn compiled(configuration: &DocumentationConfiguration) -> DocumentationSelection {
         DocumentationSelection::new(configuration).expect("the selection compiles")
@@ -377,70 +318,6 @@ mod tests {
         assert_eq!(
             crate::documentation::failure::context_value(&error, "pattern").as_deref(),
             Some("docs/[guide")
-        );
-    }
-
-    /// A package's `context7.json` narrows the selection within the defaults: its folders
-    /// name where the documentation lives, a root Markdown file stays, and its exclusions
-    /// join the defaults.
-    #[test]
-    fn test_a_context7_file_narrows_the_selection_within_the_defaults() {
-        let context7 = Context7::parse(
-            br#"{
-                "projectTitle": "Beacon",
-                "folders": ["docs", "guides/*"],
-                "excludeFolders": ["docs/internal"],
-                "excludeFiles": ["CONTRIBUTING.md"]
-            }"#,
-        )
-        .expect("a valid context7.json");
-        let narrowed = compiled(&DocumentationConfiguration::default())
-            .narrowed_by(&context7)
-            .expect("the folders compile");
-        assert_eq!(
-            collected(
-                &narrowed,
-                &[
-                    "README.md",
-                    "CONTRIBUTING.md",
-                    "notes.txt",
-                    "docs/guide.md",
-                    "docs/CONTRIBUTING.md",
-                    "docs/internal/design.md",
-                    "packages/core/docs/api.md",
-                    "guides/start/intro.md",
-                    "examples/usage.md",
-                    "docs/archive/v1.md",
-                ]
-            ),
-            [
-                "README.md",
-                "docs/guide.md",
-                "packages/core/docs/api.md",
-                "guides/start/intro.md",
-            ]
-        );
-    }
-
-    #[test]
-    fn test_a_context7_file_that_disallows_indexing_leaves_no_documentation() {
-        let context7 = Context7::parse(br#"{"disallow": true}"#).expect("a valid context7.json");
-        let narrowed = compiled(&DocumentationConfiguration::default())
-            .narrowed_by(&context7)
-            .expect("the defaults compile");
-        assert!(collected(&narrowed, &["README.md", "docs/guide.md"]).is_empty());
-    }
-
-    #[test]
-    fn test_a_context7_folder_that_is_no_glob_is_refused() {
-        let context7 =
-            Context7::parse(br#"{"folders": ["docs/[api"]}"#).expect("the value is a path pattern");
-        let error = compiled(&DocumentationConfiguration::default())
-            .narrowed_by(&context7)
-            .expect_err("an unclosed character class is refused");
-        assert_eq!(
-            crate::documentation::failure::context_value(&error, "pattern").as_deref(),
-            Some("docs/[api")
         );
     }
 }

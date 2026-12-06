@@ -1,47 +1,6 @@
 error_namespace! {
     analysis;
 
-    context7_entry_invalid {
-        message = "context7.json key {key} contains an invalid entry",
-        action = "correct the entry for key {key} and retry",
-        fields = {
-            entry: optional(string),
-            file: required(string),
-            key: optional(string),
-            source: optional(source),
-        },
-    }
-
-    context7_malformed {
-        message = "context7.json has an invalid JSON shape",
-        action = "correct context7.json shape and retry",
-        fields = {
-            file: required(string),
-            key: optional(string),
-            source: optional(source),
-        },
-    }
-
-    context7_oversized {
-        message = "context7.json exceeds its accepted byte limit",
-        action = "reduce context7.json below its accepted byte limit and retry",
-        fields = {
-            file: required(string),
-            key: optional(string),
-            source: optional(source),
-        },
-    }
-
-    context7_too_many_entries {
-        message = "context7.json key {key} exceeds its entry limit",
-        action = "reduce entries for key {key} below its accepted limit and retry",
-        fields = {
-            file: required(string),
-            key: optional(string),
-            source: optional(source),
-        },
-    }
-
     documentation_digest_mismatch {
         message = "documentation field {field} has a digest mismatch",
         action = "supply bytes matching the recorded digest and retry",
