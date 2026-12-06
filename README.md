@@ -131,8 +131,8 @@ git config --local core.hooksPath .githooks
 ```
 
 The hook runs `just quick-gate` and the Trivy secret scan of the staged files on every commit.
-A commit that changes a lockfile or a package manifest also runs the dependency audit and the
-full Trivy scan. [Testing](docs/content/docs/developer/testing.mdx) covers these checks and the
+A commit that changes a Cargo manifest, `Cargo.lock` or `deny.toml` also runs `just audit`, and
+one that changes any lockfile or package manifest runs the full Trivy scan. [Testing](docs/content/docs/developer/testing.mdx) covers these checks and the
 full `just rust-gate`.
 
 ## Rift releases

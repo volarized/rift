@@ -65,7 +65,7 @@ trivy-index *args:
     #!/usr/bin/env bash
     set -euo pipefail
     if ! command -v trivy > /dev/null; then
-        echo 'Trivy is missing: run `brew install trivy`, or see https://trivy.dev/latest/getting-started/installation/' >&2
+        echo 'Trivy is missing: run `brew install trivy`, or see https://trivy.dev/docs/latest/getting-started/installation/' >&2
         exit 1
     fi
     tree=$(mktemp -d)
