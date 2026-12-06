@@ -2,6 +2,8 @@
 
 mod returned_locals;
 
+use rift_syntax::EcmaScriptKeyword;
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
@@ -457,7 +459,7 @@ impl<'source> Index<'source> {
             if let Some(written) = owner.callbacks.function_types.get(&name) {
                 return Some((owner, (*written)?));
             }
-            if named.symbol.kind != "type_alias" {
+            if named.symbol.kind != EcmaScriptSymbolKind::TypeAlias.as_str() {
                 return None;
             }
             annotation = owner.declared_types.get(&name).copied().flatten()?;
@@ -551,7 +553,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let text = file.text(receiver)?.trim();
-        if text == "this" {
+        if text == EcmaScriptKeyword::This.as_str() {
             let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
             let symbol = scopes.class(file, receiver.start, receiver.start.checked_add(1)?)?;
             return Some(Target {
@@ -666,9 +668,17 @@ impl<'source> Index<'source> {
                 start: callee.symbol.item_range.start,
                 end: name.start,
             })?;
-            match (callee.symbol.syntax_element_kind, header.trim_ascii()) {
-                (Some("function_declaration"), "function")
-                | (Some("method_definition"), "static") => {}
+            match (
+                callee
+                    .symbol
+                    .syntax_element_kind
+                    .and_then(EcmaScriptNodeKind::parse),
+                header.trim_ascii(),
+            ) {
+                (Some(EcmaScriptNodeKind::FunctionDeclaration), header)
+                    if EcmaScriptNodeKind::Function.matches(header) => {}
+                (Some(EcmaScriptNodeKind::MethodDefinition), header)
+                    if EcmaScriptKeyword::Static.matches(header) => {}
                 _ => return None,
             }
             Self::javascript_literal_member(declared, *object, file.text(key)?, work)
@@ -747,7 +757,8 @@ impl<'source> Index<'source> {
                 let object = (*object)?;
                 let target = Self::javascript_literal_member(declared, object, member, work)?;
                 if first.is_none() && resolve_pair {
-                    resolve_pair = target.symbol.syntax_element_kind == Some("pair");
+                    resolve_pair = target.symbol.syntax_element_kind
+                        == Some(EcmaScriptNodeKind::Pair.as_str());
                 }
                 first.get_or_insert(target);
                 if resolve_pair {
@@ -780,7 +791,8 @@ impl<'source> Index<'source> {
             let callee = self.javascript_call(file, call, work)?;
             if call.callee == rift_syntax::StaticCallee::Constructor {
                 // `new C()` is an instance of the class it constructs.
-                return (callee.symbol.kind == "class").then_some(callee);
+                return (callee.symbol.kind == EcmaScriptSymbolKind::Class.as_str())
+                    .then_some(callee);
             }
             let declared = self.files.get(callee.file.path.as_str())?;
             let entries = declared

@@ -42,8 +42,9 @@ pub use document::{
     SyntaxOrigin, SyntaxPlace, SyntaxSymbol,
 };
 pub use ecmascript::{
-    CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, EcmaScriptKeyword,
-    EcmaScriptLanguage, EcmaScriptNodeKind, syntax_cache_path_mode,
+    CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, EcmaScriptDocTag,
+    EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind,
+    EcmaScriptSyntheticKind, syntax_cache_path_mode,
 };
 pub use html::HtmlSyntaxProvider;
 pub use javascript::JavaScriptSyntaxProvider;

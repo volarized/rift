@@ -1,5 +1,6 @@
 //! Written types of callbacks in object literals assigned to TypeScript members.
 
+use crate::EcmaScriptNodeKind;
 use rift_error::RiftError;
 use tree_sitter::Node;
 
@@ -23,7 +24,7 @@ impl Kinds {
             let mut cursor = declaration.walk();
             let extends = declaration
                 .named_children(&mut cursor)
-                .any(|child| child.kind() == "extends_type_clause");
+                .any(|child| child.kind() == EcmaScriptNodeKind::ExtendsTypeClause.as_str());
             if extends {
                 return Ok(());
             }
@@ -65,10 +66,14 @@ impl Kinds {
         shape.named_children(&mut cursor).all(|member| {
             member.is_extra()
                 || shapes.signatures[..2].contains(&member.kind_id())
-                || (matches!(member.kind(), "property_signature" | "method_signature")
-                    && member
-                        .child_by_field_id(self.name)
-                        .is_some_and(|name| name.kind_id() == self.property_identifier))
+                || (matches!(
+                    EcmaScriptNodeKind::parse(member.kind()),
+                    Some(
+                        EcmaScriptNodeKind::PropertySignature | EcmaScriptNodeKind::MethodSignature
+                    )
+                ) && member
+                    .child_by_field_id(self.name)
+                    .is_some_and(|name| name.kind_id() == self.property_identifier))
         })
     }
 
@@ -87,7 +92,8 @@ impl Kinds {
         }
         let Some(initializer) = visited.parent().filter(|parent| {
             let pair = parent.syntax_element();
-            pair.kind() == "pair" && pair.child_by_field_id(self.value) == Some(value)
+            pair.kind_id() == self.object_literal[1]
+                && pair.child_by_field_id(self.value) == Some(value)
         }) else {
             return Ok(());
         };
@@ -147,7 +153,7 @@ impl Kinds {
             parent = parent.parent()?;
         }
         let assignment = parent.syntax_element();
-        if assignment.kind() != "assignment_expression"
+        if assignment.kind_id() != self.assignment[0]
             || assignment.child_by_field_id(self.right) != Some(object.syntax_element())
         {
             return None;
@@ -164,7 +170,7 @@ impl Kinds {
     ) -> Option<(ByteRange, Option<ByteRange>)> {
         let asserted = Self::unparenthesized(asserted, shapes);
         let range = |node| byte_range(self.named_type(Self::unparenthesized(node, shapes))?).ok();
-        if asserted.kind() == "intersection_type" {
+        if asserted.kind() == EcmaScriptNodeKind::IntersectionType.as_str() {
             let mut cursor = asserted.walk();
             let mut arms = asserted
                 .named_children(&mut cursor)
@@ -178,7 +184,7 @@ impl Kinds {
 }
 
 fn single_inhabited_branch<'tree>(shape: Node<'tree>, source: &str) -> Option<Node<'tree>> {
-    if shape.kind() != "conditional_type" {
+    if shape.kind() != EcmaScriptNodeKind::ConditionalType.as_str() {
         return Some(shape);
     }
     if shape.has_error() {

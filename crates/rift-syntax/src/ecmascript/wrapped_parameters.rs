@@ -2,10 +2,6 @@
 
 use tree_sitter::Node;
 
-use super::{
-    FUNCTION_DECLARATION_KIND, GENERATOR_FUNCTION_DECLARATION_KIND, METHOD_DEFINITION_KIND,
-    VARIABLE_DECLARATOR_KIND,
-};
 use crate::EcmaScriptNodeKind;
 use crate::{ByteRange, SyntaxSymbol, extract};
 
@@ -32,9 +28,9 @@ pub(crate) fn arrow_body_with_wrapped_parameters(scope: Node<'_>) -> Option<Node
 }
 
 fn written_parameter(parameter: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
-    let name = match parameter.kind() {
-        "assignment_pattern" => parameter.child_by_field_name("left"),
-        "rest_pattern" => parameter.named_child(0),
+    let name = match EcmaScriptNodeKind::parse(parameter.kind()) {
+        Some(EcmaScriptNodeKind::AssignmentPattern) => parameter.child_by_field_name("left"),
+        Some(EcmaScriptNodeKind::RestPattern) => parameter.named_child(0),
         _ => None,
     }?;
     if parameter.has_error()
@@ -59,7 +55,7 @@ fn direct_arrow_holder(scope: Node<'_>) -> Option<Node<'_>> {
         return None;
     }
     let holder = scope.parent()?;
-    (holder.kind() == VARIABLE_DECLARATOR_KIND
+    (holder.kind() == EcmaScriptNodeKind::VariableDeclarator.as_str()
         && holder.child_by_field_name("value") == Some(scope)
         && holder.child_by_field_name("name").is_some_and(|name| {
             name.kind() == EcmaScriptNodeKind::Identifier.as_str() && !name.is_missing()
@@ -72,7 +68,7 @@ pub(super) fn arrow_binding_scope(
     owner: &SyntaxSymbol,
     name: ByteRange,
 ) -> Option<ByteRange> {
-    if owner.syntax_element_kind != Some(VARIABLE_DECLARATOR_KIND) {
+    if owner.syntax_element_kind != Some(EcmaScriptNodeKind::VariableDeclarator.as_str()) {
         return None;
     }
     let start = usize::try_from(name.start).ok()?;
@@ -93,16 +89,22 @@ pub(super) fn arrow_binding_scope(
 
 pub(super) fn accepted_owner(kind: &str) -> bool {
     matches!(
-        kind,
-        FUNCTION_DECLARATION_KIND | GENERATOR_FUNCTION_DECLARATION_KIND | METHOD_DEFINITION_KIND
+        EcmaScriptNodeKind::parse(kind),
+        Some(
+            EcmaScriptNodeKind::FunctionDeclaration
+                | EcmaScriptNodeKind::GeneratorFunctionDeclaration
+                | EcmaScriptNodeKind::MethodDefinition
+        )
     )
 }
 
 /// Names in patterns enter the scope of the function that writes the pattern.
 pub(super) fn destructured_name(name: Node<'_>, typed: bool) -> Option<Node<'_>> {
     if !matches!(
-        name.kind(),
-        "identifier" | "shorthand_property_identifier_pattern"
+        EcmaScriptNodeKind::parse(name.kind()),
+        Some(
+            EcmaScriptNodeKind::Identifier | EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern
+        )
     ) || name.is_missing()
     {
         return None;
@@ -110,15 +112,21 @@ pub(super) fn destructured_name(name: Node<'_>, typed: bool) -> Option<Node<'_>>
     let mut current = name;
     let mut inside_pattern = false;
     while let Some(parent) = current.parent() {
-        match parent.kind() {
-            "object_pattern" | "array_pattern" => inside_pattern = true,
-            "required_parameter" | "optional_parameter"
+        match EcmaScriptNodeKind::parse(parent.kind()) {
+            Some(EcmaScriptNodeKind::ObjectPattern | EcmaScriptNodeKind::ArrayPattern) => {
+                inside_pattern = true;
+            }
+            Some(EcmaScriptNodeKind::RequiredParameter | EcmaScriptNodeKind::OptionalParameter)
                 if typed && parent.child_by_field_name("pattern") == Some(current) => {}
-            "pair_pattern" if parent.child_by_field_name("value") == Some(current) => {}
-            "assignment_pattern" | "object_assignment_pattern"
-                if parent.child_by_field_name("left") == Some(current) => {}
-            "rest_pattern" if parent.named_child(0) == Some(current) => {}
-            "formal_parameters" if inside_pattern && !current.has_error() => {
+            Some(EcmaScriptNodeKind::PairPattern)
+                if parent.child_by_field_name("value") == Some(current) => {}
+            Some(
+                EcmaScriptNodeKind::AssignmentPattern | EcmaScriptNodeKind::ObjectAssignmentPattern,
+            ) if parent.child_by_field_name("left") == Some(current) => {}
+            Some(EcmaScriptNodeKind::RestPattern) if parent.named_child(0) == Some(current) => {}
+            Some(EcmaScriptNodeKind::FormalParameters)
+                if inside_pattern && !current.has_error() =>
+            {
                 let owner = parent.parent()?;
                 return (accepted_owner(owner.kind())
                     && owner.child_by_field_name("parameters") == Some(parent)

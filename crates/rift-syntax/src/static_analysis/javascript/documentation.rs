@@ -8,6 +8,8 @@
 //! and every other form type nothing. TypeScript reads annotations instead, so the rule
 //! holds for the JavaScript grammar only.
 
+use crate::EcmaScriptNodeKind;
+use crate::{EcmaScriptDocTag, EcmaScriptKeyword};
 use rift_error::RiftError;
 use tree_sitter::Node;
 
@@ -43,7 +45,7 @@ impl Kinds {
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let comment = visited.syntax_element();
-        if self.type_shapes.is_some() || comment.kind() != "comment" {
+        if self.type_shapes.is_some() || comment.kind() != EcmaScriptNodeKind::Comment.as_str() {
             return Ok(());
         }
         let range = byte_range(comment)?;
@@ -59,7 +61,9 @@ impl Kinds {
         else {
             return Ok(());
         };
-        for tag in tags(text, range.start).filter(|tag| tag.kind == "typedef") {
+        for tag in
+            tags(text, range.start).filter(|tag| tag.kind == EcmaScriptDocTag::Typedef.as_str())
+        {
             let Some((module, export)) =
                 tag.written.and_then(|written| type_import(source, written))
             else {
@@ -121,7 +125,9 @@ impl Kinds {
         if let Some(name) = typed {
             // A value takes the comment only when it carries a `@type` tag; a function
             // written as the value keeps the comment otherwise.
-            let mut written = tags.iter().filter(|tag| tag.kind == "type");
+            let mut written = tags
+                .iter()
+                .filter(|tag| tag.kind == EcmaScriptDocTag::Type.as_str());
             let Some(tag) = written.next() else {
                 return Ok(());
             };
@@ -137,7 +143,14 @@ impl Kinds {
         let parameters = self.documented_parameters(element, source);
         for (name, range) in &parameters {
             let mut written = tags.iter().filter(|tag| {
-                matches!(tag.kind, "param" | "arg" | "argument") && tag.name == Some(*name)
+                matches!(
+                    EcmaScriptDocTag::parse(tag.kind),
+                    Some(
+                        EcmaScriptDocTag::Param
+                            | EcmaScriptDocTag::Arg
+                            | EcmaScriptDocTag::Argument
+                    )
+                ) && tag.name == Some(*name)
             });
             if let (Some(tag), None) = (written.next(), written.next())
                 && let Some(written) = tag.written
@@ -145,9 +158,12 @@ impl Kinds {
                 record_written(source, *range, written, facts);
             }
         }
-        let mut returns = tags
-            .iter()
-            .filter(|tag| matches!(tag.kind, "returns" | "return"));
+        let mut returns = tags.iter().filter(|tag| {
+            matches!(
+                EcmaScriptDocTag::parse(tag.kind),
+                Some(EcmaScriptDocTag::Returns | EcmaScriptDocTag::Return)
+            )
+        });
         if let (Some(tag), None) = (returns.next(), returns.next())
             && let Some(written) = tag.written
             && let Some(owner) = self.function_owner(element)?
@@ -266,7 +282,10 @@ fn element_type(source: &str, written: ByteRange) -> Option<ByteRange> {
         });
         let at = offset + member.find(trimmed)?;
         offset += member.len() + 1;
-        if matches!(trimmed, "null" | "undefined") {
+        if matches!(
+            EcmaScriptKeyword::parse(trimmed),
+            Some(EcmaScriptKeyword::Null | EcmaScriptKeyword::Undefined)
+        ) {
             continue;
         }
         let (inner, inner_at) = if let Some(inner) = trimmed.strip_suffix("[]") {
@@ -274,7 +293,10 @@ fn element_type(source: &str, written: ByteRange) -> Option<ByteRange> {
         } else {
             let open = trimmed.find('<')?;
             let head = trimmed[..open].trim_end_matches('.');
-            if !matches!(head, "Array" | "ReadonlyArray") {
+            if !matches!(
+                EcmaScriptKeyword::parse(head),
+                Some(EcmaScriptKeyword::ArrayType | EcmaScriptKeyword::ReadonlyArray)
+            ) {
                 return None;
             }
             let inner = trimmed[open + 1..].strip_suffix('>')?;
@@ -386,7 +408,10 @@ fn named_type(source: &str, written: ByteRange) -> Option<ByteRange> {
         });
         let at = offset + member.find(trimmed)?;
         offset += member.len() + 1;
-        if matches!(trimmed, "null" | "undefined") {
+        if matches!(
+            EcmaScriptKeyword::parse(trimmed),
+            Some(EcmaScriptKeyword::Null | EcmaScriptKeyword::Undefined)
+        ) {
             continue;
         }
         let identifier = trimmed.chars().enumerate().all(|(index, character)| {

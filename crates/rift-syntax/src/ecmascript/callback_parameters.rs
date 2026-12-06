@@ -1,16 +1,13 @@
 //! Authored bindings of ECMAScript function values.
 
+use crate::EcmaScriptKeyword;
+use crate::EcmaScriptSyntheticKind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rift_protocol::read::SymbolKind;
 
 use crate::{ByteRange, StaticCallee, StaticFacts, StaticFunctionContext, SyntaxSymbol};
-
-use super::{
-    CALLBACK_PARAMETER_KIND, CALLBACK_PATTERN_PARAMETER_KIND,
-    TYPED_ARGUMENT_CALLBACK_PARAMETER_KIND,
-};
 
 pub(super) fn append(
     symbols: &mut Vec<SyntaxSymbol>,
@@ -51,9 +48,9 @@ pub(super) fn append(
         .collect::<BTreeSet<_>>();
     let mut captured = BTreeMap::new();
     let ordinary_kind = if javascript {
-        CALLBACK_PARAMETER_KIND
+        EcmaScriptSyntheticKind::CallbackParameter.as_str()
     } else {
-        TYPED_ARGUMENT_CALLBACK_PARAMETER_KIND
+        EcmaScriptSyntheticKind::TypedArgumentCallbackParameter.as_str()
     };
     let patterns = if javascript {
         facts.callback_pattern_parameters()
@@ -64,11 +61,12 @@ pub(super) fn append(
         .parameters()
         .iter()
         .map(|site| (site, ordinary_kind))
-        .chain(
-            patterns
-                .iter()
-                .map(|site| (site, CALLBACK_PATTERN_PARAMETER_KIND)),
-        );
+        .chain(patterns.iter().map(|site| {
+            (
+                site,
+                EcmaScriptSyntheticKind::CallbackPatternParameter.as_str(),
+            )
+        }));
     for (site, kind) in sites {
         if typed
             .as_ref()
@@ -82,7 +80,7 @@ pub(super) fn append(
         let Some(name) = text(source, site.name) else {
             continue;
         };
-        if name == "this" || !name.is_ascii() || name.contains('\\') {
+        if name == EcmaScriptKeyword::This.as_str() || !name.is_ascii() || name.contains('\\') {
             continue;
         }
         let owner = site

@@ -1,5 +1,6 @@
 //! Scoped draft for correcting an already captured TypeScript alias's full item range.
 
+use crate::EcmaScriptSymbolKind;
 use std::collections::BTreeMap;
 
 use tree_sitter::{Node, Parser};
@@ -58,7 +59,7 @@ fn unique_aliases(symbols: &[SyntaxSymbol]) -> BTreeMap<ByteRange, usize> {
         .enumerate()
         .filter(|(_, symbol)| symbol.container.is_none())
     {
-        let alias = if symbol.kind == "type_alias" {
+        let alias = if symbol.kind == EcmaScriptSymbolKind::TypeAlias.as_str() {
             symbol.name_range.map(|range| (range, index))
         } else {
             None
@@ -112,7 +113,11 @@ fn complete_type_alias(
         || qualifier.start_byte() != candidate.qualifier
         || kind != "type_alias_declaration"
         || value.start_byte() != qualifier.start_byte()
-        || !(value == qualifier || matches!(value.kind(), "intersection_type" | "union_type"))
+        || !(value == qualifier
+            || matches!(
+                EcmaScriptNodeKind::parse(value.kind()),
+                Some(EcmaScriptNodeKind::IntersectionType | EcmaScriptNodeKind::UnionType)
+            ))
         || checked.child_by_field_name("name")?.byte_range() != name.byte_range()
         || checked.start_byte() != original.start_byte()
         || !top_level(checked, compared)

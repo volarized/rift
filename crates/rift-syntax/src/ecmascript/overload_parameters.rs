@@ -1,12 +1,12 @@
 //! Physical value parameters of authored TypeScript overload declarations.
 
+use crate::EcmaScriptNodeKind;
+use crate::EcmaScriptSyntheticKind;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tree_sitter::Node;
 
 use crate::{ByteRange, StaticFacts, SyntaxSymbol};
-
-use super::OVERLOAD_PARAMETER_KIND;
 
 pub(super) fn capture(
     symbols: &[SyntaxSymbol],
@@ -69,7 +69,7 @@ pub(super) fn capture(
             .and_modify(|row| *row = None)
             .or_insert_with(|| {
                 let mut located = parameter.clone();
-                located.kind = OVERLOAD_PARAMETER_KIND;
+                located.kind = EcmaScriptSyntheticKind::OverloadParameter.as_str();
                 located.qualified_name = qualified;
                 Some(located)
             });
@@ -111,7 +111,10 @@ fn callable_region(root: Node<'_>, declaration: &SyntaxSymbol) -> Option<ByteRan
     }
     let mut container = node.parent()?;
     // These wrappers state visibility or declaration-only syntax, not a lexical scope.
-    while matches!(container.kind(), "export_statement" | "ambient_declaration") {
+    while matches!(
+        EcmaScriptNodeKind::parse(container.kind()),
+        Some(EcmaScriptNodeKind::ExportStatement | EcmaScriptNodeKind::AmbientDeclaration)
+    ) {
         container = container.parent()?;
     }
     super::extract::byte_range(container).ok()

@@ -106,7 +106,10 @@ pub use inline_import_types::CheckedInlineTypeImport;
 pub(crate) use inline_import_types::check as checked_inline_import_types;
 pub use property_selectors::{CheckedKeyofBound, CheckedPropertySelector};
 pub(crate) use property_selectors::{check as checked_property_selectors, closed_keyof_members};
-pub use text::{EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind};
+pub use text::{
+    EcmaScriptDocTag, EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind,
+    EcmaScriptSyntheticKind,
+};
 pub(crate) use wrapped_parameters::arrow_body_with_wrapped_parameters;
 
 use tree_sitter::{Node, Parser};
@@ -116,127 +119,18 @@ use crate::extract::{self, Declaration, GrammarRules, Visited};
 use crate::failure::RiftError;
 use crate::provider::{SyntaxLimits, SyntaxSource};
 
-/// Grammar spelling of a `function_declaration`.
-const FUNCTION_DECLARATION_KIND: &str = "function_declaration";
-/// Grammar spelling of a `generator_function_declaration`.
-const GENERATOR_FUNCTION_DECLARATION_KIND: &str = "generator_function_declaration";
-/// Grammar spelling of a `class_declaration`.
-const CLASS_DECLARATION_KIND: &str = "class_declaration";
-/// Grammar spelling of a `method_definition`.
-const METHOD_DEFINITION_KIND: &str = "method_definition";
-/// Grammar spelling of a JavaScript class field.
-const FIELD_DEFINITION_KIND: &str = "field_definition";
-/// Grammar spelling of a TypeScript class field.
-const PUBLIC_FIELD_DEFINITION_KIND: &str = "public_field_definition";
-/// Grammar spelling of an `abstract class` (TypeScript grammars only).
-const ABSTRACT_CLASS_DECLARATION_KIND: &str = "abstract_class_declaration";
-/// Grammar spelling of a bodyless `abstract` method (TypeScript grammars
-/// only).
-const ABSTRACT_METHOD_SIGNATURE_KIND: &str = "abstract_method_signature";
-/// Grammar spelling of an enum member that assigns a value (TypeScript
-/// grammars only).
-const ENUM_ASSIGNMENT_KIND: &str = "enum_assignment";
-/// Grammar spelling of an enum's body (TypeScript grammars only).
-const ENUM_BODY_KIND: &str = "enum_body";
-/// Grammar spelling of a member name, `B` in `enum Kind { B }`.
-const PROPERTY_IDENTIFIER_KIND: &str = "property_identifier";
-/// Grammar spelling of a class expression, `class { .. }` in
-/// `export default class { .. }`.
-const CLASS_KIND: &str = "class";
-/// Grammar spelling of an arrow function expression.
-const ARROW_FUNCTION_KIND: &str = "arrow_function";
-/// Grammar spelling of a `function` expression.
-const FUNCTION_EXPRESSION_KIND: &str = "function_expression";
-/// Grammar spelling of a `function*` expression.
-const GENERATOR_FUNCTION_KIND: &str = "generator_function";
-/// Grammar spelling of a constructor parameter (TypeScript grammars only).
-const REQUIRED_PARAMETER_KIND: &str = "required_parameter";
-/// Grammar spelling of an optional constructor parameter (TypeScript
-/// grammars only).
-const OPTIONAL_PARAMETER_KIND: &str = "optional_parameter";
 /// Binding patterns a destructuring declarator holds its names through:
 /// every name inside one is bound.
 const BINDING_PATTERN_KINDS: [&str; 3] = ["object_pattern", "array_pattern", "rest_pattern"];
-/// Grammar spelling of `key: value` inside an object pattern; only its value
-/// binds.
-const PAIR_PATTERN_KIND: &str = "pair_pattern";
 /// Patterns with a default, `a = b`; only their left side binds.
 const DEFAULT_PATTERN_KINDS: [&str; 2] = ["assignment_pattern", "object_assignment_pattern"];
-/// Grammar spelling of `a` in the object pattern `{ a }`.
-const SHORTHAND_PROPERTY_IDENTIFIER_PATTERN_KIND: &str = "shorthand_property_identifier_pattern";
 /// The method name a class constructor carries.
 const CONSTRUCTOR_NAME: &str = "constructor";
 /// The name a module exports its default export under, which an anonymous
 /// default class declares as.
 const DEFAULT_EXPORT_NAME: &str = "default";
-/// Grammar spelling of a `variable_declarator`.
-const VARIABLE_DECLARATOR_KIND: &str = "variable_declarator";
-/// Grammar spelling of a `let`/`const` declaration statement.
-const LEXICAL_DECLARATION_KIND: &str = "lexical_declaration";
-/// Grammar spelling of a `var` declaration statement.
-const VARIABLE_DECLARATION_KIND: &str = "variable_declaration";
-/// Grammar spelling of an `export_statement`.
-const EXPORT_STATEMENT_KIND: &str = "export_statement";
-/// Grammar spelling of a plain `identifier`.
-const IDENTIFIER_KIND: &str = "identifier";
-/// Grammar spelling of an `interface_declaration` (TypeScript grammars only).
-const INTERFACE_DECLARATION_KIND: &str = "interface_declaration";
-/// Grammar spelling of an `enum_declaration` (TypeScript grammars only).
-const ENUM_DECLARATION_KIND: &str = "enum_declaration";
-/// Grammar spelling of a `type_alias_declaration` (TypeScript grammars only).
-const TYPE_ALIAS_DECLARATION_KIND: &str = "type_alias_declaration";
-/// Grammar spelling of a `namespace` block, `internal_module` in the
-/// TypeScript grammars.
-const INTERNAL_MODULE_KIND: &str = "internal_module";
-/// Grammar spelling of a TypeScript module declaration.
-const MODULE_KIND: &str = "module";
-/// Grammar spelling of a bodyless `function_signature` (TypeScript grammars
-/// only).
-const FUNCTION_SIGNATURE_KIND: &str = "function_signature";
-/// TypeScript `declare` wrapper around an ambient declaration.
-const AMBIENT_DECLARATION_KIND: &str = "ambient_declaration";
 /// Qualification of declarations in an authored augmentation of the global scope.
 pub(crate) const GLOBAL_AUGMENTATION_NAME: &str = "global";
-/// Grammar spelling of a TypeScript callable type.
-const FUNCTION_TYPE_KIND: &str = "function_type";
-/// Grammar spelling of a TypeScript type annotation.
-const TYPE_ANNOTATION_KIND: &str = "type_annotation";
-/// Grammar spelling of an `accessibility_modifier` (TypeScript grammars
-/// only).
-const ACCESSIBILITY_MODIFIER_KIND: &str = "accessibility_modifier";
-/// Grammar spelling of a bodyless `method_signature` (TypeScript grammars
-/// only).
-const METHOD_SIGNATURE_KIND: &str = "method_signature";
-/// Grammar spelling of a `property_signature` (TypeScript grammars only).
-const PROPERTY_SIGNATURE_KIND: &str = "property_signature";
-/// Grammar spelling of an interface's `object_type` body (TypeScript
-/// grammars only).
-const INTERFACE_BODY_KIND: &str = "interface_body";
-/// Grammar spelling of a `class_body`.
-const CLASS_BODY_KIND: &str = "class_body";
-/// Grammar spelling of a class `static { ... }` block.
-const CLASS_STATIC_BLOCK_KIND: &str = "class_static_block";
-/// Grammar spelling of the root `program`, whose statements sit at module
-/// scope.
-const PROGRAM_KIND: &str = "program";
-/// Grammar spelling of an `export_clause`, the braces of `export { a, b as c }`.
-const EXPORT_CLAUSE_KIND: &str = "export_clause";
-/// Grammar spelling of one named export binding.
-const EXPORT_SPECIFIER_KIND: &str = "export_specifier";
-/// Grammar spelling of `export * as name`.
-const NAMESPACE_EXPORT_KIND: &str = "namespace_export";
-/// Grammar spelling of an `expression_statement`.
-const EXPRESSION_STATEMENT_KIND: &str = "expression_statement";
-/// Grammar spelling of an `assignment_expression`.
-const ASSIGNMENT_EXPRESSION_KIND: &str = "assignment_expression";
-/// Grammar spelling of a `member_expression`, such as `module.exports`.
-const MEMBER_EXPRESSION_KIND: &str = "member_expression";
-/// Grammar spelling of an `object` literal.
-const OBJECT_KIND: &str = "object";
-/// Grammar spelling of a `shorthand_property_identifier`, `a` in `{ a }`.
-const SHORTHAND_PROPERTY_IDENTIFIER_KIND: &str = "shorthand_property_identifier";
-/// Grammar spelling of a `pair`, `b: c` in `{ b: c }`.
-const PAIR_KIND: &str = "pair";
 /// Grammar spelling of the anonymous `=` token, the one direct token that
 /// separates the TypeScript `export = value` form from every other `export`.
 const EQUALS_TOKEN: &str = "=";
@@ -245,10 +139,6 @@ const MODULE_VARIABLE: &str = "module";
 /// The property of `module`, and the variable, holding a module's exports:
 /// `module.exports`, `exports.name`.
 const EXPORTS_NAME: &str = "exports";
-/// Grammar spelling of a `comment`, line or block.
-const COMMENT_KIND: &str = "comment";
-/// Grammar spelling of one `@decorator`.
-const DECORATOR_KIND: &str = "decorator";
 /// Opens a `JSDoc` block: a block comment whose first delimiter carries a second `*`.
 const JSDOC_OPEN: &str = "/**";
 /// Closes every block comment, a `JSDoc` block included.
@@ -256,42 +146,14 @@ const BLOCK_COMMENT_CLOSE: &str = "*/";
 /// Leads each continuation line inside a `JSDoc` block.
 const JSDOC_LINE_MARKER: char = '*';
 
-/// Provider kind of an ordinary ECMAScript value parameter.
-pub(crate) const PARAMETER_KIND: &str = "value_parameter";
-pub(crate) const CALLBACK_PARAMETER_KIND: &str = "callback_parameter";
-pub(crate) const TYPED_ARGUMENT_CALLBACK_PARAMETER_KIND: &str =
-    "typescript_argument_callback_parameter";
-pub(crate) const CALLBACK_PATTERN_PARAMETER_KIND: &str = "javascript_callback_pattern_parameter";
-pub(crate) const OVERLOAD_PARAMETER_KIND: &str = "overload_parameter";
-pub(crate) const METHOD_PARAMETER_KIND: &str = "method_parameter";
-pub(crate) const SIGNATURE_PARAMETER_KIND: &str = "typescript_signature_parameter";
-pub(crate) const SCOPED_FUNCTION_PARAMETER_KIND: &str = "javascript_scoped_function_parameter";
-pub(crate) const TYPE_PARAMETER_KIND: &str = "typescript_type_parameter";
-pub(crate) const MAPPED_TYPE_PARAMETER_KIND: &str = "typescript_mapped_type_parameter";
-pub(crate) const FUNCTION_TYPE_PARAMETER_KIND: &str = "typescript_function_type_parameter";
-pub(crate) const SIGNATURE_TYPE_PARAMETER_KIND: &str = "typescript_signature_type_parameter";
-pub(crate) const INFERENCE_PARAMETER_KIND: &str = "typescript_inference_type_parameter";
-pub(crate) const DECLARED_SIGNATURE_TYPE_PARAMETER_KIND: &str =
-    "typescript_declared_signature_type_parameter";
-pub(crate) const METHOD_TYPE_PARAMETER_KIND: &str = "typescript_method_type_parameter";
-pub(crate) const CALLABLE_TYPE_PARAMETER_KIND: &str = "typescript_callable_type_parameter";
-pub(crate) const CALLABLE_TYPE_REST_PARAMETER_KIND: &str =
-    "typescript_callable_type_rest_parameter";
-pub(crate) const CALLABLE_TYPE_PATTERN_PARAMETER_KIND: &str =
-    "typescript_callable_type_pattern_parameter";
-pub(crate) const INDEX_SIGNATURE_PARAMETER_KIND: &str = "typescript_index_signature_parameter";
-pub(crate) const WRAPPED_PARAMETER_KIND: &str = "javascript_wrapped_parameter";
-pub(crate) const ARROW_WRAPPED_PARAMETER_KIND: &str = "javascript_arrow_wrapped_parameter";
-pub(crate) const DESTRUCTURED_PARAMETER_KIND: &str = "javascript_destructured_parameter";
-pub(crate) const TYPED_DESTRUCTURED_PARAMETER_KIND: &str = "typescript_destructured_parameter";
-pub(crate) const SHORTHAND_PARAMETER_KIND: &str = "javascript_shorthand_parameter";
-
 /// ECMAScript declaration kind emitted by the JavaScript and TypeScript
 /// providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EcmaScriptSymbolKind {
+pub enum EcmaScriptSymbolKind {
     /// Function declaration, generator, or bodyless signature.
     Function,
+    /// Object value declared by resolution.
+    Object,
     /// Class.
     Class,
     /// Method inside a class body, or a method signature inside an interface
@@ -319,8 +181,10 @@ pub(crate) enum EcmaScriptSymbolKind {
 
 impl EcmaScriptSymbolKind {
     /// The kind word this declaration kind carries on the wire.
-    const fn word(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Object => "object",
             Self::Function => "function",
             Self::Class => "class",
             Self::Method => "method",
@@ -334,13 +198,39 @@ impl EcmaScriptSymbolKind {
         }
     }
 
+    /// Recognizes the declaration kind word carried by syntax facts.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            text if Self::Function.matches(text) => Some(Self::Function),
+            text if Self::Class.matches(text) => Some(Self::Class),
+            text if Self::Variable.matches(text) => Some(Self::Variable),
+            text if Self::Method.matches(text) => Some(Self::Method),
+            text if Self::Interface.matches(text) => Some(Self::Interface),
+            text if Self::TypeAlias.matches(text) => Some(Self::TypeAlias),
+            text if Self::Object.matches(text) => Some(Self::Object),
+            text if Self::Enum.matches(text) => Some(Self::Enum),
+            text if Self::EnumMember.matches(text) => Some(Self::EnumMember),
+            text if Self::Namespace.matches(text) => Some(Self::Namespace),
+            text if Self::Property.matches(text) => Some(Self::Property),
+            _ => None,
+        }
+    }
+
+    /// Whether `text` is this declaration kind word.
+    #[inline]
+    #[must_use]
+    pub fn matches(self, text: &str) -> bool {
+        text == self.as_str()
+    }
+
     /// Portable kinds for this kind, before an export adds `Public`.
     fn kinds(self) -> Vec<SymbolKind> {
         match self {
             Self::Function | Self::Method => vec![SymbolKind::Value, SymbolKind::Callable],
             Self::Class | Self::Interface | Self::Enum => vec![SymbolKind::Type],
             Self::TypeAlias => vec![SymbolKind::Type, SymbolKind::Alias],
-            Self::Variable | Self::Property => vec![SymbolKind::Value],
+            Self::Variable | Self::Property | Self::Object => vec![SymbolKind::Value],
             Self::Field => vec![SymbolKind::Value, SymbolKind::Member],
             Self::EnumMember => vec![SymbolKind::Variant],
             Self::Namespace => vec![SymbolKind::Namespace],
@@ -358,9 +248,12 @@ impl EcmaScriptSymbolKind {
             | Self::Interface
             | Self::Enum
             | Self::Namespace => EcmaScriptGrammarField::Body,
-            Self::Variable | Self::TypeAlias | Self::Property | Self::Field | Self::EnumMember => {
-                EcmaScriptGrammarField::Value
-            }
+            Self::Variable
+            | Self::TypeAlias
+            | Self::Property
+            | Self::Field
+            | Self::EnumMember
+            | Self::Object => EcmaScriptGrammarField::Value,
         }
     }
 
@@ -529,9 +422,11 @@ impl EcmaScriptKinds {
     /// module depends on - a grammar-version error, not a reachable
     /// operating state.
     pub(crate) fn resolve_javascript(language: &tree_sitter::Language) -> Self {
+        use EcmaScriptNodeKind as Kind;
+
         let mut kinds = Self::resolve_core(language);
         kinds.declarations.push((
-            kind_id(language, FIELD_DEFINITION_KIND),
+            kind_id(language, Kind::FieldDefinition.as_str()),
             EcmaScriptSymbolKind::Field,
         ));
         kinds
@@ -540,28 +435,37 @@ impl EcmaScriptKinds {
     fn core_declarations(language: &tree_sitter::Language) -> Vec<(u16, EcmaScriptSymbolKind)> {
         vec![
             (
-                kind_id(language, FUNCTION_DECLARATION_KIND),
+                kind_id(language, EcmaScriptNodeKind::FunctionDeclaration.as_str()),
                 EcmaScriptSymbolKind::Function,
             ),
             (
-                kind_id(language, GENERATOR_FUNCTION_DECLARATION_KIND),
+                kind_id(
+                    language,
+                    EcmaScriptNodeKind::GeneratorFunctionDeclaration.as_str(),
+                ),
                 EcmaScriptSymbolKind::Function,
             ),
             (
-                kind_id(language, CLASS_DECLARATION_KIND),
+                kind_id(language, EcmaScriptNodeKind::ClassDeclaration.as_str()),
                 EcmaScriptSymbolKind::Class,
             ),
             (
-                kind_id(language, METHOD_DEFINITION_KIND),
+                kind_id(language, EcmaScriptNodeKind::MethodDefinition.as_str()),
                 EcmaScriptSymbolKind::Method,
             ),
             (
-                kind_id(language, VARIABLE_DECLARATOR_KIND),
+                kind_id(language, EcmaScriptNodeKind::VariableDeclarator.as_str()),
                 EcmaScriptSymbolKind::Variable,
             ),
-            (kind_id(language, PAIR_KIND), EcmaScriptSymbolKind::Property),
             (
-                kind_id(language, SHORTHAND_PROPERTY_IDENTIFIER_KIND),
+                kind_id(language, EcmaScriptNodeKind::Pair.as_str()),
+                EcmaScriptSymbolKind::Property,
+            ),
+            (
+                kind_id(
+                    language,
+                    EcmaScriptNodeKind::ShorthandPropertyIdentifier.as_str(),
+                ),
                 EcmaScriptSymbolKind::Property,
             ),
         ]
@@ -569,18 +473,20 @@ impl EcmaScriptKinds {
 
     /// Resolves the vocabulary every pinned ECMAScript grammar shares.
     fn resolve_core(language: &tree_sitter::Language) -> Self {
+        use EcmaScriptNodeKind as Kind;
+        let node_id = |kind: Kind| kind_id(language, kind.as_str());
         Self {
             declarations: Self::core_declarations(language),
-            lexical_declaration: kind_id(language, LEXICAL_DECLARATION_KIND),
-            variable_declaration: kind_id(language, VARIABLE_DECLARATION_KIND),
-            export_statement: kind_id(language, EXPORT_STATEMENT_KIND),
-            identifier: kind_id(language, IDENTIFIER_KIND),
+            lexical_declaration: node_id(Kind::LexicalDeclaration),
+            variable_declaration: node_id(Kind::VariableDeclaration),
+            export_statement: node_id(Kind::ExportStatement),
+            identifier: node_id(Kind::Identifier),
             literal_property: [
                 kind_id(language, "string"),
                 kind_id(language, "string_fragment"),
             ],
-            comment: kind_id(language, COMMENT_KIND),
-            decorator: kind_id(language, DECORATOR_KIND),
+            comment: node_id(Kind::Comment),
+            decorator: node_id(Kind::Decorator),
             accessibility_modifier: None,
             ambient_declaration: None,
             global_namespace: None,
@@ -590,20 +496,20 @@ impl EcmaScriptKinds {
             declaration_type: None,
             member_signatures: Vec::new(),
             member_bodies: Vec::new(),
-            program: kind_id(language, PROGRAM_KIND),
-            export_clause: kind_id(language, EXPORT_CLAUSE_KIND),
-            export_specifier: kind_id(language, EXPORT_SPECIFIER_KIND),
-            namespace_export: kind_id(language, NAMESPACE_EXPORT_KIND),
+            program: node_id(Kind::Program),
+            export_clause: node_id(Kind::ExportClause),
+            export_specifier: node_id(Kind::ExportSpecifier),
+            namespace_export: node_id(Kind::NamespaceExport),
             default_token: token_id(language, "default"),
             star_token: token_id(language, "*"),
             type_tokens: Vec::new(),
             equals_token: token_id(language, EQUALS_TOKEN),
-            expression_statement: kind_id(language, EXPRESSION_STATEMENT_KIND),
-            assignment_expression: kind_id(language, ASSIGNMENT_EXPRESSION_KIND),
-            member_expression: kind_id(language, MEMBER_EXPRESSION_KIND),
-            object_literal: kind_id(language, OBJECT_KIND),
-            shorthand_property_identifier: kind_id(language, SHORTHAND_PROPERTY_IDENTIFIER_KIND),
-            pair: kind_id(language, PAIR_KIND),
+            expression_statement: node_id(Kind::ExpressionStatement),
+            assignment_expression: node_id(Kind::AssignmentExpression),
+            member_expression: node_id(Kind::MemberExpression),
+            object_literal: node_id(Kind::Object),
+            shorthand_property_identifier: node_id(Kind::ShorthandPropertyIdentifier),
+            pair: node_id(Kind::Pair),
             key: field_id(language, "key"),
             static_token: token_id(language, "static"),
             catch_clause: kind_id(language, "catch_clause"),
@@ -621,11 +527,11 @@ impl EcmaScriptKinds {
             object: field_id(language, "object"),
             property: field_id(language, "property"),
             abstract_declarations: Vec::new(),
-            class_expression: kind_id(language, CLASS_KIND),
+            class_expression: node_id(Kind::Class),
             function_values: [
-                ARROW_FUNCTION_KIND,
-                FUNCTION_EXPRESSION_KIND,
-                GENERATOR_FUNCTION_KIND,
+                Kind::ArrowFunction.as_str(),
+                Kind::FunctionExpression.as_str(),
+                Kind::GeneratorFunction.as_str(),
             ]
             .map(|kind| kind_id(language, kind))
             .to_vec(),
@@ -640,32 +546,31 @@ impl EcmaScriptKinds {
             .filter(|id| *id != 0)
             .collect(),
             enum_body: None,
-            property_identifier: kind_id(language, PROPERTY_IDENTIFIER_KIND),
-            method_definition: kind_id(language, METHOD_DEFINITION_KIND),
-            class_body: kind_id(language, CLASS_BODY_KIND),
-            class_static_block: kind_id(language, CLASS_STATIC_BLOCK_KIND),
-            function_declaration: kind_id(language, FUNCTION_DECLARATION_KIND),
+            property_identifier: node_id(Kind::PropertyIdentifier),
+            method_definition: node_id(Kind::MethodDefinition),
+            class_body: node_id(Kind::ClassBody),
+            class_static_block: node_id(Kind::ClassStaticBlock),
+            function_declaration: node_id(Kind::FunctionDeclaration),
             receiver_resets: [
-                FUNCTION_EXPRESSION_KIND,
-                GENERATOR_FUNCTION_KIND,
-                GENERATOR_FUNCTION_DECLARATION_KIND,
+                Kind::FunctionExpression.as_str(),
+                Kind::GeneratorFunction.as_str(),
+                Kind::GeneratorFunctionDeclaration.as_str(),
             ]
             .map(|kind| kind_id(language, kind))
             .to_vec(),
             formal_parameter_kinds: Vec::new(),
             readonly_token: None,
             pattern: None,
-            variable_declarator: kind_id(language, VARIABLE_DECLARATOR_KIND),
+            variable_declarator: node_id(Kind::VariableDeclarator),
             binding_patterns: BINDING_PATTERN_KINDS
                 .map(|kind| kind_id(language, kind))
                 .to_vec(),
-            pair_pattern: kind_id(language, PAIR_PATTERN_KIND),
+            pair_pattern: node_id(Kind::PairPattern),
             default_patterns: DEFAULT_PATTERN_KINDS
                 .map(|kind| kind_id(language, kind))
                 .to_vec(),
-            shorthand_property_identifier_pattern: kind_id(
-                language,
-                SHORTHAND_PROPERTY_IDENTIFIER_PATTERN_KIND,
+            shorthand_property_identifier_pattern: node_id(
+                Kind::ShorthandPropertyIdentifierPattern,
             ),
         }
     }
@@ -679,77 +584,86 @@ impl EcmaScriptKinds {
     /// module depends on - a grammar-version error, not a reachable
     /// operating state.
     pub(crate) fn resolve_typescript(language: &tree_sitter::Language) -> Self {
+        use EcmaScriptNodeKind as Kind;
+
         let mut kinds = Self::resolve_core(language);
         kinds.declarations.extend([
             (
-                kind_id(language, INTERFACE_DECLARATION_KIND),
+                kind_id(language, Kind::InterfaceDeclaration.as_str()),
                 EcmaScriptSymbolKind::Interface,
             ),
             (
-                kind_id(language, ENUM_DECLARATION_KIND),
+                kind_id(language, Kind::EnumDeclaration.as_str()),
                 EcmaScriptSymbolKind::Enum,
             ),
             (
-                kind_id(language, TYPE_ALIAS_DECLARATION_KIND),
+                kind_id(language, Kind::TypeAliasDeclaration.as_str()),
                 EcmaScriptSymbolKind::TypeAlias,
             ),
             (
-                kind_id(language, INTERNAL_MODULE_KIND),
+                kind_id(language, Kind::InternalModule.as_str()),
                 EcmaScriptSymbolKind::Namespace,
             ),
             (
-                kind_id(language, MODULE_KIND),
+                kind_id(language, Kind::Module.as_str()),
                 EcmaScriptSymbolKind::Namespace,
             ),
             (
-                kind_id(language, FUNCTION_SIGNATURE_KIND),
+                kind_id(language, Kind::FunctionSignature.as_str()),
                 EcmaScriptSymbolKind::Function,
             ),
             (
-                kind_id(language, PUBLIC_FIELD_DEFINITION_KIND),
+                kind_id(language, Kind::PublicFieldDefinition.as_str()),
                 EcmaScriptSymbolKind::Field,
             ),
             (
-                kind_id(language, ABSTRACT_CLASS_DECLARATION_KIND),
+                kind_id(language, Kind::AbstractClassDeclaration.as_str()),
                 EcmaScriptSymbolKind::Class,
             ),
             (
-                kind_id(language, ENUM_ASSIGNMENT_KIND),
+                kind_id(language, Kind::EnumAssignment.as_str()),
                 EcmaScriptSymbolKind::EnumMember,
             ),
         ]);
         let member_signatures = [
-            (METHOD_SIGNATURE_KIND, EcmaScriptSymbolKind::Method),
-            (PROPERTY_SIGNATURE_KIND, EcmaScriptSymbolKind::Property),
+            (Kind::MethodSignature.as_str(), EcmaScriptSymbolKind::Method),
+            (
+                Kind::PropertySignature.as_str(),
+                EcmaScriptSymbolKind::Property,
+            ),
         ]
         .map(|(kind, symbol)| (kind_id(language, kind), symbol));
         kinds.declarations.extend(member_signatures);
         kinds.member_signatures = member_signatures.map(|(kind, _)| kind).to_vec();
-        let abstract_method = kind_id(language, ABSTRACT_METHOD_SIGNATURE_KIND);
+        let abstract_method = kind_id(language, Kind::AbstractMethodSignature.as_str());
         kinds
             .declarations
             .push((abstract_method, EcmaScriptSymbolKind::Method));
         kinds.abstract_declarations = vec![
-            kind_id(language, ABSTRACT_CLASS_DECLARATION_KIND),
+            kind_id(language, Kind::AbstractClassDeclaration.as_str()),
             abstract_method,
         ];
-        kinds.enum_body = Some(kind_id(language, ENUM_BODY_KIND));
-        kinds.formal_parameter_kinds = [REQUIRED_PARAMETER_KIND, OPTIONAL_PARAMETER_KIND]
-            .map(|kind| kind_id(language, kind))
-            .to_vec();
+        kinds.enum_body = Some(kind_id(language, Kind::EnumBody.as_str()));
+        kinds.formal_parameter_kinds = [
+            Kind::RequiredParameter.as_str(),
+            Kind::OptionalParameter.as_str(),
+        ]
+        .map(|kind| kind_id(language, kind))
+        .to_vec();
         kinds.readonly_token = Some(token_id(language, "readonly"));
         kinds.pattern = Some(field_id(language, "pattern"));
         kinds.member_bodies = vec![
-            kind_id(language, INTERFACE_BODY_KIND),
-            kind_id(language, CLASS_BODY_KIND),
+            kind_id(language, Kind::InterfaceBody.as_str()),
+            kind_id(language, Kind::ClassBody.as_str()),
             kind_id(language, "object_type"),
         ];
-        kinds.accessibility_modifier = Some(kind_id(language, ACCESSIBILITY_MODIFIER_KIND));
-        kinds.ambient_declaration = Some(kind_id(language, AMBIENT_DECLARATION_KIND));
+        kinds.accessibility_modifier =
+            Some(kind_id(language, Kind::AccessibilityModifier.as_str()));
+        kinds.ambient_declaration = Some(kind_id(language, Kind::AmbientDeclaration.as_str()));
         kinds.global_namespace = Some(kind_id(language, "global_namespace"));
         kinds.global_token = Some(token_id(language, "global"));
-        kinds.function_type = Some(kind_id(language, FUNCTION_TYPE_KIND));
-        kinds.type_annotation = Some(kind_id(language, TYPE_ANNOTATION_KIND));
+        kinds.function_type = Some(kind_id(language, Kind::FunctionType.as_str()));
+        kinds.type_annotation = Some(kind_id(language, Kind::TypeAnnotation.as_str()));
         kinds.declaration_type = Some(field_id(language, "type"));
         kinds.type_tokens = vec![token_id(language, "type"), token_id(language, "typeof")];
         kinds
@@ -1102,14 +1016,18 @@ impl EcmaScriptKinds {
             return None;
         }
         let function = list.parent()?.syntax_element();
-        let direct = function.kind() == FUNCTION_DECLARATION_KIND;
+        let direct = function.kind_id() == self.function_declaration;
         let generator = self.formal_parameter_kinds.is_empty()
-            && function.kind() == GENERATOR_FUNCTION_DECLARATION_KIND;
+            && function.kind() == EcmaScriptNodeKind::GeneratorFunctionDeclaration.as_str();
         let method = function.kind_id() == self.method_definition
             && !self.parameter_property_marked(parameter);
         let signature = matches!(
-            function.kind(),
-            FUNCTION_SIGNATURE_KIND | METHOD_SIGNATURE_KIND | ABSTRACT_METHOD_SIGNATURE_KIND
+            EcmaScriptNodeKind::parse(function.kind()),
+            Some(
+                EcmaScriptNodeKind::FunctionSignature
+                    | EcmaScriptNodeKind::MethodSignature
+                    | EcmaScriptNodeKind::AbstractMethodSignature
+            )
         );
         if !(direct || generator || method || signature) {
             return None;
@@ -1307,9 +1225,11 @@ impl<'text> ModuleExports<'text> {
                 );
                 continue;
             }
-            let key = match property.kind() {
-                "comment" => continue,
-                "method_definition" => kinds.child(property, EcmaScriptGrammarField::Name),
+            let key = match property.kind_id() {
+                id if id == kinds.comment => continue,
+                id if id == kinds.method_definition => {
+                    kinds.child(property, EcmaScriptGrammarField::Name)
+                }
                 _ if property.kind_id() == kinds.pair => {
                     property.child_by_field_id(kinds.key.get())
                 }
@@ -1493,7 +1413,7 @@ impl EcmaScriptRules<'_> {
         }
         Ok(Some(Declaration {
             name: name.to_owned(),
-            kind: kind.word(),
+            kind: kind.as_str(),
             kinds,
             visibility: None,
             body_range: body.map(extract::byte_range).transpose()?,
@@ -1723,67 +1643,69 @@ impl EcmaScriptRules<'_> {
         &self,
         visited: Visited<'_, 'tree>,
     ) -> Option<(Node<'tree>, &'static str)> {
+        use EcmaScriptSyntheticKind as Kind;
+
         type_parameters::declared_name(visited)
-            .map(|name| (name, TYPE_PARAMETER_KIND))
+            .map(|name| (name, Kind::TypeParameter.as_str()))
             .or_else(|| {
                 type_signature_parameters::mapped_parameter_name(visited.syntax_element())
-                    .map(|name| (name, MAPPED_TYPE_PARAMETER_KIND))
+                    .map(|name| (name, Kind::MappedTypeParameter.as_str()))
             })
             .or_else(|| {
                 type_parameters::named_owner(visited, type_parameters::function)
-                    .map(|name| (name, FUNCTION_TYPE_PARAMETER_KIND))
+                    .map(|name| (name, Kind::FunctionTypeParameter.as_str()))
             })
             .or_else(|| {
                 type_parameters::named_owner(visited, type_parameters::method)
-                    .map(|name| (name, METHOD_TYPE_PARAMETER_KIND))
+                    .map(|name| (name, Kind::MethodTypeParameter.as_str()))
             })
             .or_else(|| {
                 type_parameters::named_owner(visited, type_signature_parameters::callable_signature)
-                    .map(|name| (name, SIGNATURE_TYPE_PARAMETER_KIND))
+                    .map(|name| (name, Kind::SignatureTypeParameter.as_str()))
             })
             .or_else(|| {
                 type_parameters::named_owner(visited, type_parameters::declared_signature)
-                    .map(|name| (name, DECLARED_SIGNATURE_TYPE_PARAMETER_KIND))
+                    .map(|name| (name, Kind::DeclaredSignatureTypeParameter.as_str()))
             })
             .or_else(|| {
                 type_parameters::inferred_name_and_branch(visited.syntax_element())
-                    .map(|(name, _)| (name, INFERENCE_PARAMETER_KIND))
+                    .map(|(name, _)| (name, Kind::InferenceParameter.as_str()))
             })
             .or_else(|| {
                 type_signature_parameters::callable_parameter_name(visited)
-                    .map(|name| (name, CALLABLE_TYPE_PARAMETER_KIND))
+                    .map(|name| (name, Kind::CallableTypeParameter.as_str()))
             })
             .or_else(|| {
                 if self.kinds.formal_parameter_kinds.is_empty() {
                     return None;
                 }
                 type_signature_parameters::callable_rest_parameter_name(visited)
-                    .map(|name| (name, CALLABLE_TYPE_REST_PARAMETER_KIND))
+                    .map(|name| (name, Kind::CallableTypeRestParameter.as_str()))
                     .or_else(|| {
                         type_signature_parameters::callable_pattern_parameter_name(visited)
-                            .map(|name| (name, CALLABLE_TYPE_PATTERN_PARAMETER_KIND))
+                            .map(|name| (name, Kind::CallableTypePatternParameter.as_str()))
                     })
             })
             .or_else(|| {
                 type_signature_parameters::index_parameter_name(visited)
-                    .map(|name| (name, INDEX_SIGNATURE_PARAMETER_KIND))
+                    .map(|name| (name, Kind::IndexSignatureParameter.as_str()))
             })
             .or_else(|| {
                 if self.kinds.formal_parameter_kinds.is_empty() {
                     let written = visited.syntax_element();
                     wrapped_parameters::declared_name(written)
-                        .map(|name| (name, WRAPPED_PARAMETER_KIND))
+                        .map(|name| (name, Kind::WrappedParameter.as_str()))
                         .or_else(|| {
                             wrapped_parameters::arrow_parameter_name(written)
-                                .map(|name| (name, ARROW_WRAPPED_PARAMETER_KIND))
+                                .map(|name| (name, Kind::ArrowWrappedParameter.as_str()))
                         })
                         .or_else(|| {
                             wrapped_parameters::destructured_name(written, false)
-                                .map(|name| (name, DESTRUCTURED_PARAMETER_KIND))
+                                .map(|name| (name, Kind::DestructuredParameter.as_str()))
                         })
                 } else {
                     wrapped_parameters::destructured_name(visited.syntax_element(), true)
-                        .map(|name| (name, TYPED_DESTRUCTURED_PARAMETER_KIND))
+                        .map(|name| (name, Kind::TypedDestructuredParameter.as_str()))
                 }
             })
             .or_else(|| {
@@ -1791,9 +1713,9 @@ impl EcmaScriptRules<'_> {
                     .ordinary_parameter(visited)
                     .map(|(name, method)| {
                         let kind = if method {
-                            METHOD_PARAMETER_KIND
+                            Kind::MethodParameter.as_str()
                         } else {
-                            PARAMETER_KIND
+                            Kind::Parameter.as_str()
                         };
                         (name, kind)
                     })
@@ -1804,16 +1726,21 @@ impl EcmaScriptRules<'_> {
         let (name, kind) = self.parameter_syntax(visited)?;
         let name = text.get(name.byte_range())?;
         let type_parameter = matches!(
-            kind,
-            TYPE_PARAMETER_KIND
-                | MAPPED_TYPE_PARAMETER_KIND
-                | METHOD_TYPE_PARAMETER_KIND
-                | FUNCTION_TYPE_PARAMETER_KIND
-                | SIGNATURE_TYPE_PARAMETER_KIND
-                | DECLARED_SIGNATURE_TYPE_PARAMETER_KIND
-                | INFERENCE_PARAMETER_KIND
+            EcmaScriptSyntheticKind::parse(kind),
+            Some(
+                EcmaScriptSyntheticKind::TypeParameter
+                    | EcmaScriptSyntheticKind::MappedTypeParameter
+                    | EcmaScriptSyntheticKind::MethodTypeParameter
+                    | EcmaScriptSyntheticKind::FunctionTypeParameter
+                    | EcmaScriptSyntheticKind::SignatureTypeParameter
+                    | EcmaScriptSyntheticKind::DeclaredSignatureTypeParameter
+                    | EcmaScriptSyntheticKind::InferenceParameter
+            )
         );
-        if !name.is_ascii() || name.contains('\\') || (!type_parameter && name == "this") {
+        if !name.is_ascii()
+            || name.contains('\\')
+            || (!type_parameter && name == EcmaScriptKeyword::This.as_str())
+        {
             return None;
         }
         let kinds = if type_parameter {
@@ -1902,7 +1829,7 @@ impl EcmaScriptRules<'_> {
         };
         Ok(Some(Declaration {
             name: name.to_owned(),
-            kind: kind.word(),
+            kind: kind.as_str(),
             kinds,
             visibility: self.accessibility(syntax_element, text),
             body_range,
@@ -2154,7 +2081,7 @@ impl GrammarRules for EcmaScriptRules<'_> {
         if self.exports.objects.contains(&syntax_element.id()) {
             return Ok(Some(Declaration {
                 name: DEFAULT_EXPORT_NAME.to_owned(),
-                kind: OBJECT_KIND,
+                kind: EcmaScriptSymbolKind::Object.as_str(),
                 kinds: vec![
                     SymbolKind::Value,
                     SymbolKind::MemberContainer,
@@ -2230,7 +2157,7 @@ impl GrammarRules for EcmaScriptRules<'_> {
             self.attached_jsdoc(self.statement(visited), text)?;
         Ok(Some(Declaration {
             name,
-            kind: kind.word(),
+            kind: kind.as_str(),
             kinds,
             visibility: self.accessibility(syntax_element, text),
             body_range: self.body_range(syntax_element, kind)?,
@@ -2631,7 +2558,7 @@ fn complete_local_selector(
     let range = binding.local?;
     let local = complete_region(root, range)?;
     let specifier = local.parent()?;
-    if specifier.kind() != EXPORT_SPECIFIER_KIND
+    if specifier.kind() != EcmaScriptNodeKind::ExportSpecifier.as_str()
         || specifier.child_by_field_name("name") != Some(local)
     {
         return None;
@@ -2639,7 +2566,7 @@ fn complete_local_selector(
     let clause = specifier.parent()?;
     let statement = clause.parent()?;
     if clause.kind() != EcmaScriptNodeKind::ExportClause.as_str()
-        || statement.kind() != EXPORT_STATEMENT_KIND
+        || statement.kind() != EcmaScriptNodeKind::ExportStatement.as_str()
         || statement.parent() != Some(root)
         || statement.has_error()
         || statement.child_by_field_name("source").is_some()
@@ -2653,8 +2580,13 @@ fn complete_local_selector(
     }
     let mut parent = declaration.parent()?;
     while matches!(
-        parent.kind(),
-        "ambient_declaration" | "export_statement" | "lexical_declaration" | "variable_declaration"
+        EcmaScriptNodeKind::parse(parent.kind()),
+        Some(
+            EcmaScriptNodeKind::AmbientDeclaration
+                | EcmaScriptNodeKind::ExportStatement
+                | EcmaScriptNodeKind::LexicalDeclaration
+                | EcmaScriptNodeKind::VariableDeclaration
+        )
     ) {
         if parent.has_error() {
             return None;
@@ -2861,7 +2793,9 @@ fn append_parameters(
     }
     let signatures = symbols
         .iter()
-        .filter(|symbol| symbol.syntax_element_kind == Some(FUNCTION_SIGNATURE_KIND))
+        .filter(|symbol| {
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::FunctionSignature.as_str())
+        })
         .filter_map(|symbol| symbol.name_range)
         .collect::<BTreeSet<_>>();
     let anchors = facts
@@ -2897,7 +2831,7 @@ fn append_parameters(
             return None;
         }
         if signatures.contains(anchors.get(&symbol.name_range?)?) {
-            symbol.kind = SIGNATURE_PARAMETER_KIND;
+            symbol.kind = EcmaScriptSyntheticKind::SignatureParameter.as_str();
         }
         Some(symbol)
     }));
@@ -2921,8 +2855,8 @@ fn complete_declaration_parameter(
     }
     let parameter = identifier.parent()?;
     if !matches!(
-        parameter.kind(),
-        "required_parameter" | "optional_parameter"
+        EcmaScriptNodeKind::parse(parameter.kind()),
+        Some(EcmaScriptNodeKind::RequiredParameter | EcmaScriptNodeKind::OptionalParameter)
     ) || parameter.child_by_field_name("pattern") != Some(identifier)
         || parameter.has_error()
     {
@@ -2937,20 +2871,26 @@ fn complete_declaration_parameter(
         return None;
     }
     let mut container = signature.parent()?;
-    match signature.kind() {
-        FUNCTION_SIGNATURE_KIND => {
-            while matches!(container.kind(), "ambient_declaration" | "export_statement") {
+    match EcmaScriptNodeKind::parse(signature.kind()) {
+        Some(EcmaScriptNodeKind::FunctionSignature) => {
+            while matches!(
+                EcmaScriptNodeKind::parse(container.kind()),
+                Some(EcmaScriptNodeKind::AmbientDeclaration | EcmaScriptNodeKind::ExportStatement)
+            ) {
                 container = container.parent()?;
             }
             (container == root).then_some(())
         }
-        METHOD_SIGNATURE_KIND | ABSTRACT_METHOD_SIGNATURE_KIND
+        Some(EcmaScriptNodeKind::MethodSignature | EcmaScriptNodeKind::AbstractMethodSignature)
             if container.kind() == EcmaScriptNodeKind::ClassBody.as_str() =>
         {
             let class = container.parent()?;
             (matches!(
-                class.kind(),
-                CLASS_DECLARATION_KIND | ABSTRACT_CLASS_DECLARATION_KIND
+                EcmaScriptNodeKind::parse(class.kind()),
+                Some(
+                    EcmaScriptNodeKind::ClassDeclaration
+                        | EcmaScriptNodeKind::AbstractClassDeclaration
+                )
             ) && class
                 .child_by_field_name("name")
                 .is_some_and(|name| !name.is_missing()))
@@ -2964,40 +2904,60 @@ fn complete_declaration_parameter(
 /// by all three providers: every declaration kind the rules interpret maps
 /// to `Declaration`, and the grammar's suffix conventions classify the rest.
 pub(crate) fn syntax_element_kinds(kind: &str) -> Vec<SyntaxKind> {
-    match kind {
-        FUNCTION_DECLARATION_KIND
-        | GENERATOR_FUNCTION_DECLARATION_KIND
-        | CLASS_DECLARATION_KIND
-        | METHOD_DEFINITION_KIND
-        | VARIABLE_DECLARATOR_KIND
-        | INTERFACE_DECLARATION_KIND
-        | ENUM_DECLARATION_KIND
-        | TYPE_ALIAS_DECLARATION_KIND
-        | INTERNAL_MODULE_KIND
-        | MODULE_KIND
-        | FIELD_DEFINITION_KIND
-        | PUBLIC_FIELD_DEFINITION_KIND
-        | ABSTRACT_CLASS_DECLARATION_KIND
-        | ENUM_ASSIGNMENT_KIND => vec![SyntaxKind::Declaration, SyntaxKind::Definition],
-        FUNCTION_SIGNATURE_KIND
-        | METHOD_SIGNATURE_KIND
-        | PROPERTY_SIGNATURE_KIND
-        | ABSTRACT_METHOD_SIGNATURE_KIND => vec![SyntaxKind::Declaration],
-        LEXICAL_DECLARATION_KIND | VARIABLE_DECLARATION_KIND => {
+    match EcmaScriptNodeKind::parse(kind) {
+        Some(
+            EcmaScriptNodeKind::FunctionDeclaration
+            | EcmaScriptNodeKind::GeneratorFunctionDeclaration
+            | EcmaScriptNodeKind::ClassDeclaration
+            | EcmaScriptNodeKind::MethodDefinition
+            | EcmaScriptNodeKind::VariableDeclarator
+            | EcmaScriptNodeKind::InterfaceDeclaration
+            | EcmaScriptNodeKind::EnumDeclaration
+            | EcmaScriptNodeKind::TypeAliasDeclaration
+            | EcmaScriptNodeKind::InternalModule
+            | EcmaScriptNodeKind::Module
+            | EcmaScriptNodeKind::FieldDefinition
+            | EcmaScriptNodeKind::PublicFieldDefinition
+            | EcmaScriptNodeKind::AbstractClassDeclaration
+            | EcmaScriptNodeKind::EnumAssignment,
+        ) => vec![SyntaxKind::Declaration, SyntaxKind::Definition],
+        Some(
+            EcmaScriptNodeKind::FunctionSignature
+            | EcmaScriptNodeKind::MethodSignature
+            | EcmaScriptNodeKind::PropertySignature
+            | EcmaScriptNodeKind::AbstractMethodSignature,
+        ) => vec![SyntaxKind::Declaration],
+        Some(EcmaScriptNodeKind::LexicalDeclaration | EcmaScriptNodeKind::VariableDeclaration) => {
             vec![SyntaxKind::Declaration, SyntaxKind::Statement]
         }
-        EXPORT_STATEMENT_KIND => vec![SyntaxKind::Export, SyntaxKind::Statement],
-        "import_statement" => vec![SyntaxKind::Import, SyntaxKind::Statement],
-        "statement_block" => vec![SyntaxKind::Block],
-        CLASS_BODY_KIND | INTERFACE_BODY_KIND | "enum_body" => vec![SyntaxKind::Body],
-        "required_parameter" | "optional_parameter" => vec![SyntaxKind::Parameter],
-        "decorator" => vec![SyntaxKind::Annotation],
-        "comment" | "html_comment" => vec![SyntaxKind::Comment],
-        "type_annotation" => vec![SyntaxKind::TypeExpression],
-        "arrow_function" | "jsx_element" | "jsx_self_closing_element" => {
+        Some(EcmaScriptNodeKind::ExportStatement) => {
+            vec![SyntaxKind::Export, SyntaxKind::Statement]
+        }
+        Some(EcmaScriptNodeKind::ImportStatement) => {
+            vec![SyntaxKind::Import, SyntaxKind::Statement]
+        }
+        Some(EcmaScriptNodeKind::StatementBlock) => vec![SyntaxKind::Block],
+        Some(
+            EcmaScriptNodeKind::ClassBody
+            | EcmaScriptNodeKind::InterfaceBody
+            | EcmaScriptNodeKind::EnumBody,
+        ) => vec![SyntaxKind::Body],
+        Some(EcmaScriptNodeKind::RequiredParameter | EcmaScriptNodeKind::OptionalParameter) => {
+            vec![SyntaxKind::Parameter]
+        }
+        Some(EcmaScriptNodeKind::Decorator) => vec![SyntaxKind::Annotation],
+        Some(EcmaScriptNodeKind::Comment | EcmaScriptNodeKind::HtmlComment) => {
+            vec![SyntaxKind::Comment]
+        }
+        Some(EcmaScriptNodeKind::TypeAnnotation) => vec![SyntaxKind::TypeExpression],
+        Some(
+            EcmaScriptNodeKind::ArrowFunction
+            | EcmaScriptNodeKind::JsxElement
+            | EcmaScriptNodeKind::JsxSelfClosingElement,
+        ) => {
             vec![SyntaxKind::Expression]
         }
-        suffixed => suffix_kinds(suffixed),
+        _ => suffix_kinds(kind),
     }
 }
 
@@ -3017,82 +2977,90 @@ fn suffix_kinds(kind: &str) -> Vec<SyntaxKind> {
 }
 
 pub(crate) fn restored_symbol_kind(kinds: &EcmaScriptKinds, name: &str) -> Option<&'static str> {
-    if name == OBJECT_KIND {
-        return Some(OBJECT_KIND);
+    use EcmaScriptSyntheticKind as Kind;
+
+    if EcmaScriptSymbolKind::Object.matches(name) {
+        return Some(EcmaScriptSymbolKind::Object.as_str());
     }
-    if name == PARAMETER_KIND {
-        return Some(PARAMETER_KIND);
+    if name == Kind::Parameter.as_str() {
+        return Some(Kind::Parameter.as_str());
     }
-    if name == CALLBACK_PARAMETER_KIND {
-        return Some(CALLBACK_PARAMETER_KIND);
+    if name == Kind::CallbackParameter.as_str() {
+        return Some(Kind::CallbackParameter.as_str());
     }
-    if name == CALLBACK_PATTERN_PARAMETER_KIND {
-        return Some(CALLBACK_PATTERN_PARAMETER_KIND);
+    if name == Kind::CallbackPatternParameter.as_str() {
+        return Some(Kind::CallbackPatternParameter.as_str());
     }
-    if name == OVERLOAD_PARAMETER_KIND {
-        return Some(OVERLOAD_PARAMETER_KIND);
+    if name == Kind::OverloadParameter.as_str() {
+        return Some(Kind::OverloadParameter.as_str());
     }
-    if name == METHOD_PARAMETER_KIND {
-        return Some(METHOD_PARAMETER_KIND);
+    if name == Kind::MethodParameter.as_str() {
+        return Some(Kind::MethodParameter.as_str());
     }
-    if name == SIGNATURE_PARAMETER_KIND {
-        return Some(SIGNATURE_PARAMETER_KIND);
+    if name == Kind::SignatureParameter.as_str() {
+        return Some(Kind::SignatureParameter.as_str());
     }
-    if name == SCOPED_FUNCTION_PARAMETER_KIND {
-        return Some(SCOPED_FUNCTION_PARAMETER_KIND);
+    if name == Kind::ScopedFunctionParameter.as_str() {
+        return Some(Kind::ScopedFunctionParameter.as_str());
     }
-    if name == SHORTHAND_PARAMETER_KIND && kinds.formal_parameter_kinds.is_empty() {
-        return Some(SHORTHAND_PARAMETER_KIND);
+    if name == Kind::ShorthandParameter.as_str() && kinds.formal_parameter_kinds.is_empty() {
+        return Some(Kind::ShorthandParameter.as_str());
     }
-    if name == CALLABLE_TYPE_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
-        return Some(CALLABLE_TYPE_PARAMETER_KIND);
+    if name == Kind::CallableTypeParameter.as_str() && !kinds.formal_parameter_kinds.is_empty() {
+        return Some(Kind::CallableTypeParameter.as_str());
     }
-    if name == CALLABLE_TYPE_REST_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
-        return Some(CALLABLE_TYPE_REST_PARAMETER_KIND);
+    if name == Kind::CallableTypeRestParameter.as_str() && !kinds.formal_parameter_kinds.is_empty()
+    {
+        return Some(Kind::CallableTypeRestParameter.as_str());
     }
-    if name == CALLABLE_TYPE_PATTERN_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
-        return Some(CALLABLE_TYPE_PATTERN_PARAMETER_KIND);
+    if name == Kind::CallableTypePatternParameter.as_str()
+        && !kinds.formal_parameter_kinds.is_empty()
+    {
+        return Some(Kind::CallableTypePatternParameter.as_str());
     }
-    if name == INDEX_SIGNATURE_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
-        return Some(INDEX_SIGNATURE_PARAMETER_KIND);
+    if name == Kind::IndexSignatureParameter.as_str() && !kinds.formal_parameter_kinds.is_empty() {
+        return Some(Kind::IndexSignatureParameter.as_str());
     }
-    if name == WRAPPED_PARAMETER_KIND && kinds.formal_parameter_kinds.is_empty() {
-        return Some(WRAPPED_PARAMETER_KIND);
+    if name == Kind::WrappedParameter.as_str() && kinds.formal_parameter_kinds.is_empty() {
+        return Some(Kind::WrappedParameter.as_str());
     }
-    if name == ARROW_WRAPPED_PARAMETER_KIND && kinds.formal_parameter_kinds.is_empty() {
-        return Some(ARROW_WRAPPED_PARAMETER_KIND);
+    if name == Kind::ArrowWrappedParameter.as_str() && kinds.formal_parameter_kinds.is_empty() {
+        return Some(Kind::ArrowWrappedParameter.as_str());
     }
-    if name == DESTRUCTURED_PARAMETER_KIND && kinds.formal_parameter_kinds.is_empty() {
-        return Some(DESTRUCTURED_PARAMETER_KIND);
+    if name == Kind::DestructuredParameter.as_str() && kinds.formal_parameter_kinds.is_empty() {
+        return Some(Kind::DestructuredParameter.as_str());
     }
-    if name == METHOD_TYPE_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
-        return Some(METHOD_TYPE_PARAMETER_KIND);
+    if name == Kind::MethodTypeParameter.as_str() && !kinds.formal_parameter_kinds.is_empty() {
+        return Some(Kind::MethodTypeParameter.as_str());
     }
-    if name == FUNCTION_TYPE_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
-        return Some(FUNCTION_TYPE_PARAMETER_KIND);
+    if name == Kind::FunctionTypeParameter.as_str() && !kinds.formal_parameter_kinds.is_empty() {
+        return Some(Kind::FunctionTypeParameter.as_str());
     }
-    if name == SIGNATURE_TYPE_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
-        return Some(SIGNATURE_TYPE_PARAMETER_KIND);
+    if name == Kind::SignatureTypeParameter.as_str() && !kinds.formal_parameter_kinds.is_empty() {
+        return Some(Kind::SignatureTypeParameter.as_str());
     }
-    if name == DECLARED_SIGNATURE_TYPE_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
-        return Some(DECLARED_SIGNATURE_TYPE_PARAMETER_KIND);
+    if name == Kind::DeclaredSignatureTypeParameter.as_str()
+        && !kinds.formal_parameter_kinds.is_empty()
+    {
+        return Some(Kind::DeclaredSignatureTypeParameter.as_str());
     }
-    if name == INFERENCE_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
-        return Some(INFERENCE_PARAMETER_KIND);
+    if name == Kind::InferenceParameter.as_str() && !kinds.formal_parameter_kinds.is_empty() {
+        return Some(Kind::InferenceParameter.as_str());
     }
-    if name == TYPED_DESTRUCTURED_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
-        return Some(TYPED_DESTRUCTURED_PARAMETER_KIND);
+    if name == Kind::TypedDestructuredParameter.as_str() && !kinds.formal_parameter_kinds.is_empty()
+    {
+        return Some(Kind::TypedDestructuredParameter.as_str());
     }
-    if name == TYPE_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
-        return Some(TYPE_PARAMETER_KIND);
+    if name == Kind::TypeParameter.as_str() && !kinds.formal_parameter_kinds.is_empty() {
+        return Some(Kind::TypeParameter.as_str());
     }
-    if name == MAPPED_TYPE_PARAMETER_KIND && !kinds.formal_parameter_kinds.is_empty() {
-        return Some(MAPPED_TYPE_PARAMETER_KIND);
+    if name == Kind::MappedTypeParameter.as_str() && !kinds.formal_parameter_kinds.is_empty() {
+        return Some(Kind::MappedTypeParameter.as_str());
     }
     kinds
         .declarations
         .iter()
-        .map(|(_, kind)| kind.word())
+        .map(|(_, kind)| kind.as_str())
         .find(|word| *word == name)
 }
 
@@ -3139,6 +3107,7 @@ mod tests {
     #[test]
     fn test_kind_words_are_the_wire_spellings() {
         let words = [
+            (EcmaScriptSymbolKind::Object, "object"),
             (EcmaScriptSymbolKind::Function, "function"),
             (EcmaScriptSymbolKind::Class, "class"),
             (EcmaScriptSymbolKind::Method, "method"),
@@ -3151,8 +3120,15 @@ mod tests {
             (EcmaScriptSymbolKind::Field, "property"),
             (EcmaScriptSymbolKind::EnumMember, "enum_member"),
         ];
+        assert_eq!(EcmaScriptSymbolKind::parse(""), None);
+        assert_eq!(EcmaScriptSymbolKind::parse("unknown_ecmascript_kind"), None);
         for (kind, word) in words {
-            assert_eq!(kind.word(), word);
+            assert_eq!(kind.as_str(), word);
+            assert!(kind.matches(word));
+            assert_eq!(
+                EcmaScriptSymbolKind::parse(word).map(EcmaScriptSymbolKind::as_str),
+                Some(word)
+            );
         }
     }
 
@@ -3162,25 +3138,25 @@ mod tests {
     #[test]
     fn test_syntax_element_kinds_classify_every_interpreted_declaration_kind() {
         for kind in [
-            FUNCTION_DECLARATION_KIND,
-            GENERATOR_FUNCTION_DECLARATION_KIND,
-            CLASS_DECLARATION_KIND,
-            METHOD_DEFINITION_KIND,
-            VARIABLE_DECLARATOR_KIND,
-            INTERFACE_DECLARATION_KIND,
-            ENUM_DECLARATION_KIND,
-            TYPE_ALIAS_DECLARATION_KIND,
-            INTERNAL_MODULE_KIND,
-            FUNCTION_SIGNATURE_KIND,
-            METHOD_SIGNATURE_KIND,
-            PROPERTY_SIGNATURE_KIND,
-            FIELD_DEFINITION_KIND,
-            PUBLIC_FIELD_DEFINITION_KIND,
-            ABSTRACT_CLASS_DECLARATION_KIND,
-            ABSTRACT_METHOD_SIGNATURE_KIND,
-            ENUM_ASSIGNMENT_KIND,
-            LEXICAL_DECLARATION_KIND,
-            VARIABLE_DECLARATION_KIND,
+            EcmaScriptNodeKind::FunctionDeclaration.as_str(),
+            EcmaScriptNodeKind::GeneratorFunctionDeclaration.as_str(),
+            EcmaScriptNodeKind::ClassDeclaration.as_str(),
+            EcmaScriptNodeKind::MethodDefinition.as_str(),
+            EcmaScriptNodeKind::VariableDeclarator.as_str(),
+            EcmaScriptNodeKind::InterfaceDeclaration.as_str(),
+            EcmaScriptNodeKind::EnumDeclaration.as_str(),
+            EcmaScriptNodeKind::TypeAliasDeclaration.as_str(),
+            EcmaScriptNodeKind::InternalModule.as_str(),
+            EcmaScriptNodeKind::FunctionSignature.as_str(),
+            EcmaScriptNodeKind::MethodSignature.as_str(),
+            EcmaScriptNodeKind::PropertySignature.as_str(),
+            EcmaScriptNodeKind::FieldDefinition.as_str(),
+            EcmaScriptNodeKind::PublicFieldDefinition.as_str(),
+            EcmaScriptNodeKind::AbstractClassDeclaration.as_str(),
+            EcmaScriptNodeKind::AbstractMethodSignature.as_str(),
+            EcmaScriptNodeKind::EnumAssignment.as_str(),
+            EcmaScriptNodeKind::LexicalDeclaration.as_str(),
+            EcmaScriptNodeKind::VariableDeclaration.as_str(),
         ] {
             assert!(
                 syntax_element_kinds(kind).contains(&SyntaxKind::Declaration),

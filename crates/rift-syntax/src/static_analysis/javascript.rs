@@ -496,8 +496,10 @@ impl Kinds {
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let syntax_element = visited.syntax_element();
-        let (name, value) = match syntax_element.kind() {
-            "field_definition" | "public_field_definition" => (
+        let (name, value) = match EcmaScriptNodeKind::parse(syntax_element.kind()) {
+            Some(
+                EcmaScriptNodeKind::FieldDefinition | EcmaScriptNodeKind::PublicFieldDefinition,
+            ) => (
                 syntax_element
                     .child_by_field_name("property")
                     .or_else(|| syntax_element.child_by_field_id(self.name)),
@@ -760,7 +762,12 @@ impl Kinds {
         }
         if let Some(mut holder) = holder {
             if body.syntax_element().kind_id() == self.object_literal[0]
-                && matches!(member.kind(), "pair" | "shorthand_property_identifier")
+                && matches!(
+                    EcmaScriptNodeKind::parse(member.kind()),
+                    Some(
+                        EcmaScriptNodeKind::Pair | EcmaScriptNodeKind::ShorthandPropertyIdentifier
+                    )
+                )
             {
                 holder = self.array_property_holder(holder);
             }
@@ -814,20 +821,20 @@ impl Kinds {
         let mut expression = union;
         loop {
             let parent = expression.parent()?;
-            match parent.kind() {
-                "parenthesized_type" => expression = parent,
-                "type_arguments" => {
+            match EcmaScriptNodeKind::parse(parent.kind()) {
+                Some(EcmaScriptNodeKind::ParenthesizedType) => expression = parent,
+                Some(EcmaScriptNodeKind::TypeArguments) => {
                     expression = parent
                         .parent()
                         .filter(|node| node.kind() == EcmaScriptNodeKind::GenericType.as_str())?;
                 }
-                "type_alias_declaration" => {
+                Some(EcmaScriptNodeKind::TypeAliasDeclaration) => {
                     // Existing direct unions keep their original placement proof.
                     return (expression != union
                         && parent.child_by_field_id(self.value) == Some(expression))
                     .then_some(parent);
                 }
-                "type_annotation" => {
+                Some(EcmaScriptNodeKind::TypeAnnotation) => {
                     let callable = parent.parent()?;
                     return (callable.child_by_field_id(shapes.return_type) == Some(parent))
                         .then_some(callable);
@@ -850,7 +857,7 @@ impl Kinds {
             node.kind() == EcmaScriptNodeKind::Arguments.as_str()
                 && arguments.parent().is_some_and(|parent| {
                     let call = parent.syntax_element();
-                    call.kind() == EcmaScriptNodeKind::CallExpression.as_str()
+                    call.kind_id() == self.call
                         && call.child_by_field_name("arguments") == Some(node)
                 })
         }) {
@@ -887,8 +894,12 @@ impl Kinds {
             let mut cursor = member.walk();
             let property = member.children(&mut cursor).any(|child| {
                 matches!(
-                    child.kind(),
-                    "accessibility_modifier" | "override_modifier" | "readonly"
+                    EcmaScriptNodeKind::parse(child.kind()),
+                    Some(
+                        EcmaScriptNodeKind::AccessibilityModifier
+                            | EcmaScriptNodeKind::OverrideModifier
+                            | EcmaScriptNodeKind::Readonly
+                    )
                 )
             });
             return parent
@@ -903,15 +914,17 @@ impl Kinds {
             .is_some_and(|shapes| shapes.signature_holders[1] == id);
         ((id == self.object_literal[0] || id == self.scopes[7] || type_literal)
             && matches!(
-                member.kind(),
-                "pair"
-                    | "shorthand_property_identifier"
-                    | "method_definition"
-                    | "property_signature"
-                    | "method_signature"
-                    | "abstract_method_signature"
-                    | "field_definition"
-                    | "public_field_definition"
+                EcmaScriptNodeKind::parse(member.kind()),
+                Some(
+                    EcmaScriptNodeKind::Pair
+                        | EcmaScriptNodeKind::ShorthandPropertyIdentifier
+                        | EcmaScriptNodeKind::MethodDefinition
+                        | EcmaScriptNodeKind::PropertySignature
+                        | EcmaScriptNodeKind::MethodSignature
+                        | EcmaScriptNodeKind::AbstractMethodSignature
+                        | EcmaScriptNodeKind::FieldDefinition
+                        | EcmaScriptNodeKind::PublicFieldDefinition
+                )
             ))
         .then_some(parent)
     }
@@ -2829,7 +2842,10 @@ impl Kinds {
             if self.type_shapes.is_none()
                 && (scope.kind_id() == self.arrow
                     || self.named_expression[..2].contains(&scope.kind_id()))
-                && matches!(parameter.kind(), "object_pattern" | "array_pattern")
+                && matches!(
+                    EcmaScriptNodeKind::parse(parameter.kind()),
+                    Some(EcmaScriptNodeKind::ObjectPattern | EcmaScriptNodeKind::ArrayPattern)
+                )
                 && !parameter.has_error()
                 && let Ok(index) = u32::try_from(index)
             {

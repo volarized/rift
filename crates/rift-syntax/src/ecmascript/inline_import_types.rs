@@ -115,7 +115,14 @@ fn original_tokens(root: Node<'_>, candidate: &Candidate) -> bool {
     root.descendant_for_byte_range(start, start + "import".len())
         .is_some_and(|keyword| {
             keyword.byte_range() == (start..start + "import".len())
-                && matches!(keyword.kind(), "import" | "type_identifier" | "identifier")
+                && matches!(
+                    EcmaScriptNodeKind::parse(keyword.kind()),
+                    Some(
+                        EcmaScriptNodeKind::Import
+                            | EcmaScriptNodeKind::TypeIdentifier
+                            | EcmaScriptNodeKind::Identifier
+                    )
+                )
         })
         && root
             .named_descendant_for_byte_range(quoted.start, quoted.end)
@@ -248,17 +255,28 @@ fn checked_owner(qualifier: Node<'_>, depth_max: usize) -> Option<(Node<'_>, &'s
     let mut inner = qualifier;
     for _ in 0..depth_max {
         let parent = inner.parent()?;
-        match parent.kind() {
-            "union_type" | "intersection_type" | "parenthesized_type" | "array_type"
-            | "generic_type" | "type_arguments" => inner = parent,
-            "type_alias_declaration" if parent.child_by_field_name("value") == Some(inner) => {
+        match EcmaScriptNodeKind::parse(parent.kind()) {
+            Some(
+                EcmaScriptNodeKind::UnionType
+                | EcmaScriptNodeKind::IntersectionType
+                | EcmaScriptNodeKind::ParenthesizedType
+                | EcmaScriptNodeKind::ArrayType
+                | EcmaScriptNodeKind::GenericType
+                | EcmaScriptNodeKind::TypeArguments,
+            ) => inner = parent,
+            Some(EcmaScriptNodeKind::TypeAliasDeclaration)
+                if parent.child_by_field_name("value") == Some(inner) =>
+            {
                 return Some((parent, "type_alias_declaration"));
             }
-            "type_annotation" => {
+            Some(EcmaScriptNodeKind::TypeAnnotation) => {
                 let parameter = parent.parent()?;
                 if !matches!(
-                    parameter.kind(),
-                    "required_parameter" | "optional_parameter"
+                    EcmaScriptNodeKind::parse(parameter.kind()),
+                    Some(
+                        EcmaScriptNodeKind::RequiredParameter
+                            | EcmaScriptNodeKind::OptionalParameter
+                    )
                 ) || parameter.child_by_field_name("type") != Some(parent)
                 {
                     return None;

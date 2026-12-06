@@ -50,8 +50,7 @@ macro_rules! text_enum {
 }
 
 text_enum! {
-    /// ECMAScript keywords and recognized language terms, including the
-    /// declaration kind words resolution reads from symbol facts.
+    /// ECMAScript keywords and recognized language terms.
     EcmaScriptKeyword, ecmascript_keywords_round_trip {
         This => "this",
         Super => "super",
@@ -68,13 +67,10 @@ text_enum! {
         False => "false",
         Const => "const",
         FunctionType => "Function",
-        Function => "function",
-        Class => "class",
-        Variable => "variable",
-        Method => "method",
-        Interface => "interface",
-        TypeAlias => "type_alias",
-        Object => "object",
+        Null => "null",
+        Undefined => "undefined",
+        ArrayType => "Array",
+        ReadonlyArray => "ReadonlyArray",
     }
 }
 
@@ -82,6 +78,62 @@ text_enum! {
     /// Tree-sitter node kinds of the pinned JavaScript and TypeScript grammars
     /// that resolution compares by name.
     EcmaScriptNodeKind, ecmascript_node_kinds_round_trip {
+        Function => "function",
+        WithStatement => "with_statement",
+        This => "this",
+        Super => "super",
+        NewExpression => "new_expression",
+        InternalModule => "internal_module",
+        Default => "default",
+        ClassDeclaration => "class_declaration",
+        Module => "module",
+        PublicFieldDefinition => "public_field_definition",
+        AmbientDeclaration => "ambient_declaration",
+        LexicalDeclaration => "lexical_declaration",
+        VariableDeclaration => "variable_declaration",
+        OptionalParameter => "optional_parameter",
+        ShorthandPropertyIdentifierPattern => "shorthand_property_identifier_pattern",
+        SubscriptExpression => "subscript_expression",
+        AugmentedAssignmentExpression => "augmented_assignment_expression",
+        UpdateExpression => "update_expression",
+        GeneratorFunction => "generator_function",
+        GeneratorFunctionDeclaration => "generator_function_declaration",
+        ImportClause => "import_clause",
+        CatchClause => "catch_clause",
+        ForInStatement => "for_in_statement",
+        ParenthesizedType => "parenthesized_type",
+        Import => "import",
+        TypeAnnotation => "type_annotation",
+        IntersectionType => "intersection_type",
+        UnionType => "union_type",
+        AbstractClassDeclaration => "abstract_class_declaration",
+        InterfaceDeclaration => "interface_declaration",
+        ArrayPattern => "array_pattern",
+        AssignmentPattern => "assignment_pattern",
+        AccessibilityModifier => "accessibility_modifier",
+        OverrideModifier => "override_modifier",
+        Readonly => "readonly",
+        MethodSignature => "method_signature",
+        AbstractMethodSignature => "abstract_method_signature",
+        FieldDefinition => "field_definition",
+        TypeArguments => "type_arguments",
+        Type => "type",
+        ExtendsTypeClause => "extends_type_clause",
+        ElseClause => "else_clause",
+        ArrayType => "array_type",
+        ObjectAssignmentPattern => "object_assignment_pattern",
+        EnumAssignment => "enum_assignment",
+        EnumBody => "enum_body",
+        Class => "class",
+        EnumDeclaration => "enum_declaration",
+        FunctionType => "function_type",
+        InterfaceBody => "interface_body",
+        ExportSpecifier => "export_specifier",
+        NamespaceExport => "namespace_export",
+        Decorator => "decorator",
+        HtmlComment => "html_comment",
+        JsxElement => "jsx_element",
+        JsxSelfClosingElement => "jsx_self_closing_element",
         Arguments => "arguments",
         Array => "array",
         ArrowFunction => "arrow_function",
@@ -144,5 +196,48 @@ text_enum! {
         JavaScript => "javascript",
         TypeScript => "typescript",
         Tsx => "tsx",
+    }
+}
+
+text_enum! {
+    /// `JSDoc` tags interpreted by static resolution.
+    EcmaScriptDocTag, ecmascript_doc_tags_round_trip {
+        Typedef => "typedef",
+        Type => "type",
+        Param => "param",
+        Arg => "arg",
+        Argument => "argument",
+        Returns => "returns",
+        Return => "return",
+    }
+}
+
+text_enum! {
+    /// Provider kinds of synthesized ECMAScript parameters.
+    EcmaScriptSyntheticKind, ecmascript_synthetic_kinds_round_trip {
+        Parameter => "value_parameter",
+        CallbackParameter => "callback_parameter",
+        TypedArgumentCallbackParameter => "typescript_argument_callback_parameter",
+        CallbackPatternParameter => "javascript_callback_pattern_parameter",
+        OverloadParameter => "overload_parameter",
+        MethodParameter => "method_parameter",
+        SignatureParameter => "typescript_signature_parameter",
+        ScopedFunctionParameter => "javascript_scoped_function_parameter",
+        TypeParameter => "typescript_type_parameter",
+        MappedTypeParameter => "typescript_mapped_type_parameter",
+        FunctionTypeParameter => "typescript_function_type_parameter",
+        SignatureTypeParameter => "typescript_signature_type_parameter",
+        InferenceParameter => "typescript_inference_type_parameter",
+        DeclaredSignatureTypeParameter => "typescript_declared_signature_type_parameter",
+        MethodTypeParameter => "typescript_method_type_parameter",
+        CallableTypeParameter => "typescript_callable_type_parameter",
+        CallableTypeRestParameter => "typescript_callable_type_rest_parameter",
+        CallableTypePatternParameter => "typescript_callable_type_pattern_parameter",
+        IndexSignatureParameter => "typescript_index_signature_parameter",
+        WrappedParameter => "javascript_wrapped_parameter",
+        ArrowWrappedParameter => "javascript_arrow_wrapped_parameter",
+        DestructuredParameter => "javascript_destructured_parameter",
+        TypedDestructuredParameter => "typescript_destructured_parameter",
+        ShorthandParameter => "javascript_shorthand_parameter",
     }
 }

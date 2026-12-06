@@ -1,5 +1,6 @@
 //! Resolves explicit JavaScript module paths and lexical bindings.
 
+use rift_syntax::EcmaScriptSymbolKind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -360,7 +361,7 @@ fn manifest_directory(path: &str) -> Option<&str> {
 /// `function` keyword is a constructor; an arrow function, a method and a generator are not.
 fn javascript_constructor_function(target: Target<'_>) -> bool {
     javascript_source(target.file.path.as_str())
-        && EcmaScriptKeyword::Function.matches(target.symbol.kind)
+        && EcmaScriptSymbolKind::Function.matches(target.symbol.kind)
         && matches!(
             target.symbol.syntax_element_kind,
             Some("function_declaration" | "function_expression" | "assignment_expression")
@@ -439,7 +440,7 @@ impl<'source> Index<'source> {
         self.edge_javascript_target(file, edge.target, work)
             .or_else(|| {
                 if edge.kind != EdgeKind::Extends
-                    || !EcmaScriptKeyword::Class.matches(file.target_at(edge.from)?.symbol.kind)
+                    || !EcmaScriptSymbolKind::Class.matches(file.target_at(edge.from)?.symbol.kind)
                 {
                     return None;
                 }
@@ -581,7 +582,7 @@ impl<'source> Index<'source> {
             )?,
         };
         if call.callee == StaticCallee::Constructor {
-            return (EcmaScriptKeyword::Class.matches(target.symbol.kind)
+            return (EcmaScriptSymbolKind::Class.matches(target.symbol.kind)
                 || target
                     .symbol
                     .kinds
@@ -693,9 +694,7 @@ impl<'source> Index<'source> {
     ) -> Option<Target<'source>> {
         work.javascript_lookup(|work| {
             let target = self.javascript_unchanged_local(file, value, work)?;
-            if target.symbol.syntax_element_kind
-                == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
-            {
+            if target.symbol.syntax_element_kind == Some("function_declaration") {
                 target.symbol.body_range?;
                 return target.callable();
             }
@@ -728,9 +727,8 @@ impl<'source> Index<'source> {
     }
 
     fn javascript_alias_initializer(target: Target<'source>) -> Option<ByteRange> {
-        (EcmaScriptKeyword::Variable.matches(target.symbol.kind)
-            && target.symbol.syntax_element_kind
-                == Some(EcmaScriptNodeKind::VariableDeclarator.as_str()))
+        (EcmaScriptSymbolKind::Variable.matches(target.symbol.kind)
+            && target.symbol.syntax_element_kind == Some("variable_declarator"))
         .then_some(target.symbol.body_range)
         .flatten()
     }
@@ -863,8 +861,7 @@ impl<'source> Index<'source> {
         )?;
         let local = file.target_at(binding.name)?;
         if binding.kind != StaticBindingKind::Local
-            || local.symbol.syntax_element_kind
-                != Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
+            || local.symbol.syntax_element_kind != Some("variable_declarator")
             || local.symbol.body_range.is_some()
         {
             return None;
@@ -925,9 +922,7 @@ impl<'source> Index<'source> {
         target: Target<'source>,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if target.symbol.syntax_element_kind
-            != Some(EcmaScriptNodeKind::ShorthandPropertyIdentifier.as_str())
-        {
+        if target.symbol.syntax_element_kind != Some("shorthand_property_identifier") {
             return None;
         }
         let (file, name) = self
@@ -990,7 +985,7 @@ impl<'source> Index<'source> {
             return None;
         }
         let function = file.target_at(binding.name)?.callable()?;
-        (EcmaScriptKeyword::Function.matches(function.symbol.kind)
+        (EcmaScriptSymbolKind::Function.matches(function.symbol.kind)
             && function.symbol.body_range.is_some())
         .then_some(function)
     }
@@ -1066,7 +1061,7 @@ impl<'source> Index<'source> {
             if owner.type_signatures.contains(&(name, constructs)) {
                 return true;
             }
-            if !EcmaScriptKeyword::TypeAlias.matches(named.symbol.kind) {
+            if !EcmaScriptSymbolKind::TypeAlias.matches(named.symbol.kind) {
                 return false;
             }
             let Some(next) = declared(owner, name) else {
@@ -1407,7 +1402,7 @@ impl<'source> Index<'source> {
         }
         let literal = supplied.facts.commonjs_export()?.literal?;
         let owner = supplied.qualified_target("default")?;
-        if !EcmaScriptKeyword::Object.matches(owner.symbol.kind)
+        if !EcmaScriptSymbolKind::Object.matches(owner.symbol.kind)
             || owner.symbol.syntax_element_kind != Some(EcmaScriptNodeKind::Object.as_str())
             || owner.symbol.body_range != Some(literal)
         {
@@ -1607,7 +1602,7 @@ impl<'source> Index<'source> {
             super::javascript_exports::ResolvedExport::Declaration {
                 target,
                 member: Some(member),
-            } if EcmaScriptKeyword::Class.matches(target.symbol.kind) => {
+            } if EcmaScriptSymbolKind::Class.matches(target.symbol.kind) => {
                 self.javascript_class_member(target, member, MemberMode::Static, role, work)
             }
             super::javascript_exports::ResolvedExport::Declaration {
@@ -1825,13 +1820,13 @@ pub(super) fn js_binding<'source>(
                 // A TypeScript function names no type: an interface of the same name does.
                 required_value
                     || symbol.is_none_or(|symbol| {
-                        !EcmaScriptKeyword::Variable.matches(symbol.kind)
-                            && (javascript || !EcmaScriptKeyword::Function.matches(symbol.kind))
+                        !EcmaScriptSymbolKind::Variable.matches(symbol.kind)
+                            && (javascript || !EcmaScriptSymbolKind::Function.matches(symbol.kind))
                     })
             } else {
                 symbol.is_none_or(|symbol| {
-                    !(EcmaScriptKeyword::Interface.matches(symbol.kind)
-                        || EcmaScriptKeyword::TypeAlias.matches(symbol.kind))
+                    !(EcmaScriptSymbolKind::Interface.matches(symbol.kind)
+                        || EcmaScriptSymbolKind::TypeAlias.matches(symbol.kind))
                 })
             }
         },

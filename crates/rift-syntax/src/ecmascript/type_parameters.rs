@@ -5,11 +5,6 @@ use tree_sitter::Node;
 use crate::EcmaScriptNodeKind;
 use crate::extract::Visited;
 
-use super::{
-    ABSTRACT_CLASS_DECLARATION_KIND, CLASS_DECLARATION_KIND, INTERFACE_DECLARATION_KIND,
-    TYPE_ALIAS_DECLARATION_KIND,
-};
-
 pub(super) fn declared_name<'tree>(visited: Visited<'_, 'tree>) -> Option<Node<'tree>> {
     named_owner(visited, structured)
 }
@@ -34,30 +29,34 @@ pub(super) fn named_owner<'tree>(
 
 pub(super) fn structured(kind: &str) -> bool {
     matches!(
-        kind,
-        ABSTRACT_CLASS_DECLARATION_KIND
-            | CLASS_DECLARATION_KIND
-            | INTERFACE_DECLARATION_KIND
-            | TYPE_ALIAS_DECLARATION_KIND
+        EcmaScriptNodeKind::parse(kind),
+        Some(
+            EcmaScriptNodeKind::AbstractClassDeclaration
+                | EcmaScriptNodeKind::ClassDeclaration
+                | EcmaScriptNodeKind::InterfaceDeclaration
+                | EcmaScriptNodeKind::TypeAliasDeclaration
+        )
     )
 }
 
 pub(super) fn method(kind: &str) -> bool {
     matches!(
-        kind,
-        super::METHOD_DEFINITION_KIND
-            | super::METHOD_SIGNATURE_KIND
-            | super::ABSTRACT_METHOD_SIGNATURE_KIND
+        EcmaScriptNodeKind::parse(kind),
+        Some(
+            EcmaScriptNodeKind::MethodDefinition
+                | EcmaScriptNodeKind::MethodSignature
+                | EcmaScriptNodeKind::AbstractMethodSignature
+        )
     )
 }
 
 pub(super) fn function(kind: &str) -> bool {
-    kind == super::FUNCTION_DECLARATION_KIND
+    kind == EcmaScriptNodeKind::FunctionDeclaration.as_str()
 }
 
 /// A named function's declaration signature, including overloads.
 pub(super) fn declared_signature(kind: &str) -> bool {
-    kind == super::FUNCTION_SIGNATURE_KIND
+    kind == EcmaScriptNodeKind::FunctionSignature.as_str()
 }
 
 /// The inferred name and the true branch that can use it.

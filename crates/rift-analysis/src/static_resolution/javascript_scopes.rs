@@ -1,5 +1,6 @@
 //! Indexes ECMAScript function values from captured syntax ranges.
 
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -58,7 +59,7 @@ impl Scopes {
                 return None;
             }
             let entry = (symbol.range.start, symbol.range.end, ordinal);
-            let class_body = if symbol.kind == "class" {
+            let class_body = if symbol.kind == EcmaScriptSymbolKind::Class.as_str() {
                 symbol.body_range
             } else {
                 file.javascript_class_value_body(symbol)
@@ -196,7 +197,7 @@ impl Scopes {
 impl File<'_> {
     /// A held class body belongs to the exact physical variable that initializes it.
     pub(super) fn javascript_class_value_body(&self, symbol: &SyntaxSymbol) -> Option<ByteRange> {
-        if symbol.syntax_element_kind != Some("variable_declarator") {
+        if symbol.syntax_element_kind != Some(EcmaScriptNodeKind::VariableDeclarator.as_str()) {
             return None;
         }
         let body = *self.javascript_class_bodies.get(&symbol.name_range?)?;
@@ -231,8 +232,10 @@ fn deferred_scopes(
         if !work.charge() {
             return None;
         }
-        if matches!(symbol.kind, "function" | "method")
-            && let Some(body) = symbol.body_range
+        if matches!(
+            EcmaScriptSymbolKind::parse(symbol.kind),
+            Some(EcmaScriptSymbolKind::Function | EcmaScriptSymbolKind::Method)
+        ) && let Some(body) = symbol.body_range
         {
             // Decorators and computed names execute before the function's parameters and body.
             let start = symbol
@@ -289,8 +292,12 @@ impl FunctionScopes {
         symbol: &SyntaxSymbol,
         values: &crate::EnclosingDefinitions<ByteRange>,
     ) -> Option<ByteRange> {
-        if matches!(symbol.kind, "function" | "method") {
-            if symbol.syntax_element_kind == Some("assignment_expression") {
+        if matches!(
+            EcmaScriptSymbolKind::parse(symbol.kind),
+            Some(EcmaScriptSymbolKind::Function | EcmaScriptSymbolKind::Method)
+        ) {
+            if symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+            {
                 let body = symbol.body_range?;
                 return values
                     .resolve(body.start, body.end)

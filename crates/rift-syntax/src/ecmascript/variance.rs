@@ -90,11 +90,13 @@ fn coordinates(node: Node<'_>) -> Span {
 fn is_declaration_parameter_list(list: Node<'_>) -> bool {
     list.parent().is_some_and(|declaration| {
         matches!(
-            declaration.kind(),
-            "class_declaration"
-                | "abstract_class_declaration"
-                | "interface_declaration"
-                | "type_alias_declaration"
+            EcmaScriptNodeKind::parse(declaration.kind()),
+            Some(
+                EcmaScriptNodeKind::ClassDeclaration
+                    | EcmaScriptNodeKind::AbstractClassDeclaration
+                    | EcmaScriptNodeKind::InterfaceDeclaration
+                    | EcmaScriptNodeKind::TypeAliasDeclaration
+            )
         ) && declaration.child_by_field_name("type_parameters") == Some(list)
     })
 }

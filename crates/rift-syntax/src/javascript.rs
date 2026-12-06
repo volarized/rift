@@ -121,8 +121,8 @@ impl JavaScriptSyntaxProvider {
                 if !selected.contains(&range) {
                     return false;
                 }
-                match node.kind() {
-                    "method_definition" => {
+                match EcmaScriptNodeKind::parse(node.kind()) {
+                    Some(EcmaScriptNodeKind::MethodDefinition) => {
                         let mut cursor = node.walk();
                         node.children(&mut cursor)
                             .find(|child| !child.is_extra())
@@ -142,13 +142,15 @@ impl JavaScriptSyntaxProvider {
                                 .and_then(|statement| statement.parent())
                                 == Some(root)
                     }
-                    "pair" => {
+                    Some(EcmaScriptNodeKind::Pair) => {
                         node.child_by_field_name("key").is_some_and(|key| {
                             key.kind() == EcmaScriptNodeKind::PropertyIdentifier.as_str()
                         }) && (short_circuited_export_member(node, source)
                             || direct_arrow_getter(root, node))
                     }
-                    "shorthand_property_identifier" => short_circuited_export_member(node, source),
+                    Some(EcmaScriptNodeKind::ShorthandPropertyIdentifier) => {
+                        short_circuited_export_member(node, source)
+                    }
                     _ => false,
                 }
             },
@@ -199,8 +201,12 @@ fn module_object_members(
             return BTreeSet::new();
         }
         if matches!(
-            node.kind(),
-            "pair" | "method_definition" | "shorthand_property_identifier"
+            EcmaScriptNodeKind::parse(node.kind()),
+            Some(
+                EcmaScriptNodeKind::Pair
+                    | EcmaScriptNodeKind::MethodDefinition
+                    | EcmaScriptNodeKind::ShorthandPropertyIdentifier
+            )
         ) && let Ok(range) = crate::extract::byte_range(node)
             && accepts(root, node, range, source)
         {
@@ -266,8 +272,12 @@ fn sibling_argument_binding(
         body.kind() == EcmaScriptNodeKind::StatementBlock.as_str()
             && body.parent().is_some_and(|function| {
                 matches!(
-                    function.kind(),
-                    "arrow_function" | "function_expression" | "function_declaration"
+                    EcmaScriptNodeKind::parse(function.kind()),
+                    Some(
+                        EcmaScriptNodeKind::ArrowFunction
+                            | EcmaScriptNodeKind::FunctionExpression
+                            | EcmaScriptNodeKind::FunctionDeclaration
+                    )
                 ) && function.child_by_field_name("body") == Some(*body)
             })
     }) else {
@@ -281,11 +291,17 @@ fn sibling_argument_binding(
     else {
         return false;
     };
-    let statement = match binding.kind() {
-        "class_declaration" => Some(binding),
-        "variable_declarator" => binding
-            .parent()
-            .filter(|node| matches!(node.kind(), "variable_declaration" | "lexical_declaration")),
+    let statement = match EcmaScriptNodeKind::parse(binding.kind()) {
+        Some(EcmaScriptNodeKind::ClassDeclaration) => Some(binding),
+        Some(EcmaScriptNodeKind::VariableDeclarator) => binding.parent().filter(|node| {
+            matches!(
+                EcmaScriptNodeKind::parse(node.kind()),
+                Some(
+                    EcmaScriptNodeKind::VariableDeclaration
+                        | EcmaScriptNodeKind::LexicalDeclaration
+                )
+            )
+        }),
         _ => None,
     };
     statement.and_then(|statement| statement.parent()) == Some(body)

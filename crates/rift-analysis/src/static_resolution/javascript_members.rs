@@ -1,5 +1,7 @@
 //! Resolves explicit ECMAScript receivers and statically named base members.
 
+use rift_syntax::EcmaScriptKeyword;
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::BTreeSet;
 
 use rift_core::ReferenceRole;
@@ -62,10 +64,13 @@ impl<'source> Index<'source> {
             let declared =
                 file.qualified_target(&format!("{}.{}", owner.symbol.qualified_name, member));
             if let Some(target) = declared.filter(|target| {
-                target.symbol.syntax_element_kind == Some("assignment_expression")
-                    && target.symbol.kind == "method"
-                    && (!matches!(owner.symbol.kind, "function" | "class")
-                        || target.symbol.kinds.contains(&SymbolKind::Static))
+                target.symbol.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+                    && target.symbol.kind == EcmaScriptSymbolKind::Method.as_str()
+                    && (!matches!(
+                        EcmaScriptSymbolKind::parse(owner.symbol.kind),
+                        Some(EcmaScriptSymbolKind::Function | EcmaScriptSymbolKind::Class)
+                    ) || target.symbol.kinds.contains(&SymbolKind::Static))
             }) {
                 if role == ReferenceRole::Call
                     && !file.javascript_member_is_stable(owner.symbol, member, target.symbol)
@@ -75,18 +80,31 @@ impl<'source> Index<'source> {
                 owner = target;
                 continue;
             }
-            if owner.symbol.kind == "class" {
+            if owner.symbol.kind == EcmaScriptSymbolKind::Class.as_str() {
                 owner =
                     self.javascript_class_member(owner, member, MemberMode::Static, role, work)?;
                 continue;
             }
-            let namespace = matches!(owner.symbol.kind, "namespace" | "enum" | "object");
-            let object_value = matches!(owner.symbol.kind, "variable" | "property" | "object")
-                && owner
-                    .symbol
-                    .body_range
-                    .and_then(|range| file.text(range))
-                    .is_some_and(|value| value.starts_with('{'));
+            let namespace = matches!(
+                EcmaScriptSymbolKind::parse(owner.symbol.kind),
+                Some(
+                    EcmaScriptSymbolKind::Namespace
+                        | EcmaScriptSymbolKind::Enum
+                        | EcmaScriptSymbolKind::Object
+                )
+            );
+            let object_value = matches!(
+                EcmaScriptSymbolKind::parse(owner.symbol.kind),
+                Some(
+                    EcmaScriptSymbolKind::Variable
+                        | EcmaScriptSymbolKind::Property
+                        | EcmaScriptSymbolKind::Object
+                )
+            ) && owner
+                .symbol
+                .body_range
+                .and_then(|range| file.text(range))
+                .is_some_and(|value| value.starts_with('{'));
             if !namespace && !object_value {
                 if role == ReferenceRole::Type || !self.javascript_stable_class_value(owner) {
                     return None;
@@ -125,13 +143,17 @@ impl<'source> Index<'source> {
             {
                 return None;
             }
-            if matches!(current.symbol.kind, "class" | "interface") {
+            if matches!(
+                EcmaScriptSymbolKind::parse(current.symbol.kind),
+                Some(EcmaScriptSymbolKind::Class | EcmaScriptSymbolKind::Interface)
+            ) {
                 return Some(current);
             }
             let source = self.files.get(current.file.path.as_str())?;
             let Some(annotation) = source.declared_types.get(&current.symbol.name_range?) else {
                 // An alias of a structural type declares its members itself.
-                return (current.symbol.kind == "type_alias").then_some(current);
+                return (current.symbol.kind == EcmaScriptSymbolKind::TypeAlias.as_str())
+                    .then_some(current);
             };
             let annotation = annotation.as_ref()?;
             current = self.javascript_named_type(source, *annotation, work)?;
@@ -253,11 +275,11 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let Some((class, mode)) = self.javascript_class_receiver(file, position, work) else {
-            return (receiver == "this")
+            return (receiver == EcmaScriptKeyword::This.as_str())
                 .then(|| self.javascript_object_receiver(file, position, member, work))
                 .flatten();
         };
-        if receiver == "this" {
+        if receiver == EcmaScriptKeyword::This.as_str() {
             return self.javascript_class_member(class, member, mode, role, work);
         }
         let mut found = None;
@@ -392,10 +414,13 @@ impl<'source> Index<'source> {
                     tail.and_then(|_| file.javascript_constructing_write(target, class, work))
                         .unwrap_or(target)
                 });
-            if role == ReferenceRole::Call && class.symbol.kind != "interface" {
+            if role == ReferenceRole::Call
+                && class.symbol.kind != EcmaScriptSymbolKind::Interface.as_str()
+            {
                 let field = target.filter(|target| {
                     tail.is_none()
-                        && target.symbol.syntax_element_kind == Some("public_field_definition")
+                        && target.symbol.syntax_element_kind
+                            == Some(EcmaScriptNodeKind::PublicFieldDefinition.as_str())
                 });
                 // The write of a member constructed through `this` is its own declaration.
                 let constructed = target
@@ -411,7 +436,8 @@ impl<'source> Index<'source> {
                 // A member assigned through `this` names the declaration an ancestor
                 // makes when one resolves (D46); otherwise it is the class's own facet.
                 Some(target)
-                    if target.symbol.syntax_element_kind == Some("assignment_expression") =>
+                    if target.symbol.syntax_element_kind
+                        == Some(EcmaScriptNodeKind::AssignmentExpression.as_str()) =>
                 {
                     assigned.get_or_insert(target);
                     if let Some(bases) = self.javascript_bases(class, work) {
@@ -494,7 +520,7 @@ impl<'source> Index<'source> {
             // another facet of the member (D38): the call still targets the member. Writes
             // through other receivers keep the refusal.
             if property == member
-                && receiver.trim() == "this"
+                && receiver.trim() == EcmaScriptKeyword::This.as_str()
                 && file.function_writes.contains(&start)
             {
                 continue;
@@ -502,7 +528,7 @@ impl<'source> Index<'source> {
             // A subclass that writes the member through `this` gives its instances another
             // value than the one the class constructs.
             let subclass_write = constructed.is_some()
-                && receiver.trim() == "this"
+                && receiver.trim() == EcmaScriptKeyword::This.as_str()
                 && self.javascript_subclass_receiver(file, class, start, work);
             if !(subclass_write
                 || self.javascript_receiver_denotes(file, class, receiver, start, work))
@@ -514,7 +540,7 @@ impl<'source> Index<'source> {
             if property == member
                 && !matches!(property, "constructor" | "prototype")
                 && field.is_some_and(|field| {
-                    (receiver.trim() == "this"
+                    (receiver.trim() == EcmaScriptKeyword::This.as_str()
                         || (!field.symbol.kinds.contains(&SymbolKind::Static)
                             && self
                                 .javascript_same_field_copy(
@@ -585,7 +611,7 @@ impl<'source> Index<'source> {
         }
         let written = file.members.get(&copy.target).copied().flatten()?;
         let value = file.members.get(&copy.value).copied().flatten()?;
-        if file.text(value.receiver)? != "this"
+        if file.text(value.receiver)? != EcmaScriptKeyword::This.as_str()
             || file.text(written.member?)? != member
             || file.text(value.member?)? != member
         {
@@ -654,7 +680,7 @@ impl<'source> Index<'source> {
                 None => break,
             }
         }
-        if receiver == "this" {
+        if receiver == EcmaScriptKeyword::This.as_str() {
             return self
                 .javascript_class_receiver(file, position, work)
                 .is_some_and(|(owner, _)| same(owner));
@@ -686,7 +712,10 @@ impl<'source> Index<'source> {
         // A variable that still holds a class's original value writes the same
         // object. Resolve a bare initializer name in the scope where it was written.
         if let Some(value) = written
-            .filter(|target| target.symbol.syntax_element_kind == Some("variable_declarator"))
+            .filter(|target| {
+                target.symbol.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
+            })
             .and_then(|target| target.symbol.body_range)
             && !file.javascript_binding_reassigned(binding)
             && let Some(name) = file.text(value)
@@ -797,7 +826,8 @@ impl<'source> File<'source> {
         match self.member_writes.get(&(name, Some(member))) {
             None => true,
             Some(Some(position)) => {
-                target.syntax_element_kind == Some("assignment_expression")
+                target.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
                     && *position == target.item_range.start
             }
             Some(None) => false,
@@ -814,7 +844,10 @@ impl<'source> File<'source> {
             if !work.charge() {
                 return None;
             }
-            if matches!(symbol.kind, "class" | "interface") {
+            if matches!(
+                EcmaScriptSymbolKind::parse(symbol.kind),
+                Some(EcmaScriptSymbolKind::Class | EcmaScriptSymbolKind::Interface)
+            ) {
                 if found.is_some() {
                     return None;
                 }
@@ -843,7 +876,8 @@ impl<'source> File<'source> {
         self.named(&field.symbol.qualified_name)
             .take_while(|_| work.charge())
             .find(|symbol| {
-                symbol.syntax_element_kind == Some("assignment_expression")
+                symbol.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
                     && class.symbol.range.encloses(symbol.range)
                     && symbol.kinds.contains(&SymbolKind::Static) == static_field
                     && symbol
@@ -877,7 +911,8 @@ impl<'source> File<'source> {
             {
                 continue;
             }
-            if symbol.syntax_element_kind == Some("assignment_expression") {
+            if symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+            {
                 assigned.get_or_insert(Target {
                     file: self.document,
                     symbol,
@@ -890,7 +925,7 @@ impl<'source> File<'source> {
                 }
                 // Overload signatures share a member, but two bodies are ambiguous.
                 if role != ReferenceRole::Type {
-                    if symbol.kind != "method"
+                    if symbol.kind != EcmaScriptSymbolKind::Method.as_str()
                         || (symbol.body_range.is_some() && previous.symbol.body_range.is_some())
                     {
                         return None;
@@ -922,8 +957,9 @@ impl<'source> File<'source> {
         let mut symbol = scopes.definition(self, position, position.checked_add(1)?)?;
         while let Some(container) = symbol.container.as_deref() {
             if !work.charge()
-                || symbol.kind == "function"
-                || (symbol.kind == "method" && container != class.symbol.qualified_name)
+                || symbol.kind == EcmaScriptSymbolKind::Function.as_str()
+                || (symbol.kind == EcmaScriptSymbolKind::Method.as_str()
+                    && container != class.symbol.qualified_name)
             {
                 return None;
             }

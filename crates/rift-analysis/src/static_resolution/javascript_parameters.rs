@@ -1,5 +1,6 @@
 //! Physical ownership of ordinary ECMAScript value parameters.
 
+use rift_syntax::EcmaScriptNodeKind;
 use std::collections::BTreeMap;
 
 use rift_core::ReferenceRole;
@@ -228,7 +229,8 @@ impl<'source> Index<'source> {
         let owner = if symbol.is_typescript_declared_signature_type_parameter() {
             let mut matches = file.named(container).filter(|owner| {
                 owner.item_range == binding.scope
-                    && owner.syntax_element_kind == Some("function_signature")
+                    && owner.syntax_element_kind
+                        == Some(EcmaScriptNodeKind::FunctionSignature.as_str())
             });
             let owner = matches.next()?;
             if matches.next().is_some() {

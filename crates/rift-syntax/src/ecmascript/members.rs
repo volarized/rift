@@ -100,7 +100,7 @@ impl<'source> Bindings<'source> {
             return None;
         }
         let (binding, owner) = self.lexical_owner(function.visited, name)?;
-        if prototype && symbols[owner].kind == "variable" {
+        if prototype && symbols[owner].kind == EcmaScriptSymbolKind::Variable.as_str() {
             direct_constructor_initializer(rules, visits, binding, function)?;
         }
         Some(owner)
@@ -236,7 +236,7 @@ fn direct_constructor_initializer(
     let name = visits.containing(binding.name)?.syntax_element();
     let declaration = name.parent()?;
     let kinds = rules.kinds;
-    if declaration.kind() != EcmaScriptNodeKind::VariableDeclarator.as_str()
+    if declaration.kind_id() != kinds.variable_declarator
         || kinds.child(declaration, EcmaScriptGrammarField::Name) != Some(name)
         || declaration.has_error()
     {
@@ -251,13 +251,13 @@ fn direct_constructor_initializer(
         .children(&mut cursor)
         .find(|child| !child.is_extra())
         .is_some_and(|child| {
-            child.kind() == EcmaScriptKeyword::Function.as_str() && !child.is_missing()
+            child.kind() == EcmaScriptNodeKind::Function.as_str() && !child.is_missing()
         });
     let declaration = declaration.parent()?;
     let assignment = function.assignment.parent()?;
     (ordinary
         && kinds.is_declaration_statement(declaration)
-        && assignment.kind() == EcmaScriptNodeKind::ExpressionStatement.as_str()
+        && assignment.kind_id() == kinds.expression_statement
         && declaration.parent()? == assignment.parent()?
         && declaration.end_byte() <= assignment.start_byte())
     .then_some(())
@@ -349,7 +349,7 @@ fn this_owner(
 
 /// Whether `symbol` declares one of `kinds`.
 fn declares(symbol: &SyntaxSymbol, kinds: &[EcmaScriptSymbolKind]) -> bool {
-    kinds.iter().any(|kind| symbol.kind == kind.word())
+    kinds.iter().any(|kind| symbol.kind == kind.as_str())
 }
 
 /// Declarations whose members written by name or through `this` in a static context are
@@ -821,7 +821,7 @@ fn method_declaration(
         rules.attached_jsdoc(statement(function, rules), source)?;
     Ok(Declaration {
         name: name.to_owned(),
-        kind: symbol_kind.word(),
+        kind: symbol_kind.as_str(),
         kinds,
         visibility: None,
         body_range,

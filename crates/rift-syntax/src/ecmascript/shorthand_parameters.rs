@@ -1,13 +1,10 @@
 //! Parameters whose shorthand properties already hold the shared package name.
 
+use crate::EcmaScriptSymbolKind;
+use crate::{EcmaScriptNodeKind, EcmaScriptSyntheticKind};
 use std::collections::BTreeMap;
 
 use crate::{ByteRange, StaticFacts, SyntaxSymbol};
-
-use super::{
-    FUNCTION_DECLARATION_KIND, GENERATOR_FUNCTION_DECLARATION_KIND, PARAMETER_KIND,
-    SHORTHAND_PARAMETER_KIND,
-};
 
 pub(super) fn capture(
     symbols: &[SyntaxSymbol],
@@ -37,10 +34,15 @@ pub(super) fn capture(
         let Some([owner]) = by_name.get(container).map(Vec::as_slice) else {
             continue;
         };
-        if parameter.kind != PARAMETER_KIND
+        if parameter.kind != EcmaScriptSyntheticKind::Parameter.as_str()
             || !matches!(
-                owner.syntax_element_kind,
-                Some(FUNCTION_DECLARATION_KIND | GENERATOR_FUNCTION_DECLARATION_KIND)
+                owner
+                    .syntax_element_kind
+                    .and_then(EcmaScriptNodeKind::parse),
+                Some(
+                    EcmaScriptNodeKind::FunctionDeclaration
+                        | EcmaScriptNodeKind::GeneratorFunctionDeclaration
+                )
             )
             || site.owner != owner.name_range
             || site.function != owner.item_range
@@ -51,7 +53,7 @@ pub(super) fn capture(
             continue;
         };
         if !properties.iter().all(|property| {
-            property.kind == "property"
+            property.kind == EcmaScriptSymbolKind::Property.as_str()
                 && property.syntax_element_kind == Some("shorthand_property_identifier")
                 && property.container.as_deref() == Some(container)
         }) {
@@ -66,7 +68,7 @@ pub(super) fn capture(
             .and_modify(|entry| *entry = None)
             .or_insert_with(|| {
                 let mut parameter = parameter.clone();
-                parameter.kind = SHORTHAND_PARAMETER_KIND;
+                parameter.kind = EcmaScriptSyntheticKind::ShorthandParameter.as_str();
                 parameter.qualified_name = qualified;
                 Some(parameter)
             });

@@ -90,9 +90,9 @@ pub(super) fn callable_pattern_parameter_name<'tree>(
     if name.is_missing() {
         return None;
     }
-    let pattern = match name.kind() {
-        "shorthand_property_identifier_pattern" => visited.parent()?,
-        "identifier" => {
+    let pattern = match EcmaScriptNodeKind::parse(name.kind()) {
+        Some(EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern) => visited.parent()?,
+        Some(EcmaScriptNodeKind::Identifier) => {
             let pair = visited.parent()?;
             if !checked_renamed_pattern_binding(name, pair.syntax_element()) {
                 return None;
@@ -121,9 +121,9 @@ fn callable_pattern_scope(name: Node<'_>) -> Option<Node<'_>> {
     if name.is_missing() {
         return None;
     }
-    let pattern = match name.kind() {
-        "shorthand_property_identifier_pattern" => name.parent()?,
-        "identifier" => name
+    let pattern = match EcmaScriptNodeKind::parse(name.kind()) {
+        Some(EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern) => name.parent()?,
+        Some(EcmaScriptNodeKind::Identifier) => name
             .parent()
             .filter(|pair| checked_renamed_pattern_binding(name, *pair))?
             .parent()?,
@@ -152,8 +152,8 @@ fn checked_pattern_scope<'tree>(
     scope: Node<'tree>,
 ) -> Option<Node<'tree>> {
     (matches!(
-        parameter.kind(),
-        "required_parameter" | "optional_parameter"
+        EcmaScriptNodeKind::parse(parameter.kind()),
+        Some(EcmaScriptNodeKind::RequiredParameter | EcmaScriptNodeKind::OptionalParameter)
     ) && parameter.child_by_field_name("pattern") == Some(pattern)
         && parameter.child_by_field_name("value").is_none()
         && checked_callable_type_scope(list, scope)
@@ -163,8 +163,8 @@ fn checked_pattern_scope<'tree>(
 
 fn callable_type_scope(parameter: Node<'_>) -> Option<Node<'_>> {
     if !matches!(
-        parameter.kind(),
-        "required_parameter" | "optional_parameter"
+        EcmaScriptNodeKind::parse(parameter.kind()),
+        Some(EcmaScriptNodeKind::RequiredParameter | EcmaScriptNodeKind::OptionalParameter)
     ) {
         return None;
     }
@@ -432,12 +432,14 @@ pub(super) fn append_mapped_types(
 fn enclosing_alias(mut node: Node<'_>) -> Option<Node<'_>> {
     // The syntax walk admitted the complete body and its ancestor depths.
     while let Some(parent) = node.parent() {
-        match parent.kind() {
-            "type_alias_declaration" => return Some(parent),
-            "class_declaration"
-            | "interface_declaration"
-            | "function_signature"
-            | "function_declaration" => return None,
+        match EcmaScriptNodeKind::parse(parent.kind()) {
+            Some(EcmaScriptNodeKind::TypeAliasDeclaration) => return Some(parent),
+            Some(
+                EcmaScriptNodeKind::ClassDeclaration
+                | EcmaScriptNodeKind::InterfaceDeclaration
+                | EcmaScriptNodeKind::FunctionSignature
+                | EcmaScriptNodeKind::FunctionDeclaration,
+            ) => return None,
             _ => node = parent,
         }
     }
