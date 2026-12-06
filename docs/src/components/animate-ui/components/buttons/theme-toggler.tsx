@@ -45,8 +45,9 @@ function ThemeTogglerButton({
 
   // `useTheme` has nothing to report during SSR, so the icon picked on the
   // server is whatever the fallback branch yields and the client picks the
-  // real one - a hydration mismatch. Hold a neutral placeholder of the same
-  // size until mount, so both renders agree and the button never reflows.
+  // real one - a hydration mismatch. Hold an empty <svg> until mount, so both
+  // renders agree, and the button's icon size rules size it like the real
+  // icon: the button never reflows.
   const [mounted, setMounted] = React.useState(false);
   React.useEffect(() => setMounted(true), []);
 
@@ -69,7 +70,7 @@ function ThemeTogglerButton({
           }}
           {...props}
         >
-          {mounted ? getIcon(effective, resolved, modes) : <span className="size-4" />}
+          {mounted ? getIcon(effective, resolved, modes) : <svg aria-hidden="true" />}
         </button>
       )}
     </ThemeTogglerPrimitive>
