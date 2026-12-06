@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use tree_sitter::Node;
 
 use super::{DeclarationScope, PythonRules, field_id, kind_id};
+use crate::PythonNodeKind;
 use crate::extract::{Declaration, Visited};
 
 pub(crate) const KIND: &str = "python_assignment_expression_binding";
@@ -29,17 +30,22 @@ fn kinds() -> &'static AssignmentExpressionKinds {
     static KINDS: OnceLock<AssignmentExpressionKinds> = OnceLock::new();
     KINDS.get_or_init(|| {
         let grammar = tree_sitter_python::LANGUAGE.into();
-        let kind = |name| kind_id(&grammar, name);
+        let kind = |name: PythonNodeKind| kind_id(&grammar, name.as_str());
         let field = |name| field_id(&grammar, name);
         AssignmentExpressionKinds {
-            named: kind("named_expression"),
-            identifier: kind("identifier"),
-            function: kind("function_definition"),
-            scope_boundary: ["lambda", "class_definition", "module"].map(kind),
-            parenthesized: kind("parenthesized_expression"),
-            boolean: kind("boolean_operator"),
-            conditionals: ["if_statement", "while_statement"].map(kind),
-            expression_statement: kind("expression_statement"),
+            named: kind(PythonNodeKind::NamedExpression),
+            identifier: kind(PythonNodeKind::Identifier),
+            function: kind(PythonNodeKind::FunctionDefinition),
+            scope_boundary: [
+                PythonNodeKind::Lambda,
+                PythonNodeKind::ClassDefinition,
+                PythonNodeKind::Module,
+            ]
+            .map(kind),
+            parenthesized: kind(PythonNodeKind::ParenthesizedExpression),
+            boolean: kind(PythonNodeKind::BooleanOperator),
+            conditionals: [PythonNodeKind::IfStatement, PythonNodeKind::WhileStatement].map(kind),
+            expression_statement: kind(PythonNodeKind::ExpressionStatement),
             name: field("name"),
             body: field("body"),
             left: field("left"),

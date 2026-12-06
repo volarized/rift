@@ -5,6 +5,7 @@ use tree_sitter::{Language, Node};
 
 use crate::extract::{Visited, byte_range};
 use crate::static_analysis::{StaticBinding, StaticBindingKind, StaticFactsParts, field, kind};
+use crate::{PythonKeyword, PythonNodeKind};
 
 pub(super) struct TypeGuards {
     statement: u16,
@@ -29,17 +30,23 @@ pub(super) struct TypeGuards {
 
 impl TypeGuards {
     pub(super) fn new(grammar: &Language) -> Self {
-        let id = |name| kind(grammar, name);
+        let id = |name: PythonNodeKind| kind(grammar, name.as_str());
         let field = |name| field(grammar, name);
         Self {
-            statement: id("if_statement"),
-            negative: id("not_operator"),
-            boolean: id("boolean_operator"),
-            comparison: id("comparison_operator"),
-            none: id("none"),
-            parenthesized: id("parenthesized_expression"),
-            returns: [id("return_statement"), id("raise_statement")],
-            names: [id("identifier"), id("attribute")],
+            statement: id(PythonNodeKind::IfStatement),
+            negative: id(PythonNodeKind::NotOperator),
+            boolean: id(PythonNodeKind::BooleanOperator),
+            comparison: id(PythonNodeKind::ComparisonOperator),
+            none: id(PythonNodeKind::None),
+            parenthesized: id(PythonNodeKind::ParenthesizedExpression),
+            returns: [
+                id(PythonNodeKind::ReturnStatement),
+                id(PythonNodeKind::RaiseStatement),
+            ],
+            names: [
+                id(PythonNodeKind::Identifier),
+                id(PythonNodeKind::Attribute),
+            ],
             condition: field("condition"),
             consequence: field("consequence"),
             alternative: field("alternative"),
@@ -105,7 +112,9 @@ impl TypeGuards {
             } else if condition.kind_id() == self.boolean
                 && condition
                     .child_by_field_id(self.operator)
-                    .is_some_and(|operator| operator.kind() == "and")
+                    .is_some_and(|operator| {
+                        PythonNodeKind::from_kind(operator.kind()) == Some(PythonNodeKind::And)
+                    })
             {
                 pending.extend(condition.child_by_field_id(self.right));
                 pending.extend(condition.child_by_field_id(self.left));
@@ -122,10 +131,11 @@ impl TypeGuards {
             return Some(condition);
         }
         if condition.kind_id() != self.comparison
-            || condition
-                .child_by_field_id(self.comparison_operators)?
-                .kind()
-                != "is not"
+            || PythonNodeKind::from_kind(
+                condition
+                    .child_by_field_id(self.comparison_operators)?
+                    .kind(),
+            ) != Some(PythonNodeKind::IsNot)
         {
             return None;
         }
@@ -154,7 +164,7 @@ impl TypeGuards {
         while condition.kind_id() == self.parenthesized || condition.kind_id() == self.boolean {
             condition = if condition.kind_id() == self.boolean {
                 let operator = statement_text(condition.child_by_field_id(self.operator)?, source)?;
-                if operator != "or" {
+                if PythonKeyword::parse(operator) != Some(PythonKeyword::Or) {
                     return None;
                 }
                 condition.child_by_field_id(self.left)?
@@ -168,7 +178,11 @@ impl TypeGuards {
             return None;
         }
         let call = condition.child_by_field_id(self.argument)?;
-        if statement_text(call.child_by_field_id(self.function)?, source)? != "isinstance" {
+        if PythonKeyword::parse(statement_text(
+            call.child_by_field_id(self.function)?,
+            source,
+        )?) != Some(PythonKeyword::Isinstance)
+        {
             return None;
         }
         let arguments = call.child_by_field_id(self.arguments)?;

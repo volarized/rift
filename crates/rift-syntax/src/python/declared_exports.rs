@@ -5,24 +5,22 @@ use std::collections::{BTreeMap, VecDeque};
 use rift_error::RiftError;
 use tree_sitter::Node;
 
-use super::PythonKinds;
+use super::{PythonKeyword, PythonKinds};
 use crate::extract::byte_range;
 use crate::{ByteRange, SyntaxExportBinding, SyntaxExportKind};
 
-/// The module variable listing the names a module exports.
-const DECLARED_EXPORTS_NAME: &str = "__all__";
 /// Builtin functions that read a list they receive and keep no reference to it.
-const READING_BUILTINS: [&str; 10] = [
-    "any",
-    "dict",
-    "frozenset",
-    "len",
-    "list",
-    "print",
-    "repr",
-    "set",
-    "sorted",
-    "tuple",
+const READING_BUILTINS: [PythonKeyword; 10] = [
+    PythonKeyword::Any,
+    PythonKeyword::Dict,
+    PythonKeyword::Frozenset,
+    PythonKeyword::Len,
+    PythonKeyword::List,
+    PythonKeyword::Print,
+    PythonKeyword::Repr,
+    PythonKeyword::Set,
+    PythonKeyword::Sorted,
+    PythonKeyword::Tuple,
 ];
 
 /// Ancestors a mention is classified by: its attribute, that attribute's call and statement.
@@ -56,7 +54,7 @@ pub(super) fn declared_exports(
     root: Node<'_>,
     text: &str,
 ) -> Result<Vec<SyntaxExportBinding>, RiftError> {
-    if !text.contains(DECLARED_EXPORTS_NAME) {
+    if !text.contains(PythonKeyword::All.as_str()) {
         return Ok(Vec::new());
     }
     let mut declared = DeclaredExports::default();
@@ -96,7 +94,10 @@ fn mentions<'tree>(kinds: &PythonKinds, root: Node<'tree>, text: &str) -> Vec<Me
     'walk: loop {
         let element = cursor.node();
         if element.kind_id() == kinds.identifier
-            && text.get(element.byte_range()) == Some(DECLARED_EXPORTS_NAME)
+            && text
+                .get(element.byte_range())
+                .and_then(PythonKeyword::parse)
+                == Some(PythonKeyword::All)
         {
             let mut ancestors = [None; ANCESTORS];
             for (ancestor, held) in ancestors.iter_mut().zip(around.iter().rev()) {
@@ -154,7 +155,11 @@ impl PythonKinds {
         if id == self.augmented_assignment && left {
             let added = parent
                 .child_by_field_id(self.operator.get())
-                .is_some_and(|operator| text.get(operator.byte_range()) == Some("+="));
+                .is_some_and(|operator| {
+                    text.get(operator.byte_range())
+                        .and_then(PythonKeyword::parse)
+                        == Some(PythonKeyword::AddAssign)
+                });
             return added
                 && self
                     .module_statement(&rest, root)
@@ -188,6 +193,7 @@ impl PythonKinds {
             return holder
                 .and_then(|call| call.child_by_field_id(self.function_field.get()))
                 .and_then(|function| text.get(function.byte_range()))
+                .and_then(PythonKeyword::parse)
                 .is_some_and(|function| READING_BUILTINS.contains(&function));
         }
         self.reading_kinds.contains(&id)
@@ -226,14 +232,14 @@ impl PythonKinds {
         let method = attribute
             .child_by_field_id(self.attribute_name.get())
             .and_then(|method| text.get(method.byte_range()));
-        match method {
-            Some("extend") => self
+        match method.and_then(PythonKeyword::parse) {
+            Some(PythonKeyword::Extend) => self
                 .literal_names(value, text)
                 .is_some_and(|names| declared.extend(statement, names)),
-            Some("append") => self
+            Some(PythonKeyword::Append) => self
                 .literal_name(value, text)
                 .is_some_and(|name| declared.extend(statement, vec![name])),
-            Some("remove") => self
+            Some(PythonKeyword::Remove) => self
                 .literal_name(value, text)
                 .is_some_and(|(_, name)| declared.remove(name)),
             _ => false,

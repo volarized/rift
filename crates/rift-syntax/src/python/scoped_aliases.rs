@@ -4,6 +4,7 @@ use std::{num::NonZeroU16, sync::OnceLock};
 
 use tree_sitter::Node;
 
+use crate::PythonNodeKind;
 use crate::extract::{Declaration, Visited};
 
 use super::{DeclarationScope, PythonRules, field_id, kind_id};
@@ -31,20 +32,31 @@ fn kinds() -> &'static Kinds {
     static KINDS: OnceLock<Kinds> = OnceLock::new();
     KINDS.get_or_init(|| {
         let grammar = tree_sitter_python::LANGUAGE.into();
-        let id = |kind| kind_id(&grammar, kind);
+        let id = |kind: PythonNodeKind| kind_id(&grammar, kind.as_str());
         let field = |name| field_id(&grammar, name);
         Kinds {
-            identifier: id("identifier"),
-            owner_scopes: ["function_definition", "class_definition", "module"].map(id),
-            as_pattern: id("as_pattern"),
-            as_target: id("as_pattern_target"),
-            targets: ["tuple", "list", "list_splat", "parenthesized_expression"].map(id),
-            with_item: id("with_item"),
-            with_clause: id("with_clause"),
-            with_statement: id("with_statement"),
-            handler: id("except_clause"),
-            try_statement: id("try_statement"),
-            block: id("block"),
+            identifier: id(PythonNodeKind::Identifier),
+            owner_scopes: [
+                PythonNodeKind::FunctionDefinition,
+                PythonNodeKind::ClassDefinition,
+                PythonNodeKind::Module,
+            ]
+            .map(id),
+            as_pattern: id(PythonNodeKind::AsPattern),
+            as_target: id(PythonNodeKind::AsPatternTarget),
+            targets: [
+                PythonNodeKind::Tuple,
+                PythonNodeKind::List,
+                PythonNodeKind::ListSplat,
+                PythonNodeKind::ParenthesizedExpression,
+            ]
+            .map(id),
+            with_item: id(PythonNodeKind::WithItem),
+            with_clause: id(PythonNodeKind::WithClause),
+            with_statement: id(PythonNodeKind::WithStatement),
+            handler: id(PythonNodeKind::ExceptClause),
+            try_statement: id(PythonNodeKind::TryStatement),
+            block: id(PythonNodeKind::Block),
             alias: field("alias"),
             value: field("value"),
             body: field("body"),

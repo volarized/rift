@@ -47,6 +47,9 @@ mod declared_exports;
 mod overload;
 mod property;
 mod scoped_aliases;
+mod text;
+
+pub use text::{PythonKeyword, PythonNodeKind};
 mod variable_scopes;
 
 pub(crate) use assignment_expressions::{
@@ -59,30 +62,10 @@ mod declaration_tests;
 #[cfg(test)]
 mod name_tests;
 
-/// Grammar spelling of a function definition, `async def` included.
-const FUNCTION_KIND: &str = "function_definition";
-/// Grammar spelling of a class definition.
-const CLASS_KIND: &str = "class_definition";
-/// Grammar spelling of the syntax element wrapping a decorated `def` or `class`.
-const DECORATED_KIND: &str = "decorated_definition";
-/// Grammar spelling of a suite of statements.
-const BLOCK_KIND: &str = "block";
-/// Grammar spelling of the module root.
+/// The provider kind word for a module symbol.
 const MODULE_KIND: &str = "module";
 /// Provider-local name of the module itself, separate from Python identifiers.
 pub(crate) const MODULE_QUALIFIED_NAME: &str = ".";
-/// Grammar spelling of a comment before a module docstring.
-const COMMENT_KIND: &str = "comment";
-/// Grammar spelling of a statement holding one expression.
-const EXPRESSION_STATEMENT_KIND: &str = "expression_statement";
-/// Grammar spelling of a string literal.
-const STRING_KIND: &str = "string";
-/// Grammar spelling of a string literal's content between its quotes.
-const STRING_CONTENT_KIND: &str = "string_content";
-/// Grammar spelling of an assignment.
-const ASSIGNMENT_KIND: &str = "assignment";
-/// Grammar spelling of a plain identifier.
-const IDENTIFIER_KIND: &str = "identifier";
 /// Grammar field holding a definition's name.
 const NAME_FIELD: &str = "name";
 /// Grammar field holding a definition's body suite.
@@ -97,84 +80,63 @@ const OBJECT_FIELD: &str = "object";
 const ATTRIBUTE_FIELD: &str = "attribute";
 /// Grammar field holding a definition's parameter list.
 const PARAMETERS_FIELD: &str = "parameters";
-/// Grammar spelling of an attribute access, `self.name`.
-const ATTRIBUTE_KIND: &str = "attribute";
-/// Grammar spelling of a `type` statement.
-const TYPE_ALIAS_STATEMENT_KIND: &str = "type_alias_statement";
-/// Grammar spelling of a type expression, the name side of a `type`
-/// statement.
-const TYPE_KIND: &str = "type";
-/// Grammar spelling of one decorator line.
-const DECORATOR_KIND: &str = "decorator";
-/// Grammar spelling of a call, `retry(2)` in `@retry(2)`.
-const CALL_KIND: &str = "call";
-/// Grammar spelling of a typed parameter, `self: Self`.
-const TYPED_PARAMETER_KIND: &str = "typed_parameter";
-/// Grammar spelling of the string's opening delimiter with its prefix.
-const STRING_START_KIND: &str = "string_start";
-/// Grammar spelling of a `from module import name` statement.
-const IMPORT_FROM_KIND: &str = "import_from_statement";
-/// Grammar spelling of one `name as alias` import.
-const ALIASED_IMPORT_KIND: &str = "aliased_import";
 /// Grammar field holding the module a `from` import reads.
 const MODULE_NAME_FIELD: &str = "module_name";
 /// Grammar field holding the name an aliased import binds.
 const ALIAS_FIELD: &str = "alias";
-/// Grammar spelling of an augmented assignment, `names += more`.
-const AUGMENTED_ASSIGNMENT_KIND: &str = "augmented_assignment";
 /// Grammar field holding an augmented assignment's operator.
 const OPERATOR_FIELD: &str = "operator";
 /// Grammar field holding a call's arguments.
 const ARGUMENTS_FIELD: &str = "arguments";
 /// Sequence expressions an `__all__` list may be written as.
-const SEQUENCE_KINDS: [&str; 3] = ["list", "tuple", "expression_list"];
-/// Loops whose `right` field is the iterated value.
-const LOOP_KINDS: [&str; 2] = ["for_statement", "for_in_clause"];
-/// Syntax elements that read a name they hold and cannot write it.
-const READING_KINDS: [&str; 6] = [
-    "binary_operator",
-    "comparison_operator",
-    "if_statement",
-    "list_splat",
-    "not_operator",
-    "return_statement",
+const SEQUENCE_KINDS: [PythonNodeKind; 3] = [
+    PythonNodeKind::List,
+    PythonNodeKind::Tuple,
+    PythonNodeKind::ExpressionList,
 ];
-/// Grammar spelling of a call's arguments.
-const ARGUMENT_LIST_KIND: &str = "argument_list";
+/// Loops whose `right` field is the iterated value.
+const LOOP_KINDS: [PythonNodeKind; 2] = [PythonNodeKind::ForStatement, PythonNodeKind::ForInClause];
+/// Syntax elements that read a name they hold and cannot write it.
+const READING_KINDS: [PythonNodeKind; 6] = [
+    PythonNodeKind::BinaryOperator,
+    PythonNodeKind::ComparisonOperator,
+    PythonNodeKind::IfStatement,
+    PythonNodeKind::ListSplat,
+    PythonNodeKind::NotOperator,
+    PythonNodeKind::ReturnStatement,
+];
 /// Grammar field holding a call's callee.
 const FUNCTION_FIELD: &str = "function";
 /// Targets that bind every name they hold: `a, b`, `(a, b)`, `[a, *b]`.
-const TARGET_PATTERN_KINDS: [&str; 4] = [
-    "pattern_list",
-    "tuple_pattern",
-    "list_pattern",
-    "list_splat_pattern",
+const TARGET_PATTERN_KINDS: [PythonNodeKind; 4] = [
+    PythonNodeKind::PatternList,
+    PythonNodeKind::TuplePattern,
+    PythonNodeKind::ListPattern,
+    PythonNodeKind::ListSplatPattern,
 ];
 /// Compound statements whose suites still declare at the enclosing module
 /// or class level.
-const DECLARING_STATEMENT_KINDS: [&str; 2] = ["if_statement", "try_statement"];
+const DECLARING_STATEMENT_KINDS: [PythonNodeKind; 2] =
+    [PythonNodeKind::IfStatement, PythonNodeKind::TryStatement];
 /// The clauses of a declaring compound statement holding a suite.
-const DECLARING_CLAUSE_KINDS: [&str; 4] = [
-    "elif_clause",
-    "else_clause",
-    "except_clause",
-    "finally_clause",
+const DECLARING_CLAUSE_KINDS: [PythonNodeKind; 4] = [
+    PythonNodeKind::ElifClause,
+    PythonNodeKind::ElseClause,
+    PythonNodeKind::ExceptClause,
+    PythonNodeKind::FinallyClause,
 ];
 
-/// The method name that constructs its class.
-const CONSTRUCTOR_NAME: &str = "__init__";
-/// The attribute a `__doc__` assignment documents through.
-const DOC_ATTRIBUTE: &str = "__doc__";
 /// Decorators that bind a method to its class rather than an instance.
-const STATIC_DECORATORS: [&str; 2] = ["staticmethod", "classmethod"];
+const STATIC_DECORATORS: [PythonKeyword; 2] =
+    [PythonKeyword::Staticmethod, PythonKeyword::Classmethod];
 /// Decorators that make a method read like a field.
-const PROPERTY_DECORATORS: [&str; 6] = [
-    "property",
-    "cached_property",
-    "abstractproperty",
-    "getter",
-    "setter",
-    "deleter",
+const PROPERTY_DECORATORS: [PythonKeyword; 6] = [
+    PythonKeyword::Property,
+    PythonKeyword::CachedProperty,
+    PythonKeyword::Abstractproperty,
+    PythonKeyword::Getter,
+    PythonKeyword::Setter,
+    PythonKeyword::Deleter,
 ];
 /// String prefix letter that makes a literal a formatted string.
 const FORMATTED_PREFIXES: [char; 2] = ['f', 'F'];
@@ -266,52 +228,58 @@ impl PythonKinds {
     /// operating state.
     fn resolve(language: &tree_sitter::Language) -> Self {
         Self {
-            function: kind_id(language, FUNCTION_KIND),
-            lambda: kind_id(language, "lambda"),
-            class: kind_id(language, CLASS_KIND),
-            decorated: kind_id(language, DECORATED_KIND),
-            block: kind_id(language, BLOCK_KIND),
-            module: kind_id(language, MODULE_KIND),
-            comment: kind_id(language, COMMENT_KIND),
-            expression_statement: kind_id(language, EXPRESSION_STATEMENT_KIND),
-            string: kind_id(language, STRING_KIND),
-            string_content: kind_id(language, STRING_CONTENT_KIND),
-            assignment: kind_id(language, ASSIGNMENT_KIND),
-            identifier: kind_id(language, IDENTIFIER_KIND),
-            attribute: kind_id(language, ATTRIBUTE_KIND),
-            type_alias_statement: kind_id(language, TYPE_ALIAS_STATEMENT_KIND),
-            type_expression: kind_id(language, TYPE_KIND),
-            generic_type: kind_id(language, "generic_type"),
-            type_parameter: kind_id(language, "type_parameter"),
-            decorator: kind_id(language, DECORATOR_KIND),
-            call: kind_id(language, CALL_KIND),
-            typed_parameter: kind_id(language, TYPED_PARAMETER_KIND),
+            function: kind_id(language, PythonNodeKind::FunctionDefinition.as_str()),
+            lambda: kind_id(language, PythonNodeKind::Lambda.as_str()),
+            class: kind_id(language, PythonNodeKind::ClassDefinition.as_str()),
+            decorated: kind_id(language, PythonNodeKind::DecoratedDefinition.as_str()),
+            block: kind_id(language, PythonNodeKind::Block.as_str()),
+            module: kind_id(language, PythonNodeKind::Module.as_str()),
+            comment: kind_id(language, PythonNodeKind::Comment.as_str()),
+            expression_statement: kind_id(language, PythonNodeKind::ExpressionStatement.as_str()),
+            string: kind_id(language, PythonNodeKind::String.as_str()),
+            string_content: kind_id(language, PythonNodeKind::StringContent.as_str()),
+            assignment: kind_id(language, PythonNodeKind::Assignment.as_str()),
+            identifier: kind_id(language, PythonNodeKind::Identifier.as_str()),
+            attribute: kind_id(language, PythonNodeKind::Attribute.as_str()),
+            type_alias_statement: kind_id(language, PythonNodeKind::TypeAliasStatement.as_str()),
+            type_expression: kind_id(language, PythonNodeKind::Type.as_str()),
+            generic_type: kind_id(language, PythonNodeKind::GenericType.as_str()),
+            type_parameter: kind_id(language, PythonNodeKind::TypeParameter.as_str()),
+            decorator: kind_id(language, PythonNodeKind::Decorator.as_str()),
+            call: kind_id(language, PythonNodeKind::Call.as_str()),
+            typed_parameter: kind_id(language, PythonNodeKind::TypedParameter.as_str()),
             default_parameter: [
-                kind_id(language, "default_parameter"),
-                kind_id(language, "typed_default_parameter"),
+                kind_id(language, PythonNodeKind::DefaultParameter.as_str()),
+                kind_id(language, PythonNodeKind::TypedDefaultParameter.as_str()),
             ],
             variadic_parameters: [
-                kind_id(language, "list_splat_pattern"),
-                kind_id(language, "dictionary_splat_pattern"),
+                kind_id(language, PythonNodeKind::ListSplatPattern.as_str()),
+                kind_id(language, PythonNodeKind::DictionarySplatPattern.as_str()),
             ],
-            string_start: kind_id(language, STRING_START_KIND),
-            import_from: kind_id(language, IMPORT_FROM_KIND),
-            aliased_import: kind_id(language, ALIASED_IMPORT_KIND),
-            if_statement: kind_id(language, "if_statement"),
+            string_start: kind_id(language, PythonNodeKind::StringStart.as_str()),
+            import_from: kind_id(language, PythonNodeKind::ImportFromStatement.as_str()),
+            aliased_import: kind_id(language, PythonNodeKind::AliasedImport.as_str()),
+            if_statement: kind_id(language, PythonNodeKind::IfStatement.as_str()),
             target_patterns: TARGET_PATTERN_KINDS
-                .map(|kind| kind_id(language, kind))
+                .map(|kind| kind_id(language, kind.as_str()))
                 .to_vec(),
             declaring_statements: DECLARING_STATEMENT_KINDS
-                .map(|kind| kind_id(language, kind))
+                .map(|kind| kind_id(language, kind.as_str()))
                 .to_vec(),
             declaring_clauses: DECLARING_CLAUSE_KINDS
-                .map(|kind| kind_id(language, kind))
+                .map(|kind| kind_id(language, kind.as_str()))
                 .to_vec(),
-            augmented_assignment: kind_id(language, AUGMENTED_ASSIGNMENT_KIND),
-            sequence_kinds: SEQUENCE_KINDS.map(|kind| kind_id(language, kind)).to_vec(),
-            loop_kinds: LOOP_KINDS.map(|kind| kind_id(language, kind)).to_vec(),
-            reading_kinds: READING_KINDS.map(|kind| kind_id(language, kind)).to_vec(),
-            argument_list: kind_id(language, ARGUMENT_LIST_KIND),
+            augmented_assignment: kind_id(language, PythonNodeKind::AugmentedAssignment.as_str()),
+            sequence_kinds: SEQUENCE_KINDS
+                .map(|kind| kind_id(language, kind.as_str()))
+                .to_vec(),
+            loop_kinds: LOOP_KINDS
+                .map(|kind| kind_id(language, kind.as_str()))
+                .to_vec(),
+            reading_kinds: READING_KINDS
+                .map(|kind| kind_id(language, kind.as_str()))
+                .to_vec(),
+            argument_list: kind_id(language, PythonNodeKind::ArgumentList.as_str()),
             function_field: field_id(language, FUNCTION_FIELD),
             operator: field_id(language, OPERATOR_FIELD),
             arguments: field_id(language, ARGUMENTS_FIELD),
@@ -593,19 +561,26 @@ impl PythonRules {
     /// method, `property` for a property accessor.
     fn method_kinds(&self, visited: Visited<'_, '_>, text: &str) -> Vec<SymbolKind> {
         let mut kinds = vec![SymbolKind::Value, SymbolKind::Callable, SymbolKind::Member];
-        if self.field_name(visited.syntax_element(), text).as_deref() == Some(CONSTRUCTOR_NAME) {
+        if self
+            .field_name(visited.syntax_element(), text)
+            .as_deref()
+            .and_then(PythonKeyword::parse)
+            == Some(PythonKeyword::DunderInit)
+        {
             kinds.push(SymbolKind::Constructor);
         }
         let decorators = self.decorator_names(visited, text);
         if decorators
             .iter()
-            .any(|name| STATIC_DECORATORS.contains(name))
+            .filter_map(|name| PythonKeyword::parse(name))
+            .any(|name| STATIC_DECORATORS.contains(&name))
         {
             kinds.push(SymbolKind::Static);
         }
         if decorators
             .iter()
-            .any(|name| PROPERTY_DECORATORS.contains(name))
+            .filter_map(|name| PythonKeyword::parse(name))
+            .any(|name| PROPERTY_DECORATORS.contains(&name))
         {
             kinds.push(SymbolKind::Property);
         }
@@ -975,7 +950,10 @@ fn assigned_docs(
         };
         let documents = left.kind_id() == kinds.attribute
             && object.kind_id() == kinds.identifier
-            && text.get(attribute.byte_range()) == Some(DOC_ATTRIBUTE)
+            && text
+                .get(attribute.byte_range())
+                .and_then(PythonKeyword::parse)
+                == Some(PythonKeyword::DunderDoc)
             && right.kind_id() == kinds.string;
         if !documents {
             continue;
@@ -1475,19 +1453,22 @@ impl SyntaxProvider for PythonSyntaxProvider {
 
     fn syntax_element_kinds(&self, kind: &str) -> Vec<SyntaxKind> {
         let mut kinds = Vec::new();
-        if kind == MODULE_KIND || kind.ends_with("_definition") {
+        let Some(kind) = PythonNodeKind::from_kind(kind) else {
+            return kinds;
+        };
+        if kind.is_definition() {
             kinds.extend([SyntaxKind::Declaration, SyntaxKind::Definition]);
         }
-        if kind == BLOCK_KIND {
+        if kind == PythonNodeKind::Block {
             kinds.push(SyntaxKind::Block);
         }
-        if kind.ends_with("_statement") {
+        if kind.is_statement() {
             kinds.push(SyntaxKind::Statement);
         }
-        if kind.contains("comment") {
+        if kind == PythonNodeKind::Comment {
             kinds.push(SyntaxKind::Comment);
         }
-        if kind == DECORATOR_KIND {
+        if kind == PythonNodeKind::Decorator {
             kinds.push(SyntaxKind::Annotation);
         }
         kinds
@@ -2087,5 +2068,34 @@ mod tests {
         let provider = PythonSyntaxProvider::default();
         assert_eq!(provider.language().name, "python");
         assert_eq!(provider.language().dialect, None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn python_syntax_kinds_preserve_pinned_grammar() {
+    let grammar: tree_sitter::Language = tree_sitter_python::LANGUAGE.into();
+    let provider = PythonSyntaxProvider::default();
+    for id in 0..grammar.node_kind_count() {
+        let kind = grammar
+            .node_kind_for_id(u16::try_from(id).expect("grammar kind id"))
+            .expect("grammar kind");
+        let mut expected = Vec::new();
+        if kind == "module" || kind.ends_with("_definition") {
+            expected.extend([SyntaxKind::Declaration, SyntaxKind::Definition]);
+        }
+        if kind == "block" {
+            expected.push(SyntaxKind::Block);
+        }
+        if kind.ends_with("_statement") {
+            expected.push(SyntaxKind::Statement);
+        }
+        if kind.contains("comment") {
+            expected.push(SyntaxKind::Comment);
+        }
+        if kind == "decorator" {
+            expected.push(SyntaxKind::Annotation);
+        }
+        assert_eq!(provider.syntax_element_kinds(kind), expected, "{kind}");
     }
 }

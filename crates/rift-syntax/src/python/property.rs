@@ -5,9 +5,7 @@ use tree_sitter::Node;
 
 use crate::{ByteRange, StaticBinding, StaticBindingKind, StaticFacts, SyntaxSymbol};
 
-use super::{
-    BLOCK_KIND, CLASS_KIND, DECORATED_KIND, DECORATOR_KIND, FUNCTION_KIND, METHOD_KIND_WORD,
-};
+use super::{METHOD_KIND_WORD, PythonKeyword, PythonNodeKind};
 
 /// Repeated receiver names can share a declaration identity when the methods
 /// form one checked property slot.
@@ -132,7 +130,7 @@ impl<'source> SlotBindings<'source> {
         for binding in facts.bindings() {
             if let Some(name) = source_text(source, binding.name) {
                 *scoped_counts.entry((binding.scope, name)).or_default() += 1;
-                if name == "property" {
+                if PythonKeyword::parse(name) == Some(PythonKeyword::Property) {
                     blocked.push(binding.scope);
                 }
             }
@@ -140,11 +138,12 @@ impl<'source> SlotBindings<'source> {
         for reference in facts.references() {
             if reference.role == ReferenceRole::Write
                 && let Some(name) = source_text(source, reference.target)
-                && (name == "property" || names.contains(name))
+                && (PythonKeyword::parse(name) == Some(PythonKeyword::Property)
+                    || names.contains(name))
                 && let Some(scope) = written_scope(root, reference.target)
             {
                 *scoped_counts.entry((scope, name)).or_default() += 1;
-                if name == "property" {
+                if PythonKeyword::parse(name) == Some(PythonKeyword::Property) {
                     blocked.push(scope);
                 }
             }
@@ -185,36 +184,44 @@ fn decorator<'source>(
 ) -> Option<Decorator<'source>> {
     let name = at_range(root, method.name)?;
     let function = name.parent().filter(|node| {
-        node.kind() == FUNCTION_KIND && node.child_by_field_name("name") == Some(name)
+        PythonNodeKind::from_kind(node.kind()) == Some(PythonNodeKind::FunctionDefinition)
+            && node.child_by_field_name("name") == Some(name)
     })?;
-    let decorated = function
-        .parent()
-        .filter(|node| node.kind() == DECORATED_KIND)?;
+    let decorated = function.parent().filter(|node| {
+        PythonNodeKind::from_kind(node.kind()) == Some(PythonNodeKind::DecoratedDefinition)
+    })?;
     let class = decorated
         .parent()
-        .filter(|node| node.kind() == BLOCK_KIND)?
+        .filter(|node| PythonNodeKind::from_kind(node.kind()) == Some(PythonNodeKind::Block))?
         .parent()?;
-    if class.kind() != CLASS_KIND {
+    if PythonNodeKind::from_kind(class.kind()) != Some(PythonNodeKind::ClassDefinition) {
         return None;
     }
     let mut cursor = decorated.walk();
     let mut decorators = decorated
         .named_children(&mut cursor)
-        .filter(|node| node.kind() == DECORATOR_KIND);
+        .filter(|node| PythonNodeKind::from_kind(node.kind()) == Some(PythonNodeKind::Decorator));
     let expression = decorators.next()?.named_child(0)?;
     if decorators.next().is_some() {
         return None;
     }
-    match expression.kind() {
-        "identifier" if source.get(expression.byte_range())? == "property" => {
+    match PythonNodeKind::from_kind(expression.kind()) {
+        Some(PythonNodeKind::Identifier)
+            if PythonKeyword::parse(source.get(expression.byte_range())?)
+                == Some(PythonKeyword::Property) =>
+        {
             Some(Decorator::Property)
         }
-        "attribute" => {
-            let object = expression
-                .child_by_field_name("object")
-                .filter(|node| node.kind() == "identifier")?;
+        Some(PythonNodeKind::Attribute) => {
+            let object = expression.child_by_field_name("object").filter(|node| {
+                PythonNodeKind::from_kind(node.kind()) == Some(PythonNodeKind::Identifier)
+            })?;
             let facet = source.get(expression.child_by_field_name("attribute")?.byte_range())?;
-            matches!(facet, "setter" | "deleter").then_some(Decorator::Accessor {
+            matches!(
+                PythonKeyword::parse(facet),
+                Some(PythonKeyword::Setter | PythonKeyword::Deleter)
+            )
+            .then_some(Decorator::Accessor {
                 name: source.get(object.byte_range())?,
                 facet,
             })
@@ -226,12 +233,14 @@ fn decorator<'source>(
 fn written_scope(root: Node<'_>, range: ByteRange) -> Option<ByteRange> {
     let mut current = at_range(root, range)?;
     loop {
-        match current.kind() {
-            "module" => {
+        match PythonNodeKind::from_kind(current.kind()) {
+            Some(PythonNodeKind::Module) => {
                 let range = crate::extract::byte_range(current).ok()?;
                 return Some(ByteRange { start: 0, ..range });
             }
-            CLASS_KIND | FUNCTION_KIND => return crate::extract::byte_range(current).ok(),
+            Some(PythonNodeKind::ClassDefinition | PythonNodeKind::FunctionDefinition) => {
+                return crate::extract::byte_range(current).ok();
+            }
             _ => current = current.parent()?,
         }
     }

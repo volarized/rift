@@ -8,7 +8,7 @@ use crate::{
     ByteRange, PythonOverload, StaticBindingKind, StaticFacts, SyntaxLimits, SyntaxSymbol,
 };
 
-use super::{PARAMETER_KIND_WORD, python_kinds};
+use super::{PARAMETER_KIND_WORD, PythonKeyword, PythonNodeKind, python_kinds};
 
 #[derive(Debug, Clone)]
 struct TypingImport {
@@ -62,18 +62,19 @@ impl OverloadContext {
                 break;
             }
             visited += 1;
-            match syntax_element.kind() {
-                "assignment" | "augmented_assignment" => {
+            match PythonNodeKind::from_kind(syntax_element.kind()) {
+                Some(PythonNodeKind::Assignment | PythonNodeKind::AugmentedAssignment) => {
                     if let Some(left) = syntax_element.child_by_field_name("left") {
                         context.shadow(left, source);
                         writes_guard |= left
                             .child_by_field_id(python_kinds().attribute_name.get())
                             .is_some_and(|name| {
-                                source.get(name.byte_range()) == Some("TYPE_CHECKING")
+                                source.get(name.byte_range()).and_then(PythonKeyword::parse)
+                                    == Some(PythonKeyword::TypeChecking)
                             });
                     }
                 }
-                "function_definition" | "class_definition" => {
+                Some(PythonNodeKind::FunctionDefinition | PythonNodeKind::ClassDefinition) => {
                     if syntax_element.kind_id() == python_kinds().function {
                         if stub && written_stub_signature(syntax_element) {
                             context.stub_signatures.insert(byte_range(syntax_element)?);
@@ -86,13 +87,13 @@ impl OverloadContext {
                         context.shadow(name, source);
                     }
                 }
-                "parameters" | "lambda_parameters" => {
+                Some(PythonNodeKind::Parameters | PythonNodeKind::LambdaParameters) => {
                     let mut cursor = syntax_element.walk();
                     for child in syntax_element.named_children(&mut cursor) {
                         context.shadow(child, source);
                     }
                 }
-                "import_statement" | "import_from_statement"
+                Some(PythonNodeKind::ImportStatement | PythonNodeKind::ImportFromStatement)
                     if syntax_element
                         .parent()
                         .is_none_or(|parent| parent.id() != root.id()) =>
@@ -125,7 +126,11 @@ impl OverloadContext {
 
     fn shadow(&mut self, syntax_element: Node<'_>, source: &str) {
         if let Some(name) = source.get(syntax_element.byte_range())
-            && (self.imports.contains_key(name) || matches!(name, "classmethod" | "staticmethod"))
+            && (self.imports.contains_key(name)
+                || matches!(
+                    PythonKeyword::parse(name),
+                    Some(PythonKeyword::Classmethod | PythonKeyword::Staticmethod)
+                ))
         {
             self.shadowed.insert(name.to_owned());
         }
@@ -147,8 +152,11 @@ impl OverloadContext {
     }
 
     fn import(&mut self, statement: Node<'_>, source: &str) -> Result<(), RiftError> {
-        let from = statement.kind() == "import_from_statement";
-        if !from && statement.kind() != "import_statement" {
+        let from = PythonNodeKind::from_kind(statement.kind())
+            == Some(PythonNodeKind::ImportFromStatement);
+        if !from
+            && PythonNodeKind::from_kind(statement.kind()) != Some(PythonNodeKind::ImportStatement)
+        {
             return Ok(());
         }
         let module = if from {
@@ -161,7 +169,9 @@ impl OverloadContext {
             if module.is_some_and(|module| module.id() == name.id()) {
                 continue;
             }
-            let (imported, binding) = if name.kind() == "aliased_import" {
+            let (imported, binding) = if PythonNodeKind::from_kind(name.kind())
+                == Some(PythonNodeKind::AliasedImport)
+            {
                 let Some(imported) = name.child_by_field_name("name") else {
                     continue;
                 };
@@ -169,7 +179,7 @@ impl OverloadContext {
                     continue;
                 };
                 (imported, binding)
-            } else if name.kind() == "dotted_name" {
+            } else if PythonNodeKind::from_kind(name.kind()) == Some(PythonNodeKind::DottedName) {
                 (name, name)
             } else {
                 continue;
@@ -179,13 +189,21 @@ impl OverloadContext {
             };
             let module = module.unwrap_or(imported);
             let valid_module = matches!(
-                source.get(module.byte_range()),
-                Some("typing" | "typing_extensions")
+                source
+                    .get(module.byte_range())
+                    .and_then(PythonKeyword::parse),
+                Some(PythonKeyword::Typing | PythonKeyword::TypingExtensions)
             );
-            let name = match (valid_module, from, source.get(imported.byte_range())) {
+            let name = match (
+                valid_module,
+                from,
+                source
+                    .get(imported.byte_range())
+                    .and_then(PythonKeyword::parse),
+            ) {
                 (true, false, _) => Some(TypingName::Module),
-                (true, true, Some("overload")) => Some(TypingName::Overload),
-                (true, true, Some("TYPE_CHECKING")) => Some(TypingName::TypeChecking),
+                (true, true, Some(PythonKeyword::Overload)) => Some(TypingName::Overload),
+                (true, true, Some(PythonKeyword::TypeChecking)) => Some(TypingName::TypeChecking),
                 _ => None,
             };
             let Some(name) = name.filter(|_| !self.imports.contains_key(bound_name)) else {
@@ -237,32 +255,38 @@ impl OverloadContext {
         }
         let mut found = None;
         let mut cursor = parent.walk();
-        for decorator in parent
-            .named_children(&mut cursor)
-            .filter(|child| child.kind() == "decorator")
-        {
+        for decorator in parent.named_children(&mut cursor).filter(|child| {
+            PythonNodeKind::from_kind(child.kind()) == Some(PythonNodeKind::Decorator)
+        }) {
             let Some(expression) = decorator.named_child(0) else {
                 return Ok(PythonOverload::Unknown);
             };
             let Some(text) = source.get(expression.byte_range()) else {
                 return Ok(PythonOverload::Unknown);
             };
-            if matches!(text, "classmethod" | "staticmethod") {
+            if matches!(
+                PythonKeyword::parse(text),
+                Some(PythonKeyword::Classmethod | PythonKeyword::Staticmethod)
+            ) {
                 if self.shadowed.contains(text) {
                     return Ok(PythonOverload::Unknown);
                 }
                 continue;
             }
-            let (binding, kind) = match expression.kind() {
-                "identifier" => (text, TypingName::Overload),
-                "attribute" => {
+            let (binding, kind) = match PythonNodeKind::from_kind(expression.kind()) {
+                Some(PythonNodeKind::Identifier) => (text, TypingName::Overload),
+                Some(PythonNodeKind::Attribute) => {
                     let Some(object) = expression.child_by_field_name("object") else {
                         return Ok(PythonOverload::Unknown);
                     };
                     let Some(attribute) = expression.child_by_field_name("attribute") else {
                         return Ok(PythonOverload::Unknown);
                     };
-                    if source.get(attribute.byte_range()) != Some("overload") {
+                    if source
+                        .get(attribute.byte_range())
+                        .and_then(PythonKeyword::parse)
+                        != Some(PythonKeyword::Overload)
+                    {
                         return Ok(PythonOverload::Unknown);
                     }
                     let Some(binding) = source.get(object.byte_range()) else {
@@ -302,7 +326,11 @@ impl OverloadContext {
             else {
                 return false;
             };
-            if source.get(member.byte_range()) != Some("TYPE_CHECKING") {
+            if source
+                .get(member.byte_range())
+                .and_then(PythonKeyword::parse)
+                != Some(PythonKeyword::TypeChecking)
+            {
                 return false;
             }
             (object, TypingName::Module)
@@ -487,16 +515,17 @@ fn written_stub_signature(function: Node<'_>) -> bool {
         return false;
     };
     let mut cursor = body.walk();
-    let mut statements = body
-        .named_children(&mut cursor)
-        .filter(|statement| statement.kind() != "comment");
+    let mut statements = body.named_children(&mut cursor).filter(|statement| {
+        PythonNodeKind::from_kind(statement.kind()) != Some(PythonNodeKind::Comment)
+    });
     let (Some(statement), None) = (statements.next(), statements.next()) else {
         return false;
     };
-    statement.kind() == "pass_statement"
-        || (statement.kind() == "expression_statement"
+    PythonNodeKind::from_kind(statement.kind()) == Some(PythonNodeKind::PassStatement)
+        || (PythonNodeKind::from_kind(statement.kind())
+            == Some(PythonNodeKind::ExpressionStatement)
             && statement.named_child_count() == 1
-            && statement
-                .named_child(0)
-                .is_some_and(|value| value.kind() == "ellipsis"))
+            && statement.named_child(0).is_some_and(|value| {
+                PythonNodeKind::from_kind(value.kind()) == Some(PythonNodeKind::Ellipsis)
+            }))
 }
