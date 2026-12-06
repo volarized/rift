@@ -150,7 +150,14 @@ Startup runs one cycle:
 that window closes reports the server as starting rather than failing, and a start that finds
 the election held by a server still indexing spawns nothing and waits the same window for that
 server's file. `rift server stop` sends the authorized stop request and waits for that process
-to exit or release its election. A proxy
+to exit or release its election. A server that refuses the request, outlives the wait, or keeps
+its election after its port closed is ended through its process: a terminate signal, then a
+kill 5 s later on unix, and `taskkill /F` on Windows. The stop then reports it stopped. The
+CLI signals the process only while the election is held, `.rift/server.json` still names the
+same pid, port, and token, and the process started no later than that file was written. Before
+every signal the process must also run the CLI's own executable, by file name, as the same user. A
+`401` or `403` answer means the recorded token is not the listener's, so the stop returns that
+refusal and ends nothing. A proxy
 can start a replacement during this wait. The replacement does not extend the original stop.
 `rift server restart` chains stop and start. [`rift server status`](/docs/cli#rift-server-status)
 reports the workspace's current state and changes nothing.
@@ -184,9 +191,11 @@ the log drain and releases the election.
 A foreground stop runs its stages under one deadline, `SERVER_STOP_DEADLINE` (4 s) from where the
 stop begins, and each stage takes only what the one before it left:
 
-1. The serving task drains, and the engines and index supervisor shut down, by the deadline
-   minus 1.5 s, the bound step 2 shares, so a stage that runs out its bound still leaves steps 3
-   to 5 their reserves.
+1. The server cancels its serve loop, and the engines and index supervisor shut down, by the
+   deadline minus 1.5 s, the bound step 2 shares, so a stage that runs out its bound still leaves
+   steps 3 to 5 their reserves. The cancel closes the listener and tells every open connection
+   to close. The stop waits on no client: a connection a client still holds ends with the
+   process, and the client can reconnect to the next server.
 2. The index database, and the vectors database when it opened, close by the deadline minus
    1.5 s: `SERVER_EXPORT_STOP_RESERVE`, `SERVER_LOG_FLUSH_RESERVE`, and
    `SERVER_DATABASE_STOP_RESERVE`, 500 ms each. A close failure becomes a `warn` record with

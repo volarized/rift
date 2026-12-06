@@ -48,8 +48,8 @@ const STOP_POLL_ATTEMPT_COUNT: u32 = 100;
 /// server started listening. Four seconds leave time for command startup and
 /// process observation within the five-second stop bound. The span
 /// also sits under [`STOP_WAIT_MAX`], so the CLI can observe the process leaving.
-/// The serving task drains the requests still in flight, the engines shut
-/// down in parallel, the index supervisor joins, and the log drain's final
+/// The serve loop is cancelled at once, without waiting on connected clients,
+/// the engines shut down in parallel, the index supervisor joins, and the log drain's final
 /// flush runs, each taking only what the stage before it left of that
 /// deadline.
 const SERVER_STOP_DEADLINE: Duration = Duration::from_secs(4);
@@ -96,7 +96,7 @@ const LOG_FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const TAIL_COUNT_EXPECTED: &str = "`all`, or a positive integer such as `20`";
 /// What a workspace holding no recorded diagnostics prints on stderr.
 const NO_RECORDED_LOGS: &str = "no server diagnostics recorded for this workspace yet";
-fn stop_timeout(process: ProcessExit, holder: &ServerLock) -> Result<(), RiftError> {
+fn stop_timeout(process: &ProcessExit, holder: &ServerLock) -> Result<(), RiftError> {
     let mut builder = errors::cli::server_stop_timed_out()
         .waited(STOP_WAIT_MAX)
         .listening(format!("127.0.0.1:{}", holder.port))
@@ -107,7 +107,7 @@ fn stop_timeout(process: ProcessExit, holder: &ServerLock) -> Result<(), RiftErr
     builder.fail()
 }
 
-fn election_unreleased(process: ProcessExit, pid: u32) -> Result<(), RiftError> {
+fn election_unreleased(process: &ProcessExit, pid: u32) -> Result<(), RiftError> {
     let mut builder = errors::cli::server_election_unreleased()
         .pid(pid)
         .waited(STOP_WAIT_MAX);
@@ -594,21 +594,52 @@ async fn stop_repository(root: &Path, attempt_count: u32) -> Result<ServerOutcom
         ServerPresence::Serving(lock) => *lock,
         ServerPresence::Starting => return Ok(ServerOutcome::Starting { pid: None }),
         ServerPresence::Stale(StaleReason::PortUnreachable { pid }) => {
-            await_repository_election_released(&state_directory, pid, attempt_count).await?;
+            let recorded = recorded_document(&state_directory);
+            let mut process = ProcessExit::open(pid);
+            if let Err(unreleased) =
+                await_repository_election_released(&state_directory, &process, pid, attempt_count)
+                    .await
+            {
+                let Some(recorded) = recorded.filter(|recorded| recorded.pid == pid) else {
+                    return Err(unreleased);
+                };
+                end_process(
+                    &state_directory,
+                    &recorded,
+                    current_executable().as_deref(),
+                    &mut process,
+                    unreleased,
+                )
+                .await?;
+            }
             return Ok(ServerOutcome::Stopped);
         }
         ServerPresence::Stale(_) | ServerPresence::Absent => {
             return Ok(ServerOutcome::NothingToStop);
         }
     };
-    let process = ProcessExit::open(lock.pid);
-    request_stop(&lock).await?;
-    await_repository_stopped(&state_directory, lock, process, attempt_count).await?;
+    let mut process = ProcessExit::open(lock.pid);
+    let stopped = match request_stop(&lock).await {
+        Ok(()) => await_repository_stopped(&lock, &mut process, attempt_count).await,
+        Err(StopUnanswered::NotOurServer(refusal)) => return Err(refusal),
+        Err(StopUnanswered::Unanswered(failure)) => Err(failure),
+    };
+    if let Err(unfinished) = stopped {
+        end_process(
+            &state_directory,
+            &lock,
+            current_executable().as_deref(),
+            &mut process,
+            unfinished,
+        )
+        .await?;
+    }
     Ok(ServerOutcome::Stopped)
 }
 
 async fn await_repository_election_released(
     state_directory: &Path,
+    process: &ProcessExit,
     pid: u32,
     attempt_count: u32,
 ) -> Result<(), RiftError> {
@@ -622,16 +653,12 @@ async fn await_repository_election_released(
         }
         tokio::time::sleep(PRESENCE_POLL_INTERVAL).await;
     }
-    errors::cli::server_election_unreleased()
-        .pid(pid)
-        .waited(STOP_WAIT_MAX)
-        .fail()
+    election_unreleased(process, pid)
 }
 
 async fn await_repository_stopped(
-    _state_directory: &Path,
-    holder: ServerLock,
-    mut process: ProcessExit,
+    holder: &ServerLock,
+    process: &mut ProcessExit,
     attempt_count: u32,
 ) -> Result<(), RiftError> {
     let deadline = tokio::time::Instant::now() + poll_window(attempt_count);
@@ -644,7 +671,7 @@ async fn await_repository_stopped(
         }
         tokio::time::sleep(PRESENCE_POLL_INTERVAL).await;
     }
-    stop_timeout(process, &holder)
+    stop_timeout(process, holder)
 }
 
 /// The probe's stale classification as one operator-facing phrase.
@@ -725,7 +752,8 @@ async fn start_detached(root: &Path, stop_attempt_count: u32) -> Result<ServerOu
         // A spawn under a held election only loses it.
         ServerPresence::Starting => true,
         ServerPresence::Stale(StaleReason::PortUnreachable { pid }) => {
-            await_election_released(root, pid, stop_attempt_count).await?;
+            await_election_released(root, &mut ProcessExit::open(pid), pid, stop_attempt_count)
+                .await?;
             false
         }
         ServerPresence::Stale(_) | ServerPresence::Absent => false,
@@ -938,10 +966,11 @@ fn leftover_unscrubbed(root: &Path, stale_bytes: Option<&[u8]>) -> bool {
 /// refusal when it keeps the election past that.
 async fn await_election_released(
     root: &Path,
+    process: &mut ProcessExit,
     pid: u32,
     attempt_count: u32,
 ) -> Result<(), RiftError> {
-    await_election_released_with_probe(root, pid, attempt_count, |root| {
+    await_election_released_with_probe(root, process, pid, attempt_count, |root| {
         std::future::ready(probe(root))
     })
     .await
@@ -949,6 +978,7 @@ async fn await_election_released(
 
 async fn await_election_released_with_probe<Observation>(
     root: &Path,
+    process: &mut ProcessExit,
     pid: u32,
     attempt_count: u32,
     mut observe: impl FnMut(&Path) -> Observation,
@@ -958,7 +988,6 @@ where
 {
     let started = tokio::time::Instant::now();
     let deadline = started + poll_window(attempt_count);
-    let mut process = ProcessExit::open(pid);
     for probe_index in 0..attempt_count {
         if process.exited() || !observe(root).await.election_held() {
             return Ok(());
@@ -1046,7 +1075,7 @@ impl ProcessExit {
         }
     }
 
-    fn refusal_detail(self) -> Option<String> {
+    fn refusal_detail(&self) -> Option<String> {
         match self {
             Self::Unknown(source)
             | Self::Waiting {
@@ -1578,15 +1607,34 @@ fn foreground_refused(root: &Path, error: RiftError) -> RiftError {
 /// reports a stop first waits for the original process to exit or release its
 /// election, so a reported stop means the process is leaving: the port closes where the stop begins and
 /// the election releases where it ends, so a server that stopped answering
-/// its port is one step of that wait, never its answer. `attempt_count`
+/// its port is one step of that wait, never its answer. A server that refuses the stop
+/// request or outlives the wait is ended through its process ([`end_process`]), so a
+/// connected client or a stuck server cannot fail the stop. `attempt_count`
 /// bounds the wait; the commands pass [`STOP_POLL_ATTEMPT_COUNT`], which
 /// derives from [`STOP_WAIT_MAX`] over the poll interval.
 async fn stop(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftError> {
+    let state_directory = root.join(rift_core::constants::RIFT_STATE_DIRECTORY);
     let lock = match probe(root) {
         ServerPresence::Serving(lock) => *lock,
         ServerPresence::Starting => return Ok(ServerOutcome::Starting { pid: None }),
         ServerPresence::Stale(StaleReason::PortUnreachable { pid }) => {
-            await_election_released(root, pid, attempt_count).await?;
+            let recorded = recorded_document(&state_directory);
+            let mut process = ProcessExit::open(pid);
+            if let Err(unreleased) =
+                await_election_released(root, &mut process, pid, attempt_count).await
+            {
+                let Some(recorded) = recorded.filter(|recorded| recorded.pid == pid) else {
+                    return Err(unreleased);
+                };
+                end_process(
+                    &state_directory,
+                    &recorded,
+                    current_executable().as_deref(),
+                    &mut process,
+                    unreleased,
+                )
+                .await?;
+            }
             return Ok(ServerOutcome::Stopped);
         }
         ServerPresence::Stale(_) => {
@@ -1595,10 +1643,202 @@ async fn stop(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftErro
         }
         ServerPresence::Absent => return Ok(ServerOutcome::NothingToStop),
     };
-    let process = ProcessExit::open(lock.pid);
-    request_stop(&lock).await?;
-    await_stopped(root, lock, process, attempt_count).await?;
+    let mut process = ProcessExit::open(lock.pid);
+    let stopped = match request_stop(&lock).await {
+        Ok(()) => await_stopped(root, &lock, &mut process, attempt_count).await,
+        Err(StopUnanswered::NotOurServer(refusal)) => return Err(refusal),
+        Err(StopUnanswered::Unanswered(failure)) => Err(failure),
+    };
+    if let Err(unfinished) = stopped {
+        end_process(
+            &state_directory,
+            &lock,
+            current_executable().as_deref(),
+            &mut process,
+            unfinished,
+        )
+        .await?;
+    }
     Ok(ServerOutcome::Stopped)
+}
+
+/// How long [`end_process`] waits for the process after each signal: the server's own stop,
+/// which a terminate signal runs, ends inside [`SERVER_STOP_DEADLINE`].
+const PROCESS_END_WAIT: Duration = SERVER_STOP_DEADLINE.saturating_add(Duration::from_secs(1));
+
+/// Ends the process `process` watches when its server did not answer the stop request,
+/// outlived the wait for it, or kept the election past it.
+///
+/// The process is signalled only while every check names it as the server `recorded`
+/// describes. A handle that could not bind the process ends the escalation at once. Before
+/// the first signal the election in `state_directory` must still be held, its document must
+/// still name the recorded pid, port and token, and the process must have started no later
+/// than that document was written, to the whole second: a server publishes its document
+/// after it starts, so a reused process id fails the check. Before each signal the handle
+/// opened before the stop must not have seen the process exit, and its start time must
+/// still pass the same check; the handle, not the document, carries the identity once the
+/// first signal let the server retire its document. The process exit releases the election.
+///
+/// On unix a terminate signal runs the server's own stop, and a kill follows when the
+/// process is still there after [`PROCESS_END_WAIT`]. On Windows a detached server has no
+/// console to receive a polite stop, so the stop request was the polite step and
+/// `taskkill /F` ends the process at once.
+///
+/// # Errors
+///
+/// Returns `unfinished` when a check fails or the process outlives every signal.
+async fn end_process(
+    state_directory: &Path,
+    recorded: &ServerLock,
+    executable: Option<&std::ffi::OsStr>,
+    process: &mut ProcessExit,
+    unfinished: RiftError,
+) -> Result<(), RiftError> {
+    if matches!(process, ProcessExit::Unknown(_)) {
+        return Err(unfinished);
+    }
+    let Some(written) = still_recorded(state_directory, recorded) else {
+        return Err(unfinished);
+    };
+    rift_tracing::warn!(
+        component = "cli",
+        operation = "server.stop",
+        pid = recorded.pid,
+        error = %unfinished,
+        "the server did not leave on its stop request; ending its process"
+    );
+    for force in END_STEPS {
+        if process.exited() {
+            return Ok(());
+        }
+        if !is_our_server(recorded.pid, written, executable) {
+            return Err(unfinished);
+        }
+        send_end_signal(recorded.pid, force);
+        let deadline = tokio::time::Instant::now() + PROCESS_END_WAIT;
+        while tokio::time::Instant::now() < deadline {
+            if process.exited() {
+                return Ok(());
+            }
+            tokio::time::sleep(PRESENCE_POLL_INTERVAL).await;
+        }
+    }
+    Err(unfinished)
+}
+
+/// The lock document in `state_directory`, when it reads and parses.
+fn recorded_document(state_directory: &Path) -> Option<ServerLock> {
+    let path = state_directory.join(SERVER_LOCK_FILE_NAME);
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// The second the document in `state_directory` was written, when the election there is
+/// still held and the document still names the pid, port and token of `recorded`.
+fn still_recorded(state_directory: &Path, recorded: &ServerLock) -> Option<u64> {
+    if !rift_mcp::probe_state_directory(state_directory).election_held() {
+        return None;
+    }
+    let path = state_directory.join(SERVER_LOCK_FILE_NAME);
+    let written = std::fs::metadata(&path)
+        .and_then(|metadata| metadata.modified())
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let current = recorded_document(state_directory)?;
+    (current.pid == recorded.pid
+        && current.port == recorded.port
+        && current.token == recorded.token)
+        .then_some(written)
+}
+
+/// The file name of this process's executable, the name a server this CLI started runs as.
+fn current_executable() -> Option<std::ffi::OsString> {
+    std::env::current_exe()
+        .ok()?
+        .file_name()
+        .map(std::ffi::OsStr::to_owned)
+}
+
+/// Whether the process `pid` names is a server this user started from this executable:
+/// it started no later than `written`, in whole seconds since the epoch, its executable's
+/// file name is `executable` (ignoring ASCII case on Windows), and it runs as the user
+/// this process runs as. Any value that cannot be read fails the check.
+fn is_our_server(pid: u32, written: u64, executable: Option<&std::ffi::OsStr>) -> bool {
+    let Some(executable) = executable else {
+        return false;
+    };
+    let Ok(ours) = sysinfo::get_current_pid() else {
+        return false;
+    };
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid, ours]),
+        false,
+        sysinfo::ProcessRefreshKind::nothing()
+            .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
+            .with_user(sysinfo::UpdateKind::OnlyIfNotSet),
+    );
+    let (Some(process), Some(this)) = (system.process(pid), system.process(ours)) else {
+        return false;
+    };
+    let same_user = matches!(
+        (process.user_id(), this.user_id()),
+        (Some(theirs), Some(mine)) if theirs == mine
+    );
+    let same_executable = process
+        .exe()
+        .and_then(Path::file_name)
+        .is_some_and(|name| executable_names_match(name, executable));
+    process.start_time() <= written && same_user && same_executable
+}
+
+/// Whether two executable file names name the same program: ASCII case is ignored on
+/// Windows, whose file names are case-insensitive, and kept elsewhere.
+fn executable_names_match(name: &std::ffi::OsStr, expected: &std::ffi::OsStr) -> bool {
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(expected)
+    } else {
+        name == expected
+    }
+}
+
+/// The steps [`end_process`] takes in order, `true` forcing: terminate, then kill.
+#[cfg(unix)]
+const END_STEPS: [bool; 2] = [false, true];
+
+/// The one step [`end_process`] takes on Windows: `taskkill /F`.
+#[cfg(windows)]
+const END_STEPS: [bool; 1] = [true];
+
+/// Sends `pid` a terminate signal, or a kill when `force`. A failed send is left to the
+/// wait that follows it.
+#[cfg(unix)]
+fn send_end_signal(pid: u32, force: bool) {
+    use nix::sys::signal::{Signal, kill};
+    let signal = if force {
+        Signal::SIGKILL
+    } else {
+        Signal::SIGTERM
+    };
+    if let Ok(pid) = i32::try_from(pid) {
+        let _ = kill(nix::unistd::Pid::from_raw(pid), signal);
+    }
+}
+
+/// Ends `pid` through `taskkill /F`, run on the blocking pool so no runtime worker waits on
+/// it; Windows has only the forced step. The wait that follows observes the outcome.
+#[cfg(windows)]
+fn send_end_signal(pid: u32, _force: bool) {
+    drop(tokio::task::spawn_blocking(move || {
+        std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    }));
 }
 
 /// Delivers the authorized stop request, bounded by
@@ -1608,24 +1848,53 @@ async fn stop(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftErro
 /// and a refused connect, nothing listening on the recorded port because
 /// serving has already ended. Neither says the process is gone, so the
 /// caller waits for the election either way.
-async fn request_stop(lock: &ServerLock) -> Result<(), RiftError> {
+async fn request_stop(lock: &ServerLock) -> Result<(), StopUnanswered> {
     rift_mcp::request_stop(lock)
         .await
         .map_err(|failure| match failure {
-            StopRequestFailure::Failed(source) => errors::cli::server_stop_request_failed()
-                .operation("stop request")
-                .source(source)
-                .error(),
+            StopRequestFailure::Failed(source) => StopUnanswered::Unanswered(
+                errors::cli::server_stop_request_failed()
+                    .operation("stop request")
+                    .source(source)
+                    .error(),
+            ),
             StopRequestFailure::Refused(status) => {
                 let detail = (status == reqwest::StatusCode::UNAUTHORIZED).then_some(
                     "the recorded bearer token was refused; the lock document may be stale",
                 );
-                errors::cli::server_stop_refused()
+                let refusal = errors::cli::server_stop_refused()
                     .status(status.as_u16())
                     .maybe_detail(detail)
-                    .error()
+                    .error();
+                if matches!(
+                    status,
+                    reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                ) {
+                    StopUnanswered::NotOurServer(refusal)
+                } else {
+                    StopUnanswered::Unanswered(refusal)
+                }
             }
         })
+}
+
+/// Why a stop request did not reach the recorded server.
+#[derive(Debug)]
+enum StopUnanswered {
+    /// The recorded port refused the recorded token: whatever listens there is not the
+    /// server the document describes, or the document is stale, so nothing is ended.
+    NotOurServer(RiftError),
+    /// No answer, or an answer other than acceptance or an authorization refusal: the
+    /// recorded server may be stuck, and the stop ends its process.
+    Unanswered(RiftError),
+}
+
+impl From<StopUnanswered> for RiftError {
+    fn from(failure: StopUnanswered) -> Self {
+        match failure {
+            StopUnanswered::NotOurServer(error) | StopUnanswered::Unanswered(error) => error,
+        }
+    }
 }
 
 /// Polls until the stopped server exits or releases the election, bounded by
@@ -1638,8 +1907,8 @@ async fn request_stop(lock: &ServerLock) -> Result<(), RiftError> {
 /// handle also proves completion when a replacement takes the election between probes.
 async fn await_stopped(
     root: &Path,
-    holder: ServerLock,
-    process: ProcessExit,
+    holder: &ServerLock,
+    process: &mut ProcessExit,
     attempt_count: u32,
 ) -> Result<(), RiftError> {
     await_stopped_with_probe(root, holder, process, attempt_count, |root| {
@@ -1650,8 +1919,8 @@ async fn await_stopped(
 
 async fn await_stopped_with_probe<Observation>(
     root: &Path,
-    holder: ServerLock,
-    mut process: ProcessExit,
+    holder: &ServerLock,
+    process: &mut ProcessExit,
     attempt_count: u32,
     mut observe: impl FnMut(&Path) -> Observation,
 ) -> Result<(), RiftError>
@@ -1683,7 +1952,7 @@ where
         }
         tokio::time::sleep(PRESENCE_POLL_INTERVAL).await;
     }
-    stop_timeout(process, &holder)
+    stop_timeout(process, holder)
 }
 
 /// Removes a stale lock document, best effort.
@@ -1981,15 +2250,16 @@ mod tests {
 
     use super::{
         AuthMode, ChildWatch, LogLevel, LogQuery, LogsBound, LogsMode, LogsWindow,
-        PRESENCE_POLL_INTERVAL, ProcessExit, RunningLogDrain, SERVER_DATABASE_STOP_RESERVE,
-        SERVER_EXPORT_STOP_RESERVE, SERVER_LOG_FLUSH_RESERVE, SERVER_STOP_DEADLINE,
-        START_POLL_ATTEMPT_COUNT, START_WAIT_MAX, STOP_POLL_ATTEMPT_COUNT, STOP_WAIT_MAX,
-        ServerOutcome, StaleReason, StartMode, StartSpawns, StartedServer, TailCount, TokenCheck,
-        await_election_released, await_election_released_with_probe, await_serving,
-        await_serving_with_probe, await_stopped, await_stopped_with_probe, discard_stale_document,
-        foreground_refused, later_stages_reserve, log_flush_end_reserve, logs_mode, logs_query,
-        print_logs, request_stop, restricted_query, start_detached, start_mode, status, stop,
-        stop_log_drain, token_check,
+        PRESENCE_POLL_INTERVAL, PROCESS_END_WAIT, ProcessExit, RunningLogDrain,
+        SERVER_DATABASE_STOP_RESERVE, SERVER_EXPORT_STOP_RESERVE, SERVER_LOG_FLUSH_RESERVE,
+        SERVER_STOP_DEADLINE, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX, STOP_POLL_ATTEMPT_COUNT,
+        STOP_WAIT_MAX, ServerOutcome, StaleReason, StartMode, StartSpawns, StartedServer,
+        TailCount, TokenCheck, await_election_released, await_election_released_with_probe,
+        await_serving, await_serving_with_probe, await_stopped, await_stopped_with_probe,
+        current_executable, discard_stale_document, end_process, foreground_refused,
+        later_stages_reserve, log_flush_end_reserve, logs_mode, logs_query, print_logs,
+        request_stop, restricted_query, start_detached, start_mode, status, stop, stop_log_drain,
+        token_check,
     };
     use rift_error::errors;
     use rift_mcp::{START_SPAWN_COUNT_MAX, StartExit};
@@ -3111,8 +3381,8 @@ mod tests {
             ..holder()
         };
         guard.publish(&document)?;
-        let process = ProcessExit::open(document.pid);
-        let error = await_stopped(directory.path(), document, process, 1)
+        let mut process = ProcessExit::open(document.pid);
+        let error = await_stopped(directory.path(), &document, &mut process, 1)
             .await
             .expect_err("a holder that keeps the election must time the wait out");
         assert!(
@@ -3159,7 +3429,7 @@ mod tests {
                 pid: child.id().expect("child must still have a process id"),
                 ..holder()
             };
-            let process = ProcessExit::open(original.pid);
+            let mut process = ProcessExit::open(original.pid);
             assert!(
                 matches!(process, ProcessExit::Waiting { .. }),
                 "{process:?}"
@@ -3188,7 +3458,7 @@ mod tests {
             drop(child.stdin.take());
             // No Child::wait or try_wait occurs before this returns. The process handle
             // must observe exit even while the original child remains unreaped on Unix.
-            await_stopped(directory.path(), original, process, 20).await?;
+            await_stopped(directory.path(), &original, &mut process, 20).await?;
             assert!(rift_mcp::probe(directory.path()).election_held());
             assert!(child.wait().await?.success());
             drop((replacement, listener));
@@ -3211,8 +3481,8 @@ mod tests {
             }
             let error = await_stopped(
                 directory.path(),
-                original.clone(),
-                ProcessExit::open(original.pid),
+                &original,
+                &mut ProcessExit::open(original.pid),
                 1,
             )
             .await
@@ -3239,7 +3509,7 @@ mod tests {
             process.exited(),
             "already-exited process must be observed: {process:?}"
         );
-        await_election_released(directory.path(), pid, 1).await?;
+        await_election_released(directory.path(), &mut ProcessExit::open(pid), pid, 1).await?;
         assert!(rift_mcp::probe(directory.path()).election_held());
         Ok(())
     }
@@ -3253,9 +3523,9 @@ mod tests {
             std::io::ErrorKind::Interrupted,
             std::io::ErrorKind::Other,
         ] {
-            let process =
+            let mut process =
                 ProcessExit::observed(Err(std::io::Error::new(kind, "process observation failed")));
-            let error = await_stopped(directory.path(), holder(), process, 1)
+            let error = await_stopped(directory.path(), &holder(), &mut process, 1)
                 .await
                 .expect_err("observation failure must not prove process exit");
             assert_eq!(error.slug(), errors::cli::server_stop_timed_out::SLUG);
@@ -3299,7 +3569,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let guard = rift_mcp::claim(directory.path())?;
         let pid = std::process::id();
-        let error = await_election_released(directory.path(), pid, 1)
+        let error = await_election_released(directory.path(), &mut ProcessExit::open(pid), pid, 1)
             .await
             .expect_err("a held election must time the wait out");
         assert!(
@@ -3310,7 +3580,7 @@ mod tests {
             "{error:?}"
         );
         drop(guard);
-        await_election_released(directory.path(), pid, 1).await?;
+        await_election_released(directory.path(), &mut ProcessExit::open(pid), pid, 1).await?;
         Ok(())
     }
 
@@ -3322,14 +3592,14 @@ mod tests {
             .install()?;
         let directory = tempfile::tempdir()?;
         let pid = std::process::id();
-        let process = ProcessExit::open(pid);
+        let mut process = ProcessExit::open(pid);
         let probe_times = std::cell::RefCell::new(Vec::new());
         let started = tokio::time::Instant::now();
         let wall_started = std::time::Instant::now();
         let result = await_stopped_with_probe(
             directory.path(),
-            holder(),
-            process,
+            &holder(),
+            &mut process,
             SLOW_PROBE_ATTEMPT_COUNT,
             |_| slow_port_probe(pid, &probe_times, started, wall_started),
         )
@@ -3366,6 +3636,7 @@ mod tests {
         let wall_started = std::time::Instant::now();
         let result = await_election_released_with_probe(
             directory.path(),
+            &mut ProcessExit::open(pid),
             pid,
             SLOW_PROBE_ATTEMPT_COUNT,
             |_| slow_port_probe(pid, &probe_times, started, wall_started),
@@ -3605,31 +3876,22 @@ mod tests {
         assert_eq!(passed.slug(), errors::mcp::election_storage_failed::SLUG);
     }
 
-    /// A holder whose port refuses is shutting down, and the election it still holds
-    /// is what the stop waits on: a port that no longer answers is one step of that
-    /// wait, never the answer.
+    /// A holder whose port refuses and whose election outlives the wait is ended through
+    /// its process: the stop reports success, and the holder exit releases the election.
     #[tokio::test]
-    async fn stop_refuses_while_a_dead_port_holder_keeps_the_election() -> TestResult {
+    async fn stop_ends_a_dead_port_holder_that_keeps_the_election() -> TestResult {
         let directory = tempfile::tempdir()?;
         let guard = rift_mcp::claim(directory.path())?;
+        let mut recorded = stopped_process_child()?;
         let holder = ServerLock {
-            pid: std::process::id(),
+            pid: recorded.id().ok_or("the child has a process id")?,
             ..holder_on(dead_port()?)
         };
         guard.publish(&holder)?;
-        let error = stop(directory.path(), 1)
-            .await
-            .expect_err("a held election must refuse the stop");
+        assert_eq!(stop(directory.path(), 1).await?, ServerOutcome::Stopped);
         assert!(
-            error.slug() == errors::cli::server_election_unreleased::SLUG
-                && error
-                    .context()
-                    .any(|(key, value)| key == "pid" && value == holder.pid.to_string()),
-            "the refusal must name the holder that kept the election: {error:?}"
-        );
-        assert!(
-            rift_mcp::document_path(directory.path()).exists(),
-            "the stop leaves the document to its holder"
+            recorded.try_wait()?.is_some(),
+            "the recorded process was ended"
         );
         Ok(())
     }
@@ -3638,7 +3900,9 @@ mod tests {
     /// serving has already ended and only the election is left to wait on.
     #[tokio::test]
     async fn stop_request_treats_a_refused_connect_as_delivered() -> TestResult {
-        request_stop(&holder_on(dead_port()?)).await?;
+        request_stop(&holder_on(dead_port()?))
+            .await
+            .map_err(rift_error::RiftError::from)?;
         Ok(())
     }
 
@@ -3664,8 +3928,10 @@ mod tests {
         Ok(())
     }
 
+    /// A server that refuses its stop request is ended through its process, on every
+    /// platform: the stop ends the recorded process and reports success.
     #[tokio::test]
-    async fn stop_reports_a_refusing_server() -> TestResult {
+    async fn stop_ends_a_server_that_refuses_its_stop_request() -> TestResult {
         let directory = tempfile::tempdir()?;
         let guard = rift_mcp::claim(directory.path())?;
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -3675,17 +3941,147 @@ mod tests {
             axum::routing::post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
         );
         let serving = tokio::spawn(axum::serve(listener, refuser).into_future());
-        guard.publish(&holder_on(port))?;
+        let mut recorded = stopped_process_child()?;
+        guard.publish(&ServerLock {
+            pid: recorded.id().ok_or("the child has a process id")?,
+            ..holder_on(port)
+        })?;
+        let outcome = stop(directory.path(), STOP_POLL_ATTEMPT_COUNT).await;
+        serving.abort();
+        assert_eq!(outcome?, ServerOutcome::Stopped);
+        assert!(
+            recorded.try_wait()?.is_some(),
+            "the recorded process was ended"
+        );
+        Ok(())
+    }
+
+    /// A refuser answering `401` holds a token the record does not: the stop returns the
+    /// refusal and ends nothing.
+    #[tokio::test]
+    async fn stop_refused_for_its_token_ends_nothing() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let guard = rift_mcp::claim(directory.path())?;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let refuser = axum::Router::new().route(
+            "/api/stop",
+            axum::routing::post(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+        );
+        let serving = tokio::spawn(axum::serve(listener, refuser).into_future());
+        let mut recorded = stopped_process_child()?;
+        guard.publish(&ServerLock {
+            pid: recorded.id().ok_or("the child has a process id")?,
+            ..holder_on(port)
+        })?;
         let error = stop(directory.path(), STOP_POLL_ATTEMPT_COUNT)
             .await
-            .expect_err("a refusing server must fail the stop");
+            .expect_err("an authorization refusal fails the stop");
         serving.abort();
+        assert_eq!(error.slug(), errors::cli::server_stop_refused::SLUG);
         assert!(
-            error.slug() == errors::cli::server_stop_refused::SLUG
-                && error
-                    .context()
-                    .any(|(key, value)| key == "status" && value == "500"),
-            "the refusal must carry the answered status: {error:?}"
+            recorded.try_wait()?.is_none(),
+            "the recorded process is left running"
+        );
+        Ok(())
+    }
+
+    /// A handle that could not bind the process ends the escalation at once, with the
+    /// error that started it.
+    #[tokio::test]
+    async fn an_unobservable_process_is_not_signalled() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let mut process = ProcessExit::observed(Err(std::io::Error::other("not observable")));
+        let unfinished = errors::cli::server_stop_refused().status(500_u16).error();
+        let started = std::time::Instant::now();
+        let error = end_process(
+            directory.path(),
+            &holder(),
+            current_executable().as_deref(),
+            &mut process,
+            unfinished,
+        )
+        .await
+        .expect_err("an unobservable process is not ended");
+        assert_eq!(error.slug(), errors::cli::server_stop_refused::SLUG);
+        assert!(started.elapsed() < PROCESS_END_WAIT, "no signal wait ran");
+        Ok(())
+    }
+
+    /// A recorded pid whose process started after the document was written is another
+    /// process that reused the id: it is not signalled.
+    #[tokio::test]
+    async fn a_process_started_after_its_document_is_not_signalled() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let guard = rift_mcp::claim(directory.path())?;
+        let mut recorded = stopped_process_child()?;
+        let lock = ServerLock {
+            pid: recorded.id().ok_or("the child has a process id")?,
+            ..holder()
+        };
+        guard.publish(&lock)?;
+        let written = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(rift_mcp::document_path(directory.path()))?
+            .set_modified(written)?;
+        let mut process = ProcessExit::open(lock.pid);
+        let unfinished = errors::cli::server_stop_refused().status(500_u16).error();
+        let state_directory = directory
+            .path()
+            .join(rift_core::constants::RIFT_STATE_DIRECTORY);
+        let error = end_process(
+            &state_directory,
+            &lock,
+            current_executable().as_deref(),
+            &mut process,
+            unfinished,
+        )
+        .await
+        .expect_err("a process younger than its document is not ended");
+        assert_eq!(error.slug(), errors::cli::server_stop_refused::SLUG);
+        assert!(
+            recorded.try_wait()?.is_none(),
+            "the recorded process is left running"
+        );
+        Ok(())
+    }
+
+    /// A recorded pid whose process runs another executable than this one is not a server
+    /// this CLI started: it is not signalled, though its document is fresh.
+    #[tokio::test]
+    async fn a_process_of_another_executable_is_not_signalled() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let guard = rift_mcp::claim(directory.path())?;
+        let mut recorded = tokio::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let lock = ServerLock {
+            pid: recorded.id().ok_or("the child has a process id")?,
+            ..holder()
+        };
+        guard.publish(&lock)?;
+        let mut process = ProcessExit::open(lock.pid);
+        let unfinished = errors::cli::server_stop_refused().status(500_u16).error();
+        let state_directory = directory
+            .path()
+            .join(rift_core::constants::RIFT_STATE_DIRECTORY);
+        let error = end_process(
+            &state_directory,
+            &lock,
+            current_executable().as_deref(),
+            &mut process,
+            unfinished,
+        )
+        .await
+        .expect_err("a process of another executable is not ended");
+        assert_eq!(error.slug(), errors::cli::server_stop_refused::SLUG);
+        assert!(
+            recorded.try_wait()?.is_none(),
+            "the recorded process is left running"
         );
         Ok(())
     }

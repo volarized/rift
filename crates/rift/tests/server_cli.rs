@@ -1213,6 +1213,100 @@ fn foreground_start_serves_until_stopped_and_exits_cleanly() -> TestResult {
     Ok(())
 }
 
+/// Connects a client to `port` that holds its request open: a request line and headers
+/// whose end never arrives, as an MCP client in the middle of a request holds its
+/// connection.
+fn connected_client(port: u16) -> TestResult<TcpStream> {
+    let mut client = TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        CONNECT_TIMEOUT,
+    )?;
+    client.write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n")?;
+    Ok(client)
+}
+
+/// Requires the server to have ended `client`'s connection: a read finds the end of the
+/// stream or a reset, not a connection still waiting for the rest of its request.
+fn require_connection_ended(mut client: TcpStream) -> TestResult {
+    client.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    let mut answer = Vec::new();
+    match client.read_to_end(&mut answer) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err("the stopped server left the client's connection open".into())
+        }
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
+/// A stop does not wait on connected clients: with a client holding a request open, the
+/// stop command succeeds, the server exits cleanly inside the stop bound, and the client's
+/// connection ends.
+#[test]
+fn stop_with_a_connected_client_ends_its_connection_and_exits_cleanly() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+
+    let (mut child, serving, stderr) = start_foreground_server(root)?;
+    let client = connected_client(serving.port)?;
+    stop_foreground_server(root, &mut child, &stderr)?;
+    require_connection_ended(client)?;
+    assert!(
+        !document_path(root).exists(),
+        "the stop retires server.json; server.json: {}",
+        document_text(root)
+    );
+    failure_window.passed();
+    Ok(())
+}
+
+/// A restart with a connected client stops the server without a failed stage, starts a
+/// new one that answers, and ends the client's connection to the old one.
+#[test]
+fn restart_with_a_connected_client_starts_a_server_that_answers() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+
+    let started = rift(root, &["server", "start"])?;
+    require_success(&started, "start")?;
+    let first = serving_document(root).ok_or("probe must report the started server")?;
+    let client = connected_client(first.port)?;
+
+    let restarted = rift(root, &["server", "restart"])?;
+    require_success(&restarted, "restart with a connected client")?;
+    let stdout = stdout_of(&restarted);
+    assert!(
+        stdout.contains("rift server stopped") && stdout.contains("rift server listening on"),
+        "{stdout:?}"
+    );
+    require_connection_ended(client)?;
+    let second = serving_document(root).ok_or("probe must report the restarted server")?;
+    assert_ne!(
+        second.pid, first.pid,
+        "a new process serves after the restart"
+    );
+    search_request(second.port, &second.token, "beacon")?;
+
+    let records = stored_records(root)?;
+    let failed_stage = records
+        .lines()
+        .find(|line| line.contains("stop stage ended") && line.contains("outcome=error"));
+    assert!(
+        failed_stage.is_none(),
+        "the stop of the first server failed no stage: {failed_stage:?}"
+    );
+    failure_window.passed();
+    Ok(())
+}
+
 /// A foreground server that has printed its listening line, with the stdout it prints on.
 ///
 /// The reader stays open until the process leaves: the server prints its outcome line as
@@ -1543,7 +1637,6 @@ fn fixture_rustup(tools: &Path, body: &str) -> TestResult<String> {
 }
 
 /// The stored records `rift server logs` prints for the workspace, once the server left.
-#[cfg(unix)]
 fn stored_records(root: &Path) -> TestResult<String> {
     let printed = rift(root, &["server", "logs"])?;
     require_success(&printed, "read the stored records")?;
