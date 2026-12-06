@@ -790,11 +790,13 @@ impl PythonRules {
         let clause = self.target_statement(visited, self.kinds.loop_kinds[1], false)?;
         let scope = clause.parent()?.syntax_element();
         if !matches!(
-            scope.kind(),
-            "list_comprehension"
-                | "set_comprehension"
-                | "dictionary_comprehension"
-                | "generator_expression"
+            PythonNodeKind::from_kind(scope.kind()),
+            Some(
+                PythonNodeKind::ListComprehension
+                    | PythonNodeKind::SetComprehension
+                    | PythonNodeKind::DictionaryComprehension
+                    | PythonNodeKind::GeneratorExpression
+            )
         ) || scope.has_error()
         {
             return None;

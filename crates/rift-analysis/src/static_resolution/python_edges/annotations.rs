@@ -3,7 +3,7 @@
 use rift_core::ReferenceRole;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::SymbolKind;
-use rift_syntax::{ByteRange, SyntaxSymbol};
+use rift_syntax::{ByteRange, PythonKeyword, PythonNodeKind, SyntaxSymbol};
 
 use super::super::{File, Index, StaticResolution, Target, Work};
 use super::{Value, edge_python_binding};
@@ -20,7 +20,7 @@ impl<'source> Index<'source> {
         let mut alternatives = text
             .split('|')
             .map(str::trim)
-            .filter(|name| *name != "None");
+            .filter(|name| PythonKeyword::parse(name) != Some(PythonKeyword::None));
         let name = alternatives.next()?;
         if alternatives.next().is_some() {
             return None;
@@ -68,12 +68,16 @@ impl<'source> Index<'source> {
             return false;
         };
         if generic {
-            return ["Callable", "Union"]
+            return [PythonKeyword::Callable, PythonKeyword::Union]
                 .iter()
-                .any(|name| self.python_typing_name(file, head, name, work));
+                .any(|name| self.python_typing_name(file, head, *name, work));
         }
-        self.python_typing_name(file, head, "Any", work)
-            || self.python_library_name(file, head, work).as_deref() == Some("types.ModuleType")
+        self.python_typing_name(file, head, PythonKeyword::TypingAny, work)
+            || self
+                .python_library_name(file, head, work)
+                .as_deref()
+                .and_then(PythonKeyword::parse)
+                == Some(PythonKeyword::TypesModuleType)
             || self
                 .python_type(file, head, work)
                 .is_some_and(|target| target.symbol.kinds.contains(&SymbolKind::Type))
@@ -113,12 +117,15 @@ impl<'source> Index<'source> {
         let open = text.find('[')?;
         let inner = text.strip_suffix(']')?.get(open + 1..)?;
         let head = slice_range(annotation, written, text.get(..open)?.trim())?;
-        let member = if self.python_typing_name(file, head, "Optional", work) {
+        let member = if self.python_typing_name(file, head, PythonKeyword::Optional, work) {
             inner
-        } else if self.python_typing_name(file, head, "Union", work) {
+        } else if self.python_typing_name(file, head, PythonKeyword::Union, work) {
             let mut members = top_level_parts(inner, ',', work)?
                 .into_iter()
-                .filter(|member| member.trim_matches(['\'', '"']) != "None");
+                .filter(|member| {
+                    PythonKeyword::parse(member.trim_matches(['\'', '"']))
+                        != Some(PythonKeyword::None)
+                });
             let member = members.next()?;
             if members.next().is_some() {
                 return None;
@@ -177,36 +184,51 @@ impl<'source> Index<'source> {
             return false;
         };
         if matches!(
-            name,
-            "dict" | "frozenset" | "list" | "set" | "tuple" | "type"
+            PythonKeyword::parse(name),
+            Some(
+                PythonKeyword::Dict
+                    | PythonKeyword::Frozenset
+                    | PythonKeyword::List
+                    | PythonKeyword::Set
+                    | PythonKeyword::Tuple
+                    | PythonKeyword::Type
+            )
         ) {
             return self.external_type(file, range, work)
                 .and_then(|target| SymbolFqdn::parse(target.as_str()).ok())
                 .is_some_and(|identity| {
                     matches!(identity.namespace(), SymbolNamespace::Runtime { runtime } if runtime == "cpython")
-                        && identity.qualified_path().iter().map(String::as_str).eq(["builtins", name])
+                        && identity.qualified_path().iter().map(String::as_str).eq([PythonKeyword::Builtins.as_str(), name])
                 });
         }
         self.python_library_name(file, range, work)
             .is_some_and(|qualified| {
                 qualified.rsplit_once('.').is_some_and(|(module, name)| {
-                    matches!(module, "typing" | "typing_extensions" | "collections.abc")
-                        && matches!(
-                            name,
-                            "Dict"
-                                | "FrozenSet"
-                                | "Iterable"
-                                | "Iterator"
-                                | "List"
-                                | "Mapping"
-                                | "MutableMapping"
-                                | "Optional"
-                                | "Sequence"
-                                | "Set"
-                                | "Tuple"
-                                | "Type"
-                                | "Union"
+                    matches!(
+                        PythonKeyword::parse(module),
+                        Some(
+                            PythonKeyword::Typing
+                                | PythonKeyword::TypingExtensions
+                                | PythonKeyword::CollectionsAbc
                         )
+                    ) && matches!(
+                        PythonKeyword::parse(name),
+                        Some(
+                            PythonKeyword::TypingDict
+                                | PythonKeyword::FrozenSet
+                                | PythonKeyword::Iterable
+                                | PythonKeyword::Iterator
+                                | PythonKeyword::TypingList
+                                | PythonKeyword::Mapping
+                                | PythonKeyword::MutableMapping
+                                | PythonKeyword::Optional
+                                | PythonKeyword::Sequence
+                                | PythonKeyword::TypingSet
+                                | PythonKeyword::TypingTuple
+                                | PythonKeyword::TypingType
+                                | PythonKeyword::Union
+                        )
+                    )
                 })
             })
     }
@@ -220,7 +242,12 @@ fn assignment_type_path(
 ) -> Option<(ByteRange, bool)> {
     let name = symbol.name_range?;
     let assignment = symbol.item_range;
-    if symbol.syntax_element_kind != Some("assignment") || name.start != assignment.start {
+    if symbol
+        .syntax_element_kind
+        .and_then(PythonNodeKind::from_kind)
+        != Some(PythonNodeKind::Assignment)
+        || name.start != assignment.start
+    {
         return None;
     }
     let text = file.text(assignment)?;
@@ -326,7 +353,10 @@ fn quoted_type_names<'text>(
             }
             names.push(head);
             pending.extend(args.into_iter().rev());
-        } else if !matches!(part, "None" | "...") {
+        } else if !matches!(
+            PythonKeyword::parse(part),
+            Some(PythonKeyword::None | PythonKeyword::Ellipsis)
+        ) {
             if !quoted_type_path(part) {
                 return None;
             }

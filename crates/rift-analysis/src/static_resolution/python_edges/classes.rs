@@ -8,115 +8,117 @@ use rift_protocol::read::SymbolKind;
 use super::super::{Binding, File, FileWork, Index, Target, Work};
 use super::star_imports::StarName;
 use super::{Value, edge_python_binding};
-use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind, SyntaxSymbol};
+use rift_syntax::{ByteRange, PythonKeyword, StaticBinding, StaticBindingKind, SyntaxSymbol};
 
 /// Classes the Python `builtins` module provides, which a module may name without binding.
-const BUILTIN_CLASSES: [&str; 96] = [
-    "ArithmeticError",
-    "AssertionError",
-    "AttributeError",
-    "BaseException",
-    "BaseExceptionGroup",
-    "BlockingIOError",
-    "BrokenPipeError",
-    "BufferError",
-    "BytesWarning",
-    "ChildProcessError",
-    "ConnectionAbortedError",
-    "ConnectionError",
-    "ConnectionRefusedError",
-    "ConnectionResetError",
-    "DeprecationWarning",
-    "EOFError",
-    "EncodingWarning",
-    "EnvironmentError",
-    "Exception",
-    "ExceptionGroup",
-    "FileExistsError",
-    "FileNotFoundError",
-    "FloatingPointError",
-    "FutureWarning",
-    "GeneratorExit",
-    "IOError",
-    "ImportError",
-    "ImportWarning",
-    "IndentationError",
-    "IndexError",
-    "InterruptedError",
-    "IsADirectoryError",
-    "KeyError",
-    "KeyboardInterrupt",
-    "LookupError",
-    "MemoryError",
-    "ModuleNotFoundError",
-    "NameError",
-    "NotADirectoryError",
-    "NotImplementedError",
-    "OSError",
-    "OverflowError",
-    "PendingDeprecationWarning",
-    "PermissionError",
-    "ProcessLookupError",
-    "PythonFinalizationError",
-    "RecursionError",
-    "ReferenceError",
-    "ResourceWarning",
-    "RuntimeError",
-    "RuntimeWarning",
-    "StopAsyncIteration",
-    "StopIteration",
-    "SyntaxError",
-    "SyntaxWarning",
-    "SystemError",
-    "SystemExit",
-    "TabError",
-    "TimeoutError",
-    "TypeError",
-    "UnboundLocalError",
-    "UnicodeDecodeError",
-    "UnicodeEncodeError",
-    "UnicodeError",
-    "UnicodeTranslateError",
-    "UnicodeWarning",
-    "UserWarning",
-    "ValueError",
-    "Warning",
-    "ZeroDivisionError",
-    "bool",
-    "bytearray",
-    "bytes",
-    "classmethod",
-    "complex",
-    "dict",
-    "enumerate",
-    "filter",
-    "float",
-    "frozenset",
-    "int",
-    "list",
-    "map",
-    "memoryview",
-    "object",
-    "property",
-    "range",
-    "reversed",
-    "set",
-    "slice",
-    "staticmethod",
-    "str",
-    "super",
-    "tuple",
-    "type",
-    "zip",
+const BUILTIN_CLASSES: [PythonKeyword; 96] = [
+    PythonKeyword::ArithmeticError,
+    PythonKeyword::AssertionError,
+    PythonKeyword::AttributeError,
+    PythonKeyword::BaseException,
+    PythonKeyword::BaseExceptionGroup,
+    PythonKeyword::BlockingIOError,
+    PythonKeyword::BrokenPipeError,
+    PythonKeyword::BufferError,
+    PythonKeyword::BytesWarning,
+    PythonKeyword::ChildProcessError,
+    PythonKeyword::ConnectionAbortedError,
+    PythonKeyword::ConnectionError,
+    PythonKeyword::ConnectionRefusedError,
+    PythonKeyword::ConnectionResetError,
+    PythonKeyword::DeprecationWarning,
+    PythonKeyword::EOFError,
+    PythonKeyword::EncodingWarning,
+    PythonKeyword::EnvironmentError,
+    PythonKeyword::Exception,
+    PythonKeyword::ExceptionGroup,
+    PythonKeyword::FileExistsError,
+    PythonKeyword::FileNotFoundError,
+    PythonKeyword::FloatingPointError,
+    PythonKeyword::FutureWarning,
+    PythonKeyword::GeneratorExit,
+    PythonKeyword::IOError,
+    PythonKeyword::ImportError,
+    PythonKeyword::ImportWarning,
+    PythonKeyword::IndentationError,
+    PythonKeyword::IndexError,
+    PythonKeyword::InterruptedError,
+    PythonKeyword::IsADirectoryError,
+    PythonKeyword::KeyError,
+    PythonKeyword::KeyboardInterrupt,
+    PythonKeyword::LookupError,
+    PythonKeyword::MemoryError,
+    PythonKeyword::ModuleNotFoundError,
+    PythonKeyword::NameError,
+    PythonKeyword::NotADirectoryError,
+    PythonKeyword::NotImplementedError,
+    PythonKeyword::OSError,
+    PythonKeyword::OverflowError,
+    PythonKeyword::PendingDeprecationWarning,
+    PythonKeyword::PermissionError,
+    PythonKeyword::ProcessLookupError,
+    PythonKeyword::PythonFinalizationError,
+    PythonKeyword::RecursionError,
+    PythonKeyword::ReferenceError,
+    PythonKeyword::ResourceWarning,
+    PythonKeyword::RuntimeError,
+    PythonKeyword::RuntimeWarning,
+    PythonKeyword::StopAsyncIteration,
+    PythonKeyword::StopIteration,
+    PythonKeyword::SyntaxError,
+    PythonKeyword::SyntaxWarning,
+    PythonKeyword::SystemError,
+    PythonKeyword::SystemExit,
+    PythonKeyword::TabError,
+    PythonKeyword::TimeoutError,
+    PythonKeyword::TypeError,
+    PythonKeyword::UnboundLocalError,
+    PythonKeyword::UnicodeDecodeError,
+    PythonKeyword::UnicodeEncodeError,
+    PythonKeyword::UnicodeError,
+    PythonKeyword::UnicodeTranslateError,
+    PythonKeyword::UnicodeWarning,
+    PythonKeyword::UserWarning,
+    PythonKeyword::ValueError,
+    PythonKeyword::Warning,
+    PythonKeyword::ZeroDivisionError,
+    PythonKeyword::Bool,
+    PythonKeyword::Bytearray,
+    PythonKeyword::Bytes,
+    PythonKeyword::Classmethod,
+    PythonKeyword::Complex,
+    PythonKeyword::Dict,
+    PythonKeyword::Enumerate,
+    PythonKeyword::Filter,
+    PythonKeyword::Float,
+    PythonKeyword::Frozenset,
+    PythonKeyword::Int,
+    PythonKeyword::List,
+    PythonKeyword::Map,
+    PythonKeyword::Memoryview,
+    PythonKeyword::Object,
+    PythonKeyword::Property,
+    PythonKeyword::Range,
+    PythonKeyword::Reversed,
+    PythonKeyword::Set,
+    PythonKeyword::Slice,
+    PythonKeyword::Staticmethod,
+    PythonKeyword::Str,
+    PythonKeyword::Super,
+    PythonKeyword::Tuple,
+    PythonKeyword::Type,
+    PythonKeyword::Zip,
 ];
 
 /// Modules that provide the typing names.
-pub(super) const TYPING_MODULES: [&str; 2] = ["typing", "typing_extensions"];
+pub(super) const TYPING_MODULES: [PythonKeyword; 2] =
+    [PythonKeyword::Typing, PythonKeyword::TypingExtensions];
 
-fn typing_name(qualified: &str, expected: &str) -> bool {
-    qualified
-        .rsplit_once('.')
-        .is_some_and(|(module, name)| name == expected && TYPING_MODULES.contains(&module))
+fn typing_name(qualified: &str, expected: PythonKeyword) -> bool {
+    qualified.rsplit_once('.').is_some_and(|(module, name)| {
+        PythonKeyword::parse(name) == Some(expected)
+            && PythonKeyword::parse(module).is_some_and(|module| TYPING_MODULES.contains(&module))
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -356,7 +358,7 @@ impl<'source> Index<'source> {
             let library = self.python_library_name(file, range, work);
             let base = if library
                 .as_deref()
-                .is_some_and(|name| typing_name(name, "Generic"))
+                .is_some_and(|name| typing_name(name, PythonKeyword::Generic))
             {
                 Some(ClassKey::Generic)
             } else if let Some(base) = self.edge_python_base(file, range, work) {
@@ -390,8 +392,8 @@ impl<'source> Index<'source> {
             });
         let mut parts = text.split('.').map(str::trim);
         let name = parts.next().filter(|_| named)?;
-        if library == Some("builtins.object")
-            || (text == "object"
+        if library.and_then(PythonKeyword::parse) == Some(PythonKeyword::BuiltinsObject)
+            || (PythonKeyword::parse(text) == Some(PythonKeyword::Object)
                 && matches!(
                     self.python_binding(file, name, range.start, work),
                     Binding::Missing
@@ -445,7 +447,10 @@ impl<'source> Index<'source> {
             }
             let Some(bindings) = file.by_name.get(name) else {
                 // Python resolves a name no scope binds among the builtins.
-                if dotted || !BUILTIN_CLASSES.contains(&name) {
+                if dotted
+                    || PythonKeyword::parse(name)
+                        .is_none_or(|name| !BUILTIN_CLASSES.contains(&name))
+                {
                     return false;
                 }
                 continue;
@@ -506,7 +511,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         range: ByteRange,
-        expected: &str,
+        expected: PythonKeyword,
         work: &mut Work,
     ) -> bool {
         self.python_library_name(file, range, work)
@@ -875,13 +880,14 @@ impl<'source> Index<'source> {
         let written = file.text(annotation)?;
         let inner = written
             .trim()
-            .strip_prefix("type[")?
+            .strip_prefix(PythonKeyword::Type.as_str())?
+            .strip_prefix('[')?
             .strip_suffix(']')?
             .trim();
-        if file.by_name.contains_key("type")
+        if file.by_name.contains_key(PythonKeyword::Type.as_str())
             || file.blocked(annotation.start, work)
             || !matches!(
-                self.python_star(file, "type", annotation.start, work),
+                self.python_star(file, PythonKeyword::Type.as_str(), annotation.start, work),
                 StarName::None
             )
         {
@@ -921,16 +927,26 @@ impl<'source> Index<'source> {
         else {
             return None;
         };
-        if file.text(decorator)? != "property"
+        if PythonKeyword::parse(file.text(decorator)?) != Some(PythonKeyword::Property)
             || file.blocked(decorator.start, work)
             || !matches!(
-                self.python_star(file, "property", decorator.start, work),
+                self.python_star(
+                    file,
+                    PythonKeyword::Property.as_str(),
+                    decorator.start,
+                    work
+                ),
                 StarName::None
             )
         {
             return None;
         }
-        for binding in file.by_name.get("property").into_iter().flatten() {
+        for binding in file
+            .by_name
+            .get(PythonKeyword::Property.as_str())
+            .into_iter()
+            .flatten()
+        {
             if !work.charge() || binding.scope.contains(decorator.start) {
                 return None;
             }
@@ -1070,7 +1086,12 @@ fn python_property_accessor(file: &File<'_>, getter: Target<'_>, binding: &Stati
     let name = getter.symbol.name.as_str();
     facet.symbol.kinds.contains(&SymbolKind::Property)
         && facet.symbol.qualified_name == getter.symbol.qualified_name
-        && ["setter", "deleter"].iter().any(|accessor| {
+        && [
+            PythonKeyword::Setter.as_str(),
+            PythonKeyword::Deleter.as_str(),
+        ]
+        .iter()
+        .any(|accessor| {
             decorators
                 .strip_prefix('@')
                 .and_then(|rest| rest.strip_prefix(name))

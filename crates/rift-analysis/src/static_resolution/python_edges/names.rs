@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rift_core::ReferenceRole;
 use rift_protocol::read::{EdgeKind, SymbolKind};
-use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind, SyntaxSymbol};
+use rift_syntax::{ByteRange, PythonNodeKind, StaticBinding, StaticBindingKind, SyntaxSymbol};
 
 use super::super::{
     ExternalOccurrence, File, Index, StaticOccurrence, StaticResolution, Target, Work,
@@ -1093,7 +1093,11 @@ impl<'source> File<'source> {
                 }
                 self.target_at(binding.name).is_some_and(|written| {
                     written.symbol.kind == "variable"
-                        && written.symbol.syntax_element_kind == Some("assignment")
+                        && written
+                            .symbol
+                            .syntax_element_kind
+                            .and_then(PythonNodeKind::from_kind)
+                            == Some(PythonNodeKind::Assignment)
                         && written.symbol.qualified_name == target.symbol.qualified_name
                         && scope.range.encloses(written.symbol.item_range)
                 })

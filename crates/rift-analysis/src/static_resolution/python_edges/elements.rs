@@ -2,7 +2,8 @@
 
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, PythonPosition, StaticBinding, StaticBindingKind, StaticCall, StaticCallee,
+    ByteRange, PythonKeyword, PythonPosition, StaticBinding, StaticBindingKind, StaticCall,
+    StaticCallee,
 };
 
 use super::super::{File, Index, PythonAppends, Target, Work};
@@ -26,64 +27,64 @@ enum Container {
 
 /// Containers of the `builtins` module.
 const BUILTIN_CONTAINERS: [NamedContainer; 5] = [
-    ("list", Container::Sequence),
-    ("set", Container::Sequence),
-    ("frozenset", Container::Sequence),
-    ("dict", Container::Mapping),
-    ("tuple", Container::Tuple),
+    (PythonKeyword::List, Container::Sequence),
+    (PythonKeyword::Set, Container::Sequence),
+    (PythonKeyword::Frozenset, Container::Sequence),
+    (PythonKeyword::Dict, Container::Mapping),
+    (PythonKeyword::Tuple, Container::Tuple),
 ];
 
 /// A container's name in its module.
-type NamedContainer = (&'static str, Container);
+type NamedContainer = (PythonKeyword, Container);
 
 /// Containers of `typing` and `typing_extensions`.
 const TYPING_CONTAINERS: [NamedContainer; 18] = [
-    ("List", Container::Sequence),
-    ("Set", Container::Sequence),
-    ("FrozenSet", Container::Sequence),
-    ("Sequence", Container::Sequence),
-    ("MutableSequence", Container::Sequence),
-    ("Iterable", Container::Sequence),
-    ("Iterator", Container::Sequence),
-    ("Collection", Container::Sequence),
-    ("AbstractSet", Container::Sequence),
-    ("MutableSet", Container::Sequence),
-    ("Deque", Container::Sequence),
-    ("Generator", Container::Generator),
-    ("Dict", Container::Mapping),
-    ("DefaultDict", Container::Mapping),
-    ("OrderedDict", Container::Mapping),
-    ("Mapping", Container::Mapping),
-    ("MutableMapping", Container::Mapping),
-    ("Tuple", Container::Tuple),
+    (PythonKeyword::TypingList, Container::Sequence),
+    (PythonKeyword::TypingSet, Container::Sequence),
+    (PythonKeyword::FrozenSet, Container::Sequence),
+    (PythonKeyword::Sequence, Container::Sequence),
+    (PythonKeyword::MutableSequence, Container::Sequence),
+    (PythonKeyword::Iterable, Container::Sequence),
+    (PythonKeyword::Iterator, Container::Sequence),
+    (PythonKeyword::Collection, Container::Sequence),
+    (PythonKeyword::AbstractSet, Container::Sequence),
+    (PythonKeyword::MutableSet, Container::Sequence),
+    (PythonKeyword::TypingDeque, Container::Sequence),
+    (PythonKeyword::Generator, Container::Generator),
+    (PythonKeyword::TypingDict, Container::Mapping),
+    (PythonKeyword::DefaultDict, Container::Mapping),
+    (PythonKeyword::OrderedDict, Container::Mapping),
+    (PythonKeyword::Mapping, Container::Mapping),
+    (PythonKeyword::MutableMapping, Container::Mapping),
+    (PythonKeyword::TypingTuple, Container::Tuple),
 ];
 
 /// Containers of `collections.abc`.
 const ABSTRACT_CONTAINERS: [NamedContainer; 10] = [
-    ("Sequence", Container::Sequence),
-    ("MutableSequence", Container::Sequence),
-    ("Iterable", Container::Sequence),
-    ("Iterator", Container::Sequence),
-    ("Collection", Container::Sequence),
-    ("Set", Container::Sequence),
-    ("MutableSet", Container::Sequence),
-    ("Generator", Container::Generator),
-    ("Mapping", Container::Mapping),
-    ("MutableMapping", Container::Mapping),
+    (PythonKeyword::Sequence, Container::Sequence),
+    (PythonKeyword::MutableSequence, Container::Sequence),
+    (PythonKeyword::Iterable, Container::Sequence),
+    (PythonKeyword::Iterator, Container::Sequence),
+    (PythonKeyword::Collection, Container::Sequence),
+    (PythonKeyword::TypingSet, Container::Sequence),
+    (PythonKeyword::MutableSet, Container::Sequence),
+    (PythonKeyword::Generator, Container::Generator),
+    (PythonKeyword::Mapping, Container::Mapping),
+    (PythonKeyword::MutableMapping, Container::Mapping),
 ];
 
 /// Containers of `collections`.
 const COLLECTIONS_CONTAINERS: [NamedContainer; 3] = [
-    ("deque", Container::Sequence),
-    ("defaultdict", Container::Mapping),
-    ("OrderedDict", Container::Mapping),
+    (PythonKeyword::Deque, Container::Sequence),
+    (PythonKeyword::Defaultdict, Container::Mapping),
+    (PythonKeyword::OrderedDict, Container::Mapping),
 ];
 
 /// Containers of the standard library, by the modules that provide them.
-const LIBRARY_CONTAINERS: [(&[&str], &[NamedContainer]); 3] = [
+const LIBRARY_CONTAINERS: [(&[PythonKeyword], &[NamedContainer]); 3] = [
     (&TYPING_MODULES, &TYPING_CONTAINERS),
-    (&["collections.abc"], &ABSTRACT_CONTAINERS),
-    (&["collections"], &COLLECTIONS_CONTAINERS),
+    (&[PythonKeyword::CollectionsAbc], &ABSTRACT_CONTAINERS),
+    (&[PythonKeyword::Collections], &COLLECTIONS_CONTAINERS),
 ];
 
 /// A type that a source file states.
@@ -324,8 +325,11 @@ impl<'source> Index<'source> {
         member: ByteRange,
         work: &mut Work,
     ) -> Option<Type<'index, 'source>> {
-        let view = file.text(member)?;
-        if !["keys", "values", "items"].contains(&view) {
+        let view = PythonKeyword::parse(file.text(member)?)?;
+        if !matches!(
+            view,
+            PythonKeyword::Keys | PythonKeyword::Values | PythonKeyword::Items
+        ) {
             return None;
         }
         let Type::Written(source, annotation) = self.python_value_type(file, receiver, work)?
@@ -340,8 +344,8 @@ impl<'source> Index<'source> {
             return None;
         };
         let element = match view {
-            "keys" => Type::Written(source, key),
-            "values" => Type::Written(source, value),
+            PythonKeyword::Keys => Type::Written(source, key),
+            PythonKeyword::Values => Type::Written(source, value),
             _ => Type::Entry(source, [key, value]),
         };
         Some(Type::Container(Box::new(element)))
@@ -474,7 +478,9 @@ impl<'source> Index<'source> {
             let StaticCallee::Member { receiver, member } = call.callee else {
                 continue;
             };
-            if file.text(receiver) != Some(name) || file.text(member) != Some("append") {
+            if file.text(receiver) != Some(name)
+                || file.text(member).and_then(PythonKeyword::parse) != Some(PythonKeyword::Append)
+            {
                 continue;
             }
             let held = edge_python_binding(self, file, name, receiver.start, work)?;
@@ -501,7 +507,7 @@ impl<'source> Index<'source> {
             let text = annotation_text(written);
             let mut alternatives = top_level_parts(text, '|', work)?
                 .into_iter()
-                .filter(|part| *part != "None");
+                .filter(|part| PythonKeyword::parse(part) != Some(PythonKeyword::None));
             let (Some(text), None) = (alternatives.next(), alternatives.next()) else {
                 return None;
             };
@@ -510,7 +516,7 @@ impl<'source> Index<'source> {
                 self.python_container(file, slice_range(annotation, written, head.trim())?, work)?;
             let members = top_level_parts(inner, ',', work)?;
             let repeated =
-                container == Container::Tuple && matches!(members.as_slice(), [_, "..."]);
+                container == Container::Tuple && matches!(members.as_slice(), [_, repeated] if PythonKeyword::parse(repeated) == Some(PythonKeyword::Ellipsis));
             let expected = match container {
                 Container::Sequence => members.len() == 1,
                 Container::Mapping => members.len() == 2,
@@ -537,7 +543,11 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Container> {
         let text = file.text(head)?;
-        if let Some((_, container)) = BUILTIN_CONTAINERS.iter().find(|(name, _)| *name == text) {
+        let keyword = PythonKeyword::parse(text);
+        if let Some((_, container)) = BUILTIN_CONTAINERS
+            .iter()
+            .find(|(name, _)| Some(*name) == keyword)
+        {
             return (!file.by_name.contains_key(text)
                 && !file.blocked(head.start, work)
                 && matches!(
@@ -548,6 +558,8 @@ impl<'source> Index<'source> {
         }
         let qualified = self.python_library_name(file, head, work)?;
         let (module, name) = qualified.rsplit_once('.')?;
+        let module = PythonKeyword::parse(module)?;
+        let name = PythonKeyword::parse(name)?;
         LIBRARY_CONTAINERS
             .iter()
             .filter(|(modules, _)| modules.contains(&module))
