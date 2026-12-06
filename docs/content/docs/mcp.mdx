@@ -47,24 +47,15 @@ Let's assume we're working with the following example project:
 
 ## Search [#tool-search]
 
-`search` evaluates SPARQL 1.2 over the facts Rift holds. The request carries `query` and an
-optional `language`, whose default is `sparql`:
+The search tool allows you to query the codebase and find relevant symbols, facets, edges and
+flows between them. Search supports queries in SPARQL language, and follows the
+[SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) specification.
 
 <ReadExample name="select-symbols" />
 
-The **response** tab shows an aligned table in a code block.
+A `FILTER` narrows the rows. This query selects the declarations whose name starts with `load`:
 
-The empty prefix names `urn:rift:vocabulary:`. `r:`, `rdf:`, `rdfs:`, and `xsd:` are also
-available. An explicit `PREFIX` declaration can name another namespace.
-
-`SELECT` returns typed bindings, `ASK` returns a boolean, and `CONSTRUCT` and `DESCRIBE`
-return triples. The selected variables are the answer's columns. An unbound variable is
-absent from its row. An IRI, blank node, literal with a datatype, literal with a language, and
-RDF triple term remain distinct terms.
-
-The example project has no declaration named `load_configs`.
-
-<ReadExample name="empty-search" />
+<ReadExample name="name-prefix" />
 
 ### Names and declarations
 
