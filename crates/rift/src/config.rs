@@ -26,6 +26,7 @@ pub(super) enum ConfigCommand {
         /// Dotted property path, such as telemetry.disabled or languages.rust.lsp.
         property: String,
         /// The value: taken as written for a string property, otherwise parsed as a TOML value.
+        #[arg(allow_hyphen_values = true)]
         value: String,
         /// Write ~/.rift/config.toml; its telemetry properties apply to every project.
         #[arg(long)]
@@ -273,7 +274,7 @@ pub(super) fn run(
         root.join(WORKSPACE_CONFIGURATION_FILE)
     };
     let (keys, value) = property::resolve(&path, property, value, *user)?;
-    set(&path, &keys, value)?;
+    set(&path, &keys, value, (!*user).then_some(root))?;
     Ok(ConfigOutcome::Written(path))
 }
 
@@ -285,9 +286,16 @@ pub(super) fn invalid(path: &Path, field: &str, detail: &str) -> RiftError {
         .error()
 }
 
-fn set(path: &Path, keys: &[String], value: Value) -> Result<(), RiftError> {
+/// Writes `value` at `keys`; `project` names the root whose load the written file must pass,
+/// absent for the user file.
+fn set(
+    path: &Path,
+    keys: &[String],
+    value: Value,
+    project: Option<&Path>,
+) -> Result<(), RiftError> {
     let raw = read(path).map_err(|source| write_failure(path, source))?;
-    let rendered = edit(path, &raw, keys, value)?;
+    let rendered = edit(path, &raw, keys, value, project)?;
     persist(path, &rendered).map_err(|source| write_failure(path, source))
 }
 
@@ -328,8 +336,15 @@ fn persist(path: &Path, rendered: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `raw` with the property at `keys` set to `value`, accepted as a whole configuration.
-fn edit(path: &Path, raw: &str, keys: &[String], value: Value) -> Result<String, RiftError> {
+/// `raw` with the property at `keys` set to `value`, accepted as a whole configuration: as the
+/// root file of `project` exactly as loading accepts it, or as the user file.
+fn edit(
+    path: &Path,
+    raw: &str,
+    keys: &[String],
+    value: Value,
+    project: Option<&Path>,
+) -> Result<String, RiftError> {
     let property = keys.join(".");
     if raw.len() as u64 > CONFIGURATION_FILE_BYTES_MAX {
         return Err(invalid(
@@ -352,13 +367,16 @@ fn edit(path: &Path, raw: &str, keys: &[String], value: Value) -> Result<String,
             "configuration exceeds the file byte limit",
         ));
     }
-    accept_configuration::<WorkspaceConfiguration>(
-        Some(&rendered),
-        &ConfigurationEnvironment::default(),
-    )?
-    .configuration()
-    .validate()
-    .map_err(|violation| rift_core::configuration_violation_error(&violation))?;
+    match project {
+        Some(root) => rift_server::accept_root_document(root, &rendered)?,
+        None => accept_configuration::<WorkspaceConfiguration>(
+            Some(&rendered),
+            &ConfigurationEnvironment::default(),
+        )?
+        .configuration()
+        .validate()
+        .map_err(|violation| rift_core::configuration_violation_error(&violation))?,
+    }
     Ok(rendered)
 }
 
@@ -416,7 +434,13 @@ mod tests {
     }
 
     fn edit_disabled(raw: &str, disabled: bool) -> Result<String, RiftError> {
-        edit(Path::new("rift.toml"), raw, &keys(), Value::from(disabled))
+        edit(
+            Path::new("rift.toml"),
+            raw,
+            &keys(),
+            Value::from(disabled),
+            None,
+        )
     }
 
     /// The byte-preserving splice alone, before the whole configuration is accepted.
@@ -430,7 +454,7 @@ mod tests {
     }
 
     fn set_disabled(path: &Path, disabled: bool) -> Result<(), RiftError> {
-        set(path, &keys(), Value::from(disabled))
+        set(path, &keys(), Value::from(disabled), None)
     }
 
     #[test]
@@ -549,7 +573,7 @@ mod tests {
         let value = "{ package_manager = 'cargo' }"
             .parse::<Value>()
             .expect("inline table");
-        let rendered = edit(Path::new("rift.toml"), raw, &keys, value)?;
+        let rendered = edit(Path::new("rift.toml"), raw, &keys, value, None)?;
         assert!(
             rendered.starts_with("[source]\nrespect_gitignore = false # source\n"),
             "{rendered}"

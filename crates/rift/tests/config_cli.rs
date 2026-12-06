@@ -132,7 +132,14 @@ fn test_config_cli_refusals_name_the_property_and_keep_the_file() -> TestResult 
     let path = root.path().join("rift.toml");
     let original = "# keep\n[telemetry]\ndisabled = false\n";
     fs::write(&path, original)?;
-    let cases: [(&[&str], &str); 8] = [
+    let cases: [(&[&str], &str); 12] = [
+        (&["languages.rustt.lsp", "{ command = ['x'] }"], "rustt"),
+        (
+            &["profiles.docs", "{ root = 'nonexist' }"],
+            "field profiles",
+        ),
+        (&["profiles.docs.root", "true"], "field profiles"),
+        (&["server.num_workers", "-1"], "num_workers"),
         (&["telemetry.disable", "true"], "telemetry.disabled"),
         (&["telemetry.disabled", "1"], "boolean"),
         (&["server.num_workers", "many"], "integer"),

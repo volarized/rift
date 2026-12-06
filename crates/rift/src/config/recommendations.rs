@@ -368,6 +368,44 @@ mod tests {
         Ok(())
     }
 
+    /// A new profile with two recommended languages prints the same profile command on both
+    /// rows, so applying every printed command keeps both languages.
+    #[cfg(unix)]
+    #[test]
+    fn test_new_profile_with_two_languages_applies_both() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        let docs = root.path().join("docs");
+        std::fs::create_dir(&docs)?;
+        std::fs::write(docs.join("package.json"), "{}")?;
+        std::fs::write(docs.join("page.ts"), "export const page = 1;")?;
+        std::fs::write(docs.join("pyproject.toml"), "")?;
+        std::fs::write(docs.join("main.py"), "answer = 1\n")?;
+        let _marker = local_executable(&docs, "node_modules/.bin/typescript-language-server")?;
+        let output = recommend(root.path())?.blocks;
+        let commands: Vec<_> = output
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("rift config set 'profiles."))
+            .collect();
+        assert_eq!(commands.len(), 2, "{output}");
+        assert_eq!(commands[0], commands[1], "{output}");
+        for command in commands {
+            apply_recommendation(root.path(), command)?;
+        }
+        let profile = rift_server::load_configuration(&docs)?;
+        for language in ["python", "typescript"] {
+            assert!(
+                profile
+                    .languages
+                    .get(language)
+                    .is_some_and(|entry| entry.lsp.is_some()),
+                "{language}: {output}"
+            );
+        }
+        Ok(())
+    }
+
     /// The embedded engine recommendation prints the engine, not an executable to install,
     /// and its command writes `embedded` through `rift config set`. Regression for
     /// "executable unavailable: ty; install it" beside the engine this build embeds.

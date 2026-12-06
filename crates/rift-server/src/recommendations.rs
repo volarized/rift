@@ -538,7 +538,7 @@ fn decisions(
         items: Vec::new(),
         truncated: false,
     };
-    let mut bytes = 0_u64;
+    let mut pending = Vec::new();
     for ((project, language), origin) in projects {
         let relative = project_name(root, &project);
         let nested;
@@ -559,14 +559,14 @@ fn decisions(
             continue;
         };
         let origin = project_name(root, &origin);
-        let status = if configured(configuration, &language) {
-            LspRecommendationStatus::Configured
+        let outcome = if configured(configuration, &language) {
+            Outcome::Decided(LspRecommendationStatus::Configured)
         } else if project != root
             && registered.values().any(|other| {
                 other != &project && (other.starts_with(&project) || project.starts_with(other))
             })
         {
-            LspRecommendationStatus::Overlapping
+            Outcome::Decided(LspRecommendationStatus::Overlapping)
         } else if let Some(selected) =
             candidate.selection(&project, search, &configuration.dependencies)
         {
@@ -582,45 +582,91 @@ fn decisions(
                     name: profile_name(&relative, &mut registrations),
                 }
             };
-            let target = match &scope {
-                SearchScope::ProfileLocal { name }
-                    if registered.contains_key(&format!("#{name}")) =>
-                {
-                    Target::Profile { name }
-                }
-                SearchScope::ProfileLocal { name } => Target::NewProfile {
-                    name,
-                    root: &relative,
-                },
-                _ => Target::Project,
-            };
-            let mut command = command(&language, target, &selected.lsp());
-            if extra.is_some() {
-                command = format!("cd {} && {command}", quote(&project.to_string_lossy()));
+            let directory = extra.map(|_| project.clone());
+            Outcome::Selected {
+                selected,
+                scope,
+                directory,
             }
-            selected.status(command, scope)
         } else {
-            LspRecommendationStatus::Unavailable {
+            Outcome::Decided(LspRecommendationStatus::Unavailable {
                 program: candidate.program.to_owned(),
+            })
+        };
+        pending.push(Pending {
+            language,
+            relative,
+            origin,
+            outcome,
+        });
+    }
+    append_pending(pending, registered, &mut recommendations, selection, root)?;
+    Ok(recommendations)
+}
+
+/// Builds each pending row's command and appends the rows within the batch bounds. A new
+/// profile's command carries every language this batch selects for it.
+fn append_pending(
+    pending: Vec<Pending>,
+    registered: &BTreeMap<String, PathBuf>,
+    recommendations: &mut LspRecommendationBatch,
+    selection: RecommendationSelection,
+    root: &Path,
+) -> Result<(), RiftError> {
+    let mut bytes = 0_u64;
+    let mut new_profiles: BTreeMap<String, (String, Vec<(String, String)>)> = BTreeMap::new();
+    for item in &pending {
+        if let Outcome::Selected {
+            selected,
+            scope: SearchScope::ProfileLocal { name },
+            ..
+        } = &item.outcome
+            && !registered.contains_key(&format!("#{name}"))
+        {
+            new_profiles
+                .entry(name.clone())
+                .or_insert_with(|| (item.relative.clone(), Vec::new()))
+                .1
+                .push((item.language.clone(), selected.lsp()));
+        }
+    }
+    for item in pending {
+        let status = match item.outcome {
+            Outcome::Decided(status) => status,
+            Outcome::Selected {
+                selected,
+                scope,
+                directory,
+            } => {
+                let target = match &scope {
+                    SearchScope::ProfileLocal { name } => match new_profiles.get(name) {
+                        Some((root, languages)) => Target::NewProfile {
+                            name,
+                            root,
+                            languages,
+                        },
+                        None => Target::Profile { name },
+                    },
+                    _ => Target::Project,
+                };
+                let mut command = command(&item.language, target, &selected.lsp());
+                if let Some(directory) = directory {
+                    command = format!("cd {} && {command}", quote(&directory.to_string_lossy()));
+                }
+                selected.status(command, scope)
             }
         };
         let recommendation = LspRecommendation {
-            language,
-            root: relative,
-            origin,
+            language: item.language,
+            root: item.relative,
+            origin: item.origin,
             status,
         };
-        if !append_recommendation(
-            &mut recommendations,
-            &mut bytes,
-            recommendation,
-            selection,
-            root,
-        )? {
+        if !append_recommendation(recommendations, &mut bytes, recommendation, selection, root)? {
             break;
         }
     }
-    Ok(recommendations)
+    Ok(())
 }
 
 fn append_recommendation(
@@ -699,11 +745,36 @@ enum Target<'a> {
     Project,
     /// A profile the configuration already registers.
     Profile { name: &'a str },
-    /// A profile the command registers with its root.
-    NewProfile { name: &'a str, root: &'a str },
+    /// A profile the command registers with its root and every language this batch selects
+    /// for it, so each of its rows prints the same command.
+    NewProfile {
+        name: &'a str,
+        root: &'a str,
+        languages: &'a [(String, String)],
+    },
 }
 
-/// The single `rift config set <property> <value>` command that writes `lsp` for `language`.
+/// One language's decision before its command is built.
+struct Pending {
+    language: String,
+    relative: String,
+    origin: String,
+    outcome: Outcome,
+}
+
+enum Outcome {
+    /// A status that carries no command.
+    Decided(LspRecommendationStatus),
+    /// A selection; `directory` is the registered project a `cd` enters first.
+    Selected {
+        selected: Selection,
+        scope: SearchScope,
+        directory: Option<PathBuf>,
+    },
+}
+
+/// The single `rift config set <property> <value>` command that writes `lsp` for `language`;
+/// a new profile's command writes every language of its batch instead.
 fn command(language: &str, target: Target<'_>, lsp: &str) -> String {
     let (property, value) = match target {
         Target::Project => (format!("languages.{language}.lsp"), lsp.to_owned()),
@@ -711,12 +782,20 @@ fn command(language: &str, target: Target<'_>, lsp: &str) -> String {
             format!("profiles.{name}.languages.{language}.lsp"),
             lsp.to_owned(),
         ),
-        Target::NewProfile { name, root } => (
+        Target::NewProfile {
+            name,
+            root,
+            languages,
+        } => (
             format!("profiles.{name}"),
             format!(
-                "{{ root = {}, languages = {{ {} = {{ lsp = {lsp} }} }} }}",
+                "{{ root = {}, languages = {{ {} }} }}",
                 toml_string(root),
-                toml_string(language)
+                languages
+                    .iter()
+                    .map(|(language, lsp)| format!("{} = {{ lsp = {lsp} }}", toml_string(language)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         ),
     };
@@ -1317,11 +1396,15 @@ mod tests {
                 "typescript:tsx",
                 Target::NewProfile {
                     name: "docs",
-                    root: "docs"
+                    root: "docs",
+                    languages: &[
+                        ("typescript:tsx".to_owned(), lsp.clone()),
+                        ("python".to_owned(), "{ embedded = \"ty\" }".to_owned()),
+                    ],
                 },
                 &lsp
             ),
-            "rift config set 'profiles.docs' '{ root = \"docs\", languages = { \"typescript:tsx\" = { lsp = { package_manager = \"bun\" } } } }'"
+            "rift config set 'profiles.docs' '{ root = \"docs\", languages = { \"typescript:tsx\" = { lsp = { package_manager = \"bun\" } }, \"python\" = { lsp = { embedded = \"ty\" } } } }'"
         );
         assert_eq!(
             command("rust", Target::Profile { name: "docs" }, &lsp),
