@@ -261,61 +261,81 @@ fn direct_constructor_initializer(
 }
 
 /// The declaration `this` names at a `this.name = value` assignment: the class whose
-/// method or constructor holds it, or the function declaration that holds it, and whether
-/// the member is static: in a static method `this` is the class itself. Arrow functions keep
-/// the surrounding `this`; any other function binds its own, and then the assignment declares
-/// nothing.
+/// method, field initializer, or static block holds it, or the function declaration that
+/// holds it, and whether the member is static. Arrow functions keep the surrounding `this`;
+/// other functions bind their own.
 fn this_owner(
     rules: &EcmaScriptRules<'_>,
     function: MemberFunction<'_, '_>,
     symbols: &BTreeMap<ByteRange, Option<usize>>,
 ) -> Option<(usize, bool)> {
+    let kinds = rules.kinds;
     let mut ancestor = function.visited.parent();
     // The shared walk has admitted the source depth before this lookup.
     while let Some(visited) = ancestor {
         let element = visited.syntax_element();
-        // An arrow function keeps the surrounding `this`, so the walk passes it.
-        match element.kind() {
-            "method_definition" => {
-                let class = visited
-                    .parent()
-                    .filter(|body| body.syntax_element().kind() == "class_body")?
-                    .parent()?
-                    .syntax_element();
-                let name = class.child_by_field_name("name")?;
-                return symbols
-                    .get(&extract::byte_range(name).ok()?)
-                    .copied()
-                    .flatten()
-                    .map(|owner| {
-                        (
-                            owner,
-                            EcmaScriptRules::has_token(element, &[rules.kinds.static_token]),
-                        )
-                    });
-            }
-            "function_declaration" => {
-                let name = element.child_by_field_name("name")?;
-                return symbols
-                    .get(&extract::byte_range(name).ok()?)
-                    .copied()
-                    .flatten()
-                    .map(|owner| (owner, false));
-            }
-            "function_expression"
-            | "function"
-            | "generator_function"
-            | "generator_function_declaration"
-            | "class_static_block"
-            | "program" => {
-                return None;
-            }
-            _ => {}
+        let id = element.kind_id();
+        // An arrow function keeps the surrounding `this`, so the walk passes it. A field's
+        // computed name keeps it too; only the initializer value sees the class receiver.
+        let initializer = kinds.symbol_kind(element) == Some(EcmaScriptSymbolKind::Field)
+            && kinds
+                .child(element, EcmaScriptGrammarField::Value)
+                .is_some_and(|value| {
+                    value
+                        .byte_range()
+                        .contains(&function.assignment.start_byte())
+                });
+        if initializer || id == kinds.method_definition || id == kinds.class_static_block {
+            let class = visited
+                .parent()
+                .filter(|body| body.syntax_element().kind_id() == kinds.class_body)?
+                .parent()?
+                .syntax_element();
+            let name = kinds.child(class, EcmaScriptGrammarField::Name)?;
+            return symbols
+                .get(&extract::byte_range(name).ok()?)
+                .copied()
+                .flatten()
+                .map(|owner| {
+                    (
+                        owner,
+                        id == kinds.class_static_block
+                            || EcmaScriptRules::has_token(element, &[kinds.static_token]),
+                    )
+                });
+        }
+        if id == kinds.function_declaration {
+            let name = kinds.child(element, EcmaScriptGrammarField::Name)?;
+            return symbols
+                .get(&extract::byte_range(name).ok()?)
+                .copied()
+                .flatten()
+                .map(|owner| (owner, false));
+        }
+        if id == kinds.program || kinds.receiver_resets.contains(&id) {
+            return None;
         }
         ancestor = visited.parent();
     }
     None
 }
+
+/// Whether `symbol` declares one of `kinds`.
+fn declares(symbol: &SyntaxSymbol, kinds: &[EcmaScriptSymbolKind]) -> bool {
+    kinds.iter().any(|kind| symbol.kind == kind.word())
+}
+
+/// Declarations whose members written by name or through `this` in a static context are
+/// static.
+const STATIC_OWNERS: [EcmaScriptSymbolKind; 2] =
+    [EcmaScriptSymbolKind::Function, EcmaScriptSymbolKind::Class];
+
+/// Declarations that can own members written by name or through `this`.
+const MEMBER_OWNERS: [EcmaScriptSymbolKind; 3] = [
+    EcmaScriptSymbolKind::Function,
+    EcmaScriptSymbolKind::Class,
+    EcmaScriptSymbolKind::Variable,
+];
 
 pub(super) fn record<'tree>(
     rules: &EcmaScriptRules<'_>,
@@ -355,15 +375,15 @@ pub(super) fn record<'tree>(
                 .map(|owner| {
                     (
                         owner,
-                        !function.prototype && matches!(symbols[owner].kind, "function" | "class"),
+                        !function.prototype && declares(&symbols[owner], &STATIC_OWNERS),
                     )
                 })
         };
         let Some((owner, static_member)) = owner else {
             continue;
         };
-        if (function.this_member && !matches!(symbols[owner].kind, "function" | "class"))
-            || !matches!(symbols[owner].kind, "function" | "class" | "variable")
+        if (function.this_member && !declares(&symbols[owner], &STATIC_OWNERS))
+            || !declares(&symbols[owner], &MEMBER_OWNERS)
             || !declarations.unique(owner, symbols)
         {
             continue;

@@ -101,6 +101,60 @@ fn test_this_assignments_follow_the_nearest_receiver_inside_static_methods() {
 }
 
 #[test]
+fn test_this_assignments_in_static_blocks_and_arrow_fields() {
+    for initializer in ["static { BODY }", "static init = () => { BODY };"] {
+        let source = format!(
+            "class P {{ {} }} exports.P = P;",
+            initializer.replace(
+                "BODY",
+                "this.cb = () => 1; this.count = 1;
+                (() => { this.arrow = () => 2; })();
+                (function () { this.plain = () => 3; })();
+                const object = { method() { this.literal = () => 4; } };
+                class Inner {
+                    [(() => { this.outerKey = () => 8; })()] = 0;
+                    static { this.innerStatic = () => 5; }
+                    static init = () => { this.innerArrow = () => 6; };
+                    run = () => { this.innerInstance = () => 7; };
+                }",
+            )
+        );
+        for document in [javascript(&source), typescript(&source)] {
+            for name in ["P.cb", "P.count", "P.arrow", "P.outerKey"] {
+                assert!(
+                    symbol(&document, name).kinds.contains(&SymbolKind::Static),
+                    "{initializer}: {name}"
+                );
+            }
+            for (name, static_member) in [
+                ("innerStatic", true),
+                ("innerArrow", true),
+                ("innerInstance", false),
+            ] {
+                let member = document
+                    .symbols()
+                    .iter()
+                    .find(|symbol| symbol.name == name)
+                    .expect("nested class member");
+                assert!(
+                    member
+                        .container
+                        .as_deref()
+                        .is_some_and(|c| c.ends_with("Inner"))
+                );
+                assert_eq!(member.kinds.contains(&SymbolKind::Static), static_member);
+            }
+            assert!(
+                document
+                    .symbols()
+                    .iter()
+                    .all(|symbol| { !matches!(symbol.name.as_str(), "plain" | "literal") })
+            );
+        }
+    }
+}
+
+#[test]
 fn test_commonjs_local_object_members_distinguish_receiver_declarations_from_body_aliases() {
     for (source, method, alias) in [
         (
