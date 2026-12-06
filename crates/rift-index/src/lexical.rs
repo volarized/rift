@@ -49,7 +49,6 @@ use std::sync::Arc;
 
 use toasty::Executor;
 use toasty::db::Connection;
-use toasty::migration::{MigrationFile, MigrationSet};
 use toasty::stmt::{IntoInsert, Type, Value};
 
 use crate::change_set::{FileDigest, WorkspaceDigests};
@@ -106,13 +105,12 @@ pub(crate) const STORE_INSERT_ROWS_MAX: usize = LEXICAL_INSERT_ROWS_MAX;
 /// Primary key of the single `lexical_index_state` row this adapter maintains.
 const LEXICAL_INDEX_STATE_ID: i64 = 1;
 
-/// The schema of the index database, from its first migration.
+/// The layout of the index database: one statement per table and index, run in this order
+/// on a file that holds none of them.
 ///
 /// The index database is a file of its own: the vector rows live in the vectors database
-/// and the log records in the metrics database, each with a migration record of its own.
-const INDEX_MIGRATION_FILES: &[MigrationFile] = &[MigrationFile::new(
-    1,
-    "index_schema",
+/// and the log records in the metrics database.
+pub(crate) const INDEX_LAYOUT: &[&str] = &[
     "CREATE TABLE lexical_documents(
         id INTEGER PRIMARY KEY,
         identity TEXT NOT NULL UNIQUE,
@@ -127,46 +125,30 @@ const INDEX_MIGRATION_FILES: &[MigrationFile] = &[MigrationFile::new(
         signature TEXT,
         documentation TEXT,
         file_content TEXT
-    )
--- #[toasty::breakpoint]
-CREATE INDEX lexical_documents_path ON lexical_documents(path)
--- #[toasty::breakpoint]
-CREATE INDEX lexical_documents_file_rows ON lexical_documents(id) WHERE file_content IS NOT NULL
--- #[toasty::breakpoint]
-CREATE VIRTUAL TABLE lexical_documents_fts USING fts5(name, qualified_name, identifier_terms, \
+    )",
+    "CREATE INDEX lexical_documents_path ON lexical_documents(path)",
+    "CREATE INDEX lexical_documents_file_rows ON lexical_documents(id) WHERE file_content IS NOT NULL",
+    "CREATE VIRTUAL TABLE lexical_documents_fts USING fts5(name, qualified_name, identifier_terms, \
 signature, documentation, file_content, content='lexical_documents', content_rowid='id', \
-tokenize='unicode61 remove_diacritics 0')
--- #[toasty::breakpoint]
-CREATE VIRTUAL TABLE lexical_documents_vocabulary USING fts5vocab('lexical_documents_fts', 'col')
--- #[toasty::breakpoint]
-CREATE VIRTUAL TABLE lexical_documents_trigram USING fts5(file_content, \
+tokenize='unicode61 remove_diacritics 0')",
+    "CREATE VIRTUAL TABLE lexical_documents_vocabulary USING fts5vocab('lexical_documents_fts', 'col')",
+    "CREATE VIRTUAL TABLE lexical_documents_trigram USING fts5(file_content, \
 content='lexical_documents', content_rowid='id', tokenize='trigram', detail='none', \
-columnsize=0)
--- #[toasty::breakpoint]
-CREATE TABLE lexical_trigram_pending(id INTEGER PRIMARY KEY)
--- #[toasty::breakpoint]
-CREATE TABLE lexical_files(path TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL)
--- #[toasty::breakpoint]
-CREATE TABLE lexical_index_state(
+columnsize=0)",
+    "CREATE TABLE lexical_trigram_pending(id INTEGER PRIMARY KEY)",
+    "CREATE TABLE lexical_files(path TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL)",
+    "CREATE TABLE lexical_index_state(
         id BIGINT PRIMARY KEY NOT NULL,
         tree_revision TEXT,
         corpus_revision TEXT NOT NULL,
         derivation_revision TEXT NOT NULL
-    )
--- #[toasty::breakpoint]
-CREATE TABLE documentation_manifest(id BIGINT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)
--- #[toasty::breakpoint]
-CREATE TABLE documentation_sources(identity TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL, payload TEXT NOT NULL)
--- #[toasty::breakpoint]
-CREATE TABLE documentation_references(identity TEXT PRIMARY KEY NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL, block TEXT NOT NULL)
--- #[toasty::breakpoint]
-CREATE INDEX documentation_references_target ON documentation_references(target)
--- #[toasty::breakpoint]
-CREATE INDEX documentation_references_source ON documentation_references(source)",
-)];
-/// The index database's migration set; Toasty records it in the file's own
-/// `__toasty_migrations` table.
-pub(crate) const INDEX_MIGRATIONS: MigrationSet = MigrationSet::new(INDEX_MIGRATION_FILES);
+    )",
+    "CREATE TABLE documentation_manifest(id BIGINT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)",
+    "CREATE TABLE documentation_sources(identity TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL, payload TEXT NOT NULL)",
+    "CREATE TABLE documentation_references(identity TEXT PRIMARY KEY NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL, block TEXT NOT NULL)",
+    "CREATE INDEX documentation_references_target ON documentation_references(target)",
+    "CREATE INDEX documentation_references_source ON documentation_references(source)",
+];
 
 /// What one revision-qualified read of the store found.
 ///
@@ -2269,13 +2251,12 @@ impl IndexReader for PublishedIndex<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        INDEX_MIGRATION_FILES, LexicalChange, LexicalDocumentRecord, LexicalFileRecord,
-        LexicalIndexLimits, LexicalIndexStateRecord, LexicalMatch, LexicalRanking,
-        LexicalSearchIndex, checked_byte_length, checked_byte_offset, decode_document,
-        decode_lexical_match, decode_recorded, is_connection_unavailable, isolated_weights,
-        lexical_search_column_types, lexical_search_sql, matched_fields, project_location,
-        rank_weights, require_pragma_row, searchable_columns, validate_indexed_count,
-        validate_lexical_units,
+        INDEX_LAYOUT, LexicalChange, LexicalDocumentRecord, LexicalFileRecord, LexicalIndexLimits,
+        LexicalIndexStateRecord, LexicalMatch, LexicalRanking, LexicalSearchIndex,
+        checked_byte_length, checked_byte_offset, decode_document, decode_lexical_match,
+        decode_recorded, is_connection_unavailable, isolated_weights, lexical_search_column_types,
+        lexical_search_sql, matched_fields, project_location, rank_weights, require_pragma_row,
+        searchable_columns, validate_indexed_count, validate_lexical_units,
     };
     use crate::trigram_store::TRIGRAM_ROWS;
     use rift_core::{ProjectPath, SourceUnitId};
@@ -2577,7 +2558,7 @@ mod tests {
     }
 
     #[test]
-    fn test_the_corpus_migration_declares_the_columns_in_the_order_bm25_weighs_them() {
+    fn test_the_corpus_layout_declares_the_columns_in_the_order_bm25_weighs_them() {
         let sql = index_statement("CREATE VIRTUAL TABLE lexical_documents_fts ");
         // `bm25`'s weights are positional, and the weight list is generated from
         // `SearchableField::ALL` while this declaration is written by hand. Asserting
@@ -2587,7 +2568,7 @@ mod tests {
             .split_once("USING fts5(")
             .and_then(|(_, rest)| rest.split_once(')'))
             .map(|(columns, _)| columns.to_owned())
-            .expect("the migration must declare one FTS5 virtual table");
+            .expect("the layout must declare one FTS5 virtual table");
         let expected = SearchableField::ALL
             .map(|field| field.column().to_owned())
             .join(", ");
@@ -2615,7 +2596,7 @@ mod tests {
             .split_once("CREATE TABLE lexical_documents(")
             .and_then(|(_, rest)| rest.split_once(')'))
             .map(|(columns, _)| columns.to_owned())
-            .expect("the migration must declare the typed table");
+            .expect("the layout must declare the typed table");
         // An external-content index reads `SELECT <content_rowid>, <cols> FROM <content>`
         // with the FTS column names, so a searchable column the typed table lacks fails
         // every read of the index rather than one insert.
@@ -2637,15 +2618,11 @@ mod tests {
         );
     }
 
-    /// The index migration's one statement that starts with `prefix`, as one line.
+    /// The index layout's one statement that starts with `prefix`, as one line.
     fn index_statement(prefix: &str) -> String {
-        let [migration] = INDEX_MIGRATION_FILES else {
-            panic!("the index database has one migration");
-        };
-        let statements: Vec<&str> = migration
-            .sql()
-            .split("-- #[toasty::breakpoint]")
-            .map(str::trim)
+        let statements: Vec<&str> = INDEX_LAYOUT
+            .iter()
+            .copied()
             .filter(|statement| statement.starts_with(prefix))
             .collect();
         let [statement] = statements.as_slice() else {
@@ -2664,7 +2641,7 @@ mod tests {
             .split_once("USING fts5(")
             .and_then(|(_, rest)| rest.split_once(')'))
             .map(|(columns, _)| columns.to_owned())
-            .expect("the migration must declare one FTS5 virtual table");
+            .expect("the layout must declare one FTS5 virtual table");
         for clause in [
             "file_content,".to_owned(),
             "content='lexical_documents'".to_owned(),

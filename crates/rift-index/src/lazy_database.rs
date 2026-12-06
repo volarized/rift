@@ -246,7 +246,7 @@ mod tests {
         assert!(!path.exists(), "an unused handle creates no database file");
         assert!(
             !DatabaseName::Vectors
-                .migration_lock_path(directory.path())
+                .open_lock_path(directory.path())
                 .exists()
         );
         Ok(())

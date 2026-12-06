@@ -4,10 +4,10 @@
 #[derive(Debug, toasty::Model)]
 #[table = "collection_checkpoints"]
 #[index(
-    producer, category, unit, release, origin, contract, revision, context, source, sequence
+    producer, category, unit, release, origin, revision, context, source, sequence
 )]
 #[unique(
-    producer, category, unit, release, origin, contract, revision, context, source, witness
+    producer, category, unit, release, origin, revision, context, source, witness
 )]
 pub(super) struct Checkpoint {
     #[key]
@@ -18,7 +18,6 @@ pub(super) struct Checkpoint {
     unit: String,
     release: String,
     origin: Vec<u8>,
-    contract: i64,
     revision: Vec<u8>,
     context: Vec<u8>,
     source: Vec<u8>,

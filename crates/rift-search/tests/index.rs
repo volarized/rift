@@ -833,7 +833,7 @@ async fn a_disabled_tier_holds_no_model_it_is_handed() -> TestResult {
 }
 
 /// With the vector ranking off, nothing opens the vectors database: a handed model, an
-/// acquisition, a whole pass, and a search leave no file and no migration lock behind.
+/// acquisition, a whole pass, and a search leave no file and no open lock behind.
 #[tokio::test]
 async fn a_disabled_tier_creates_no_vectors_database() -> TestResult {
     let root = workspace()?;
@@ -852,11 +852,7 @@ async fn a_disabled_tier_creates_no_vectors_database() -> TestResult {
 
     assert!(database(root.path(), DatabaseName::Index).exists());
     assert!(!database(root.path(), DatabaseName::Vectors).exists());
-    assert!(
-        !DatabaseName::Vectors
-            .migration_lock_path(root.path())
-            .exists()
-    );
+    assert!(!DatabaseName::Vectors.open_lock_path(root.path()).exists());
     Ok(())
 }
 

@@ -514,12 +514,13 @@ impl SearchIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when the index database cannot be opened or migrated.
+    /// Returns [`RiftError`] when the index database cannot be opened or its layout
+    /// cannot be created.
     ///
     /// # Cancel safety
     ///
-    /// Cancellation may leave the database file created without its schema
-    /// applied. Opening again retries safely: the migrations are idempotent.
+    /// Cancellation may leave the database file created without its layout. Opening
+    /// again retries safely: the layout is created in one transaction.
     pub async fn open(
         state_directory: &Path,
         limits: SearchIndexLimits,

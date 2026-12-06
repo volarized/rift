@@ -16,28 +16,22 @@ use std::sync::Arc;
 
 use rift_error::{RiftError, errors};
 use toasty::db::Connection;
-use toasty::migration::{MigrationFile, MigrationSet};
 use toasty::stmt::{Type, Value};
 
 use crate::database::{DatabaseName, WorkspaceDatabase};
 
-/// The schema of the vectors database, from its first migration.
-const VECTORS_MIGRATION_FILES: &[MigrationFile] = &[MigrationFile::new(
-    1,
-    "semantic_vectors",
+/// The layout of the vectors database: one statement per table and index, run in this
+/// order on a file that holds none of them.
+pub(crate) const VECTORS_LAYOUT: &[&str] = &[
     "CREATE TABLE semantic_vectors(
         identity TEXT PRIMARY KEY NOT NULL,
         model TEXT NOT NULL,
         digest TEXT NOT NULL,
         dimension BIGINT NOT NULL,
         vector BLOB NOT NULL
-    )
--- #[toasty::breakpoint]
-CREATE INDEX semantic_vectors_model ON semantic_vectors(model)",
-)];
-/// The vectors database's migration set; Toasty records it in the file's own
-/// `__toasty_migrations` table.
-pub(crate) const VECTORS_MIGRATIONS: MigrationSet = MigrationSet::new(VECTORS_MIGRATION_FILES);
+    )",
+    "CREATE INDEX semantic_vectors_model ON semantic_vectors(model)",
+];
 
 /// One stored vector: what produced it, what it came from, and its values.
 #[derive(Clone, Debug, PartialEq)]

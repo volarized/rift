@@ -829,6 +829,8 @@ mod tests {
             crate::DatabasePool::new(2, 1000),
         )
         .await?;
+        // The open's own transaction creates the layout of the new file.
+        let opened = statements_run(&recorder);
         let store = LexicalSearchIndex::attached(database, LexicalIndexLimits::default());
         let bound = u64::try_from(
             DELETE_BATCH_STATEMENTS * FILES.div_ceil(LEXICAL_DELETE_PATHS_MAX)
@@ -844,7 +846,7 @@ mod tests {
                 &collection_of(&first),
             )
             .await?;
-        let written = statements_run(&recorder);
+        let written = statements_run(&recorder) - opened;
         assert!(
             (1..=bound).contains(&written),
             "a write of {FILES} files into an empty store ran {written} statements, past its \
@@ -861,7 +863,7 @@ mod tests {
                 &metadata,
             )
             .await?;
-        let replaced = statements_run(&recorder) - written;
+        let replaced = statements_run(&recorder) - opened - written;
         assert!(
             (1..=bound).contains(&replaced),
             "a write replacing {FILES} stored files ran {replaced} statements, past its bound \
