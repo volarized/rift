@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
-use rift_error::RiftError;
+use rift_error::{RiftError, errors};
 use rift_mcp::index_management::{self, IndexInfo, IndexProgress, SyncMode};
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_tracing::Readings;
@@ -167,7 +167,8 @@ pub(super) async fn run(
                     index_management::spawn_sync(root, mode, max_revisions)
                 })
                 .await
-                .map(|pid| IndexOutcome::Launched { pid });
+                .map(|pid| IndexOutcome::Launched { pid })
+                .map_err(|error| served_refusal(root, error));
             }
             let started = Instant::now();
             let progress = Arc::new(SyncProgress::new(*output, readings));
@@ -182,7 +183,7 @@ pub(super) async fn run(
             ))
             .await;
             ticker.abort();
-            let result = result?;
+            let result = result.map_err(|error| served_refusal(root, error))?;
             let revisions = u64::try_from(result.revisions_written).unwrap_or(u64::MAX);
             let pages = progress.finish();
             Ok(IndexOutcome::Synced {
@@ -224,6 +225,31 @@ pub(super) async fn run(
             .await
             .map(|info| IndexOutcome::Info(info.into())),
     }
+}
+
+/// Names a sync refused because a server holds the workspace election, with the holder's
+/// address once its lock document is published.
+fn served_refusal(root: &Path, error: RiftError) -> RiftError {
+    if error.slug() != errors::mcp::election_already_serving::SLUG {
+        return error;
+    }
+    let (listening, pid, detail) = match rift_mcp::read_serving(root) {
+        Some(lock) => (
+            Some(format!("127.0.0.1:{}", lock.port)),
+            Some(lock.pid),
+            None,
+        ),
+        None => (
+            None,
+            None,
+            Some("the server is starting and has not published its address yet"),
+        ),
+    };
+    errors::cli::index_sync_served()
+        .maybe_listening(listening)
+        .maybe_pid(pid)
+        .maybe_detail(detail)
+        .error()
 }
 
 /// How often a foreground sync reads its counters while it runs.
@@ -754,6 +780,7 @@ mod tests {
     use crate::style::{OutputStyle, Report as _};
     use crate::{Cli, CliCommand};
     use clap::Parser;
+    use rift_error::errors;
 
     /// The outcome's lines as `style` renders them.
     fn printed(outcome: &IndexOutcome, style: OutputStyle) -> Vec<String> {
@@ -795,6 +822,34 @@ mod tests {
                 command: IndexCommand::Compact
             })
         ));
+    }
+
+    /// A sync refused because a server holds the workspace election reads its own code and
+    /// says what to do, not `internal_error`.
+    #[test]
+    fn a_sync_refused_by_a_serving_process_names_its_own_code() {
+        let root = tempfile::tempdir().expect("temporary workspace");
+        let refused =
+            super::served_refusal(root.path(), errors::mcp::election_already_serving().error());
+
+        assert_eq!(refused.slug(), errors::cli::index_sync_served::SLUG);
+        assert_eq!(crate::cli_code(&refused), "index_sync_served");
+        let error = crate::CliError::Index(refused);
+        let rendered = error.rendered();
+        assert!(
+            rendered.starts_with("rift: error[index_sync_served]: "),
+            "{rendered}"
+        );
+        assert!(rendered.contains("`rift server stop`"), "{rendered}");
+        let other = errors::mcp::election_storage_failed()
+            .operation("read")
+            .path(root.path())
+            .source(std::io::Error::other("denied"))
+            .error();
+        assert_eq!(
+            super::served_refusal(root.path(), other).slug(),
+            errors::mcp::election_storage_failed::SLUG
+        );
     }
 
     #[test]

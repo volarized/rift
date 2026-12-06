@@ -18,6 +18,16 @@ error_namespace! {
         },
     }
 
+    index_sync_served {
+        message = "a rift server serves this workspace and did not take the sync",
+        action = "wait until `rift server status` reports serving and retry, or run `rift server stop` and sync again",
+        fields = {
+            detail: optional(string),
+            listening: optional(string),
+            pid: optional(pid),
+        },
+    }
+
     install_home_unresolved {
         message = "the operator's home directory could not be resolved",
         action = "set HOME (or USERPROFILE on Windows) and retry `rift install claude --user`",

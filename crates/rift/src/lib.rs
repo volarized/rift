@@ -520,6 +520,7 @@ fn report_error(output: &Output, path: &str, error: &CliError) {
 
 fn cli_code(error: &rift_error::RiftError) -> String {
     match error.slug().as_str() {
+        "rift.cli.index_sync_served" => "index_sync_served",
         "rift.cli.server_already_serving" => "server_already_serving",
         "rift.cli.server_spawn_failed" | "rift.cli.server_start_exited" => "server_start_failed",
         "rift.cli.server_start_timed_out" => "server_start_timed_out",

@@ -160,11 +160,14 @@ pub fn spawn_sync(root: &Path, mode: SyncMode, max_revisions: u64) -> Result<u32
     if let Err(error) = crate::validation::ConfigurationState::accept(root).accepted {
         return Err((*error).clone());
     }
-    if state::sync_running(&directory)? || crate::election_claim_blocked(&directory) {
+    if state::sync_running(&directory)? {
         return Err(unavailable(
             "sync index",
             "another process holds the workspace index",
         ));
+    }
+    if crate::election_claim_blocked(&directory) {
+        return errors::mcp::election_already_serving().fail();
     }
     state::spawn(root, &directory, mode.argument(), max_revisions)
 }
