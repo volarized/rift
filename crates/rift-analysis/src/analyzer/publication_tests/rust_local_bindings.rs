@@ -54,6 +54,92 @@ fn declaration_at<'publication>(
         .expect("physical declaration")
 }
 
+#[test]
+fn package_rust_single_alternative_pattern_bindings_publish_exact_reads() {
+    for (input, statement, token) in [
+        (
+            "Result<u8, u8>",
+            "match r { Ok(a) => a + a, Err(_) => 0 }",
+            "a)",
+        ),
+        (
+            "Option<u8>",
+            "match r { Some(a) => a + a, None => 0 }",
+            "a)",
+        ),
+        ("Panel", "match r { Panel { value: a } => a + a }", "a }"),
+        (
+            "Panel",
+            "match r { Panel { value } => value + value }",
+            "value }",
+        ),
+        ("[u8; 1]", "match r { [a] => a + a }", "a]"),
+        ("(u8,)", "match r { (a,) => a + a }", "a,"),
+        (
+            "Option<u8>",
+            "if let Some(a) = r { a + a } else { 0 }",
+            "a)",
+        ),
+        (
+            "Option<u8>",
+            "while let Some(a) = r { return a + a; } 0",
+            "a)",
+        ),
+        (
+            "Option<u8>",
+            "let Some(a) = r else { return 0; }; a + a",
+            "a)",
+        ),
+    ] {
+        let source =
+            format!("struct Panel {{ value: u8 }} pub fn pick(r: {input}) -> u8 {{ {statement} }}");
+        let result = analyze(&source);
+        let start = position(&source, token);
+        let name = if token.starts_with("value") {
+            "value"
+        } else {
+            "a"
+        };
+        let width = u64::try_from(name.len()).expect("name width");
+        let bindings = result
+            .declarations
+            .iter()
+            .filter(|row| row.symbol.as_str().contains("#pick/") && row.source == name)
+            .collect::<Vec<_>>();
+        assert_eq!(bindings.len(), 1, "one binding in {source}");
+        assert_eq!(
+            (bindings[0].range.start, bindings[0].range.end),
+            (start, start + width)
+        );
+        let reads = result
+            .edges
+            .iter()
+            .filter(|row| row.kinds == [EdgeKind::Reads] && row.to == bindings[0].symbol)
+            .map(|row| {
+                let site = row.occurrence.as_ref().expect("physical read");
+                (site.range.start, site.range.end, row.from.as_str())
+            })
+            .collect::<Vec<_>>();
+        let read = position(&source, &format!("{name} + {name}"));
+        assert_eq!(
+            reads,
+            [
+                (
+                    read,
+                    read + width,
+                    "rift://symbol/cargo/beacon/~/rust/beacon#pick"
+                ),
+                (
+                    read + width + 3,
+                    read + width * 2 + 3,
+                    "rift://symbol/cargo/beacon/~/rust/beacon#pick"
+                )
+            ],
+            "{source}"
+        );
+    }
+}
+
 const OR_PATTERN_TUPLES: [&str; 10] = [
     "match r { Ok((a, b)) | Err((a, b)) => a + b }",
     "let (Ok((a, b)) | Err((b, a))) = r; a + b",

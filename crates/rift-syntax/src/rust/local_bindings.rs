@@ -58,7 +58,9 @@ pub(super) fn pattern_name<'source>(
     let mut composite = false;
     loop {
         match parent.syntax_element().kind_id() {
-            kind if kind == K::TuplePattern.id() => composite = true,
+            kind if kind == K::TuplePattern.id() || kind == K::SlicePattern.id() => {
+                composite = true;
+            }
             kind if kind == K::OrPattern.id() => {
                 if first_alternative(parent.syntax_element()) != Some(pattern.syntax_element()) {
                     return None;
@@ -68,13 +70,15 @@ pub(super) fn pattern_name<'source>(
             kind if kind == K::RefPattern.id()
                 || kind == K::MutPattern.id()
                 || kind == K::ReferencePattern.id()
-                || kind == K::CapturedPattern.id()
-                || kind == K::SlicePattern.id() => {}
+                || kind == K::CapturedPattern.id() => {}
             kind if (kind == K::TupleStructPattern.id() || kind == K::StructPattern.id())
                 && parent
                     .syntax_element()
                     .child_by_field_name(RustGrammarField::Type.as_str())
-                    != Some(pattern.syntax_element()) => {}
+                    != Some(pattern.syntax_element()) =>
+            {
+                composite = true;
+            }
             kind if kind == K::FieldPattern.id()
                 && parent
                     .syntax_element()
