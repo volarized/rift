@@ -112,9 +112,25 @@ fn the_reference_lists_commands_arguments_and_descriptions_only() -> TestResult 
         );
     }
     for command in document["commands"].as_array().ok_or("a command list")? {
-        for member in ["errors", "examples"] {
+        let members: Vec<&str> = command
+            .as_object()
+            .ok_or("a command object")?
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for member in &members {
             assert!(
-                command.get(member).is_none(),
+                [
+                    "path",
+                    "about",
+                    "long_about",
+                    "usage",
+                    "hidden",
+                    "group",
+                    "arguments",
+                    "outcome_schema",
+                ]
+                .contains(member),
                 "`rift {}` holds `{member}`",
                 command["path"]
             );

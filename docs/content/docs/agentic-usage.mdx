@@ -213,7 +213,7 @@ rift index sync --initial
 rift index info
 ```
 
-`--initial` keeps unchanged rows. `--full` derives the rows again and reanalyzes the selected
+`--initial`, the default, keeps unchanged rows. `--full` derives the rows again and reanalyzes the selected
 Git revisions. In a Git repository, worktrees share the index in the common Git directory. Both
 sync modes keep generations for the three newest first-parent commits on the default branch by
 default. A worktree generation inherits source and search facts and records replacements and
