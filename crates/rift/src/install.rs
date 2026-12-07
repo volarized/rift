@@ -10,7 +10,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use clap::Subcommand;
 use rift_error::{RiftError, errors};
@@ -451,7 +451,8 @@ pub(crate) enum SkillAction {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct SkillOutcome {
     action: SkillAction,
-    roots: Vec<PathBuf>,
+    /// Each `rift` folder, as [`shown`] renders it.
+    roots: Vec<String>,
 }
 
 /// What `rift install mcp` did to one configuration file.
@@ -480,7 +481,8 @@ impl McpAction {
 /// One configuration file `rift install mcp` handled.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct McpFile {
-    path: PathBuf,
+    /// The configuration file as named, as [`shown`] renders it.
+    path: String,
     action: McpAction,
 }
 
@@ -508,11 +510,7 @@ impl Report for InstallOutcome {
                 outcome
                     .roots
                     .iter()
-                    .map(|root| {
-                        StatusLine::new(glyph)
-                            .text(text)
-                            .value(root.display().to_string())
-                    })
+                    .map(|root| StatusLine::new(glyph).text(text).value(root.clone()))
                     .collect()
             }
             Self::Mcp(outcome) => outcome
@@ -534,9 +532,7 @@ impl Report for InstallOutcome {
                             (Glyph::Idle, "no rift MCP server entry to remove from ")
                         }
                     };
-                    StatusLine::new(glyph)
-                        .text(text)
-                        .value(file.path.display().to_string())
+                    StatusLine::new(glyph).text(text).value(file.path.clone())
                 })
                 .collect(),
         }
@@ -572,6 +568,25 @@ pub(super) fn run(command: InstallCommand) -> Result<InstallOutcome, RiftError> 
             remove,
         } => install_mcp(&agent, path, Change::of(remove)).map(InstallOutcome::Mcp),
     }
+}
+
+/// `path` with its components joined by `/` on every OS, so a folder literal
+/// joined with [`Path::join`] prints one separator on Windows too.
+fn shown(path: &Path) -> String {
+    let mut rendered = String::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => rendered.push_str(&prefix.as_os_str().to_string_lossy()),
+            Component::RootDir => rendered.push('/'),
+            Component::CurDir | Component::ParentDir | Component::Normal(_) => {
+                if !rendered.is_empty() && !rendered.ends_with('/') {
+                    rendered.push('/');
+                }
+                rendered.push_str(&component.as_os_str().to_string_lossy());
+            }
+        }
+    }
+    rendered
 }
 
 /// Each distinct item of `items`, in first-seen order.
@@ -687,7 +702,7 @@ fn install_skill(
     };
     let roots = folders
         .into_iter()
-        .map(|folder| folder.join(SKILL_NAME))
+        .map(|folder| shown(&folder.join(SKILL_NAME)))
         .collect();
     Ok(SkillOutcome { action, roots })
 }
@@ -725,7 +740,7 @@ fn install_mcp(
             write_config(&plan.target, &plan.merged.rendered)?;
         }
         files.push(McpFile {
-            path: plan.path,
+            path: shown(&plan.path),
             action: plan.merged.action,
         });
     }
@@ -791,7 +806,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{Change, JsonShape, McpAction, McpFormat, merge_toml, strip_jsonc};
+    use super::{Change, JsonShape, McpAction, McpFormat, merge_toml, shown, strip_jsonc};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -945,6 +960,27 @@ mod tests {
         assert_eq!(updated.rendered, created.rendered);
         assert!(merge_toml("mcp_servers = 1\n", Change::Write).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn shown_joins_components_with_one_separator() {
+        let joined = Path::new(".claude/skills").join("rift");
+        assert_eq!(shown(&joined), ".claude/skills/rift");
+        assert_eq!(shown(Path::new(".mcp.json")), ".mcp.json");
+        assert_eq!(
+            shown(&Path::new("../conf").join("servers.json")),
+            "../conf/servers.json"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            shown(&Path::new("/home/u").join(".claude")),
+            "/home/u/.claude"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            shown(&Path::new(r"C:\Users\u").join(".claude")),
+            "C:/Users/u/.claude"
+        );
     }
 
     #[test]
