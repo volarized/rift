@@ -8,7 +8,8 @@ use rift_protocol::{
     read::{SourceKind, SymbolFqdn, SymbolKind},
 };
 use rift_syntax::{
-    ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind,
+    ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustModulePath,
+    RustSymbolKind, SyntaxDocument,
     SyntaxElement, SyntaxLimits,
 };
 
@@ -365,12 +366,17 @@ struct Outline<'a> {
     start: u64,
     end: u64,
     imported: bool,
+    inline: bool,
+    parent: SymbolFqdn,
+    container: Option<String>,
+    scope: String,
 }
 
 #[derive(Default)]
 pub(super) struct ImportedOwners<'a> {
     outlines: BTreeMap<&'a SymbolFqdn, Option<Outline<'a>>>,
-    files: BTreeSet<(&'a SymbolFqdn, &'a str)>,
+    files: BTreeMap<&'a SymbolFqdn, Option<&'a str>>,
+    shadows: Vec<(&'a str, Option<String>, String, u64)>,
 }
 
 impl<'a> ImportedOwners<'a> {
@@ -402,7 +408,11 @@ impl<'a> ImportedOwners<'a> {
                 if row.syntax_element_kind.as_deref() == Some(K::SOURCE_FILE)
                     && row.origin.source_kind == SourceKind::Authored
                 {
-                    proof.files.insert((&row.symbol, unit.unit.as_str()));
+                    proof
+                        .files
+                        .entry(&row.symbol)
+                        .and_modify(|old| *old = None)
+                        .or_insert(Some(unit.unit.as_str()));
                 }
             }
             if !unit.source.contains(RustAttribute::MacroUse.as_str()) {
@@ -411,14 +421,26 @@ impl<'a> ImportedOwners<'a> {
             let Some(original) = parse(&path, &unit.source, limits) else {
                 continue;
             };
+            for symbol in original.facts().symbols() {
+                if symbol.syntax_element_kind == Some(K::MACRO_DEFINITION) {
+                    proof.shadows.push((
+                        unit.unit.as_str(),
+                        symbol.container.clone(),
+                        symbol.name.clone(),
+                        symbol.item_range.end,
+                    ));
+                }
+            }
             let modules = original
                 .facts()
                 .symbols()
                 .iter()
                 .filter(|symbol| {
                     symbol.syntax_element_kind == Some(K::MOD_ITEM)
-                        && symbol.body_range.is_none()
-                        && symbol.container.is_none()
+                        && matches!(
+                            symbol.module_path,
+                            Some(RustModulePath::Absent | RustModulePath::Literal { .. })
+                        )
                 })
                 .map(|symbol| (symbol.item_range, symbol))
                 .collect::<BTreeMap<_, _>>();
@@ -438,12 +460,24 @@ impl<'a> ImportedOwners<'a> {
                     start: module.range.start,
                     end: module.item_range.start,
                 };
-                let imported = macro_use(&unit.source, prefix, limits);
+                let imported = macro_use(&original, &unit.source, prefix, limits);
+                let Some(parent) = row
+                    .symbol
+                    .path()
+                    .parent()
+                    .and_then(|path| row.symbol.with_path(&path).ok())
+                else {
+                    continue;
+                };
                 let outline = Outline {
                     root: unit,
                     start: row.range.start,
                     end: row.range.end,
                     imported,
+                    inline: module.body_range.is_some(),
+                    parent,
+                    container: module.container.clone(),
+                    scope: module.qualified_name.clone(),
                 };
                 proof
                     .outlines
@@ -452,7 +486,37 @@ impl<'a> ImportedOwners<'a> {
                     .or_insert(Some(outline));
             }
         }
+        proof.capture_imported_shadows();
         proof
+    }
+
+    fn capture_imported_shadows(&mut self) {
+        let mut imported = Vec::new();
+        for (module, outline) in &self.outlines {
+            let Some(outline) = outline.as_ref().filter(|outline| outline.imported) else {
+                continue;
+            };
+            let unit = if outline.inline {
+                outline.root.unit.as_str()
+            } else {
+                let Some(unit) = self.files.get(module).copied().flatten() else {
+                    continue;
+                };
+                unit
+            };
+            let scope = outline.inline.then_some(outline.scope.as_str());
+            for (owner, container, name, _) in &self.shadows {
+                if *owner == unit && container.as_deref() == scope {
+                    imported.push((
+                        outline.root.unit.as_str(),
+                        outline.container.clone(),
+                        name.clone(),
+                        outline.end,
+                    ));
+                }
+            }
+        }
+        self.shadows.extend(imported);
     }
 
     pub(super) fn allows(
@@ -461,46 +525,94 @@ impl<'a> ImportedOwners<'a> {
         site: &RustLspMacroSite,
         invoking_owner: &PackageSymbol,
     ) -> bool {
-        if site.name.start() != site.invocation.start()
-            || invoking_owner.syntax_element_kind.as_deref() != Some(K::SOURCE_FILE)
-        {
+        if site.name.start() != site.invocation.start() {
             return false;
         }
-        if definition.identity.path().module().len() < 2 {
-            return false;
-        }
-        let namespace = definition.identity.path().with_declarations(Vec::new());
-        let Ok(defining_module) = definition.identity.with_path(&namespace) else {
+        let Some(defining_module) = definition
+            .identity
+            .path()
+            .parent()
+            .and_then(|path| definition.identity.with_path(&path).ok())
+        else {
             return false;
         };
-        let defining_module = defining_module.clone();
-        if !self
-            .files
-            .contains(&(&defining_module, definition.unit.unit.as_str()))
+        if !self.owns(&defining_module, definition.unit.unit.as_str())
+            || !self.owns(&invoking_owner.symbol, invoking_owner.unit.as_str())
         {
             return false;
         }
-        self.outlines
-            .get(&defining_module)
-            .and_then(Option::as_ref)
-            .zip(
-                self.outlines
-                    .get(&invoking_owner.symbol)
-                    .and_then(Option::as_ref),
-            )
-            .is_some_and(|(defined, invoking)| {
-                defined.imported
-                    && defined.root.unit == invoking.root.unit
-                    && defined.end <= invoking.start
-            })
+        let Some(defined) = self.outlines.get(&defining_module).and_then(Option::as_ref) else {
+            return false;
+        };
+        if !defined.imported {
+            return false;
+        }
+        if defined.root.unit == invoking_owner.unit && defined.parent == invoking_owner.symbol {
+            return defined.end <= site.invocation.start()
+                && !self.shadows.iter().any(|(unit, container, name, end)| {
+                    *unit == invoking_owner.unit.as_str()
+                        && *container == defined.container
+                        && *name == definition.name
+                        && defined.end < *end
+                        && *end <= site.invocation.start()
+                });
+        }
+        let mut current = invoking_owner.symbol.clone();
+        // Every step must be an admitted, unique module in the original source chain.
+        for _ in 0..self.outlines.len() {
+            let Some(invoking) = self.outlines.get(&current).and_then(Option::as_ref) else {
+                return false;
+            };
+            let shared_scope =
+                defined.root.unit == invoking.root.unit && defined.parent == invoking.parent;
+            let start = if shared_scope { defined.end } else { 0 };
+            if self.shadows.iter().any(|(unit, container, name, end)| {
+                *unit == invoking.root.unit.as_str()
+                    && *container == invoking.container
+                    && *name == definition.name
+                    && start < *end
+                    && *end <= invoking.start
+            }) {
+                return false;
+            }
+            if shared_scope {
+                return defined.end <= invoking.start;
+            }
+            if !self.owns(&invoking.parent, invoking.root.unit.as_str()) {
+                return false;
+            }
+            current = invoking.parent.clone();
+        }
+        false
+    }
+
+    fn owns(&self, module: &SymbolFqdn, unit: &str) -> bool {
+        self.files
+            .get(module)
+            .is_some_and(|selected| *selected == Some(unit))
+            || self
+                .outlines
+                .get(module)
+                .and_then(Option::as_ref)
+                .is_some_and(|outline| outline.inline && outline.root.unit.as_str() == unit)
     }
 }
 
-fn macro_use(source: &str, prefix: ByteRange, limits: SyntaxLimits) -> bool {
-    let mut expected = ["#", "[", RustAttribute::MACRO_USE, "]"].into_iter();
-    rift_syntax::tokens(source, prefix, limits, |token| {
-        range(token).and_then(|span| text_at(source, span)) == expected.next()
-    }) && expected.next().is_none()
+fn macro_use(
+    original: &SyntaxDocument,
+    source: &str,
+    prefix: ByteRange,
+    limits: SyntaxLimits,
+) -> bool {
+    original.syntax_elements().iter().any(|element| {
+        if !K::AttributeItem.matches(element.kind) || !prefix.encloses(element.range) {
+            return false;
+        }
+        let mut expected = ["#", "[", RustAttribute::MACRO_USE, "]"].into_iter();
+        rift_syntax::tokens(source, element.range, limits, |token| {
+            range(token).and_then(|span| text_at(source, span)) == expected.next()
+        }) && expected.next().is_none()
+    })
 }
 
 #[cfg(test)]
