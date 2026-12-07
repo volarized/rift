@@ -309,7 +309,7 @@ mod tests {
 
     /// Method and property signatures declare inside an interface or a class
     /// body, qualified by it, and a bodyless callable renders its own text as
-    /// its signature. Type literal members keep the enclosing declaration.
+    /// its signature. Runtime annotations do not introduce local declarations.
     #[test]
     fn test_member_signatures_declare_inside_interface_and_class_bodies() {
         let text = "interface Array<T> {\n  length: number;\n  \
@@ -383,8 +383,6 @@ mod tests {
                     Some("function open(options: { flags: string; mode(): number }): void")
                 ),
                 ("open.options", "value_parameter", None),
-                ("open.flags", "property", None),
-                ("open.mode", "method", Some("mode(): number")),
             ]
         );
         let options = document

@@ -692,15 +692,45 @@ impl EcmaScriptKinds {
                     .is_some_and(|token| EcmaScriptRules::has_token(syntax_element, &[token])))
     }
 
-    /// Whether `syntax element` is a member signature outside an interface or class
-    /// body, such as `{ size: number }` in a type annotation.
+    /// Whether a signature lacks a member body or belongs to a value annotation.
+    /// Named interfaces and aliases retain their type members, including nested literals.
     fn is_type_literal_member(&self, visited: Visited<'_, '_>) -> bool {
-        self.member_signatures
+        if !self
+            .member_signatures
             .contains(&visited.syntax_element().kind_id())
-            && !visited.parent().is_some_and(|parent| {
-                self.member_bodies
-                    .contains(&parent.syntax_element().kind_id())
-            })
+        {
+            return false;
+        }
+        if !visited.parent().is_some_and(|parent| {
+            self.member_bodies
+                .contains(&parent.syntax_element().kind_id())
+        }) {
+            return true;
+        }
+        let mut annotation = false;
+        let mut ancestor = visited.parent();
+        while let Some(parent) = ancestor {
+            let element = parent.syntax_element();
+            if matches!(
+                self.symbol_kind(element),
+                Some(EcmaScriptSymbolKind::Interface | EcmaScriptSymbolKind::TypeAlias)
+            ) {
+                return false;
+            }
+            let id = element.kind_id();
+            annotation |= self.type_annotation == Some(id);
+            if annotation
+                && (id == self.variable_declarator
+                    || id == self.function_declaration
+                    || id == self.method_definition
+                    || self.function_values.contains(&id)
+                    || self.receiver_resets.contains(&id))
+            {
+                return true;
+            }
+            ancestor = parent.parent();
+        }
+        false
     }
 
     /// The symbol kind `syntax element` declares; `None` for a kind outside the table.

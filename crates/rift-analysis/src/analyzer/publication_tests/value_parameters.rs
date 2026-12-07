@@ -2234,3 +2234,157 @@ fn package_javascript_binding_1622_alias_collision_internal() {
         &[true],
     );
 }
+
+#[test]
+fn package_typescript_type_literal_1613_function() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose(options: { value: number }) { const value = options.value; return value; }\n",
+        &[("value = options.value", 0, "choose/value")],
+        &[
+            ("choose", "options", 1, "choose/options"),
+            ("choose", "value", 3, "choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_type_literal_1613_arrow() {
+    ecmascript_shadow_publication(
+        0,
+        "export const choose = (options: { value: number }) => { const value = options.value; return value; };\n",
+        &[("value = options.value", 0, "choose/value")],
+        &[
+            ("choose", "options", 1, "choose/options"),
+            ("choose", "value", 3, "choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_type_literal_1613_method() {
+    ecmascript_shadow_publication(
+        0,
+        "export class Box { choose(options: { value: number }) { const value = options.value; return value; } }\n",
+        &[("value = options.value", 0, "Box/choose/value")],
+        &[
+            ("Box/choose", "options", 1, "Box/choose/options"),
+            ("Box/choose", "value", 3, "Box/choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_type_literal_1613_variable() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose(options) { const { value }: { value: number } = options; return value; }\n",
+        &[("value", 0, "choose/value")],
+        &[
+            ("choose", "options", 1, "choose/options"),
+            ("choose", "value", 2, "choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_type_literal_1613_nested() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose(options: { value: { valueDeep: number } }) { return options; }\n",
+        &[],
+        &[("choose", "options", 1, "choose/options")],
+    );
+}
+
+#[test]
+fn package_tsx_type_literal_1613_function() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose(options: { value: number }) { const value = options.value; return value; }\n",
+        &[("value = options.value", 0, "choose/value")],
+        &[
+            ("choose", "options", 1, "choose/options"),
+            ("choose", "value", 3, "choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_type_literal_1613_arrow() {
+    ecmascript_shadow_publication(
+        1,
+        "export const choose = (options: { value: number }) => { const value = options.value; return value; };\n",
+        &[("value = options.value", 0, "choose/value")],
+        &[
+            ("choose", "options", 1, "choose/options"),
+            ("choose", "value", 3, "choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_type_literal_1613_method() {
+    ecmascript_shadow_publication(
+        1,
+        "export class Box { choose(options: { value: number }) { const value = options.value; return value; } }\n",
+        &[("value = options.value", 0, "Box/choose/value")],
+        &[
+            ("Box/choose", "options", 1, "Box/choose/options"),
+            ("Box/choose", "value", 3, "Box/choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_type_literal_1613_variable() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose(options) { const { value }: { value: number } = options; return value; }\n",
+        &[("value", 0, "choose/value")],
+        &[
+            ("choose", "options", 1, "choose/options"),
+            ("choose", "value", 2, "choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_type_literal_1613_nested() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose(options: { value: { valueDeep: number } }) { return options; }\n",
+        &[],
+        &[("choose", "options", 1, "choose/options")],
+    );
+}
+
+#[test]
+fn package_typescript_type_literal_1613_named_types() {
+    ecmascript_shadow_publication(
+        0,
+        "export interface Shape { value: { valueDeep: number } }\nexport type Alias = { value: { valueDeep: number } };\n",
+        &[
+            ("value: { valueDeep: number }", 0, "Shape/value"),
+            ("valueDeep: number", 0, "Shape/value/valueDeep"),
+            ("value: { valueDeep: number }", 1, "Alias/value"),
+            ("valueDeep: number", 1, "Alias/value/valueDeep"),
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn package_tsx_type_literal_1613_named_types() {
+    ecmascript_shadow_publication(
+        1,
+        "export interface Shape { value: { valueDeep: number } }\nexport type Alias = { value: { valueDeep: number } };\n",
+        &[
+            ("value: { valueDeep: number }", 0, "Shape/value"),
+            ("valueDeep: number", 0, "Shape/value/valueDeep"),
+            ("value: { valueDeep: number }", 1, "Alias/value"),
+            ("valueDeep: number", 1, "Alias/value/valueDeep"),
+        ],
+        &[],
+    );
+}
