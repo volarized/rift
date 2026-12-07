@@ -1238,12 +1238,12 @@ async fn a_runtime_walk_with_captured_sources_matches_the_served_schema() -> Tes
     Ok(())
 }
 
-/// `packages` beside the `local` scope and beside `rev` are schema-valid, runtime-refused
-/// requests on both reads: a project read consults no package, and package facts follow
-/// the current tree alone, so the server refuses `invalid_request` naming `packages`.
+/// Unknown symbol request members are refused by the schema. Search requests with
+/// `packages` beside the `local` scope or a revision are schema-valid and runtime-refused:
+/// project reads consult no package, and package facts follow the current tree alone.
 /// A refusal carries no structured content, so the corpus above cannot hold them.
 #[tokio::test]
-async fn packages_beside_the_local_scope_or_rev_refuse_naming_packages() -> TestResult {
+async fn unknown_members_and_invalid_package_selections_are_refused() -> TestResult {
     let (_directory, client, server_task) = served_fixture().await?;
     let validators = tool_validators(&client.list_all_tools().await?)?;
     let warmup = workspace_client::query::retrieval(&serde_json::from_value(
@@ -1253,11 +1253,7 @@ async fn packages_beside_the_local_scope_or_rev_refuse_naming_packages() -> Test
     let packages = json!([{ "manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0" }]);
     let id = workspace_client::captured_seed(&client, "beacon_one", "lib.rs").await?;
     let requests = [
-        ("symbols", json!({ "fqdn": id, "packages": packages })),
-        (
-            "symbols",
-            json!({ "fqdn": id, "scope": "all", "revision": "rift://revision/git/main", "packages": packages }),
-        ),
+        ("symbols", json!({ "fqdn": id, "unknown": true })),
         (
             "search",
             json!({ "query": "helper_beacon", "scope": "local", "packages": packages }),
@@ -1281,7 +1277,7 @@ async fn packages_beside_the_local_scope_or_rev_refuse_naming_packages() -> Test
         if name == "symbols" {
             assert!(
                 !input_validator.is_valid(&request),
-                "removed exact selection fields refuse in schema"
+                "unknown request members refuse in schema"
             );
         } else {
             assert_validates(input_validator, &request, &format!("{name} request"));

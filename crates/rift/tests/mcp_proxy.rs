@@ -1390,9 +1390,8 @@ struct RecordedServer {
 }
 
 impl RecordedServer {
-    /// Holds the election, binds a port, and publishes a lock recording `version`, in the
-    /// shape a release that digested its executable wrote: `executable_digest` beside the
-    /// version. Answers the guard, the bound port, and the token the lock records.
+    /// Holds the election, binds a port, and publishes a lock recording `version`.
+    /// Answers the guard, the bound port, and the token the lock records.
     async fn published(
         root: &Path,
         version: &str,
@@ -1406,7 +1405,6 @@ impl RecordedServer {
             "pid": std::process::id(),
             "identity": {
                 "version": version,
-                "executable_digest": "e".repeat(64),
                 "schema_digest": "b".repeat(64),
             },
         });
@@ -1510,9 +1508,7 @@ impl RecordedServer {
 }
 
 /// A proxy asks the server of an older release to stop, starts one from its own binary
-/// once the election releases, and serves the request. The older server's lock carries
-/// `executable_digest`, as every lock before the build identity did, so this is also what
-/// an existing `.rift/` meets after an upgrade.
+/// once the election releases, and serves the request.
 #[tokio::test]
 async fn an_older_server_is_replaced_and_the_request_served() -> TestResult {
     let directory = laid_out_workspace(&[("lib.rs", LIBRARY)], "")?;

@@ -3257,7 +3257,7 @@ mod tests {
     }
 
     #[test]
-    fn search_scope_uses_the_shared_named_codec_and_preserves_legacy_spelling() {
+    fn search_scope_uses_the_shared_named_codec_and_preserves_local_spelling() {
         let schema = serde_json::to_value(schema_for!(SearchScope)).expect("scope schema");
         let validator = jsonschema::validator_for(&schema).expect("scope schema compiles");
         for (wire, scope) in [

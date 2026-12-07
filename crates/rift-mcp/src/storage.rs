@@ -449,40 +449,6 @@ mod tests {
         );
     }
 
-    /// An elected start beside the single database of an earlier release creates the
-    /// metrics and index databases and leaves the four old
-    /// files byte-identical: nothing reads, migrates, or removes them.
-    #[tokio::test]
-    async fn an_elected_start_leaves_an_earlier_database_untouched() {
-        let directory = tempfile::tempdir().expect("a temporary directory");
-        let state = directory.path().join(RIFT_STATE_DIRECTORY);
-        std::fs::create_dir_all(&state).expect("the state directory");
-        let earlier = [
-            ("db", b"earlier pages".as_slice()),
-            ("db-wal", b"earlier log".as_slice()),
-            ("db-shm", b"earlier index".as_slice()),
-            ("db.lock", b"".as_slice()),
-        ];
-        for (name, bytes) in earlier {
-            std::fs::write(state.join(name), bytes).expect("an earlier file");
-        }
-        let guard = Arc::new(crate::claim(directory.path()).expect("the election"));
-
-        let _storage = WorkspaceStorage::open_elected(directory.path(), Arc::clone(&guard))
-            .await
-            .expect("elected storage opens");
-
-        assert!(state.join(INDEX_DATABASE_FILE_NAME).is_file());
-        assert!(state.join("metrics").is_file());
-        for (name, bytes) in earlier {
-            assert_eq!(
-                std::fs::read(state.join(name)).expect("the earlier file stays"),
-                bytes,
-                "{name} is byte-identical"
-            );
-        }
-    }
-
     /// The election outlasts every database thread of elected storage: with the index
     /// database closed and every guard handle dropped, the metrics writer held in
     /// its close keeps the election, and a claim succeeds once it is released.

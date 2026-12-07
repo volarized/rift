@@ -32,7 +32,7 @@ fn declaration(path: &str, signature: u64, documentation: u64) -> Value {
 }
 
 #[test]
-fn exact_requests_validate_identity_and_reject_removed_fields() {
+fn exact_requests_validate_identity_and_reject_unknown_members() {
     let request: ExactSymbolParams =
         serde_json::from_value(json!({"fqdn": ID})).expect("valid fixture");
     assert_eq!(request.fqdn.as_str(), ID);
@@ -64,16 +64,9 @@ fn exact_requests_validate_identity_and_reject_removed_fields() {
     serde_json::from_value::<ExactSymbolParams>(json!({"fqdn": ID, "include": ["history"]}))
         .expect_err("`include` is an object, never an array");
 
-    for field in [
-        "id", "name", "scope", "packages", "language", "limit", "view",
-    ] {
-        let mut value = json!({"fqdn": ID});
-        value[field] = json!("removed");
-        assert!(
-            serde_json::from_value::<ExactSymbolParams>(value).is_err(),
-            "{field}"
-        );
-    }
+    assert!(
+        serde_json::from_value::<ExactSymbolParams>(json!({"fqdn": ID, "unknown": true})).is_err()
+    );
     for malformed in [
         "parse",
         "rift://symbol/rust/src/lib.rs/parse#",

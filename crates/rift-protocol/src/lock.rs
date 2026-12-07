@@ -212,10 +212,8 @@ pub const SERVER_TOKEN_PATTERN: &str = "^[A-Za-z0-9_-]{43}$";
 pub const SERVER_VERSION_PATTERN: &str = "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$";
 
 /// Exact Rift process and MCP tool identity.
-///
-/// A reader ignores identity members it does not know, so a lock written by a
-/// release that recorded other members still names the version it served.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProductIdentity {
     /// Package version as `MAJOR.MINOR.PATCH`, followed by the build the executable
     /// came from as semantic-versioning build metadata: `+` and the git commit, then
@@ -251,7 +249,7 @@ pub struct ServerLock {
     pub pid: u32,
     /// Exact identity of the serving process and MCP tools.
     pub identity: ProductIdentity,
-    /// Accepted `[server]` values held by the serving process, absent in older lock files.
+    /// Accepted `[server]` values held by the serving process, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<ServerConfiguration>,
     /// Canonical workspace root held by the serving process.
@@ -605,14 +603,14 @@ mod tests {
     }
 
     #[test]
-    fn older_lock_without_server_settings_remains_readable() {
+    fn lock_without_optional_server_settings_is_readable() {
         let mut recorded = serde_json::to_value(valid_lock()).expect("lock serializes");
         recorded
             .as_object_mut()
             .expect("lock is an object")
             .remove("server");
 
-        let lock: ServerLock = serde_json::from_value(recorded).expect("older lock parses");
+        let lock: ServerLock = serde_json::from_value(recorded).expect("lock parses");
 
         assert_eq!(lock.server, None);
     }
@@ -635,32 +633,14 @@ mod tests {
             "token": "a".repeat(SERVER_TOKEN_LENGTH),
             "pid": 4_242,
             "identity": valid_identity(),
-            "transport": "http",
+            "unknown": true,
         });
         assert!(serde_json::from_value::<ServerLock>(unknown).is_err());
+        let mut identity = serde_json::to_value(valid_identity()).expect("identity serializes");
+        identity["unknown"] = json!(true);
+        assert!(serde_json::from_value::<ProductIdentity>(identity).is_err());
         let missing = json!({ "port": 12_345 });
         assert!(serde_json::from_value::<ServerLock>(missing).is_err());
-    }
-
-    /// A lock an earlier release wrote records the executable's digest beside the
-    /// version. The reader keeps the version and ignores the digest, so a proxy can
-    /// still weigh that server's version against its own.
-    #[test]
-    fn a_lock_that_records_an_executable_digest_still_names_its_version() {
-        let recorded = json!({
-            "port": 12_345,
-            "token": "a".repeat(SERVER_TOKEN_LENGTH),
-            "pid": 4_242,
-            "identity": {
-                "version": "0.0.45",
-                "executable_digest": "e".repeat(64),
-                "schema_digest": "b".repeat(64),
-            },
-        });
-        let lock: ServerLock = serde_json::from_value(recorded).expect("the lock must parse");
-        assert_eq!(lock.validate(), Ok(()));
-        assert_eq!(lock.identity.version, "0.0.45");
-        assert_eq!(lock.identity.schema_digest, "b".repeat(64));
     }
 
     #[test]

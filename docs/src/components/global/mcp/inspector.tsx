@@ -157,7 +157,7 @@ export default function Inspector() {
     const active = session.current;
     if (!active) return;
     const owner = generation.current;
-    const name = active.info.era === "modern" ? "server/discover" : "ping";
+    const name = "server/discover";
     const started = performance.now();
     setPing({ status: "pending" });
     try {

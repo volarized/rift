@@ -11,8 +11,6 @@ export type ToolInfo = {
 
 /** What the server said about itself when the connection opened. */
 export type SessionInfo = {
-  /** `modern`: per-request metadata (2026-07-28 and later). `legacy`: `initialize` handshake. */
-  era: "modern" | "legacy";
   protocolVersion?: string;
   server?: { name: string; title?: string; version: string };
   capabilities?: Record<string, unknown>;
@@ -88,7 +86,7 @@ export type Session = {
     args: Record<string, unknown>,
     signal: AbortSignal,
   ) => Promise<CallOutcome>;
-  /** `ping` on a legacy connection, `server/discover` on a modern one. */
+  /** Refresh server metadata with `server/discover`. */
   ping: () => Promise<void>;
   close: () => Promise<void>;
 };

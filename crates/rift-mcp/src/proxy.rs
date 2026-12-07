@@ -3585,7 +3585,7 @@ mod tests {
                             },
                         );
                         return std::future::ready(Ok(CallToolResult::structured(
-                            serde_json::to_value(answer).expect("legacy retrieval result"),
+                            serde_json::to_value(answer).expect("retrieval result"),
                         )
                         .with_meta(Some(
                             serde_json::from_value(json!({

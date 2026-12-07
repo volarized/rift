@@ -112,7 +112,7 @@ mod tests {
 
     use super::*;
 
-    fn legacy() -> serde_json::Value {
+    fn base_lock() -> serde_json::Value {
         json!({
             "port": 12345,
             "token": "a".repeat(super::super::SERVER_TOKEN_LENGTH),
@@ -147,7 +147,7 @@ mod tests {
                 false,
             ),
         ] {
-            let mut wire = legacy();
+            let mut wire = base_lock();
             wire.as_object_mut()
                 .expect("lock object")
                 .extend(fields.as_object().expect("context fields").clone());
@@ -166,27 +166,27 @@ mod tests {
 
     #[test]
     fn constructed_invalid_context_cannot_serialize() {
-        let legacy: ServerLock = serde_json::from_value(legacy()).expect("legacy lock");
+        let base_lock: ServerLock = serde_json::from_value(base_lock()).expect("base lock");
         for lock in [
             ServerLock {
                 root: Some(PathBuf::from("/workspace")),
-                ..legacy.clone()
+                ..base_lock.clone()
             },
             ServerLock {
                 namespace: Some(SymbolNamespace::Local),
-                ..legacy.clone()
+                ..base_lock.clone()
             },
             ServerLock {
                 root: Some(PathBuf::from("relative")),
                 namespace: Some(SymbolNamespace::Local),
-                ..legacy.clone()
+                ..base_lock.clone()
             },
             ServerLock {
                 root: Some(PathBuf::from("/workspace")),
                 namespace: Some(SymbolNamespace::NamedLocal {
                     name: "bad/name".to_owned(),
                 }),
-                ..legacy
+                ..base_lock
             },
         ] {
             assert!(!lock.workspace_context_is_valid());

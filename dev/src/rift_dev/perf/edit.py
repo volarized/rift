@@ -256,7 +256,6 @@ class EditRun:
             env={"RUST_LOG": LOG_FILTER, "NO_COLOR": "1"},
         )
         self.report: dict[str, Any] = {
-            "schema_version": 1,
             "corpus": options.corpus,
             "corpus_commit": pin.commit,
             "corpus_repository": pin.repository,

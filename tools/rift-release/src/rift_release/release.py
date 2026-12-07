@@ -28,7 +28,7 @@ WINDOWS_TARGETS: Final = frozenset(
 )
 SOURCE_DATE_EPOCH: Final = 0
 ZIP_DATE: Final = (1980, 1, 1, 0, 0, 0)
-# The v0.0.83 updater applies these limits before the new binary can run.
+# Release archives and their members stay within the updater's bounds.
 UPDATE_ARCHIVE_BYTES_MAX: Final = 128 * 1024 * 1024
 UPDATE_BINARY_BYTES_MAX: Final = 128 * 1024 * 1024
 UPDATE_DOCUMENT_BYTES_MAX: Final = 4 * 1024 * 1024
