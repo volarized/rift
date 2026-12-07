@@ -2738,7 +2738,7 @@ fn append_package_declarations(
     }
     let source = source.text;
     let ParameterDeclarations {
-        values: parameters,
+        values: mut parameters,
         types: type_parameters,
         callable_types,
         index_signatures,
@@ -2759,7 +2759,7 @@ fn append_package_declarations(
         scoped_function_parameters::capture(symbols, &parameters, facts)
     };
     let shorthand = if is_javascript(language) {
-        shorthand_parameters::capture(symbols, &parameters, facts)
+        shorthand_parameters::capture(symbols, &mut parameters, facts)
     } else {
         Vec::new()
     };

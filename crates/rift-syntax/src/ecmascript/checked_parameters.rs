@@ -115,8 +115,18 @@ pub(super) fn distinct_binding(
     })
 }
 
-/// A key of an object literal written with a value, `value` in `{ value: 1 }`.
+/// A property, shorthand, method or accessor key of an object literal.
 pub(super) fn is_literal_key(symbol: &SyntaxSymbol) -> bool {
-    EcmaScriptSymbolKind::Property.matches(symbol.kind)
-        && symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
+    match symbol
+        .syntax_element_kind
+        .and_then(EcmaScriptNodeKind::parse)
+    {
+        Some(EcmaScriptNodeKind::Pair | EcmaScriptNodeKind::ShorthandPropertyIdentifier) => {
+            EcmaScriptSymbolKind::Property.matches(symbol.kind)
+        }
+        Some(EcmaScriptNodeKind::MethodDefinition) => {
+            EcmaScriptSymbolKind::Method.matches(symbol.kind)
+        }
+        _ => false,
+    }
 }

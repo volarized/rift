@@ -695,6 +695,8 @@ fn ecmascript_shadow_modules(
                 row.source.starts_with("value")
                     || row.source.starts_with("function value")
                     || row.source.starts_with("class value")
+                    || row.source.starts_with("get value")
+                    || row.source.starts_with("set value")
             })
             .map(|row| {
                 (
@@ -2763,4 +2765,113 @@ fn package_tsx_body_object_property_parameter_1645() {
 #[test]
 fn package_javascript_body_object_property_parameter_1645() {
     ecmascript_body_object_property_parameter(2);
+}
+
+fn ecmascript_body_object_shorthand_parameter(variant: usize) {
+    let (declarations, target) = if variant == 2 {
+        (
+            vec![
+                ("value", 0, "choose/$parameter/value"),
+                ("value", 1, "choose/value"),
+            ],
+            "choose/$parameter/value",
+        )
+    } else {
+        (vec![("value", 0, "choose/value")], "choose/value")
+    };
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose(value) { f({ value }); return value; }\n",
+        &declarations,
+        &[
+            ("choose", "value", 1, target),
+            ("choose", "value", 2, target),
+        ],
+    );
+    ecmascript_shadow_publication(
+        variant,
+        "const value = 1; export function choose(other) { f({ value }); return other; }\n",
+        &[("value = 1", 0, "value"), ("value", 1, "choose/value")],
+        &[
+            ("choose/value", "value", 1, "value"),
+            ("choose", "other", 1, "choose/other"),
+        ],
+    );
+}
+
+fn ecmascript_body_object_method_parameter(variant: usize, key: &str) {
+    let source = format!("export function choose(value) {{ void ({{ {key} }}); return value; }}\n");
+    ecmascript_shadow_publication(
+        variant,
+        &source,
+        &[("value", 0, "choose/value")],
+        &[("choose", "value", 2, "choose/value")],
+    );
+    let source = format!("export function choose(other) {{ void ({{ {key} }}); return other; }}\n");
+    ecmascript_shadow_publication(
+        variant,
+        &source,
+        &[(key, 0, "choose/value")],
+        &[("choose", "other", 1, "choose/other")],
+    );
+}
+
+#[test]
+fn package_typescript_body_object_shorthand_parameter_1645() {
+    ecmascript_body_object_shorthand_parameter(0);
+}
+
+#[test]
+fn package_typescript_body_object_method_parameter_1645() {
+    ecmascript_body_object_method_parameter(0, "value() { return 1; }");
+}
+
+#[test]
+fn package_typescript_body_object_getter_parameter_1645() {
+    ecmascript_body_object_method_parameter(0, "get value() { return 1; }");
+}
+
+#[test]
+fn package_typescript_body_object_setter_parameter_1645() {
+    ecmascript_body_object_method_parameter(0, "set value(next) {}");
+}
+
+#[test]
+fn package_tsx_body_object_shorthand_parameter_1645() {
+    ecmascript_body_object_shorthand_parameter(1);
+}
+
+#[test]
+fn package_tsx_body_object_method_parameter_1645() {
+    ecmascript_body_object_method_parameter(1, "value() { return 1; }");
+}
+
+#[test]
+fn package_tsx_body_object_getter_parameter_1645() {
+    ecmascript_body_object_method_parameter(1, "get value() { return 1; }");
+}
+
+#[test]
+fn package_tsx_body_object_setter_parameter_1645() {
+    ecmascript_body_object_method_parameter(1, "set value(next) {}");
+}
+
+#[test]
+fn package_javascript_body_object_shorthand_parameter_1645() {
+    ecmascript_body_object_shorthand_parameter(2);
+}
+
+#[test]
+fn package_javascript_body_object_method_parameter_1645() {
+    ecmascript_body_object_method_parameter(2, "value() { return 1; }");
+}
+
+#[test]
+fn package_javascript_body_object_getter_parameter_1645() {
+    ecmascript_body_object_method_parameter(2, "get value() { return 1; }");
+}
+
+#[test]
+fn package_javascript_body_object_setter_parameter_1645() {
+    ecmascript_body_object_method_parameter(2, "set value(next) {}");
 }
