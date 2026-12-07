@@ -1537,7 +1537,7 @@ fn package_javascript_binding_1621_block_var_internal() {
 fn package_typescript_binding_1621_module_var_entry() {
     ecmascript_shadow_modules(
         0,
-        "var value = 1; { var value = 2; void value; } export const result = value;",
+        "\nvar value = 1; { var value = 2; void value; } export const result = value;\n",
         &[("value = 1", 0, "value"), ("value = 2", 0, "value")],
         &[("", "value", 2, "value"), ("result", "value", 3, "value")],
         &[false],
@@ -1548,7 +1548,7 @@ fn package_typescript_binding_1621_module_var_entry() {
 fn package_typescript_binding_1621_module_var_internal() {
     ecmascript_shadow_modules(
         0,
-        "var value = 1; { var value = 2; void value; } export const result = value;",
+        "\nvar value = 1; { var value = 2; void value; } export const result = value;\n",
         &[("value = 1", 0, "value"), ("value = 2", 0, "value")],
         &[("", "value", 2, "value"), ("result", "value", 3, "value")],
         &[true],
@@ -1559,7 +1559,7 @@ fn package_typescript_binding_1621_module_var_internal() {
 fn package_tsx_binding_1621_module_var_entry() {
     ecmascript_shadow_modules(
         1,
-        "var value = 1; { var value = 2; void value; } export const result = value;",
+        "\nvar value = 1; { var value = 2; void value; } export const result = value;\n",
         &[("value = 1", 0, "value"), ("value = 2", 0, "value")],
         &[("", "value", 2, "value"), ("result", "value", 3, "value")],
         &[false],
@@ -1570,7 +1570,7 @@ fn package_tsx_binding_1621_module_var_entry() {
 fn package_tsx_binding_1621_module_var_internal() {
     ecmascript_shadow_modules(
         1,
-        "var value = 1; { var value = 2; void value; } export const result = value;",
+        "\nvar value = 1; { var value = 2; void value; } export const result = value;\n",
         &[("value = 1", 0, "value"), ("value = 2", 0, "value")],
         &[("", "value", 2, "value"), ("result", "value", 3, "value")],
         &[true],
@@ -1581,7 +1581,7 @@ fn package_tsx_binding_1621_module_var_internal() {
 fn package_javascript_binding_1621_module_var_entry() {
     ecmascript_shadow_modules(
         2,
-        "var value = 1; { var value = 2; void value; } export const result = value;",
+        "\nvar value = 1; { var value = 2; void value; } export const result = value;\n",
         &[("value = 1", 0, "value"), ("value = 2", 0, "value")],
         &[("", "value", 2, "value"), ("result", "value", 3, "value")],
         &[false],
@@ -1592,7 +1592,7 @@ fn package_javascript_binding_1621_module_var_entry() {
 fn package_javascript_binding_1621_module_var_internal() {
     ecmascript_shadow_modules(
         2,
-        "var value = 1; { var value = 2; void value; } export const result = value;",
+        "\nvar value = 1; { var value = 2; void value; } export const result = value;\n",
         &[("value = 1", 0, "value"), ("value = 2", 0, "value")],
         &[("", "value", 2, "value"), ("result", "value", 3, "value")],
         &[true],

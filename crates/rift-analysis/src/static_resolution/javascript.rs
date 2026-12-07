@@ -1911,8 +1911,20 @@ fn shared_variable_binding(
             .scopes
             .get(file.document.path.as_str())
             .is_some_and(|scopes| {
-                (binding.scope.start == 0
-                    && usize::try_from(binding.scope.end).ok() == Some(file.document.source.len()))
+                usize::try_from(binding.scope.start)
+                    .ok()
+                    .zip(usize::try_from(binding.scope.end).ok())
+                    .is_some_and(|(start, end)| {
+                        file.document
+                            .source
+                            .get(..start)
+                            .is_some_and(|text| text.trim().is_empty())
+                            && file
+                                .document
+                                .source
+                                .get(end..)
+                                .is_some_and(|text| text.trim().is_empty())
+                    })
                     || scopes
                         .functions
                         .resolve(binding.scope.start, binding.scope.end)
