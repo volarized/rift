@@ -48,23 +48,34 @@ pub(super) fn tuple_name<'source>(
 ) -> Option<&'source str> {
     let mut pattern = visited;
     let mut parent = pattern.parent()?;
-    if parent.syntax_element().kind_id() != K::TuplePattern.id() {
-        return None;
-    }
     let name = source.get(visited.syntax_element().byte_range())?;
     if !plain_name(name) {
         return None;
     }
-    while parent.syntax_element().kind_id() == K::TuplePattern.id() {
+    let mut tuple = false;
+    loop {
+        match K::from_id(parent.syntax_element().kind_id()) {
+            Some(K::TuplePattern) => tuple = true,
+            Some(K::RefPattern | K::MutPattern) => {}
+            Some(K::TupleStructPattern)
+                if parent
+                    .syntax_element()
+                    .child_by_field_name(RustGrammarField::Type.as_str())
+                    != Some(pattern.syntax_element()) => {}
+            _ => break,
+        }
         pattern = parent;
         parent = pattern.parent()?;
+    }
+    if !tuple {
+        return None;
     }
     let item = parent.syntax_element();
     if item.has_error() {
         return None;
     }
     match K::from_id(item.kind_id()) {
-        Some(K::LetDeclaration | K::Parameter | K::ForExpression)
+        Some(K::LetDeclaration | K::LetCondition | K::Parameter | K::ForExpression)
             if item.child_by_field_name(RustGrammarField::Pattern.as_str())
                 == Some(pattern.syntax_element()) => {}
         Some(K::ClosureParameters) => {}
@@ -540,10 +551,11 @@ fn prepare_direct_reads(
         .iter()
         .filter(|read| !read.pattern)
         .map(|read| read.range);
-    let binary = elements.iter().filter_map(|element| {
+    let operators = elements.iter().filter_map(|element| {
         let parent = elements.get(element.parent?)?;
-        (K::Identifier.matches(element.kind) && K::BinaryExpression.matches(parent.kind))
-            .then_some(element.range)
+        (K::Identifier.matches(element.kind)
+            && (K::BinaryExpression.matches(parent.kind) || K::UnaryExpression.matches(parent.kind)))
+        .then_some(element.range)
     });
     let match_values = elements.iter().filter_map(|element| {
         let parent = elements.get(element.parent?)?;
@@ -554,7 +566,7 @@ fn prepare_direct_reads(
         .then_some(element.range)
     });
     let reads = direct
-        .chain(binary)
+        .chain(operators)
         .chain(match_values)
         .filter(|&range| {
             source_name(source, Some(range)).is_some_and(|name| retained.contains(name))

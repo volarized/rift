@@ -102,6 +102,99 @@ fn package_rust_tuple_pattern_bindings_keep_their_tokens_and_reads() {
 }
 
 #[test]
+fn package_rust_wrapped_tuple_patterns_keep_their_tokens_and_reads() {
+    for statement in [
+        "if let (left, right) = (2u16, 4u16) { return left + right; }",
+        "while let (left, right) = (2u16, 4u16) { return left + right; }",
+        "if let Some((left, right)) = Some((2u16, 4u16)) { return left + right; }",
+        "while let Some((left, right)) = Some((2u16, 4u16)) { return left + right; }",
+        "let (ref left, mut right) = (2u16, 4u16); right += *left; return left + right;",
+        "let (ref mut left, mut right) = (2u16, 4u16); right += *left; return *left + right;",
+        "let Some((ref left, mut right)) = Some((2u16, 4u16)) else { return 0; }; right += *left; return left + right;",
+        "match Some((2u16, 4u16)) { Some((ref left, mut right)) => { right += *left; return left + right; }, _ => {} }",
+    ] {
+        let source = format!("pub fn choose() -> u16 {{\n    {statement}\n    0\n}}\n");
+        let result = analyze(&source);
+        let left = declaration_at(&result, &source, "left,");
+        let right = declaration_at(&result, &source, "right)");
+        assert_ne!(left.symbol, right.symbol);
+        assert_eq!(left.range.end - left.range.start, 4);
+        assert_eq!(right.range.end - right.range.start, 5);
+        assert!(!left.public && !right.public);
+        for (offset, target) in [(0, left), (7, right)] {
+            let start = position(&source, "left + right") + offset;
+            let reads = result
+                .edges
+                .iter()
+                .filter(|row| {
+                    row.kinds == [EdgeKind::Reads]
+                        && row
+                            .occurrence
+                            .as_ref()
+                            .is_some_and(|site| site.range.start == start)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(reads.len(), 1, "one read in {source}");
+            assert_eq!(reads[0].to, target.symbol, "binding read in {source}");
+            assert!(
+                reads[0].from.as_str().ends_with("#choose"),
+                "read owner {} in {source}",
+                reads[0].from
+            );
+            assert_eq!(
+                reads[0].occurrence.as_ref().expect("read site").range.end - start,
+                target.range.end - target.range.start
+            );
+        }
+        if statement.contains("*left") {
+            assert!(
+                result.edges.iter().any(|row| row.kinds == [EdgeKind::Reads]
+                    && row.to == left.symbol
+                    && row
+                        .occurrence
+                        .as_ref()
+                        .is_some_and(|site| site.range.start == position(&source, "*left") + 1)),
+                "ref read in {source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn package_rust_conditional_tuple_reads_keep_outer_bindings_separate() {
+    for keyword in ["if", "while"] {
+        let source = format!(
+            "pub fn choose() -> u16 {{ let left = 9u16; let right = 8u16; {keyword} let Some((ref left, mut right)) = Some((2u16, 4u16)) {{ right += *left; let _ = left + right; }} left + right }}"
+        );
+        let result = analyze(&source);
+        for (name, width, offset) in [("left", 4, 0), ("right", 5, 7)] {
+            let outer = declaration_at(&result, &source, &format!("{name} ="));
+            let inner = declaration_at(
+                &result,
+                &source,
+                &format!("{name}{}", if name == "left" { "," } else { ")" }),
+            );
+            assert_ne!(outer.symbol, inner.symbol);
+            for (written, target) in [("left + right;", inner), ("left + right }", outer)] {
+                let start = position(&source, written) + offset;
+                let reads = result
+                    .edges
+                    .iter()
+                    .filter(|row| {
+                        row.kinds == [EdgeKind::Reads]
+                            && row.occurrence.as_ref().is_some_and(|site| {
+                                site.range.start == start && site.range.end == start + width
+                            })
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(reads.len(), 1, "one scoped read in {source}");
+                assert_eq!(reads[0].to, target.symbol, "scoped read in {source}");
+            }
+        }
+    }
+}
+
+#[test]
 fn package_rust_tuple_pattern_reads_follow_their_lexical_scope() {
     let source = "pub fn choose() -> u16 { let (left, right) = (2u16, 4u16); { let (left, right) = (6u16, 8u16); let _ = left + right; } left + right }";
     let result = analyze(source);

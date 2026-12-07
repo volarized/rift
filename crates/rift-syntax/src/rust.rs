@@ -221,6 +221,12 @@ macro_rules! grammar_kinds {
 }
 
 grammar_kinds! {
+    /// A pattern bound by reference.
+    RefPattern => "ref_pattern",
+    /// A mutable binding pattern.
+    MutPattern => "mut_pattern",
+    /// A loop whose condition can introduce pattern bindings.
+    WhileExpression => "while_expression",
     /// A tuple destructuring pattern.
     TuplePattern => "tuple_pattern",
     /// `let_declaration` binding.
