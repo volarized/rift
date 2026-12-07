@@ -80,8 +80,7 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
     };
     let exported = bindings
         .iter()
-        .flat_map(|binding| [binding.local, binding.exported])
-        .flatten()
+        .filter_map(|binding| binding.local)
         .filter_map(|range| binding_name(file.source, range))
         .collect::<BTreeSet<_>>();
     let mut named = BTreeMap::<&str, Vec<&SyntaxSymbol>>::new();

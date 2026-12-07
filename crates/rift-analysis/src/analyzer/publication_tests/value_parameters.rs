@@ -2150,3 +2150,87 @@ fn package_javascript_binding_1622_before_clause_internal() {
         &[true],
     );
 }
+
+#[test]
+fn package_typescript_binding_1622_alias_collision_entry() {
+    ecmascript_shadow_modules(
+        0,
+        "\nconst value = 1; const other = 2; { const value = 3; void value; } export { other as value }; export const result = value;\n",
+        &[("value = 1", 0, "value%230"), ("value = 3", 0, "value%231")],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 4, "value%230"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1622_alias_collision_internal() {
+    ecmascript_shadow_modules(
+        0,
+        "\nconst value = 1; const other = 2; { const value = 3; void value; } export { other as value }; export const result = value;\n",
+        &[("value = 1", 0, "value%230"), ("value = 3", 0, "value%231")],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 4, "value%230"),
+        ],
+        &[true],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1622_alias_collision_entry() {
+    ecmascript_shadow_modules(
+        1,
+        "\nconst value = 1; const other = 2; { const value = 3; void value; } export { other as value }; export const result = value;\n",
+        &[("value = 1", 0, "value%230"), ("value = 3", 0, "value%231")],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 4, "value%230"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1622_alias_collision_internal() {
+    ecmascript_shadow_modules(
+        1,
+        "\nconst value = 1; const other = 2; { const value = 3; void value; } export { other as value }; export const result = value;\n",
+        &[("value = 1", 0, "value%230"), ("value = 3", 0, "value%231")],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 4, "value%230"),
+        ],
+        &[true],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1622_alias_collision_entry() {
+    ecmascript_shadow_modules(
+        2,
+        "\nconst value = 1; const other = 2; { const value = 3; void value; } export { other as value }; export const result = value;\n",
+        &[("value = 1", 0, "value%230"), ("value = 3", 0, "value%231")],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 4, "value%230"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1622_alias_collision_internal() {
+    ecmascript_shadow_modules(
+        2,
+        "\nconst value = 1; const other = 2; { const value = 3; void value; } export { other as value }; export const result = value;\n",
+        &[("value = 1", 0, "value%230"), ("value = 3", 0, "value%231")],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 4, "value%230"),
+        ],
+        &[true],
+    );
+}
